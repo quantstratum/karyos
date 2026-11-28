@@ -2513,12 +2513,18 @@ fn nak_control_entries_leave_with_their_last_subscription() {
         let at = |n: u8, last: u8| {
             SocketAddr::from(([239, 8, n, last], if last == 1 { port } else { control }))
         };
-        let subscription = b
-            .add_network_subscription(
-                i32::from(n) + 10,
-                &control_channel(at(n, 1), vec![at(n, 2)]),
+        let added = b.add_network_subscription(
+            i32::from(n) + 10,
+            &control_channel(at(n, 1), vec![at(n, 2)]),
+        );
+        // A refused add names the endpoint that could not open and its OS
+        // error, so a failure says which bind it was.
+        let subscription = added.unwrap_or_else(|error| {
+            panic!(
+                "{n}: {error:?}; the endpoint that could not open: {:?}",
+                b.net.as_ref().unwrap().last_open_failure()
             )
-            .unwrap();
+        });
         assert_eq!(b.network_control_groups_in_use(), 1, "{n}");
         assert!(b.remove_network_subscription(subscription).unwrap());
         assert_eq!(b.network_control_groups_in_use(), 0, "{n}");
@@ -2537,7 +2543,10 @@ fn nak_control_entries_leave_with_their_last_subscription() {
 
 /// karyos#1086 review: an add that fails after its channel's
 /// `nak-control` entered the table, here on an interface the host does
-/// not have (TEST-NET-1), releases the entry.
+/// not have (TEST-NET-1), releases the entry. The endpoint that could not
+/// open is recorded with its address and OS error, as the flake
+/// diagnostics of `nak_control_entries_leave_with_their_last_subscription`
+/// read it.
 #[test]
 fn a_failed_add_releases_its_nak_control_entry() {
     use crate::error::DriverError;
@@ -2557,6 +2566,12 @@ fn a_failed_add_releases_its_nak_control_entry() {
         Err(DriverError::NetworkEndpoint)
     );
     assert_eq!(b.network_control_groups_in_use(), 0);
+    let (address, error) = b.net.as_ref().unwrap().last_open_failure().unwrap();
+    assert_eq!(address.port(), group.port(), "{address} {error}");
+    assert!(
+        error.contains("Os {"),
+        "an OS error with its errno: {error}"
+    );
 }
 
 /// karyos#1086 review: a key whose channel has no `nak-control` but joins

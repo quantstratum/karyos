@@ -956,6 +956,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// the ephemeral range instead ([`Self::pin_data_ports`]).
     #[cfg(test)]
     pin_data_ports: bool,
+    /// Tests: the last endpoint that could not open, its address and why
+    /// ([`Self::last_open_failure`]), so a test's failure names the bind.
+    #[cfg(test)]
+    last_open_failure: Option<(SocketAddr, String)>,
     /// Whether the backend isolates redundant path sockets.
     paths_isolated: bool,
     /// Channels with `paths` refused because they cannot be isolated.
@@ -1111,6 +1115,8 @@ impl<T: StreamTerms> Network<T> {
             fail_control_endpoint: false,
             #[cfg(test)]
             pin_data_ports: false,
+            #[cfg(test)]
+            last_open_failure: None,
             paths_isolated: <OsSocket as karyos_io::sockets::ops::SocketOps>::isolates_paths(),
             paths_refused: 0,
             path_failures: 0,
@@ -1559,18 +1565,20 @@ impl<T: StreamTerms> Network<T> {
             queues: u32::from(config.max_queues.get()),
             slots: u32::from(config.tx_slots.get()),
         };
-        let endpoint = self
-            .endpoints
-            .open(&self.links, config, OsSocket::new())
-            .map_err(|error| {
-                let errno = match error {
-                    crate::agents::endpoints::EndpointError::Open(
-                        karyos_io::backend::OpenError::Os { errno, .. },
-                    ) => Some(errno),
-                    _ => None,
-                };
-                (DriverError::NetworkEndpoint, errno)
-            })?;
+        let opened = self.endpoints.open(&self.links, config, OsSocket::new());
+        #[cfg(test)]
+        if let Err(error) = &opened {
+            self.last_open_failure = Some((local, format!("{error:?}")));
+        }
+        let endpoint = opened.map_err(|error| {
+            let errno = match error {
+                crate::agents::endpoints::EndpointError::Open(
+                    karyos_io::backend::OpenError::Os { errno, .. },
+                ) => Some(errno),
+                _ => None,
+            };
+            (DriverError::NetworkEndpoint, errno)
+        })?;
         self.send_endpoints.push(SendEndpoint {
             bind,
             multicast,
@@ -2322,6 +2330,13 @@ impl<T: StreamTerms> Network<T> {
         } else {
             bind
         }
+    }
+
+    /// Tests: the last endpoint that could not open, the address it tried
+    /// and its error (an OS error with its errno), if any did.
+    #[cfg(test)]
+    pub(crate) fn last_open_failure(&self) -> Option<&(SocketAddr, String)> {
+        self.last_open_failure.as_ref()
     }
 
     /// Tests: every later IPv4 loopback data endpoint on port 0 binds a
