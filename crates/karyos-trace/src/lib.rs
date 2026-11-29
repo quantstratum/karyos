@@ -34,7 +34,16 @@
 //!   [`Unavailable`];
 //! - and the types those signatures name: [`TraceError`], [`Verdict`],
 //!   [`AttributionConfig`], [`ClockProvenance`], [`Collected`],
-//!   [`ObserverId`] and the record types of [`record`] a source yields.
+//!   [`ObserverId`] and the record types of [`record`] a source yields;
+//! - the journal types those signatures carry, re-exported from
+//!   `karyos-protocol` so a crate that depends only on `karyos-trace` can
+//!   implement [`JournalSource`]: [`Stamp`] (the collection stamp of
+//!   [`Collected::Record`]), [`DropRange`] (the loss ranges of
+//!   [`SourceLosses::ranges`]) and [`JournalError`] (the cause carried by
+//!   [`TraceError::Journal`]). Build a [`Stamp`] or a [`DropRange`] with a
+//!   struct literal that names every field, never from `Default` with
+//!   fields assigned afterwards: a field added in a later alpha then fails
+//!   to compile instead of reaching a report as a fabricated zero.
 //!
 //! Everything else is internal and unstable in alpha, with no
 //! compatibility promise: the writers, collectors and journals
@@ -72,6 +81,7 @@ pub use journal::{
     ApplicationContext, ApplicationPoint, Collected, ObserverId, TraceCollector, TraceWriter,
     trace_journal, trace_writer,
 };
+pub use karyos_protocol::journal::{DropRange, JournalError, Stamp};
 pub use network_agent::{NetworkCounter, NetworkCounts, NetworkTraceAgent};
 pub use record::{
     MAX_LANE, MAX_METADATA, Metadata, NetworkPath, OBSERVATION_WORDS, ObservedTime, PacketId,
