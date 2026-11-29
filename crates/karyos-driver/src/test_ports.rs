@@ -13,8 +13,14 @@
 //! no bind to port 0 ever takes it. What remains is another explicit
 //! binder of the same range, such as another test process using this
 //! helper: each process starts at an offset of its own and walks the range
-//! once, skipping ports it cannot bind. A port is still only checked, not
-//! held, before the driver binds it: a near certainty, not a guarantee.
+//! once, skipping ports it cannot bind. The check binds the port on the
+//! wildcard address, `0.0.0.0`, without `SO_REUSEADDR`: that bind fails
+//! when any socket holds the port on any address, a host address other
+//! than the loopback included. A multicast endpoint binds the wildcard
+//! (with `SO_REUSEADDR`) and fails on exactly such a holder, which a
+//! loopback check passes (the `nak_control` flake of the full Linux run).
+//! A port is still only checked, not held, before the driver binds it: a
+//! near certainty, not a guarantee.
 //! The race goes away only when a subscription can take `endpoint=host:0`
 //! and report the port it bound, owner item 26 (quantstratum-docs:
 //! `karyos/design/ephemeral-subscription-port.md`, docs#181).
@@ -27,7 +33,9 @@ const FIRST: u32 = 20_000;
 /// Ports in the range: 20000 to 31999.
 const COUNT: u32 = 12_000;
 
-/// A loopback UDP port no socket holds now, outside the ephemeral range.
+/// A UDP port no socket holds now on any address, outside the ephemeral
+/// range: free for a loopback endpoint and for a multicast group's
+/// wildcard endpoint alike.
 ///
 /// # Panics
 ///
@@ -44,10 +52,16 @@ pub(crate) fn test_port() -> u16 {
         assert!(taken < COUNT, "no free test port left in the range");
         // The range ends at 31999, within a u16: a failure here is loud.
         let port = u16::try_from(FIRST + (start + taken) % COUNT).unwrap();
-        if UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_ok() {
+        if free(port) {
             return port;
         }
     }
+}
+
+/// Whether no socket holds `port` on any IPv4 address: a bind of the
+/// wildcard address succeeds only then.
+fn free(port: u16) -> bool {
+    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).is_ok()
 }
 
 #[cfg(test)]
@@ -72,7 +86,38 @@ mod tests {
             );
         }
         let (first, second) = (test_port(), test_port());
+        assert!(free(first) && free(second));
         assert!(range.contains(&u32::from(first)) && range.contains(&u32::from(second)));
         assert_ne!(first, second);
+    }
+
+    /// A port held on a host address other than the loopback is taken:
+    /// a multicast endpoint's wildcard bind would fail on it, though a
+    /// bind of the loopback succeeds (the `nak_control` flake). Skipped on
+    /// a host with no non-loopback IPv4 address.
+    #[test]
+    #[allow(clippy::print_stderr, reason = "a skipped run says why")]
+    fn a_port_held_on_another_host_address_is_not_free() {
+        // The host's source address towards TEST-NET-1: no datagram is
+        // sent, the route alone picks it.
+        let probe = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).unwrap();
+        let Ok(()) = probe.connect(SocketAddr::from(([192, 0, 2, 1], 9))) else {
+            eprintln!("SKIP: no IPv4 route");
+            return;
+        };
+        let local = probe.local_addr().unwrap().ip();
+        if local.is_loopback() || local.is_unspecified() {
+            eprintln!("SKIP: no non-loopback IPv4 address");
+            return;
+        }
+        let port = test_port();
+        let holder = UdpSocket::bind(SocketAddr::new(local, port)).unwrap();
+        assert!(
+            UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_ok(),
+            "the loopback is still free: the old check passed here"
+        );
+        assert!(!free(port), "{port} is held on {local}");
+        drop(holder);
+        assert!(free(port));
     }
 }
