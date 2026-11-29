@@ -41,15 +41,15 @@
 //! time, and so are the cores' heartbeat and election timeouts, which
 //! each adapter counts in ticks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use karyos_archive::disk::StdDisk;
+use karyos_archive::disk::{Disk, StdDisk};
 use karyos_cluster::{LogError, RaftLog};
 use karyos_sim::harness::core::{
     ConsensusCore, DriveError, Limits, LogView, NotLeader, ReadBudget, ReadyBuf, Refused,
@@ -320,6 +320,161 @@ pub struct Served {
     pub items: Vec<(u64, Item)>,
     /// Its state at the end.
     pub state: ServerState,
+    /// Its longest pauses, for a failed run's diagnosis.
+    pub stalls: Stalls,
+}
+
+/// A server's longest pauses in one run, so a run whose commits stopped
+/// names where the time went: the longest gap between two passes of its
+/// loop (the process was not running, or one pass blocked) and the
+/// longest single disk sync. Each is `(nanoseconds, stamp)`, the stamp
+/// ([`record::now`]) taken when the pause ended; `(0, 0)` when there was
+/// none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stalls {
+    /// The longest gap between the starts of two loop passes.
+    pub loop_gap: (u64, u64),
+    /// The longest `sync` or `sync_dir` of the server's log.
+    pub sync: (u64, u64),
+}
+
+impl Stalls {
+    /// The line a node prints: `stalls <id> <loop ns> <loop stamp> <sync
+    /// ns> <sync stamp>`.
+    #[must_use]
+    pub fn line(&self, id: NodeId) -> String {
+        format!(
+            "stalls {id} {} {} {} {}",
+            self.loop_gap.0, self.loop_gap.1, self.sync.0, self.sync.1
+        )
+    }
+
+    /// Reads [`Stalls::line`] back: the node's id and its stalls.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<(NodeId, Self)> {
+        let mut fields = line.strip_prefix("stalls ")?.split(' ');
+        let mut next = || fields.next()?.parse::<u64>().ok();
+        let id = NodeId::try_from(next()?).ok()?;
+        let stalls = Self {
+            loop_gap: (next()?, next()?),
+            sync: (next()?, next()?),
+        };
+        Some((id, stalls))
+    }
+}
+
+/// Keeps the longest of `longest` and a pause of `nanos` that ended at
+/// `stamp`.
+fn longer(longest: &Cell<(u64, u64)>, nanos: u64, stamp: u64) {
+    if nanos > longest.get().0 {
+        longest.set((nanos, stamp));
+    }
+}
+
+/// The starts of a server loop's passes, for [`Stalls::loop_gap`]: the
+/// longest gap between two starts, with the stamp taken when it ended.
+#[derive(Debug, Default)]
+struct Passes {
+    /// The start of the last pass: none before the first, which has no gap.
+    last: Option<Instant>,
+    /// The longest gap so far, `(nanoseconds, stamp)`.
+    longest: (u64, u64),
+}
+
+impl Passes {
+    /// A pass starts at `started`; `stamp` is read only for a new longest.
+    fn pass(&mut self, started: Instant, stamp: impl FnOnce() -> u64) {
+        if let Some(previous) = self.last.replace(started) {
+            let gap =
+                u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
+            if gap > self.longest.0 {
+                self.longest = (gap, stamp());
+            }
+        }
+    }
+}
+
+/// The server's log disk: [`StdDisk`], with the longest sync it made kept
+/// for [`Stalls::sync`]. Timing a sync costs two clock reads beside the
+/// sync itself.
+#[derive(Debug, Default, Clone)]
+pub struct TimedDisk {
+    longest: std::rc::Rc<Cell<(u64, u64)>>,
+}
+
+impl TimedDisk {
+    /// Times `sync`, a sync of the log, into the longest.
+    fn timed(&self, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let started = Instant::now();
+        let synced = sync();
+        let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        longer(&self.longest, nanos, record::now());
+        synced
+    }
+}
+
+impl Disk for TimedDisk {
+    type File = <StdDisk as Disk>::File;
+
+    fn create(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.create(path)
+    }
+
+    fn create_new(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.create_new(path)
+    }
+
+    fn open(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open(path)
+    }
+
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::File> {
+        StdDisk.open_read(path)
+    }
+
+    fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        StdDisk.write_at(file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        StdDisk.read_at(file, offset, buf)
+    }
+
+    fn len(&mut self, file: &Self::File) -> io::Result<u64> {
+        StdDisk.len(file)
+    }
+
+    fn set_len(&mut self, file: &Self::File, len: u64) -> io::Result<()> {
+        StdDisk.set_len(file, len)
+    }
+
+    fn sync(&mut self, file: &Self::File) -> io::Result<()> {
+        self.timed(|| StdDisk.sync(file))
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        self.timed(|| StdDisk.sync_dir(dir))
+    }
+
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        StdDisk.remove(path)
+    }
+
+    fn modified(&mut self, path: &Path) -> io::Result<u64> {
+        StdDisk.modified(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &Self::File) -> io::Result<()> {
+        StdDisk.lock(file)
+    }
 }
 
 /// Why a real-process run stopped.
@@ -829,7 +984,7 @@ impl<M> Serving<M> {
     fn request<C: ConsensusCore<Message = M>>(
         &mut self,
         core: &mut C,
-        log: &mut RaftLog<StdDisk>,
+        log: &mut RaftLog<TimedDisk>,
         command: &Command,
     ) {
         let sequence = command.sequence;
@@ -896,7 +1051,7 @@ impl<M> Serving<M> {
     fn duty<C: Wire<Message = M>>(
         &mut self,
         core: &mut C,
-        log: &mut RaftLog<StdDisk>,
+        log: &mut RaftLog<TimedDisk>,
         out: &mut Vec<(NodeId, M)>,
     ) {
         if self.stopped {
@@ -1044,7 +1199,7 @@ impl<M> Serving<M> {
     }
 
     /// The configuration, commit and positions, each when it changed.
-    fn record_state<C: ConsensusCore<Message = M>>(&mut self, core: &C, log: &RaftLog<StdDisk>) {
+    fn record_state<C: ConsensusCore<Message = M>>(&mut self, core: &C, log: &RaftLog<TimedDisk>) {
         let node = self.id;
         // Asked only when the core says it may have moved, as `ServerNode`
         // asks it: building it allocates, and the replication path must
@@ -1248,7 +1403,9 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let geometry = workloads::geometry().map_err(|_| ProcessError::Geometry)?;
     // A fresh log: the run starts every node from nothing (W1 has no
     // crash; recovery is the simulator's to check).
-    let mut log = RaftLog::create(StdDisk, &config.dir, geometry, 1).map_err(ProcessError::Log)?;
+    let disk = TimedDisk::default();
+    let synced = std::rc::Rc::clone(&disk.longest);
+    let mut log = RaftLog::create(disk, &config.dir, geometry, 1).map_err(ProcessError::Log)?;
     log.set_seal_interval(SEAL_TICKS);
     let cuts = isolations(&config.case).map_err(ProcessError::Schedule)?;
     let mut heals = heals(&config.case).into_iter().peekable();
@@ -1275,6 +1432,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                 leads: false,
                 up: false,
             },
+            stalls: Stalls::default(),
         });
     };
     // The service prefilled to the case's bounds, the same policy for every
@@ -1321,7 +1479,9 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let mut number = 0u32;
     let mut ticked: Option<u64> = None;
     let mut stop_at: Option<u64> = None;
+    let mut passes = Passes::default();
     loop {
+        passes.pass(Instant::now(), record::now);
         let now = ticks_since(start);
         serving.now = now;
         if stop_at.is_some_and(|at| now >= at.saturating_add(config.case.quiet)) {
@@ -1470,6 +1630,10 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     Ok(Served {
         items: serving.items,
         state,
+        stalls: Stalls {
+            loop_gap: passes.longest,
+            sync: synced.get(),
+        },
     })
 }
 
@@ -1493,6 +1657,23 @@ pub fn drop_decoder<C: Wire>(decoder: C::Decoder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first pass of a server loop records no gap: only the time
+    /// between the starts of two passes counts, and the longest wins
+    /// (PR #1311 review).
+    #[test]
+    fn the_first_loop_pass_has_no_gap_and_the_longest_gap_wins() {
+        let start = Instant::now();
+        let mut passes = Passes::default();
+        passes.pass(start, || 1);
+        assert_eq!(passes.longest, (0, 0));
+        passes.pass(start + Duration::from_millis(5), || 2);
+        assert_eq!(passes.longest, (5_000_000, 2));
+        passes.pass(start + Duration::from_millis(6), || 3);
+        assert_eq!(passes.longest, (5_000_000, 2));
+        passes.pass(start + Duration::from_millis(16), || 4);
+        assert_eq!(passes.longest, (10_000_000, 4));
+    }
 
     /// The reply pool hands out a prefilled buffer that fits and takes it
     /// back, so answering within the bounds grows nothing (C5 v3).

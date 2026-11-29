@@ -178,7 +178,7 @@ mod w1 {
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use karyos_raft_eval::process::{STOP, TICK_MS, cases, w1_cases};
+    use karyos_raft_eval::process::{STOP, Stalls, TICK_MS, cases, w1_cases};
     use karyos_raft_eval::record::{self, Item};
     use karyos_sim::harness::core::Limit;
     use karyos_sim::harness::node::Observation;
@@ -648,6 +648,7 @@ mod w1 {
         let mut stuck: Vec<String> = Vec::new();
         let mut stuck_processes: Vec<usize> = Vec::new();
         let mut traces = Vec::new();
+        let mut stalls = Vec::new();
         for (process, text) in texts.iter().enumerate() {
             let mut items: Vec<(u64, Item)> = Vec::new();
             for line in text.lines() {
@@ -657,6 +658,8 @@ mod w1 {
                     pools.push(line.to_owned());
                 } else if line.starts_with("state ") {
                     states.push(state_of(line));
+                } else if let Some(stalled) = stalls_of(line) {
+                    stalls.push((process, stalled));
                 } else if let Some(client) = line.strip_prefix("client ") {
                     let (_, done) = client.split_once(' ').unwrap();
                     if done != "1" {
@@ -687,6 +690,7 @@ mod w1 {
             &processes,
             &texts,
             &stuck_processes,
+            &stalls,
             // One CLOCK_MONOTONIC for every process on Linux only:
             // elsewhere each process stamps from its own origin.
             cfg!(target_os = "linux"),
@@ -725,6 +729,14 @@ mod w1 {
         })
     }
 
+    /// A node's `stalls` line, when `line` is one: `Some(None)` for a
+    /// malformed one, so it still leaves the diagnosis, saying so, and never
+    /// reaches the record decoder (PR #1311 review).
+    pub(super) fn stalls_of(line: &str) -> Option<Option<Stalls>> {
+        line.starts_with("stalls ")
+            .then(|| Stalls::parse(line).map(|(_, stalled)| stalled))
+    }
+
     /// [`Ran::diagnosis`]: for each server (the first `servers`
     /// processes), the terms it led and when, its commit moves, its first
     /// and last commit and the longest wait between two; then each stuck
@@ -739,6 +751,7 @@ mod w1 {
         processes: &[Vec<(u64, Item)>],
         texts: &[String],
         stuck: &[usize],
+        stalls: &[(usize, Option<Stalls>)],
         shared: bool,
     ) -> String {
         use std::fmt::Write as _;
@@ -809,6 +822,29 @@ mod w1 {
                     wait as f64 / 1e6,
                     ms(after)
                 );
+            }
+            // Where a stopped server's time went: its loop not running
+            // (or one pass blocked), or one disk sync (karyos#1301).
+            // Signed: the log's creation syncs before the first observation.
+            let signed = |stamp: u64| (stamp as f64 - origin as f64) / 1e6;
+            match stalls.iter().find(|(at, _)| *at == process) {
+                Some((_, Some(stalled))) => {
+                    let pause = |(nanos, stamp): (u64, u64)| {
+                        if stamp == 0 {
+                            "none".to_owned()
+                        } else {
+                            format!("{:.1} ending at {:.1}", nanos as f64 / 1e6, signed(stamp))
+                        }
+                    };
+                    let _ = write!(
+                        out,
+                        "; longest loop gap {}, longest disk sync {}",
+                        pause(stalled.loop_gap),
+                        pause(stalled.sync)
+                    );
+                }
+                Some((_, None)) => out.push_str("; its stalls line is malformed"),
+                None => out.push_str("; no stalls line"),
             }
             out.push('\n');
         }
@@ -1473,11 +1509,79 @@ fn a_stall_diagnosis_compares_times_only_on_a_shared_clock() {
     // Two servers whose clocks start 5 s apart.
     let processes = vec![vec![leading(1_000_000)], vec![leading(5_002_000_000)]];
     let texts = vec![String::new(), String::new()];
-    let shared = w1::diagnosis(2, &processes, &texts, &[], true);
+    let shared = w1::diagnosis(2, &processes, &texts, &[], &[], true);
     assert!(shared.contains("one clock"), "{shared}");
     assert!(shared.contains("term 2 at 0.0"), "{shared}");
     assert!(shared.contains("term 2 at 5001.0"), "{shared}");
-    let local = w1::diagnosis(2, &processes, &texts, &[], false);
+    let local = w1::diagnosis(2, &processes, &texts, &[], &[], false);
     assert!(local.contains("process-relative"), "{local}");
     assert_eq!(local.matches("term 2 at 0.0").count(), 2, "{local}");
+}
+
+/// A failed run's diagnosis names each server's longest loop gap and disk
+/// sync from its `stalls` line, on the server's own times
+/// (karyos#1301's flake): a commit stall then shows whether the server's loop or its disk
+/// held it.
+#[test]
+fn a_stall_diagnosis_names_each_servers_longest_loop_gap_and_disk_sync() {
+    use karyos_raft_eval::process::Stalls;
+    use karyos_raft_eval::record::Item;
+    use karyos_sim::harness::node::Observation;
+
+    let stalled = Stalls {
+        loop_gap: (2_700_000_000, 4_800_000_000),
+        sync: (2_650_000_000, 4_790_000_000),
+    };
+    let line = stalled.line(1);
+    assert_eq!(Stalls::parse(&line), Some((1, stalled)), "{line}");
+    assert_eq!(Stalls::parse("stalls 1 2 3"), None);
+    // A malformed line is still a stalls line, never a record to decode.
+    assert_eq!(w1::stalls_of("stalls 1 2 3"), Some(None));
+    assert_eq!(w1::stalls_of(&line), Some(Some(stalled)));
+    assert_eq!(w1::stalls_of("state 1 - 0 0 0 1"), None);
+    let leading = (
+        1_000_000_000,
+        Item::Observation(Observation::Leading { node: 0, term: 1 }),
+    );
+    let processes = vec![vec![leading.clone()], vec![leading]];
+    let texts = vec![String::new(), String::new()];
+    let out = w1::diagnosis(
+        2,
+        &processes,
+        &texts,
+        &[],
+        &[(1, Some(stalled)), (0, Some(Stalls::default()))],
+        true,
+    );
+    assert!(
+        out.contains(
+            "longest loop gap 2700.0 ending at 3800.0, longest disk sync 2650.0 ending at 3790.0"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("longest loop gap none, longest disk sync none"),
+        "{out}"
+    );
+    // A sync before the first observation (the log's creation) shows a
+    // negative time, not 0.0; a malformed line and a missing one say so.
+    let early = Stalls {
+        loop_gap: (0, 0),
+        sync: (5_000_000, 600_000_000),
+    };
+    let out = w1::diagnosis(
+        2,
+        &processes,
+        &texts,
+        &[],
+        &[(0, Some(early)), (1, None)],
+        true,
+    );
+    assert!(
+        out.contains("longest disk sync 5.0 ending at -400.0"),
+        "{out}"
+    );
+    assert!(out.contains("its stalls line is malformed"), "{out}");
+    let out = w1::diagnosis(2, &processes, &texts, &[], &[], true);
+    assert_eq!(out.matches("no stalls line").count(), 2, "{out}");
 }
