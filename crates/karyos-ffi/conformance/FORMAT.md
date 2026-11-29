@@ -130,6 +130,16 @@ The arguments and results of each function are those of the header:
 | `karyos_publication_offer_with` | `publication` (required), `lane` (default 0), `payload` or `length` (one of them), `size`, `reserved`, `reserved_value`: the options of `karyos_offer_options_init` with each given field set, `accepted_size` | status, `lane`, `position`, `tail` |
 | `karyos_subscription_poll` | `subscription` (required), `limit` (default 1), `handler`: `"keep"` (default) keeps each message's bytes; `"reenter"` also polls the same subscription from inside the handler, once, with a limit of 1 | status, `delivered` (the count written, checked against the handler's calls), `last` (the last message delivered, as UTF-8 text, when there is one), `reentered` (with `"reenter"`, the name of the status the inner poll returned, as text) |
 | `karyos_publication_poll_outcomes` | `publication` (required), `lane` (default 0), `limit` (default 1): a handler that counts the records | status, `delivered` (the count written, checked against the handler's calls) |
+| `karyos_cluster_client_open` | `client_id` (default 9), `leader` (left out: no leader), `primary` (a byte, default 17: the 32-byte identity of that byte), `standby` (a byte; left out: none), `reserved`, `size`: the options of `karyos_cluster_client_options_init` with each given field set | status, `cluster` (on `KARYOS_OK`) |
+| `karyos_cluster_client_close` | `cluster` (required) | status |
+| `karyos_cluster_client_registered` | `cluster` (required), `epoch` (default 1), `sessions` (4), `window` (4), `response_bytes` (64), `ttl_ns` (1000000), `size` (of the bounds), `identity` (a byte, default 17) and `generation` (default 1) of the stamp | status |
+| `karyos_cluster_client_submit` | `cluster` (required), `size` (of the `karyos_cluster_send`) | status, `to`, `epoch`, `sequence`, `attempt`, `lowest_unanswered` (when written), `code`, `value` (the detail, when written), `tail` |
+| `karyos_cluster_client_retry` | `cluster` (required), `sequence` (default 0) | as `karyos_cluster_client_submit` |
+| `karyos_cluster_client_replied` | `cluster` (required), `epoch` (default 1), `sequence` and `attempt` (default 0), `identity` and `generation` of the stamp (as `karyos_cluster_client_registered`), `reply` (a `KARYOS_CLUSTER_REPLY_*` code), `value` (default 0) | status |
+| `karyos_cluster_client_leader_changed` | `cluster` (required), `leader` (left out: none), `identity` and `generation` of the stamp | status |
+| `karyos_cluster_client_timed_out` | `cluster` (required), `epoch` (default 1), `sequence` and `attempt` (default 0) | status |
+| `karyos_cluster_client_poll` | `cluster` (required), `limit` (default 16), `handler`: `"keep"` (default) keeps each event; `"reenter"` also polls the same client from inside the handler, once, with a limit of 1 | status, `delivered` (checked against the handler's calls), `kinds` (each event's kind as its `KARYOS_CLUSTER_EVENT_` name in lower case without the prefix, comma-separated), `statuses` (each event's status name, comma-separated), the last event's `sequence`, `value`, `generation`, `to`, `attempt` and `reply` (when there is one), `reentered` (with `"reenter"`, the inner poll's status name) |
+| `karyos_cluster_client_generation` | `cluster` (required) | status, `generation` (on `KARYOS_OK`) |
 
 `payload` is a quoted string whose UTF-8 bytes are the message; `length`
 is a message of that many zero bytes. A `karyos_client_connect` with a
@@ -209,6 +219,7 @@ offers. The features are:
 | --- | --- |
 | `archive-replay` | An Archive the runner provides, and the replay ops: `archive.*`, `replay.subscribe` (Archive replays, below; Linux only) |
 | `claim-retry` | A claim held across calls: `publication.claim`, `claim.commit`, `claim.abort` (the C++ and Go object APIs) |
+| `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698): calls only, with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function |
 | `concurrent-publication` | `publication.add_concurrent` |
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |

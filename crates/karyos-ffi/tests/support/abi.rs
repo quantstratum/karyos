@@ -1586,3 +1586,327 @@ pub fn subscription_poll(
     };
     (status, delivered, polled.messages, polled.reentered)
 }
+
+// The Cluster client (F10, karyos#698): the conformance runner's `cluster`
+// calls (FORMAT.md, Calls).
+
+/// `karyos_cluster_client_options`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterClientOptions {
+    pub size: u32,
+    pub has_leader: u32,
+    pub client_id: u64,
+    pub leader: u64,
+    pub has_standby: u32,
+    pub reserved: u32,
+    pub primary: [u8; 32],
+    pub standby: [u8; 32],
+}
+
+/// `karyos_cluster_bounds`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterBounds {
+    pub size: u32,
+    pub sessions: u32,
+    pub window: u32,
+    pub response_bytes: u32,
+    pub ttl_ns: u64,
+}
+
+/// `karyos_cluster_stamp`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterStamp {
+    pub size: u32,
+    pub reserved: u32,
+    pub generation: u64,
+    pub cluster: [u8; 32],
+}
+
+/// `karyos_cluster_send`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterSend {
+    pub size: u32,
+    pub attempt: u32,
+    pub to: u64,
+    pub client: u64,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub lowest_unanswered: u64,
+    pub cluster: [u8; 32],
+}
+
+/// `karyos_cluster_event`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClusterEvent {
+    pub size: u32,
+    pub kind: u32,
+    pub status: i32,
+    pub reply: u32,
+    pub attempt: u32,
+    pub has_to: u32,
+    pub client: u64,
+    pub epoch: u64,
+    pub sequence: u64,
+    pub value: u64,
+    pub generation: u64,
+    pub to: u64,
+    pub lowest_unanswered: u64,
+    pub cluster: [u8; 32],
+}
+
+/// `karyos_cluster_event_handler`.
+type ClusterEventHandler =
+    Option<unsafe extern "C" fn(context: *mut core::ffi::c_void, event: *const ClusterEvent)>;
+
+unsafe extern "C" {
+    fn karyos_cluster_client_options_init_sized(
+        options: *mut ClusterClientOptions,
+        size: usize,
+    ) -> i32;
+    fn karyos_cluster_client_open(options: *const ClusterClientOptions, cluster: *mut u64) -> i32;
+    safe fn karyos_cluster_client_close(cluster: u64) -> i32;
+    fn karyos_cluster_client_registered(
+        cluster: u64,
+        epoch: u64,
+        bounds: *const ClusterBounds,
+        from: *const ClusterStamp,
+    ) -> i32;
+    fn karyos_cluster_client_submit(
+        cluster: u64,
+        send: *mut ClusterSend,
+        detail: *mut Detail,
+    ) -> i32;
+    fn karyos_cluster_client_retry(
+        cluster: u64,
+        sequence: u64,
+        send: *mut ClusterSend,
+        detail: *mut Detail,
+    ) -> i32;
+    fn karyos_cluster_client_replied(
+        cluster: u64,
+        epoch: u64,
+        sequence: u64,
+        attempt: u32,
+        from: *const ClusterStamp,
+        reply: u32,
+        value: u64,
+    ) -> i32;
+    fn karyos_cluster_client_leader_changed(
+        cluster: u64,
+        has_leader: u32,
+        leader: u64,
+        from: *const ClusterStamp,
+    ) -> i32;
+    safe fn karyos_cluster_client_timed_out(
+        cluster: u64,
+        epoch: u64,
+        sequence: u64,
+        attempt: u32,
+    ) -> i32;
+    fn karyos_cluster_client_poll(
+        cluster: u64,
+        handler: ClusterEventHandler,
+        context: *mut core::ffi::c_void,
+        limit: u32,
+        delivered: *mut u32,
+    ) -> i32;
+    fn karyos_cluster_client_generation(cluster: u64, generation: *mut u64) -> i32;
+}
+
+/// `karyos_cluster_client_options` with the library's defaults.
+pub fn cluster_client_options() -> ClusterClientOptions {
+    let mut options = core::mem::MaybeUninit::<ClusterClientOptions>::zeroed();
+    // SAFETY: a live, aligned, writable `ClusterClientOptions`.
+    let status = unsafe {
+        karyos_cluster_client_options_init_sized(
+            options.as_mut_ptr(),
+            size_of::<ClusterClientOptions>(),
+        )
+    };
+    assert_eq!(status, 0);
+    // SAFETY: the init wrote every field.
+    unsafe { options.assume_init() }
+}
+
+/// `karyos_cluster_client_open` with `options` sized as `size`: the status
+/// and the handle.
+pub fn cluster_client_open_sized(options: &ClusterClientOptions, size: u32) -> (i32, u64) {
+    let options = SizedStruct::new(Some(options), size);
+    let mut cluster = 0;
+    // SAFETY: a struct of at least `size` readable bytes and a live,
+    // aligned `u64`.
+    let status = unsafe { karyos_cluster_client_open(options.as_ptr(), &mut cluster) };
+    (status, cluster)
+}
+
+/// `karyos_cluster_client_close`.
+pub fn cluster_client_close(cluster: u64) -> i32 {
+    karyos_cluster_client_close(cluster)
+}
+
+/// `karyos_cluster_client_registered` with `bounds` sized as `size`.
+pub fn cluster_client_registered_sized(
+    cluster: u64,
+    epoch: u64,
+    bounds: &ClusterBounds,
+    size: u32,
+    from: &ClusterStamp,
+) -> i32 {
+    let bounds = SizedStruct::new(Some(bounds), size);
+    // SAFETY: a struct of at least `size` readable bytes and a live,
+    // aligned stamp of its stated size.
+    unsafe { karyos_cluster_client_registered(cluster, epoch, bounds.as_ptr(), from) }
+}
+
+/// A submit or a retry: the status, the send sized as asked and the
+/// detail.
+pub type ClusterSent = (i32, SizedStruct<ClusterSend>, SizedStruct<Detail>);
+
+/// `karyos_cluster_client_submit` into a send of size `size`.
+pub fn cluster_client_submit_sized(cluster: u64, size: u32) -> ClusterSent {
+    let mut send = SizedStruct::new(None, size);
+    let mut detail = SizedStruct::new(None, u32::try_from(size_of::<Detail>()).unwrap_or(0));
+    // SAFETY: structs of at least their stated sizes, writable.
+    let status =
+        unsafe { karyos_cluster_client_submit(cluster, send.as_mut_ptr(), detail.as_mut_ptr()) };
+    (status, send, detail)
+}
+
+/// `karyos_cluster_client_retry` of `sequence`.
+pub fn cluster_client_retry(cluster: u64, sequence: u64) -> ClusterSent {
+    let size = u32::try_from(size_of::<ClusterSend>()).unwrap_or(0);
+    let mut send = SizedStruct::new(None, size);
+    let mut detail = SizedStruct::new(None, u32::try_from(size_of::<Detail>()).unwrap_or(0));
+    // SAFETY: structs of at least their stated sizes, writable.
+    let status = unsafe {
+        karyos_cluster_client_retry(cluster, sequence, send.as_mut_ptr(), detail.as_mut_ptr())
+    };
+    (status, send, detail)
+}
+
+/// A send's attempt, server, epoch, sequence and lowest unanswered
+/// sequence, when the library wrote them.
+pub fn cluster_send_fields(send: &SizedStruct<ClusterSend>) -> Option<(u32, u64, u64, u64, u64)> {
+    let attempt = u32::from_ne_bytes(send.written::<4>(4)?);
+    let to = u64::from_ne_bytes(send.written::<8>(8)?);
+    let epoch = u64::from_ne_bytes(send.written::<8>(24)?);
+    let sequence = u64::from_ne_bytes(send.written::<8>(32)?);
+    let lowest = u64::from_ne_bytes(send.written::<8>(40)?);
+    Some((attempt, to, epoch, sequence, lowest))
+}
+
+/// `karyos_cluster_client_replied`.
+pub fn cluster_client_replied(
+    cluster: u64,
+    key: (u64, u64, u32),
+    from: &ClusterStamp,
+    reply: u32,
+    value: u64,
+) -> i32 {
+    // SAFETY: a live, aligned stamp of its stated size.
+    unsafe { karyos_cluster_client_replied(cluster, key.0, key.1, key.2, from, reply, value) }
+}
+
+/// `karyos_cluster_client_leader_changed`.
+pub fn cluster_client_leader_changed(
+    cluster: u64,
+    leader: Option<u64>,
+    from: &ClusterStamp,
+) -> i32 {
+    let has_leader = u32::from(leader.is_some());
+    // SAFETY: a live, aligned stamp of its stated size.
+    unsafe { karyos_cluster_client_leader_changed(cluster, has_leader, leader.unwrap_or(0), from) }
+}
+
+/// `karyos_cluster_client_timed_out`.
+pub fn cluster_client_timed_out(cluster: u64, key: (u64, u64, u32)) -> i32 {
+    karyos_cluster_client_timed_out(cluster, key.0, key.1, key.2)
+}
+
+/// What a `cluster_client_poll` handler does besides keeping each event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnClusterEvent {
+    /// Nothing more.
+    Keep,
+    /// Polls its own client again from the handler, once, and keeps that
+    /// call's status.
+    Reenter,
+}
+
+/// A `cluster_client_poll`'s context.
+struct ClusterPolled {
+    cluster: u64,
+    on: OnClusterEvent,
+    events: Vec<ClusterEvent>,
+    reentered: Option<i32>,
+}
+
+/// Keeps each event, and reenters its client once when asked.
+unsafe extern "C" fn keep_cluster_event(
+    context: *mut core::ffi::c_void,
+    event: *const ClusterEvent,
+) {
+    // SAFETY: the library passes a live event, valid for the call.
+    let event = unsafe { *event };
+    // SAFETY: the context is the live `ClusterPolled` of
+    // `cluster_client_poll`.
+    let polled = unsafe { &mut *context.cast::<ClusterPolled>() };
+    polled.events.push(event);
+    if polled.on == OnClusterEvent::Reenter && polled.reentered.is_none() {
+        let mut delivered = 0;
+        // SAFETY: a handler that returns normally, a context it ignores
+        // (the reentered call is refused before any handler runs) and a
+        // live, aligned `u32`.
+        let status = unsafe {
+            karyos_cluster_client_poll(
+                polled.cluster,
+                Some(keep_cluster_event),
+                core::ptr::null_mut(),
+                1,
+                &mut delivered,
+            )
+        };
+        polled.reentered = Some(status);
+    }
+}
+
+/// `karyos_cluster_client_poll` of at most `limit` events: the status, the
+/// count written, the events and the reentered call's status.
+pub fn cluster_client_poll(
+    cluster: u64,
+    limit: u32,
+    on: OnClusterEvent,
+) -> (i32, u32, Vec<ClusterEvent>, Option<i32>) {
+    let mut polled = ClusterPolled {
+        cluster,
+        on,
+        events: Vec::new(),
+        reentered: None,
+    };
+    let mut delivered = 0;
+    // SAFETY: a handler that returns normally, its live context and a
+    // live, aligned `u32`.
+    let status = unsafe {
+        karyos_cluster_client_poll(
+            cluster,
+            Some(keep_cluster_event),
+            (&raw mut polled).cast(),
+            limit,
+            &mut delivered,
+        )
+    };
+    (status, delivered, polled.events, polled.reentered)
+}
+
+/// `karyos_cluster_client_generation`: the status and the generation.
+pub fn cluster_client_generation(cluster: u64) -> (i32, u64) {
+    let mut generation = 0;
+    // SAFETY: a live, aligned `u64`.
+    let status = unsafe { karyos_cluster_client_generation(cluster, &mut generation) };
+    (status, generation)
+}

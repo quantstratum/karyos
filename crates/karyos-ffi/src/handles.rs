@@ -76,6 +76,11 @@ pub(crate) enum Kind {
     OutcomeStream = 8,
     /// A connection to an Archive (F9a).
     Archive = 9,
+    /// A Cluster client (F10).
+    ClusterClient = 10,
+    /// The test kit's harness cluster (feature `test-hooks`).
+    #[cfg(feature = "test-hooks")]
+    TestCluster = 11,
 }
 
 /// A handle's parts.

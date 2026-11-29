@@ -1,0 +1,19 @@
+# A Cluster client handle closes once (karyos#698): a second close and any
+# call on the stale handle answer KARYOS_E_CLOSED.
+format 2
+id cluster.double.close
+abi 0.1
+covers "double close"
+since B0
+feature cluster
+
+call karyos_cluster_client_open
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_E_CLOSED
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_E_CLOSED delivered=0
+call karyos_cluster_client_generation cluster=$cluster
+expect KARYOS_E_CLOSED

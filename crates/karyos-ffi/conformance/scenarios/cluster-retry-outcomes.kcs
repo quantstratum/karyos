@@ -1,0 +1,57 @@
+# Every outcome of the deduplicated retry reaches the caller as an event
+# with its own status (karyos#698; owner items 35 and 37): a full window
+# (value: the advertised window), out of order (value: the expected
+# sequence), a reply too large (value: the advertised reply bytes), a
+# payload mismatch, a duplicate, a retained reply, and an expired session
+# whose outstanding requests are unknown (value: the advertised TTL).
+format 2
+id cluster.retry.outcomes
+abi 0.1
+covers "cluster client"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7 window=2 response_bytes=64 ttl_ns=5000
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=0
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=1
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 reply=6
+expect KARYOS_OK
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=1 reply=8 value=0
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="generation_changed,busy,out_of_order" statuses="KARYOS_OK,KARYOS_E_WINDOW_FULL,KARYOS_E_OUT_OF_ORDER" sequence=1 value=0
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 reply=6
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=1 kinds="busy" value=2
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 reply=4
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=1 kinds="completed" statuses="KARYOS_E_REPLY_TOO_LARGE" reply=4 value=64
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=1 reply=7
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=2
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=2 reply=3
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=3
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=3 reply=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="completed,completed,completed" statuses="KARYOS_E_PAYLOAD_MISMATCH,KARYOS_E_DUPLICATE,KARYOS_OK" reply=2
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=4
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=4 reply=5
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=2 kinds="unknown,expired" statuses="KARYOS_E_OUTCOME_UNKNOWN,KARYOS_E_SESSION_EXPIRED" value=5000
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_E_NOT_REGISTERED
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

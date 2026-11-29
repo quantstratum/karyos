@@ -6,6 +6,9 @@
 pub(crate) mod archive;
 pub(crate) mod client;
 pub(crate) mod clock;
+pub(crate) mod cluster;
+#[cfg(feature = "test-hooks")]
+pub(crate) mod cluster_harness;
 pub(crate) mod conflated;
 pub(crate) mod driver;
 pub(crate) mod outcomes;

@@ -142,6 +142,12 @@ pub enum Reply {
         /// The leader.
         leader: Option<u64>,
     },
+    /// The server cannot tell whether the request was applied (it stopped
+    /// leading after taking it, decision D5): the request becomes unknown
+    /// and is not sent again, as after a timeout. It is checked as every
+    /// answer is: its cluster identity, its session and its generation,
+    /// which it raises.
+    Unknown,
 }
 
 /// A request's outcome from the cluster's deduplication, without its
@@ -547,8 +553,18 @@ impl ClusterClient {
         let current = slot.attempt == key.attempt && !slot.unknown;
         match reply {
             Reply::Redirect { .. }
+            | Reply::Unknown
             | Reply::Outcome(Answer::WindowFull | Answer::OutOfOrder { .. })
                 if !current => {}
+            Reply::Unknown => {
+                if let Some(slot) = self.outstanding.get_mut(at) {
+                    slot.unknown = true;
+                }
+                sink(Event::Unknown {
+                    client: self.client,
+                    sequence: key.sequence,
+                });
+            }
             Reply::Redirect { leader } => {
                 self.leader = leader;
                 match leader {
@@ -641,6 +657,19 @@ impl ClusterClient {
         self.generation = generation;
         self.leader = leader;
         self.report_unknown(sink);
+    }
+
+    /// Whether the send named `key` is still the one to make: its session
+    /// is held, its request outstanding at that attempt and not unknown. A
+    /// resend instruction the caller has not acted on yet is stale once
+    /// this is false (a leader change, an expiry or a new session since).
+    #[must_use]
+    pub fn sends_now(&self, key: Key) -> bool {
+        self.session
+            .is_some_and(|session| session.epoch == key.epoch)
+            && self.outstanding.iter().any(|slot| {
+                slot.sequence == key.sequence && slot.attempt == key.attempt && !slot.unknown
+            })
     }
 
     /// The send named `key` got no answer in time: its request's outcome is

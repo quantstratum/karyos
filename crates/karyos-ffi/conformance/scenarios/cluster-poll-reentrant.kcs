@@ -1,0 +1,17 @@
+# A Cluster client's event handler that polls its own client is refused
+# with KARYOS_E_REENTRANT, and the outer poll still delivers (karyos#698).
+format 2
+id cluster.poll.reentrant
+abi 0.1
+covers "reentrant poll"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster limit=1 handler="reenter"
+expect KARYOS_OK delivered=1 reentered="KARYOS_E_REENTRANT"
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK
