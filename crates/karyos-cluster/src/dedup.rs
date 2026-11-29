@@ -322,6 +322,17 @@ pub struct Registered {
     pub config: DedupConfig,
 }
 
+impl Registered {
+    /// Session `epoch` held to `config`, as a client reads it from the
+    /// cluster's answer to its registration (the C ABI's Cluster client,
+    /// karyos#698, builds it from the fields its caller's transport
+    /// carried).
+    #[must_use]
+    pub const fn new(epoch: u64, config: DedupConfig) -> Self {
+        Self { epoch, config }
+    }
+}
+
 /// A request as the log carries it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
