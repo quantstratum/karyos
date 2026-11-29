@@ -136,9 +136,25 @@ pub(crate) struct Delivered {
 thread_local! {
     /// The harness clusters of this thread. A node holds state that is not
     /// `Send` (its Archive hold's source), so a harness lives on the thread
-    /// that opened it: its handle names nothing on another thread, which
-    /// answers `KARYOS_E_CLOSED` or `KARYOS_E_INVALID_HANDLE`.
-    static HARNESSES: Table<Harness> = Table::new(Kind::TestCluster, MAX_HARNESS_CLUSTERS);
+    /// that opened it: each thread's table starts at a base of its own
+    /// ([`thread_base`]), and a handle used on another thread answers
+    /// `KARYOS_E_CLOSED`.
+    static HARNESSES: Table<Harness> =
+        Table::with_base(Kind::TestCluster, MAX_HARNESS_CLUSTERS, thread_base());
+}
+
+/// This thread's table's base generation: the copy's, moved by a number no
+/// other thread of the process draws, so a handle of another thread's
+/// table names a slot at another generation and answers
+/// `KARYOS_E_CLOSED`, never that thread's harness (the model of two copies
+/// of the library, `handles`, between threads).
+fn thread_base() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let thread = NEXT.fetch_add(1, Ordering::Relaxed);
+    // A Weyl step (the golden ratio's 32-bit fraction, odd): consecutive
+    // threads' bases are spread over the generation space; never 0.
+    let base = crate::handles::copy_base().wrapping_add(thread.wrapping_mul(0x9e37_79b9));
+    base.max(1)
 }
 
 /// Runs `f` on this thread's table of harness clusters.

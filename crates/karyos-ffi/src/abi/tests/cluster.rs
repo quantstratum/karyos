@@ -1184,3 +1184,170 @@ fn the_harness_refuses_bad_arguments_before_any_node() {
     };
     assert_eq!(status, Status::InvalidArgument.code());
 }
+
+/// Codex review of #1308, P1: an answer of unknown outcome is checked as
+/// every answer is. A foreign cluster's marks nothing unknown; a newer
+/// generation's raises the watermark, so a later answer of the old
+/// generation is refused as stale rather than completing the request.
+#[test]
+fn an_unknown_answer_is_checked_and_raises_the_generation() {
+    let cluster = registered(4);
+    let (_, first, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &first, stamp(FOREIGN, 9), CLUSTER_REPLY_UNKNOWN, 0),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        kinds(&poll(cluster)),
+        vec![(CLUSTER_EVENT_FOREIGN_CLUSTER, Status::ForeignCluster.code())]
+    );
+    // Still outstanding and not unknown: a timeout of it reports it.
+    assert_eq!(
+        karyos_cluster_client_timed_out(cluster, first.epoch, first.sequence, first.attempt),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        kinds(&poll(cluster)),
+        vec![(CLUSTER_EVENT_UNKNOWN, Status::OutcomeUnknown.code())]
+    );
+    let (_, again, _) = retry(cluster, first.sequence);
+    // An accepted unknown answer of generation 3.
+    assert_eq!(
+        replied(cluster, &again, stamp(LIVE, 3), CLUSTER_REPLY_UNKNOWN, 0),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        kinds(&poll(cluster)),
+        vec![
+            (CLUSTER_EVENT_UNKNOWN, Status::OutcomeUnknown.code()),
+            (CLUSTER_EVENT_GENERATION_CHANGED, Status::Ok.code())
+        ]
+    );
+    assert_eq!(generation(cluster), 3);
+    let (_, last, _) = retry(cluster, first.sequence);
+    assert_eq!(
+        replied(cluster, &last, stamp(LIVE, 1), CLUSTER_REPLY_APPLIED, 0),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        kinds(&poll(cluster)),
+        vec![(
+            CLUSTER_EVENT_STALE_GENERATION,
+            Status::StaleGeneration.code()
+        )]
+    );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1308, P2: a resend queued by a redirect is dropped at
+/// the poll once a leader announcement made its request unknown, or an
+/// expiry ended its session: only the caller's retry sends it then.
+#[test]
+fn a_queued_resend_is_dropped_once_its_request_is_unknown_or_gone() {
+    let cluster = registered(4);
+    let (_, first, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &first, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        leader_changed(cluster, Some(2), stamp(LIVE, 1)),
+        Status::Ok.code()
+    );
+    let events = poll(cluster);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != CLUSTER_EVENT_RESEND),
+        "{:?}",
+        kinds(&events)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == CLUSTER_EVENT_UNKNOWN)
+    );
+    // The same after an expiry: the session is gone.
+    let (_, again, _) = retry(cluster, first.sequence);
+    let (_, second, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &again, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        replied(
+            cluster,
+            &second,
+            stamp(LIVE, 1),
+            CLUSTER_REPLY_SESSION_EXPIRED,
+            0
+        ),
+        Status::Ok.code()
+    );
+    let events = poll(cluster);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != CLUSTER_EVENT_RESEND),
+        "{:?}",
+        kinds(&events)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == CLUSTER_EVENT_EXPIRED)
+    );
+    // A resend still current is handed over.
+    assert_eq!(register(cluster, 8, 4, 1), Status::Ok.code());
+    let _ = poll(cluster);
+    let (_, third, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &third, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 2),
+        Status::Ok.code()
+    );
+    assert_eq!(poll(cluster)[0].kind, CLUSTER_EVENT_RESEND);
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1308, P2: each thread's harness table has a base of
+/// its own, so two threads' first harnesses get different handles and a
+/// handle used on the other thread answers CLOSED, never the other
+/// thread's harness.
+#[cfg(feature = "test-hooks")]
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "real nodes on the disk, which Miri's isolation refuses"
+)]
+fn a_harness_handle_names_nothing_on_another_thread() {
+    use super::super::test_hooks::{
+        karyos_test_cluster_close, karyos_test_cluster_leader, karyos_test_cluster_open,
+    };
+    fn open_harness() -> u64 {
+        let (config, mut harness) = (bounds(4), 0);
+        // SAFETY: live, aligned pointers; 32 identity bytes each.
+        let status = unsafe {
+            karyos_test_cluster_open(&config, LIVE.as_ptr(), STANDBY.as_ptr(), &mut harness)
+        };
+        assert_eq!(status, Status::Ok.code());
+        harness
+    }
+    fn leader_status(harness: u64) -> i32 {
+        let (mut has, mut leader, mut from) = (0u32, 0u64, stamp([0; 32], 0));
+        // SAFETY: live, aligned out-parameters.
+        unsafe { karyos_test_cluster_leader(harness, &mut has, &mut leader, &mut from) }
+    }
+    let ours = open_harness();
+    let (theirs, ours_there) = std::thread::spawn(move || {
+        let theirs = open_harness();
+        let ours_there = leader_status(ours);
+        assert_eq!(karyos_test_cluster_close(theirs), Status::Ok.code());
+        (theirs, ours_there)
+    })
+    .join()
+    .unwrap();
+    assert_ne!(ours, theirs);
+    assert_eq!(ours_there, Status::Closed.code());
+    assert_eq!(leader_status(ours), Status::Ok.code());
+    assert_eq!(karyos_test_cluster_close(ours), Status::Ok.code());
+}

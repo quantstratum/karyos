@@ -579,9 +579,9 @@ pub(crate) fn replied(
     value: u64,
 ) -> Result<(), Status> {
     let reply = match reply {
-        // An answer of unknown outcome is what a timeout is: the request
-        // becomes unknown and is not sent again (item 44).
-        ReplyKind::Unknown => return timed_out(cluster, key),
+        // An answer of unknown outcome makes the request unknown and never
+        // sends it again (item 44), checked and stamped as every answer is.
+        ReplyKind::Unknown => Reply::Unknown,
         ReplyKind::Applied => Reply::Outcome(Answer::Applied),
         ReplyKind::Retained => Reply::Outcome(Answer::Retained),
         ReplyKind::Duplicate => Reply::Outcome(Answer::Duplicate),
@@ -669,6 +669,20 @@ pub(crate) fn poll(
             let Some(event) = entry.events.pop_front() else {
                 break;
             };
+            // A resend instruction is revalidated when it is handed over: a
+            // leader change, an expiry or a new session since it was
+            // queued made its request unknown or gone, and only the
+            // caller's retry sends it then (item 44). It is dropped.
+            if event.kind == Kind::Resend {
+                let key = Key {
+                    epoch: event.epoch,
+                    sequence: event.sequence,
+                    attempt: event.attempt,
+                };
+                if !entry.client.sends_now(key) {
+                    continue;
+                }
+            }
             #[cfg(test)]
             if PANIC_IN_POLL.with(core::cell::Cell::get) {
                 std::panic::resume_unwind(Box::new("a panic in the cluster poll"));

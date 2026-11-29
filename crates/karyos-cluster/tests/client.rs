@@ -712,3 +712,46 @@ fn a_same_generation_answer_keeps_the_identity_requests_name() {
         "still the standby it registered with"
     );
 }
+
+/// Codex review of #1308, P1: a server's unknown answer is checked as any
+/// answer is: a foreign cluster's changes nothing, a newer generation's
+/// raises the watermark and makes the request unknown, never resent.
+#[test]
+fn an_unknown_answer_is_checked_stamped_and_never_resent() {
+    let (_, _, mut client) = registered(4);
+    let first = client.submit().unwrap();
+    let seen = events(|sink| {
+        client.replied(
+            first.key,
+            Stamp {
+                cluster: REBUILD,
+                generation: 9,
+            },
+            Reply::Unknown,
+            sink,
+        );
+    });
+    assert_eq!(seen, vec![Event::ForeignCluster { received: REBUILD }]);
+    assert!(client.sends_now(first.key));
+    let seen = events(|sink| client.replied(first.key, live(3), Reply::Unknown, sink));
+    assert_eq!(
+        seen,
+        vec![Event::Unknown {
+            client: 9,
+            sequence: 0
+        }]
+    );
+    assert_eq!(client.generation(), 3);
+    assert!(!client.sends_now(first.key));
+    let again = client.retry(0).unwrap();
+    assert!(client.sends_now(again.key));
+    let seen =
+        events(|sink| client.replied(again.key, live(1), Reply::Outcome(Answer::Applied), sink));
+    assert_eq!(
+        seen,
+        vec![Event::StaleGeneration {
+            generation: 1,
+            highest: 3
+        }]
+    );
+}
