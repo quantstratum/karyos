@@ -12,19 +12,19 @@
 # lists two; publication.timed.offer covers typed status codes).
 
 abi version: abi.version op.library.version
-typed status codes: abi.version.null status.text handle.wrong.kind publication.typed.statuses publication.timed.offer stream.schedule.refused subscription.options.typed.statuses offer.options.typed.statuses conflated.typed.statuses archive.typed.statuses publication.concurrent outcomes.typed.statuses conflated.client.view op.publication.concurrent op.outcomes publication.roles.typed.statuses subscription.as.typed.statuses publication.admission.typed.statuses
+typed status codes: abi.version.null status.text handle.wrong.kind publication.typed.statuses publication.timed.offer stream.schedule.refused subscription.options.typed.statuses offer.options.typed.statuses conflated.typed.statuses archive.typed.statuses publication.concurrent outcomes.typed.statuses conflated.client.view op.publication.concurrent op.outcomes publication.roles.typed.statuses subscription.as.typed.statuses publication.admission.typed.statuses cluster.typed.statuses
 use after close: handle.use.after.close publication.use.after.close claim.use.after.close op.use.after.close op.parent.close
-double close: handle.double.close claim.double.commit op.double.close op.conflated
+double close: handle.double.close claim.double.commit op.double.close op.conflated cluster.double.close
 older protocol version refused at admission: op.connect.refused op.connect.other.version
-reentrant poll: subscription.poll.reentrant
-bounded poll stops on callback failure: subscription.poll.bounded
+reentrant poll: subscription.poll.reentrant cluster.poll.reentrant
+bounded poll stops on callback failure: subscription.poll.bounded cluster.poll.bounded
 kept fragment pointer never refers to a shared mapping: outside only a runner that sees the library's mappings can check it, and a portable one cannot; src/abi/tests.rs a_subscription_delivers_each_message_from_its_private_copy covers it
 panic poisons the handle and does not unwind: op.panic.poisons
 older minor ABI client against a newer library: pending issue 700 the ABI manifest test needs the first released header and its struct manifest, which 0.1.0-alpha.2 did not publish
 # Not a §13 row of its own: the size rule of SPEC.md §10.2 that both halves
 # of minor compatibility rest on. karyos_accepted's sizes need an
 # accepted offer: a subscriber, on a stream without allow_unconnected.
-struct sizes of another minor version: struct.size.driver.options struct.size.stream.options struct.size.client.options struct.size.detail struct.reserved.driver.options struct.size.subscription.options struct.size.offer.options struct.size.readiness
+struct sizes of another minor version: struct.size.driver.options struct.size.stream.options struct.size.client.options struct.size.detail struct.reserved.driver.options struct.size.subscription.options struct.size.offer.options struct.size.readiness struct.size.cluster
 # Not §13 rows of their own: the claim semantics every binding shares
 # (BIND-S3 in quantstratum-docs: reviews/2026-10-20-product-open-questions.md)
 # and the clocks of scheduled offers (F7a-3).
@@ -43,3 +43,8 @@ driver readiness: driver.readiness.invoker driver.readiness.threaded
 embedded network: op.embedded.network
 # Not a §13 row: the stream cap over the C ABI (karyos#818).
 stream cap: op.stream.cap
+# Not a §13 row of its own: the Cluster client of SPEC.md §9 over the C ABI
+# (karyos#698), behind the feature `cluster`: the typed outcomes of the
+# deduplicated retry, an unknown outcome never sent again on its own, and
+# leader and generation changes followed and reported.
+cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation

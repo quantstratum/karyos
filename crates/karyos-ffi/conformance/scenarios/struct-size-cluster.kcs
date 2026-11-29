@@ -1,0 +1,27 @@
+# The Cluster client's sized structs (karyos#698; owner item 48): options
+# and bounds below their first size (96 and 24 bytes) are refused before
+# anything opens or changes; a newer caller's larger options open; a send
+# below its first size (80) is refused before the client takes a sequence,
+# and a newer caller's larger send is written by its prefix, its tail
+# intact.
+format 2
+id struct.size.cluster
+abi 0.1
+covers "struct sizes of another minor version"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1 size=95
+expect KARYOS_E_INVALID_ARGUMENT
+call karyos_cluster_client_open leader=1 size=128
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7 size=23
+expect KARYOS_E_INVALID_ARGUMENT
+call karyos_cluster_client_registered cluster=$cluster epoch=7 size=40
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster size=79
+expect KARYOS_E_INVALID_ARGUMENT tail="intact"
+call karyos_cluster_client_submit cluster=$cluster size=96
+expect KARYOS_OK sequence=0 tail="intact"
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

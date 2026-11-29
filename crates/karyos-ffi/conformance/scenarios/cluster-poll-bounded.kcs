@@ -1,0 +1,28 @@
+# A Cluster client's poll is bounded by its limit (karyos#698; ADR-0067):
+# a caller that stops after a failed handler polls with a limit of 1, and
+# the events after it stay queued for the next poll.
+format 2
+id cluster.poll.bounded
+abi 0.1
+covers "bounded poll stops on callback failure"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=0
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK sequence=1
+call karyos_cluster_client_leader_changed cluster=$cluster leader=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster limit=1
+expect KARYOS_OK delivered=1 kinds="generation_changed"
+call karyos_cluster_client_poll cluster=$cluster limit=1
+expect KARYOS_OK delivered=1 kinds="unknown" sequence=0
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=2 kinds="unknown,leader_changed"
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

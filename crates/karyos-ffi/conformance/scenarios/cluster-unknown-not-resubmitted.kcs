@@ -1,0 +1,33 @@
+# An unknown outcome is reported as unknown and never sent again on its own
+# (karyos#698; owner item 44): after a leader change, a late redirect of
+# its old attempt and a timeout report nothing and resend nothing; only
+# the caller's retry sends it, the same request under a new attempt.
+format 2
+id cluster.unknown.not.resubmitted
+abi 0.1
+covers "cluster client"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK to=1 sequence=0 attempt=0
+call karyos_cluster_client_leader_changed cluster=$cluster leader=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="generation_changed,unknown,leader_changed" statuses="KARYOS_OK,KARYOS_E_OUTCOME_UNKNOWN,KARYOS_OK" to=2
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply=9 value=3
+expect KARYOS_OK
+call karyos_cluster_client_timed_out cluster=$cluster epoch=7 sequence=0 attempt=0
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=0 kinds="" statuses=""
+call karyos_cluster_client_retry cluster=$cluster sequence=0
+expect KARYOS_OK to=2 epoch=7 sequence=0 attempt=1 lowest_unanswered=0
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=0
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

@@ -1,0 +1,42 @@
+# The Cluster client's typed refusals (karyos#698): options checked before
+# anything opens, no session, the advertised window held to with the window
+# in the detail, a sequence never sent, a zero bound, a stale generation, an
+# older session and a foreign cluster refused at registration, and a handle
+# of another kind.
+format 2
+id cluster.typed.statuses
+abi 0.1
+covers "typed status codes"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1 reserved=1
+expect KARYOS_E_INVALID_ARGUMENT
+call karyos_cluster_client_open leader=1
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_E_NOT_REGISTERED tail="intact" code=0 value=0
+call karyos_cluster_client_registered cluster=$cluster epoch=7 window=0
+expect KARYOS_E_INVALID_ARGUMENT
+call karyos_cluster_client_registered cluster=$cluster epoch=7 window=1 generation=2
+expect KARYOS_OK
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK to=1 epoch=7 sequence=0 attempt=0 lowest_unanswered=0 tail="intact"
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_E_WINDOW_FULL code=0 value=1 tail="intact"
+call karyos_cluster_client_retry cluster=$cluster sequence=5
+expect KARYOS_E_NOT_OUTSTANDING code=0 value=5 tail="intact"
+call karyos_cluster_client_registered cluster=$cluster epoch=8 generation=1
+expect KARYOS_E_STALE_GENERATION
+call karyos_cluster_client_registered cluster=$cluster epoch=6 generation=2
+expect KARYOS_E_STALE_SESSION
+call karyos_cluster_client_registered cluster=$cluster epoch=9 identity=51 generation=9
+expect KARYOS_E_FOREIGN_CLUSTER
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="generation_changed,stale_generation,foreign_cluster" statuses="KARYOS_OK,KARYOS_E_STALE_GENERATION,KARYOS_E_FOREIGN_CLUSTER"
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 reply=99
+expect KARYOS_E_INVALID_ARGUMENT
+call karyos_cluster_client_close cluster=0
+expect KARYOS_E_INVALID_HANDLE
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

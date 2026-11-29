@@ -182,9 +182,10 @@ fn test_port() -> u16 {
 const STEPS: [&str; 6] = ["B0", "B1", "B2", "B3", "B4", "B5"];
 
 /// The features a format 2 scenario may need (FORMAT.md, Features).
-const FEATURES: [&str; 13] = [
+const FEATURES: [&str; 14] = [
     "archive-replay",
     "claim-retry",
+    "cluster",
     "concurrent-publication",
     "conflation",
     "embedded-driver",
@@ -1775,6 +1776,288 @@ fn call(step: &Step, at: &str) -> Returned {
             status: Some(abi::client_close(handle_argument(step, "client", at))),
             results: BTreeMap::new(),
         },
+        name if name.starts_with("karyos_cluster_client_") => cluster_call(step, at),
+        other => panic!("{at}: this runner does not know `{other}`"),
+    }
+}
+
+/// A 32-byte cluster identity of one repeated byte, the scenario's value.
+fn identity(arguments: &Arguments<'_>, name: &str, default: u8) -> [u8; 32] {
+    [arguments.narrow(name, default); 32]
+}
+
+/// The stamp of a scenario's `identity` (default 17) and `generation`
+/// (default 1).
+fn stamp_argument(arguments: &Arguments<'_>) -> abi::ClusterStamp {
+    abi::ClusterStamp {
+        size: u32::try_from(size_of::<abi::ClusterStamp>()).unwrap(),
+        reserved: 0,
+        generation: arguments.narrow("generation", 1),
+        cluster: identity(arguments, "identity", 17),
+    }
+}
+
+/// The name of a `KARYOS_CLUSTER_EVENT_*` kind, in lower case, as a
+/// scenario checks it.
+fn cluster_event_name(kind: u32) -> &'static str {
+    match kind {
+        1 => "completed",
+        2 => "resend",
+        3 => "unknown",
+        4 => "expired",
+        5 => "stale_generation",
+        6 => "foreign_cluster",
+        7 => "busy",
+        8 => "out_of_order",
+        9 => "no_leader",
+        10 => "generation_changed",
+        11 => "leader_changed",
+        other => panic!("event kind {other} is not in the header"),
+    }
+}
+
+/// What a submit or a retry returned: its status, the send's fields when
+/// written, the detail's when written, and whether the send's tail is
+/// intact.
+fn with_cluster_send(sent: &abi::ClusterSent) -> Returned {
+    let (status, send, detail) = sent;
+    let mut results = BTreeMap::from([("tail".to_owned(), tail(send.tail_intact()))]);
+    if let Some((attempt, to, epoch, sequence, lowest)) = abi::cluster_send_fields(send) {
+        for (name, value) in [
+            ("attempt", u64::from(attempt)),
+            ("to", to),
+            ("epoch", epoch),
+            ("sequence", sequence),
+            ("lowest_unanswered", lowest),
+        ] {
+            results.insert(name.to_owned(), Value::Integer(i128::from(value)));
+        }
+    }
+    if let Some((code, value)) = abi::detail_fields(detail) {
+        results.insert("code".to_owned(), Value::Integer(i128::from(code)));
+        results.insert("value".to_owned(), Value::Integer(i128::from(value)));
+    }
+    Returned {
+        status: Some(*status),
+        results,
+    }
+}
+
+/// Calls one of the Cluster client's functions (feature `cluster`,
+/// karyos#698; FORMAT.md, Calls).
+fn cluster_call(step: &Step, at: &str) -> Returned {
+    let status_only = |status: i32| Returned {
+        status: Some(status),
+        results: BTreeMap::new(),
+    };
+    match step.function.as_str() {
+        "karyos_cluster_client_open" => {
+            let arguments = Arguments::new(
+                step,
+                &[
+                    "client_id",
+                    "leader",
+                    "primary",
+                    "standby",
+                    "size",
+                    "reserved",
+                ],
+                at,
+            );
+            let mut options = abi::cluster_client_options();
+            options.client_id = arguments.narrow("client_id", 9);
+            if let Some(leader) = arguments.integer("leader") {
+                options.has_leader = 1;
+                options.leader = u64::try_from(leader).unwrap();
+            }
+            options.primary = identity(&arguments, "primary", 17);
+            if arguments.integer("standby").is_some() {
+                options.has_standby = 1;
+                options.standby = identity(&arguments, "standby", 0);
+            }
+            options.reserved = arguments.narrow("reserved", 0);
+            let size = size_argument::<abi::ClusterClientOptions>(&arguments, "size");
+            let (status, cluster) = abi::cluster_client_open_sized(&options, size);
+            if status == 0 {
+                with_handle(status, "cluster", cluster)
+            } else {
+                status_only(status)
+            }
+        }
+        "karyos_cluster_client_close" => status_only(abi::cluster_client_close(handle_argument(
+            step, "cluster", at,
+        ))),
+        "karyos_cluster_client_registered" => {
+            let arguments = Arguments::new(
+                step,
+                &[
+                    "cluster",
+                    "epoch",
+                    "sessions",
+                    "window",
+                    "response_bytes",
+                    "ttl_ns",
+                    "size",
+                    "identity",
+                    "generation",
+                ],
+                at,
+            );
+            let bounds = abi::ClusterBounds {
+                size: 0,
+                sessions: arguments.narrow("sessions", 4),
+                window: arguments.narrow("window", 4),
+                response_bytes: arguments.narrow("response_bytes", 64),
+                ttl_ns: arguments.narrow("ttl_ns", 1_000_000),
+            };
+            let size = size_argument::<abi::ClusterBounds>(&arguments, "size");
+            status_only(abi::cluster_client_registered_sized(
+                arguments.handle("cluster"),
+                arguments.narrow("epoch", 1),
+                &bounds,
+                size,
+                &stamp_argument(&arguments),
+            ))
+        }
+        "karyos_cluster_client_submit" => {
+            let arguments = Arguments::new(step, &["cluster", "size"], at);
+            let size = size_argument::<abi::ClusterSend>(&arguments, "size");
+            with_cluster_send(&abi::cluster_client_submit_sized(
+                arguments.handle("cluster"),
+                size,
+            ))
+        }
+        "karyos_cluster_client_retry" => {
+            let arguments = Arguments::new(step, &["cluster", "sequence"], at);
+            with_cluster_send(&abi::cluster_client_retry(
+                arguments.handle("cluster"),
+                arguments.narrow("sequence", 0),
+            ))
+        }
+        "karyos_cluster_client_replied" => {
+            let arguments = Arguments::new(
+                step,
+                &[
+                    "cluster",
+                    "epoch",
+                    "sequence",
+                    "attempt",
+                    "identity",
+                    "generation",
+                    "reply",
+                    "value",
+                ],
+                at,
+            );
+            let key = (
+                arguments.narrow("epoch", 1),
+                arguments.narrow("sequence", 0),
+                arguments.narrow("attempt", 0),
+            );
+            status_only(abi::cluster_client_replied(
+                arguments.handle("cluster"),
+                key,
+                &stamp_argument(&arguments),
+                arguments.narrow("reply", 0),
+                arguments.narrow("value", 0),
+            ))
+        }
+        "karyos_cluster_client_leader_changed" => {
+            let arguments =
+                Arguments::new(step, &["cluster", "leader", "identity", "generation"], at);
+            let leader = arguments
+                .integer("leader")
+                .map(|leader| u64::try_from(leader).unwrap());
+            status_only(abi::cluster_client_leader_changed(
+                arguments.handle("cluster"),
+                leader,
+                &stamp_argument(&arguments),
+            ))
+        }
+        "karyos_cluster_client_timed_out" => {
+            let arguments = Arguments::new(step, &["cluster", "epoch", "sequence", "attempt"], at);
+            let key = (
+                arguments.narrow("epoch", 1),
+                arguments.narrow("sequence", 0),
+                arguments.narrow("attempt", 0),
+            );
+            status_only(abi::cluster_client_timed_out(
+                arguments.handle("cluster"),
+                key,
+            ))
+        }
+        "karyos_cluster_client_poll" => {
+            let arguments = Arguments::new(step, &["cluster", "limit", "handler"], at);
+            let on = match arguments.text("handler").as_deref() {
+                None | Some("keep") => abi::OnClusterEvent::Keep,
+                Some("reenter") => abi::OnClusterEvent::Reenter,
+                Some(other) => panic!("{at}: `handler` is \"keep\" or \"reenter\", not {other:?}"),
+            };
+            let (status, delivered, events, reentered) = abi::cluster_client_poll(
+                arguments.handle("cluster"),
+                arguments.narrow("limit", 16),
+                on,
+            );
+            assert_eq!(
+                usize::try_from(delivered).unwrap(),
+                events.len(),
+                "{at}: the count is the handler's calls"
+            );
+            let names = statuses();
+            let status_name = |code: i32| {
+                names
+                    .iter()
+                    .find_map(|(name, value)| (*value == code).then(|| name.clone()))
+                    .unwrap_or_else(|| panic!("{at}: status {code} is not in the header"))
+            };
+            let mut returned = with_count(status, "delivered", delivered);
+            let kinds: Vec<&str> = events
+                .iter()
+                .map(|event| cluster_event_name(event.kind))
+                .collect();
+            let statuses: Vec<String> = events
+                .iter()
+                .map(|event| status_name(event.status))
+                .collect();
+            returned
+                .results
+                .insert("kinds".to_owned(), Value::Text(kinds.join(",")));
+            returned
+                .results
+                .insert("statuses".to_owned(), Value::Text(statuses.join(",")));
+            if let Some(last) = events.last() {
+                for (name, value) in [
+                    ("sequence", last.sequence),
+                    ("value", last.value),
+                    ("generation", last.generation),
+                    ("to", last.to),
+                    ("attempt", u64::from(last.attempt)),
+                    ("reply", u64::from(last.reply)),
+                ] {
+                    returned
+                        .results
+                        .insert(name.to_owned(), Value::Integer(i128::from(value)));
+                }
+            }
+            if let Some(code) = reentered {
+                returned
+                    .results
+                    .insert("reentered".to_owned(), Value::Text(status_name(code)));
+            }
+            returned
+        }
+        "karyos_cluster_client_generation" => {
+            let (status, generation) =
+                abi::cluster_client_generation(handle_argument(step, "cluster", at));
+            let mut returned = status_only(status);
+            if status == 0 {
+                returned.results.insert(
+                    "generation".to_owned(),
+                    Value::Integer(i128::from(generation)),
+                );
+            }
+            returned
+        }
         other => panic!("{at}: this runner does not know `{other}`"),
     }
 }
@@ -2328,6 +2611,48 @@ fn every_scenario_passes_at_the_library_abi_version() {
     }
 }
 
+/// The Cluster scenarios are behind their own feature (karyos#698): a
+/// runner whose binding has no Cluster client declares `cluster` absent,
+/// every scenario that needs it is reported `unsupported cluster`, and no
+/// other scenario calls a Cluster function, so the rest of the suite runs
+/// and passes as it does without them.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn the_suite_passes_where_the_cluster_feature_is_absent() {
+    let statuses = statuses();
+    let (_, [major, minor, _]) = abi::abi_version_with([false; 3]);
+    let library = (major.unwrap(), minor.unwrap());
+    let mut runner = Runner::reference();
+    runner.offered.remove("cluster");
+    runner.absent.insert("cluster");
+    let mut clustered = 0;
+    for scenario in scenarios() {
+        let calls_cluster = scenario
+            .steps
+            .iter()
+            .any(|step| step.function.starts_with("karyos_cluster_"));
+        if scenario.features.contains("cluster") {
+            clustered += 1;
+            assert_eq!(
+                run(&scenario, &statuses, library, &runner),
+                Outcome::Unsupported("cluster".to_owned()),
+                "{}",
+                scenario.id
+            );
+        } else {
+            assert!(
+                !calls_cluster,
+                "{}: calls the Cluster client without `feature cluster`",
+                scenario.id
+            );
+        }
+    }
+    assert!(clustered >= 5, "the Cluster scenarios: {clustered}");
+}
+
 #[test]
 #[cfg_attr(
     miri,
@@ -2731,6 +3056,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
         &[
             "archive-replay",
             "claim-retry",
+            "cluster",
             "concurrent-publication",
             "conflation",
             "embedded-network",
@@ -2745,8 +3071,8 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
     );
     assert_eq!(
         b1.declaration(),
-        "step B1 offers embedded-driver absent archive-replay claim-retry concurrent-publication \
-         conflation embedded-network fault-hook guarded-publication image-wait incompatible-driver \
+        "step B1 offers embedded-driver absent archive-replay claim-retry cluster \
+         concurrent-publication conflation embedded-network fault-hook guarded-publication image-wait incompatible-driver \
          remote-driver stream-cap tai-clock"
     );
     assert_eq!(

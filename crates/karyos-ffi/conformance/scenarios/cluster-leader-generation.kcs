@@ -1,0 +1,41 @@
+# Leader and generation changes are followed behind the handle and reported
+# (karyos#698): a redirect resends the same request to the leader it names;
+# a promoted standby's announcement raises the generation, and an answer of
+# the old generation is then refused as stale.
+format 2
+id cluster.leader.generation
+abi 0.1
+covers "cluster client"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1 standby=34
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7
+expect KARYOS_OK
+call karyos_cluster_client_generation cluster=$cluster
+expect KARYOS_OK generation=1
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK to=1 sequence=0 attempt=0
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply=9 value=3
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="generation_changed,resend,leader_changed" to=3
+call karyos_cluster_client_leader_changed cluster=$cluster leader=4 identity=34 generation=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="unknown,generation_changed,leader_changed" to=4 generation=2
+call karyos_cluster_client_generation cluster=$cluster
+expect KARYOS_OK generation=2
+call karyos_cluster_client_retry cluster=$cluster sequence=0
+expect KARYOS_OK to=4 sequence=0 attempt=2
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 attempt=2 reply=1 generation=1
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=1 kinds="stale_generation" generation=1 value=2
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 attempt=2 reply=1 identity=34 generation=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=1 kinds="completed" statuses="KARYOS_OK" reply=1 sequence=0
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK

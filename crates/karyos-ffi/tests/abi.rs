@@ -13,15 +13,15 @@ mod support {
 
 use support::abi;
 
-/// 0.1.8: `KARYOS_PROTOCOL_VERSION` 6 (karyos#738, the close at an
+/// 0.1.9: the Cluster client (karyos#698) on 0.1.8's `KARYOS_PROTOCOL_VERSION` 6 (karyos#738, the close at an
 /// epoch) on 0.1.7's `KARYOS_PROTOCOL_VERSION` 5 (karyos#844, ADR-0100's image
 /// attach) on 0.1.6's `KARYOS_PROTOCOL_VERSION` 4 (karyos#740, the rate
 /// change command), 0.1.5's driver options' stream cap (karyos#818), 0.1.4's embedded
 /// network (karyos#735), 0.1.3's readiness calls (karyos#794) and 0.1.2's
 /// roles calls (karyos#637).
 #[test]
-fn the_abi_version_is_0_1_8() {
-    assert_eq!(abi::abi_version(), (0, [0, 1, 8]));
+fn the_abi_version_is_0_1_9() {
+    assert_eq!(abi::abi_version(), (0, [0, 1, 9]));
 }
 
 #[test]
@@ -80,4 +80,65 @@ fn the_replay_wrappers_pass_their_pointers() {
     let (status, kept) = abi::archive_recordings(0, 0, 4);
     assert_eq!(status, INVALID_HANDLE);
     assert!(kept.is_empty());
+}
+
+/// The Cluster client wrappers of the conformance runner's `cluster` calls
+/// (tests/support/abi.rs, karyos#698) under Miri: each passes its pointers,
+/// the options of another minor's size, the send and detail sized
+/// structs, and the event handler with its context, reentered once.
+#[test]
+fn the_cluster_wrappers_pass_their_pointers() {
+    const OK: i32 = 0;
+    let mut options = abi::cluster_client_options();
+    assert_eq!(
+        (options.size, options.has_leader, options.reserved),
+        (96, 0, 0)
+    );
+    options.has_leader = 1;
+    options.leader = 1;
+    options.primary = [17; 32];
+    assert_eq!(abi::cluster_client_open_sized(&options, 95).0, 100);
+    let (status, cluster) = abi::cluster_client_open_sized(&options, 128);
+    assert_eq!(status, OK);
+    let stamp = abi::ClusterStamp {
+        size: 48,
+        reserved: 0,
+        generation: 1,
+        cluster: [17; 32],
+    };
+    let bounds = abi::ClusterBounds {
+        size: 0,
+        sessions: 4,
+        window: 2,
+        response_bytes: 64,
+        ttl_ns: 1_000,
+    };
+    assert_eq!(
+        abi::cluster_client_registered_sized(cluster, 7, &bounds, 40, &stamp),
+        OK
+    );
+    let (status, send, detail) = abi::cluster_client_submit_sized(cluster, 96);
+    assert_eq!(status, OK);
+    assert_eq!(abi::cluster_send_fields(&send), Some((0, 1, 7, 0, 0)));
+    assert!(send.tail_intact());
+    assert_eq!(abi::detail_fields(&detail), None, "no detail on success");
+    let (status, _, detail) = abi::cluster_client_retry(cluster, 9);
+    assert_eq!(status, 113, "KARYOS_E_NOT_OUTSTANDING");
+    assert_eq!(abi::detail_fields(&detail), Some((0, 9)));
+    assert_eq!(abi::cluster_client_timed_out(cluster, (7, 0, 0)), OK);
+    assert_eq!(
+        abi::cluster_client_leader_changed(cluster, Some(2), &stamp),
+        OK
+    );
+    assert_eq!(
+        abi::cluster_client_replied(cluster, (7, 0, 0), &stamp, 9, 3),
+        OK
+    );
+    let (status, delivered, events, reentered) =
+        abi::cluster_client_poll(cluster, 1, abi::OnClusterEvent::Reenter);
+    assert_eq!((status, delivered, events.len()), (OK, 1, 1));
+    assert_eq!(reentered, Some(108), "KARYOS_E_REENTRANT");
+    assert_eq!(abi::cluster_client_generation(cluster), (OK, 1));
+    assert_eq!(abi::cluster_client_close(cluster), OK);
+    assert_eq!(abi::cluster_client_close(cluster), 200, "KARYOS_E_CLOSED");
 }
