@@ -371,6 +371,29 @@ fn longer(longest: &Cell<(u64, u64)>, nanos: u64, stamp: u64) {
     }
 }
 
+/// The starts of a server loop's passes, for [`Stalls::loop_gap`]: the
+/// longest gap between two starts, with the stamp taken when it ended.
+#[derive(Debug, Default)]
+struct Passes {
+    /// The start of the last pass: none before the first, which has no gap.
+    last: Option<Instant>,
+    /// The longest gap so far, `(nanoseconds, stamp)`.
+    longest: (u64, u64),
+}
+
+impl Passes {
+    /// A pass starts at `started`; `stamp` is read only for a new longest.
+    fn pass(&mut self, started: Instant, stamp: impl FnOnce() -> u64) {
+        if let Some(previous) = self.last.replace(started) {
+            let gap =
+                u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
+            if gap > self.longest.0 {
+                self.longest = (gap, stamp());
+            }
+        }
+    }
+}
+
 /// The server's log disk: [`StdDisk`], with the longest sync it made kept
 /// for [`Stalls::sync`]. Timing a sync costs two clock reads beside the
 /// sync itself.
@@ -1456,18 +1479,9 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let mut number = 0u32;
     let mut ticked: Option<u64> = None;
     let mut stop_at: Option<u64> = None;
-    let loop_gap = Cell::new((0, 0));
-    // The start of the last pass: none before the first, which has no gap.
-    let mut pass: Option<Instant> = None;
+    let mut passes = Passes::default();
     loop {
-        let started = Instant::now();
-        if let Some(previous) = pass.replace(started) {
-            let gap =
-                u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
-            if gap > loop_gap.get().0 {
-                longer(&loop_gap, gap, record::now());
-            }
-        }
+        passes.pass(Instant::now(), record::now);
         let now = ticks_since(start);
         serving.now = now;
         if stop_at.is_some_and(|at| now >= at.saturating_add(config.case.quiet)) {
@@ -1617,7 +1631,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         items: serving.items,
         state,
         stalls: Stalls {
-            loop_gap: loop_gap.get(),
+            loop_gap: passes.longest,
             sync: synced.get(),
         },
     })
@@ -1643,6 +1657,23 @@ pub fn drop_decoder<C: Wire>(decoder: C::Decoder) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first pass of a server loop records no gap: only the time
+    /// between the starts of two passes counts, and the longest wins
+    /// (PR #1311 review).
+    #[test]
+    fn the_first_loop_pass_has_no_gap_and_the_longest_gap_wins() {
+        let start = Instant::now();
+        let mut passes = Passes::default();
+        passes.pass(start, || 1);
+        assert_eq!(passes.longest, (0, 0));
+        passes.pass(start + Duration::from_millis(5), || 2);
+        assert_eq!(passes.longest, (5_000_000, 2));
+        passes.pass(start + Duration::from_millis(6), || 3);
+        assert_eq!(passes.longest, (5_000_000, 2));
+        passes.pass(start + Duration::from_millis(16), || 4);
+        assert_eq!(passes.longest, (10_000_000, 4));
+    }
 
     /// The reply pool hands out a prefilled buffer that fits and takes it
     /// back, so answering within the bounds grows nothing (C5 v3).

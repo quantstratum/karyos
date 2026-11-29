@@ -658,9 +658,8 @@ mod w1 {
                     pools.push(line.to_owned());
                 } else if line.starts_with("state ") {
                     states.push(state_of(line));
-                } else if line.starts_with("stalls ") {
-                    // A malformed line still leaves the diagnosis, saying so.
-                    stalls.push((process, Stalls::parse(line).map(|(_, stalled)| stalled)));
+                } else if let Some(stalled) = stalls_of(line) {
+                    stalls.push((process, stalled));
                 } else if let Some(client) = line.strip_prefix("client ") {
                     let (_, done) = client.split_once(' ').unwrap();
                     if done != "1" {
@@ -728,6 +727,14 @@ mod w1 {
             states,
             waiting,
         })
+    }
+
+    /// A node's `stalls` line, when `line` is one: `Some(None)` for a
+    /// malformed one, so it still leaves the diagnosis, saying so, and never
+    /// reaches the record decoder (PR #1311 review).
+    pub(super) fn stalls_of(line: &str) -> Option<Option<Stalls>> {
+        line.starts_with("stalls ")
+            .then(|| Stalls::parse(line).map(|(_, stalled)| stalled))
     }
 
     /// [`Ran::diagnosis`]: for each server (the first `servers`
@@ -1528,6 +1535,10 @@ fn a_stall_diagnosis_names_each_servers_longest_loop_gap_and_disk_sync() {
     let line = stalled.line(1);
     assert_eq!(Stalls::parse(&line), Some((1, stalled)), "{line}");
     assert_eq!(Stalls::parse("stalls 1 2 3"), None);
+    // A malformed line is still a stalls line, never a record to decode.
+    assert_eq!(w1::stalls_of("stalls 1 2 3"), Some(None));
+    assert_eq!(w1::stalls_of(&line), Some(Some(stalled)));
+    assert_eq!(w1::stalls_of("state 1 - 0 0 0 1"), None);
     let leading = (
         1_000_000_000,
         Item::Observation(Observation::Leading { node: 0, term: 1 }),
