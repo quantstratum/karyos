@@ -38,7 +38,15 @@
 //!   ended, on the reference clock;
 //! - **I7** every latch leaves the local word closed;
 //! - **I8** no grant raises the deadline over an expiry the follower has
-//!   not recorded (a loss is never overwritten unreported).
+//!   not recorded (a loss is never overwritten unreported);
+//! - **I9** every local open is the open of a reopen the table applied at
+//!   that fence, at or above every close the follower applied (fence
+//!   provenance, judged apart from I1's epoch predicates).
+//!
+//! I6 binds every sender, acknowledged or not: the backend re-checks the
+//! driver's cutoff at the handoff. The driver's cutoff and latch run
+//! without the agent (an "agent lost" step stops delivery, proposals and
+//! installs, never the cutoff).
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
@@ -63,6 +71,22 @@ const INSTALLS: u8 = 2;
 const DRIVER_LOSS: u32 = 7;
 /// The top bit marks a recovery token (design §3).
 const TOKEN_BIT: u64 = 1 << 63;
+/// This driver's agent: its Cluster session epoch and its requester.
+const EPOCH: u64 = 5;
+const REQUESTER: u64 = 9;
+/// Another driver's agent, recovering the same guard.
+const OTHER_EPOCH: u64 = 6;
+const OTHER_REQUESTER: u64 = 10;
+
+/// A recovery token (design §3): the agent's session epoch and its loss
+/// sequence; with [`Flaw::CounterTokens`], the sequence alone.
+fn token(epoch: u64, seq: u64, flaw: Flaw) -> u64 {
+    if flaw == Flaw::CounterTokens {
+        TOKEN_BIT | seq
+    } else {
+        TOKEN_BIT | (epoch << 24) | seq
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
@@ -81,9 +105,9 @@ fn bounds() -> Bounds {
                 entries: entries.parse().ok()?,
             })
         })
-        // 6 ticks and 4 entries take about 3 minutes unoptimised (the
-        // gate's `cargo test`), half a minute optimised; 7 and 5, about
-        // 17 minutes optimised, were run clean at the design's commit.
+        // 6 ticks and 4 entries take about 2 minutes optimised; 7 and 5
+        // did not finish within an hour once agent loss, local reopens and
+        // a second driver were added, so they are not claimed.
         .unwrap_or(SMALL)
 }
 
@@ -105,15 +129,23 @@ enum Flaw {
     NoMargin,
     /// An install keeps the queue and applies opens without provenance.
     InstallKeepsQueue,
+    /// The backend hands a checked batch over without re-checking the
+    /// cutoff.
+    NoBackendCheck,
+    /// A local reopen of a managed guard is obeyed.
+    ManagedBypass,
+    /// Tokens are per-driver counters, matched without the requester.
+    CounterTokens,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Effect {
-    /// The guard's state; `token` when the close carries a recovery token.
+    /// The guard's state; `token` (operation, requester) when the close
+    /// carries a recovery token.
     Guard {
         fence: u64,
         open: bool,
-        token: Option<u64>,
+        token: Option<(u64, u64)>,
     },
     /// A grant (model time), and whether it ends a lapse.
     Lease { until: u64, after_lapse: bool },
@@ -126,8 +158,8 @@ struct Log {
     log_time: u64,
     /// Every applied state of the guard: (fence, open).
     history: Vec<(u64, bool)>,
-    /// The fence of each token close applied, by token.
-    token_fences: Vec<(u64, u64)>,
+    /// Each token close applied: (operation, requester, fence).
+    token_fences: Vec<(u64, u64, u64)>,
     /// Every grant applied: (`issued`, `until`), model time.
     grants: Vec<(u64, u64)>,
 }
@@ -159,6 +191,11 @@ struct Follower {
     faulted: bool,
     /// Snapshot installs taken, at most [`INSTALLS`].
     installs: u8,
+    /// Whether the agent, and so the follower's delivery, proposals and
+    /// installs, is alive; the driver's own cutoff runs either way.
+    agent: bool,
+    /// The other driver's recovery closes proposed.
+    foreign: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -181,7 +218,7 @@ struct World {
 }
 
 impl World {
-    fn new(skew: i64) -> Self {
+    fn new(skew: i64, flaw: Flaw) -> Self {
         let bounds = GuardBounds::new(1, LIFETIME, 1, Profile::Durable).unwrap();
         let mut guards = GuardTable::new(bounds);
         guards.apply(GuardEntry::Bounds(bounds), 1, 1).unwrap();
@@ -215,7 +252,7 @@ impl World {
                 deadline: None,
                 // A starting driver is latched (design §6).
                 latched: true,
-                token: Some(TOKEN_BIT | 1),
+                token: Some(token(EPOCH, 1, flaw)),
                 recovery: None,
                 losses: 1,
                 delivered: 0,
@@ -224,6 +261,8 @@ impl World {
                 closed_at: Vec::new(),
                 faulted: false,
                 installs: 0,
+                agent: true,
+                foreign: 0,
             },
             sender: Sender {
                 checked: None,
@@ -294,9 +333,11 @@ impl World {
                     let token = (!guard.open()
                         && guard.last.reason == DRIVER_LOSS
                         && guard.last.operation & TOKEN_BIT != 0)
-                        .then_some(guard.last.operation);
-                    if let Some(token) = token {
-                        self.log.token_fences.push((token, guard.fence));
+                        .then_some((guard.last.operation, guard.last.requester));
+                    if let Some((operation, requester)) = token {
+                        self.log
+                            .token_fences
+                            .push((operation, requester, guard.fence));
                     }
                     self.effects.push(Effect::Guard {
                         fence: guard.fence,
@@ -349,10 +390,9 @@ impl World {
             // I5, from the table's record, not the follower's.
             let token = self.follower.token;
             let ok = token.is_some_and(|token| {
-                self.log
-                    .token_fences
-                    .iter()
-                    .any(|&(t, fence)| t == token && self.follower.fence >= fence)
+                self.log.token_fences.iter().any(|&(t, requester, fence)| {
+                    t == token && requester == REQUESTER && self.follower.fence >= fence
+                })
             });
             if !ok {
                 return Err(format!(
@@ -369,6 +409,7 @@ impl World {
         let is_open = f.local.is_multiple_of(2);
         if want && !is_open {
             let fence = f.fence;
+            self.check_provenance(fence)?;
             self.follower.local += 1;
             let local = self.follower.local;
             self.follower.opened_by.push((local, fence));
@@ -381,12 +422,33 @@ impl World {
         Ok(())
     }
 
+    /// I9, from the table's records: a local open at replicated fence
+    /// `fence` is the open of a reopen the table applied at that fence, at
+    /// or above every close the follower applied, and, after a loss, at
+    /// or above that loss's token close.
+    fn check_provenance(&self, fence: u64) -> Result<(), String> {
+        let reopened = self.log.history.contains(&(fence, true));
+        let closes = self
+            .follower
+            .closed_at
+            .iter()
+            .map(|&(_, f)| f)
+            .max()
+            .unwrap_or(0);
+        if !reopened || fence < closes {
+            return Err(format!(
+                "I9: a local open at fence {fence} (reopened in the log: {reopened}) after a close at fence {closes}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Expiry detection, or a clock fault: latch, mint a token.
     fn latch(&mut self, flaw: Flaw) -> Result<(), String> {
         let f = &mut self.follower;
         f.latched = true;
         f.losses += 1;
-        f.token = Some(TOKEN_BIT | f.losses);
+        f.token = Some(token(EPOCH, f.losses, flaw));
         f.recovery = None;
         self.reconcile(flaw)?;
         // I7: a latch leaves the local word closed.
@@ -418,7 +480,10 @@ impl World {
                 } else {
                     f.close_fence = fence;
                     f.provenanced = false;
-                    if token.is_some() && token == f.token {
+                    if let Some((operation, requester)) = token
+                        && Some(operation) == f.token
+                        && (flaw == Flaw::CounterTokens || requester == REQUESTER)
+                    {
                         f.recovery = Some(fence);
                     }
                 }
@@ -472,16 +537,22 @@ impl World {
         if f.latched {
             // Recovery evidence is not carried: a fresh token.
             f.losses += 1;
-            f.token = Some(TOKEN_BIT | f.losses);
+            f.token = Some(token(EPOCH, f.losses, flaw));
             f.recovery = None;
         }
         self.reconcile(flaw)
     }
 
-    fn expose(&mut self) -> Result<(), String> {
+    fn expose(&mut self, flaw: Flaw) -> Result<(), String> {
         let Some(epoch) = self.sender.checked.take() else {
             return Ok(());
         };
+        // The backend re-reads the driver's cutoff and latch at the
+        // handoff (§4): past the cutoff, or latched, the batch is not
+        // exposed.
+        if flaw != Flaw::NoBackendCheck && (!self.lease_live(flaw) || self.follower.latched) {
+            return Ok(());
+        }
         let applied = self.sender.applied;
         // I1, reduced: a close the sender acknowledged after its check.
         if applied > epoch {
@@ -512,21 +583,25 @@ impl World {
                 "I1: exposure under an open of fence {opened} after a close of fence {acked_close} was effective"
             ));
         }
+        // I7, at exposure: a latched driver's word admits nothing.
+        if self.follower.latched {
+            return Err("I7: an exposure while the driver is latched".into());
+        }
         // I2: latched, and the sender acknowledged the local close.
         if self.follower.latched && applied == self.follower.local && !applied.is_multiple_of(2) {
             return Err("I2: a sender that acknowledged the latch exposed".into());
         }
-        // I6: on the reference clock, an exposure by a sender that
-        // acknowledged every local close is covered by a grant: one issued
-        // at or before it whose lease has not ended.
+        // I6: on the reference clock, every exposure, by any sender, is
+        // covered by a grant: one issued at or before it whose lease has
+        // not ended.
         let covered = self
             .log
             .grants
             .iter()
             .any(|&(issued, until)| issued <= self.now && self.now < until);
-        if !covered && applied == self.follower.local {
+        if !covered {
             return Err(format!(
-                "I6: exposure at {} covered by no grant ({:?}) by a sender that acknowledged every close",
+                "I6: exposure at {} covered by no grant ({:?})",
                 self.now, self.log.grants
             ));
         }
@@ -579,17 +654,40 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
                 });
             }
         }
-        // The follower's recovery close, while latched and not applied.
-        if let Some(token) = world.follower.token
+        // The follower's recovery close, while latched and not applied,
+        // through a live agent.
+        if let Some(own) = world.follower.token
             && world.follower.latched
-            && !world.log.token_fences.iter().any(|&(t, _)| t == token)
+            && world.follower.agent
+            && !world
+                .log
+                .token_fences
+                .iter()
+                .any(|&(t, requester, _)| t == own && requester == REQUESTER)
         {
-            push(format!("recovery close {token:#x}"), &|w| {
+            push(format!("recovery close {own:#x}"), &|w| {
                 w.apply(
                     GuardEntry::Close {
                         guard: GUARD,
-                        operation: token,
-                        requester: 9,
+                        operation: own,
+                        requester: REQUESTER,
+                        reason: DRIVER_LOSS,
+                    },
+                    w.now,
+                )
+            });
+        }
+        // Another driver's recovery close of the same guard, from its own
+        // agent's session.
+        if world.follower.foreign < 2 {
+            let seq = world.follower.foreign + 1;
+            push(format!("foreign recovery close {seq}"), &|w| {
+                w.follower.foreign = seq;
+                w.apply(
+                    GuardEntry::Close {
+                        guard: GUARD,
+                        operation: token(OTHER_EPOCH, seq, flaw),
+                        requester: OTHER_REQUESTER,
                         reason: DRIVER_LOSS,
                     },
                     w.now,
@@ -614,10 +712,28 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             w.latch(flaw)
         });
     }
-    if world.follower.delivered < world.effects.len() {
+    if world.follower.agent && world.follower.delivered < world.effects.len() {
         push("deliver".into(), &|w| w.deliver(flaw));
     }
-    if world.follower.installs < INSTALLS {
+    if world.follower.agent {
+        push("agent lost".into(), &|w| {
+            w.follower.agent = false;
+            Ok(())
+        });
+    }
+    // An operator's or client's local reopen of the managed guard: the
+    // driver refuses it (§1); the flaw obeys it.
+    if !world.follower.local.is_multiple_of(2) && flaw == Flaw::ManagedBypass {
+        push("local reopen".into(), &|w| {
+            let fence = w.follower.fence;
+            w.check_provenance(fence)?;
+            w.follower.local += 1;
+            let local = w.follower.local;
+            w.follower.opened_by.push((local, fence));
+            Ok(())
+        });
+    }
+    if world.follower.agent && world.follower.installs < INSTALLS {
         push("install snapshot".into(), &|w| {
             w.follower.installs += 1;
             w.install(flaw)
@@ -637,7 +753,7 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             });
         }
     } else {
-        push("sender exposes".into(), &|w| w.expose());
+        push("sender exposes".into(), &|w| w.expose(flaw));
     }
     next
 }
@@ -677,7 +793,7 @@ fn search_on(flaw: Flaw, bounds: Bounds) -> Option<(String, Vec<String>)> {
             }
             None
         }
-        visit(World::new(skew), flaw, bounds, &mut HashSet::new())
+        visit(World::new(skew, flaw), flaw, bounds, &mut HashSet::new())
     })
 }
 
@@ -696,7 +812,10 @@ fn each_flawed_rule_is_caught() {
         (Flaw::LiftWithoutToken, &["I5"][..]),
         (Flaw::ExtendBeforeDetect, &["I8"][..]),
         (Flaw::NoMargin, &["I6"][..]),
-        (Flaw::InstallKeepsQueue, &["I1", "I3"][..]),
+        (Flaw::InstallKeepsQueue, &["I1", "I3", "I9"][..]),
+        (Flaw::NoBackendCheck, &["I6", "I7"][..]),
+        (Flaw::ManagedBypass, &["I7", "I9"][..]),
+        (Flaw::CounterTokens, &["I5"][..]),
     ] {
         let found = search(flaw, bounds());
         assert!(
