@@ -1457,12 +1457,16 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let mut ticked: Option<u64> = None;
     let mut stop_at: Option<u64> = None;
     let loop_gap = Cell::new((0, 0));
-    let mut pass = Instant::now();
+    // The start of the last pass: none before the first, which has no gap.
+    let mut pass: Option<Instant> = None;
     loop {
-        let previous = std::mem::replace(&mut pass, Instant::now());
-        let gap = u64::try_from(pass.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
-        if gap > loop_gap.get().0 {
-            longer(&loop_gap, gap, record::now());
+        let started = Instant::now();
+        if let Some(previous) = pass.replace(started) {
+            let gap =
+                u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
+            if gap > loop_gap.get().0 {
+                longer(&loop_gap, gap, record::now());
+            }
         }
         let now = ticks_since(start);
         serving.now = now;

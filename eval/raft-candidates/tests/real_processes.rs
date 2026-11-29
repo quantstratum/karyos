@@ -658,8 +658,9 @@ mod w1 {
                     pools.push(line.to_owned());
                 } else if line.starts_with("state ") {
                     states.push(state_of(line));
-                } else if let Some((_, stalled)) = Stalls::parse(line) {
-                    stalls.push((process, stalled));
+                } else if line.starts_with("stalls ") {
+                    // A malformed line still leaves the diagnosis, saying so.
+                    stalls.push((process, Stalls::parse(line).map(|(_, stalled)| stalled)));
                 } else if let Some(client) = line.strip_prefix("client ") {
                     let (_, done) = client.split_once(' ').unwrap();
                     if done != "1" {
@@ -743,7 +744,7 @@ mod w1 {
         processes: &[Vec<(u64, Item)>],
         texts: &[String],
         stuck: &[usize],
-        stalls: &[(usize, Stalls)],
+        stalls: &[(usize, Option<Stalls>)],
         shared: bool,
     ) -> String {
         use std::fmt::Write as _;
@@ -817,20 +818,26 @@ mod w1 {
             }
             // Where a stopped server's time went: its loop not running
             // (or one pass blocked), or one disk sync (karyos#1301).
-            if let Some((_, stalled)) = stalls.iter().find(|(at, _)| *at == process) {
-                let pause = |(nanos, stamp): (u64, u64)| {
-                    if stamp == 0 {
-                        "none".to_owned()
-                    } else {
-                        format!("{:.1} ending at {:.1}", nanos as f64 / 1e6, ms(stamp))
-                    }
-                };
-                let _ = write!(
-                    out,
-                    "; longest loop gap {}, longest disk sync {}",
-                    pause(stalled.loop_gap),
-                    pause(stalled.sync)
-                );
+            // Signed: the log's creation syncs before the first observation.
+            let signed = |stamp: u64| (stamp as f64 - origin as f64) / 1e6;
+            match stalls.iter().find(|(at, _)| *at == process) {
+                Some((_, Some(stalled))) => {
+                    let pause = |(nanos, stamp): (u64, u64)| {
+                        if stamp == 0 {
+                            "none".to_owned()
+                        } else {
+                            format!("{:.1} ending at {:.1}", nanos as f64 / 1e6, signed(stamp))
+                        }
+                    };
+                    let _ = write!(
+                        out,
+                        "; longest loop gap {}, longest disk sync {}",
+                        pause(stalled.loop_gap),
+                        pause(stalled.sync)
+                    );
+                }
+                Some((_, None)) => out.push_str("; its stalls line is malformed"),
+                None => out.push_str("; no stalls line"),
             }
             out.push('\n');
         }
@@ -1532,7 +1539,7 @@ fn a_stall_diagnosis_names_each_servers_longest_loop_gap_and_disk_sync() {
         &processes,
         &texts,
         &[],
-        &[(1, stalled), (0, Stalls::default())],
+        &[(1, Some(stalled)), (0, Some(Stalls::default()))],
         true,
     );
     assert!(
@@ -1545,4 +1552,25 @@ fn a_stall_diagnosis_names_each_servers_longest_loop_gap_and_disk_sync() {
         out.contains("longest loop gap none, longest disk sync none"),
         "{out}"
     );
+    // A sync before the first observation (the log's creation) shows a
+    // negative time, not 0.0; a malformed line and a missing one say so.
+    let early = Stalls {
+        loop_gap: (0, 0),
+        sync: (5_000_000, 600_000_000),
+    };
+    let out = w1::diagnosis(
+        2,
+        &processes,
+        &texts,
+        &[],
+        &[(0, Some(early)), (1, None)],
+        true,
+    );
+    assert!(
+        out.contains("longest disk sync 5.0 ending at -400.0"),
+        "{out}"
+    );
+    assert!(out.contains("its stalls line is malformed"), "{out}");
+    let out = w1::diagnosis(2, &processes, &texts, &[], &[], true);
+    assert_eq!(out.matches("no stalls line").count(), 2, "{out}");
 }
