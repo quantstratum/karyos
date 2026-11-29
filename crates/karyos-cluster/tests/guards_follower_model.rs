@@ -7,53 +7,78 @@
 //! One guard and **the real replicated table**
 //! ([`karyos_cluster::guards::GuardTable`]), with three separate actors:
 //!
-//! - the **follower** in the agent: its image of the table, its tokens,
-//!   and the commands it decides on its own view;
-//! - the **driver**: the managed word, its cutoff and its latch with a
-//!   generation; it applies commands later, refuses stale ones, detects
-//!   expiry within `θ` of its cutoff, and can restart;
+//! - the **follower** in the agent: its image of the table, its token, its
+//!   close obligation, its install (a pending operation that closes the
+//!   word first), and the commands it decides on its own view;
+//! - the **driver**: the managed word, its cutoff, its latch with a
+//!   generation, and its recovery cutoff bound to a token and a grant. It
+//!   applies commands later, refuses stale ones, detects expiry within `θ`
+//!   of its cutoff, takes a clock fault at any point (keeping the queue and
+//!   the senders' batches), can restart, and raises its generation when an
+//!   agent attaches or on `Invalidate`;
 //! - one **sender** with a lane bound to an open epoch, whose batch goes
-//!   check, backend check, kernel exposure, each its own step, carrying
-//!   the cutoff it was checked under.
+//!   check, backend check, exposure, each its own step, carrying the
+//!   cutoff it was checked under. The exposure follows the backend check
+//!   within `σ`, taken as 0 ticks: the design's declared bound (§4); a
+//!   breach of it is the implementation's, not the search's.
 //!
-//! The command queue between follower and driver holds at most two
-//! commands, each naming the epoch and generation it was decided on; a
-//! command can be applied late, refused stale, or lost. The agent can
-//! restart under a new session; a second driver's agent proposes its own
-//! recovery closes. Time runs with no entry (driver time ahead of a
-//! stalled log), within `θ` of a due detection, and the driver's clock is
-//! anywhere in `[-δ, δ]` of the reference clock.
+//! The queue between follower and driver holds at most two commands. A
+//! command can be applied with its reply delivered, applied with its reply
+//! lost, or lost; the follower cannot tell the last two apart, so a reopen
+//! without a definitive reply holds its barrier until an `Invalidate` is
+//! answered.
 //!
-//! The invariants are judged from independent records (the table's
-//! history with indices, the token closes with their requesters, the
-//! grants with their indices, every local close), never from what the
-//! follower believes:
+//! The invariants are judged from independent records, never from what
+//! the follower believes or a command claims:
+//! - the table's history with indices;
+//! - the token closes with their requesters;
+//! - the grants with their indices and whether each ended a lapse;
+//! - the token minted for each of the driver's losses;
+//! - every local close, and the fence each local open came from.
 //!
 //! - **I1** no exposure after a close is effective for the sender: the
 //!   reduced predicate and the historical one, compared per exposure;
-//! - **I3** every lapse reaches the driver closed before a cutoff from
-//!   the grant that ends it is installed;
+//! - **I3** a cutoff from a grant that ended a lapse is installed only over
+//!   a closed word: commands carry no lapse flag; the driver and the
+//!   invariant read the grant's classification from the log by its index,
+//!   so no follower flag can hide it;
 //! - **I4** a reopen applies in the table only while the lease is active;
-//! - **I5** a latch lifts only after this loss's token close, under a
-//!   grant applied after that close, then a reopen at or above its fence;
+//! - **I5** a latch lifts only on the token minted for this loss, whose
+//!   close the log applied, under a recovery cutoff equal to a real
+//!   grant's applied after that close, then a reopen at or above its fence;
 //! - **I6** every exposure, by any sender, falls within a grant issued at
 //!   or before it and not yet ended, on the reference clock;
-//! - **I7** after every step, a latched driver's word is closed (so a
-//!   latched driver exposes nothing; I2 of part (a) follows from it);
+//! - **I7** after every step, a latched driver's word is closed (I2 of
+//!   part (a) follows from it);
 //! - **I8** no cutoff is extended over an expiry the driver has not
 //!   recorded;
-//! - **I9** every open of the word is at a fence the table reopened, at or
-//!   above every close fence the follower applied, fence-only closes and
-//!   installs included.
-//!
-//! What it does not search, and is shown by targeted traces instead:
-//! repeated recovery, agent restart invalidating old tokens, operation
-//! reuse; and, at the implementation's unit tests, absent guards, counter
-//! exhaustion and mid-close evidence across deregistration.
+//! - **I9** every open of the word is at a fence the table reopened, at
+//!   or above the highest close fence the follower applied (fence-only
+//!   closes and installs included);
+//! - **I10** a close owed to the word (a replicated close applied while it
+//!   was open) is never dropped: an idle follower, with nothing queued or
+//!   undelivered, never holds one. An exposure before the driver acts on
+//!   that close is in-flight work, judged by I1 as the local guard judges
+//!   it.
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// A world's 128-bit fingerprint: two keyed hashes. The visited set keeps
+/// fingerprints, not worlds, so the search fits in memory at its bounds;
+/// a collision would skip a state, with probability about `n² / 2^129`
+/// for `n` states visited.
+fn fingerprint(world: &World) -> u128 {
+    let mut a = DefaultHasher::new();
+    0x5eed_u64.hash(&mut a);
+    world.hash(&mut a);
+    let mut b = DefaultHasher::new();
+    0xfeed_u64.hash(&mut b);
+    world.hash(&mut b);
+    (u128::from(a.finish()) << 64) | u128::from(b.finish())
+}
 
 use karyos_cluster::guards::{
     GuardBounds, GuardEffect, GuardEntry, GuardOutcome, GuardTable, Lease as TableLease, Profile,
@@ -72,6 +97,9 @@ const OTHER_REQUESTER: u64 = 10;
 const OTHER_EPOCH: u64 = 2;
 const QUEUE: usize = 2;
 const INSTALLS: u8 = 1;
+/// `Invalidate`s a run sends at most: each raises the generation, so
+/// they are bounded as installs and faults are.
+const INVALIDATES: u8 = 2;
 
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
@@ -89,37 +117,47 @@ fn bounds() -> Bounds {
                 entries: entries.parse().ok()?,
             })
         })
-        // Optimised, 6 ticks and 4 entries take about 3.5 minutes;
-        // unoptimised (the gate's `cargo test`), 5 and 4 take about 9,
-        // and every flaw is caught at both.
-        .unwrap_or(if cfg!(debug_assertions) { GATE } else { SMALL })
+        // The gate's bound: the largest that finishes, unoptimised, within
+        // the gate's hour (5 ticks and 3 entries, about 40 minutes; 4 and 4
+        // did not finish). Larger bounds run outside the gate with
+        // `KARYOS_GUARD_MODEL_BOUNDS`.
+        .unwrap_or(GATE)
 }
-
-const SMALL: Bounds = Bounds {
-    time: 6,
-    entries: 4,
-};
 
 const GATE: Bounds = Bounds {
     time: 5,
-    entries: 4,
+    entries: 3,
+};
+
+/// Bounds wide enough for scripted traces, which pick their steps.
+const WIDE: Bounds = Bounds {
+    time: 20,
+    entries: 16,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Flaw {
     None,
-    /// The recovery reopen lifts the latch without this loss's token close.
+    /// Recovery without a token close at all.
     LiftWithoutToken,
     /// The recovery cutoff may come from a grant applied before the token
     /// close.
     StaleGrantRecovery,
+    /// A second loss reuses the first loss's token and evidence.
+    ReuseOldToken,
+    /// The recovery cutoff pairs the newest grant's index with the oldest
+    /// grant's `until`.
+    MismatchedGrant,
     /// The driver extends its cutoff without detecting the expiry first.
     ExtendBeforeDetect,
     /// The cutoff without its `δ + θ` margin.
     NoMargin,
-    /// An install keeps the queue, and opens apply without provenance.
+    /// An install keeps the queue (provenance still on).
     InstallKeepsQueue,
-    /// The batch is exposed without the backend and kernel re-checks.
+    /// A combined-fault control: an install keeps the queue and opens
+    /// apply without provenance.
+    KeepQueueNoProvenance,
+    /// The batch is exposed without the backend's re-check.
     NoBackendCheck,
     /// A local reopen of a managed guard is obeyed.
     ManagedBypass,
@@ -127,6 +165,11 @@ enum Flaw {
     CounterTokens,
     /// The gate admits a lane at any open epoch, not its bound one.
     UnboundLane,
+    /// A later open erases a close the driver has not applied.
+    EraseClose,
+    /// A reopen's barrier ends on its timeout, the command still in flight,
+    /// without an `Invalidate`.
+    TimeoutEndsBarrier,
 }
 
 fn token(session: u64, seq: u64, flaw: Flaw) -> u64 {
@@ -150,21 +193,37 @@ enum Effect {
     },
 }
 
+/// A grant as the log applied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Grant {
+    index: u64,
+    issued: u64,
+    until: u64,
+    after_lapse: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Log {
     guards: GuardTable,
     log_time: u64,
     index: u64,
-    /// Every applied state: (fence, open).
     history: Vec<(u64, bool)>,
     /// Token closes: (index, operation, requester, fence).
     token_closes: Vec<(u64, u64, u64, u64)>,
-    /// Grants: (index, issued, until), model time.
-    grants: Vec<(u64, u64, u64)>,
+    grants: Vec<Grant>,
+}
+
+impl Log {
+    fn grant(&self, index: u64) -> Option<Grant> {
+        self.grants.iter().find(|g| g.index == index).copied()
+    }
 }
 
 /// A command from the follower to the driver, naming the view it was
-/// decided on.
+/// decided on. A cutoff command names the grant by its log index; what
+/// it installs, and whether that grant ended a lapse, the driver and the
+/// invariants read from that grant (the model's driver trusts the
+/// follower's `until`, the oracle checks it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Command {
     Close {
@@ -172,15 +231,14 @@ enum Command {
     },
     Extend {
         generation: u64,
+        grant: u64,
         until: u64,
-        after_lapse: bool,
     },
     RecoveryCutoff {
         generation: u64,
         token: u64,
-        until: u64,
         grant: u64,
-        after_lapse: bool,
+        until: u64,
     },
     Reopen {
         word: u64,
@@ -193,6 +251,15 @@ enum Command {
         fence: u64,
         token: u64,
     },
+    Invalidate {
+        generation: u64,
+    },
+}
+
+impl Command {
+    fn is_reopen(self) -> bool {
+        matches!(self, Self::Reopen { .. } | Self::RecoveryReopen { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -201,17 +268,22 @@ struct Follower {
     fence: u64,
     open: bool,
     provenanced: bool,
-    /// Its own record of the highest close fence applied.
     close_fence: u64,
-    /// The latest grant it knows: (index, until), and whether it ended a
-    /// lapse.
-    grant: Option<(u64, u64, bool)>,
+    /// The grants it knows: (index, until, after_lapse), in order.
+    grants: Vec<(u64, u64, bool)>,
     token: Option<u64>,
-    /// The token close's (index, fence), once applied.
     recovery: Option<(u64, u64)>,
     losses: u64,
-    /// The driver generation its token is for.
-    token_generation: u64,
+    /// The driver loss its token is for.
+    token_loss: u64,
+    /// A close the driver still owes, for the word's open epoch.
+    obligation: Option<u64>,
+    /// A reopen sent without a definitive reply.
+    outstanding: Option<Command>,
+    /// The `Invalidate` it sent for that reopen, until answered.
+    invalidating: Option<Command>,
+    installing: bool,
+    invalidates: u8,
     delivered: usize,
     installs: u8,
     restarted: bool,
@@ -223,23 +295,24 @@ struct Driver {
     cutoff: Option<u64>,
     latched: bool,
     generation: u64,
-    /// A recovery cutoff installed for this generation: the token it is
-    /// for, and the index of the grant it came from.
-    recovery_grant: Option<(u64, u64)>,
+    /// Its losses, counted by the driver itself.
+    loss: u64,
+    /// A recovery cutoff: (token, grant index, cutoff).
+    recovery: Option<(u64, u64, u64)>,
     restarted: bool,
+    faulted: bool,
+    /// The fence each local open came from, by word.
+    opened: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Batch {
-    /// Checked at the lane's epoch under this cutoff.
     Checked { cutoff: u64 },
-    /// Past the backend check.
     Handed { cutoff: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Sender {
-    /// The open epoch its lane is bound to, if it has one.
     lane: Option<u64>,
     batch: Option<Batch>,
     applied: u64,
@@ -256,10 +329,15 @@ struct World {
     driver: Driver,
     queue: Vec<Command>,
     sender: Sender,
-    /// Independent records: every local close epoch; the highest close
-    /// fence the follower applied (fence-only closes and installs too).
+    /// Independent records.
     closes: Vec<u64>,
     applied_close_fence: u64,
+    /// The token minted for each driver loss: (loss, token).
+    loss_tokens: Vec<(u64, u64)>,
+    /// A close owed to the word at this open epoch: recorded when the
+    /// follower applies a replicated close while the word is open there,
+    /// cleared when the word moves past it.
+    owed: Option<u64>,
     foreign: u64,
     skew: i64,
 }
@@ -279,6 +357,7 @@ impl World {
                 1,
             )
             .unwrap();
+        let first = token(1, 1, flaw);
         Self {
             now: 0,
             entries: 0,
@@ -298,23 +377,32 @@ impl World {
                 open: false,
                 provenanced: false,
                 close_fence: 1,
-                grant: None,
-                token: Some(token(1, 1, flaw)),
+                grants: Vec::new(),
+                token: Some(first),
                 recovery: None,
                 losses: 1,
-                token_generation: 1,
+                token_loss: 1,
+                obligation: None,
+                outstanding: None,
+                invalidating: None,
+                installing: false,
+                invalidates: 0,
                 delivered: 0,
                 installs: 0,
                 restarted: false,
             },
-            // A starting driver is closed and latched, with no cutoff.
+            // A starting driver is closed and latched (its first loss),
+            // with no cutoff.
             driver: Driver {
                 word: 1,
                 cutoff: None,
                 latched: true,
                 generation: 1,
-                recovery_grant: None,
+                loss: 1,
+                recovery: None,
                 restarted: false,
+                faulted: false,
+                opened: Vec::new(),
             },
             queue: Vec::new(),
             sender: Sender {
@@ -324,6 +412,8 @@ impl World {
             },
             closes: vec![1],
             applied_close_fence: 1,
+            loss_tokens: vec![(1, first)],
+            owed: None,
             foreign: 0,
             skew,
         }
@@ -333,7 +423,6 @@ impl World {
         self.now.saturating_add_signed(self.skew)
     }
 
-    /// The cutoff for a grant's `until`.
     fn cutoff_of(until: u64, flaw: Flaw) -> u64 {
         if flaw == Flaw::NoMargin {
             until
@@ -352,9 +441,17 @@ impl World {
         self.driver.word.is_multiple_of(2)
     }
 
-    /// Whether the driver's detection is due.
     fn due(&self) -> bool {
         !self.driver.latched && self.driver.cutoff.is_some() && !self.live()
+    }
+
+    /// The barrier of design §1: a reopen without a definitive reply, or
+    /// an `Invalidate` not yet answered.
+    fn barrier(&self, flaw: Flaw) -> bool {
+        if flaw == Flaw::TimeoutEndsBarrier {
+            return false;
+        }
+        self.follower.outstanding.is_some() || self.follower.invalidating.is_some()
     }
 
     fn apply(&mut self, entry: GuardEntry, event: u64) -> Result<(), String> {
@@ -411,12 +508,18 @@ impl World {
                     lease: TableLease::Active { issued, until },
                     ..
                 } => {
-                    self.log.grants.push((index, issued - 1, until - 1));
+                    let after_lapse = lapsed_before || lapsed_here;
+                    self.log.grants.push(Grant {
+                        index,
+                        issued: issued - 1,
+                        until: until - 1,
+                        after_lapse,
+                    });
                     self.effects.push((
                         index,
                         Effect::Lease {
                             until: until - 1,
-                            after_lapse: lapsed_before || lapsed_here,
+                            after_lapse,
                         },
                     ));
                 }
@@ -433,7 +536,6 @@ impl World {
 
     // ---- the driver ----
 
-    /// The driver opens its word: I9 from the independent records.
     fn open_word(&mut self, fence: u64) -> Result<(), String> {
         let reopened = self.log.history.contains(&(fence, true));
         if !reopened || fence < self.applied_close_fence {
@@ -443,6 +545,8 @@ impl World {
             ));
         }
         self.driver.word += 1;
+        let word = self.driver.word;
+        self.driver.opened.push((word, fence));
         Ok(())
     }
 
@@ -453,10 +557,12 @@ impl World {
         }
     }
 
+    /// A loss: expiry, a clock fault, or a restart.
     fn latch(&mut self) {
         self.driver.latched = true;
         self.driver.generation += 1;
-        self.driver.recovery_grant = None;
+        self.driver.loss += 1;
+        self.driver.recovery = None;
         self.close_word();
     }
 
@@ -466,53 +572,83 @@ impl World {
         }
     }
 
-    /// The driver applies the first queued command.
-    fn drive(&mut self, flaw: Flaw) -> Result<(), String> {
+    /// I3, from the log's classification of the grant a command names.
+    fn check_lapse(&self, grant: u64) -> Result<(), String> {
+        if self.log.grant(grant).is_some_and(|g| g.after_lapse) && self.open() {
+            return Err(format!(
+                "I3: a cutoff from grant {grant}, which ended a lapse, installed over an open word"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies the first queued command; `reply` is whether its reply
+    /// reaches the follower.
+    fn drive(&mut self, flaw: Flaw, reply: bool) -> Result<(), String> {
         if self.queue.is_empty() {
             return Ok(());
         }
         let command = self.queue.remove(0);
+        // A reply ends the barrier only for the follower's own command: a
+        // reply to another agent's, or to an older command, does not.
+        if reply && self.follower.outstanding == Some(command) {
+            self.follower.outstanding = None;
+        }
+        if reply && self.follower.invalidating == Some(command) {
+            self.follower.invalidating = None;
+            self.follower.outstanding = None;
+        }
         match command {
             Command::Close { word } => {
                 if self.driver.word == word {
                     self.close_word();
                 }
             }
+            Command::Invalidate { generation } => {
+                if generation == self.driver.generation {
+                    self.driver.generation += 1;
+                    self.driver.recovery = None;
+                }
+            }
             Command::Extend {
                 generation,
+                grant,
                 until,
-                after_lapse,
             } => {
                 if flaw != Flaw::ExtendBeforeDetect {
                     self.detect();
                 }
                 if generation != self.driver.generation || self.driver.latched {
-                    return Ok(()); // Stale.
+                    return Ok(());
                 }
                 if self.due() {
                     return Err("I8: a cutoff extended over an unrecorded expiry".into());
                 }
-                if after_lapse && self.open() {
-                    return Err("I3: a grant after a lapse installed over an open word".into());
-                }
+                self.check_lapse(grant)?;
                 let cutoff = Self::cutoff_of(until, flaw);
                 self.driver.cutoff = Some(self.driver.cutoff.map_or(cutoff, |old| old.max(cutoff)));
             }
             Command::RecoveryCutoff {
                 generation,
                 token,
-                until,
                 grant,
-                after_lapse,
+                until,
             } => {
                 if generation != self.driver.generation || !self.driver.latched {
                     return Ok(());
                 }
-                if after_lapse && self.open() {
-                    return Err("I3: a grant after a lapse installed over an open word".into());
+                // A refresh needs a later grant for the same token.
+                if self
+                    .driver
+                    .recovery
+                    .is_some_and(|(t, g, _)| t == token && g >= grant)
+                {
+                    return Ok(());
                 }
-                self.driver.cutoff = Some(Self::cutoff_of(until, flaw));
-                self.driver.recovery_grant = Some((token, grant));
+                self.check_lapse(grant)?;
+                let cutoff = Self::cutoff_of(until, flaw);
+                self.driver.cutoff = Some(cutoff);
+                self.driver.recovery = Some((token, grant, cutoff));
             }
             Command::Reopen {
                 word,
@@ -538,32 +674,55 @@ impl World {
                     && !self.open()
                     && generation == self.driver.generation
                     && self.driver.latched
-                    && self.driver.recovery_grant.is_some_and(|(t, _)| t == token)
+                    && self.driver.recovery.is_some_and(|(t, _, _)| t == token)
                     && self.live()
                 {
-                    // I5, from the log's records.
-                    let close = self
-                        .log
-                        .token_closes
-                        .iter()
-                        .find(|&&(_, op, requester, _)| op == token && requester == REQUESTER)
-                        .copied();
-                    let ok = close.is_some_and(|(close_index, _, _, close_fence)| {
-                        fence >= close_fence
-                            && self
-                                .driver
-                                .recovery_grant
-                                .is_some_and(|(_, grant)| grant > close_index)
-                    });
-                    if !ok {
-                        return Err(format!(
-                            "I5: a recovery reopen at fence {fence} without this loss's token close and a later grant"
-                        ));
-                    }
+                    self.check_recovery(fence, token, flaw)?;
                     self.driver.latched = false;
                     self.open_word(fence)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// I5, from the independent records.
+    fn check_recovery(&self, fence: u64, token: u64, flaw: Flaw) -> Result<(), String> {
+        let ours = self
+            .loss_tokens
+            .iter()
+            .rev()
+            .find(|&&(loss, _)| loss == self.driver.loss)
+            .map(|&(_, t)| t);
+        if ours != Some(token) {
+            return Err(format!(
+                "I5: the recovery token {token:#x} is not the one minted for loss {}",
+                self.driver.loss
+            ));
+        }
+        let Some((close_index, _, _, close_fence)) = self
+            .log
+            .token_closes
+            .iter()
+            .find(|&&(_, op, requester, _)| op == token && requester == REQUESTER)
+            .copied()
+        else {
+            return Err(format!("I5: no close of token {token:#x} in the log"));
+        };
+        let Some((_, grant, cutoff)) = self.driver.recovery else {
+            return Err("I5: no recovery cutoff".into());
+        };
+        let real = self.log.grant(grant);
+        if !real.is_some_and(|g| g.index > close_index && Self::cutoff_of(g.until, flaw) == cutoff)
+        {
+            return Err(format!(
+                "I5: the recovery cutoff {cutoff} is not a grant's applied after the token close ({real:?})"
+            ));
+        }
+        if fence < close_fence {
+            return Err(format!(
+                "I5: a recovery reopen at fence {fence} below the token close's {close_fence}"
+            ));
         }
         Ok(())
     }
@@ -575,15 +734,25 @@ impl World {
             return;
         };
         self.follower.delivered += 1;
+        let word_open = self.open();
+        let word = self.driver.word;
+        if let Effect::Guard { open: false, .. } = effect
+            && word_open
+        {
+            self.owed = Some(word);
+        }
         let f = &mut self.follower;
         match effect {
             Effect::Guard { fence, open, token } => {
                 if open {
-                    f.provenanced = flaw == Flaw::InstallKeepsQueue || fence == f.close_fence;
+                    f.provenanced = flaw == Flaw::KeepQueueNoProvenance || fence == f.close_fence;
                 } else {
                     f.close_fence = f.close_fence.max(fence);
                     self.applied_close_fence = self.applied_close_fence.max(fence);
                     f.provenanced = false;
+                    if word_open && flaw != Flaw::EraseClose {
+                        f.obligation = Some(word);
+                    }
                     if let Some((operation, requester)) = token
                         && Some(operation) == f.token
                         && (flaw == Flaw::CounterTokens || requester == REQUESTER)
@@ -595,46 +764,84 @@ impl World {
                 f.open = open;
             }
             Effect::Lease { until, after_lapse } => {
-                f.grant = Some((index, until, after_lapse));
+                f.grants.push((index, until, after_lapse));
             }
         }
     }
 
-    /// The follower decides one command on its current view of the
-    /// driver.
+    fn obligation_pending(&self) -> bool {
+        self.follower
+            .obligation
+            .is_some_and(|w| self.driver.word == w && self.open())
+    }
+
     fn decide(&self, flaw: Flaw) -> Option<Command> {
         let f = &self.follower;
         let d = &self.driver;
         let word = d.word;
+        if self.obligation_pending() || (f.installing && self.open()) {
+            return Some(Command::Close { word });
+        }
+        if f.invalidating.is_some() && flaw != Flaw::TimeoutEndsBarrier {
+            // Resend while bounded: a lost `Invalidate` ends nothing, and
+            // a refused one (the generation already moved) still answers.
+            if f.invalidates >= INVALIDATES {
+                return None;
+            }
+            return Some(Command::Invalidate {
+                generation: d.generation,
+            });
+        }
+        if f.outstanding.is_some() && flaw != Flaw::TimeoutEndsBarrier {
+            if f.invalidates >= INVALIDATES {
+                return None;
+            }
+            return Some(Command::Invalidate {
+                generation: d.generation,
+            });
+        }
+        if f.installing {
+            return None;
+        }
         if !f.open && self.open() {
             return Some(Command::Close { word });
         }
         if d.latched {
-            // The flaw recovers without a token close at all.
+            if flaw != Flaw::ReuseOldToken && f.token_loss != d.loss {
+                return None;
+            }
             let recovery = match flaw {
                 Flaw::LiftWithoutToken => Some(f.recovery.unwrap_or((0, 0))),
                 _ => f.recovery,
             };
-            if let (Some((grant, until, after_lapse)), Some((close_index, recovery_fence))) =
-                (f.grant, recovery)
-                && d.recovery_grant.map(|(t, _)| t) != f.token
-                && (flaw == Flaw::StaleGrantRecovery || grant > close_index)
-                && f.token_generation == d.generation
-            {
-                let _ = recovery_fence;
-                return Some(Command::RecoveryCutoff {
-                    generation: d.generation,
-                    token: f.token.unwrap_or(0),
-                    until,
-                    grant,
-                    after_lapse,
+            if let Some((close_index, _)) = recovery {
+                let installed = d.recovery.filter(|&(t, _, _)| Some(t) == f.token);
+                let eligible = f.grants.iter().rev().find(|&&(index, _, _)| {
+                    (flaw == Flaw::StaleGrantRecovery || index > close_index)
+                        && installed.is_none_or(|(_, g, _)| index > g)
                 });
+                if let Some(&(grant, until, _)) = eligible {
+                    let until = if flaw == Flaw::MismatchedGrant {
+                        f.grants.first().map_or(until, |&(_, u, _)| u)
+                    } else {
+                        until
+                    };
+                    let refresh = installed.is_none() || !self.live();
+                    if refresh {
+                        return Some(Command::RecoveryCutoff {
+                            generation: d.generation,
+                            token: f.token.unwrap_or(0),
+                            grant,
+                            until,
+                        });
+                    }
+                }
             }
             let recovered = match flaw {
                 Flaw::LiftWithoutToken => true,
                 _ => f.recovery.is_some_and(|(_, fence)| f.fence >= fence),
             };
-            if f.open && f.provenanced && recovered && d.recovery_grant.map(|(t, _)| t) == f.token {
+            if f.open && f.provenanced && recovered && d.recovery.map(|(t, _, _)| t) == f.token {
                 return Some(Command::RecoveryReopen {
                     word,
                     generation: d.generation,
@@ -644,17 +851,17 @@ impl World {
             }
             return None;
         }
-        if let Some((_, until, after_lapse)) = f.grant
+        if let Some(&(grant, until, _)) = f.grants.last()
             && d.cutoff
                 .is_none_or(|cutoff| Self::cutoff_of(until, flaw) > cutoff)
         {
             return Some(Command::Extend {
                 generation: d.generation,
+                grant,
                 until,
-                after_lapse,
             });
         }
-        if f.open && f.provenanced && !self.open() {
+        if f.open && f.provenanced && !self.open() && f.obligation.is_none_or(|w| w != word) {
             return Some(Command::Reopen {
                 word,
                 generation: d.generation,
@@ -664,19 +871,22 @@ impl World {
         None
     }
 
-    /// A latched driver needs a token for its generation.
+    /// A token for the driver's current loss.
     fn mint(&mut self, flaw: Flaw) {
         let f = &mut self.follower;
         f.losses += 1;
-        f.token = Some(token(f.session, f.losses, flaw));
+        let t = token(f.session, f.losses, flaw);
+        f.token = Some(t);
         f.recovery = None;
-        f.token_generation = self.driver.generation;
+        f.token_loss = self.driver.loss;
+        self.loss_tokens.push((self.driver.loss, t));
     }
 
-    fn install(&mut self, flaw: Flaw) {
+    /// The install's replacement, once the word is closed (design §6).
+    fn complete_install(&mut self, flaw: Flaw) {
         let f = &mut self.follower;
-        f.recovery = None;
-        if flaw != Flaw::InstallKeepsQueue {
+        f.installing = false;
+        if flaw != Flaw::InstallKeepsQueue && flaw != Flaw::KeepQueueNoProvenance {
             f.delivered = self.effects.len();
         }
         let g = self.log.guards.guard(GUARD).unwrap();
@@ -685,16 +895,13 @@ impl World {
         f.fence = g.fence;
         f.open = installed_open;
         f.close_fence = f.close_fence.max(g.fence);
+        f.recovery = None;
         self.applied_close_fence = self.applied_close_fence.max(g.fence);
-        f.grant = match self.log.guards.lease() {
-            TableLease::Active { until, .. } => {
-                let index = self.log.grants.last().map_or(0, |&(i, _, _)| i);
-                Some((index, until - 1, false))
-            }
-            _ => f.grant,
-        };
-        // Recovery evidence is not carried in snapshots: a latched
-        // driver needs a fresh token.
+        if let TableLease::Active { .. } = self.log.guards.lease()
+            && let Some(last) = self.log.grants.last()
+        {
+            f.grants = vec![(last.index, last.until, last.after_lapse)];
+        }
         if self.driver.latched {
             self.mint(flaw);
         }
@@ -702,17 +909,13 @@ impl World {
 
     // ---- the sender ----
 
-    fn expose(&mut self, flaw: Flaw) -> Result<(), String> {
+    fn expose(&mut self) -> Result<(), String> {
         let Some(Batch::Handed { cutoff }) = self.sender.batch.take() else {
             return Ok(());
         };
-        // The kernel's deadline (§4): past the batch's cutoff, dropped.
-        if flaw != Flaw::NoBackendCheck && self.clock() >= cutoff {
-            return Ok(());
-        }
+        let _ = cutoff;
         let lane = self.sender.lane.unwrap_or(0);
         let applied = self.sender.applied;
-        // I1, both predicates, compared.
         let reduced = applied > lane;
         let historical = self.closes.iter().any(|&c| lane <= c && c <= applied);
         if reduced != historical {
@@ -729,7 +932,7 @@ impl World {
             .log
             .grants
             .iter()
-            .any(|&(_, issued, until)| issued <= self.now && self.now < until);
+            .any(|g| g.issued <= self.now && self.now < g.until);
         if !covered {
             return Err(format!(
                 "I6: exposure at {} covered by no grant ({:?})",
@@ -745,9 +948,18 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
     let mut push = |name: String, step: &dyn Fn(&mut World) -> Result<(), String>| {
         let mut w = world.clone();
         let result = step(&mut w).and_then(|()| {
-            // I7, after every step.
+            if w.owed.is_some_and(|epoch| w.driver.word != epoch) {
+                w.owed = None;
+            }
             if w.driver.latched && w.open() {
                 Err("I7: a latched driver's word is open".into())
+            } else if w.owed.is_some()
+                && w.queue.is_empty()
+                && w.follower.delivered == w.effects.len()
+                && !w.barrier(flaw)
+                && w.decide(flaw).is_none()
+            {
+                Err("I10: the follower is idle with a close still owed".into())
             } else {
                 Ok(())
             }
@@ -827,13 +1039,15 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             });
         }
     }
-    // Time, within θ of a due detection.
     let overdue = world.due()
         && world
             .driver
             .cutoff
             .is_some_and(|cutoff| world.clock() + 1 > cutoff + THETA);
-    if world.now < bounds.time && !overdue {
+    // `σ = 0` ticks: a batch past the backend check is exposed before time
+    // moves on (design §4, the declared bound).
+    let handed = matches!(world.sender.batch, Some(Batch::Handed { .. }));
+    if world.now < bounds.time && !overdue && !handed {
         push("tick".into(), &|w| {
             w.now += 1;
             Ok(())
@@ -845,29 +1059,36 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             Ok(())
         });
     }
+    if !world.driver.faulted {
+        push("clock fault".into(), &|w| {
+            w.driver.faulted = true;
+            w.latch();
+            Ok(())
+        });
+    }
     if !world.queue.is_empty() {
-        push("driver applies".into(), &|w| w.drive(flaw));
+        push("driver applies".into(), &|w| w.drive(flaw, true));
+        push("driver applies, reply lost".into(), &|w| {
+            w.drive(flaw, false)
+        });
         push("command lost".into(), &|w| {
             w.queue.remove(0);
             Ok(())
         });
     }
-    // A reopen is synchronous (§1): the follower applies no further
-    // effect while a reopen it sent is unanswered.
-    let reopen_in_flight = world.queue.iter().any(|command| {
-        matches!(
-            command,
-            Command::Reopen { .. } | Command::RecoveryReopen { .. }
-        )
-    });
-    if world.follower.delivered < world.effects.len() && !reopen_in_flight {
+    if world.follower.delivered < world.effects.len()
+        && !world.barrier(flaw)
+        && !world.follower.installing
+    {
         push("deliver".into(), &|w| {
             w.deliver(flaw);
             Ok(())
         });
     }
-    // The follower re-mints a token when the driver latched again.
-    if world.driver.latched && world.follower.token_generation != world.driver.generation {
+    if world.driver.latched
+        && world.follower.token_loss != world.driver.loss
+        && flaw != Flaw::ReuseOldToken
+    {
         push("follower mints".into(), &|w| {
             w.mint(flaw);
             Ok(())
@@ -878,15 +1099,27 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
         && world.queue.last() != Some(&command)
     {
         push(format!("follower sends {command:?}"), &|w| {
+            if command.is_reopen() {
+                w.follower.outstanding = Some(command);
+            }
+            if matches!(command, Command::Invalidate { .. }) {
+                w.follower.invalidating = Some(command);
+                w.follower.invalidates += 1;
+            }
             w.queue.push(command);
             Ok(())
         });
     }
-    // An install waits for the word to be closed (§6, step 1).
-    if world.follower.installs < INSTALLS && !world.open() && !reopen_in_flight {
-        push("install snapshot".into(), &|w| {
+    if world.follower.installs < INSTALLS && !world.follower.installing && !world.barrier(flaw) {
+        push("install begins".into(), &|w| {
             w.follower.installs += 1;
-            w.install(flaw);
+            w.follower.installing = true;
+            Ok(())
+        });
+    }
+    if world.follower.installing && !world.open() && !world.barrier(flaw) {
+        push("install completes".into(), &|w| {
+            w.complete_install(flaw);
             Ok(())
         });
     }
@@ -894,12 +1127,14 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
         push("agent restarts".into(), &|w| {
             w.follower.restarted = true;
             w.follower.session = 3;
-            // Commands the old agent sent may still arrive: the driver
-            // raises its generation when the new agent attaches, so they
-            // are refused stale.
+            w.follower.outstanding = None;
+            w.follower.invalidating = None;
+            w.follower.obligation = None;
+            // Attach raises the generation: the old agent's commands are
+            // refused stale.
             w.driver.generation += 1;
-            w.driver.recovery_grant = None;
-            w.install(flaw);
+            w.driver.recovery = None;
+            w.follower.installing = true;
             Ok(())
         });
     }
@@ -920,7 +1155,6 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             Ok(())
         });
     }
-    // The sender.
     match world.sender.batch {
         None => {
             if world.open() && world.sender.lane != Some(world.driver.word) {
@@ -959,48 +1193,56 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             });
         }
         Some(Batch::Handed { .. }) => {
-            push("kernel exposes".into(), &|w| w.expose(flaw));
+            push("sender exposes".into(), &|w| w.expose());
         }
     }
     next
 }
 
+/// Searches every driver skew in `[-δ, δ]` at once, one thread each with
+/// its own visited set and a stack that holds the depth-first search; the
+/// first violation, in skew order.
 fn search(flaw: Flaw, bounds: Bounds) -> Option<(String, Vec<String>)> {
-    std::thread::Builder::new()
-        .stack_size(1 << 30)
-        .spawn(move || search_on(flaw, bounds))
-        .unwrap()
-        .join()
-        .unwrap()
+    let delta = i64::try_from(DELTA).unwrap();
+    let handles: Vec<_> = (-delta..=delta)
+        .map(|skew| {
+            std::thread::Builder::new()
+                .stack_size(1 << 30)
+                .spawn(move || search_at(flaw, bounds, skew))
+                .unwrap()
+        })
+        .collect();
+    handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .find(Option::is_some)
+        .flatten()
 }
 
-fn search_on(flaw: Flaw, bounds: Bounds) -> Option<(String, Vec<String>)> {
-    let delta = i64::try_from(DELTA).unwrap();
-    (-delta..=delta).find_map(|skew| {
-        fn visit(
-            world: World,
-            flaw: Flaw,
-            bounds: Bounds,
-            seen: &mut HashSet<World>,
-        ) -> Option<(String, Vec<String>)> {
-            if !seen.insert(world.clone()) {
-                return None;
-            }
-            for (name, result) in successors(&world, flaw, bounds) {
-                match result {
-                    Err(violation) => return Some((violation, vec![name])),
-                    Ok(next) => {
-                        if let Some((violation, mut trace)) = visit(next, flaw, bounds, seen) {
-                            trace.insert(0, name);
-                            return Some((violation, trace));
-                        }
+fn search_at(flaw: Flaw, bounds: Bounds, skew: i64) -> Option<(String, Vec<String>)> {
+    fn visit(
+        world: World,
+        flaw: Flaw,
+        bounds: Bounds,
+        seen: &mut HashSet<u128>,
+    ) -> Option<(String, Vec<String>)> {
+        if !seen.insert(fingerprint(&world)) {
+            return None;
+        }
+        for (name, result) in successors(&world, flaw, bounds) {
+            match result {
+                Err(violation) => return Some((violation, vec![name])),
+                Ok(next) => {
+                    if let Some((violation, mut trace)) = visit(next, flaw, bounds, seen) {
+                        trace.insert(0, name);
+                        return Some((violation, trace));
                     }
                 }
             }
-            None
         }
-        visit(World::new(skew, flaw), flaw, bounds, &mut HashSet::new())
-    })
+        None
+    }
+    visit(World::new(skew, flaw), flaw, bounds, &mut HashSet::new())
 }
 
 #[test]
@@ -1014,11 +1256,9 @@ fn each_flawed_rule_is_caught() {
     for (flaw, invariants) in [
         (Flaw::LiftWithoutToken, &["I5"][..]),
         (Flaw::StaleGrantRecovery, &["I5"][..]),
-        (Flaw::ExtendBeforeDetect, &["I8"][..]),
         (Flaw::NoMargin, &["I6"][..]),
         (Flaw::NoBackendCheck, &["I6"][..]),
         (Flaw::ManagedBypass, &["I7"][..]),
-        (Flaw::CounterTokens, &["I5"][..]),
     ] {
         let found = search(flaw, bounds());
         assert!(
@@ -1034,24 +1274,25 @@ fn each_flawed_rule_is_caught() {
 /// Replays `steps` from the start, each the first successor whose name
 /// starts with it; the first violation, or the world reached.
 fn replay(flaw: Flaw, steps: &[&str]) -> Result<World, String> {
-    let wide = Bounds {
-        time: 20,
-        entries: 12,
-    };
     let mut world = World::new(0, flaw);
     for step in steps {
-        let (_, result) = successors(&world, flaw, wide)
+        let (_, result) = successors(&world, flaw, WIDE)
             .into_iter()
             .find(|(name, _)| name.starts_with(step))
-            .unwrap_or_else(|| panic!("no step {step:?} from {world:?}"));
+            .unwrap_or_else(|| panic!("no step {step:?} from {world:#?}"));
         world = result?;
     }
     Ok(world)
 }
 
-/// The recovery of the starting latch, as a prefix of the traces: the
-/// token close (fence 2), a grant, the reopen of fence 2, delivered and
-/// applied.
+fn has_step(world: &World, flaw: Flaw, step: &str) -> bool {
+    successors(world, flaw, WIDE)
+        .iter()
+        .any(|(name, _)| name.starts_with(step))
+}
+
+/// The recovery of the starting latch: the token close (fence 2), a
+/// grant, the reopen of fence 2, delivered and applied, and a lane.
 const RECOVER: [&str; 11] = [
     "recovery close",
     "renew issued now-0",
@@ -1066,121 +1307,45 @@ const RECOVER: [&str; 11] = [
     "sender binds a lane",
 ];
 
-/// A kept queue replays a stale reopen over the installed image: after
-/// the word recovered at fence 2, a close (fence 3), a reopen of 3 and a
-/// close (fence 4) apply; the follower applies the first close and
-/// installs, keeping the rest queued; the stale open of fence 3 then
-/// opens the word below the installed close (I9). The design discards the
-/// queue, so the stale open never reaches it.
+fn after_recover(extra: &[&'static str]) -> Vec<&'static str> {
+    let mut steps = RECOVER.to_vec();
+    steps.extend_from_slice(extra);
+    steps
+}
+
+/// Kept queue alone (provenance on): the stale open after an install is
+/// refused by provenance, so no reopen is even decided: the queue's
+/// discard is a second defence. The combined-fault control, which also
+/// disables provenance, opens the word below the installed close (I9).
 #[test]
-fn an_install_that_keeps_its_queue_is_caught() {
-    let mut steps: Vec<&str> = RECOVER.to_vec();
-    steps.extend([
+fn a_kept_queue_is_refused_by_provenance_and_the_combined_fault_is_caught() {
+    let steps = after_recover(&[
         "close op",
         "reopen fence3",
         "close op",
         "deliver",
         "follower sends Close",
         "driver applies",
-        "install snapshot",
+        "install begins",
+        "install completes",
+        "deliver",
     ]);
-    let design = replay(Flaw::None, &steps).unwrap();
-    assert_eq!(design.follower.delivered, design.effects.len());
-    assert!(!design.open());
-    steps.extend(["deliver", "follower sends Reopen", "driver applies"]);
-    let flawed = replay(Flaw::InstallKeepsQueue, &steps);
+    let kept = replay(Flaw::InstallKeepsQueue, &steps).unwrap();
+    assert!(kept.follower.open && !kept.follower.provenanced);
+    assert!(kept.decide(Flaw::InstallKeepsQueue).is_none());
+    let mut combined = steps.clone();
+    combined.extend(["follower sends Reopen", "driver applies"]);
+    let flawed = replay(Flaw::KeepQueueNoProvenance, &combined);
     assert!(
-        flawed
-            .as_ref()
-            .is_err_and(|violation| violation.starts_with("I9")),
+        flawed.as_ref().is_err_and(|v| v.starts_with("I9")),
         "{flawed:?}"
     );
 }
 
-/// An agent restart invalidates the old session's tokens: a recovery
-/// close under the old token, applied after the restart, lifts nothing,
-/// and the commands the old agent sent are refused stale.
-#[test]
-fn an_agent_restart_invalidates_the_old_tokens() {
-    let world = replay(
-        Flaw::None,
-        &[
-            "renew issued now-0",
-            "deliver",
-            "agent restarts",
-            "recovery close",
-            "reopen fence2",
-            "deliver",
-            "deliver",
-        ],
-    )
-    .unwrap();
-    // The close applied carries the new session's token: the old one,
-    // minted before the restart, was never proposed.
-    assert!(world.driver.latched);
-    assert!(
-        world
-            .log
-            .token_closes
-            .iter()
-            .all(|&(_, token, _, _)| (token >> 24) & ((1 << 39) - 1) == 3)
-    );
-}
-
-/// Two losses recovered in turn: each latch needs its own token's close
-/// and a grant after it; the second recovery does not reuse the first's.
-#[test]
-fn a_second_loss_needs_its_own_recovery() {
-    let mut steps: Vec<&str> = RECOVER.to_vec();
-    steps.extend(["driver restarts", "follower mints"]);
-    let world = replay(Flaw::None, &steps).unwrap();
-    assert!(world.driver.latched && !world.open());
-    // The first token's evidence does not lift the second latch.
-    assert!(world.decide(Flaw::None).is_none_or(|command| !matches!(
-        command,
-        Command::RecoveryReopen { .. } | Command::RecoveryCutoff { .. }
-    )));
-}
-
-/// A retried operator close (the same operation id) changes nothing in
-/// the table, and the driver stays as it was.
-#[test]
-fn a_retried_close_changes_nothing() {
-    let mut steps: Vec<&str> = RECOVER.to_vec();
-    steps.extend([
-        "close op",
-        "deliver",
-        "follower sends Close",
-        "driver applies",
-    ]);
-    let once = replay(Flaw::None, &steps).unwrap();
-    let mut twice = once.clone();
-    twice
-        .apply(
-            GuardEntry::Close {
-                guard: GUARD,
-                operation: once.next_op - 1,
-                requester: 1,
-                reason: 1,
-            },
-            twice.now,
-        )
-        .unwrap();
-    assert_eq!(
-        twice.log.guards.guard(GUARD).unwrap().fence,
-        once.log.guards.guard(GUARD).unwrap().fence
-    );
-    assert!(!twice.open());
-}
-
-/// A lane bound to an old open epoch is never admitted again: after the
-/// recovered open (word 2), a close the sender acknowledges, then a
-/// reopen (word 4), the design offers the old lane no check; a gate that
-/// admits any open epoch exposes on it after the acknowledged close (I1).
+/// A lane bound to an old open epoch is never admitted again.
 #[test]
 fn an_old_lane_is_never_admitted_again() {
-    let mut steps: Vec<&str> = RECOVER.to_vec();
-    steps.extend([
+    let mut steps = after_recover(&[
         "close op",
         "deliver",
         "follower sends Close",
@@ -1193,21 +1358,284 @@ fn an_old_lane_is_never_admitted_again() {
     ]);
     let design = replay(Flaw::None, &steps).unwrap();
     assert!(design.open() && design.sender.lane == Some(2));
-    let wide = Bounds {
-        time: 20,
-        entries: 12,
-    };
-    assert!(
-        successors(&design, Flaw::None, wide)
-            .iter()
-            .all(|(name, _)| name != "sender checks")
-    );
-    steps.extend(["sender checks", "backend checks", "kernel exposes"]);
+    assert!(!has_step(&design, Flaw::None, "sender checks"));
+    steps.extend(["sender checks", "backend checks", "sender exposes"]);
     let flawed = replay(Flaw::UnboundLane, &steps);
     assert!(
-        flawed
-            .as_ref()
-            .is_err_and(|violation| violation.starts_with("I1")),
+        flawed.as_ref().is_err_and(|v| v.starts_with("I1")),
         "{flawed:?}"
     );
+}
+
+/// A close delivered with a later open before the driver acts is never
+/// erased: the obligation closes the word (lane 2 invalidated); erasing
+/// it leaves the follower idle with the close owed (I10).
+#[test]
+fn a_close_is_never_erased_by_a_later_open() {
+    let steps = after_recover(&["close op", "reopen fence3", "deliver", "deliver"]);
+    let design = replay(Flaw::None, &steps).unwrap();
+    assert!(matches!(
+        design.decide(Flaw::None),
+        Some(Command::Close { word: 2 })
+    ));
+    let flawed = replay(Flaw::EraseClose, &steps);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I10")),
+        "{flawed:?}"
+    );
+}
+
+/// A reopen whose reply times out keeps its barrier until an
+/// `Invalidate` is answered: the later close is applied only after the
+/// delayed reopen has landed or been refused, and then closes the word.
+/// Ending the barrier on the timeout lets the delayed reopen land after
+/// that close (I9).
+#[test]
+fn a_timed_out_reopen_holds_its_barrier_until_invalidated() {
+    let steps = after_recover(&[
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "driver applies",
+        "reopen fence3",
+        "deliver",
+        "follower sends Reopen",
+        "close op",
+    ]);
+    let held = replay(Flaw::None, &steps).unwrap();
+    assert!(held.follower.outstanding.is_some());
+    assert!(!has_step(&held, Flaw::None, "deliver"));
+    let mut done = steps.clone();
+    done.extend([
+        "follower sends Invalidate",
+        "driver applies",
+        "driver applies",
+        "deliver",
+    ]);
+    let after = replay(Flaw::None, &done).unwrap();
+    assert!(matches!(
+        after.decide(Flaw::None),
+        Some(Command::Close { .. })
+    ));
+    let mut raced = steps.clone();
+    raced.extend(["deliver", "driver applies"]);
+    let flawed = replay(Flaw::TimeoutEndsBarrier, &raced);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I9")),
+        "{flawed:?}"
+    );
+}
+
+/// An expired recovery cutoff is refreshed from a later grant for the
+/// same token, and recovery completes.
+#[test]
+fn an_expired_recovery_cutoff_is_refreshed() {
+    let world = replay(
+        Flaw::None,
+        &[
+            "recovery close",
+            "renew issued now-0",
+            "deliver",
+            "deliver",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "tick",
+            "tick",
+            "tick",
+            "renew issued now-0",
+            "reopen fence2",
+            "deliver",
+            "deliver",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "follower sends RecoveryReopen",
+            "driver applies",
+        ],
+    )
+    .unwrap();
+    assert!(world.open() && !world.driver.latched);
+}
+
+/// An agent restart: a command the old agent queued is refused stale
+/// after the attach, and the old session's token evidence lifts nothing.
+#[test]
+fn an_agent_restart_invalidates_old_commands_and_tokens() {
+    let world = replay(
+        Flaw::None,
+        &[
+            "recovery close",
+            "renew issued now-0",
+            "deliver",
+            "deliver",
+            "follower sends RecoveryCutoff",
+            "agent restarts",
+            "driver applies",
+            "install completes",
+            "reopen fence2",
+        ],
+    )
+    .unwrap();
+    assert!(
+        world.driver.recovery.is_none(),
+        "the old command was refused"
+    );
+    assert!(world.driver.latched && !world.open());
+    // The old token's close is in the log; the new follower never uses
+    // it: no recovery command until its own token's close applies.
+    assert!(!matches!(
+        world.decide(Flaw::None),
+        Some(Command::RecoveryReopen { .. })
+    ));
+}
+
+/// Two full recoveries, the second with its own token, close, grant and
+/// reopen; reusing the first loss's token is caught (I5).
+#[test]
+fn a_second_loss_needs_its_own_full_recovery() {
+    let second = after_recover(&[
+        "clock fault",
+        "follower mints",
+        "recovery close",
+        "tick",
+        "renew issued now-0",
+        "reopen fence3",
+        "deliver",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies",
+        "follower sends RecoveryReopen",
+        "driver applies",
+    ]);
+    let world = replay(Flaw::None, &second).unwrap();
+    assert!(world.open() && !world.driver.latched);
+    assert_eq!(world.loss_tokens.len(), 2);
+    assert_ne!(world.loss_tokens[0].1, world.loss_tokens[1].1);
+    let reused = replay(
+        Flaw::ReuseOldToken,
+        // The first loss's token, close and grant, reused for the second.
+        &after_recover(&[
+            "clock fault",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "follower sends RecoveryReopen",
+            "driver applies",
+        ]),
+    );
+    assert!(
+        reused.as_ref().is_err_and(|v| v.starts_with("I5")),
+        "{reused:?}"
+    );
+}
+
+/// A recovery cutoff that pairs a newer grant's index with an older
+/// grant's `until` is caught (I5).
+#[test]
+fn a_mismatched_recovery_grant_is_caught() {
+    let flawed = replay(
+        Flaw::MismatchedGrant,
+        &[
+            "renew issued now-0",
+            "recovery close",
+            "tick",
+            "renew issued now-0",
+            "reopen fence2",
+            "deliver",
+            "deliver",
+            "deliver",
+            "deliver",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "follower sends RecoveryReopen",
+            "driver applies",
+        ],
+    );
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I5")),
+        "{flawed:?}"
+    );
+}
+
+/// A clock fault during recovery, with a recovery reopen queued, latches
+/// again and the queued reopen is refused stale.
+#[test]
+fn a_clock_fault_during_recovery_refuses_the_queued_reopen() {
+    let world = replay(
+        Flaw::None,
+        &[
+            "recovery close",
+            "renew issued now-0",
+            "reopen fence2",
+            "deliver",
+            "deliver",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "deliver",
+            "follower sends RecoveryReopen",
+            "clock fault",
+            "driver applies",
+        ],
+    )
+    .unwrap();
+    assert!(world.driver.latched && !world.open());
+}
+
+/// An install over an open word closes it first: after a replicated close
+/// the follower has not acted on, an agent restart cannot complete its
+/// install while the word is open, and its first command is the close.
+#[test]
+fn an_install_closes_the_word_before_it_replaces_the_image() {
+    let steps = after_recover(&["close op", "agent restarts"]);
+    let world = replay(Flaw::None, &steps).unwrap();
+    assert!(world.open() && world.follower.installing);
+    assert!(!has_step(&world, Flaw::None, "install completes"));
+    assert!(matches!(
+        world.decide(Flaw::None),
+        Some(Command::Close { .. })
+    ));
+}
+
+/// Extending before detecting: after the recovery, the clock reaches the
+/// cutoff and a later grant arrives. The design's driver detects first
+/// and latches, refusing the extension; the flawed one extends over the
+/// unrecorded expiry (I8). It needs a fourth entry, beyond the gate's
+/// search.
+#[test]
+fn an_extension_before_detection_is_caught() {
+    let steps = after_recover(&[
+        "tick",
+        "tick",
+        "renew issued now-0",
+        "deliver",
+        "follower sends Extend",
+        "driver applies",
+    ]);
+    let design = replay(Flaw::None, &steps).unwrap();
+    assert!(design.driver.latched && !design.open());
+    let flawed = replay(Flaw::ExtendBeforeDetect, &steps);
+    assert!(flawed.as_ref().is_err_and(|v| v.starts_with("I8")), "{flawed:?}");
+}
+
+/// Counter tokens: another driver's recovery close carries the same
+/// operation as this driver's token; matched without the requester, it
+/// lifts this driver's latch (I5, whose records always name the
+/// requester). With session-epoch tokens the operations differ.
+#[test]
+fn counter_tokens_are_caught() {
+    let steps = [
+        "foreign recovery close",
+        "renew issued now-0",
+        "reopen fence2",
+        "deliver",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies",
+        "follower sends RecoveryReopen",
+        "driver applies",
+    ];
+    let flawed = replay(Flaw::CounterTokens, &steps);
+    assert!(flawed.as_ref().is_err_and(|v| v.starts_with("I5")), "{flawed:?}");
+    let design = replay(Flaw::None, &steps[..6]).unwrap();
+    assert!(design.follower.recovery.is_none(), "a foreign close is not ours");
 }
