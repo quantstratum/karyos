@@ -54,6 +54,11 @@ fn c_struct(rust: &str) -> &'static str {
         "ReplayOptions" => "karyos_replay_options",
         "ReplaySubscriptionOptions" => "karyos_replay_subscription_options",
         "SubscriptionEnd" => "karyos_subscription_end",
+        "ClusterClientOptions" => "karyos_cluster_client_options",
+        "ClusterBounds" => "karyos_cluster_bounds",
+        "ClusterStamp" => "karyos_cluster_stamp",
+        "ClusterSend" => "karyos_cluster_send",
+        "ClusterEvent" => "karyos_cluster_event",
         other => panic!("no C struct for the Rust struct `{other}`; extend the table"),
     }
 }
@@ -102,6 +107,15 @@ fn c_type(rust: &str) -> String {
         "*const ReplaySubscriptionOptions" => "const karyos_replay_subscription_options *",
         "*mut ReplaySubscriptionOptions" => "karyos_replay_subscription_options *",
         "*mut SubscriptionEnd" => "karyos_subscription_end *",
+        "*const ClusterClientOptions" => "const karyos_cluster_client_options *",
+        "*mut ClusterClientOptions" => "karyos_cluster_client_options *",
+        "*const ClusterBounds" => "const karyos_cluster_bounds *",
+        "*mut ClusterBounds" => "karyos_cluster_bounds *",
+        "*const ClusterStamp" => "const karyos_cluster_stamp *",
+        "*mut ClusterStamp" => "karyos_cluster_stamp *",
+        "*mut ClusterSend" => "karyos_cluster_send *",
+        "*const ClusterEvent" => "const karyos_cluster_event *",
+        "ClusterEventHandler" => "karyos_cluster_event_handler",
         other => panic!("no C type for the Rust type `{other}`; extend the table"),
     };
     c.to_owned()
@@ -191,6 +205,14 @@ fn header_structs() -> (String, BTreeMap<String, Fields>) {
             .map(str::trim)
             .filter(|field| !field.is_empty())
             .map(|field| {
+                // An array field, `TYPE NAME[N]`: its name carries the
+                // length, as `rust_structs` writes a `[u8; N]`.
+                if let Some((head, length)) =
+                    field.strip_suffix(']').and_then(|f| f.rsplit_once('['))
+                {
+                    let (c, name) = split_name(head);
+                    return (format!("{name}[{}]", length.trim()), c);
+                }
                 let (c, name) = split_name(field);
                 (name, c)
             })
@@ -219,6 +241,17 @@ fn rust_structs() -> BTreeMap<String, Fields> {
                     .trim_end_matches(',')
                     .split_once(':')
                     .expect("name: type");
+                // A byte array, `[u8; N]`: C's `uint8_t NAME[N]`.
+                if let Some(length) = rust
+                    .trim()
+                    .strip_prefix("[u8;")
+                    .and_then(|rest| rest.strip_suffix(']'))
+                {
+                    return (
+                        format!("{}[{}]", name.trim(), length.trim()),
+                        "uint8_t".to_owned(),
+                    );
+                }
                 (name.trim().to_owned(), normalize(&c_type(rust)))
             })
             .collect();
@@ -383,14 +416,40 @@ fn the_fault_hook_is_declared_apart_from_karyos_h() {
     const HOOKS: &str = include_str!("abi/test_hooks.rs");
     assert!(!HEADER.contains("karyos_test_"));
     assert!(!ABI.contains("fn karyos_test_"));
-    assert_eq!(HOOKS.matches("extern \"C\" fn ").count(), 1);
+    // The fault hook and the harness cluster's seven calls (karyos#698).
+    const DECLARED: [&str; 8] = [
+        "int32_t karyos_test_panic_next_duty_cycle(uint64_t driver);",
+        "int32_t karyos_test_cluster_open(const karyos_cluster_bounds *bounds, const uint8_t *primary, const uint8_t *standby, uint64_t *cluster);",
+        "int32_t karyos_test_cluster_close(uint64_t cluster);",
+        "int32_t karyos_test_cluster_register(uint64_t cluster, uint64_t client_id, uint64_t *epoch, karyos_cluster_bounds *bounds, karyos_cluster_stamp *from);",
+        "int32_t karyos_test_cluster_deliver(uint64_t cluster, const karyos_cluster_send *send, const uint8_t *command, size_t length, karyos_cluster_stamp *from, uint32_t *reply, uint64_t *value, uint8_t *buffer, size_t capacity, size_t *written);",
+        "int32_t karyos_test_cluster_leader(uint64_t cluster, uint32_t *has_leader, uint64_t *leader, karyos_cluster_stamp *from);",
+        "int32_t karyos_test_cluster_stop(uint64_t cluster, uint64_t server, uint32_t *has_leader, uint64_t *leader, karyos_cluster_stamp *from);",
+        "int32_t karyos_test_cluster_promote(uint64_t cluster, uint32_t *has_leader, uint64_t *leader, karyos_cluster_stamp *from);",
+    ];
+    assert_eq!(HOOKS.matches("extern \"C\" fn ").count(), DECLARED.len());
     assert!(
         HOOKS.contains(
             "pub extern \"C\" fn karyos_test_panic_next_duty_cycle(driver: u64) -> i32 {"
         )
     );
-    assert_eq!(HOOKS_HEADER.matches("karyos_test_").count(), 1);
-    assert!(HOOKS_HEADER.contains("int32_t karyos_test_panic_next_duty_cycle(uint64_t driver);"));
+    let flat = HOOKS_HEADER
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for declaration in DECLARED {
+        assert!(flat.contains(declaration), "{declaration}");
+        let name = declaration
+            .split_once('(')
+            .and_then(|(head, _)| head.rsplit_once(' '))
+            .map(|(_, name)| name)
+            .unwrap();
+        assert!(
+            HOOKS.contains(&format!("extern \"C\" fn {name}(")),
+            "{name} is not exported"
+        );
+    }
+    assert_eq!(HOOKS_HEADER.matches("karyos_test_").count(), DECLARED.len());
 }
 
 #[test]
@@ -417,7 +476,7 @@ fn every_init_is_an_inline_over_a_sized_export() {
         .into_keys()
         .filter(|name| name.ends_with("_init"))
         .collect();
-    assert_eq!(inits.len(), 7, "{inits:?}");
+    assert_eq!(inits.len(), 10, "{inits:?}");
     let flat = HEADER.split_whitespace().collect::<Vec<_>>().join(" ");
     for name in inits {
         assert!(
@@ -843,5 +902,66 @@ fn the_header_states_the_admission_constants() {
         (NetworkAdmission::LostRequired, ADMISSION_LOST_REQUIRED),
     ] {
         assert_eq!(state.code(), u64::from(code));
+    }
+}
+
+/// The Cluster client's constants (karyos#698): its table bound, the
+/// largest window, the reply codes both ways and the event kinds.
+#[test]
+fn the_header_states_the_cluster_constants() {
+    use crate::api::cluster::{Kind, MAX_CLUSTER_CLIENTS, MAX_WINDOW};
+    let defines = header_defines();
+    assert_eq!(
+        defines["KARYOS_MAX_CLUSTER_CLIENTS"],
+        i64::from(MAX_CLUSTER_CLIENTS)
+    );
+    assert_eq!(defines["KARYOS_CLUSTER_MAX_WINDOW"], i64::from(MAX_WINDOW));
+    for (name, code) in [
+        ("APPLIED", crate::abi::CLUSTER_REPLY_APPLIED),
+        ("RETAINED", crate::abi::CLUSTER_REPLY_RETAINED),
+        ("DUPLICATE", crate::abi::CLUSTER_REPLY_DUPLICATE),
+        ("TOO_LARGE", crate::abi::CLUSTER_REPLY_TOO_LARGE),
+        ("SESSION_EXPIRED", crate::abi::CLUSTER_REPLY_SESSION_EXPIRED),
+        ("WINDOW_FULL", crate::abi::CLUSTER_REPLY_WINDOW_FULL),
+        (
+            "PAYLOAD_MISMATCH",
+            crate::abi::CLUSTER_REPLY_PAYLOAD_MISMATCH,
+        ),
+        ("OUT_OF_ORDER", crate::abi::CLUSTER_REPLY_OUT_OF_ORDER),
+        ("REDIRECT", crate::abi::CLUSTER_REPLY_REDIRECT),
+        (
+            "REDIRECT_NO_LEADER",
+            crate::abi::CLUSTER_REPLY_REDIRECT_NO_LEADER,
+        ),
+    ] {
+        assert_eq!(
+            defines[&format!("KARYOS_CLUSTER_REPLY_{name}")],
+            i64::from(code),
+            "{name}"
+        );
+        // Each code names one reply, which names the code back.
+        let reply = crate::abi::cluster_reply(code).unwrap();
+        assert_eq!(crate::abi::cluster_reply_code(reply), code, "{name}");
+    }
+    assert_eq!(crate::abi::cluster_reply(0), None);
+    assert_eq!(crate::abi::cluster_reply(12), None);
+    for (name, kind) in [
+        ("COMPLETED", Kind::Completed),
+        ("RESEND", Kind::Resend),
+        ("UNKNOWN", Kind::Unknown),
+        ("EXPIRED", Kind::Expired),
+        ("STALE_GENERATION", Kind::StaleGeneration),
+        ("FOREIGN_CLUSTER", Kind::ForeignCluster),
+        ("BUSY", Kind::Busy),
+        ("OUT_OF_ORDER", Kind::OutOfOrder),
+        ("NO_LEADER", Kind::NoLeader),
+        ("GENERATION_CHANGED", Kind::GenerationChanged),
+        ("LEADER_CHANGED", Kind::LeaderChanged),
+    ] {
+        assert_eq!(
+            defines[&format!("KARYOS_CLUSTER_EVENT_{name}")],
+            i64::from(crate::abi::cluster_event_kind(kind)),
+            "{name}"
+        );
     }
 }

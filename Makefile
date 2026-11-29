@@ -4,7 +4,7 @@ CARGO ?= cargo
 # Pinned nightly for Miri: rustc 1.101.0-nightly (6f5da406b 2026-10-10).
 MIRI_TOOLCHAIN ?= nightly-2026-10-11
 
-.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch unsafe-report bench measure timing-build-check miri miri-sys-log-buffer miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check libkaryos-testkit libkaryos-release-check abi-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check raft-eval lint-sync changelog-check lint-linux pre-push
+.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch unsafe-report bench measure timing-build-check miri miri-sys-log-buffer miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check abi-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check raft-eval lint-sync changelog-check lint-linux pre-push
 
 fmt:
 	$(CARGO) fmt --all
@@ -104,6 +104,13 @@ libkaryos-static-check: libkaryos
 # pre-push.
 libkaryos-copies-check: libkaryos
 	scripts/check-libkaryos-copies.sh $(LIBKARYOS_DIR)
+
+# A C program drives the Cluster client against the test kit's harness
+# cluster (karyos#698): libkaryos with the karyos-ffi feature `test-hooks`,
+# in a target directory of its own. It compiles C, so it is not part of
+# pre-push.
+cluster-c-check:
+	CARGO="$(CARGO)" scripts/check-cluster-c.sh
 
 # The C header's ABI manifest (sizes, offsets, constants) matches the
 # committed one, crates/karyos-ffi/abi/manifest.txt: a layout change
