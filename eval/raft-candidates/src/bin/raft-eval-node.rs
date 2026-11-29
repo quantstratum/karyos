@@ -10,7 +10,8 @@
 //! stamped line each (`karyos_raft_eval::record`), its state line
 //! `state <id> <applied> <digest> <deduplicated> <leads> <up>`, and the
 //! allocation probe's line for its own declared path (C5 v2,
-//! "Processes"), and exits 0; a malformed argument prints the usage and
+//! "Processes"), its `stalls` line (`process::Stalls`: its longest loop
+//! gap and disk sync, for a failed run's diagnosis), and exits 0; a malformed argument prints the usage and
 //! exits 2; any other failure prints the error to stderr and exits 1.
 //!
 //! The cores are the W1 variants at its primary batch limit of 16
@@ -140,6 +141,7 @@ fn report(
     if let Some(pool) = pool {
         writeln!(out, "pool {id} {pool:?}")?;
     }
+    writeln!(out, "{}", served.stalls.line(id))?;
     out.flush()
 }
 
