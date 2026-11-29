@@ -3573,5 +3573,892 @@ unsafe fn write_subscription_end(
     unsafe { write_sized(end, SUBSCRIPTION_END_SIZE_0_1, filled) };
 }
 
+// The Cluster client (F10, karyos#698; quantstratum-docs: karyos/SPEC.md
+// §9; owner decisions 2026-10-21, items 37, 44 and 48).
+
+/// The sizes of the first `karyos_cluster_client_options`,
+/// `karyos_cluster_bounds`, `karyos_cluster_stamp` and
+/// `karyos_cluster_send` (ABI 0.1.9).
+const CLUSTER_CLIENT_OPTIONS_SIZE_0_1: u32 = 96;
+const CLUSTER_BOUNDS_SIZE_0_1: u32 = 24;
+const CLUSTER_STAMP_SIZE_0_1: u32 = 48;
+const CLUSTER_SEND_SIZE_0_1: u32 = 80;
+
+/// A Cluster client's options, copied by karyos_cluster_client_open. Fill
+/// it with karyos_cluster_client_options_init, then set client_id, the
+/// leader to send to first (has_leader 1 and leader, or has_leader 0 to
+/// wait for an announcement) and the cluster identities the client
+/// accepts: primary, and standby when has_standby is 1. has_leader and
+/// has_standby are 0 or 1; reserved must be 0. The client never learns an
+/// identity from the wire (ADR-0123).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterClientOptions {
+    /// The struct's size in bytes.
+    pub size: u32,
+    /// 1 when leader names the leader to send to first, 0 otherwise.
+    pub has_leader: u32,
+    /// The client's stable identity, which every request carries.
+    pub client_id: u64,
+    /// The leader to send to first, when has_leader is 1.
+    pub leader: u64,
+    /// 1 when standby is an identity the client accepts, 0 otherwise.
+    pub has_standby: u32,
+    /// Must be 0.
+    pub reserved: u32,
+    /// The live cluster's 32-byte identity.
+    pub primary: [u8; 32],
+    /// Its standby's, when has_standby is 1.
+    pub standby: [u8; 32],
+}
+
+/// The bounds a cluster advertises at registration (item 37): sessions
+/// (S), the window of requests outstanding per session (K, at most
+/// KARYOS_CLUSTER_MAX_WINDOW), the reply bytes (R) and the session expiry
+/// in log-time nanoseconds (TTL). None may be 0. The caller passes what the
+/// cluster sent to karyos_cluster_client_registered, and
+/// karyos_cluster_client_bounds writes the ones the session holds by the
+/// caller's size.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterBounds {
+    /// The struct's size in bytes.
+    pub size: u32,
+    /// Live sessions at most (S).
+    pub sessions: u32,
+    /// Requests outstanding per session (K).
+    pub window: u32,
+    /// Bytes per reply at most (R).
+    pub response_bytes: u32,
+    /// Session expiry, in log-time nanoseconds since its last activity.
+    pub ttl_ns: u64,
+}
+
+/// The identity and generation of the server a registration, answer or
+/// announcement came from, as the caller's transport received it. reserved
+/// must be 0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterStamp {
+    /// The struct's size in bytes.
+    pub size: u32,
+    /// Must be 0.
+    pub reserved: u32,
+    /// The server's cluster generation.
+    pub generation: u64,
+    /// The server's 32-byte cluster identity.
+    pub cluster: [u8; 32],
+}
+
+/// A request to send, written by karyos_cluster_client_submit and
+/// karyos_cluster_client_retry. The caller sets size to
+/// sizeof(karyos_cluster_send); the rule of karyos_detail applies. The
+/// caller's transport sends the request (client, epoch, sequence,
+/// lowest_unanswered and the command it carries) to server to, for cluster
+/// identity cluster, and feeds the answer back under (epoch, sequence,
+/// attempt).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterSend {
+    /// The struct's size in bytes, set by the caller.
+    pub size: u32,
+    /// The send's attempt: 0 for the first, one more for each resend or
+    /// retry.
+    pub attempt: u32,
+    /// The server to send to.
+    pub to: u64,
+    /// The client's identity.
+    pub client: u64,
+    /// The session's epoch.
+    pub epoch: u64,
+    /// The request's sequence.
+    pub sequence: u64,
+    /// The lowest sequence the client has not seen answered.
+    pub lowest_unanswered: u64,
+    /// The cluster identity the request is for.
+    pub cluster: [u8; 32],
+}
+
+/// One event of a Cluster client, valid only during the handler call. size
+/// is this version's sizeof(karyos_cluster_event): a handler built against
+/// an older header reads only the fields it knows. kind is a
+/// KARYOS_CLUSTER_EVENT_* value and status KARYOS_OK or its typed outcome;
+/// reply is the KARYOS_CLUSTER_REPLY_* a completed request completed with,
+/// 0 otherwise; has_to is 1 when to names a server. The other fields are
+/// those the kind names (KARYOS_CLUSTER_EVENT_COMPLETED), 0 otherwise.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ClusterEvent {
+    /// The struct's size in bytes, set by the library.
+    pub size: u32,
+    /// A `KARYOS_CLUSTER_EVENT_*` value.
+    pub kind: u32,
+    /// `KARYOS_OK` or the event's typed status.
+    pub status: i32,
+    /// The `KARYOS_CLUSTER_REPLY_*` of a completed request, 0 otherwise.
+    pub reply: u32,
+    /// A resend's attempt.
+    pub attempt: u32,
+    /// 1 when to names a server, 0 otherwise.
+    pub has_to: u32,
+    /// The client's identity.
+    pub client: u64,
+    /// The session's epoch, when the event names one.
+    pub epoch: u64,
+    /// The request's sequence, when the event names one.
+    pub sequence: u64,
+    /// The advertised bound hit, the expected sequence, the highest or the
+    /// previous generation.
+    pub value: u64,
+    /// The stale generation refused, or the new one.
+    pub generation: u64,
+    /// The server to send to: a resend's, or the new leader.
+    pub to: u64,
+    /// A resend's lowest unanswered sequence.
+    pub lowest_unanswered: u64,
+    /// A resend's cluster identity, or the foreign one received.
+    pub cluster: [u8; 32],
+}
+
+/// Called once per event with the caller's context and the event, valid
+/// only during the call. It must return normally.
+pub type ClusterEventHandler =
+    Option<unsafe extern "C" fn(context: *mut c_void, event: *const ClusterEvent)>;
+
+/// The `KARYOS_CLUSTER_REPLY_*` codes.
+pub(crate) const CLUSTER_REPLY_APPLIED: u32 = 1;
+pub(crate) const CLUSTER_REPLY_RETAINED: u32 = 2;
+pub(crate) const CLUSTER_REPLY_DUPLICATE: u32 = 3;
+pub(crate) const CLUSTER_REPLY_TOO_LARGE: u32 = 4;
+pub(crate) const CLUSTER_REPLY_SESSION_EXPIRED: u32 = 5;
+pub(crate) const CLUSTER_REPLY_WINDOW_FULL: u32 = 6;
+pub(crate) const CLUSTER_REPLY_PAYLOAD_MISMATCH: u32 = 7;
+pub(crate) const CLUSTER_REPLY_OUT_OF_ORDER: u32 = 8;
+pub(crate) const CLUSTER_REPLY_REDIRECT: u32 = 9;
+pub(crate) const CLUSTER_REPLY_REDIRECT_NO_LEADER: u32 = 10;
+pub(crate) const CLUSTER_REPLY_UNKNOWN: u32 = 11;
+
+/// The `KARYOS_CLUSTER_EVENT_*` codes.
+pub(crate) const CLUSTER_EVENT_COMPLETED: u32 = 1;
+pub(crate) const CLUSTER_EVENT_RESEND: u32 = 2;
+pub(crate) const CLUSTER_EVENT_UNKNOWN: u32 = 3;
+pub(crate) const CLUSTER_EVENT_EXPIRED: u32 = 4;
+pub(crate) const CLUSTER_EVENT_STALE_GENERATION: u32 = 5;
+pub(crate) const CLUSTER_EVENT_FOREIGN_CLUSTER: u32 = 6;
+pub(crate) const CLUSTER_EVENT_BUSY: u32 = 7;
+pub(crate) const CLUSTER_EVENT_OUT_OF_ORDER: u32 = 8;
+pub(crate) const CLUSTER_EVENT_NO_LEADER: u32 = 9;
+pub(crate) const CLUSTER_EVENT_GENERATION_CHANGED: u32 = 10;
+pub(crate) const CLUSTER_EVENT_LEADER_CHANGED: u32 = 11;
+
+/// The pairs of reply codes and replies, one table for both directions.
+const CLUSTER_REPLIES: [(u32, api::cluster::ReplyKind); 11] = {
+    use api::cluster::ReplyKind;
+    [
+        (CLUSTER_REPLY_APPLIED, ReplyKind::Applied),
+        (CLUSTER_REPLY_RETAINED, ReplyKind::Retained),
+        (CLUSTER_REPLY_DUPLICATE, ReplyKind::Duplicate),
+        (CLUSTER_REPLY_TOO_LARGE, ReplyKind::ReplyTooLarge),
+        (CLUSTER_REPLY_SESSION_EXPIRED, ReplyKind::SessionExpired),
+        (CLUSTER_REPLY_WINDOW_FULL, ReplyKind::WindowFull),
+        (CLUSTER_REPLY_PAYLOAD_MISMATCH, ReplyKind::PayloadMismatch),
+        (CLUSTER_REPLY_OUT_OF_ORDER, ReplyKind::OutOfOrder),
+        (CLUSTER_REPLY_REDIRECT, ReplyKind::Redirect),
+        (
+            CLUSTER_REPLY_REDIRECT_NO_LEADER,
+            ReplyKind::RedirectNoLeader,
+        ),
+        (CLUSTER_REPLY_UNKNOWN, ReplyKind::Unknown),
+    ]
+};
+
+/// The reply of `code`, if it names one.
+pub(crate) fn cluster_reply(code: u32) -> Option<api::cluster::ReplyKind> {
+    CLUSTER_REPLIES
+        .iter()
+        .find_map(|&(known, reply)| (known == code).then_some(reply))
+}
+
+/// The code of `reply`.
+pub(crate) fn cluster_reply_code(reply: api::cluster::ReplyKind) -> u32 {
+    CLUSTER_REPLIES
+        .iter()
+        .find_map(|&(code, known)| (known == reply).then_some(code))
+        .unwrap_or(0)
+}
+
+/// The `KARYOS_CLUSTER_EVENT_*` code of `kind`.
+pub(crate) const fn cluster_event_kind(kind: api::cluster::Kind) -> u32 {
+    use api::cluster::Kind;
+    match kind {
+        Kind::Completed => CLUSTER_EVENT_COMPLETED,
+        Kind::Resend => CLUSTER_EVENT_RESEND,
+        Kind::Unknown => CLUSTER_EVENT_UNKNOWN,
+        Kind::Expired => CLUSTER_EVENT_EXPIRED,
+        Kind::StaleGeneration => CLUSTER_EVENT_STALE_GENERATION,
+        Kind::ForeignCluster => CLUSTER_EVENT_FOREIGN_CLUSTER,
+        Kind::Busy => CLUSTER_EVENT_BUSY,
+        Kind::OutOfOrder => CLUSTER_EVENT_OUT_OF_ORDER,
+        Kind::NoLeader => CLUSTER_EVENT_NO_LEADER,
+        Kind::GenerationChanged => CLUSTER_EVENT_GENERATION_CHANGED,
+        Kind::LeaderChanged => CLUSTER_EVENT_LEADER_CHANGED,
+    }
+}
+
+/// `record` as the C ABI hands it to a handler.
+fn cluster_event(record: &api::cluster::Record) -> ClusterEvent {
+    ClusterEvent {
+        size: size_of_u32::<ClusterEvent>(),
+        kind: cluster_event_kind(record.kind),
+        status: record.status.code(),
+        reply: record.reply.map_or(0, cluster_reply_code),
+        attempt: record.attempt,
+        has_to: u32::from(record.to.is_some()),
+        client: record.client,
+        epoch: record.epoch,
+        sequence: record.sequence,
+        value: record.value,
+        generation: record.generation,
+        to: record.to.unwrap_or(0),
+        lowest_unanswered: record.lowest_unanswered,
+        cluster: record.cluster,
+    }
+}
+
+/// `karyos_cluster_client_options` with the defaults: no leader, no
+/// standby, identity 0 and an all-zero primary.
+fn default_cluster_client_options() -> ClusterClientOptions {
+    ClusterClientOptions {
+        size: size_of_u32::<ClusterClientOptions>(),
+        has_leader: 0,
+        client_id: 0,
+        leader: 0,
+        has_standby: 0,
+        reserved: 0,
+        primary: [0; 32],
+        standby: [0; 32],
+    }
+}
+
+/// `karyos_cluster_bounds` with the cluster's default profile.
+fn default_cluster_bounds() -> ClusterBounds {
+    let defaults = karyos_cluster::dedup::DedupConfig::default();
+    ClusterBounds {
+        size: size_of_u32::<ClusterBounds>(),
+        sessions: defaults.sessions,
+        window: defaults.window,
+        response_bytes: defaults.response_bytes,
+        ttl_ns: defaults.ttl,
+    }
+}
+
+/// `karyos_cluster_stamp` of generation 0 and an all-zero identity.
+fn default_cluster_stamp() -> ClusterStamp {
+    ClusterStamp {
+        size: size_of_u32::<ClusterStamp>(),
+        reserved: 0,
+        generation: 0,
+        cluster: [0; 32],
+    }
+}
+
+/// As `karyos_cluster_client_options_init_sized` with the struct's first
+/// size (ABI 0.1.9): the symbol a binary built against an older header
+/// calls (owner item 48's option A).
+///
+/// # Safety
+///
+/// `options` is null or points to a writable `karyos_cluster_client_options`
+/// of at least that size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_options_init(
+    options: *mut ClusterClientOptions,
+) -> i32 {
+    init_0_1(CLUSTER_CLIENT_OPTIONS_SIZE_0_1, |size| {
+        // SAFETY: the caller's contract on `options`, of at least the first
+        // size.
+        unsafe { karyos_cluster_client_options_init_sized(options, size) }
+    })
+}
+
+/// Fills options with the defaults and its size.
+///
+/// # Safety
+///
+/// `options` is null or points to `size` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_options_init_sized(
+    options: *mut ClusterClientOptions,
+    size: usize,
+) -> i32 {
+    guard(|| {
+        let filled = default_cluster_client_options();
+        // SAFETY: the caller's contract on `options` and `size`.
+        unsafe { init_sized(options, size, CLUSTER_CLIENT_OPTIONS_SIZE_0_1, filled) }
+    })
+}
+
+/// As `karyos_cluster_bounds_init_sized` with the struct's first size.
+///
+/// # Safety
+///
+/// `bounds` is null or points to a writable `karyos_cluster_bounds` of at
+/// least that size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_bounds_init(bounds: *mut ClusterBounds) -> i32 {
+    init_0_1(CLUSTER_BOUNDS_SIZE_0_1, |size| {
+        // SAFETY: the caller's contract on `bounds`, of at least the first
+        // size.
+        unsafe { karyos_cluster_bounds_init_sized(bounds, size) }
+    })
+}
+
+/// Fills bounds with the cluster's default profile and its size.
+///
+/// # Safety
+///
+/// `bounds` is null or points to `size` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_bounds_init_sized(
+    bounds: *mut ClusterBounds,
+    size: usize,
+) -> i32 {
+    guard(|| {
+        let filled = default_cluster_bounds();
+        // SAFETY: the caller's contract on `bounds` and `size`.
+        unsafe { init_sized(bounds, size, CLUSTER_BOUNDS_SIZE_0_1, filled) }
+    })
+}
+
+/// As `karyos_cluster_stamp_init_sized` with the struct's first size.
+///
+/// # Safety
+///
+/// `stamp` is null or points to a writable `karyos_cluster_stamp` of at
+/// least that size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_stamp_init(stamp: *mut ClusterStamp) -> i32 {
+    init_0_1(CLUSTER_STAMP_SIZE_0_1, |size| {
+        // SAFETY: the caller's contract on `stamp`, of at least the first
+        // size.
+        unsafe { karyos_cluster_stamp_init_sized(stamp, size) }
+    })
+}
+
+/// Fills stamp with generation 0, an all-zero identity and its size.
+///
+/// # Safety
+///
+/// `stamp` is null or points to `size` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_stamp_init_sized(
+    stamp: *mut ClusterStamp,
+    size: usize,
+) -> i32 {
+    guard(|| {
+        let filled = default_cluster_stamp();
+        // SAFETY: the caller's contract on `stamp` and `size`.
+        unsafe { init_sized(stamp, size, CLUSTER_STAMP_SIZE_0_1, filled) }
+    })
+}
+
+/// Reads a caller's stamp by its size: its identity and generation.
+///
+/// # Safety
+///
+/// As [`read_sized`].
+unsafe fn read_stamp(from: *const ClusterStamp) -> Result<([u8; 32], u64), Status> {
+    // SAFETY: the caller's contract on `from`.
+    let stamp = unsafe { read_sized(from, CLUSTER_STAMP_SIZE_0_1, default_cluster_stamp()) }?;
+    if stamp.reserved != 0 {
+        return Err(Status::InvalidArgument);
+    }
+    Ok((stamp.cluster, stamp.generation))
+}
+
+/// Checks a caller's `karyos_cluster_send` before anything is sent: not
+/// null, aligned for its size, and at least the first size.
+///
+/// # Safety
+///
+/// `send` is null or points to the caller's struct whose first field is the
+/// `uint32_t` size.
+unsafe fn cluster_send_writable(send: *mut ClusterSend) -> bool {
+    if !sized_struct(send) {
+        return false;
+    }
+    // SAFETY: `send` is non-null and aligned for its `uint32_t` size, and
+    // points to the caller's struct (its contract).
+    let size = unsafe { send.cast::<u32>().read() };
+    size >= CLUSTER_SEND_SIZE_0_1
+}
+
+/// Writes `sent` through `send` by the caller's size.
+///
+/// # Safety
+///
+/// As [`write_sized`].
+unsafe fn write_cluster_send(send: *mut ClusterSend, sent: api::cluster::Sent) {
+    // SAFETY: the caller's contract, passed on.
+    unsafe {
+        write_sized(send, CLUSTER_SEND_SIZE_0_1, |size| ClusterSend {
+            size,
+            attempt: sent.attempt,
+            to: sent.to,
+            client: sent.client,
+            epoch: sent.epoch,
+            sequence: sent.sequence,
+            lowest_unanswered: sent.lowest_unanswered,
+            cluster: sent.cluster,
+        });
+    };
+}
+
+/// Opens a Cluster client with no session and writes its handle. The
+/// client is the failover state of SPEC.md §9. The handle carries no
+/// transport, and libkaryos has no Cluster transport: the caller's own
+/// transport moves every request and reply. It sends what
+/// karyos_cluster_client_submit, karyos_cluster_client_retry and a
+/// KARYOS_CLUSTER_EVENT_RESEND name, and feeds the client what it receives
+/// (karyos_cluster_client_registered, _replied, _leader_changed,
+/// _timed_out). A failed open opens nothing.
+///
+/// # Safety
+///
+/// `options` points to a readable `karyos_cluster_client_options` whose
+/// `size` is set; `cluster` points to a writable `uint64_t`. A null or
+/// misaligned one, a `size` below the first version's (96), a has_leader
+/// or has_standby other than 0 or 1, or a nonzero reserved returns
+/// `KARYOS_E_INVALID_ARGUMENT` with nothing written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_open(
+    options: *const ClusterClientOptions,
+    cluster: *mut u64,
+) -> i32 {
+    guard(|| {
+        if !writable(cluster) {
+            return Status::InvalidArgument;
+        }
+        let defaults = default_cluster_client_options();
+        // SAFETY: the caller's contract on `options`.
+        let raw = match unsafe { read_sized(options, CLUSTER_CLIENT_OPTIONS_SIZE_0_1, defaults) } {
+            Ok(raw) => raw,
+            Err(status) => return status,
+        };
+        if raw.reserved != 0 || raw.has_leader > 1 || raw.has_standby > 1 {
+            return Status::InvalidArgument;
+        }
+        let options = api::cluster::Options {
+            client_id: raw.client_id,
+            leader: (raw.has_leader == 1).then_some(raw.leader),
+            primary: raw.primary,
+            standby: (raw.has_standby == 1).then_some(raw.standby),
+        };
+        match api::cluster::open(options) {
+            Ok(handle) => {
+                // SAFETY: `cluster` is non-null and aligned, and the
+                // caller's contract makes it a writable `uint64_t`.
+                unsafe { cluster.write(handle.raw()) };
+                Status::Ok
+            }
+            Err(failure) => failure.status,
+        }
+    })
+}
+
+/// Closes the Cluster client. Its queued events are dropped.
+#[unsafe(no_mangle)]
+pub extern "C" fn karyos_cluster_client_close(cluster: u64) -> i32 {
+    guard(|| match api::cluster::close(Handle::from_raw(cluster)) {
+        Ok(()) => Status::Ok,
+        Err(status) => status,
+    })
+}
+
+/// Feeds the client the session the cluster opened for it: its epoch and
+/// the bounds it advertised, which the client holds to from now on, from
+/// the server stamped from. A newer session replaces the one held, each
+/// request still outstanding reported KARYOS_CLUSTER_EVENT_UNKNOWN; the
+/// same one again changes nothing. A registration of a cluster the client
+/// does not accept is KARYOS_E_FOREIGN_CLUSTER, of a generation below the
+/// highest seen KARYOS_E_STALE_GENERATION (each also an event), of an epoch
+/// below the one held KARYOS_E_STALE_SESSION; none changes the session. A
+/// zero bound or a window above KARYOS_CLUSTER_MAX_WINDOW is
+/// KARYOS_E_INVALID_ARGUMENT. KARYOS_E_TOO_MANY_PENDING: too many events
+/// wait unpolled; nothing changed, poll and feed it again.
+///
+/// # Safety
+///
+/// `bounds` and `from` point to readable structs whose `size` is set; a
+/// null or misaligned one, a `size` below its first version's, or a
+/// nonzero reserved returns `KARYOS_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_registered(
+    cluster: u64,
+    epoch: u64,
+    bounds: *const ClusterBounds,
+    from: *const ClusterStamp,
+) -> i32 {
+    guard(|| {
+        // SAFETY: the caller's contract on `bounds`.
+        let raw = match unsafe {
+            read_sized(bounds, CLUSTER_BOUNDS_SIZE_0_1, default_cluster_bounds())
+        } {
+            Ok(raw) => raw,
+            Err(status) => return status,
+        };
+        // SAFETY: the caller's contract on `from`.
+        let from = match unsafe { read_stamp(from) } {
+            Ok(from) => from,
+            Err(status) => return status,
+        };
+        let bounds = api::cluster::Bounds {
+            sessions: raw.sessions,
+            window: raw.window,
+            response_bytes: raw.response_bytes,
+            ttl_ns: raw.ttl_ns,
+        };
+        match api::cluster::registered(Handle::from_raw(cluster), epoch, bounds, from) {
+            Ok(()) => Status::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// The client's next request, written through send for the caller's
+/// transport to send to its leader, with the client's identity and the
+/// session's next sequence. Refused before anything is sent, with nothing
+/// written: KARYOS_E_NOT_REGISTERED without a session;
+/// KARYOS_E_WINDOW_FULL while the advertised window of requests is
+/// outstanding (detail's value: the window); KARYOS_E_NO_LEADER with no
+/// leader known; KARYOS_E_SEQUENCES_EXHAUSTED. detail may be null.
+///
+/// # Safety
+///
+/// `send` points to a writable `karyos_cluster_send` whose `size` is set; a
+/// null or misaligned one, or a `size` below 80, returns
+/// `KARYOS_E_INVALID_ARGUMENT` before the client takes a sequence.
+/// `detail` is null or a `karyos_detail` whose `size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_submit(
+    cluster: u64,
+    send: *mut ClusterSend,
+    detail: *mut Detail,
+) -> i32 {
+    guard(|| {
+        // SAFETY: the caller's contract on `send`.
+        if !unsafe { cluster_send_writable(send) } {
+            return Status::InvalidArgument;
+        }
+        match api::cluster::submit(Handle::from_raw(cluster)) {
+            Ok(sent) => {
+                // SAFETY: the caller's contract on `send`, checked above.
+                unsafe { write_cluster_send(send, sent) };
+                Status::Ok
+            }
+            Err(failure) => {
+                // SAFETY: the caller's contract on `detail`.
+                unsafe { write_detail(detail, failure) };
+                failure.status
+            }
+        }
+    })
+}
+
+/// The caller's retry of request sequence, outstanding or unknown: the
+/// same request, a new attempt, to the current leader, written through
+/// send. The client never resends an unknown request on its own: this call
+/// is how it is sent again, and the cluster's deduplication answers it
+/// with the reply it kept rather than applying it twice.
+/// KARYOS_E_NOT_OUTSTANDING for a sequence with an outcome or never
+/// submitted (detail's value: the sequence); otherwise as
+/// karyos_cluster_client_submit.
+///
+/// # Safety
+///
+/// As `karyos_cluster_client_submit`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_retry(
+    cluster: u64,
+    sequence: u64,
+    send: *mut ClusterSend,
+    detail: *mut Detail,
+) -> i32 {
+    guard(|| {
+        // SAFETY: the caller's contract on `send`.
+        if !unsafe { cluster_send_writable(send) } {
+            return Status::InvalidArgument;
+        }
+        match api::cluster::retry(Handle::from_raw(cluster), sequence) {
+            Ok(sent) => {
+                // SAFETY: the caller's contract on `send`, checked above.
+                unsafe { write_cluster_send(send, sent) };
+                Status::Ok
+            }
+            Err(failure) => {
+                // SAFETY: the caller's contract on `detail`.
+                unsafe { write_detail(detail, failure) };
+                failure.status
+            }
+        }
+    })
+}
+
+/// Feeds the client the answer reply (a KARYOS_CLUSTER_REPLY_* code, with
+/// value: the leader of KARYOS_CLUSTER_REPLY_REDIRECT, the expected
+/// sequence of KARYOS_CLUSTER_REPLY_OUT_OF_ORDER, 0 otherwise) to the send
+/// named (epoch, sequence, attempt), from the server stamped from. Its
+/// events wait for karyos_cluster_client_poll: a completed request, a
+/// redirect's resend of the same request to the new leader, a typed
+/// refusal, an expiry with every outstanding request unknown, then the
+/// generation and leader changes it made. KARYOS_CLUSTER_REPLY_UNKNOWN, a
+/// server that cannot tell whether it applied the request, makes it
+/// unknown as a timeout does: reported, never sent again on its own. An
+/// answer of another session,
+/// to a request already settled, or a refusal of an older attempt changes
+/// nothing. KARYOS_E_INVALID_ARGUMENT for an unknown reply code;
+/// KARYOS_E_TOO_MANY_PENDING as karyos_cluster_client_registered.
+///
+/// # Safety
+///
+/// `from` points to a readable `karyos_cluster_stamp` whose `size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_replied(
+    cluster: u64,
+    epoch: u64,
+    sequence: u64,
+    attempt: u32,
+    from: *const ClusterStamp,
+    reply: u32,
+    value: u64,
+) -> i32 {
+    guard(|| {
+        let Some(reply) = cluster_reply(reply) else {
+            return Status::InvalidArgument;
+        };
+        // SAFETY: the caller's contract on `from`.
+        let from = match unsafe { read_stamp(from) } {
+            Ok(from) => from,
+            Err(status) => return status,
+        };
+        let key = (epoch, sequence, attempt);
+        match api::cluster::replied(Handle::from_raw(cluster), key, from, reply, value) {
+            Ok(()) => Status::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Feeds the client a leader change it learned other than by a redirect
+/// (a new leader's announcement, a promoted standby), announced by the
+/// server stamped from: has_leader 1 and leader, or has_leader 0 for no
+/// leader known. Every request still outstanding may have been applied by
+/// the old leader: each is reported KARYOS_CLUSTER_EVENT_UNKNOWN and none
+/// is sent again. KARYOS_E_INVALID_ARGUMENT for a has_leader other than 0
+/// or 1; KARYOS_E_TOO_MANY_PENDING as karyos_cluster_client_registered.
+///
+/// # Safety
+///
+/// `from` points to a readable `karyos_cluster_stamp` whose `size` is set.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_leader_changed(
+    cluster: u64,
+    has_leader: u32,
+    leader: u64,
+    from: *const ClusterStamp,
+) -> i32 {
+    guard(|| {
+        let leader = match has_leader {
+            0 => None,
+            1 => Some(leader),
+            _ => return Status::InvalidArgument,
+        };
+        // SAFETY: the caller's contract on `from`.
+        let from = match unsafe { read_stamp(from) } {
+            Ok(from) => from,
+            Err(status) => return status,
+        };
+        match api::cluster::leader_changed(Handle::from_raw(cluster), leader, from) {
+            Ok(()) => Status::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Feeds the client that the send named (epoch, sequence, attempt) got no
+/// answer in time: its request's outcome is unknown, reported
+/// KARYOS_CLUSTER_EVENT_UNKNOWN, and it is not sent again. A timer of an
+/// older attempt, or of another session, changes nothing.
+/// KARYOS_E_TOO_MANY_PENDING as karyos_cluster_client_registered.
+#[unsafe(no_mangle)]
+pub extern "C" fn karyos_cluster_client_timed_out(
+    cluster: u64,
+    epoch: u64,
+    sequence: u64,
+    attempt: u32,
+) -> i32 {
+    guard(|| {
+        let key = (epoch, sequence, attempt);
+        match api::cluster::timed_out(Handle::from_raw(cluster), key) {
+            Ok(()) => Status::Ok,
+            Err(status) => status,
+        }
+    })
+}
+
+/// Hands at most limit of the client's queued events to handler, oldest
+/// first, and writes how many through delivered (may be null), also on
+/// failure. Each event leaves the queue as it is handed over: to stop
+/// after a failed handler (ADR-0067), poll with a limit of 1 in a loop and
+/// stop calling; the events after it stay queued. From the handler, any
+/// call on the client returns KARYOS_E_REENTRANT.
+///
+/// # Safety
+///
+/// `handler` is null or a function of the `karyos_cluster_event_handler`
+/// signature that returns normally; `context` is passed to it untouched;
+/// `delivered` is null or points to a writable `uint32_t`. A null
+/// `handler` returns `KARYOS_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_poll(
+    cluster: u64,
+    handler: ClusterEventHandler,
+    context: *mut c_void,
+    limit: u32,
+    delivered: *mut u32,
+) -> i32 {
+    guard(|| {
+        let Some(handler) = handler else {
+            return Status::InvalidArgument;
+        };
+        if !delivered.is_null() && !delivered.is_aligned() {
+            return Status::InvalidArgument;
+        }
+        let mut call = |record: &api::cluster::Record| {
+            let event = cluster_event(record);
+            // SAFETY: `handler` has the handler's signature and returns
+            // normally (the caller's contract); `event` outlives the call,
+            // which only reads it.
+            unsafe { handler(context, &raw const event) };
+        };
+        let (status, count) = match api::cluster::poll(Handle::from_raw(cluster), limit, &mut call)
+        {
+            Ok(count) => (Status::Ok, count),
+            Err(status) => (status, 0),
+        };
+        if !delivered.is_null() {
+            // SAFETY: `delivered` is non-null and aligned, and the caller's
+            // contract makes it a writable `uint32_t`.
+            unsafe { delivered.write(count) };
+        }
+        status
+    })
+}
+
+/// Writes the highest cluster generation the client has seen: 0 before
+/// any, raised only by a registration, an answer to one of its requests or
+/// a leader announcement, each of which reports the change as
+/// KARYOS_CLUSTER_EVENT_GENERATION_CHANGED.
+///
+/// # Safety
+///
+/// `generation` points to a writable `uint64_t`; a null or misaligned one
+/// returns `KARYOS_E_INVALID_ARGUMENT`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_generation(
+    cluster: u64,
+    generation: *mut u64,
+) -> i32 {
+    guard(|| {
+        if !writable(generation) {
+            return Status::InvalidArgument;
+        }
+        match api::cluster::generation(Handle::from_raw(cluster)) {
+            Ok(value) => {
+                // SAFETY: `generation` is non-null and aligned, and the
+                // caller's contract makes it a writable `uint64_t`.
+                unsafe { generation.write(value) };
+                Status::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Writes the leader the client sends to: has_leader 1 and leader, or
+/// has_leader 0 (leader 0) when none is known.
+///
+/// # Safety
+///
+/// `has_leader` points to a writable `uint32_t` and `leader` to a writable
+/// `uint64_t`; a null or misaligned one returns
+/// `KARYOS_E_INVALID_ARGUMENT` with nothing written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_leader(
+    cluster: u64,
+    has_leader: *mut u32,
+    leader: *mut u64,
+) -> i32 {
+    guard(|| {
+        if !writable(has_leader) || !writable(leader) {
+            return Status::InvalidArgument;
+        }
+        match api::cluster::leader(Handle::from_raw(cluster)) {
+            Ok(known) => {
+                // SAFETY: both are non-null and aligned, and the caller's
+                // contract makes them a writable `uint32_t` and `uint64_t`.
+                unsafe { has_leader.write(u32::from(known.is_some())) };
+                // SAFETY: as above.
+                unsafe { leader.write(known.unwrap_or(0)) };
+                Status::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
+/// Writes the bounds the cluster advertised to the client's session (S,
+/// K, R and TTL, item 37) by the caller's size. KARYOS_E_NOT_REGISTERED
+/// without a session, with nothing written.
+///
+/// # Safety
+///
+/// `bounds` points to a writable `karyos_cluster_bounds` whose `size` is
+/// set; a null or misaligned one, or a `size` below 24, returns
+/// `KARYOS_E_INVALID_ARGUMENT` with nothing written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_cluster_client_bounds(
+    cluster: u64,
+    bounds: *mut ClusterBounds,
+) -> i32 {
+    guard(|| {
+        if !sized_struct(bounds) {
+            return Status::InvalidArgument;
+        }
+        // SAFETY: `bounds` is non-null and aligned for its `uint32_t` size,
+        // and points to the caller's struct (its contract).
+        if unsafe { bounds.cast::<u32>().read() } < CLUSTER_BOUNDS_SIZE_0_1 {
+            return Status::InvalidArgument;
+        }
+        match api::cluster::bounds(Handle::from_raw(cluster)) {
+            Ok(held) => {
+                // SAFETY: the caller's contract on `bounds`, whose size was
+                // read above.
+                unsafe {
+                    write_sized(bounds, CLUSTER_BOUNDS_SIZE_0_1, |size| ClusterBounds {
+                        size,
+                        sessions: held.sessions,
+                        window: held.window,
+                        response_bytes: held.response_bytes,
+                        ttl_ns: held.ttl_ns,
+                    });
+                };
+                Status::Ok
+            }
+            Err(status) => status,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests;

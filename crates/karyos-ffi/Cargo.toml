@@ -22,6 +22,9 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 # quantstratum-docs: karyos/design/ffi-archive.md).
 karyos-archive.workspace = true
 karyos-client.workspace = true
+# The Cluster client's failover state the C ABI exposes (F10, karyos#698):
+# a workspace crate, transport neutral, adding no third-party crate.
+karyos-cluster.workspace = true
 # The embedded driver the C ABI exports (F5; SPEC.md §14 crate table).
 karyos-driver.workspace = true
 karyos-protocol.workspace = true

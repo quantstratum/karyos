@@ -2037,6 +2037,7 @@ fn an_image_change_is_written_by_the_callers_size() {
 }
 
 mod archive;
+mod cluster;
 mod concurrent;
 mod conflated;
 #[cfg(feature = "test-hooks")]
@@ -2197,7 +2198,7 @@ struct Poisoned([u8; 128]);
 fn every_sized_init_refuses_below_its_first_version_and_writes_within_it() {
     /// Called with a pointer to at least `size` writable, 8-aligned bytes.
     type SizedInit = unsafe fn(*mut u8, usize) -> i32;
-    let entries: [(&str, usize, SizedInit); 7] = [
+    let entries: [(&str, usize, SizedInit); 10] = [
         ("client_options", 40, |p, size| {
             // SAFETY: `SizedInit`'s contract: `size` writable, 8-aligned bytes.
             unsafe { karyos_client_options_init_sized(p.cast(), size) }
@@ -2225,6 +2226,18 @@ fn every_sized_init_refuses_below_its_first_version_and_writes_within_it() {
         ("replay_subscription_options", 8, |p, size| {
             // SAFETY: `SizedInit`'s contract: `size` writable, 8-aligned bytes.
             unsafe { karyos_replay_subscription_options_init_sized(p.cast(), size) }
+        }),
+        ("cluster_client_options", 96, |p, size| {
+            // SAFETY: `SizedInit`'s contract: `size` writable, 8-aligned bytes.
+            unsafe { karyos_cluster_client_options_init_sized(p.cast(), size) }
+        }),
+        ("cluster_bounds", 24, |p, size| {
+            // SAFETY: `SizedInit`'s contract: `size` writable, 8-aligned bytes.
+            unsafe { karyos_cluster_bounds_init_sized(p.cast(), size) }
+        }),
+        ("cluster_stamp", 48, |p, size| {
+            // SAFETY: `SizedInit`'s contract: `size` writable, 8-aligned bytes.
+            unsafe { karyos_cluster_stamp_init_sized(p.cast(), size) }
         }),
     ];
     for (name, first, init) in entries {

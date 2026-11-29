@@ -1,4 +1,4 @@
-abi_version=0.1.8
+abi_version=0.1.9
 struct karyos_client_options size=40 align=8
   size offset=0 size=4
   idle_strategy offset=4 size=4
@@ -147,9 +147,53 @@ struct karyos_subscription_end size=24 align=8
   reason offset=4 size=4
   position offset=8 size=8
   seal_code offset=16 size=8
+struct karyos_cluster_client_options size=96 align=8
+  size offset=0 size=4
+  has_leader offset=4 size=4
+  client_id offset=8 size=8
+  leader offset=16 size=8
+  has_standby offset=24 size=4
+  reserved offset=28 size=4
+  primary offset=32 size=32
+  standby offset=64 size=32
+struct karyos_cluster_bounds size=24 align=8
+  size offset=0 size=4
+  sessions offset=4 size=4
+  window offset=8 size=4
+  response_bytes offset=12 size=4
+  ttl_ns offset=16 size=8
+struct karyos_cluster_stamp size=48 align=8
+  size offset=0 size=4
+  reserved offset=4 size=4
+  generation offset=8 size=8
+  cluster offset=16 size=32
+struct karyos_cluster_send size=80 align=8
+  size offset=0 size=4
+  attempt offset=4 size=4
+  to offset=8 size=8
+  client offset=16 size=8
+  epoch offset=24 size=8
+  sequence offset=32 size=8
+  lowest_unanswered offset=40 size=8
+  cluster offset=48 size=32
+struct karyos_cluster_event size=112 align=8
+  size offset=0 size=4
+  kind offset=4 size=4
+  status offset=8 size=4
+  reply offset=12 size=4
+  attempt offset=16 size=4
+  has_to offset=20 size=4
+  client offset=24 size=8
+  epoch offset=32 size=8
+  sequence offset=40 size=8
+  value offset=48 size=8
+  generation offset=56 size=8
+  to offset=64 size=8
+  lowest_unanswered offset=72 size=8
+  cluster offset=80 size=32
 const KARYOS_ABI_VERSION_MAJOR=0
 const KARYOS_ABI_VERSION_MINOR=1
-const KARYOS_ABI_VERSION_PATCH=8
+const KARYOS_ABI_VERSION_PATCH=9
 const KARYOS_NULL_HANDLE=0
 const KARYOS_MAX_CLIENTS=64
 const KARYOS_MAX_PUBLICATIONS=4096
@@ -157,6 +201,30 @@ const KARYOS_MAX_CLAIMS=4096
 const KARYOS_MAX_SUBSCRIPTIONS=4096
 const KARYOS_MAX_CONFLATED_SUBSCRIPTIONS=4096
 const KARYOS_MAX_ARCHIVES=64
+const KARYOS_MAX_CLUSTER_CLIENTS=64
+const KARYOS_CLUSTER_MAX_WINDOW=65536
+const KARYOS_CLUSTER_REPLY_APPLIED=1
+const KARYOS_CLUSTER_REPLY_RETAINED=2
+const KARYOS_CLUSTER_REPLY_DUPLICATE=3
+const KARYOS_CLUSTER_REPLY_TOO_LARGE=4
+const KARYOS_CLUSTER_REPLY_SESSION_EXPIRED=5
+const KARYOS_CLUSTER_REPLY_WINDOW_FULL=6
+const KARYOS_CLUSTER_REPLY_PAYLOAD_MISMATCH=7
+const KARYOS_CLUSTER_REPLY_OUT_OF_ORDER=8
+const KARYOS_CLUSTER_REPLY_REDIRECT=9
+const KARYOS_CLUSTER_REPLY_REDIRECT_NO_LEADER=10
+const KARYOS_CLUSTER_REPLY_UNKNOWN=11
+const KARYOS_CLUSTER_EVENT_COMPLETED=1
+const KARYOS_CLUSTER_EVENT_RESEND=2
+const KARYOS_CLUSTER_EVENT_UNKNOWN=3
+const KARYOS_CLUSTER_EVENT_EXPIRED=4
+const KARYOS_CLUSTER_EVENT_STALE_GENERATION=5
+const KARYOS_CLUSTER_EVENT_FOREIGN_CLUSTER=6
+const KARYOS_CLUSTER_EVENT_BUSY=7
+const KARYOS_CLUSTER_EVENT_OUT_OF_ORDER=8
+const KARYOS_CLUSTER_EVENT_NO_LEADER=9
+const KARYOS_CLUSTER_EVENT_GENERATION_CHANGED=10
+const KARYOS_CLUSTER_EVENT_LEADER_CHANGED=11
 const KARYOS_RECORDING_RECORDING=0
 const KARYOS_RECORDING_STOPPED=1
 const KARYOS_STOP_NORMAL=1
@@ -237,6 +305,13 @@ const KARYOS_E_CLOSED_PUBLICATION=4
 const KARYOS_E_GATED=5
 const KARYOS_E_RATE_LIMITED=6
 const KARYOS_E_ABORTED=7
+const KARYOS_E_WINDOW_FULL=8
+const KARYOS_E_NO_LEADER=9
+const KARYOS_E_OUTCOME_UNKNOWN=10
+const KARYOS_E_DUPLICATE=11
+const KARYOS_E_REPLY_TOO_LARGE=12
+const KARYOS_E_PAYLOAD_MISMATCH=13
+const KARYOS_E_OUT_OF_ORDER=14
 const KARYOS_E_INVALID_ARGUMENT=100
 const KARYOS_E_INVALID_HANDLE=101
 const KARYOS_E_MESSAGE_TOO_LARGE=102
@@ -250,12 +325,19 @@ const KARYOS_E_BUSY=109
 const KARYOS_E_CONFLATION=110
 const KARYOS_E_UNSUPPORTED=111
 const KARYOS_E_CLAIM_OUTSTANDING=112
+const KARYOS_E_NOT_OUTSTANDING=113
 const KARYOS_E_CLOSED=200
 const KARYOS_E_CLOSED_BY_OVERRUN=201
 const KARYOS_E_POSITIONS_EXHAUSTED=202
 const KARYOS_E_OUTCOMES_LOST=203
 const KARYOS_E_EVENTS_LOST=204
 const KARYOS_E_OUTCOMES=205
+const KARYOS_E_SESSION_EXPIRED=206
+const KARYOS_E_NOT_REGISTERED=207
+const KARYOS_E_STALE_GENERATION=208
+const KARYOS_E_FOREIGN_CLUSTER=209
+const KARYOS_E_STALE_SESSION=210
+const KARYOS_E_SEQUENCES_EXHAUSTED=211
 const KARYOS_E_HANDLES_EXHAUSTED=300
 const KARYOS_E_COMMAND_RING_FULL=301
 const KARYOS_E_TOO_MANY_PENDING=302
@@ -285,6 +367,7 @@ decl typedef void( *karyos_outcome_handler)(void *context, const struct karyos_o
 decl typedef void( *karyos_message_handler)(void *context, const uint8_t *data, size_t length, const struct karyos_message_info *info)
 decl typedef void( *karyos_conflated_handler)(void *context, uint32_t key, const uint8_t *data, size_t length, uint64_t version, uint64_t freshness)
 decl typedef void( *karyos_recording_handler)(void *context, const struct karyos_recording *recording)
+decl typedef void( *karyos_cluster_event_handler)(void *context, const struct karyos_cluster_event *event)
 decl int32_t karyos_abi_version(uint32_t *major, uint32_t *minor, uint32_t *patch)
 decl const char *karyos_status_message(int32_t status)
 decl int32_t karyos_client_options_init_sized(struct karyos_client_options *options, size_t size)
@@ -339,6 +422,21 @@ decl int32_t karyos_archive_stop_replay(uint64_t archive, uint64_t replay_id, st
 decl int32_t karyos_replay_subscription_options_init_sized(struct karyos_replay_subscription_options *options, size_t size)
 decl int32_t karyos_client_add_replay_subscription(uint64_t client, int32_t stream_id, int32_t session_id, const struct karyos_replay_subscription_options *options, uint64_t *subscription)
 decl int32_t karyos_subscription_end_state(uint64_t subscription, struct karyos_subscription_end *end)
+decl int32_t karyos_cluster_client_options_init_sized(struct karyos_cluster_client_options *options, size_t size)
+decl int32_t karyos_cluster_bounds_init_sized(struct karyos_cluster_bounds *bounds, size_t size)
+decl int32_t karyos_cluster_stamp_init_sized(struct karyos_cluster_stamp *stamp, size_t size)
+decl int32_t karyos_cluster_client_open(const struct karyos_cluster_client_options *options, uint64_t *cluster)
+decl int32_t karyos_cluster_client_close(uint64_t cluster)
+decl int32_t karyos_cluster_client_registered(uint64_t cluster, uint64_t epoch, const struct karyos_cluster_bounds *bounds, const struct karyos_cluster_stamp *from)
+decl int32_t karyos_cluster_client_submit(uint64_t cluster, struct karyos_cluster_send *send, struct karyos_detail *detail)
+decl int32_t karyos_cluster_client_retry(uint64_t cluster, uint64_t sequence, struct karyos_cluster_send *send, struct karyos_detail *detail)
+decl int32_t karyos_cluster_client_replied(uint64_t cluster, uint64_t epoch, uint64_t sequence, uint32_t attempt, const struct karyos_cluster_stamp *from, uint32_t reply, uint64_t value)
+decl int32_t karyos_cluster_client_leader_changed(uint64_t cluster, uint32_t has_leader, uint64_t leader, const struct karyos_cluster_stamp *from)
+decl int32_t karyos_cluster_client_timed_out(uint64_t cluster, uint64_t epoch, uint64_t sequence, uint32_t attempt)
+decl int32_t karyos_cluster_client_poll(uint64_t cluster, karyos_cluster_event_handler handler, void *context, uint32_t limit, uint32_t *delivered)
+decl int32_t karyos_cluster_client_generation(uint64_t cluster, uint64_t *generation)
+decl int32_t karyos_cluster_client_leader(uint64_t cluster, uint32_t *has_leader, uint64_t *leader)
+decl int32_t karyos_cluster_client_bounds(uint64_t cluster, struct karyos_cluster_bounds *bounds)
 decl static inline int32_t karyos_client_options_init(karyos_client_options *options)
 decl static inline int32_t karyos_offer_options_init(karyos_offer_options *options)
 decl static inline int32_t karyos_subscription_options_init(karyos_subscription_options *options)
@@ -346,3 +444,6 @@ decl static inline int32_t karyos_driver_options_init(karyos_driver_options *opt
 decl static inline int32_t karyos_stream_options_init(karyos_stream_options *options)
 decl static inline int32_t karyos_replay_options_init(karyos_replay_options *options)
 decl static inline int32_t karyos_replay_subscription_options_init(karyos_replay_subscription_options *options)
+decl static inline int32_t karyos_cluster_client_options_init(karyos_cluster_client_options *options)
+decl static inline int32_t karyos_cluster_bounds_init(karyos_cluster_bounds *options)
+decl static inline int32_t karyos_cluster_stamp_init(karyos_cluster_stamp *options)

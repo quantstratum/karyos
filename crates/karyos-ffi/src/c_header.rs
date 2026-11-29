@@ -13,7 +13,7 @@ pub const KARYOS_ABI_VERSION_MAJOR: u32 = 0;
 /// The ABI minor version.
 pub const KARYOS_ABI_VERSION_MINOR: u32 = 1;
 /// The ABI patch version.
-pub const KARYOS_ABI_VERSION_PATCH: u32 = 8;
+pub const KARYOS_ABI_VERSION_PATCH: u32 = 9;
 
 /// No handle names an object with this value.
 pub const KARYOS_NULL_HANDLE: u64 = 0;
@@ -36,6 +36,78 @@ pub const KARYOS_MAX_CONFLATED_SUBSCRIPTIONS: u32 = 4096;
 
 /// The most Archive connections open at once.
 pub const KARYOS_MAX_ARCHIVES: u32 = 64;
+
+/// The most Cluster clients open at once.
+pub const KARYOS_MAX_CLUSTER_CLIENTS: u32 = 64;
+
+/// The largest window a Cluster registration may advertise: the client
+/// reserves its outstanding requests and its events for it.
+pub const KARYOS_CLUSTER_MAX_WINDOW: u32 = 65536;
+
+/// The answers a caller feeds karyos_cluster_client_replied, and the reply
+/// a KARYOS_CLUSTER_EVENT_COMPLETED event completed with: applied now;
+/// applied before, its kept reply; applied before, its reply gone
+/// (KARYOS_E_DUPLICATE); applied once, its reply past the advertised reply
+/// bytes (KARYOS_E_REPLY_TOO_LARGE); the session expired; the window is
+/// full; the identity applied before with another command
+/// (KARYOS_E_PAYLOAD_MISMATCH); past the sequence the session expects
+/// (value: the expected one); not the leader, value names the leader; not
+/// the leader, and no leader is known.
+pub const KARYOS_CLUSTER_REPLY_APPLIED: u32 = 1;
+/// A reply: retained (see the group above).
+pub const KARYOS_CLUSTER_REPLY_RETAINED: u32 = 2;
+/// A reply: duplicate (see the group above).
+pub const KARYOS_CLUSTER_REPLY_DUPLICATE: u32 = 3;
+/// A reply: too large (see the group above).
+pub const KARYOS_CLUSTER_REPLY_TOO_LARGE: u32 = 4;
+/// A reply: session expired (see the group above).
+pub const KARYOS_CLUSTER_REPLY_SESSION_EXPIRED: u32 = 5;
+/// A reply: window full (see the group above).
+pub const KARYOS_CLUSTER_REPLY_WINDOW_FULL: u32 = 6;
+/// A reply: payload mismatch (see the group above).
+pub const KARYOS_CLUSTER_REPLY_PAYLOAD_MISMATCH: u32 = 7;
+/// A reply: out of order (see the group above).
+pub const KARYOS_CLUSTER_REPLY_OUT_OF_ORDER: u32 = 8;
+/// A reply: a redirect to the leader value (see the group above).
+pub const KARYOS_CLUSTER_REPLY_REDIRECT: u32 = 9;
+/// A reply: a redirect with no leader known (see the group above).
+pub const KARYOS_CLUSTER_REPLY_REDIRECT_NO_LEADER: u32 = 10;
+/// A reply: the server cannot tell whether it applied the request; the
+/// client reports it unknown and never sends it again on its own.
+pub const KARYOS_CLUSTER_REPLY_UNKNOWN: u32 = 11;
+
+/// What a karyos_cluster_event reports: a request completed (reply, and
+/// status KARYOS_OK or its typed outcome); send a request again, to the
+/// leader a redirect named (to, attempt); a request's outcome is unknown
+/// and it is not sent again unless retried (KARYOS_E_OUTCOME_UNKNOWN); the
+/// session expired (KARYOS_E_SESSION_EXPIRED, value: the advertised TTL);
+/// a stale generation refused (value: the highest seen); a foreign cluster
+/// refused (cluster: the identity received); the cluster's window was full
+/// (KARYOS_E_WINDOW_FULL, value: the advertised window); out of order
+/// (value: the expected sequence); not taken with no leader known; the
+/// generation moved up (generation: the new one, value: the previous one);
+/// the leader changed (to, or status KARYOS_E_NO_LEADER for none).
+pub const KARYOS_CLUSTER_EVENT_COMPLETED: u32 = 1;
+/// An event: resend (see the group above).
+pub const KARYOS_CLUSTER_EVENT_RESEND: u32 = 2;
+/// An event: unknown outcome (see the group above).
+pub const KARYOS_CLUSTER_EVENT_UNKNOWN: u32 = 3;
+/// An event: session expired (see the group above).
+pub const KARYOS_CLUSTER_EVENT_EXPIRED: u32 = 4;
+/// An event: stale generation (see the group above).
+pub const KARYOS_CLUSTER_EVENT_STALE_GENERATION: u32 = 5;
+/// An event: foreign cluster (see the group above).
+pub const KARYOS_CLUSTER_EVENT_FOREIGN_CLUSTER: u32 = 6;
+/// An event: the window was full (see the group above).
+pub const KARYOS_CLUSTER_EVENT_BUSY: u32 = 7;
+/// An event: out of order (see the group above).
+pub const KARYOS_CLUSTER_EVENT_OUT_OF_ORDER: u32 = 8;
+/// An event: no leader (see the group above).
+pub const KARYOS_CLUSTER_EVENT_NO_LEADER: u32 = 9;
+/// An event: the generation changed (see the group above).
+pub const KARYOS_CLUSTER_EVENT_GENERATION_CHANGED: u32 = 10;
+/// An event: the leader changed (see the group above).
+pub const KARYOS_CLUSTER_EVENT_LEADER_CHANGED: u32 = 11;
 
 /// karyos_recording states.
 pub const KARYOS_RECORDING_RECORDING: u32 = 0;
@@ -275,6 +347,27 @@ pub const KARYOS_E_RATE_LIMITED: i32 = 6;
 /// the block was aborted
 pub const KARYOS_E_ABORTED: i32 = 7;
 
+/// the session's window is full: the cluster's advertised window of requests is outstanding
+pub const KARYOS_E_WINDOW_FULL: i32 = 8;
+
+/// no cluster leader is known
+pub const KARYOS_E_NO_LEADER: i32 = 9;
+
+/// the request's outcome is unknown: it may have been applied, and is not sent again unless retried
+pub const KARYOS_E_OUTCOME_UNKNOWN: i32 = 10;
+
+/// the request was applied before and its reply is gone
+pub const KARYOS_E_DUPLICATE: i32 = 11;
+
+/// the request was applied once and its reply exceeds the cluster's advertised reply bytes
+pub const KARYOS_E_REPLY_TOO_LARGE: i32 = 12;
+
+/// the request's identity was applied before with another command
+pub const KARYOS_E_PAYLOAD_MISMATCH: i32 = 13;
+
+/// the request's sequence is past the one the session expects
+pub const KARYOS_E_OUT_OF_ORDER: i32 = 14;
+
 /// invalid argument
 pub const KARYOS_E_INVALID_ARGUMENT: i32 = 100;
 
@@ -314,6 +407,9 @@ pub const KARYOS_E_UNSUPPORTED: i32 = 111;
 /// the publication has a claim outstanding; commit or abort it first
 pub const KARYOS_E_CLAIM_OUTSTANDING: i32 = 112;
 
+/// the request is not outstanding
+pub const KARYOS_E_NOT_OUTSTANDING: i32 = 113;
+
 /// closed
 pub const KARYOS_E_CLOSED: i32 = 200;
 
@@ -331,6 +427,24 @@ pub const KARYOS_E_EVENTS_LOST: i32 = 204;
 
 /// the outcome stream failed
 pub const KARYOS_E_OUTCOMES: i32 = 205;
+
+/// the cluster session expired; register again
+pub const KARYOS_E_SESSION_EXPIRED: i32 = 206;
+
+/// the cluster client has no session; register first
+pub const KARYOS_E_NOT_REGISTERED: i32 = 207;
+
+/// the cluster generation is below the highest seen
+pub const KARYOS_E_STALE_GENERATION: i32 = 208;
+
+/// the cluster identity is not one the client accepts
+pub const KARYOS_E_FOREIGN_CLUSTER: i32 = 209;
+
+/// the session's epoch is below the one held
+pub const KARYOS_E_STALE_SESSION: i32 = 210;
+
+/// the session's sequences or a request's attempts are exhausted; register again
+pub const KARYOS_E_SEQUENCES_EXHAUSTED: i32 = 211;
 
 /// no free handle of this kind
 pub const KARYOS_E_HANDLES_EXHAUSTED: i32 = 300;
