@@ -1,0 +1,3 @@
+### Fixed
+
+- The Cluster client drops a queued resend unless it is the exact live attempt: each send carries its session incarnation (`karyos_cluster::client::Send::incarnation`; `ClusterClient::sends_now` now takes the `Send`), so a resend queued before a promotion, an expiry and a new session that reuses the epoch is never handed to the C caller or sent to the old primary. A stale resend is dropped by the call that made it stale, so `karyos_cluster_client_poll` visits only the events it hands over, and finding a request is a binary search instead of a scan. A test proves the steady state of the exported Cluster calls allocates nothing (karyos#698).

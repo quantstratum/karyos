@@ -1910,3 +1910,73 @@ pub fn cluster_client_generation(cluster: u64) -> (i32, u64) {
     let status = unsafe { karyos_cluster_client_generation(cluster, &mut generation) };
     (status, generation)
 }
+
+/// `karyos_cluster_client_registered` with this version's structs, which
+/// allocates nothing in the test.
+pub fn cluster_client_registered(
+    cluster: u64,
+    epoch: u64,
+    bounds: &ClusterBounds,
+    from: &ClusterStamp,
+) -> i32 {
+    // SAFETY: live, aligned structs of their stated sizes.
+    unsafe { karyos_cluster_client_registered(cluster, epoch, bounds, from) }
+}
+
+/// `karyos_cluster_client_submit` into the caller's `send` and `detail`,
+/// which allocates nothing in the test.
+pub fn cluster_client_submit_into(
+    cluster: u64,
+    send: &mut ClusterSend,
+    detail: &mut Detail,
+) -> i32 {
+    // SAFETY: live, aligned, writable structs of their stated sizes.
+    unsafe { karyos_cluster_client_submit(cluster, send, detail) }
+}
+
+/// `karyos_cluster_client_retry` of `sequence` into the caller's `send`
+/// and `detail`, which allocates nothing in the test.
+pub fn cluster_client_retry_into(
+    cluster: u64,
+    sequence: u64,
+    send: &mut ClusterSend,
+    detail: &mut Detail,
+) -> i32 {
+    // SAFETY: live, aligned, writable structs of their stated sizes.
+    unsafe { karyos_cluster_client_retry(cluster, sequence, send, detail) }
+}
+
+/// Counts each event it is handed, by kind, into the `[u32; 16]` context.
+unsafe extern "C" fn count_cluster_event(
+    context: *mut core::ffi::c_void,
+    event: *const ClusterEvent,
+) {
+    // SAFETY: the library passes a live event, valid for the call.
+    let kind = unsafe { (*event).kind };
+    // SAFETY: the context is the live `[u32; 16]` of
+    // `cluster_client_poll_counting`.
+    let counts = unsafe { &mut *context.cast::<[u32; 16]>() };
+    if let Some(count) = usize::try_from(kind).ok().and_then(|at| counts.get_mut(at)) {
+        *count = count.saturating_add(1);
+    }
+}
+
+/// `karyos_cluster_client_poll` of at most `limit` events with a handler
+/// that allocates nothing: the status, the count written and how many
+/// events of each kind (indexed by `KARYOS_CLUSTER_EVENT_*`) it saw.
+pub fn cluster_client_poll_counting(cluster: u64, limit: u32) -> (i32, u32, [u32; 16]) {
+    let mut counts = [0u32; 16];
+    let mut delivered = 0;
+    // SAFETY: a handler that returns normally, its live context and a
+    // live, aligned `u32`.
+    let status = unsafe {
+        karyos_cluster_client_poll(
+            cluster,
+            Some(count_cluster_event),
+            (&raw mut counts).cast(),
+            limit,
+            &mut delivered,
+        )
+    };
+    (status, delivered, counts)
+}

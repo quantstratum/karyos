@@ -142,6 +142,11 @@ pub(crate) struct Record {
     pub(crate) lowest_unanswered: u64,
     /// A resend's cluster identity, or the foreign one received.
     pub(crate) cluster: [u8; 32],
+    /// A resend's send as the client made it, its session incarnation
+    /// included, which the C event does not carry: what tells the exact
+    /// live attempt apart from one of an earlier session under the same
+    /// epoch, sequence and attempt.
+    pub(crate) resend: Option<Send>,
 }
 
 impl Record {
@@ -160,6 +165,7 @@ impl Record {
             attempt: 0,
             lowest_unanswered: 0,
             cluster: [0; 32],
+            resend: None,
         }
     }
 }
@@ -249,8 +255,13 @@ pub(crate) struct Entry {
     /// The session held, which the client does not expose.
     epoch: Option<u64>,
     /// The events not yet polled, oldest first; never grown past the room
-    /// a feed checked.
+    /// a feed checked. It never holds a stale resend once a call returns
+    /// ([`Entry::drop_stale_resends`]), so a poll hands over every entry it
+    /// visits.
     events: VecDeque<Record>,
+    /// How many of `events` are resends: 0 in the steady state, which
+    /// spares every feed the queue's scan.
+    resends: usize,
 }
 
 /// The events a client reserves room for before its first registration:
@@ -268,6 +279,9 @@ thread_local! {
     /// Makes the poll panic while it hands an event over, with the handle
     /// held (tests of the poison).
     pub(crate) static PANIC_IN_POLL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The queue entries the polls of this thread visited (tests of the
+    /// poll's bounded work).
+    pub(crate) static POLL_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Opens a Cluster client with no session.
@@ -290,6 +304,7 @@ pub(crate) fn open(options: Options) -> Result<Handle, Failure> {
         id: options.client_id,
         epoch: None,
         events,
+        resends: 0,
     })?)
 }
 
@@ -331,10 +346,12 @@ impl Entry {
         let (id, epoch) = (self.id, self.epoch);
         let mut expired = false;
         {
-            let events = &mut self.events;
+            let (events, resends) = (&mut self.events, &mut self.resends);
             let mut sink = |event: Event| {
-                if matches!(event, Event::Expired { .. }) {
-                    expired = true;
+                match event {
+                    Event::Expired { .. } => expired = true,
+                    Event::Resend(_) => *resends = resends.saturating_add(1),
+                    _ => {}
                 }
                 events.push_back(record(id, epoch, bounds, event));
             };
@@ -362,6 +379,29 @@ impl Entry {
             changed.generation = now;
             self.events.push_back(changed);
         }
+        self.drop_stale_resends();
+    }
+
+    /// Drops every queued resend that is no longer the exact live attempt
+    /// of its request, after each call that may make one stale (a feed, a
+    /// retry): a leader change, an expiry or a new session made its
+    /// request unknown or gone, or a newer attempt overtook it, and only
+    /// the caller's retry sends it then (item 44). The work stays with the
+    /// call that made them stale, `O(queue · log K)` and only while a
+    /// resend waits, in place and without allocating, so a poll visits no
+    /// entry it does not hand over (Codex review of #1308, Medium).
+    fn drop_stale_resends(&mut self) {
+        if self.resends == 0 {
+            return;
+        }
+        let client = &self.client;
+        self.events
+            .retain(|event| event.resend.is_none_or(|send| client.sends_now(&send)));
+        self.resends = self
+            .events
+            .iter()
+            .filter(|event| event.resend.is_some())
+            .count();
     }
 }
 
@@ -401,6 +441,7 @@ fn record(id: u64, epoch: Option<u64>, bounds: Option<Bounds>, event: Event) -> 
             out.attempt = sent.attempt;
             out.lowest_unanswered = sent.lowest_unanswered;
             out.cluster = sent.cluster;
+            out.resend = Some(send);
         }
         Event::Unknown { client, sequence } => {
             out.kind = Kind::Unknown;
@@ -555,11 +596,15 @@ pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
 pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
-            entry
+            let sent = entry
                 .client
                 .retry(sequence)
                 .map(Sent::from)
-                .map_err(submit_failure)
+                .map_err(submit_failure);
+            // The retry's new attempt overtakes a resend of the request
+            // still queued.
+            entry.drop_stale_resends();
+            sent
         })
         .map_err(Failure::from)?
 }
@@ -669,19 +714,13 @@ pub(crate) fn poll(
             let Some(event) = entry.events.pop_front() else {
                 break;
             };
-            // A resend instruction is revalidated when it is handed over: a
-            // leader change, an expiry or a new session since it was
-            // queued made its request unknown or gone, and only the
-            // caller's retry sends it then (item 44). It is dropped.
-            if event.kind == Kind::Resend {
-                let key = Key {
-                    epoch: event.epoch,
-                    sequence: event.sequence,
-                    attempt: event.attempt,
-                };
-                if !entry.client.sends_now(key) {
-                    continue;
-                }
+            #[cfg(test)]
+            POLL_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+            // Every resend still queued is live: the call that made one
+            // stale dropped it ([`Entry::drop_stale_resends`]).
+            if let Some(send) = event.resend {
+                entry.resends = entry.resends.saturating_sub(1);
+                debug_assert!(entry.client.sends_now(&send), "a stale resend queued");
             }
             #[cfg(test)]
             if PANIC_IN_POLL.with(core::cell::Cell::get) {

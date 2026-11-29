@@ -1239,8 +1239,8 @@ fn an_unknown_answer_is_checked_and_raises_the_generation() {
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 
-/// Codex review of #1308, P2: a resend queued by a redirect is dropped at
-/// the poll once a leader announcement made its request unknown, or an
+/// Codex review of #1308, P2: a resend queued by a redirect is dropped,
+/// never handed over, once a leader announcement made its request unknown, or an
 /// expiry ended its session: only the caller's retry sends it then.
 #[test]
 fn a_queued_resend_is_dropped_once_its_request_is_unknown_or_gone() {
@@ -1306,6 +1306,118 @@ fn a_queued_resend_is_dropped_once_its_request_is_unknown_or_gone() {
         Status::Ok.code()
     );
     assert_eq!(poll(cluster)[0].kind, CLUSTER_EVENT_RESEND);
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1308 (follow-up), High: a resend queued for epoch 7,
+/// sequence 0, then a promoted standby, an expiry, and a new session at
+/// the standby that reuses epoch 7, whose sequence 0 is submitted and
+/// retried before the poll: the old instruction names the same epoch,
+/// sequence and attempt as the live retry, and is still never handed
+/// over, so nothing goes to the old primary.
+#[test]
+fn a_resend_of_an_earlier_session_is_dropped_even_when_the_epoch_is_reused() {
+    let cluster = registered(4);
+    let (_, first, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &first, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    // The standby is promoted (generation 2, its leader 5).
+    assert_eq!(
+        leader_changed(cluster, Some(5), stamp(STANDBY, 2)),
+        Status::Ok.code()
+    );
+    let (status, again, _) = retry(cluster, first.sequence);
+    assert_eq!(status, Status::Ok.code());
+    assert_eq!(
+        replied(
+            cluster,
+            &again,
+            stamp(STANDBY, 2),
+            CLUSTER_REPLY_SESSION_EXPIRED,
+            0
+        ),
+        Status::Ok.code()
+    );
+    let (bounds, from) = (bounds(4), stamp(STANDBY, 2));
+    // SAFETY: live, aligned structs with their sizes.
+    let status = unsafe { karyos_cluster_client_registered(cluster, 7, &bounds, &from) };
+    assert_eq!(status, Status::Ok.code());
+    let (status, fresh, _) = submit(cluster);
+    assert_eq!(
+        (status, fresh.epoch, fresh.sequence),
+        (Status::Ok.code(), 7, 0)
+    );
+    let (status, live, _) = retry(cluster, 0);
+    assert_eq!(status, Status::Ok.code());
+    assert_eq!((live.epoch, live.sequence, live.attempt), (7, 0, 1));
+    let events = poll(cluster);
+    let resends: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == CLUSTER_EVENT_RESEND)
+        .collect();
+    assert!(resends.is_empty(), "{resends:?}");
+    assert!(
+        events
+            .iter()
+            .any(|event| event.kind == CLUSTER_EVENT_EXPIRED)
+    );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1308 (follow-up), Medium: after a full window of
+/// redirects, a leader announcement leaves every queued resend stale; a
+/// poll with a limit of 1 then visits one queue entry, not the window,
+/// and the polls after it drain the rest, one entry each.
+#[test]
+fn a_poll_after_a_leader_change_visits_only_what_it_hands_over() {
+    const WINDOW: u32 = 64;
+    let cluster = registered(WINDOW);
+    for _ in 0..WINDOW {
+        let (status, sent, _) = submit(cluster);
+        assert_eq!(status, Status::Ok.code());
+        assert_eq!(
+            replied(cluster, &sent, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+            Status::Ok.code()
+        );
+    }
+    assert_eq!(
+        leader_changed(cluster, Some(2), stamp(LIVE, 1)),
+        Status::Ok.code()
+    );
+    let mut seen = Vec::new();
+    loop {
+        api::cluster::POLL_VISITS.with(|visits| visits.set(0));
+        let (status, delivered, events) = poll_limit(cluster, 1);
+        assert_eq!(status, Status::Ok.code());
+        let visits = api::cluster::POLL_VISITS.with(core::cell::Cell::get);
+        if delivered == 0 {
+            assert_eq!(visits, 0);
+            break;
+        }
+        assert_eq!((delivered, visits), (1, 1));
+        seen.extend(events);
+    }
+    // The first redirect's leader change (1 to 3), every request's
+    // unknown outcome, the announced change (3 to 2), and no resend.
+    let window = usize::try_from(WINDOW).unwrap();
+    assert_eq!(seen.len(), window + 2, "{:?}", kinds(&seen));
+    assert_eq!(
+        (seen[0].kind, seen[0].to),
+        (CLUSTER_EVENT_LEADER_CHANGED, 3)
+    );
+    assert!(
+        seen[1..=window]
+            .iter()
+            .zip(0u64..)
+            .all(|(event, sequence)| event.kind == CLUSTER_EVENT_UNKNOWN
+                && event.sequence == sequence)
+    );
+    assert_eq!(
+        (seen[window + 1].kind, seen[window + 1].to),
+        (CLUSTER_EVENT_LEADER_CHANGED, 2)
+    );
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 

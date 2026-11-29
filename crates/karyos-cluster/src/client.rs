@@ -91,6 +91,11 @@ pub struct Send {
     pub request: Request,
     /// Its key.
     pub key: Key,
+    /// The client's session it belongs to: one more for each session the
+    /// client opens, so a send of an earlier session is told apart from a
+    /// live one even when a cluster reuses the epoch (a promoted standby,
+    /// a session that expired and was opened again).
+    pub incarnation: u64,
 }
 
 /// The identity and generation of the server a registration, answer or
@@ -314,6 +319,8 @@ struct Slot {
 struct Session {
     epoch: u64,
     bounds: DedupConfig,
+    /// Which of the client's sessions it is, counting from 1.
+    incarnation: u64,
 }
 
 /// A Cluster client's failover state.
@@ -329,7 +336,10 @@ pub struct ClusterClient {
     /// The identity requests are sent to: the one of the latest accepted
     /// stamp, the primary's until one arrives.
     cluster: ClusterId,
-    /// The outstanding requests, oldest first, at most the window.
+    /// The sessions opened so far: the incarnation of the latest.
+    incarnations: u64,
+    /// The outstanding requests, oldest first (by sequence, ascending, so
+    /// one is found by a binary search), at most the window.
     outstanding: Vec<Slot>,
 }
 
@@ -346,6 +356,7 @@ impl ClusterClient {
             generation: 0,
             accepted,
             cluster: accepted.primary,
+            incarnations: 0,
             outstanding: Vec::new(),
         }
     }
@@ -403,9 +414,12 @@ impl ClusterClient {
         }
         self.generation = self.generation.max(generation);
         self.cluster = from.cluster;
+        // 2^64 registrations are out of reach: the count never saturates.
+        self.incarnations = self.incarnations.saturating_add(1);
         self.session = Some(Session {
             epoch: registered.epoch,
             bounds: registered.config,
+            incarnation: self.incarnations,
         });
         self.next_sequence = 0;
         self.outstanding.clear();
@@ -458,7 +472,16 @@ impl ClusterClient {
                 sequence: slot.sequence,
                 attempt: slot.attempt,
             },
+            incarnation: session.incarnation,
         }
+    }
+
+    /// Where request `sequence` is outstanding, found in `O(log K)`: the
+    /// buffer is ordered by sequence.
+    fn slot_at(&self, sequence: u64) -> Option<usize> {
+        self.outstanding
+            .binary_search_by_key(&sequence, |slot| slot.sequence)
+            .ok()
     }
 
     /// The next request, to send to the leader.
@@ -493,10 +516,12 @@ impl ClusterClient {
     pub fn retry(&mut self, sequence: u64) -> Result<Send, SubmitError> {
         let session = self.session.ok_or(SubmitError::NotRegistered)?;
         let leader = self.leader.ok_or(SubmitError::NoLeader)?;
+        let at = self
+            .slot_at(sequence)
+            .ok_or(SubmitError::NotOutstanding { sequence })?;
         let slot = self
             .outstanding
-            .iter_mut()
-            .find(|slot| slot.sequence == sequence)
+            .get_mut(at)
             .ok_or(SubmitError::NotOutstanding { sequence })?;
         slot.attempt = slot.attempt.checked_add(1).ok_or(SubmitError::Exhausted)?;
         slot.unknown = false;
@@ -522,11 +547,7 @@ impl ClusterClient {
             // An answer of another session: nothing of this one changes.
             return;
         };
-        let Some(at) = self
-            .outstanding
-            .iter()
-            .position(|slot| slot.sequence == key.sequence)
-        else {
+        let Some(at) = self.slot_at(key.sequence) else {
             // An answer to a request already settled: nothing changes.
             return;
         };
@@ -659,17 +680,22 @@ impl ClusterClient {
         self.report_unknown(sink);
     }
 
-    /// Whether the send named `key` is still the one to make: its session
-    /// is held, its request outstanding at that attempt and not unknown. A
-    /// resend instruction the caller has not acted on yet is stale once
-    /// this is false (a leader change, an expiry or a new session since).
+    /// Whether `send` is still the one to make, the exact live attempt:
+    /// its session is the one held (the same incarnation, not only the
+    /// same epoch, which a promoted standby or a session opened again
+    /// after an expiry may reuse), and its request is outstanding at that
+    /// attempt and not unknown. A resend instruction the caller has not
+    /// acted on yet is stale once this is false (a leader change, an
+    /// expiry, a new session or a retry since). `O(log K)`.
     #[must_use]
-    pub fn sends_now(&self, key: Key) -> bool {
-        self.session
-            .is_some_and(|session| session.epoch == key.epoch)
-            && self.outstanding.iter().any(|slot| {
-                slot.sequence == key.sequence && slot.attempt == key.attempt && !slot.unknown
-            })
+    pub fn sends_now(&self, send: &Send) -> bool {
+        let key = send.key;
+        self.session.is_some_and(|session| {
+            session.incarnation == send.incarnation && session.epoch == key.epoch
+        }) && self
+            .slot_at(key.sequence)
+            .and_then(|at| self.outstanding.get(at))
+            .is_some_and(|slot| slot.attempt == key.attempt && !slot.unknown)
     }
 
     /// The send named `key` got no answer in time: its request's outcome is
@@ -682,9 +708,11 @@ impl ClusterClient {
         {
             return;
         }
-        if let Some(slot) = self.outstanding.iter_mut().find(|slot| {
-            slot.sequence == key.sequence && slot.attempt == key.attempt && !slot.unknown
-        }) {
+        if let Some(slot) = self
+            .slot_at(key.sequence)
+            .and_then(|at| self.outstanding.get_mut(at))
+            .filter(|slot| slot.attempt == key.attempt && !slot.unknown)
+        {
             slot.unknown = true;
             sink(Event::Unknown {
                 client: self.client,
