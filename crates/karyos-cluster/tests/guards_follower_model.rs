@@ -100,39 +100,82 @@ const INSTALLS: u8 = 1;
 /// `Invalidate`s a run sends at most: each raises the generation, so
 /// they are bounded as installs and faults are.
 const INVALIDATES: u8 = 2;
+/// Commands and replies a run loses at most: each loss makes the
+/// follower resend under a fresh identifier, so losses are bounded as
+/// faults and installs are.
+const LOSSES: u8 = 2;
+/// Commands a run sends at most. A command the driver refuses (a reopen
+/// under an expired cutoff, say) is resent under a fresh identifier, which
+/// the real agent rate-limits; the model bounds it instead, or the search
+/// would never close.
+const SENDS: u64 = 8;
+
+/// The fault dimensions a search explores on top of its base steps.
+///
+/// The base steps are every entry, tick, detection, delivery, command and
+/// sender step, with commands applied and replies delivered in the order
+/// sent. Each dimension adds its own steps; the gate splits the search into
+/// one test per dimension, each at the largest bound that fits its share of
+/// the gate's hour, because all of them together do not finish at a useful
+/// bound (design §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Faults {
+    /// Commands applied, and replies delivered, in any order.
+    reorder: bool,
+    /// A command or a reply lost, at most `LOSSES` per run.
+    losses: bool,
+    /// A clock fault and a driver restart.
+    clock: bool,
+    /// An install and an agent restart.
+    install: bool,
+}
+
+const BASE: Faults = Faults {
+    reorder: false,
+    losses: false,
+    clock: false,
+    install: false,
+};
+
+const ALL: Faults = Faults {
+    reorder: true,
+    losses: true,
+    clock: true,
+    install: true,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct Bounds {
     time: u64,
     entries: u8,
+    faults: Faults,
 }
 
-fn bounds() -> Bounds {
-    std::env::var("KARYOS_GUARD_MODEL_BOUNDS")
+/// The bound for the search named `name`: `KARYOS_GUARD_MODEL_BOUNDS_<NAME>`
+/// or `KARYOS_GUARD_MODEL_BOUNDS` as `time,entries` overrides the gate's
+/// `default`, so larger bounds run outside the gate.
+fn bounds(name: &str, time: u64, entries: u8, faults: Faults) -> Bounds {
+    let parse = |value: String| {
+        let (time, entries) = value.split_once(',')?;
+        Some((time.parse().ok()?, entries.parse().ok()?))
+    };
+    let (time, entries) = std::env::var(format!("KARYOS_GUARD_MODEL_BOUNDS_{name}"))
         .ok()
-        .and_then(|value| {
-            let (time, entries) = value.split_once(',')?;
-            Some(Bounds {
-                time: time.parse().ok()?,
-                entries: entries.parse().ok()?,
-            })
-        })
-        // The gate's bound: the largest that finishes, unoptimised, within
-        // the gate's hour (5 ticks and 3 entries, about 40 minutes; 4 and 4
-        // did not finish). Larger bounds run outside the gate with
-        // `KARYOS_GUARD_MODEL_BOUNDS`.
-        .unwrap_or(GATE)
+        .or_else(|| std::env::var("KARYOS_GUARD_MODEL_BOUNDS").ok())
+        .and_then(parse)
+        .unwrap_or((time, entries));
+    Bounds {
+        time,
+        entries,
+        faults,
+    }
 }
-
-const GATE: Bounds = Bounds {
-    time: 5,
-    entries: 3,
-};
 
 /// Bounds wide enough for scripted traces, which pick their steps.
 const WIDE: Bounds = Bounds {
     time: 20,
     entries: 16,
+    faults: ALL,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,6 +210,12 @@ enum Flaw {
     UnboundLane,
     /// A later open erases a close the driver has not applied.
     EraseClose,
+    /// `Invalidate` does not raise the generation.
+    NoInvalidateBump,
+    /// Any reply ends the barrier, not only the reply to its own command.
+    AcceptAnyReply,
+    /// After an agent restart the follower keeps the old session's token.
+    OldSessionToken,
     /// A reopen's barrier ends on its timeout, the command still in flight,
     /// without an `Invalidate`.
     TimeoutEndsBarrier,
@@ -279,9 +328,11 @@ struct Follower {
     /// A close the driver still owes, for the word's open epoch.
     obligation: Option<u64>,
     /// A reopen sent without a definitive reply.
-    outstanding: Option<Command>,
+    outstanding: Option<u64>,
     /// The `Invalidate` it sent for that reopen, until answered.
-    invalidating: Option<Command>,
+    invalidating: Option<u64>,
+    /// A close the install sent, until its reply or an `Invalidate`.
+    install_close: Option<u64>,
     installing: bool,
     invalidates: u8,
     delivered: usize,
@@ -327,7 +378,14 @@ struct World {
     effects: Vec<(u64, Effect)>,
     follower: Follower,
     driver: Driver,
-    queue: Vec<Command>,
+    /// Commands in flight: (identifier, command). The driver takes any of
+    /// them next, so a later command can overtake an earlier one.
+    queue: Vec<(u64, Command)>,
+    /// Replies in flight, by command identifier, delivered in any order.
+    replies: Vec<u64>,
+    /// Commands sent so far, at most [`SENDS`].
+    sends: u64,
+    losses: u8,
     sender: Sender,
     /// Independent records.
     closes: Vec<u64>,
@@ -385,6 +443,7 @@ impl World {
                 obligation: None,
                 outstanding: None,
                 invalidating: None,
+                install_close: None,
                 installing: false,
                 invalidates: 0,
                 delivered: 0,
@@ -405,6 +464,9 @@ impl World {
                 opened: Vec::new(),
             },
             queue: Vec::new(),
+            replies: Vec::new(),
+            sends: 0,
+            losses: 0,
             sender: Sender {
                 lane: None,
                 batch: None,
@@ -417,6 +479,19 @@ impl World {
             foreign: 0,
             skew,
         }
+    }
+
+    /// The smallest identifier no command, reply or follower record holds:
+    /// it tells every live command and reply apart, which is all matching
+    /// needs, and keeps equivalent states equal whatever was sent before.
+    fn fresh_id(&self) -> u64 {
+        let f = &self.follower;
+        let live = |id: u64| {
+            self.queue.iter().any(|&(q, _)| q == id)
+                || self.replies.contains(&id)
+                || [f.outstanding, f.invalidating, f.install_close].contains(&Some(id))
+        };
+        (1..).find(|&id| !live(id)).unwrap()
     }
 
     fn clock(&self) -> u64 {
@@ -451,7 +526,9 @@ impl World {
         if flaw == Flaw::TimeoutEndsBarrier {
             return false;
         }
-        self.follower.outstanding.is_some() || self.follower.invalidating.is_some()
+        self.follower.outstanding.is_some()
+            || self.follower.invalidating.is_some()
+            || self.follower.install_close.is_some()
     }
 
     fn apply(&mut self, entry: GuardEntry, event: u64) -> Result<(), String> {
@@ -582,21 +659,38 @@ impl World {
         Ok(())
     }
 
-    /// Applies the first queued command; `reply` is whether its reply
-    /// reaches the follower.
-    fn drive(&mut self, flaw: Flaw, reply: bool) -> Result<(), String> {
-        if self.queue.is_empty() {
+    /// The follower receives the reply to command `id`: it ends a barrier
+    /// only for its own command, by identifier.
+    fn receive(&mut self, id: u64, flaw: Flaw) {
+        let f = &mut self.follower;
+        if flaw == Flaw::AcceptAnyReply {
+            f.outstanding = None;
+            f.install_close = None;
+        }
+        if f.outstanding == Some(id) {
+            f.outstanding = None;
+        }
+        if f.install_close == Some(id) {
+            f.install_close = None;
+        }
+        if f.invalidating == Some(id) {
+            f.invalidating = None;
+            f.outstanding = None;
+            f.install_close = None;
+        }
+    }
+
+    /// Applies the queued command at `at`; its reply goes in flight.
+    fn drive(&mut self, flaw: Flaw, at: usize) -> Result<(), String> {
+        if at >= self.queue.len() {
             return Ok(());
         }
-        let command = self.queue.remove(0);
-        // A reply ends the barrier only for the follower's own command: a
-        // reply to another agent's, or to an older command, does not.
-        if reply && self.follower.outstanding == Some(command) {
-            self.follower.outstanding = None;
-        }
-        if reply && self.follower.invalidating == Some(command) {
-            self.follower.invalidating = None;
-            self.follower.outstanding = None;
+        let (id, command) = self.queue.remove(at);
+        // A reply goes in flight for a command the follower is waiting on;
+        // it may arrive after that command no longer is (a stale reply).
+        let f = &self.follower;
+        if [f.outstanding, f.invalidating, f.install_close].contains(&Some(id)) {
+            self.replies.push(id);
         }
         match command {
             Command::Close { word } => {
@@ -605,7 +699,7 @@ impl World {
                 }
             }
             Command::Invalidate { generation } => {
-                if generation == self.driver.generation {
+                if generation == self.driver.generation && flaw != Flaw::NoInvalidateBump {
                     self.driver.generation += 1;
                     self.driver.recovery = None;
                 }
@@ -779,7 +873,7 @@ impl World {
         let f = &self.follower;
         let d = &self.driver;
         let word = d.word;
-        if self.obligation_pending() || (f.installing && self.open()) {
+        if self.obligation_pending() || (f.installing && self.open() && f.install_close.is_none()) {
             return Some(Command::Close { word });
         }
         if f.invalidating.is_some() && flaw != Flaw::TimeoutEndsBarrier {
@@ -792,7 +886,9 @@ impl World {
                 generation: d.generation,
             });
         }
-        if f.outstanding.is_some() && flaw != Flaw::TimeoutEndsBarrier {
+        if (f.outstanding.is_some() || f.install_close.is_some())
+            && flaw != Flaw::TimeoutEndsBarrier
+        {
             if f.invalidates >= INVALIDATES {
                 return None;
             }
@@ -807,7 +903,10 @@ impl World {
             return Some(Command::Close { word });
         }
         if d.latched {
-            if flaw != Flaw::ReuseOldToken && f.token_loss != d.loss {
+            if flaw != Flaw::ReuseOldToken
+                && flaw != Flaw::OldSessionToken
+                && f.token_loss != d.loss
+            {
                 return None;
             }
             let recovery = match flaw {
@@ -895,14 +994,17 @@ impl World {
         f.fence = g.fence;
         f.open = installed_open;
         f.close_fence = f.close_fence.max(g.fence);
-        f.recovery = None;
+        // The mutant keeps the old session's token and its evidence.
+        if !(flaw == Flaw::OldSessionToken && f.restarted) {
+            f.recovery = None;
+        }
         self.applied_close_fence = self.applied_close_fence.max(g.fence);
         if let TableLease::Active { .. } = self.log.guards.lease()
             && let Some(last) = self.log.grants.last()
         {
             f.grants = vec![(last.index, last.until, last.after_lapse)];
         }
-        if self.driver.latched {
+        if self.driver.latched && !(flaw == Flaw::OldSessionToken && self.follower.restarted) {
             self.mint(flaw);
         }
     }
@@ -1059,22 +1161,43 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             Ok(())
         });
     }
-    if !world.driver.faulted {
+    if bounds.faults.clock && !world.driver.faulted {
         push("clock fault".into(), &|w| {
             w.driver.faulted = true;
             w.latch();
             Ok(())
         });
     }
-    if !world.queue.is_empty() {
-        push("driver applies".into(), &|w| w.drive(flaw, true));
-        push("driver applies, reply lost".into(), &|w| {
-            w.drive(flaw, false)
-        });
-        push("command lost".into(), &|w| {
-            w.queue.remove(0);
+    let reach = |len: usize| {
+        if bounds.faults.reorder {
+            len
+        } else {
+            len.min(1)
+        }
+    };
+    for at in 0..reach(world.queue.len()) {
+        push(format!("driver applies #{at}"), &|w| w.drive(flaw, at));
+        if bounds.faults.losses && world.losses < LOSSES {
+            push(format!("command lost #{at}"), &|w| {
+                w.losses += 1;
+                w.queue.remove(at);
+                Ok(())
+            });
+        }
+    }
+    for at in 0..reach(world.replies.len()) {
+        push(format!("reply delivered #{at}"), &|w| {
+            let id = w.replies.remove(at);
+            w.receive(id, flaw);
             Ok(())
         });
+        if bounds.faults.losses && world.losses < LOSSES {
+            push(format!("reply lost #{at}"), &|w| {
+                w.losses += 1;
+                w.replies.remove(at);
+                Ok(())
+            });
+        }
     }
     if world.follower.delivered < world.effects.len()
         && !world.barrier(flaw)
@@ -1088,6 +1211,7 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
     if world.driver.latched
         && world.follower.token_loss != world.driver.loss
         && flaw != Flaw::ReuseOldToken
+        && !(flaw == Flaw::OldSessionToken && world.follower.restarted)
     {
         push("follower mints".into(), &|w| {
             w.mint(flaw);
@@ -1095,22 +1219,32 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
         });
     }
     if world.queue.len() < QUEUE
+        && world.sends < SENDS
         && let Some(command) = world.decide(flaw)
-        && world.queue.last() != Some(&command)
+        && world.queue.last().map(|&(_, c)| c) != Some(command)
     {
         push(format!("follower sends {command:?}"), &|w| {
+            let id = w.fresh_id();
+            w.sends += 1;
             if command.is_reopen() {
-                w.follower.outstanding = Some(command);
+                w.follower.outstanding = Some(id);
             }
             if matches!(command, Command::Invalidate { .. }) {
-                w.follower.invalidating = Some(command);
+                w.follower.invalidating = Some(id);
                 w.follower.invalidates += 1;
             }
-            w.queue.push(command);
+            if w.follower.installing && matches!(command, Command::Close { .. }) {
+                w.follower.install_close = Some(id);
+            }
+            w.queue.push((id, command));
             Ok(())
         });
     }
-    if world.follower.installs < INSTALLS && !world.follower.installing && !world.barrier(flaw) {
+    if bounds.faults.install
+        && world.follower.installs < INSTALLS
+        && !world.follower.installing
+        && !world.barrier(flaw)
+    {
         push("install begins".into(), &|w| {
             w.follower.installs += 1;
             w.follower.installing = true;
@@ -1123,22 +1257,24 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             Ok(())
         });
     }
-    if !world.follower.restarted {
+    if bounds.faults.install && !world.follower.restarted {
         push("agent restarts".into(), &|w| {
             w.follower.restarted = true;
             w.follower.session = 3;
             w.follower.outstanding = None;
             w.follower.invalidating = None;
+            w.follower.install_close = None;
             w.follower.obligation = None;
-            // Attach raises the generation: the old agent's commands are
-            // refused stale.
-            w.driver.generation += 1;
-            w.driver.recovery = None;
+            // An attach is a loss (design §6): the driver latches every
+            // managed guard and raises its generation, so the old agent's
+            // commands are refused stale and the new agent recovers with
+            // its own token.
+            w.latch();
             w.follower.installing = true;
             Ok(())
         });
     }
-    if !world.driver.restarted {
+    if bounds.faults.clock && !world.driver.restarted {
         push("driver restarts".into(), &|w| {
             w.driver.restarted = true;
             w.queue.clear();
@@ -1212,11 +1348,13 @@ fn search(flaw: Flaw, bounds: Bounds) -> Option<(String, Vec<String>)> {
                 .unwrap()
         })
         .collect();
-    handles
+    // Every thread is joined before a result is chosen, so no search keeps
+    // running behind the next one; the first violation in skew order.
+    let results: Vec<_> = handles
         .into_iter()
         .map(|handle| handle.join().unwrap())
-        .find(Option::is_some)
-        .flatten()
+        .collect();
+    results.into_iter().flatten().next()
 }
 
 fn search_at(flaw: Flaw, bounds: Bounds, skew: i64) -> Option<(String, Vec<String>)> {
@@ -1245,14 +1383,67 @@ fn search_at(flaw: Flaw, bounds: Bounds, skew: i64) -> Option<(String, Vec<Strin
     visit(World::new(skew, flaw), flaw, bounds, &mut HashSet::new())
 }
 
+// The gate's searches, one per fault dimension, each at a bound that fits
+// its share of the gate's hour (design §8; optimised, on studiom4: base
+// 8,5 in 243 s, reordering 6,4 in 24 s, losses 6,4 in 32 s, clock 6,4 in
+// 117 s, installs 5,4 in 273 s, every fault 1,3 in 265 s). Every one runs
+// every driver skew in `[-δ, δ]`.
+
 #[test]
-fn the_delivery_design_keeps_every_invariant_with_skew() {
-    let found = search(Flaw::None, bounds());
+fn the_design_keeps_every_invariant_in_order() {
+    let found = search(Flaw::None, bounds("BASE", 8, 5, BASE));
+    assert_eq!(found, None, "{found:?}");
+}
+
+#[test]
+fn the_design_keeps_every_invariant_with_reordering() {
+    let faults = Faults {
+        reorder: true,
+        ..BASE
+    };
+    let found = search(Flaw::None, bounds("REORDER", 6, 4, faults));
+    assert_eq!(found, None, "{found:?}");
+}
+
+#[test]
+fn the_design_keeps_every_invariant_with_losses() {
+    let faults = Faults {
+        losses: true,
+        ..BASE
+    };
+    let found = search(Flaw::None, bounds("LOSSES", 6, 4, faults));
+    assert_eq!(found, None, "{found:?}");
+}
+
+#[test]
+fn the_design_keeps_every_invariant_with_clock_faults() {
+    let faults = Faults {
+        clock: true,
+        ..BASE
+    };
+    let found = search(Flaw::None, bounds("CLOCK", 6, 4, faults));
+    assert_eq!(found, None, "{found:?}");
+}
+
+#[test]
+fn the_design_keeps_every_invariant_with_installs() {
+    let faults = Faults {
+        install: true,
+        ..BASE
+    };
+    let found = search(Flaw::None, bounds("INSTALL", 5, 4, faults));
+    assert_eq!(found, None, "{found:?}");
+}
+
+#[test]
+fn the_design_keeps_every_invariant_with_every_fault() {
+    let found = search(Flaw::None, bounds("ALL", 1, 3, ALL));
     assert_eq!(found, None, "{found:?}");
 }
 
 #[test]
 fn each_flawed_rule_is_caught() {
+    let bounds = bounds("FLAWS", 5, 3, BASE);
     for (flaw, invariants) in [
         (Flaw::LiftWithoutToken, &["I5"][..]),
         (Flaw::StaleGrantRecovery, &["I5"][..]),
@@ -1260,13 +1451,12 @@ fn each_flawed_rule_is_caught() {
         (Flaw::NoBackendCheck, &["I6"][..]),
         (Flaw::ManagedBypass, &["I7"][..]),
     ] {
-        let found = search(flaw, bounds());
+        let found = search(flaw, bounds);
         assert!(
             found.as_ref().is_some_and(|(violation, _)| invariants
                 .iter()
                 .any(|invariant| violation.starts_with(invariant))),
-            "{flaw:?} not caught as {invariants:?} within {:?}: {found:?}",
-            bounds()
+            "{flaw:?} not caught as {invariants:?} within {bounds:?}: {found:?}"
         );
     }
 }
@@ -1293,7 +1483,7 @@ fn has_step(world: &World, flaw: Flaw, step: &str) -> bool {
 
 /// The recovery of the starting latch: the token close (fence 2), a
 /// grant, the reopen of fence 2, delivered and applied, and a lane.
-const RECOVER: [&str; 11] = [
+const RECOVER: [&str; 12] = [
     "recovery close",
     "renew issued now-0",
     "reopen fence2",
@@ -1304,6 +1494,7 @@ const RECOVER: [&str; 11] = [
     "deliver",
     "follower sends RecoveryReopen",
     "driver applies",
+    "reply delivered #0",
     "sender binds a lane",
 ];
 
@@ -1408,8 +1599,9 @@ fn a_timed_out_reopen_holds_its_barrier_until_invalidated() {
     let mut done = steps.clone();
     done.extend([
         "follower sends Invalidate",
-        "driver applies",
-        "driver applies",
+        "driver applies #0",
+        "driver applies #0",
+        "reply delivered #1",
         "deliver",
     ]);
     let after = replay(Flaw::None, &done).unwrap();
@@ -1454,78 +1646,6 @@ fn an_expired_recovery_cutoff_is_refreshed() {
     )
     .unwrap();
     assert!(world.open() && !world.driver.latched);
-}
-
-/// An agent restart: a command the old agent queued is refused stale
-/// after the attach, and the old session's token evidence lifts nothing.
-#[test]
-fn an_agent_restart_invalidates_old_commands_and_tokens() {
-    let world = replay(
-        Flaw::None,
-        &[
-            "recovery close",
-            "renew issued now-0",
-            "deliver",
-            "deliver",
-            "follower sends RecoveryCutoff",
-            "agent restarts",
-            "driver applies",
-            "install completes",
-            "reopen fence2",
-        ],
-    )
-    .unwrap();
-    assert!(
-        world.driver.recovery.is_none(),
-        "the old command was refused"
-    );
-    assert!(world.driver.latched && !world.open());
-    // The old token's close is in the log; the new follower never uses
-    // it: no recovery command until its own token's close applies.
-    assert!(!matches!(
-        world.decide(Flaw::None),
-        Some(Command::RecoveryReopen { .. })
-    ));
-}
-
-/// Two full recoveries, the second with its own token, close, grant and
-/// reopen; reusing the first loss's token is caught (I5).
-#[test]
-fn a_second_loss_needs_its_own_full_recovery() {
-    let second = after_recover(&[
-        "clock fault",
-        "follower mints",
-        "recovery close",
-        "tick",
-        "renew issued now-0",
-        "reopen fence3",
-        "deliver",
-        "deliver",
-        "deliver",
-        "follower sends RecoveryCutoff",
-        "driver applies",
-        "follower sends RecoveryReopen",
-        "driver applies",
-    ]);
-    let world = replay(Flaw::None, &second).unwrap();
-    assert!(world.open() && !world.driver.latched);
-    assert_eq!(world.loss_tokens.len(), 2);
-    assert_ne!(world.loss_tokens[0].1, world.loss_tokens[1].1);
-    let reused = replay(
-        Flaw::ReuseOldToken,
-        // The first loss's token, close and grant, reused for the second.
-        &after_recover(&[
-            "clock fault",
-            "follower sends RecoveryCutoff",
-            "driver applies",
-            "follower sends RecoveryReopen",
-            "driver applies",
-        ]),
-    );
-    assert!(
-        reused.as_ref().is_err_and(|v| v.starts_with("I5")),
-        "{reused:?}"
-    );
 }
 
 /// A recovery cutoff that pairs a newer grant's index with an older
@@ -1585,7 +1705,7 @@ fn a_clock_fault_during_recovery_refuses_the_queued_reopen() {
 /// install while the word is open, and its first command is the close.
 #[test]
 fn an_install_closes_the_word_before_it_replaces_the_image() {
-    let steps = after_recover(&["close op", "agent restarts"]);
+    let steps = after_recover(&["close op", "install begins"]);
     let world = replay(Flaw::None, &steps).unwrap();
     assert!(world.open() && world.follower.installing);
     assert!(!has_step(&world, Flaw::None, "install completes"));
@@ -1613,7 +1733,10 @@ fn an_extension_before_detection_is_caught() {
     let design = replay(Flaw::None, &steps).unwrap();
     assert!(design.driver.latched && !design.open());
     let flawed = replay(Flaw::ExtendBeforeDetect, &steps);
-    assert!(flawed.as_ref().is_err_and(|v| v.starts_with("I8")), "{flawed:?}");
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I8")),
+        "{flawed:?}"
+    );
 }
 
 /// Counter tokens: another driver's recovery close carries the same
@@ -1635,7 +1758,198 @@ fn counter_tokens_are_caught() {
         "driver applies",
     ];
     let flawed = replay(Flaw::CounterTokens, &steps);
-    assert!(flawed.as_ref().is_err_and(|v| v.starts_with("I5")), "{flawed:?}");
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I5")),
+        "{flawed:?}"
+    );
     let design = replay(Flaw::None, &steps[..6]).unwrap();
-    assert!(design.follower.recovery.is_none(), "a foreign close is not ours");
+    assert!(
+        design.follower.recovery.is_none(),
+        "a foreign close is not ours"
+    );
+}
+
+/// An `Invalidate` that overtakes a delayed reopen: the reopen times out,
+/// the `Invalidate` is applied and answered first, a later close is
+/// delivered, and the old reopen arrives last; the generation it names is
+/// gone, so it is refused. Without the generation bump it opens below the
+/// close (I9).
+#[test]
+fn an_invalidate_overtakes_a_delayed_reopen() {
+    let steps = after_recover(&[
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "driver applies #0",
+        "reopen fence3",
+        "deliver",
+        "follower sends Reopen",
+        "follower sends Invalidate",
+        "driver applies #1",
+        "reply delivered #",
+        "close op",
+        "deliver",
+        "driver applies #0",
+    ]);
+    let design = replay(Flaw::None, &steps).unwrap();
+    assert!(!design.open(), "the delayed reopen was refused");
+    let flawed = replay(Flaw::NoInvalidateBump, &steps);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I9")),
+        "{flawed:?}"
+    );
+}
+
+/// The same for a delayed recovery reopen: overtaken by its `Invalidate`,
+/// it is refused and the driver stays latched; without the bump it opens
+/// below the later close (I9).
+#[test]
+fn an_invalidate_overtakes_a_delayed_recovery_reopen() {
+    let steps = [
+        "recovery close",
+        "renew issued now-0",
+        "reopen fence2",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies #0",
+        "deliver",
+        "follower sends RecoveryReopen",
+        "follower sends Invalidate",
+        "driver applies #1",
+        "reply delivered #",
+        "close op",
+        "deliver",
+        "driver applies #0",
+    ];
+    let design = replay(Flaw::None, &steps).unwrap();
+    assert!(design.driver.latched && !design.open());
+    let flawed = replay(Flaw::NoInvalidateBump, &steps);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I9")),
+        "{flawed:?}"
+    );
+}
+
+/// An old reply that lands during a newer barrier ends nothing: the
+/// barrier of a later reopen holds until that reopen's own reply.
+/// Accepting any reply lets a close overtake the later reopen (I9).
+#[test]
+fn an_old_reply_does_not_end_a_newer_barrier() {
+    let prefix = after_recover(&[
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "driver applies #0",
+        "reopen fence3",
+        "deliver",
+        "follower sends Reopen",
+        "driver applies #0",
+        "follower sends Invalidate",
+        "driver applies #0",
+        "reply delivered #1",
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "driver applies #0",
+        "reopen fence4",
+        "deliver",
+        "follower sends Reopen",
+        "reply delivered #0",
+    ]);
+    let design = replay(Flaw::None, &prefix).unwrap();
+    assert!(design.follower.outstanding.is_some());
+    assert!(!has_step(&design, Flaw::None, "deliver"));
+    let mut raced = prefix.clone();
+    raced.extend(["close op", "deliver", "driver applies #"]);
+    let flawed = replay(Flaw::AcceptAnyReply, &raced);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I9")),
+        "{flawed:?}"
+    );
+}
+
+/// An install whose close reply is lost does not complete on the closed
+/// word alone: it holds until an `Invalidate` is answered.
+#[test]
+fn an_install_waits_for_its_close_reply() {
+    let steps = after_recover(&[
+        "install begins",
+        "follower sends Close",
+        "driver applies #0",
+        "reply lost #0",
+    ]);
+    let held = replay(Flaw::None, &steps).unwrap();
+    assert!(!held.open() && held.follower.install_close.is_some());
+    assert!(!has_step(&held, Flaw::None, "install completes"));
+    let mut done = steps.clone();
+    done.extend([
+        "follower sends Invalidate",
+        "driver applies #0",
+        "reply delivered #0",
+        "install completes",
+    ]);
+    replay(Flaw::None, &done).unwrap();
+}
+
+/// An agent restart is a loss: with the word open under a live cutoff,
+/// the attach latches it; a command the old agent left in flight is
+/// refused; the new session's token close and a reopen after it are
+/// needed. Keeping the old session's token is caught (I5).
+#[test]
+fn an_agent_restart_needs_a_fresh_recovery() {
+    let restarted = after_recover(&[
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "agent restarts",
+        "driver applies #0",
+        "install completes",
+    ]);
+    let world = replay(Flaw::None, &restarted).unwrap();
+    assert!(world.driver.latched && !world.open());
+    assert_eq!(
+        world.loss_tokens.last().unwrap().1 >> 24 & ((1 << 39) - 1),
+        3
+    );
+    assert!(!matches!(
+        world.decide(Flaw::None),
+        Some(Command::RecoveryReopen { .. } | Command::Reopen { .. })
+    ));
+    // With its own token's close, a grant and a reopen, it recovers.
+    let mut full = restarted.clone();
+    full.extend([
+        "recovery close",
+        "tick",
+        "renew issued now-0",
+        "reopen fence4",
+        "deliver",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies #0",
+        "follower sends RecoveryReopen",
+        "driver applies #0",
+    ]);
+    let recovered = replay(Flaw::None, &full).unwrap();
+    assert!(recovered.open() && !recovered.driver.latched);
+    // The old session's token: its close is in the log, but it is not
+    // this loss's.
+    let mut old = restarted.clone();
+    old.extend([
+        "tick",
+        "renew issued now-0",
+        "reopen fence3",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies #0",
+        "follower sends RecoveryReopen",
+        "driver applies #0",
+    ]);
+    let flawed = replay(Flaw::OldSessionToken, &old);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I5")),
+        "{flawed:?}"
+    );
 }
