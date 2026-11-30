@@ -91,6 +91,11 @@ pub struct Send {
     pub request: Request,
     /// Its key.
     pub key: Key,
+    /// The client's session it belongs to: one more for each session the
+    /// client opens, so a send of an earlier session is told apart from a
+    /// live one even when a cluster reuses the epoch (a promoted standby,
+    /// a session that expired and was opened again).
+    pub incarnation: u64,
 }
 
 /// The identity and generation of the server a registration, answer or
@@ -299,6 +304,31 @@ pub enum RegisterError {
         /// The session held.
         held: u64,
     },
+    /// The client has opened as many sessions as its incarnations count:
+    /// another could not be told apart from an earlier one. Nothing
+    /// changed; a new client is needed.
+    #[error("the client's session incarnations are exhausted")]
+    Exhausted,
+}
+
+/// What a queued [`Event::Resend`] becomes when its caller acts on it
+/// ([`ClusterClient::resend_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Send this: the same request and attempt, routed to the leader and
+    /// the cluster identity the client follows now, which a redirect of
+    /// another request or a higher generation may have moved since.
+    Send(Send),
+    /// The attempt is live, but no leader is known now: not sent; the
+    /// caller retries it once one is, as after [`Event::NoLeader`].
+    NoLeader {
+        /// The sequence.
+        sequence: u64,
+    },
+    /// Not the exact live attempt any more (another session, a newer
+    /// attempt, an unknown or settled request): never sent. Its request's
+    /// fate was already reported.
+    Stale,
 }
 
 /// One outstanding request.
@@ -307,6 +337,8 @@ struct Slot {
     sequence: u64,
     attempt: u32,
     unknown: bool,
+    /// The caller's tag ([`ClusterClient::set_tag`]).
+    tag: Option<u64>,
 }
 
 /// The session the client holds.
@@ -314,6 +346,8 @@ struct Slot {
 struct Session {
     epoch: u64,
     bounds: DedupConfig,
+    /// Which of the client's sessions it is, counting from 1.
+    incarnation: u64,
 }
 
 /// A Cluster client's failover state.
@@ -329,7 +363,10 @@ pub struct ClusterClient {
     /// The identity requests are sent to: the one of the latest accepted
     /// stamp, the primary's until one arrives.
     cluster: ClusterId,
-    /// The outstanding requests, oldest first, at most the window.
+    /// The sessions opened so far: the incarnation of the latest.
+    incarnations: u64,
+    /// The outstanding requests, oldest first (by sequence, ascending, so
+    /// one is found by a binary search), at most the window.
     outstanding: Vec<Slot>,
 }
 
@@ -346,6 +383,7 @@ impl ClusterClient {
             generation: 0,
             accepted,
             cluster: accepted.primary,
+            incarnations: 0,
             outstanding: Vec::new(),
         }
     }
@@ -399,13 +437,23 @@ impl ClusterClient {
             if registered.epoch == held.epoch {
                 return Ok(());
             }
+        }
+        // Each session's incarnation is unique: once they are exhausted a
+        // new session is refused, before anything changes or is reported.
+        let incarnation = self
+            .incarnations
+            .checked_add(1)
+            .ok_or(RegisterError::Exhausted)?;
+        if self.session.is_some() {
             self.report_unknown(sink);
         }
         self.generation = self.generation.max(generation);
         self.cluster = from.cluster;
+        self.incarnations = incarnation;
         self.session = Some(Session {
             epoch: registered.epoch,
             bounds: registered.config,
+            incarnation,
         });
         self.next_sequence = 0;
         self.outstanding.clear();
@@ -458,7 +506,16 @@ impl ClusterClient {
                 sequence: slot.sequence,
                 attempt: slot.attempt,
             },
+            incarnation: session.incarnation,
         }
+    }
+
+    /// Where request `sequence` is outstanding, found in `O(log K)`: the
+    /// buffer is ordered by sequence.
+    fn slot_at(&self, sequence: u64) -> Option<usize> {
+        self.outstanding
+            .binary_search_by_key(&sequence, |slot| slot.sequence)
+            .ok()
     }
 
     /// The next request, to send to the leader.
@@ -479,6 +536,7 @@ impl ClusterClient {
             sequence,
             attempt: 0,
             unknown: false,
+            tag: None,
         };
         self.outstanding.push(slot);
         Ok(self.send(session, leader, slot))
@@ -493,10 +551,12 @@ impl ClusterClient {
     pub fn retry(&mut self, sequence: u64) -> Result<Send, SubmitError> {
         let session = self.session.ok_or(SubmitError::NotRegistered)?;
         let leader = self.leader.ok_or(SubmitError::NoLeader)?;
+        let at = self
+            .slot_at(sequence)
+            .ok_or(SubmitError::NotOutstanding { sequence })?;
         let slot = self
             .outstanding
-            .iter_mut()
-            .find(|slot| slot.sequence == sequence)
+            .get_mut(at)
             .ok_or(SubmitError::NotOutstanding { sequence })?;
         slot.attempt = slot.attempt.checked_add(1).ok_or(SubmitError::Exhausted)?;
         slot.unknown = false;
@@ -522,11 +582,7 @@ impl ClusterClient {
             // An answer of another session: nothing of this one changes.
             return;
         };
-        let Some(at) = self
-            .outstanding
-            .iter()
-            .position(|slot| slot.sequence == key.sequence)
-        else {
+        let Some(at) = self.slot_at(key.sequence) else {
             // An answer to a request already settled: nothing changes.
             return;
         };
@@ -569,13 +625,28 @@ impl ClusterClient {
                 self.leader = leader;
                 match leader {
                     Some(to) => {
-                        let slot = self.outstanding.get_mut(at).map(|slot| {
-                            slot.attempt = slot.attempt.saturating_add(1);
-                            *slot
-                        });
-                        if let Some(slot) = slot {
-                            let send = self.send(session, to, slot);
-                            sink(Event::Resend(send));
+                        let Some(slot) = self.outstanding.get_mut(at) else {
+                            return;
+                        };
+                        match slot.attempt.checked_add(1) {
+                            Some(attempt) => {
+                                slot.attempt = attempt;
+                                let slot = *slot;
+                                let send = self.send(session, to, slot);
+                                sink(Event::Resend(send));
+                            }
+                            // The attempts ran out: the request cannot be
+                            // sent again under a new attempt, so it is not
+                            // resent; it is reported unknown, and the
+                            // caller's retry is refused as exhausted
+                            // (register again).
+                            None => {
+                                slot.unknown = true;
+                                sink(Event::Unknown {
+                                    client: self.client,
+                                    sequence: key.sequence,
+                                });
+                            }
                         }
                     }
                     None => sink(Event::NoLeader {
@@ -659,17 +730,74 @@ impl ClusterClient {
         self.report_unknown(sink);
     }
 
-    /// Whether the send named `key` is still the one to make: its session
-    /// is held, its request outstanding at that attempt and not unknown. A
-    /// resend instruction the caller has not acted on yet is stale once
-    /// this is false (a leader change, an expiry or a new session since).
+    /// Whether `send` is still the one to make, the exact live attempt:
+    /// its session is the one held (the same incarnation, not only the
+    /// same epoch, which a promoted standby or a session opened again
+    /// after an expiry may reuse), and its request is outstanding at that
+    /// attempt and not unknown. A resend instruction the caller has not
+    /// acted on yet is stale once this is false (a leader change, an
+    /// expiry, a new session or a retry since). `O(log K)`.
     #[must_use]
-    pub fn sends_now(&self, key: Key) -> bool {
-        self.session
-            .is_some_and(|session| session.epoch == key.epoch)
-            && self.outstanding.iter().any(|slot| {
-                slot.sequence == key.sequence && slot.attempt == key.attempt && !slot.unknown
-            })
+    pub fn sends_now(&self, send: &Send) -> bool {
+        let key = send.key;
+        self.session.is_some_and(|session| {
+            session.incarnation == send.incarnation && session.epoch == key.epoch
+        }) && self
+            .slot_at(key.sequence)
+            .and_then(|at| self.outstanding.get(at))
+            .is_some_and(|slot| slot.attempt == key.attempt && !slot.unknown)
+    }
+
+    /// The tag the caller set on request `sequence`, while it is
+    /// outstanding. `O(log K)`, no hashing: what lets a caller find its own
+    /// state for a request (the C ABI's queued resend) from the request.
+    #[must_use]
+    pub fn tag(&self, sequence: u64) -> Option<u64> {
+        self.slot_at(sequence)
+            .and_then(|at| self.outstanding.get(at))
+            .and_then(|slot| slot.tag)
+    }
+
+    /// Sets the caller's tag on request `sequence`, or clears it; false,
+    /// changing nothing, when the request is not outstanding. The tag
+    /// leaves with the request and is never sent. `O(log K)`.
+    pub fn set_tag(&mut self, sequence: u64, tag: Option<u64>) -> bool {
+        match self
+            .slot_at(sequence)
+            .and_then(|at| self.outstanding.get_mut(at))
+        {
+            Some(slot) => {
+                slot.tag = tag;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What the queued resend `send` becomes now: the exact live attempt
+    /// ([`ClusterClient::sends_now`]) is sent to the current leader and
+    /// cluster identity, never to a destination a later redirect or
+    /// generation replaced; with no leader it waits, reported; anything
+    /// else is stale. `O(log K)`.
+    #[must_use]
+    pub fn resend_now(&self, send: &Send) -> Delivery {
+        if !self.sends_now(send) {
+            return Delivery::Stale;
+        }
+        let (Some(session), Some(slot)) = (
+            self.session,
+            self.slot_at(send.key.sequence)
+                .and_then(|at| self.outstanding.get(at))
+                .copied(),
+        ) else {
+            return Delivery::Stale;
+        };
+        match self.leader {
+            Some(to) => Delivery::Send(self.send(session, to, slot)),
+            None => Delivery::NoLeader {
+                sequence: send.key.sequence,
+            },
+        }
     }
 
     /// The send named `key` got no answer in time: its request's outcome is
@@ -682,14 +810,94 @@ impl ClusterClient {
         {
             return;
         }
-        if let Some(slot) = self.outstanding.iter_mut().find(|slot| {
-            slot.sequence == key.sequence && slot.attempt == key.attempt && !slot.unknown
-        }) {
+        if let Some(slot) = self
+            .slot_at(key.sequence)
+            .and_then(|at| self.outstanding.get_mut(at))
+            .filter(|slot| slot.attempt == key.attempt && !slot.unknown)
+        {
             slot.unknown = true;
             sink(Event::Unknown {
                 client: self.client,
                 sequence: key.sequence,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codex review of #1309 (round 3): a redirect of a request at the last
+    /// attempt does not resend it under the same attempt again; it is
+    /// reported unknown, and its retry is refused as exhausted.
+    #[test]
+    fn a_redirect_at_the_last_attempt_resends_nothing() {
+        let id = ClusterId([0x11; 32]);
+        let stamp = Stamp {
+            cluster: id,
+            generation: 1,
+        };
+        let mut client = ClusterClient::new(9, Some(1), Accepted::only(id));
+        let mut events = Vec::new();
+        let registered = client.registered(
+            Registered::new(1, DedupConfig::default().with_window(2)),
+            stamp,
+            &mut |event| events.push(event),
+        );
+        assert_eq!(registered, Ok(()));
+        let sent = client.submit();
+        assert!(sent.is_ok());
+        if let Some(slot) = client.outstanding.first_mut() {
+            slot.attempt = u32::MAX;
+        }
+        let key = Key {
+            epoch: 1,
+            sequence: 0,
+            attempt: u32::MAX,
+        };
+        let redirect = Reply::Redirect { leader: Some(2) };
+        client.replied(key, stamp, redirect, &mut |event| events.push(event));
+        client.replied(key, stamp, redirect, &mut |event| events.push(event));
+        assert_eq!(
+            events,
+            vec![Event::Unknown {
+                client: 9,
+                sequence: 0
+            }]
+        );
+        assert_eq!(client.retry(0), Err(SubmitError::Exhausted));
+    }
+
+    /// Codex review of #1309: once the incarnations are exhausted a new
+    /// session is refused before anything changes or is reported, so no
+    /// two sessions ever share one.
+    #[test]
+    fn a_session_past_the_last_incarnation_is_refused_unchanged() {
+        let id = ClusterId([0x11; 32]);
+        let stamp = Stamp {
+            cluster: id,
+            generation: 1,
+        };
+        let config = DedupConfig::default().with_window(2);
+        let mut client = ClusterClient::new(9, Some(1), Accepted::only(id));
+        client.incarnations = u64::MAX - 1;
+        let seen = core::cell::Cell::new(0u32);
+        let mut sink = |_: Event| seen.set(seen.get().saturating_add(1));
+        assert_eq!(
+            client.registered(Registered::new(1, config), stamp, &mut sink),
+            Ok(())
+        );
+        let held = client.submit();
+        assert!(held.is_ok());
+        let before = client.clone();
+        assert_eq!(
+            client.registered(Registered::new(2, config), stamp, &mut sink),
+            Err(RegisterError::Exhausted)
+        );
+        assert_eq!(seen.get(), 0);
+        assert_eq!(client.session, before.session);
+        assert_eq!(client.outstanding, before.outstanding);
+        assert_eq!(client.incarnations, u64::MAX);
     }
 }

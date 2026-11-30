@@ -42,6 +42,9 @@ test-hooks = []
 # Archive over the C ABI (#549): tests only, never a normal edge, so the
 # published crate gains no dependency.
 karyos-tools.workspace = true
+# The counting global allocator, for tests/cluster_alloc.rs: the Cluster
+# client's steady state allocates nothing over the C ABI (karyos#698).
+karyos-sys = { workspace = true, features = ["alloc-count"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The admission socket of the connect tests' fake driver.

@@ -31,17 +31,23 @@
 //!   [`Status::TooManyPending`] before anything changes: poll, then feed
 //!   it again.
 
-use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use karyos_cluster::client::{
-    Accepted, Answer, ClusterClient, Event, Key, RegisterError, Reply, Send, Stamp, SubmitError,
+    Accepted, Answer, ClusterClient, Delivery, Event, Key, RegisterError, Reply, Send, Stamp,
+    SubmitError,
 };
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::dedup::{DedupConfig, Registered};
 
 use crate::handles::{Handle, Kind as HandleKind, Table};
+
+mod queue;
+
 use crate::status::{Failure, Status};
+#[cfg(test)]
+pub(crate) use queue::QUEUE_STEPS;
+use queue::Queue;
 
 /// The most Cluster clients open at once (`KARYOS_MAX_CLUSTER_CLIENTS`).
 pub(crate) const MAX_CLUSTER_CLIENTS: u32 = 64;
@@ -142,6 +148,11 @@ pub(crate) struct Record {
     pub(crate) lowest_unanswered: u64,
     /// A resend's cluster identity, or the foreign one received.
     pub(crate) cluster: [u8; 32],
+    /// A resend's send as the client made it, its session incarnation
+    /// included, which the C event does not carry: what tells the exact
+    /// live attempt apart from one of an earlier session under the same
+    /// epoch, sequence and attempt.
+    pub(crate) resend: Option<Send>,
 }
 
 impl Record {
@@ -160,6 +171,7 @@ impl Record {
             attempt: 0,
             lowest_unanswered: 0,
             cluster: [0; 32],
+            resend: None,
         }
     }
 }
@@ -249,8 +261,10 @@ pub(crate) struct Entry {
     /// The session held, which the client does not expose.
     epoch: Option<u64>,
     /// The events not yet polled, oldest first; never grown past the room
-    /// a feed checked.
-    events: VecDeque<Record>,
+    /// a feed checked. A request's queued resend leaves it directly when
+    /// a feed or a retry settles, overtakes or makes unknown that request
+    /// ([`queue`]), so a poll hands over every entry it visits.
+    events: Queue,
 }
 
 /// The events a client reserves room for before its first registration:
@@ -268,6 +282,9 @@ thread_local! {
     /// Makes the poll panic while it hands an event over, with the handle
     /// held (tests of the poison).
     pub(crate) static PANIC_IN_POLL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The queue entries the polls of this thread visited (tests of the
+    /// poll's bounded work).
+    pub(crate) static POLL_VISITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Opens a Cluster client with no session.
@@ -281,9 +298,9 @@ pub(crate) fn open(options: Options) -> Result<Handle, Failure> {
         primary: ClusterId(options.primary),
         standby: options.standby.map(ClusterId),
     };
-    let mut events = VecDeque::new();
+    let mut events = Queue::new();
     events
-        .try_reserve(UNREGISTERED_EVENTS)
+        .reserve(UNREGISTERED_EVENTS)
         .map_err(|_| Failure::of(Status::ResourcesUnavailable))?;
     Ok(table().insert(Entry {
         client: ClusterClient::new(options.client_id, options.leader, accepted),
@@ -316,27 +333,41 @@ impl Entry {
     /// Refused, changing nothing, while the queue lacks room for `worst`
     /// more events without growing.
     fn room(&self, worst: usize) -> Result<(), Status> {
-        let free = self.events.capacity().saturating_sub(self.events.len());
-        if free < worst {
-            return Err(Status::TooManyPending);
+        match self.events.room() {
+            None => return Err(Status::Internal),
+            Some(room) if room < worst => return Err(Status::TooManyPending),
+            Some(_) => {}
         }
         Ok(())
     }
 
     /// Runs `feed` on the client, queueing what it reports, then the
-    /// generation and leader changes it made.
-    fn feed(&mut self, feed: impl FnOnce(&mut ClusterClient, &mut dyn FnMut(Event))) {
+    /// generation and leader changes it made, then removes the queued
+    /// resends it made stale: for a feed of one request (`scope`), only
+    /// that request's, found through its slot's tag in `O(log K)`; for one
+    /// that touches every request (an expiry, a registration, a leader
+    /// announcement), every queued one, at most one per outstanding
+    /// request and each also reported by the feed itself.
+    fn feed(&mut self, scope: Scope, feed: impl FnOnce(&mut ClusterClient, &mut dyn FnMut(Event))) {
+        let before = match scope {
+            Scope::One(sequence) => self.tag(sequence),
+            Scope::All => None,
+        };
         let (generation, leader) = (self.client.generation(), self.client.leader());
         let bounds = self.client.bounds().map(Bounds::of);
         let (id, epoch) = (self.id, self.epoch);
         let mut expired = false;
+        let mut resent = None;
         {
             let events = &mut self.events;
             let mut sink = |event: Event| {
                 if matches!(event, Event::Expired { .. }) {
                     expired = true;
                 }
-                events.push_back(record(id, epoch, bounds, event));
+                let at = events.push(record(id, epoch, bounds, event));
+                if let Event::Resend(send) = event {
+                    resent = Some((send.key.sequence, at));
+                }
             };
             feed(&mut self.client, &mut sink);
         }
@@ -348,7 +379,7 @@ impl Entry {
             let mut changed = Record::of(Kind::GenerationChanged, Status::Ok, id);
             changed.generation = now;
             changed.value = generation;
-            self.events.push_back(changed);
+            let _ = self.events.push(changed);
         }
         let leader_now = self.client.leader();
         if leader_now != leader {
@@ -360,9 +391,140 @@ impl Entry {
             let mut changed = Record::of(Kind::LeaderChanged, status, id);
             changed.to = leader_now;
             changed.generation = now;
-            self.events.push_back(changed);
+            let _ = self.events.push(changed);
+        }
+        match scope {
+            _ if expired => self.settle_all(),
+            Scope::All => self.settle_all(),
+            Scope::One(sequence) => self.settle(sequence, before),
+        }
+        if let Some((sequence, at)) = resent {
+            // The new resend overtakes the one the request's tag named
+            // before the feed, whatever its attempt: never two queued for
+            // one request. (A node `settle` already freed is not live,
+            // and no push after it can have reused it.)
+            if let Some(old) = before.filter(|old| *old != at) {
+                let _ = self.events.unlink(old);
+            }
+            self.set_tag(sequence, Some(at));
         }
     }
+
+    /// [`Status::Internal`] once the queue's accounting failed (a broken
+    /// invariant), checked by every call before and after its work, so
+    /// the call that hits it reports it.
+    const fn intact(&self) -> Result<(), Status> {
+        if self.events.is_broken() {
+            return Err(Status::Internal);
+        }
+        Ok(())
+    }
+
+    /// The node of request `sequence`'s queued resend, from its tag.
+    fn tag(&self, sequence: u64) -> Option<usize> {
+        queue::step();
+        self.client
+            .tag(sequence)
+            .and_then(|tag| usize::try_from(tag).ok())
+    }
+
+    /// Sets or clears request `sequence`'s tag, if it is outstanding.
+    fn set_tag(&mut self, sequence: u64, at: Option<usize>) {
+        queue::step();
+        let tag = at.and_then(|at| u64::try_from(at).ok());
+        let _ = self.client.set_tag(sequence, tag);
+    }
+
+    /// Removes request `sequence`'s resend queued at node `at` if it is
+    /// no longer the live attempt.
+    fn settle(&mut self, sequence: u64, at: Option<usize>) {
+        let Some(at) = at else {
+            return;
+        };
+        let stale = self.events.get(at).is_some_and(|queued| {
+            queued
+                .resend
+                .is_some_and(|send| send.key.sequence == sequence && !self.client.sends_now(&send))
+        });
+        if stale {
+            let _ = self.events.unlink(at);
+            self.set_tag(sequence, None);
+        }
+    }
+
+    /// Removes every queued resend that is no longer the live attempt.
+    fn settle_all(&mut self) {
+        let mut next = self.events.first_resend();
+        while let Some(at) = next {
+            next = self.events.next_resend(at);
+            let stale = self
+                .events
+                .get(at)
+                .and_then(|queued| queued.resend)
+                .filter(|send| !self.client.sends_now(send))
+                .map(|send| send.key.sequence);
+            if let Some(sequence) = stale {
+                let _ = self.events.unlink(at);
+                self.set_tag(sequence, None);
+            }
+        }
+    }
+}
+
+/// The requests a feed may change.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// Only this one (an answer, a timeout).
+    One(u64),
+    /// Every one (a registration, a leader announcement).
+    All,
+}
+
+impl Entry {
+    /// The queued resend `queued` at node `at` as it is handed over:
+    /// routed to the leader and cluster followed now, or waiting for a
+    /// leader, reported (Codex review of #1309); `None` for an instruction
+    /// that is no longer the live attempt, which is discarded and reported
+    /// as nothing, since it is no outcome of the request. The call that
+    /// makes a resend stale removes it, so none should reach the poll.
+    fn delivered(&mut self, at: usize, queued: &Record, send: &Send) -> Option<Record> {
+        let sequence = send.key.sequence;
+        if self.tag(sequence) == Some(at) {
+            self.set_tag(sequence, None);
+        }
+        let bounds = self.client.bounds().map(Bounds::of);
+        match self.client.resend_now(send) {
+            Delivery::Send(now) => Some(record(self.id, None, bounds, Event::Resend(now))),
+            Delivery::NoLeader { sequence } => Some(record(
+                self.id,
+                Some(queued.epoch),
+                bounds,
+                Event::NoLeader { sequence },
+            )),
+            Delivery::Stale => None,
+        }
+    }
+}
+
+/// Queues `record` on `cluster` as is, past every check (tests of the
+/// poll's fail-safe path).
+#[cfg(test)]
+pub(crate) fn inject(cluster: Handle, record: Record) -> Result<(), Status> {
+    table().with(cluster, |entry| {
+        let _ = entry.events.push(record);
+    })
+}
+
+/// Breaks `cluster`'s queue accounting (tests of the fail-safe path).
+#[cfg(test)]
+pub(crate) fn break_accounting(cluster: Handle) -> Result<(), Status> {
+    table().with(cluster, |entry| entry.events.break_accounting())
+}
+
+/// The records queued on `cluster`, oldest first (tests).
+#[cfg(test)]
+pub(crate) fn queued(cluster: Handle) -> Result<Vec<Record>, Status> {
+    table().with(cluster, |entry| entry.events.records())
 }
 
 /// `event` as a record, under the session `epoch` with `bounds`.
@@ -401,6 +563,7 @@ fn record(id: u64, epoch: Option<u64>, bounds: Option<Bounds>, event: Event) -> 
             out.attempt = sent.attempt;
             out.lowest_unanswered = sent.lowest_unanswered;
             out.cluster = sent.cluster;
+            out.resend = Some(send);
         }
         Event::Unknown { client, sequence } => {
             out.kind = Kind::Unknown;
@@ -502,10 +665,9 @@ pub(crate) fn registered(
             .saturating_add(EXTRA_EVENTS)
             .saturating_mul(2)
             .max(worst.saturating_mul(2));
-        let additional = wanted.saturating_sub(entry.events.len());
         entry
             .events
-            .try_reserve(additional)
+            .reserve(wanted)
             .map_err(|_| Status::ResourcesUnavailable)?;
         let stamp = Stamp {
             cluster: ClusterId(from.0),
@@ -513,9 +675,10 @@ pub(crate) fn registered(
         };
         let registration = Registered::new(epoch, bounds.config());
         let mut refused = None;
-        entry.feed(|client, sink| {
+        entry.feed(Scope::All, |client, sink| {
             refused = client.registered(registration, stamp, sink).err();
         });
+        entry.intact()?;
         match refused {
             None => {
                 entry.epoch = entry.client.bounds().is_some().then_some(epoch);
@@ -524,6 +687,9 @@ pub(crate) fn registered(
             Some(RegisterError::ForeignCluster { .. }) => Err(Status::ForeignCluster),
             Some(RegisterError::StaleGeneration { .. }) => Err(Status::StaleGeneration),
             Some(RegisterError::Stale { .. }) => Err(Status::StaleSession),
+            // Every incarnation used: nothing changed; a new client is
+            // needed.
+            Some(RegisterError::Exhausted) => Err(Status::ResourcesUnavailable),
             Some(_) => Err(Status::Unknown),
         }
     })?
@@ -537,6 +703,7 @@ pub(crate) fn registered(
 pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
+            entry.intact()?;
             entry
                 .client
                 .submit()
@@ -555,11 +722,18 @@ pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
 pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
-            entry
+            entry.intact()?;
+            let before = entry.tag(sequence);
+            let sent = entry
                 .client
                 .retry(sequence)
                 .map(Sent::from)
-                .map_err(submit_failure)
+                .map_err(submit_failure);
+            // The retry's new attempt overtakes a resend of the request
+            // still queued.
+            entry.settle(sequence, before);
+            entry.intact()?;
+            sent
         })
         .map_err(Failure::from)?
 }
@@ -606,8 +780,10 @@ pub(crate) fn replied(
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.replied(key, stamp, reply, sink));
-        Ok(())
+        entry.feed(Scope::One(key.sequence), |client, sink| {
+            client.replied(key, stamp, reply, sink);
+        });
+        entry.intact()
     })?
 }
 
@@ -628,8 +804,10 @@ pub(crate) fn leader_changed(
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.leader_changed(leader, stamp, sink));
-        Ok(())
+        entry.feed(Scope::All, |client, sink| {
+            client.leader_changed(leader, stamp, sink);
+        });
+        entry.intact()
     })?
 }
 
@@ -647,8 +825,10 @@ pub(crate) fn timed_out(cluster: Handle, key: (u64, u64, u32)) -> Result<(), Sta
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.timed_out(key, sink));
-        Ok(())
+        entry.feed(Scope::One(key.sequence), |client, sink| {
+            client.timed_out(key, sink);
+        });
+        entry.intact()
     })?
 }
 
@@ -657,32 +837,37 @@ pub(crate) fn timed_out(cluster: Handle, key: (u64, u64, u32)) -> Result<(), Sta
 ///
 /// # Errors
 ///
-/// The handle's failures, with nothing delivered.
+/// The handle's failures, with nothing delivered; [`Status::Internal`]
+/// once the queue's accounting failed (a broken invariant).
 pub(crate) fn poll(
     cluster: Handle,
     limit: u32,
     handler: &mut dyn FnMut(&Record),
 ) -> Result<u32, Status> {
     table().with(cluster, |entry| {
+        entry.intact()?;
         let mut delivered = 0u32;
+        // A stale resend never waits in the queue: the call that makes one
+        // stale unlinks it in `O(1)` through its request's tag, and a new
+        // resend unlinks the one it overtakes. One found here anyway is
+        // discarded unreported and the poll goes on, so it never blocks
+        // the events behind it and a poll that delivers nothing found
+        // nothing deliverable; each discard frees its entry, so the poll
+        // still ends within the queue's reserved length.
         while delivered < limit {
-            let Some(event) = entry.events.pop_front() else {
+            let Some((at, event)) = entry.events.pop_front() else {
                 break;
             };
-            // A resend instruction is revalidated when it is handed over: a
-            // leader change, an expiry or a new session since it was
-            // queued made its request unknown or gone, and only the
-            // caller's retry sends it then (item 44). It is dropped.
-            if event.kind == Kind::Resend {
-                let key = Key {
-                    epoch: event.epoch,
-                    sequence: event.sequence,
-                    attempt: event.attempt,
-                };
-                if !entry.client.sends_now(key) {
-                    continue;
-                }
-            }
+            entry.intact()?;
+            #[cfg(test)]
+            POLL_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
+            let event = match event.resend {
+                Some(send) => match entry.delivered(at, &event, &send) {
+                    Some(event) => event,
+                    None => continue,
+                },
+                None => event,
+            };
             #[cfg(test)]
             if PANIC_IN_POLL.with(core::cell::Cell::get) {
                 std::panic::resume_unwind(Box::new("a panic in the cluster poll"));
@@ -690,8 +875,9 @@ pub(crate) fn poll(
             handler(&event);
             delivered = delivered.saturating_add(1);
         }
-        delivered
-    })
+        entry.intact()?;
+        Ok(delivered)
+    })?
 }
 
 /// The highest generation `cluster` has seen.

@@ -17,7 +17,8 @@
 )]
 
 use karyos_cluster::client::{
-    Accepted, Answer, ClusterClient, Event, Key, RegisterError, Reply, Send, Stamp, SubmitError,
+    Accepted, Answer, ClusterClient, Delivery, Event, Key, RegisterError, Reply, Send, Stamp,
+    SubmitError,
 };
 use karyos_cluster::cluster_identity::ClusterId;
 use karyos_cluster::dedup::{DedupConfig, Outcome, Registered, Request, SessionTable};
@@ -146,6 +147,7 @@ fn a_redirect_resends_the_same_request_to_the_leader_it_names() {
             attempt: 1,
             ..sent.key
         },
+        incarnation: sent.incarnation,
     };
     assert_eq!(seen, vec![Event::Resend(resent)]);
     assert_eq!(client.leader(), Some(NEW));
@@ -732,7 +734,7 @@ fn an_unknown_answer_is_checked_stamped_and_never_resent() {
         );
     });
     assert_eq!(seen, vec![Event::ForeignCluster { received: REBUILD }]);
-    assert!(client.sends_now(first.key));
+    assert!(client.sends_now(&first));
     let seen = events(|sink| client.replied(first.key, live(3), Reply::Unknown, sink));
     assert_eq!(
         seen,
@@ -742,9 +744,9 @@ fn an_unknown_answer_is_checked_stamped_and_never_resent() {
         }]
     );
     assert_eq!(client.generation(), 3);
-    assert!(!client.sends_now(first.key));
+    assert!(!client.sends_now(&first));
     let again = client.retry(0).unwrap();
-    assert!(client.sends_now(again.key));
+    assert!(client.sends_now(&again));
     let seen =
         events(|sink| client.replied(again.key, live(1), Reply::Outcome(Answer::Applied), sink));
     assert_eq!(
@@ -754,4 +756,194 @@ fn an_unknown_answer_is_checked_stamped_and_never_resent() {
             highest: 3
         }]
     );
+}
+
+/// Codex review of #1308 (follow-up), High: a resend queued before a
+/// promotion, an expiry and a new session that reuses the epoch matches
+/// the live retry's epoch, sequence and attempt; it is still stale, bound
+/// to the session incarnation it was made in.
+#[test]
+fn a_resend_of_an_earlier_session_is_stale_even_when_the_epoch_is_reused() {
+    let accepted = Accepted {
+        primary: LIVE,
+        standby: Some(STANDBY),
+    };
+    let config = config(4);
+    let mut client = ClusterClient::new(9, Some(OLD), accepted);
+    let _ = events(|sink| {
+        client
+            .registered(Registered::new(7, config), live(1), sink)
+            .unwrap();
+    });
+    let sent = client.submit().unwrap();
+    let seen = events(|sink| {
+        client.replied(
+            sent.key,
+            live(1),
+            Reply::Redirect { leader: Some(NEW) },
+            sink,
+        )
+    });
+    let [Event::Resend(stale)] = seen[..] else {
+        panic!("{seen:?}");
+    };
+    assert!(client.sends_now(&stale));
+    // The standby is promoted; the session then expires there.
+    let promoted = Stamp {
+        cluster: STANDBY,
+        generation: 2,
+    };
+    let _ = events(|sink| client.leader_changed(Some(NEW), promoted, sink));
+    let retried = client.retry(0).unwrap();
+    let seen = events(|sink| {
+        client.replied(
+            retried.key,
+            promoted,
+            Reply::Outcome(Answer::SessionExpired),
+            sink,
+        );
+    });
+    assert!(seen.contains(&Event::Expired {
+        client: 9,
+        epoch: 7
+    }));
+    // A new session at the standby reuses epoch 7; sequence 0 is
+    // submitted and retried before the old instruction is acted on.
+    let _ = events(|sink| {
+        client
+            .registered(Registered::new(7, config), promoted, sink)
+            .unwrap();
+    });
+    let _ = client.submit().unwrap();
+    let live_retry = client.retry(0).unwrap();
+    assert_eq!(
+        live_retry.key, stale.key,
+        "the same epoch, sequence and attempt"
+    );
+    assert!(!client.sends_now(&stale));
+    assert!(client.sends_now(&live_retry));
+}
+
+/// The same with nothing else moving: one cluster, one leader, the
+/// session expired and opened again under the same epoch. The stale
+/// instruction equals the live one in every field but the incarnation.
+#[test]
+fn an_identical_resend_of_an_expired_session_is_stale() {
+    let config = config(4);
+    let mut client = ClusterClient::new(9, Some(OLD), Accepted::only(LIVE));
+    let _ = events(|sink| {
+        client
+            .registered(Registered::new(7, config), live(1), sink)
+            .unwrap();
+    });
+    let first = client.submit().unwrap();
+    let seen = events(|sink| {
+        client.replied(
+            first.key,
+            live(1),
+            Reply::Redirect { leader: Some(NEW) },
+            sink,
+        );
+    });
+    let [Event::Resend(stale)] = seen[..] else {
+        panic!("{seen:?}");
+    };
+    let second = client.submit().unwrap();
+    let _ = events(|sink| {
+        client.replied(
+            second.key,
+            live(1),
+            Reply::Outcome(Answer::SessionExpired),
+            sink,
+        );
+    });
+    let _ = events(|sink| {
+        client
+            .registered(Registered::new(7, config), live(1), sink)
+            .unwrap();
+    });
+    let _ = client.submit().unwrap();
+    let live_retry = client.retry(0).unwrap();
+    assert_eq!(
+        Send {
+            incarnation: live_retry.incarnation,
+            ..stale
+        },
+        live_retry
+    );
+    assert_ne!(stale.incarnation, live_retry.incarnation);
+    assert!(!client.sends_now(&stale));
+    assert!(client.sends_now(&live_retry));
+}
+
+/// The resend a redirect of `sent` to `to` reports, from `from`.
+fn redirected(client: &mut ClusterClient, sent: &Send, from: Stamp, to: u64) -> Send {
+    let seen =
+        events(|sink| client.replied(sent.key, from, Reply::Redirect { leader: Some(to) }, sink));
+    let [Event::Resend(resend)] = seen[..] else {
+        panic!("{seen:?}");
+    };
+    resend
+}
+
+/// Codex review of #1309, Medium: A's resend is queued for server 3, then
+/// B's redirect names server 5 before A's is acted on. A's attempt is still
+/// the live one, and it goes to 5, the leader followed now, never to 3.
+#[test]
+fn a_queued_resend_follows_a_later_redirect_of_another_request() {
+    let (_, _, mut client) = registered(4);
+    let (a, b) = (client.submit().unwrap(), client.submit().unwrap());
+    let queued = redirected(&mut client, &a, live(1), 3);
+    assert_eq!(queued.to, 3);
+    let _ = redirected(&mut client, &b, live(1), 5);
+    let Delivery::Send(now) = client.resend_now(&queued) else {
+        panic!("A's attempt is live");
+    };
+    assert_eq!((now.to, now.cluster, now.key), (5, LIVE, queued.key));
+    assert_eq!(now.request, queued.request);
+    // With no leader known it waits, reported, and is not sent.
+    let seen =
+        events(|sink| client.replied(b.key, live(1), Reply::Redirect { leader: None }, sink));
+    assert!(seen.is_empty(), "{seen:?}");
+    let seen = events(|sink| {
+        let b_again = Key {
+            attempt: 1,
+            ..b.key
+        };
+        client.replied(b_again, live(1), Reply::Redirect { leader: None }, sink);
+    });
+    assert_eq!(seen, vec![Event::NoLeader { sequence: 1 }]);
+    assert_eq!(
+        client.resend_now(&queued),
+        Delivery::NoLeader { sequence: 0 }
+    );
+}
+
+/// The cluster variant: B's redirect comes from the accepted standby at a
+/// higher generation, which moves the identity requests name. A's queued
+/// resend then names the standby and its leader, not the former primary.
+#[test]
+fn a_queued_resend_follows_a_higher_generations_cluster() {
+    let accepted = Accepted {
+        primary: LIVE,
+        standby: Some(STANDBY),
+    };
+    let mut client = ClusterClient::new(9, Some(OLD), accepted);
+    let _ = events(|sink| {
+        client
+            .registered(Registered::new(7, config(4)), live(1), sink)
+            .unwrap();
+    });
+    let (a, b) = (client.submit().unwrap(), client.submit().unwrap());
+    let queued = redirected(&mut client, &a, live(1), 3);
+    assert_eq!((queued.to, queued.cluster), (3, LIVE));
+    let standby = Stamp {
+        cluster: STANDBY,
+        generation: 2,
+    };
+    let _ = redirected(&mut client, &b, standby, 5);
+    let Delivery::Send(now) = client.resend_now(&queued) else {
+        panic!("A's attempt is live");
+    };
+    assert_eq!((now.to, now.cluster, now.key), (5, STANDBY, queued.key));
 }

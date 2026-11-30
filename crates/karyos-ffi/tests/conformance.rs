@@ -2033,6 +2033,7 @@ fn cluster_call(step: &Step, at: &str) -> Returned {
                     ("to", last.to),
                     ("attempt", u64::from(last.attempt)),
                     ("reply", u64::from(last.reply)),
+                    ("identity", u64::from(last.cluster[0])),
                 ] {
                     returned
                         .results
