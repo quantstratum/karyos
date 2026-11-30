@@ -401,6 +401,10 @@ pub(super) struct EncJob {
     publication: Option<PublicationIdentity>,
     fence: u64,
     ticket: Ticket,
+    /// A shard's job: its replay context's committed heights at its
+    /// receive and its dispatch (ADR-0127), which attribute a too-old
+    /// refusal; `None` for the pool's own.
+    heights: Option<crate::wire_enc::shards::Heights>,
 }
 
 /// The encrypted class of a receiver role.
@@ -482,6 +486,14 @@ pub(crate) struct ReceiverEnc {
     /// Refusals no encrypted subscription owns, by reason:
     /// `enc_unexpected` on a trusted or authenticated stream among them.
     pub(crate) unattributed: EncRejections,
+    /// Of the too-old refusals counted, those of shard datagrams pushed
+    /// out of the replay window between their receive and their dispatch
+    /// ([`Heights::pushed_out_before_dispatch`]): ADR-0127 decision 5
+    /// bounds only jobs in flight, which they were not yet. Repaired as
+    /// any loss.
+    ///
+    /// [`Heights::pushed_out_before_dispatch`]: crate::wire_enc::shards::Heights::pushed_out_before_dispatch
+    pub(crate) too_old_undispatched: u64,
     /// The VM generation signal, read once the role has an encrypted
     /// incarnation (section 10).
     watch: Option<VmGenerationWatch>,
@@ -1531,6 +1543,7 @@ impl<T: StreamTerms> Intake<'_, T> {
             publication: head.publication,
             fence,
             ticket,
+            heights: None,
         };
         match enc.pool.as_mut() {
             // A refused dispatch hands the lease back, and it returns here.
@@ -1547,6 +1560,14 @@ impl<T: StreamTerms> Intake<'_, T> {
     fn enc_verified(&mut self, done: Done<EncJob>, plain: &mut [u8; MAX_PLAINTEXT]) {
         let job = done.context;
         if let Err(reason) = self.enc_recheck(done, plain) {
+            if reason == EncRejection::TooOld
+                && job
+                    .heights
+                    .is_some_and(|heights| heights.pushed_out_before_dispatch(job.ticket.seq()))
+            {
+                self.role.enc.too_old_undispatched =
+                    self.role.enc.too_old_undispatched.saturating_add(1);
+            }
             let index = self
                 .role
                 .enc
@@ -1775,6 +1796,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         if promotes && !self.role.enc.shards.is_empty() {
             self.role.enc.shards_take_back();
         }
+        let point = queued.pending.replay_point();
         let committed = self
             .role
             .enc
@@ -1785,6 +1807,21 @@ impl<T: StreamTerms> Intake<'_, T> {
             .and_then(|image| image.opener.commit(queued.pending))
             .map(|_| ());
         debug_assert!(committed.is_ok(), "an accepted datagram commits");
+        if committed.is_ok() {
+            // The shards read the committed height at each receive and
+            // dispatch (ADR-0127): what attributes a later too-old refusal.
+            let endpoint = self.endpoint;
+            if let Some(held) = self
+                .role
+                .enc
+                .shards
+                .iter()
+                .find(|held| held.endpoint == endpoint)
+            {
+                let (opener, epochs, seq) = point;
+                held.set.note_committed(opener, epochs, seq);
+            }
+        }
         if promotes && !self.role.enc.shards.is_empty() {
             self.role.enc_shards_publish(self.now);
         }
@@ -2360,6 +2397,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 .sum::<usize>()
     }
 
+    /// Too-old refusals of shard datagrams pushed out of the window
+    /// between their receive and their dispatch (tests).
+    #[cfg(test)]
+    pub(crate) fn enc_too_old_undispatched(&self) -> u64 {
+        self.enc.too_old_undispatched
+    }
+
     /// What the receive shards of `endpoint` counted (tests).
     #[cfg(test)]
     pub(crate) fn enc_shard_stats(
@@ -2686,6 +2730,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             publication,
             fence,
             ticket,
+            heights,
             ..
         } = context;
         let slot = match (kind, tag) {
@@ -2705,6 +2750,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 publication,
                 fence,
                 ticket,
+                heights: Some(heights),
             },
             outcome,
             lease,
