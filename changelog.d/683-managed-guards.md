@@ -1,0 +1,9 @@
+### Added
+
+- Managed guards, the driver's side of replicated guards' delivery, stage 2a (karyos#683; `quantstratum-docs: karyos/design/replicated-guards-delivery.md`). `EmbeddedDriver::add_managed_guard` adds a guard paired with a replicated one. It starts closed and latched with no cutoff, and its word moves only through the managed commands and the driver's own latch. Beside the word, a driver-private lease cell (`karyos_sys::guard_lease`) holds the cutoff (host monotonic time) and the latch with its generation, written with the word in one sequenced write. The guard region's layout is unchanged.
+- The control path carries `ManagedGuard` (`Close`, `ExtendCutoff`, `RecoveryCutoff`, `Reopen`, `RecoveryReopen`, `Invalidate`, or a read, each with the follower's command id) answered `ManagedState` with the guard after it (applied, stale, condition or word refusal), and `ManagedAttach`, which latches every managed guard and raises its generation. New refusal codes: `ManagedGuard` (a local `GuardClose`, `GuardCloseAt` or `GuardReopen` on a managed guard) and `NotManaged`.
+- The driver latches a managed guard itself when its cutoff passes (on every duty pass, closing an open word and sealing its streams), and every managed guard on a host clock that steps back. A network sender's gate for a managed guard also needs the latch clear and its clock before the cutoff.
+
+### Changed
+
+- **Breaking, protocol:** the admission protocol version is 7 (`karyos_protocol::admission::VERSION`, `karyos_client::PROTOCOL_VERSION`, `KARYOS_PROTOCOL_VERSION`). `Hello` needs the exact version, so clients and the driver must be upgraded together: a version 6 client and a version 7 driver refuse each other at `Hello` (`IncompatibleVersion`), in either direction, and no unknown command is ever sent. `MAX_RESPONSE_LENGTH` grows to 104 bytes for `ManagedState`.

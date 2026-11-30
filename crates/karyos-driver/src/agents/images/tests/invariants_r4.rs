@@ -88,6 +88,7 @@ fn guarded_over(
     let mirror = guard_word(1, false);
     let (mut rig, b) = Rig::new(Setup {
         remote_guard: Some(crate::agents::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&mirror) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 0,
@@ -459,6 +460,7 @@ fn inv_r4_a_close_stops_submission_on_every_route() {
     let (mut rig, _a, _b) = Rig::routed(Setup {
         reliable: true,
         guard: Some(crate::agents::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,

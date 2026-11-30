@@ -571,6 +571,13 @@ pub struct GuardGate {
     /// publication.
     frontier: Option<Arc<SubmissionFrontier>>,
     counts: GateCounts,
+    /// A managed guard's lease cell (karyos#683): with it, an exposure
+    /// also needs the latch clear and the clock before the cutoff, read
+    /// with the word in one sequenced read.
+    lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
+    /// The host time of the last [`GuardGate::set_now`], which the cutoff
+    /// is compared with.
+    now: u64,
 }
 
 impl GuardGate {
@@ -685,6 +692,8 @@ impl GuardGate {
             published_positions: [0; Lane::COUNT as usize],
             frontier: None,
             counts: GateCounts::default(),
+            lease: None,
+            now,
         })
     }
 
@@ -823,6 +832,7 @@ impl GuardGate {
     /// load decides that nothing changed; a publication in progress is
     /// read at the next call.
     pub fn set_now(&mut self, now: u64) {
+        self.now = now;
         if let Some(slot) = &mut self.policy {
             slot.refresh(&mut self.limiter, self.max_datagram, &mut self.counts, now);
         }
@@ -1262,6 +1272,28 @@ impl GuardGate {
 
     /// The guard's state from one Acquire load; a corrupt word reads as
     /// `None`, which no epoch admits.
+    /// Makes this a managed guard's gate (karyos#683; `quantstratum-docs:
+    /// karyos/design/replicated-guards-delivery.md` §4): every check and
+    /// probe then also reads the lease cell with the word, in one sequenced
+    /// read, and passes only with the latch clear and the clock of the last
+    /// [`GuardGate::set_now`] before the cutoff. A refusal of the lease
+    /// alone denies without aborting the lane: the latch that follows
+    /// closes the word, and the word's rule aborts it then.
+    pub fn set_lease(&mut self, lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>) {
+        self.lease = lease;
+    }
+
+    /// Whether the lease, if any, admits open epoch `epoch` now: the word
+    /// still at it, the latch clear, the clock before the cutoff. A read
+    /// that overlaps the driver's write refuses.
+    fn lease_admits(&self, epoch: u64) -> bool {
+        self.lease.as_ref().is_none_or(|lease| {
+            lease
+                .read_with(|| self.word.load_acquire(0))
+                .is_some_and(|read| read.admits(epoch, self.now))
+        })
+    }
+
     fn load(&mut self) -> Option<GuardState> {
         match guard::load_in(&*self.word, 0) {
             Ok(state) => Some(state),
@@ -1327,6 +1359,11 @@ impl SenderGate for GuardGate {
             });
         if !open {
             self.deny_guard(index, observed);
+            return GateDecision::Deny;
+        }
+        // A managed guard's lease: latched or past its cutoff, nothing is
+        // exposed (karyos#683).
+        if !self.lease_admits(state.epoch) {
             return GateDecision::Deny;
         }
         // Each candidate must be its route's next head, in order; the
@@ -1411,6 +1448,9 @@ impl LaneGate for GuardGate {
         let observed = self.load();
         if observed != Some(GuardState { epoch, open: true }) {
             self.deny_guard(lane, observed);
+            return false;
+        }
+        if !self.lease_admits(epoch) {
             return false;
         }
         // The lowest position held: the lane's next head on some route.

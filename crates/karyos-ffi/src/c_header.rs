@@ -240,7 +240,7 @@ pub const KARYOS_MAX_DRIVERS: u32 = 8;
 
 /// The protocol version an embedded client and its driver speak: both come
 /// from this library's build.
-pub const KARYOS_PROTOCOL_VERSION: u32 = 6;
+pub const KARYOS_PROTOCOL_VERSION: u32 = 7;
 
 /// Publication modes of a stream (karyos_stream_options): one exclusive
 /// publication, or up to `publishers` concurrent handles on lane 0

@@ -1289,6 +1289,12 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     pub(crate) point_names: Vec<(u64, u64, karyos_sys::counters::Counter)>,
     /// The clock of claim deadlines and of the admission timeout.
     pub(crate) clock: Box<dyn MonotonicClock>,
+    /// The host's monotonic clock, which managed guards' cutoffs and the
+    /// senders' checks read (karyos#683); replaceable in tests.
+    pub(crate) host_clock: fn() -> u64,
+    /// The host time the managed guards last read, for the clock fault
+    /// check: a reading below it latches every managed guard (karyos#683).
+    pub(crate) host_seen: u64,
     /// The next export id: one checked namespace, never reused, for the
     /// exports of remote clients and the occupant ids of every subscriber
     /// cell this driver registers (quantstratum-docs:
@@ -1806,6 +1812,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             ),
             rate_policies: std::collections::BTreeMap::new(),
             guard_cells: crate::guards::GuardCells::default(),
+            host_clock: karyos_sys::host_clock::host_monotonic_ns,
+            host_seen: 0,
             guard_ack_cells: crate::guard_ack::GuardAckCells::default(),
             spin_word,
             spin_taken: false,
@@ -2332,6 +2340,96 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// [`DriverError::TooManyGuards`] and [`DriverError::GuardIdsExhausted`].
     pub fn add_guard(&mut self, name: &str) -> Result<GuardHandle, DriverError> {
         self.guards.add(name)
+    }
+
+    /// Adds a **managed** guard (karyos#683; `quantstratum-docs:
+    /// karyos/design/replicated-guards-delivery.md`): one paired with a
+    /// replicated guard, whose word moves only through the managed commands
+    /// (`ManagedGuard` on the control path, or
+    /// [`EmbeddedDriver::managed_guard`]) and the driver's own latch. It
+    /// starts closed and latched, with no cutoff; a local `close_guard`,
+    /// `reopen_guard`, `GuardClose`, `GuardCloseAt` or `GuardReopen` on
+    /// it is refused [`DriverError::ManagedGuard`].
+    ///
+    /// # Errors
+    ///
+    /// As [`EmbeddedDriver::add_guard`].
+    pub fn add_managed_guard(&mut self, name: &str) -> Result<GuardHandle, DriverError> {
+        self.guards.add_managed(name)
+    }
+
+    /// Serves a managed command, or a read, on `guard` for the in-process
+    /// caller under `id` (karyos#683): as `ManagedGuard` on the control
+    /// path.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::UnknownGuard`] and [`DriverError::NotManaged`].
+    pub fn managed_guard(
+        &mut self,
+        guard: GuardHandle,
+        id: karyos_protocol::cnc::ManagedId,
+        request: karyos_protocol::cnc::ManagedRequest,
+    ) -> Result<
+        (
+            karyos_protocol::cnc::ManagedOutcome,
+            karyos_protocol::cnc::ManagedView,
+        ),
+        DriverError,
+    > {
+        let time = self.clock.now();
+        let now = self.host_now();
+        let answer = self.guards.managed(guard, (0, id), request, (time, now))?;
+        if answer.closed {
+            self.seal_guarded_reporting(guard);
+        }
+        Ok((answer.outcome, answer.view))
+    }
+
+    /// An agent attaches to the managed guards (karyos#683, design §6):
+    /// every one latches, closing an open word, and raises its generation,
+    /// so a command a previous agent left in flight is refused.
+    pub fn attach_managed(&mut self) {
+        let time = self.clock.now();
+        let now = self.host_now();
+        for guard in self.guards.latch_managed(true, (time, now)) {
+            self.seal_guarded_reporting(guard);
+        }
+    }
+
+    /// The host time, for the managed guards (karyos#683). A reading below
+    /// the last one is a clock fault: every managed guard latches, as at
+    /// an expiry (design §6), once, and the reading becomes the new last
+    /// one.
+    pub(crate) fn host_now(&mut self) -> u64 {
+        let now = (self.host_clock)();
+        if now < self.host_seen {
+            let time = self.clock.now();
+            for guard in self.guards.latch_managed(true, (time, now)) {
+                self.seal_guarded_reporting(guard);
+            }
+        }
+        self.host_seen = now;
+        now
+    }
+
+    /// The managed guards' duty (karyos#683, design §3): each whose cutoff
+    /// is reached latches, closing its word, with nothing from the agent.
+    fn managed_duty(&mut self) {
+        if !self.guards.any_managed() {
+            return;
+        }
+        let time = self.clock.now();
+        let now = self.host_now();
+        for guard in self.guards.latch_managed(false, (time, now)) {
+            self.seal_guarded_reporting(guard);
+        }
+    }
+
+    /// Tests: replaces the host clock the managed guards read.
+    #[cfg(test)]
+    pub(crate) fn set_host_clock(&mut self, clock: fn() -> u64) {
+        self.host_clock = clock;
     }
 
     /// The guard named `name`.
@@ -4635,6 +4733,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .drain(&mut self.diagnostics, &mut self.counters);
         add_work(&self.counters, &mut work, &mut first_error, mirrored);
         self.update_stream_gauges();
+        // Managed guards past their cutoff latch on the driver's own duty
+        // (karyos#683).
+        self.managed_duty();
         self.guard_cells.sync(&self.guards, &mut self.counters);
         // The close acknowledgements of closed guards (M4b).
         let clock = &mut self.clock;

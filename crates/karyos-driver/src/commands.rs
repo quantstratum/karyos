@@ -1568,6 +1568,18 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 (operation, operator, parameters),
                 GuardTransition::Reopen(expected),
             ),
+            // A managed guard's command (karyos#683), on the same G1 trust
+            // as the guard commands.
+            Command::ManagedGuard {
+                guard,
+                id,
+                request: asked,
+                ..
+            } => self.managed_command(client, request, guard, id, asked),
+            Command::ManagedAttach { .. } => {
+                self.attach_managed();
+                Response::OperationSucceeded { request }
+            }
             // A rate policy change (R-CORE-21, karyos#740): local control,
             // on the same G1 trust as the guard commands.
             Command::RateChange {
@@ -1794,6 +1806,47 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     detail,
                 }
             }
+        }
+    }
+
+    /// Serves `ManagedGuard` (karyos#683): the command on the managed
+    /// guard, or a read, answered with the guard after it; a close seals
+    /// the guard's streams as a local close does.
+    fn managed_command(
+        &mut self,
+        client: u64,
+        request: RequestId,
+        guard: u64,
+        id: karyos_protocol::cnc::ManagedId,
+        asked: karyos_protocol::cnc::ManagedRequest,
+    ) -> Response {
+        let time = self.clock.now();
+        let now = self.host_now();
+        let handle = crate::guards::GuardHandle {
+            driver: self.id,
+            guard,
+        };
+        match self
+            .guards
+            .managed(handle, (client, id), asked, (time, now))
+        {
+            Ok(answer) => {
+                if answer.closed {
+                    self.seal_guarded_reporting(handle);
+                }
+                Response::ManagedState {
+                    request,
+                    guard,
+                    id,
+                    outcome: answer.outcome,
+                    view: answer.view,
+                }
+            }
+            Err(error) => Response::Error {
+                request,
+                code: crate::guards::error_code(&error),
+                detail: guard,
+            },
         }
     }
 
@@ -6305,6 +6358,248 @@ mod tests {
                 (4, 5, 0)
             ]
         );
+    }
+
+    /// The host clock of the managed guard tests below, one per test.
+    static MANAGED_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn managed_host() -> u64 {
+        MANAGED_HOST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    static DUTY_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn duty_host() -> u64 {
+        DUTY_HOST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// karyos#683 (design §§1, 3, 9, "Managed guards"): over the control
+    /// path, a managed guard refuses the local commands with
+    /// `ManagedGuard`, a managed command on another guard is refused
+    /// `NotManaged`, an attach latches and raises the generation, a
+    /// recovery cutoff then a recovery reopen open it, and every answer
+    /// carries the guard after the command, with its id.
+    #[test]
+    fn managed_guard_commands_over_the_control_path() {
+        use karyos_protocol::cnc::{
+            ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest, ManagedView,
+        };
+        MANAGED_HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+        let (mut driver, _stream) = driver_with_stream();
+        driver.set_host_clock(managed_host);
+        let managed = driver.add_managed_guard("replicated").unwrap();
+        let local = driver.add_guard("local").unwrap();
+        let mut observer = driver.broadcast.receiver();
+        let (client, mut producer) = remote_client(&mut driver, 4);
+        let id = |sequence| ManagedId {
+            session: 5,
+            sequence,
+        };
+        let token = 1 << 63 | 5 << 24;
+        let commands = [
+            Command::GuardReopen {
+                sequence: 1,
+                guard: managed.id(),
+                expected: 1,
+                operation: 1,
+                operator: karyos_protocol::cnc::NO_OPERATOR,
+                parameters: 0,
+            },
+            Command::ManagedGuard {
+                sequence: 2,
+                guard: local.id(),
+                id: id(1),
+                request: ManagedRequest::Read,
+            },
+            Command::ManagedAttach { sequence: 3 },
+            Command::ManagedGuard {
+                sequence: 4,
+                guard: managed.id(),
+                id: id(2),
+                request: ManagedRequest::Command(ManagedCommand::RecoveryCutoff {
+                    generation: 1,
+                    token,
+                    until: 5_000,
+                    grant: 8,
+                }),
+            },
+            // Decided before the attach: stale.
+            Command::ManagedGuard {
+                sequence: 5,
+                guard: managed.id(),
+                id: id(3),
+                request: ManagedRequest::Command(ManagedCommand::RecoveryReopen {
+                    word: 1,
+                    generation: 0,
+                    token,
+                }),
+            },
+            Command::ManagedGuard {
+                sequence: 6,
+                guard: managed.id(),
+                id: id(4),
+                request: ManagedRequest::Command(ManagedCommand::RecoveryReopen {
+                    word: 1,
+                    generation: 1,
+                    token,
+                }),
+            },
+        ];
+        let count = commands.len();
+        for command in commands {
+            write(&mut producer, command);
+        }
+        let mut answers = Vec::new();
+        for _ in 0..count {
+            let _ = driver.do_work().unwrap();
+            answers.extend(responses(&mut observer));
+        }
+        let request = |sequence| RequestId { client, sequence };
+        let latched = |generation, recovery, cutoff| ManagedView {
+            word: 1,
+            latched: true,
+            generation,
+            loss: 1,
+            recovery,
+            cutoff,
+            live: cutoff.is_some(),
+        };
+        let expected = [
+            Response::Error {
+                request: request(1),
+                code: ErrorCode::ManagedGuard,
+                detail: managed.id(),
+            },
+            Response::Error {
+                request: request(2),
+                code: ErrorCode::NotManaged,
+                detail: local.id(),
+            },
+            Response::OperationSucceeded {
+                request: request(3),
+            },
+            Response::ManagedState {
+                request: request(4),
+                guard: managed.id(),
+                id: id(2),
+                outcome: ManagedOutcome::Applied,
+                view: latched(1, Some((token, 8)), Some(5_000)),
+            },
+            Response::ManagedState {
+                request: request(5),
+                guard: managed.id(),
+                id: id(3),
+                outcome: ManagedOutcome::Stale,
+                view: latched(1, Some((token, 8)), Some(5_000)),
+            },
+            Response::ManagedState {
+                request: request(6),
+                guard: managed.id(),
+                id: id(4),
+                outcome: ManagedOutcome::Applied,
+                view: ManagedView {
+                    word: 2,
+                    latched: false,
+                    generation: 1,
+                    loss: 1,
+                    recovery: None,
+                    cutoff: Some(5_000),
+                    live: true,
+                },
+            },
+        ];
+        for answer in expected {
+            assert!(answers.contains(&answer), "{answer:?} in {answers:?}");
+        }
+        // The local transition was refused and audited as refused; the
+        // recovery reopen audited as a reopen by the client.
+        let audit = driver.guard_audit().records;
+        assert!(audit.iter().any(|record| record.guard == managed.id()
+            && record.outcome == crate::guards::AuditOutcome::Refused(ErrorCode::ManagedGuard)));
+        assert!(audit.iter().any(|record| record.guard == managed.id()
+            && record.outcome == crate::guards::AuditOutcome::Reopened
+            && record.requester == crate::guards::Requester::Client(client)
+            && record.operation == 4));
+        // In process, the local commands are refused too.
+        assert!(matches!(
+            driver.close_guard(managed, 9),
+            Err(DriverError::ManagedGuard)
+        ));
+        assert!(matches!(
+            driver.reopen_guard(managed, 2, 9),
+            Err(DriverError::ManagedGuard)
+        ));
+    }
+
+    /// karyos#683 (design §3, "Driver-owned expiry"): with no agent at all,
+    /// the driver's duty closes an open managed guard at its cutoff,
+    /// latches it, and seals its streams' close; an extension that arrives
+    /// after the cutoff is refused, and a host clock that steps back latches
+    /// as a fault.
+    #[test]
+    fn the_duty_latches_a_managed_guard_at_its_cutoff() {
+        use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+        DUTY_HOST.store(100, std::sync::atomic::Ordering::Relaxed);
+        let (mut driver, _stream) = driver_with_stream();
+        driver.set_host_clock(duty_host);
+        let guard = driver.add_managed_guard("replicated").unwrap();
+        let id = ManagedId {
+            session: 1,
+            sequence: 1,
+        };
+        let run = |driver: &mut EmbeddedDriver, request| {
+            driver.managed_guard(guard, id, request).unwrap()
+        };
+        let (outcome, _) = run(
+            &mut driver,
+            ManagedRequest::Command(ManagedCommand::RecoveryCutoff {
+                generation: 0,
+                token: 1 << 63,
+                until: 1_000,
+                grant: 1,
+            }),
+        );
+        assert_eq!(outcome, ManagedOutcome::Applied);
+        let (outcome, view) = run(
+            &mut driver,
+            ManagedRequest::Command(ManagedCommand::RecoveryReopen {
+                word: 1,
+                generation: 0,
+                token: 1 << 63,
+            }),
+        );
+        assert_eq!(
+            (outcome, view.word, view.latched),
+            (ManagedOutcome::Applied, 2, false)
+        );
+        // Before the cutoff the duty leaves it open.
+        DUTY_HOST.store(999, std::sync::atomic::Ordering::Relaxed);
+        let _ = driver.do_work().unwrap();
+        assert!(driver.guard_state(guard).unwrap().open);
+        // At it, the duty closes and latches it, with nothing asked.
+        DUTY_HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+        let _ = driver.do_work().unwrap();
+        let state = driver.guard_state(guard).unwrap();
+        assert_eq!((state.epoch, state.open), (3, false));
+        let (_, view) = run(&mut driver, ManagedRequest::Read);
+        assert_eq!((view.latched, view.generation, view.loss), (true, 1, 1));
+        assert!(driver.guard_audit().records.iter().any(|record| {
+            record.guard == guard.id()
+                && record.outcome == crate::guards::AuditOutcome::Closed
+                && record.requester == crate::guards::Requester::InProcess
+        }));
+        // A grant that arrives after the cutoff extends nothing.
+        let (outcome, _) = run(
+            &mut driver,
+            ManagedRequest::Command(ManagedCommand::ExtendCutoff {
+                generation: 0,
+                until: 9_000,
+            }),
+        );
+        assert_eq!(outcome, ManagedOutcome::Stale);
+        // A host clock that steps back is a fault: every managed guard
+        // latches again, raising its generation.
+        DUTY_HOST.store(500, std::sync::atomic::Ordering::Relaxed);
+        let _ = driver.do_work().unwrap();
+        let (_, view) = run(&mut driver, ManagedRequest::Read);
+        assert_eq!((view.latched, view.generation, view.loss), (true, 2, 2));
     }
 
     /// `GuardClose` and `GuardReopen` from an admitted client (G1): the

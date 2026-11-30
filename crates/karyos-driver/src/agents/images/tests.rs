@@ -1932,6 +1932,7 @@ fn a_guard_closed_publication_ends_its_image_at_liveness() {
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let (mut rig, _b) = Rig::new(Setup {
         guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,
@@ -4635,6 +4636,7 @@ fn a_replayed_setup_neither_keeps_the_image_nor_blocks_a_rebind() {
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let (mut rig, b) = Rig::new(Setup {
         guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,
@@ -4919,6 +4921,7 @@ fn stale_data_after_a_sender_restart_is_accepted_only_inside_the_new_window() {
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let (mut rig, b) = Rig::new(Setup {
         guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,
@@ -8129,6 +8132,7 @@ fn guarded_abort_rig_with(
         reliable: true,
         identity: Some(identity_77(0)),
         guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,
@@ -8726,6 +8730,7 @@ fn remotely_guarded_rig(
     let mirror = guard_word(1, false);
     let (mut rig, b) = Rig::new(Setup {
         remote_guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&mirror) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             // Ignored: admission binds the epoch the guard first opens at.
@@ -9851,6 +9856,7 @@ fn an_admission_pending_publication_does_not_establish() {
         reliable: true,
         identity: Some(identity_77(0)),
         remote_guard: Some(super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&mirror) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 0,
@@ -10343,6 +10349,7 @@ fn open_guard_spec() -> (
     word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let spec = super::super::data::GuardSpec {
+        lease: None,
         word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
         cell: Arc::new(AppliedEpoch::new()),
         epoch: 2,

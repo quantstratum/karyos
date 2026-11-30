@@ -88,6 +88,7 @@ fn guarded_on(
     let mirror = guard_word(1, false);
     let (mut rig, b) = Rig::new(Setup {
         remote_guard: Some(crate::agents::data::GuardSpec {
+            lease: None,
             word: Arc::clone(&mirror) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 0,

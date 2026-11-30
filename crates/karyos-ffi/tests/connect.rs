@@ -138,13 +138,13 @@ fn a_driver_that_admits_at_another_version_is_incompatible() {
 }
 
 /// SPEC.md §13, C ABI boundary row (karyos#637): an alpha.2 driver speaks
-/// admission version 2 and this client version 6 (3 until karyos#740, 4 until karyos#844, 5 until karyos#738), so the pair is
+/// admission version 2 and this client version 7 (3 until karyos#740, 4 until karyos#844, 5 until karyos#738, 6 until karyos#683), so the pair is
 /// incompatible whichever way the driver answers: `Admitted` at version 2
 /// here, and a `Refused` with `INCOMPATIBLE_VERSION` above.
 #[test]
 fn an_alpha2_driver_is_incompatible() {
     let _serial = serial();
-    assert_eq!(VERSION, 6);
+    assert_eq!(VERSION, 7);
     let dir = dir("alpha2");
     let admitted = Message::Admitted {
         instance: 1,
@@ -156,6 +156,26 @@ fn an_alpha2_driver_is_incompatible() {
     assert_eq!(status, INCOMPATIBLE_DRIVER);
     assert_eq!(client, 0);
     assert_eq!(detail.value, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#683: a driver from before the managed guard commands speaks
+/// admission version 6, and this client version 7: `Hello` needs the
+/// exact version, so the client refuses the pair and sends nothing more.
+#[test]
+fn a_version_6_driver_is_incompatible() {
+    let _serial = serial();
+    let dir = dir("version6");
+    let admitted = Message::Admitted {
+        instance: 1,
+        version: 6,
+        client: 1,
+        records: Vec::new(),
+    };
+    let (status, client, detail) = fake_driver(&dir, &admitted);
+    assert_eq!(status, INCOMPATIBLE_DRIVER);
+    assert_eq!(client, 0);
+    assert_eq!(detail.value, 6);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

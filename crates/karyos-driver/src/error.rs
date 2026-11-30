@@ -416,6 +416,13 @@ pub enum DriverError {
     /// No such guard: a foreign handle or an unknown id.
     #[error("unknown guard")]
     UnknownGuard,
+    /// A local `close`, `close_at` or `reopen` named a managed guard,
+    /// which moves only through the managed commands (karyos#683).
+    #[error("the guard is managed: it moves only through the managed commands")]
+    ManagedGuard,
+    /// A managed command named a guard that is not managed (karyos#683).
+    #[error("the guard is not managed")]
+    NotManaged,
     /// A guard of that name already exists.
     #[error("a guard of that name already exists")]
     DuplicateGuard,

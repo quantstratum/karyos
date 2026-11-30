@@ -37,6 +37,8 @@
 //! | `0x13` | `AddNetworkSubscriptionAs` | sequence | stream id as `AddNetworkSubscription` | role as `AddSubscription` | channel URI length |
 //! | `0x14` | `RateChange` | sequence | stream and session as above | expected version | authority, operation id, operator uid, parameters digest, then the policy (see below) |
 //! | `0x16` | `GuardCloseAt` | sequence | guard | expected open epoch | operation id, operator uid, then the parameters digest |
+//! | `0x17` | `ManagedGuard` | sequence | guard | command id: session | command id: sequence, then the command (see below) |
+//! | `0x18` | `ManagedAttach` | sequence | | | |
 //! | `0x15` | `AddImageSubscriptionOf` | sequence | image registration (nonzero) | parent network subscription registration (nonzero) | lane as `AddPublication` |
 //! | `0x81` | `PublicationReady` | client | sequence | registration | hand-over key |
 //! | `0x82` | `SubscriptionReady` | client | sequence | registration | hand-over key |
@@ -49,6 +51,7 @@
 //! | `0x89` | `GuardState` | client | sequence | guard | guard word (`karyos_sys::guard`) |
 //! | `0x8A` | `NetworkSubscriptionReady` | client | sequence | registration | bound family, port and scope (see below) |
 //! | `0x8B` | `RateState` | client | sequence | stream and session as `AddPublication` | the policy version after the change |
+//! | `0x8C` | `ManagedState` | client | sequence | guard | command id and the guard's view (see below) |
 //!
 //! `NetworkSubscriptionReady` is exactly six words: client, sequence,
 //! registration, then the subscription's bound local address in words 3
@@ -107,6 +110,39 @@
 //! own caller. The driver answers `GuardState` with the guard's word after
 //! the transition, or `Error` with `UnknownGuard`, `GuardNotClosedAt` or
 //! `GuardNotOpenAt` (detail: the current guard word), `GuardExhausted` or `NotAuthorized`.
+//!
+//! `ManagedGuard`, `ManagedAttach` and `ManagedState` (karyos#683,
+//! admission [`VERSION`](crate::admission::VERSION) 7; `quantstratum-docs:
+//! karyos/design/replicated-guards-delivery.md` §1): the management
+//! agent's commands for a **managed** guard, one paired with a replicated
+//! guard, on the same G1 trust as the guard commands. A managed guard takes
+//! no `GuardClose`, `GuardCloseAt` or `GuardReopen` (refused
+//! `ManagedGuard`), and a managed command on a guard that is not managed is
+//! refused `NotManaged`. `ManagedGuard` is exactly nine words: sequence,
+//! guard, the command's id (the follower's session, then its sequence),
+//! the kind, then four arguments, unused ones zero:
+//!
+//! | Kind | Command | Word 5 | Word 6 | Word 7 | Word 8 |
+//! | --- | --- | --- | --- | --- | --- |
+//! | 0 | read the guard | | | | |
+//! | 1 | `Close` | open epoch | | | |
+//! | 2 | `ExtendCutoff` | generation | cutoff | | |
+//! | 3 | `RecoveryCutoff` | generation | token | cutoff | grant index |
+//! | 4 | `Reopen` | closed epoch | generation | | |
+//! | 5 | `RecoveryReopen` | closed epoch | generation | token | |
+//! | 6 | `Invalidate` | generation | | | |
+//!
+//! Every cutoff is host monotonic time. The answer is `ManagedState`,
+//! exactly thirteen words: client, sequence, guard, the command id's two
+//! words, the outcome (0 read, 1 applied, 2 stale, 3 condition, 4 word),
+//! then the guard after it: its epoch, flags (bit 0 latched, bit 1 live,
+//! bit 2 a recovery cutoff installed, bit 3 a cutoff set; the others
+//! zero), the latch generation, the loss count, the recovery cutoff's
+//! token and grant index (0 without one) and the cutoff (0 without one).
+//! `ManagedAttach` (one word, the sequence) latches every managed guard,
+//! closing every open one, and raises each generation, so a command a
+//! previous agent left in flight is refused; it answers
+//! `OperationSucceeded`.
 //!
 //! `RateChange` and `RateState` (R-CORE-21, karyos#740; admission
 //! [`VERSION`](crate::admission::VERSION) 4; `quantstratum-docs:
@@ -363,8 +399,9 @@ pub const MAX_COMMAND_LENGTH: usize =
     };
 /// Words of an encoded `ConflatedReady`: four, and the configuration.
 const CONFLATED_READY_WORDS: usize = 7;
-/// Largest encoded response, in bytes: `ConflatedReady`.
-pub const MAX_RESPONSE_LENGTH: usize = CONFLATED_READY_WORDS * 8;
+/// Largest encoded response, in bytes: `ManagedState` (karyos#683).
+pub const MAX_RESPONSE_LENGTH: usize = MANAGED_STATE_WORDS * 8;
+const _: () = assert!(CONFLATED_READY_WORDS <= MANAGED_STATE_WORDS);
 /// Largest encoded driver event, in bytes: `ImageAvailable`.
 pub const MAX_EVENT_LENGTH: usize = IMAGE_AVAILABLE_WORDS * 8;
 /// Words of an encoded `ImageAvailable`.
@@ -394,6 +431,8 @@ const ADD_NETWORK_SUBSCRIPTION_AS: u32 = 0x13;
 const RATE_CHANGE: u32 = 0x14;
 const ADD_IMAGE_SUBSCRIPTION_OF: u32 = 0x15;
 const GUARD_CLOSE_AT: u32 = 0x16;
+const MANAGED_GUARD: u32 = 0x17;
+const MANAGED_ATTACH: u32 = 0x18;
 const PUBLICATION_READY: u32 = 0x81;
 const SUBSCRIPTION_READY: u32 = 0x82;
 const OPERATION_SUCCEEDED: u32 = 0x83;
@@ -405,6 +444,11 @@ const CONFLATED_READY: u32 = 0x88;
 const GUARD_STATE: u32 = 0x89;
 const NETWORK_SUBSCRIPTION_READY: u32 = 0x8A;
 const RATE_STATE: u32 = 0x8B;
+const MANAGED_STATE: u32 = 0x8C;
+/// Words of an encoded `ManagedGuard`.
+const MANAGED_GUARD_WORDS: usize = 9;
+/// Words of an encoded `ManagedState`.
+const MANAGED_STATE_WORDS: usize = 13;
 /// Words of an encoded `RateChange`.
 const RATE_CHANGE_WORDS: usize = 11;
 
@@ -434,6 +478,7 @@ const CONCURRENT: u64 = 2;
 // Every command fits the bound.
 const _: () = assert!(REPORT_LOSS_WORDS * 8 <= MAX_COMMAND_LENGTH);
 const _: () = assert!(RATE_CHANGE_WORDS * 8 <= MAX_COMMAND_LENGTH);
+const _: () = assert!(MANAGED_GUARD_WORDS * 8 <= MAX_COMMAND_LENGTH);
 
 /// Errors decoding or encoding CnC messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -1096,6 +1141,24 @@ pub enum Command {
         /// [`guard_parameters`] of the request, for the audit record.
         parameters: u64,
     },
+    /// A managed guard's command or read (karyos#683, local control, G1),
+    /// answered `ManagedState`.
+    ManagedGuard {
+        /// Request sequence.
+        sequence: u64,
+        /// The guard.
+        guard: u64,
+        /// The command's id, which the answer names.
+        id: ManagedId,
+        /// What it asks.
+        request: ManagedRequest,
+    },
+    /// An agent attaches to the managed guards (karyos#683): every one
+    /// latches and raises its generation, answered `OperationSucceeded`.
+    ManagedAttach {
+        /// Request sequence.
+        sequence: u64,
+    },
     /// Change a guarded stream's rate policy from version `expected`
     /// (R-CORE-21, local control, G1).
     RateChange {
@@ -1241,6 +1304,261 @@ pub fn rate_parameters(
 /// (root's 0 included).
 pub const NO_OPERATOR: u64 = u64::MAX;
 
+/// A command for a managed guard (karyos#683; `quantstratum-docs:
+/// karyos/design/replicated-guards-delivery.md` §1). Each names the local
+/// epoch it was decided on, and every one but `Close` the latch generation;
+/// cutoffs are host monotonic time, already reduced by the follower's
+/// margin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ManagedCommand {
+    /// Closes the word open at `word`.
+    Close {
+        /// The open local epoch.
+        word: u64,
+    },
+    /// Raises the cutoff to the larger of the current one and `until`,
+    /// unlatched, before the current cutoff.
+    ExtendCutoff {
+        /// The latch generation read.
+        generation: u64,
+        /// The new cutoff.
+        until: u64,
+    },
+    /// Installs a cutoff bound to `token` on a latched guard.
+    RecoveryCutoff {
+        /// The latch generation read.
+        generation: u64,
+        /// The loss's token.
+        token: u64,
+        /// The cutoff.
+        until: u64,
+        /// The grant's log index.
+        grant: u64,
+    },
+    /// Opens the word closed at `word`, unlatched, under a live cutoff.
+    Reopen {
+        /// The closed local epoch.
+        word: u64,
+        /// The latch generation read.
+        generation: u64,
+    },
+    /// Clears the latch and opens the word closed at `word`, in one step,
+    /// under `token`'s live recovery cutoff.
+    RecoveryReopen {
+        /// The closed local epoch.
+        word: u64,
+        /// The latch generation read.
+        generation: u64,
+        /// The loss's token.
+        token: u64,
+    },
+    /// Raises the generation, latch and word unchanged, and clears the
+    /// recovery cutoff.
+    Invalidate {
+        /// The latch generation read.
+        generation: u64,
+    },
+}
+
+impl ManagedCommand {
+    /// Its kind and four argument words.
+    const fn words(self) -> [u64; 5] {
+        match self {
+            Self::Close { word } => [1, word, 0, 0, 0],
+            Self::ExtendCutoff { generation, until } => [2, generation, until, 0, 0],
+            Self::RecoveryCutoff {
+                generation,
+                token,
+                until,
+                grant,
+            } => [3, generation, token, until, grant],
+            Self::Reopen { word, generation } => [4, word, generation, 0, 0],
+            Self::RecoveryReopen {
+                word,
+                generation,
+                token,
+            } => [5, word, generation, token, 0],
+            Self::Invalidate { generation } => [6, generation, 0, 0, 0],
+        }
+    }
+}
+
+/// What a `ManagedGuard` asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ManagedRequest {
+    /// The guard's view, nothing changed.
+    Read,
+    /// A command.
+    Command(ManagedCommand),
+}
+
+impl ManagedRequest {
+    const fn words(self) -> [u64; 5] {
+        match self {
+            Self::Read => [0; 5],
+            Self::Command(command) => command.words(),
+        }
+    }
+
+    /// The request of `words`; `None` for an unknown kind or a nonzero
+    /// unused argument.
+    const fn from_words(words: [u64; 5]) -> Option<Self> {
+        let request = match words {
+            [0, 0, 0, 0, 0] => Self::Read,
+            [1, word, 0, 0, 0] => Self::Command(ManagedCommand::Close { word }),
+            [2, generation, until, 0, 0] => {
+                Self::Command(ManagedCommand::ExtendCutoff { generation, until })
+            }
+            [3, generation, token, until, grant] => Self::Command(ManagedCommand::RecoveryCutoff {
+                generation,
+                token,
+                until,
+                grant,
+            }),
+            [4, word, generation, 0, 0] => {
+                Self::Command(ManagedCommand::Reopen { word, generation })
+            }
+            [5, word, generation, token, 0] => Self::Command(ManagedCommand::RecoveryReopen {
+                word,
+                generation,
+                token,
+            }),
+            [6, generation, 0, 0, 0] => Self::Command(ManagedCommand::Invalidate { generation }),
+            _ => return None,
+        };
+        Some(request)
+    }
+}
+
+/// A managed command's id, which its answer names: the follower's session
+/// and its sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ManagedId {
+    /// The follower's session.
+    pub session: u64,
+    /// Its sequence within the session.
+    pub sequence: u64,
+}
+
+/// How a `ManagedGuard` was answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ManagedOutcome {
+    /// A read: nothing changed.
+    Read,
+    /// Applied.
+    Applied,
+    /// Refused: it names an epoch or a generation the guard is no longer
+    /// at.
+    Stale,
+    /// Refused: its condition does not hold.
+    Condition,
+    /// Refused: the guard's word is corrupt or its epochs exhausted; it
+    /// stays closed.
+    Word,
+}
+
+impl ManagedOutcome {
+    const fn word(self) -> u64 {
+        match self {
+            Self::Read => 0,
+            Self::Applied => 1,
+            Self::Stale => 2,
+            Self::Condition => 3,
+            Self::Word => 4,
+        }
+    }
+
+    const fn from_word(word: u64) -> Option<Self> {
+        Some(match word {
+            0 => Self::Read,
+            1 => Self::Applied,
+            2 => Self::Stale,
+            3 => Self::Condition,
+            4 => Self::Word,
+            _ => return None,
+        })
+    }
+}
+
+/// A managed guard as the driver reports it (the follower's
+/// `DriverGuard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ManagedView {
+    /// The local epoch: odd closed, even open.
+    pub word: u64,
+    /// Whether the latch is set.
+    pub latched: bool,
+    /// The latch generation.
+    pub generation: u64,
+    /// The losses the driver counted for it.
+    pub loss: u64,
+    /// The installed recovery cutoff's token and grant index.
+    pub recovery: Option<(u64, u64)>,
+    /// The cutoff, host time.
+    pub cutoff: Option<u64>,
+    /// Whether the driver's clock was before the cutoff.
+    pub live: bool,
+}
+
+impl ManagedView {
+    const fn words(self) -> [u64; 7] {
+        let (token, grant) = match self.recovery {
+            Some(recovery) => recovery,
+            None => (0, 0),
+        };
+        let flags = self.latched as u64
+            | (self.live as u64) << 1
+            | (self.recovery.is_some() as u64) << 2
+            | (self.cutoff.is_some() as u64) << 3;
+        let cutoff = match self.cutoff {
+            Some(cutoff) => cutoff,
+            None => 0,
+        };
+        [
+            self.word,
+            flags,
+            self.generation,
+            self.loss,
+            token,
+            grant,
+            cutoff,
+        ]
+    }
+
+    const fn from_words(words: [u64; 7]) -> Option<Self> {
+        let [word, flags, generation, loss, token, grant, cutoff] = words;
+        if flags >> 4 != 0 {
+            return None;
+        }
+        let recovery = if flags & 4 != 0 {
+            Some((token, grant))
+        } else if token == 0 && grant == 0 {
+            None
+        } else {
+            return None;
+        };
+        let cutoff = if flags & 8 != 0 {
+            Some(cutoff)
+        } else if cutoff == 0 {
+            None
+        } else {
+            return None;
+        };
+        Some(Self {
+            word,
+            latched: flags & 1 != 0,
+            generation,
+            loss,
+            recovery,
+            cutoff,
+            live: flags & 2 != 0,
+        })
+    }
+}
+
 /// Whether `operator` is an operator word a guard command may carry.
 fn operator_word(operator: u64) -> bool {
     operator == NO_OPERATOR || u32::try_from(operator).is_ok()
@@ -1338,6 +1656,12 @@ pub enum ErrorCode {
     /// A close at an expected epoch named one the guard is not open at
     /// (karyos#738); the detail is the current guard word.
     GuardNotOpenAt,
+    /// A local `GuardClose`, `GuardCloseAt` or `GuardReopen` named a
+    /// managed guard, which moves only through the managed commands
+    /// (karyos#683).
+    ManagedGuard,
+    /// A managed command named a guard that is not managed (karyos#683).
+    NotManaged,
     /// The calling process is not authorized for this guard (G1).
     NotAuthorized,
     /// The channel URI does not parse; the detail is the parse error's
@@ -1484,6 +1808,8 @@ error_code_table! {
     InvalidLabel = 27,
     GuardHandlesExhausted = 28,
     GuardNotOpenAt = 29,
+    ManagedGuard = 30,
+    NotManaged = 31,
 }
 
 impl ErrorCode {
@@ -1593,6 +1919,19 @@ pub enum Response {
         stream: StreamKey,
         /// The policy version after the change.
         version: u64,
+    },
+    /// A managed guard after a `ManagedGuard` (karyos#683).
+    ManagedState {
+        /// The request.
+        request: RequestId,
+        /// The guard.
+        guard: u64,
+        /// The command's id.
+        id: ManagedId,
+        /// How it was answered.
+        outcome: ManagedOutcome,
+        /// The guard after it.
+        view: ManagedView,
     },
     /// A guard's state after a `GuardClose` or `GuardReopen`.
     GuardState {
@@ -1735,6 +2074,8 @@ impl Command {
             Self::AddNetworkPublicationWithRoles { .. } => ADD_NETWORK_PUBLICATION_WITH_ROLES,
             Self::AddNetworkSubscriptionAs { .. } => ADD_NETWORK_SUBSCRIPTION_AS,
             Self::RateChange { .. } => RATE_CHANGE,
+            Self::ManagedGuard { .. } => MANAGED_GUARD,
+            Self::ManagedAttach { .. } => MANAGED_ATTACH,
         }
     }
 
@@ -1763,7 +2104,9 @@ impl Command {
             | Self::AddImageSubscriptionOf { sequence, .. }
             | Self::AddNetworkPublicationWithRoles { sequence, .. }
             | Self::AddNetworkSubscriptionAs { sequence, .. }
-            | Self::RateChange { sequence, .. } => sequence,
+            | Self::RateChange { sequence, .. }
+            | Self::ManagedGuard { sequence, .. }
+            | Self::ManagedAttach { sequence } => sequence,
         }
     }
 
@@ -1938,6 +2281,19 @@ impl Command {
                     out,
                 )
             }
+            Self::ManagedGuard {
+                sequence,
+                guard,
+                id,
+                request,
+            } => {
+                let [kind, a, b, c, d] = request.words();
+                write_words(
+                    &[sequence, guard, id.session, id.sequence, kind, a, b, c, d],
+                    out,
+                )
+            }
+            Self::ManagedAttach { sequence } => write_words(&[sequence], out),
             Self::RateChange {
                 sequence,
                 stream,
@@ -2277,6 +2633,25 @@ impl Command {
                     operator,
                     parameters,
                 })
+            }
+            MANAGED_GUARD => {
+                let [sequence, guard, session, id, kind, a, b, c, d] =
+                    read_words::<MANAGED_GUARD_WORDS>(type_id, bytes)?;
+                let request = ManagedRequest::from_words([kind, a, b, c, d])
+                    .ok_or(CncError::Reserved { type_id })?;
+                Ok(Self::ManagedGuard {
+                    sequence,
+                    guard,
+                    id: ManagedId {
+                        session,
+                        sequence: id,
+                    },
+                    request,
+                })
+            }
+            MANAGED_ATTACH => {
+                let [sequence] = read_words::<1>(type_id, bytes)?;
+                Ok(Self::ManagedAttach { sequence })
             }
             GUARD_CLOSE_AT => {
                 let [sequence, guard, expected, operation, operator, parameters] =
@@ -2744,6 +3119,7 @@ impl Response {
             Self::ConflatedReady { .. } => CONFLATED_READY,
             Self::GuardState { .. } => GUARD_STATE,
             Self::RateState { .. } => RATE_STATE,
+            Self::ManagedState { .. } => MANAGED_STATE,
             Self::NetworkSubscriptionReady { .. } => NETWORK_SUBSCRIPTION_READY,
         }
     }
@@ -2762,6 +3138,7 @@ impl Response {
             | Self::ConflatedReady { request, .. }
             | Self::GuardState { request, .. }
             | Self::RateState { request, .. }
+            | Self::ManagedState { request, .. }
             | Self::NetworkSubscriptionReady { request, .. } => request,
         }
     }
@@ -2864,6 +3241,33 @@ impl Response {
                 ],
                 out,
             ),
+            Self::ManagedState {
+                request,
+                guard,
+                id,
+                outcome,
+                view,
+            } => {
+                let [word, flags, generation, loss, token, grant, cutoff] = view.words();
+                write_words(
+                    &[
+                        request.client,
+                        request.sequence,
+                        guard,
+                        id.session,
+                        id.sequence,
+                        outcome.word(),
+                        word,
+                        flags,
+                        generation,
+                        loss,
+                        token,
+                        grant,
+                        cutoff,
+                    ],
+                    out,
+                )
+            }
             Self::RateState {
                 request,
                 stream,
@@ -2983,6 +3387,38 @@ impl Response {
                     request: RequestId { client, sequence },
                     guard,
                     state,
+                })
+            }
+            MANAGED_STATE => {
+                let [
+                    client,
+                    sequence,
+                    guard,
+                    session,
+                    id,
+                    outcome,
+                    word,
+                    flags,
+                    generation,
+                    loss,
+                    token,
+                    grant,
+                    cutoff,
+                ] = read_words::<MANAGED_STATE_WORDS>(type_id, bytes)?;
+                let outcome =
+                    ManagedOutcome::from_word(outcome).ok_or(CncError::Reserved { type_id })?;
+                let view =
+                    ManagedView::from_words([word, flags, generation, loss, token, grant, cutoff])
+                        .ok_or(CncError::Reserved { type_id })?;
+                Ok(Self::ManagedState {
+                    request: RequestId { client, sequence },
+                    guard,
+                    id: ManagedId {
+                        session,
+                        sequence: id,
+                    },
+                    outcome,
+                    view,
                 })
             }
             RATE_STATE => {
@@ -3512,7 +3948,7 @@ mod tests {
     #[test]
     fn an_unknown_response_or_event_type_is_a_typed_decode_error() {
         let bytes = [0u8; 16];
-        for type_id in [RATE_STATE + 1, ADD_IMAGE_SUBSCRIPTION] {
+        for type_id in [MANAGED_STATE + 1, ADD_IMAGE_SUBSCRIPTION] {
             assert_eq!(
                 Response::decode(type_id, &bytes),
                 Err(CncError::UnknownType { type_id })
@@ -4676,7 +5112,7 @@ mod tests {
         };
         let length = response.encode(&mut out).unwrap();
         assert_eq!(response.type_id(), 0x88);
-        assert_eq!(length, MAX_RESPONSE_LENGTH);
+        assert_eq!(length, 7 * 8);
         assert_eq!(
             &out[..length],
             &[
@@ -4692,7 +5128,7 @@ mod tests {
         let mut wide = out;
         wide[32..40].copy_from_slice(&(u64::from(u32::MAX) + 1).to_le_bytes());
         assert_eq!(
-            Response::decode(0x88, &wide),
+            Response::decode(0x88, &wide[..length]),
             Err(CncError::Reserved { type_id: 0x88 })
         );
     }
@@ -4853,7 +5289,7 @@ mod tests {
             Err(CncError::Reserved { .. })
         ));
         assert!(matches!(
-            Command::decode(GUARD_CLOSE_AT + 1, &out[..length]),
+            Command::decode(MANAGED_ATTACH + 1, &out[..length]),
             Err(CncError::UnknownType { .. })
         ));
         // A lane word of 4 or more, or with any bit above the lane, is
@@ -6909,5 +7345,183 @@ mod image_start_join_vectors {
             Event::decode(0xC9, &v3a),
             Err(CncError::Reserved { type_id: 0xC9 })
         );
+    }
+}
+
+/// karyos#683: the managed guard commands and their answer.
+#[cfg(test)]
+mod managed_tests {
+    #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+
+    use super::*;
+
+    const ID: ManagedId = ManagedId {
+        session: 0x1_0000_0002,
+        sequence: 7,
+    };
+
+    fn command_round_trip(command: &Command) -> Command {
+        let mut out = [0u8; MAX_COMMAND_LENGTH];
+        let length = command.encode(&mut out).unwrap();
+        Command::decode(command.type_id(), &out[..length]).unwrap()
+    }
+
+    #[test]
+    fn every_managed_command_and_a_read_round_trip() {
+        let commands = [
+            ManagedRequest::Read,
+            ManagedRequest::Command(ManagedCommand::Close { word: 4 }),
+            ManagedRequest::Command(ManagedCommand::ExtendCutoff {
+                generation: 3,
+                until: 1_000,
+            }),
+            ManagedRequest::Command(ManagedCommand::RecoveryCutoff {
+                generation: 3,
+                token: 1 << 63 | 5,
+                until: 2_000,
+                grant: 41,
+            }),
+            ManagedRequest::Command(ManagedCommand::Reopen {
+                word: 5,
+                generation: 3,
+            }),
+            ManagedRequest::Command(ManagedCommand::RecoveryReopen {
+                word: 5,
+                generation: 3,
+                token: 1 << 63 | 5,
+            }),
+            ManagedRequest::Command(ManagedCommand::Invalidate { generation: 3 }),
+        ];
+        for request in commands {
+            let command = Command::ManagedGuard {
+                sequence: 9,
+                guard: 2,
+                id: ID,
+                request,
+            };
+            assert_eq!(command_round_trip(&command), command);
+        }
+        let attach = Command::ManagedAttach { sequence: 10 };
+        assert_eq!(command_round_trip(&attach), attach);
+    }
+
+    /// An unknown kind, or a nonzero unused argument, is refused.
+    #[test]
+    fn a_managed_command_with_an_unknown_kind_or_a_stray_word_is_refused() {
+        let words = |kind: u64, args: [u64; 4]| {
+            let [a, b, c, d] = args;
+            let all = [9, 2, ID.session, ID.sequence, kind, a, b, c, d];
+            let mut bytes = Vec::new();
+            for word in all {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        };
+        for (kind, args) in [
+            (7, [0; 4]),
+            (1, [4, 1, 0, 0]),
+            (0, [1, 0, 0, 0]),
+            (6, [3, 0, 0, 9]),
+        ] {
+            assert_eq!(
+                Command::decode(MANAGED_GUARD, &words(kind, args)),
+                Err(CncError::Reserved {
+                    type_id: MANAGED_GUARD
+                }),
+                "{kind} {args:?}"
+            );
+        }
+        assert!(Command::decode(MANAGED_GUARD, &words(1, [4, 0, 0, 0])).is_ok());
+    }
+
+    #[test]
+    fn the_managed_state_round_trips_and_refuses_reserved_flags() {
+        let views = [
+            ManagedView {
+                word: 1,
+                latched: true,
+                generation: 0,
+                loss: 0,
+                recovery: None,
+                cutoff: None,
+                live: false,
+            },
+            ManagedView {
+                word: 6,
+                latched: false,
+                generation: 4,
+                loss: 2,
+                recovery: Some((1 << 63 | 3, 12)),
+                cutoff: Some(5_000),
+                live: true,
+            },
+        ];
+        for (outcome, view) in [
+            (ManagedOutcome::Read, views[0]),
+            (ManagedOutcome::Applied, views[1]),
+            (ManagedOutcome::Stale, views[1]),
+            (ManagedOutcome::Condition, views[0]),
+            (ManagedOutcome::Word, views[0]),
+        ] {
+            let state = Response::ManagedState {
+                request: RequestId {
+                    client: 3,
+                    sequence: 9,
+                },
+                guard: 2,
+                id: ID,
+                outcome,
+                view,
+            };
+            let mut out = [0u8; MAX_RESPONSE_LENGTH];
+            let length = state.encode(&mut out).unwrap();
+            assert_eq!(length, MAX_RESPONSE_LENGTH);
+            assert_eq!(Response::decode(MANAGED_STATE, &out[..length]), Ok(state));
+        }
+        let encoded = |flags: u64, token: u64, cutoff: u64, outcome: u64| {
+            let all = [
+                3,
+                9,
+                2,
+                ID.session,
+                ID.sequence,
+                outcome,
+                1,
+                flags,
+                0,
+                0,
+                token,
+                0,
+                cutoff,
+            ];
+            let mut bytes = Vec::new();
+            for word in all {
+                bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            bytes
+        };
+        // A reserved flag, a token without its flag, a cutoff without its
+        // flag, an unknown outcome.
+        for bytes in [
+            encoded(1 << 4, 0, 0, 0),
+            encoded(0, 5, 0, 0),
+            encoded(0, 0, 5, 0),
+            encoded(0, 0, 0, 5),
+        ] {
+            assert_eq!(
+                Response::decode(MANAGED_STATE, &bytes),
+                Err(CncError::Reserved {
+                    type_id: MANAGED_STATE
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn the_managed_refusals_have_their_codes() {
+        assert_eq!(ErrorCode::ManagedGuard.code(), 30);
+        assert_eq!(ErrorCode::NotManaged.code(), 31);
+        assert_eq!(ErrorCode::from_wire(30), Some(ErrorCode::ManagedGuard));
+        assert_eq!(ErrorCode::from_wire(31), Some(ErrorCode::NotManaged));
     }
 }

@@ -1544,3 +1544,45 @@ fn without_a_reserve_held_control_frames_are_the_publications_refusals() {
     assert_eq!(cells[6], Some(1));
     assert_eq!(cells[7..], [Some(0); 5]);
 }
+
+/// karyos#683 (design §4): a managed guard's gate reads the word, the
+/// cutoff and the latch together. Before the cutoff it sends; at the
+/// cutoff, the word still open, it exposes nothing and keeps the lane; once
+/// the driver latches, closing the word, the lane aborts for good.
+#[test]
+fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+    let mut f = Fixture::new(1, None);
+    let lease = Arc::new(LeaseCell::new());
+    lease.write(f.word.cell(), |_, state| {
+        (
+            LeaseState {
+                cutoff: Some(100),
+                latched: false,
+                ..state
+            },
+            (),
+        )
+    });
+    f.gate.set_lease(Some(Arc::clone(&lease)));
+    f.stage(0);
+    f.accept(1);
+    assert_eq!(served(&f.serve(50), 0), 64, "before the cutoff");
+    f.stage(0);
+    assert_eq!(served(&f.serve(100), 0), 0, "at the cutoff");
+    assert_eq!(f.gate.abort_cause(0), None, "the word is still open");
+    // The driver latches: the word closes in the same sequenced write.
+    lease.write(f.word.cell(), |word, state| {
+        let _ = guard::close(word).unwrap();
+        (
+            LeaseState {
+                cutoff: None,
+                latched: true,
+                generation: state.generation + 1,
+            },
+            (),
+        )
+    });
+    assert_eq!(served(&f.serve(50), 0), 0);
+    assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+}

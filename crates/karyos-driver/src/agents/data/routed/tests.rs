@@ -293,6 +293,7 @@ fn a_guard_close_stops_every_path() {
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let cell = Arc::new(AppliedEpoch::new());
     let spec = GuardSpec {
+        lease: None,
         word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
         cell: Arc::clone(&cell),
         epoch: 2,
@@ -1136,6 +1137,7 @@ fn a_close_after_a_leave_does_not_wait_on_the_left_path() {
     outbound
         .guard(
             GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -1426,6 +1428,7 @@ fn a_close_does_not_wait_on_a_detached_left_path() {
     outbound
         .guard(
             GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -1504,6 +1507,7 @@ fn a_close_never_forgets_a_lent_routes_copies() {
     outbound
         .guard(
             GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -1884,6 +1888,7 @@ fn a_closed_guard_sends_no_eos_on_any_path() {
     outbound
         .guard(
             GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::new(AppliedEpoch::new()),
                 epoch: 2,

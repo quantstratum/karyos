@@ -1149,6 +1149,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 empty_since,
                 policy: Some(slot as Arc<dyn karyos_client::SharedWords>),
                 frontier,
+                lease: self.guards.lease(guard.guard),
             },
             id,
         )))
@@ -1463,6 +1464,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                                 empty_since: None,
                                 policy: None,
                                 frontier: Arc::default(),
+                                lease: None,
                             });
                         }
                         Some(binding)
