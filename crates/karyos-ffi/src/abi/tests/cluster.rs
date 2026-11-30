@@ -1421,13 +1421,17 @@ fn a_poll_after_a_leader_change_visits_only_what_it_hands_over() {
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 
-/// Codex review of #1309, finding 6: the incarnation check isolated from
-/// the eager removal. The resend queued before a promotion, an expiry and
-/// a new session reusing epoch 7 is put back on the queue past every
-/// check after the live retry of sequence 0 (same epoch, sequence and
-/// attempt); the poll's fail-safe hands it over unknown, never as a send.
+/// Codex review of #1309, finding 6, and its re-review (4734343729): the
+/// incarnation check isolated from the eager removal. The resend queued
+/// before a promotion, an expiry and a new session reusing epoch 7 is put
+/// back on the queue past every check, five times, after the live retry
+/// of sequence 0 (same epoch, sequence and attempt). The poll discards
+/// them, within a budget of twice its limit, and reports nothing for
+/// them: no outcome of the live request. That request is then still
+/// handled as never reported unknown, and once a timeout does make it
+/// unknown a redirect of it resends nothing until the caller retries.
 #[test]
-fn a_stale_resend_past_every_check_is_handed_over_unknown_never_sent() {
+fn a_stale_resend_past_every_check_is_discarded_unreported() {
     let cluster = registered(4);
     let handle = Handle::from_raw(cluster);
     let (_, first, _) = submit(cluster);
@@ -1466,13 +1470,65 @@ fn a_stale_resend_past_every_check_is_handed_over_unknown_never_sent() {
         (stale.epoch, stale.sequence, stale.attempt)
     );
     let _ = poll(cluster);
-    api::cluster::inject(handle, stale).unwrap();
-    let events = poll(cluster);
+    for _ in 0..5 {
+        api::cluster::inject(handle, stale).unwrap();
+    }
+    // A poll with a limit of 1 visits at most two entries.
+    api::cluster::POLL_VISITS.with(|visits| visits.set(0));
+    let (status, delivered, events) = poll_limit(cluster, 1);
     assert_eq!(
-        kinds(&events),
+        (status, delivered),
+        (Status::Ok.code(), 0),
+        "{:?}",
+        kinds(&events)
+    );
+    assert_eq!(api::cluster::POLL_VISITS.with(core::cell::Cell::get), 2);
+    // The rest drain, still reporting nothing.
+    let events = poll(cluster);
+    assert!(events.is_empty(), "{:?}", kinds(&events));
+    let events = poll(cluster);
+    assert!(events.is_empty(), "{:?}", kinds(&events));
+    assert!(api::cluster::queued(handle).unwrap().is_empty());
+    // The live attempt times out: now, and only now, it is unknown.
+    let key = (live.epoch, live.sequence, live.attempt);
+    assert_eq!(
+        karyos_cluster_client_timed_out(cluster, key.0, key.1, key.2),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        kinds(&poll(cluster)),
         vec![(CLUSTER_EVENT_UNKNOWN, Status::OutcomeUnknown.code())]
     );
-    assert_eq!((events[0].epoch, events[0].sequence), (7, 0));
+    // A redirect of that attempt resends nothing without a retry.
+    assert_eq!(
+        replied(cluster, &live, stamp(STANDBY, 2), CLUSTER_REPLY_REDIRECT, 6),
+        Status::Ok.code()
+    );
+    let events = poll(cluster);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.kind != CLUSTER_EVENT_RESEND),
+        "{:?}",
+        kinds(&events)
+    );
+    // After the caller's retry a redirect resends, as it should.
+    let (_, retried, _) = retry(cluster, 0);
+    assert_eq!(
+        replied(
+            cluster,
+            &retried,
+            stamp(STANDBY, 2),
+            CLUSTER_REPLY_REDIRECT,
+            6
+        ),
+        Status::Ok.code()
+    );
+    assert!(
+        poll(cluster)
+            .iter()
+            .any(|event| event.kind == CLUSTER_EVENT_RESEND && event.sequence == 0)
+    );
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 
@@ -1562,6 +1618,61 @@ fn feeds_with_resends_queued_do_bounded_work() {
         api::cluster::POLL_VISITS.with(core::cell::Cell::get),
         window + 1
     );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1309 re-review (4734343733): a full window under
+/// sustained churn (a request submitted, redirected, its resend answered
+/// and polled, a thousand times over, with the rest of the window
+/// outstanding) costs every feed a bounded number of queue steps. The
+/// queue has no hash table, so a step is the whole work: a node linked or
+/// unlinked, or a request's tag read or written.
+#[test]
+fn a_full_window_under_churn_does_bounded_work_per_feed() {
+    const WINDOW: u32 = 256;
+    const CYCLES: u32 = 4 * WINDOW;
+    /// A redirect: the tag read, the resend queued, the tag written, a
+    /// leader change; an answer: the tag read, the completion queued, the
+    /// resend read, unlinked and its tag cleared.
+    const STEPS_PER_CYCLE: usize = 10;
+    let cluster = registered(WINDOW);
+    for _ in 1..WINDOW {
+        let (status, sent, _) = submit(cluster);
+        assert_eq!(status, Status::Ok.code());
+        assert_eq!(
+            replied(cluster, &sent, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+            Status::Ok.code()
+        );
+        let _ = poll(cluster);
+    }
+    let mut steps = 0usize;
+    for _ in 0..CYCLES {
+        let (status, sent, _) = submit(cluster);
+        assert_eq!(status, Status::Ok.code());
+        api::cluster::QUEUE_STEPS.with(|steps| steps.set(0));
+        assert_eq!(
+            replied(cluster, &sent, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+            Status::Ok.code()
+        );
+        let resent = ClusterSend {
+            attempt: sent.attempt + 1,
+            ..sent
+        };
+        assert_eq!(
+            replied(cluster, &resent, stamp(LIVE, 1), CLUSTER_REPLY_APPLIED, 0),
+            Status::Ok.code()
+        );
+        let cycle = api::cluster::QUEUE_STEPS.with(core::cell::Cell::get);
+        assert!(cycle <= STEPS_PER_CYCLE, "{cycle} steps in one cycle");
+        steps += cycle;
+        let events = poll(cluster);
+        assert_eq!(
+            kinds(&events),
+            vec![(CLUSTER_EVENT_COMPLETED, Status::Ok.code())]
+        );
+    }
+    let cycles = usize::try_from(CYCLES).unwrap();
+    assert!(steps <= STEPS_PER_CYCLE * cycles, "{steps} steps");
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 

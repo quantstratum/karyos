@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A Cluster client handle's event queue (karyos#698; Codex review of
+//! A Cluster client handle's event queue (karyos#698; Codex reviews of
 //! #1309): a FIFO of records in a slab reserved at open and at
-//! registration, linked both ways so any entry leaves it in `O(1)`, with an
-//! index from a request's sequence to its queued resend. A feed that
-//! settles, overtakes or makes unknown a request removes that request's
-//! queued resend directly, and a retry does the same, so no call scans the
-//! queue and a poll visits only what it hands over. Nothing allocates
-//! once reserved: the slab never grows past its reservation while a feed
-//! checks its room first, and the index holds at most one entry per
-//! outstanding request, at most the window, in a table reserved to twice
-//! that so its in-place rehash never needs a larger one.
-
-use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
+//! registration, linked both ways so any entry leaves it in `O(1)`, with
+//! a second list through the queued resends alone. No hashing: a
+//! request's queued resend is found by the node index its outstanding
+//! slot holds as the client's tag (`ClusterClient::tag`), and a transition
+//! that touches every request walks the resend list, which holds at most
+//! one entry per outstanding request. Nothing allocates once reserved:
+//! the slab never grows past its reservation while a feed checks its room
+//! first.
 
 use super::Record;
 
@@ -25,6 +21,11 @@ struct Node {
     record: Record,
     prev: usize,
     next: usize,
+    /// The resend list's links, for a queued resend.
+    resend_prev: usize,
+    resend_next: usize,
+    /// Whether the node is queued (not on the free list).
+    live: bool,
 }
 
 /// The queue.
@@ -33,23 +34,27 @@ pub(super) struct Queue {
     nodes: Vec<Node>,
     head: usize,
     tail: usize,
+    resend_head: usize,
+    resend_tail: usize,
     /// The free nodes, linked through `next`.
     free: usize,
     len: usize,
-    /// A request's sequence to the node of its queued resend.
-    resends: HashMap<u64, usize, RandomState>,
+    /// An accounting step failed (a broken invariant): every call is
+    /// refused from then on ([`Queue::is_broken`]).
+    broken: bool,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The queue nodes and index entries this thread's calls touched
-    /// (tests of the bounded work of feeds and polls).
+    /// The queue nodes and request tags this thread's calls touched
+    /// (tests of the bounded work of feeds and polls). Nothing else
+    /// does work per entry: there is no hashing and no scan.
     pub(crate) static QUEUE_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 /// Counts one step (tests only).
 #[inline]
-fn step() {
+pub(super) fn step() {
     #[cfg(test)]
     QUEUE_STEPS.with(|steps| steps.set(steps.get().saturating_add(1)));
 }
@@ -60,44 +65,52 @@ pub(super) struct Unreserved;
 
 impl Queue {
     /// An empty queue with no room.
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             nodes: Vec::new(),
             head: NIL,
             tail: NIL,
+            resend_head: NIL,
+            resend_tail: NIL,
             free: NIL,
             len: 0,
-            resends: HashMap::with_hasher(RandomState::new()),
+            broken: false,
         }
     }
 
-    /// Room for `events` entries in all and the resends of `window`
-    /// outstanding requests; the only call that allocates.
-    pub(super) fn reserve(&mut self, events: usize, window: usize) -> Result<(), Unreserved> {
+    /// Room for `events` entries in all; the only call that allocates.
+    pub(super) fn reserve(&mut self, events: usize) -> Result<(), Unreserved> {
         let more = events.saturating_sub(self.nodes.len());
-        self.nodes.try_reserve_exact(more).map_err(|_| Unreserved)?;
-        let index = window.saturating_mul(2);
-        let more = index.saturating_sub(self.resends.len());
-        self.resends.try_reserve(more).map_err(|_| Unreserved)
+        self.nodes.try_reserve_exact(more).map_err(|_| Unreserved)
     }
 
-    /// The entries that fit without allocating.
-    pub(super) fn room(&self) -> usize {
-        self.nodes.capacity().saturating_sub(self.len)
+    /// Whether an accounting step failed: the queue's length can no
+    /// longer be trusted, and the handle refuses every call.
+    pub(super) const fn is_broken(&self) -> bool {
+        self.broken
     }
 
-    /// Queues `record` last; a resend replaces any resend of its request
-    /// still queued, which it overtakes.
-    pub(super) fn push(&mut self, record: Record) {
-        if let Some(send) = record.resend {
-            self.forget_resend(send.key.sequence);
+    /// The entries that fit without allocating; `None` once the
+    /// accounting failed, or when the capacity is below the queued length
+    /// (each queued entry is a node of the slab), both broken invariants.
+    pub(super) fn room(&self) -> Option<usize> {
+        if self.broken {
+            return None;
         }
+        self.nodes.capacity().checked_sub(self.len)
+    }
+
+    /// Queues `record` last and returns its node.
+    pub(super) fn push(&mut self, record: Record) -> usize {
+        step();
         let node = Node {
             record,
             prev: self.tail,
             next: NIL,
+            resend_prev: NIL,
+            resend_next: NIL,
+            live: true,
         };
-        step();
         let at = if let Some(free) = self.nodes.get_mut(self.free) {
             let at = self.free;
             self.free = free.next;
@@ -105,42 +118,69 @@ impl Queue {
             at
         } else {
             // Within the reservation: the feed checked its room first.
+            let at = self.nodes.len();
             self.nodes.push(node);
-            self.nodes.len().saturating_sub(1)
+            at
         };
         match self.nodes.get_mut(self.tail) {
             Some(tail) => tail.next = at,
             None => self.head = at,
         }
         self.tail = at;
-        self.len = self.len.saturating_add(1);
-        if let Some(send) = record.resend {
-            step();
-            let _ = self.resends.insert(send.key.sequence, at);
+        match self.len.checked_add(1) {
+            Some(len) => self.len = len,
+            None => self.broken = true,
         }
+        if record.resend.is_some() {
+            if let Some(node) = self.nodes.get_mut(at) {
+                node.resend_prev = self.resend_tail;
+            }
+            match self.nodes.get_mut(self.resend_tail) {
+                Some(tail) => tail.resend_next = at,
+                None => self.resend_head = at,
+            }
+            self.resend_tail = at;
+        }
+        at
     }
 
-    /// Removes the queued resend of request `sequence`, if any: `O(1)`.
-    pub(super) fn forget_resend(&mut self, sequence: u64) {
+    /// The queued record at node `at`.
+    pub(super) fn get(&self, at: usize) -> Option<&Record> {
         step();
-        if let Some(at) = self.resends.remove(&sequence) {
-            let _ = self.unlink(at);
+        self.nodes
+            .get(at)
+            .filter(|node| node.live)
+            .map(|node| &node.record)
+    }
+
+    /// The oldest queued resend's node.
+    pub(super) const fn first_resend(&self) -> Option<usize> {
+        if self.resend_head == NIL {
+            None
+        } else {
+            Some(self.resend_head)
         }
     }
 
-    /// Takes the oldest entry.
-    pub(super) fn pop_front(&mut self) -> Option<Record> {
-        let record = self.unlink(self.head)?;
-        if let Some(send) = record.resend {
-            let _ = self.resends.remove(&send.key.sequence);
-        }
-        Some(record)
-    }
-
-    /// Takes node `at` out of the queue onto the free list.
-    fn unlink(&mut self, at: usize) -> Option<Record> {
+    /// The queued resend after node `at`.
+    pub(super) fn next_resend(&self, at: usize) -> Option<usize> {
         step();
-        let node = *self.nodes.get(at)?;
+        self.nodes
+            .get(at)
+            .map(|node| node.resend_next)
+            .filter(|next| *next != NIL)
+    }
+
+    /// Takes the oldest entry and its node.
+    pub(super) fn pop_front(&mut self) -> Option<(usize, Record)> {
+        let at = self.head;
+        self.unlink(at).map(|record| (at, record))
+    }
+
+    /// Takes node `at` out of the queue onto the free list: `O(1)`.
+    pub(super) fn unlink(&mut self, at: usize) -> Option<Record> {
+        step();
+        let node = *self.nodes.get(at).filter(|node| node.live)?;
         match self.nodes.get_mut(node.prev) {
             Some(prev) => prev.next = node.next,
             None => self.head = node.next,
@@ -149,12 +189,26 @@ impl Queue {
             Some(next) => next.prev = node.prev,
             None => self.tail = node.prev,
         }
+        if node.record.resend.is_some() {
+            match self.nodes.get_mut(node.resend_prev) {
+                Some(prev) => prev.resend_next = node.resend_next,
+                None => self.resend_head = node.resend_next,
+            }
+            match self.nodes.get_mut(node.resend_next) {
+                Some(next) => next.resend_prev = node.resend_prev,
+                None => self.resend_tail = node.resend_prev,
+            }
+        }
         if let Some(freed) = self.nodes.get_mut(at) {
+            freed.live = false;
             freed.prev = NIL;
             freed.next = self.free;
         }
         self.free = at;
-        self.len = self.len.saturating_sub(1);
+        match self.len.checked_sub(1) {
+            Some(len) => self.len = len,
+            None => self.broken = true,
+        }
         Some(node.record)
     }
 

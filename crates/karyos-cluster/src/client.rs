@@ -337,6 +337,8 @@ struct Slot {
     sequence: u64,
     attempt: u32,
     unknown: bool,
+    /// The caller's tag ([`ClusterClient::set_tag`]).
+    tag: Option<u64>,
 }
 
 /// The session the client holds.
@@ -534,6 +536,7 @@ impl ClusterClient {
             sequence,
             attempt: 0,
             unknown: false,
+            tag: None,
         };
         self.outstanding.push(slot);
         Ok(self.send(session, leader, slot))
@@ -728,6 +731,32 @@ impl ClusterClient {
             .slot_at(key.sequence)
             .and_then(|at| self.outstanding.get(at))
             .is_some_and(|slot| slot.attempt == key.attempt && !slot.unknown)
+    }
+
+    /// The tag the caller set on request `sequence`, while it is
+    /// outstanding. `O(log K)`, no hashing: what lets a caller find its own
+    /// state for a request (the C ABI's queued resend) from the request.
+    #[must_use]
+    pub fn tag(&self, sequence: u64) -> Option<u64> {
+        self.slot_at(sequence)
+            .and_then(|at| self.outstanding.get(at))
+            .and_then(|slot| slot.tag)
+    }
+
+    /// Sets the caller's tag on request `sequence`, or clears it; false,
+    /// changing nothing, when the request is not outstanding. The tag
+    /// leaves with the request and is never sent. `O(log K)`.
+    pub fn set_tag(&mut self, sequence: u64, tag: Option<u64>) -> bool {
+        match self
+            .slot_at(sequence)
+            .and_then(|at| self.outstanding.get_mut(at))
+        {
+            Some(slot) => {
+                slot.tag = tag;
+                true
+            }
+            None => false,
+        }
     }
 
     /// What the queued resend `send` becomes now: the exact live attempt

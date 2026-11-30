@@ -300,7 +300,7 @@ pub(crate) fn open(options: Options) -> Result<Handle, Failure> {
     };
     let mut events = Queue::new();
     events
-        .reserve(UNREGISTERED_EVENTS, 0)
+        .reserve(UNREGISTERED_EVENTS)
         .map_err(|_| Failure::of(Status::ResourcesUnavailable))?;
     Ok(table().insert(Entry {
         client: ClusterClient::new(options.client_id, options.leader, accepted),
@@ -333,33 +333,41 @@ impl Entry {
     /// Refused, changing nothing, while the queue lacks room for `worst`
     /// more events without growing.
     fn room(&self, worst: usize) -> Result<(), Status> {
-        if self.events.room() < worst {
-            return Err(Status::TooManyPending);
+        match self.events.room() {
+            None => return Err(Status::Internal),
+            Some(room) if room < worst => return Err(Status::TooManyPending),
+            Some(_) => {}
         }
         Ok(())
     }
 
     /// Runs `feed` on the client, queueing what it reports, then the
-    /// generation and leader changes it made.
-    fn feed(&mut self, feed: impl FnOnce(&mut ClusterClient, &mut dyn FnMut(Event))) {
+    /// generation and leader changes it made, then removes the queued
+    /// resends it made stale: for a feed of one request (`scope`), only
+    /// that request's, found through its slot's tag in `O(log K)`; for one
+    /// that touches every request (an expiry, a registration, a leader
+    /// announcement), every queued one, at most one per outstanding
+    /// request and each also reported by the feed itself.
+    fn feed(&mut self, scope: Scope, feed: impl FnOnce(&mut ClusterClient, &mut dyn FnMut(Event))) {
+        let before = match scope {
+            Scope::One(sequence) => self.tag(sequence),
+            Scope::All => None,
+        };
         let (generation, leader) = (self.client.generation(), self.client.leader());
         let bounds = self.client.bounds().map(Bounds::of);
         let (id, epoch) = (self.id, self.epoch);
         let mut expired = false;
+        let mut resent = None;
         {
             let events = &mut self.events;
             let mut sink = |event: Event| {
-                match event {
-                    Event::Expired { .. } => expired = true,
-                    // The request settled, became unknown or waits for a
-                    // leader: a resend of it still queued is no longer its
-                    // live attempt. A new resend replaces it in `push`.
-                    Event::Completed { sequence, .. }
-                    | Event::Unknown { sequence, .. }
-                    | Event::NoLeader { sequence } => events.forget_resend(sequence),
-                    _ => {}
+                if matches!(event, Event::Expired { .. }) {
+                    expired = true;
                 }
-                events.push(record(id, epoch, bounds, event));
+                let at = events.push(record(id, epoch, bounds, event));
+                if let Event::Resend(send) = event {
+                    resent = Some((send.key.sequence, at));
+                }
             };
             feed(&mut self.client, &mut sink);
         }
@@ -371,7 +379,7 @@ impl Entry {
             let mut changed = Record::of(Kind::GenerationChanged, Status::Ok, id);
             changed.generation = now;
             changed.value = generation;
-            self.events.push(changed);
+            let _ = self.events.push(changed);
         }
         let leader_now = self.client.leader();
         if leader_now != leader {
@@ -383,37 +391,100 @@ impl Entry {
             let mut changed = Record::of(Kind::LeaderChanged, status, id);
             changed.to = leader_now;
             changed.generation = now;
-            self.events.push(changed);
+            let _ = self.events.push(changed);
+        }
+        match scope {
+            _ if expired => self.settle_all(),
+            Scope::All => self.settle_all(),
+            Scope::One(sequence) => self.settle(sequence, before),
+        }
+        if let Some((sequence, at)) = resent {
+            self.set_tag(sequence, Some(at));
+        }
+    }
+
+    /// The node of request `sequence`'s queued resend, from its tag.
+    fn tag(&self, sequence: u64) -> Option<usize> {
+        queue::step();
+        self.client
+            .tag(sequence)
+            .and_then(|tag| usize::try_from(tag).ok())
+    }
+
+    /// Sets or clears request `sequence`'s tag, if it is outstanding.
+    fn set_tag(&mut self, sequence: u64, at: Option<usize>) {
+        queue::step();
+        let tag = at.and_then(|at| u64::try_from(at).ok());
+        let _ = self.client.set_tag(sequence, tag);
+    }
+
+    /// Removes request `sequence`'s resend queued at node `at` if it is
+    /// no longer the live attempt.
+    fn settle(&mut self, sequence: u64, at: Option<usize>) {
+        let Some(at) = at else {
+            return;
+        };
+        let stale = self.events.get(at).is_some_and(|queued| {
+            queued
+                .resend
+                .is_some_and(|send| send.key.sequence == sequence && !self.client.sends_now(&send))
+        });
+        if stale {
+            let _ = self.events.unlink(at);
+            self.set_tag(sequence, None);
+        }
+    }
+
+    /// Removes every queued resend that is no longer the live attempt.
+    fn settle_all(&mut self) {
+        let mut next = self.events.first_resend();
+        while let Some(at) = next {
+            next = self.events.next_resend(at);
+            let stale = self
+                .events
+                .get(at)
+                .and_then(|queued| queued.resend)
+                .filter(|send| !self.client.sends_now(send))
+                .map(|send| send.key.sequence);
+            if let Some(sequence) = stale {
+                let _ = self.events.unlink(at);
+                self.set_tag(sequence, None);
+            }
         }
     }
 }
 
+/// The requests a feed may change.
+#[derive(Debug, Clone, Copy)]
+enum Scope {
+    /// Only this one (an answer, a timeout).
+    One(u64),
+    /// Every one (a registration, a leader announcement).
+    All,
+}
+
 impl Entry {
-    /// The queued resend `queued` as it is handed over: routed to the
-    /// leader and cluster followed now, or waiting for a leader, reported
-    /// (Codex review of #1309). A resend that is not the live attempt any
-    /// more cannot be queued (the call that made it stale removed it); if
-    /// one were, it is handed over as unknown, never sent, so the caller
-    /// keeps a typed outcome and only its retry sends the request.
-    fn delivered(&self, queued: &Record, send: &Send) -> Record {
+    /// The queued resend `queued` at node `at` as it is handed over:
+    /// routed to the leader and cluster followed now, or waiting for a
+    /// leader, reported (Codex review of #1309); `None` for an instruction
+    /// that is no longer the live attempt, which is discarded and reported
+    /// as nothing, since it is no outcome of the request. The call that
+    /// makes a resend stale removes it, so none should reach the poll.
+    fn delivered(&mut self, at: usize, queued: &Record, send: &Send) -> Option<Record> {
+        let sequence = send.key.sequence;
+        if self.tag(sequence) == Some(at) {
+            self.set_tag(sequence, None);
+        }
         let bounds = self.client.bounds().map(Bounds::of);
         match self.client.resend_now(send) {
-            Delivery::Send(now) => record(self.id, None, bounds, Event::Resend(now)),
-            Delivery::NoLeader { sequence } => record(
+            Delivery::Send(now) => Some(record(self.id, None, bounds, Event::Resend(now))),
+            Delivery::NoLeader { sequence } => Some(record(
                 self.id,
                 Some(queued.epoch),
                 bounds,
                 Event::NoLeader { sequence },
-            ),
-            Delivery::Stale => record(
-                self.id,
-                Some(queued.epoch),
-                bounds,
-                Event::Unknown {
-                    client: self.id,
-                    sequence: queued.sequence,
-                },
-            ),
+            )),
+            Delivery::Stale => None,
         }
     }
 }
@@ -422,7 +493,9 @@ impl Entry {
 /// poll's fail-safe path).
 #[cfg(test)]
 pub(crate) fn inject(cluster: Handle, record: Record) -> Result<(), Status> {
-    table().with(cluster, |entry| entry.events.push(record))
+    table().with(cluster, |entry| {
+        let _ = entry.events.push(record);
+    })
 }
 
 /// The records queued on `cluster`, oldest first (tests).
@@ -571,7 +644,7 @@ pub(crate) fn registered(
             .max(worst.saturating_mul(2));
         entry
             .events
-            .reserve(wanted, window)
+            .reserve(wanted)
             .map_err(|_| Status::ResourcesUnavailable)?;
         let stamp = Stamp {
             cluster: ClusterId(from.0),
@@ -579,7 +652,7 @@ pub(crate) fn registered(
         };
         let registration = Registered::new(epoch, bounds.config());
         let mut refused = None;
-        entry.feed(|client, sink| {
+        entry.feed(Scope::All, |client, sink| {
             refused = client.registered(registration, stamp, sink).err();
         });
         match refused {
@@ -624,6 +697,7 @@ pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
 pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
+            let before = entry.tag(sequence);
             let sent = entry
                 .client
                 .retry(sequence)
@@ -631,9 +705,7 @@ pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
                 .map_err(submit_failure);
             // The retry's new attempt overtakes a resend of the request
             // still queued.
-            if sent.is_ok() {
-                entry.events.forget_resend(sequence);
-            }
+            entry.settle(sequence, before);
             sent
         })
         .map_err(Failure::from)?
@@ -681,7 +753,9 @@ pub(crate) fn replied(
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.replied(key, stamp, reply, sink));
+        entry.feed(Scope::One(key.sequence), |client, sink| {
+            client.replied(key, stamp, reply, sink);
+        });
         Ok(())
     })?
 }
@@ -703,7 +777,9 @@ pub(crate) fn leader_changed(
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.leader_changed(leader, stamp, sink));
+        entry.feed(Scope::All, |client, sink| {
+            client.leader_changed(leader, stamp, sink);
+        });
         Ok(())
     })?
 }
@@ -722,7 +798,9 @@ pub(crate) fn timed_out(cluster: Handle, key: (u64, u64, u32)) -> Result<(), Sta
     };
     table().with(cluster, |entry| {
         entry.room(entry.worst_case())?;
-        entry.feed(|client, sink| client.timed_out(key, sink));
+        entry.feed(Scope::One(key.sequence), |client, sink| {
+            client.timed_out(key, sink);
+        });
         Ok(())
     })?
 }
@@ -732,22 +810,36 @@ pub(crate) fn timed_out(cluster: Handle, key: (u64, u64, u32)) -> Result<(), Sta
 ///
 /// # Errors
 ///
-/// The handle's failures, with nothing delivered.
+/// The handle's failures, with nothing delivered; [`Status::Internal`]
+/// once the queue's accounting failed (a broken invariant).
 pub(crate) fn poll(
     cluster: Handle,
     limit: u32,
     handler: &mut dyn FnMut(&Record),
 ) -> Result<u32, Status> {
     table().with(cluster, |entry| {
+        if entry.events.is_broken() {
+            return Err(Status::Internal);
+        }
         let mut delivered = 0u32;
-        while delivered < limit {
-            let Some(event) = entry.events.pop_front() else {
+        // The entries one poll visits at most: those it hands over and as
+        // many discarded stale instructions, so a poll stays bounded even
+        // if one reached it. The clamp at `u32::MAX` only matters for a
+        // limit no queue reaches.
+        let budget = limit.saturating_mul(2);
+        let mut visited = 0u32;
+        while delivered < limit && visited < budget {
+            let Some((at, event)) = entry.events.pop_front() else {
                 break;
             };
+            visited = visited.saturating_add(1);
             #[cfg(test)]
             POLL_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
             let event = match event.resend {
-                Some(send) => entry.delivered(&event, &send),
+                Some(send) => match entry.delivered(at, &event, &send) {
+                    Some(event) => event,
+                    None => continue,
+                },
                 None => event,
             };
             #[cfg(test)]
@@ -757,8 +849,8 @@ pub(crate) fn poll(
             handler(&event);
             delivered = delivered.saturating_add(1);
         }
-        delivered
-    })
+        Ok(delivered)
+    })?
 }
 
 /// The highest generation `cluster` has seen.
