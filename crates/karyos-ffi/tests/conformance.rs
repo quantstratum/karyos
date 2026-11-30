@@ -949,10 +949,34 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
     }
 }
 
-/// The sized structs each function takes, by argument (FORMAT.md, Calls
-/// and Sized structs): what a `released` scenario must size as its
-/// released header does.
-const SIZED_ARGUMENTS: &[(&str, &[(&str, &str)])] = &[
+/// The calls a `released` scenario may make (FORMAT.md, Released
+/// headers), each with the sized structs it passes, by the argument that
+/// sets their size: every struct these calls pass is sized by a scenario
+/// argument, or they pass none. A call that passes a struct at the
+/// runner's own size (`karyos_client_add_subscription_as`, the outcome,
+/// message, recording and Cluster calls) is left out, so a `released`
+/// scenario that makes it fails rather than skipping the check.
+const RELEASED_CALLS: &[(&str, &[(&str, &str)])] = &[
+    ("karyos_abi_version", &[]),
+    ("karyos_status_message", &[]),
+    ("karyos_driver_start", &[]),
+    ("karyos_driver_startup_complete", &[]),
+    ("karyos_driver_stop", &[]),
+    ("karyos_driver_connect", &[]),
+    ("karyos_driver_do_work", &[]),
+    ("karyos_driver_close", &[]),
+    ("karyos_driver_subscribe_conflated", &[]),
+    ("karyos_conflated_close", &[]),
+    ("karyos_client_add_conflated_subscription", &[]),
+    ("karyos_client_poll", &[]),
+    ("karyos_client_close", &[]),
+    ("karyos_clock_now", &[]),
+    ("karyos_publication_claim", &[]),
+    ("karyos_claim_abort", &[]),
+    ("karyos_publication_network_admission", &[]),
+    ("karyos_publication_close", &[]),
+    ("karyos_subscription_close", &[]),
+    ("karyos_archive_close", &[]),
     ("karyos_driver_create", &[("size", "karyos_driver_options")]),
     ("karyos_driver_readiness", &[("size", "karyos_readiness")]),
     (
@@ -969,10 +993,6 @@ const SIZED_ARGUMENTS: &[(&str, &[(&str, &str)])] = &[
     ),
     (
         "karyos_client_add_concurrent_publication",
-        &[("detail_size", "karyos_detail")],
-    ),
-    (
-        "karyos_client_add_publication_with_roles",
         &[("detail_size", "karyos_detail")],
     ),
     (
@@ -995,28 +1015,12 @@ const SIZED_ARGUMENTS: &[(&str, &[(&str, &str)])] = &[
         &[("accepted_size", "karyos_accepted")],
     ),
     (
-        "karyos_client_add_subscription_as",
-        &[("size", "karyos_subscription_options")],
-    ),
-    (
         "karyos_client_add_subscription_with",
         &[("size", "karyos_subscription_options")],
     ),
     (
         "karyos_archive_connect",
         &[("size", "karyos_archive_options")],
-    ),
-    (
-        "karyos_cluster_client_open",
-        &[("size", "karyos_cluster_client_options")],
-    ),
-    (
-        "karyos_cluster_client_registered",
-        &[("size", "karyos_cluster_bounds")],
-    ),
-    (
-        "karyos_cluster_client_submit",
-        &[("size", "karyos_cluster_send")],
     ),
 ];
 
@@ -1078,10 +1082,16 @@ fn check_released(release: &str, abi: (u32, u32), steps: &[Step], name: &str) {
             Layer::Abi,
             "{at}: a `released` scenario has `call` steps only"
         );
-        let sized = SIZED_ARGUMENTS
+        let sized = RELEASED_CALLS
             .iter()
             .find(|(function, _)| *function == step.function)
-            .map_or(&[][..], |(_, sized)| *sized);
+            .map(|(_, sized)| *sized)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{at}: `{}` passes a struct the scenario cannot size, or is unknown; a `released` scenario cannot call it",
+                    step.function
+                )
+            });
         for (argument, c_struct) in sized {
             let released_size = sizes.get(*c_struct).unwrap_or_else(|| {
                 panic!("{at}: `{c_struct}` is not in the released header {release}")
@@ -2928,8 +2938,9 @@ fn the_parser_refuses_what_the_format_does_not_allow() {
 /// A `released` scenario (FORMAT.md, Released headers) is checked against
 /// its header's struct manifest: a size that differs from it, a sized
 /// struct left at the runner's size, a struct or a manifest the release
-/// lacks, and a version of another `abi` all fail it. The sized-argument
-/// table names only structs the header declares.
+/// lacks, a call that passes a struct the scenario cannot size, and a
+/// version of another `abi` all fail it. The table of calls names only
+/// functions the runner calls and structs the header declares.
 #[test]
 #[cfg_attr(
     miri,
@@ -2938,7 +2949,18 @@ fn the_parser_refuses_what_the_format_does_not_allow() {
 fn a_released_scenario_is_checked_against_its_struct_manifest() {
     let current = std::fs::read_to_string(root().join("abi/manifest.txt")).unwrap();
     let declared = manifest_sizes(&current, "abi/manifest.txt");
-    for (function, sized) in SIZED_ARGUMENTS {
+    // Each call is one the runner makes: its name also opens a match arm.
+    let source = std::fs::read_to_string(root().join("tests/conformance.rs")).unwrap();
+    for (function, _) in RELEASED_CALLS {
+        assert!(
+            [" =>", " |"]
+                .iter()
+                .any(|after| source.contains(&format!("\n        \"{function}\"{after}")))
+                || source.contains(&format!("| \"{function}\" =>")),
+            "{function}: not a call of the runner"
+        );
+    }
+    for (function, sized) in RELEASED_CALLS {
         for (_, c_struct) in *sized {
             assert!(
                 declared.contains_key(*c_struct),
@@ -2969,8 +2991,13 @@ fn a_released_scenario_is_checked_against_its_struct_manifest() {
         ),
         // A sized struct left at the runner's header's size.
         scenario("0.1.7", "call karyos_driver_create"),
+        // A call that passes a struct at the runner's own size.
+        scenario("0.1.7", "call karyos_client_add_subscription_as client=1 stream_id=7"),
+        scenario("0.1.7", "call karyos_cluster_client_retry cluster=1"),
+        scenario("0.1.7", "call karyos_subscription_poll subscription=1"),
         // A struct the released header does not declare.
         scenario("0.1.7", "call karyos_cluster_client_open size=96"),
+        scenario("0.1.7", "call karyos_unknown"),
         // No such release, or one of another abi.
         scenario("0.1.6", "call karyos_driver_create size=80"),
         scenario("0.2.0", "call karyos_driver_create size=80"),

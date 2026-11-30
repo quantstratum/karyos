@@ -214,6 +214,11 @@ lines give each struct's size. Before any step runs, a runner checks:
 
 - the manifest exists, and its version is the one named;
 - the scenario's steps are all `call`;
+- every call passes only structs the scenario sizes, or none: the
+  calls of Calls but `karyos_client_add_subscription_as`,
+  `karyos_client_add_publication_with_roles`, the poll, outcome, list
+  and `karyos_cluster_client_*` calls, which pass a struct at the size
+  of the runner's own header;
 - every sized struct a call passes (Calls, Sized structs: `size`,
   `detail_size`, `accepted_size`) is named, never left at the size of
   the runner's own header, and equals that struct's `size=` in the
