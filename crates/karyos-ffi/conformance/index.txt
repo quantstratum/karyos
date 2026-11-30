@@ -46,5 +46,6 @@ stream cap: op.stream.cap
 # Not a §13 row of its own: the Cluster client of SPEC.md §9 over the C ABI
 # (karyos#698), behind the feature `cluster`: the typed outcomes of the
 # deduplicated retry, an unknown outcome never sent again on its own, and
-# leader and generation changes followed and reported.
-cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation
+# leader and generation changes followed and reported, and a resend
+# polled late routed to the leader and cluster followed at the poll.
+cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader

@@ -1,0 +1,34 @@
+# A resend polled late names the cluster followed at the poll (karyos#698;
+# Codex review of #1309): request 0 is redirected by the primary to server
+# 3, then request 1 by the accepted standby, at generation 2, to server 5,
+# before any poll; request 0's resend is handed over for the standby's
+# identity and server 5, never the former primary.
+format 2
+id cluster.delayed.standby
+abi 0.1
+covers "cluster client"
+since B0
+feature cluster
+
+call karyos_cluster_client_open leader=1 standby=34
+expect KARYOS_OK cluster=$cluster
+call karyos_cluster_client_registered cluster=$cluster epoch=7
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=1 kinds="generation_changed"
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK to=1 sequence=0 attempt=0
+call karyos_cluster_client_submit cluster=$cluster
+expect KARYOS_OK to=1 sequence=1 attempt=0
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply=9 value=3
+expect KARYOS_OK
+call karyos_cluster_client_replied cluster=$cluster epoch=7 sequence=1 attempt=0 reply=9 value=5 identity=34 generation=2
+expect KARYOS_OK
+call karyos_cluster_client_poll cluster=$cluster limit=1
+expect KARYOS_OK delivered=1 kinds="resend" sequence=0 attempt=1 to=5 identity=34
+call karyos_cluster_client_poll cluster=$cluster limit=1
+expect KARYOS_OK delivered=1 kinds="leader_changed" to=3
+call karyos_cluster_client_poll cluster=$cluster
+expect KARYOS_OK delivered=3 kinds="resend,generation_changed,leader_changed" to=5 generation=2
+call karyos_cluster_client_close cluster=$cluster
+expect KARYOS_OK
