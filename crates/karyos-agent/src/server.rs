@@ -669,6 +669,8 @@ pub enum Served {
     JournalHistory,
     /// A driver's rate limiters (R-CORE-40, karyos#741).
     RateLimits,
+    /// A Cluster's replication view (karyos#703).
+    ClusterView,
     /// A join registry entry written: put or retired (karyos#736).
     Registered,
     /// A join registry read: an entry or a page.
@@ -1115,6 +1117,14 @@ impl Server {
                 Ok(read) => (json::clocks(&read), Served::Clocks),
                 Err(answer) => (json::guard_answer(&answer), Served::Refused),
             },
+            // Every role reads a Cluster's view (karyos#703).
+            (Some(_), Request::ClusterView { cluster }) => match agent.cluster_view(cluster) {
+                Ok((view, read_ns, alerts)) => (
+                    json::cluster_view(cluster, view, read_ns, &alerts),
+                    Served::ClusterView,
+                ),
+                Err(refusal) => (json::view_refusal(refusal), Served::Refused),
+            },
             (Some(_), Request::RateLimits { dir }) => match agent.rate_limits(Path::new(dir)) {
                 Ok(read) => (json::rate_limits(&read), Served::RateLimits),
                 Err(answer) => (json::guard_answer(&answer), Served::Refused),
@@ -1362,6 +1372,10 @@ enum Request<'a> {
     /// `clocks DIR` (R-CORE-40, karyos#741).
     Clocks {
         dir: &'a str,
+    },
+    /// `cluster-view CLUSTER` (karyos#703).
+    ClusterView {
+        cluster: &'a str,
     },
     /// `journal-append ...` and `journal-import ...` (R-CORE-42,
     /// karyos#773; [`crate::product`]).
@@ -1709,6 +1723,11 @@ fn request(rest: &str) -> Option<Request<'_>> {
             }))
         }
         "clocks" => Some(Request::Clocks { dir: arguments }),
+        // One Cluster name (karyos#703).
+        "cluster-view" if crate::cluster_admin::valid_name(arguments) => {
+            Some(Request::ClusterView { cluster: arguments })
+        }
+        "cluster-view" => Some(Request::BadArguments("cluster-view")),
         // `journal-history [RECORDING POSITION [COUNT]]` (R-CORE-14): a
         // count of 0 or above HISTORY_MAX is a bad argument.
         // A product service's records (R-CORE-42, karyos#773): the

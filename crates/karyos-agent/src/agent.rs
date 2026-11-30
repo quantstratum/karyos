@@ -523,6 +523,27 @@ impl Agent {
         self.clusters.attach(name, gateway)
     }
 
+    /// The replication view of the Cluster attached as `cluster`, as the
+    /// last refresh read it, with the host time of that read and its lag
+    /// alerts firing (karyos#703; [`crate::cluster_view`]).
+    ///
+    /// # Errors
+    ///
+    /// [`crate::cluster_admin::ViewRefusal`].
+    pub fn cluster_view(
+        &self,
+        cluster: &str,
+    ) -> Result<
+        (
+            &crate::cluster_view::ClusterView,
+            u64,
+            Vec<crate::api::Alert>,
+        ),
+        crate::cluster_admin::ViewRefusal,
+    > {
+        self.clusters.view(cluster)
+    }
+
     /// Makes admin command `command` with `parameters` on the Cluster
     /// attached as `cluster`, under the caller's operation id `operation`,
     /// for `requester` with `clearance`: journalled before and after, or
@@ -1724,6 +1745,9 @@ impl Agent {
         for driver in &mut self.drivers {
             driver.refresh(timeout, trace, &self.config.alerts);
         }
+        // Each attached Cluster's replication view (karyos#703).
+        self.clusters
+            .refresh(&self.config.alerts, host_monotonic_ns());
         // The journal's integrity, again once its last verification is
         // old (karyos#702).
         // A journal hold in memory only becomes durable once it can
@@ -1995,6 +2019,9 @@ impl Agent {
                         },
                         self.clusters.any_allowed(clearance),
                     ),
+                    // Every role reads an attached Cluster's view
+                    // (karyos#703).
+                    "cluster-view" => (self.clusters.is_empty().then_some("not_configured"), true),
                     // A name added to CAPABILITIES must be classified here.
                     _ => (Some("not_configured"), true),
                 };

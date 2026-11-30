@@ -815,6 +815,12 @@ impl Core {
         core
     }
 
+    /// The node's id.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.config.id
+    }
+
     /// The node's role.
     #[must_use]
     pub const fn role(&self) -> Role {
@@ -843,6 +849,19 @@ impl Core {
         }
         let peer = self.member_peers().find(|peer| peer.id == id)?;
         Some((peer.flight, peer.bytes))
+    }
+
+    /// The highest index a leader knows durable on member `id`, itself
+    /// included (its replication progress, karyos#703); `None` unless it
+    /// leads and `id` is a member.
+    #[must_use]
+    pub fn matched(&self, id: u64) -> Option<u64> {
+        if self.role != Role::Leader {
+            return None;
+        }
+        self.member_peers()
+            .find(|peer| peer.id == id)
+            .map(|peer| peer.matched)
     }
 
     /// A leader's pipeline epoch for member `id`, which its appends carry

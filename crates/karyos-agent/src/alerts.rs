@@ -35,6 +35,8 @@ pub const DEFAULT_LAG_BYTES: u64 = 8 << 20;
 pub const DEFAULT_LAG_REFRESHES: u32 = 3;
 /// The default number of quiet refreshes that clear a loss alert.
 pub const DEFAULT_LOSS_QUIET: u32 = 10;
+/// The default Cluster member lag bound, in entries (karyos#703).
+pub const DEFAULT_CLUSTER_LAG_ENTRIES: u64 = 1024;
 
 /// The declared rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,10 @@ pub struct AlertRules {
     pub lag_refreshes: u32,
     /// Refreshes without a new loss that clear a loss alert, at least 1.
     pub loss_quiet: u32,
+    /// The lag, in entries behind the commit, at or above which a
+    /// Cluster member lags (karyos#703; [`crate::cluster_view`]). It fires
+    /// after [`AlertRules::lag_refreshes`] consecutive views.
+    pub cluster_lag_entries: u64,
 }
 
 impl Default for AlertRules {
@@ -54,11 +60,20 @@ impl Default for AlertRules {
             lag_bytes: DEFAULT_LAG_BYTES,
             lag_refreshes: DEFAULT_LAG_REFRESHES,
             loss_quiet: DEFAULT_LOSS_QUIET,
+            cluster_lag_entries: DEFAULT_CLUSTER_LAG_ENTRIES,
         }
     }
 }
 
 impl AlertRules {
+    /// With Cluster members lagging at `cluster_lag_entries` entries or
+    /// more behind the commit (karyos#703).
+    #[must_use]
+    pub fn with_cluster_lag_entries(mut self, cluster_lag_entries: u64) -> Self {
+        self.cluster_lag_entries = cluster_lag_entries;
+        self
+    }
+
     /// With subscribers lagging at `lag_bytes` or more.
     #[must_use]
     pub fn with_lag_bytes(mut self, lag_bytes: u64) -> Self {
