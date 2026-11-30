@@ -110,6 +110,33 @@ struct Setup {
     remote_guard: Option<super::super::data::GuardSpec>,
     /// The publication's incarnation, when not `identity()`'s.
     incarnation: Option<u64>,
+    /// One half of a rig split over two hosts: only that side's endpoint,
+    /// bound to its own address, and only its half of the channel (the
+    /// two-host R4 of H10, `r4_flood`). `None`: both sides on loopback.
+    two_host: Option<TwoHost>,
+}
+
+/// The term length of a rig split over two hosts: karyos-tools'
+/// `DEFAULT_TERM_LENGTH`.
+const TWO_HOST_TERM_LENGTH: u32 = 1024 * 1024;
+
+/// Which half of a two-host rig this process runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostSide {
+    /// The publishing endpoint A and its publication.
+    Publisher,
+    /// The subscribing endpoint B and its subscription.
+    Receiver,
+}
+
+/// A rig split over two hosts: this process runs `side`; the publisher's
+/// endpoint A is bound to `publisher` and the receiver's endpoint B to
+/// `receiver`.
+#[derive(Debug, Clone, Copy)]
+struct TwoHost {
+    side: HostSide,
+    publisher: SocketAddr,
+    receiver: SocketAddr,
 }
 
 impl Setup {
@@ -148,6 +175,7 @@ impl Default for Setup {
             auth: false,
             remote_guard: None,
             incarnation: None,
+            two_host: None,
         }
     }
 }
@@ -230,14 +258,28 @@ impl Rig {
             events_full: false,
         };
         let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let a = rig
-            .endpoints
-            .open(&rig.links, loopback, OsSocket::new())
-            .unwrap();
-        let b = rig
-            .endpoints
-            .open(&rig.links, loopback, OsSocket::new())
-            .unwrap();
+        // Split over two hosts, this process opens only its own side's
+        // endpoint, bound to that side's address.
+        let side = setup.two_host.map(|split| split.side);
+        let mut open_at = |address: Option<SocketAddr>| {
+            rig.endpoints
+                .open(
+                    &rig.links,
+                    address.map_or(loopback, SocketsConfig::new),
+                    OsSocket::new(),
+                )
+                .unwrap()
+        };
+        let a = if side == Some(HostSide::Receiver) {
+            EndpointId(u32::MAX)
+        } else {
+            open_at(setup.two_host.map(|split| split.publisher))
+        };
+        let b = if side == Some(HostSide::Publisher) {
+            EndpointId(u32::MAX)
+        } else {
+            open_at(setup.two_host.map(|split| split.receiver))
+        };
         let control = setup.control_group.then(|| {
             rig.endpoints
                 .open(&rig.links, loopback, OsSocket::new())
@@ -248,7 +290,9 @@ impl Rig {
                 .open(&rig.links, loopback, OsSocket::new())
                 .unwrap()
         });
-        let endpoints = 2 + usize::from(control.is_some()) + usize::from(solicit.is_some());
+        let endpoints = if side.is_some() { 1 } else { 2 }
+            + usize::from(control.is_some())
+            + usize::from(solicit.is_some());
         let mut opened = 0;
         for _ in 0..100 {
             rig.agents.do_work(0).unwrap();
@@ -268,39 +312,61 @@ impl Rig {
         rig.solicit = solicit;
         let control_group =
             control.map(|control| (control, rig.endpoints.local_address(control).unwrap()));
-        let destination = rig.endpoints.local_address(b).unwrap();
-        rig.links
-            .receiver
-            .post(|reply| AgentCommand::AddPublishedAlias {
-                reply,
-                endpoint: a,
-                alias: alias(),
-            })
-            .unwrap();
-        rig.links
-            .receiver
-            .post(|reply| AgentCommand::AddSubscription {
-                reply,
-                endpoint: b,
-                stream_id: alias().stream_id,
-                max_term_length: setup.max_term_length,
-                reliable: setup.reliable,
-                multicast: setup.multicast,
-                control_group,
-                identity: setup.identity,
-                conflated: setup.conflated,
-                solicit_from: solicit,
-                register_at: None,
-                path_skew: setup.path_skew,
-            })
-            .unwrap();
+        let destination = match setup.two_host {
+            Some(split) => split.receiver,
+            None => rig.endpoints.local_address(b).unwrap(),
+        };
+        if side != Some(HostSide::Receiver) {
+            rig.links
+                .receiver
+                .post(|reply| AgentCommand::AddPublishedAlias {
+                    reply,
+                    endpoint: a,
+                    alias: alias(),
+                })
+                .unwrap();
+        }
+        if side == Some(HostSide::Publisher) {
+            // The subscription is the other host's half.
+        } else {
+            rig.links
+                .receiver
+                .post(|reply| AgentCommand::AddSubscription {
+                    reply,
+                    endpoint: b,
+                    stream_id: alias().stream_id,
+                    max_term_length: setup.max_term_length,
+                    reliable: setup.reliable,
+                    multicast: setup.multicast,
+                    control_group,
+                    identity: setup.identity,
+                    conflated: setup.conflated,
+                    solicit_from: solicit,
+                    register_at: None,
+                    path_skew: setup.path_skew,
+                })
+                .unwrap();
+        }
+        if side == Some(HostSide::Receiver) {
+            // The publication is the other host's half.
+            return (rig, b);
+        }
         // The log's terms stay small: a refused size is only announced.
+        // Split over two hosts, the log has the publication's own term
+        // length: on a real link with loss, a 64 KiB term (about a
+        // millisecond at 1 000 000 messages/s) is less than one repair
+        // round, and every burst of losses closes the publisher's window.
+        let log_term = if setup.two_host.is_some() {
+            setup.term_length
+        } else {
+            65_536
+        };
         let (outbound, log) = match setup.concurrent {
             Some(publishers) => super::super::data::testing::outbound_concurrent(
                 a,
                 alias(),
                 destination,
-                term(65_536),
+                term(log_term),
                 2,
                 setup.reliable,
                 publishers,
@@ -309,7 +375,7 @@ impl Rig {
                 a,
                 alias(),
                 destination,
-                term(65_536),
+                term(log_term),
                 2,
                 setup.reliable,
                 setup.before,
@@ -9005,6 +9071,16 @@ fn encrypted_rig() -> (Rig, EndpointId) {
 
 /// [`encrypted_rig`] with its configuration changed by `tune`.
 fn encrypted_rig_tuned(tune: Option<fn(&mut AgentConfig)>) -> (Rig, EndpointId) {
+    encrypted_rig_half(tune, None)
+}
+
+/// [`encrypted_rig_tuned`], or only one host's half of it when `two_host`
+/// is set: the publisher's half encrypts its publication, the receiver's
+/// half its subscription.
+fn encrypted_rig_half(
+    tune: Option<fn(&mut AgentConfig)>,
+    two_host: Option<TwoHost>,
+) -> (Rig, EndpointId) {
     use crate::agents::roles::publish_enc::PublicationEnc;
     use crate::agents::roles::receive_enc::SubscriptionEnc;
 
@@ -9012,14 +9088,28 @@ fn encrypted_rig_tuned(tune: Option<fn(&mut AgentConfig)>) -> (Rig, EndpointId) 
         reliable: true,
         identity: Some(identity_77(0)),
         tune,
+        two_host,
+        // Split over two hosts: karyos-tools' default term length (1 MiB).
+        term_length: if two_host.is_some() {
+            TWO_HOST_TERM_LENGTH
+        } else {
+            Setup::default().term_length
+        },
         ..Setup::default()
     });
     let (channel, pairwise) = enc_keys(77);
     let a = rig.publisher;
+    let side = two_host.map(|split| split.side);
+    if side != Some(HostSide::Publisher) {
+        rig.agents.receiver.role.encrypt_subscription(
+            SubscriptionEnc::new(b, alias().stream_id, &[&channel], &[&pairwise], 77).unwrap(),
+        );
+    }
+    if side == Some(HostSide::Receiver) {
+        rig.agents.do_work(rig.now).unwrap();
+        return (rig, b);
+    }
     rig.agents.receiver.role.encrypt_published(a, alias());
-    rig.agents.receiver.role.encrypt_subscription(
-        SubscriptionEnc::new(b, alias().stream_id, &[&channel], &[&pairwise], 77).unwrap(),
-    );
     rig.agents.sender.role.encrypt_publication(
         PublicationEnc::new(
             a,
