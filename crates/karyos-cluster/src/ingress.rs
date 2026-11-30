@@ -26,7 +26,15 @@
 //!   sequence), and **no event identity**: the request got no log index
 //!   and no term of its own, so a gateway can never later ask about an
 //!   event that does not exist. A follower never runs the callback: it
-//!   refuses with the leader it knows, as [`Propose`] does.
+//!   refuses with the leader it knows. Whether this node leads is the
+//!   host's answer ([`Role`]), not a guess from [`Propose::leads`].
+//! - **Retained outcomes first.** A request whose identity the session
+//!   table has already answered ([`crate::SessionTable::answered`]) skips
+//!   the callback and is proposed as is: deduplication answers it with
+//!   its retained outcome, or a payload mismatch, even when admission
+//!   would now reject it. A rejection is final for that transmission only:
+//!   a copy another leader appended but has not applied is answered when
+//!   it applies (Sequencer SPEC §7.2).
 //! - **Responses.** A response is sent only to the route that authorised
 //!   its request: [`Ingress::route_response`] refuses a response for a
 //!   client on another publication or session ([`Misrouted`]).
@@ -40,7 +48,7 @@ mod tests;
 
 use crate::dedup::Request;
 use crate::service::{
-    ClusteredService, Envelope, NotLeader, Propose, ProposeRefused, ServiceContainer,
+    ClusteredService, Envelope, NotLeader, Propose, ProposeRefused, REQUEST, ServiceContainer,
 };
 
 /// An application-provided guarded publication, by the identity the
@@ -133,6 +141,18 @@ pub enum DecidedBy {
     },
 }
 
+/// What this node is, as its host knows it from its consensus core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// It leads.
+    Leader(Leader),
+    /// It follows; `leader` is the one it knows, if any.
+    Follower {
+        /// The leader's node.
+        leader: Option<u64>,
+    },
+}
+
 /// The leader running an admission: its node, term and cluster
 /// generation, which a [`Rejection`] names as [`DecidedBy::Leader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +176,9 @@ pub struct Rejection {
     pub lane: u16,
     /// Its client.
     pub client: u64,
+    /// Its session's epoch: request identity, not event identity, so a
+    /// late rejection under an older epoch is told apart.
+    pub epoch: u64,
     /// Its sequence.
     pub sequence: u64,
     /// Who decided.
@@ -265,7 +288,7 @@ impl<A: Admission> Ingress<A> {
             config,
             sessions: Vec::with_capacity(usize::try_from(config.sessions).unwrap_or(usize::MAX)),
             admission,
-            buf: Vec::new(),
+            buf: Vec::with_capacity(usize::try_from(REQUEST.max_length).unwrap_or(0)),
         })
     }
 
@@ -340,12 +363,14 @@ impl<A: Admission> Ingress<A> {
     /// Takes `request` with `command` on `route` and `lane`: checks the
     /// session, then, on the leader only, runs the admission callback
     /// and proposes the request through `container` and `core` when it
-    /// is admitted. `leader` is this node's, for [`DecidedBy`].
+    /// is admitted. `role` is the host's answer to whether this node leads,
+    /// and names the leader for [`DecidedBy`].
     ///
     /// # Errors
     ///
     /// [`SubmitError`]: the route, client or lane refused, or this node
-    /// does not lead (the callback did not run), or the container
+    /// does not lead (the callback did not run; the hint is the leader
+    /// `role` names), or the container
     /// refused the admitted request.
     #[expect(
         clippy::too_many_arguments,
@@ -357,7 +382,7 @@ impl<A: Admission> Ingress<A> {
         lane: u16,
         request: Request,
         command: &[u8],
-        leader: Leader,
+        role: Role,
         container: &ServiceContainer<S>,
         core: &mut P,
     ) -> Result<Admitted, SubmitError> {
@@ -373,20 +398,29 @@ impl<A: Admission> Ingress<A> {
                 lanes: session.lanes,
             });
         }
-        if !core.leads() {
-            return Err(SubmitError::NotLeader(NotLeader::new(None)));
-        }
+        let leader = match role {
+            Role::Leader(leader) => leader,
+            Role::Follower { leader } => {
+                return Err(SubmitError::NotLeader(NotLeader::new(leader)));
+            }
+        };
         let candidate = Candidate {
             route,
             lane,
             request,
             command,
         };
-        if let Verdict::Reject { reason } = self.admission.admit(&candidate) {
+        let verdict = if container.sessions().answered(request) {
+            Verdict::Admit
+        } else {
+            self.admission.admit(&candidate)
+        };
+        if let Verdict::Reject { reason } = verdict {
             return Ok(Admitted::Rejected(Rejection {
                 route,
                 lane,
                 client: request.client,
+                epoch: request.epoch,
                 sequence: request.sequence,
                 decided_by: DecidedBy::Leader {
                     node: leader.node,

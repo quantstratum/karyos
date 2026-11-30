@@ -642,6 +642,38 @@ impl SessionTable {
         true
     }
 
+    /// Whether the table has already answered `request`'s identity: its
+    /// sequence is below its session's base, or a reply (or a reply too
+    /// large) is stored for it in the window (under the earlier build's
+    /// rules, it is below the next sequence). Read only: nothing advances.
+    /// An identity applied before is answered by [`Self::request`] with
+    /// its retained outcome (or a payload mismatch), never run again, so
+    /// a leader's admission callback must not decide it afresh (R-CORE-6,
+    /// "retained outcomes even when admission would now reject").
+    #[must_use]
+    pub fn answered(&self, request: Request) -> bool {
+        let Some(slot) = self.find(request.client, request.epoch) else {
+            return false;
+        };
+        let Some(session) = self.sessions.get(slot) else {
+            return false;
+        };
+        if request.sequence < session.base {
+            return true;
+        }
+        if !self.exact {
+            return request.sequence < session.next;
+        }
+        let in_window = request
+            .sequence
+            .checked_sub(session.base)
+            .is_some_and(|ahead| ahead < u64::from(self.config.window));
+        in_window
+            && self
+                .slot(slot, request.sequence)
+                .is_some_and(|(stored, _)| stored != Stored::Empty)
+    }
+
     /// Applies `request` carrying `command`, in an entry of event time
     /// `event_time`. A new identity (a sequence never applied inside the
     /// window, a hole included) runs `apply` once, which writes its reply
