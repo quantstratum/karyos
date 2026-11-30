@@ -196,6 +196,7 @@ fn irq_interfaces() -> Vec<String> {
 /// Per interrupt of `interfaces` in `/proc/interrupts` (a name that
 /// contains one, as `i40e-enp5s0f0np0-TxRx-0`): its number, name and
 /// count over every CPU.
+#[cfg(target_os = "linux")]
 fn irq_counts(interfaces: &[String]) -> Vec<(u32, String, u64)> {
     std::fs::read_to_string("/proc/interrupts")
         .map(|text| irq_lines(&text, interfaces))
