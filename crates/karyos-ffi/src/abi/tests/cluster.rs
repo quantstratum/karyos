@@ -1705,6 +1705,19 @@ fn a_broken_queue_is_reported_by_the_call_that_hits_it_and_every_later_one() {
     );
     assert_eq!(register(cluster, 8, 4, 1), internal);
     assert_eq!(poll_limit(cluster, 1).0, internal);
+    // The getters too (impl-b3 review of 81f114aa).
+    let mut generation = u64::MAX;
+    // SAFETY: a live, aligned `u64`.
+    let status = unsafe { karyos_cluster_client_generation(cluster, &mut generation) };
+    assert_eq!(status, internal);
+    let (mut has_leader, mut leader) = (u32::MAX, u64::MAX);
+    // SAFETY: a live, aligned `u32` and `u64`.
+    let status = unsafe { karyos_cluster_client_leader(cluster, &mut has_leader, &mut leader) };
+    assert_eq!(status, internal);
+    let mut held = bounds(4);
+    // SAFETY: a live, aligned struct whose size is set.
+    let status = unsafe { karyos_cluster_client_bounds(cluster, &mut held) };
+    assert_eq!(status, internal);
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 
