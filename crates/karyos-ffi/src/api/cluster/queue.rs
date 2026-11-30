@@ -212,6 +212,13 @@ impl Queue {
         Some(node.record)
     }
 
+    /// Breaks the accounting: the next unlink underflows (tests of the
+    /// fail-safe path).
+    #[cfg(test)]
+    pub(super) const fn break_accounting(&mut self) {
+        self.len = 0;
+    }
+
     /// The entries, oldest first (tests).
     #[cfg(test)]
     pub(super) fn records(&self) -> Vec<Record> {

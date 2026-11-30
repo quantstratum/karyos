@@ -399,8 +399,25 @@ impl Entry {
             Scope::One(sequence) => self.settle(sequence, before),
         }
         if let Some((sequence, at)) = resent {
+            // The new resend overtakes the one the request's tag named
+            // before the feed, whatever its attempt: never two queued for
+            // one request. (A node `settle` already freed is not live,
+            // and no push after it can have reused it.)
+            if let Some(old) = before.filter(|old| *old != at) {
+                let _ = self.events.unlink(old);
+            }
             self.set_tag(sequence, Some(at));
         }
+    }
+
+    /// [`Status::Internal`] once the queue's accounting failed (a broken
+    /// invariant), checked by every call before and after its work, so
+    /// the call that hits it reports it.
+    const fn intact(&self) -> Result<(), Status> {
+        if self.events.is_broken() {
+            return Err(Status::Internal);
+        }
+        Ok(())
     }
 
     /// The node of request `sequence`'s queued resend, from its tag.
@@ -496,6 +513,12 @@ pub(crate) fn inject(cluster: Handle, record: Record) -> Result<(), Status> {
     table().with(cluster, |entry| {
         let _ = entry.events.push(record);
     })
+}
+
+/// Breaks `cluster`'s queue accounting (tests of the fail-safe path).
+#[cfg(test)]
+pub(crate) fn break_accounting(cluster: Handle) -> Result<(), Status> {
+    table().with(cluster, |entry| entry.events.break_accounting())
 }
 
 /// The records queued on `cluster`, oldest first (tests).
@@ -655,6 +678,7 @@ pub(crate) fn registered(
         entry.feed(Scope::All, |client, sink| {
             refused = client.registered(registration, stamp, sink).err();
         });
+        entry.intact()?;
         match refused {
             None => {
                 entry.epoch = entry.client.bounds().is_some().then_some(epoch);
@@ -679,6 +703,7 @@ pub(crate) fn registered(
 pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
+            entry.intact()?;
             entry
                 .client
                 .submit()
@@ -697,6 +722,7 @@ pub(crate) fn submit(cluster: Handle) -> Result<Sent, Failure> {
 pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
     table()
         .with(cluster, |entry| {
+            entry.intact()?;
             let before = entry.tag(sequence);
             let sent = entry
                 .client
@@ -706,6 +732,7 @@ pub(crate) fn retry(cluster: Handle, sequence: u64) -> Result<Sent, Failure> {
             // The retry's new attempt overtakes a resend of the request
             // still queued.
             entry.settle(sequence, before);
+            entry.intact()?;
             sent
         })
         .map_err(Failure::from)?
@@ -756,7 +783,7 @@ pub(crate) fn replied(
         entry.feed(Scope::One(key.sequence), |client, sink| {
             client.replied(key, stamp, reply, sink);
         });
-        Ok(())
+        entry.intact()
     })?
 }
 
@@ -780,7 +807,7 @@ pub(crate) fn leader_changed(
         entry.feed(Scope::All, |client, sink| {
             client.leader_changed(leader, stamp, sink);
         });
-        Ok(())
+        entry.intact()
     })?
 }
 
@@ -801,7 +828,7 @@ pub(crate) fn timed_out(cluster: Handle, key: (u64, u64, u32)) -> Result<(), Sta
         entry.feed(Scope::One(key.sequence), |client, sink| {
             client.timed_out(key, sink);
         });
-        Ok(())
+        entry.intact()
     })?
 }
 
@@ -818,21 +845,20 @@ pub(crate) fn poll(
     handler: &mut dyn FnMut(&Record),
 ) -> Result<u32, Status> {
     table().with(cluster, |entry| {
-        if entry.events.is_broken() {
-            return Err(Status::Internal);
-        }
+        entry.intact()?;
         let mut delivered = 0u32;
-        // The entries one poll visits at most: those it hands over and as
-        // many discarded stale instructions, so a poll stays bounded even
-        // if one reached it. The clamp at `u32::MAX` only matters for a
-        // limit no queue reaches.
-        let budget = limit.saturating_mul(2);
-        let mut visited = 0u32;
-        while delivered < limit && visited < budget {
+        // A stale resend never waits in the queue: the call that makes one
+        // stale unlinks it in `O(1)` through its request's tag, and a new
+        // resend unlinks the one it overtakes. One found here anyway is
+        // discarded unreported and the poll goes on, so it never blocks
+        // the events behind it and a poll that delivers nothing found
+        // nothing deliverable; each discard frees its entry, so the poll
+        // still ends within the queue's reserved length.
+        while delivered < limit {
             let Some((at, event)) = entry.events.pop_front() else {
                 break;
             };
-            visited = visited.saturating_add(1);
+            entry.intact()?;
             #[cfg(test)]
             POLL_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
             let event = match event.resend {
@@ -849,6 +875,7 @@ pub(crate) fn poll(
             handler(&event);
             delivered = delivered.saturating_add(1);
         }
+        entry.intact()?;
         Ok(delivered)
     })?
 }

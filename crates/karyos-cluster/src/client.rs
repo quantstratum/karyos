@@ -625,13 +625,28 @@ impl ClusterClient {
                 self.leader = leader;
                 match leader {
                     Some(to) => {
-                        let slot = self.outstanding.get_mut(at).map(|slot| {
-                            slot.attempt = slot.attempt.saturating_add(1);
-                            *slot
-                        });
-                        if let Some(slot) = slot {
-                            let send = self.send(session, to, slot);
-                            sink(Event::Resend(send));
+                        let Some(slot) = self.outstanding.get_mut(at) else {
+                            return;
+                        };
+                        match slot.attempt.checked_add(1) {
+                            Some(attempt) => {
+                                slot.attempt = attempt;
+                                let slot = *slot;
+                                let send = self.send(session, to, slot);
+                                sink(Event::Resend(send));
+                            }
+                            // The attempts ran out: the request cannot be
+                            // sent again under a new attempt, so it is not
+                            // resent; it is reported unknown, and the
+                            // caller's retry is refused as exhausted
+                            // (register again).
+                            None => {
+                                slot.unknown = true;
+                                sink(Event::Unknown {
+                                    client: self.client,
+                                    sequence: key.sequence,
+                                });
+                            }
                         }
                     }
                     None => sink(Event::NoLeader {
@@ -812,6 +827,47 @@ impl ClusterClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Codex review of #1309 (round 3): a redirect of a request at the last
+    /// attempt does not resend it under the same attempt again; it is
+    /// reported unknown, and its retry is refused as exhausted.
+    #[test]
+    fn a_redirect_at_the_last_attempt_resends_nothing() {
+        let id = ClusterId([0x11; 32]);
+        let stamp = Stamp {
+            cluster: id,
+            generation: 1,
+        };
+        let mut client = ClusterClient::new(9, Some(1), Accepted::only(id));
+        let mut events = Vec::new();
+        let registered = client.registered(
+            Registered::new(1, DedupConfig::default().with_window(2)),
+            stamp,
+            &mut |event| events.push(event),
+        );
+        assert_eq!(registered, Ok(()));
+        let sent = client.submit();
+        assert!(sent.is_ok());
+        if let Some(slot) = client.outstanding.first_mut() {
+            slot.attempt = u32::MAX;
+        }
+        let key = Key {
+            epoch: 1,
+            sequence: 0,
+            attempt: u32::MAX,
+        };
+        let redirect = Reply::Redirect { leader: Some(2) };
+        client.replied(key, stamp, redirect, &mut |event| events.push(event));
+        client.replied(key, stamp, redirect, &mut |event| events.push(event));
+        assert_eq!(
+            events,
+            vec![Event::Unknown {
+                client: 9,
+                sequence: 0
+            }]
+        );
+        assert_eq!(client.retry(0), Err(SubmitError::Exhausted));
+    }
 
     /// Codex review of #1309: once the incarnations are exhausted a new
     /// session is refused before anything changes or is reported, so no

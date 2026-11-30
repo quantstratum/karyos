@@ -1426,8 +1426,8 @@ fn a_poll_after_a_leader_change_visits_only_what_it_hands_over() {
 /// before a promotion, an expiry and a new session reusing epoch 7 is put
 /// back on the queue past every check, five times, after the live retry
 /// of sequence 0 (same epoch, sequence and attempt). The poll discards
-/// them, within a budget of twice its limit, and reports nothing for
-/// them: no outcome of the live request. That request is then still
+/// them, reports nothing for them (no outcome of the live request) and
+/// delivers the live event queued behind them. That request is then still
 /// handled as never reported unknown, and once a timeout does make it
 /// unknown a redirect of it resends nothing until the caller retries.
 #[test]
@@ -1473,32 +1473,27 @@ fn a_stale_resend_past_every_check_is_discarded_unreported() {
     for _ in 0..5 {
         api::cluster::inject(handle, stale).unwrap();
     }
-    // A poll with a limit of 1 visits at most two entries.
-    api::cluster::POLL_VISITS.with(|visits| visits.set(0));
-    let (status, delivered, events) = poll_limit(cluster, 1);
-    assert_eq!(
-        (status, delivered),
-        (Status::Ok.code(), 0),
-        "{:?}",
-        kinds(&events)
-    );
-    assert_eq!(api::cluster::POLL_VISITS.with(core::cell::Cell::get), 2);
-    // The rest drain, still reporting nothing.
-    let events = poll(cluster);
-    assert!(events.is_empty(), "{:?}", kinds(&events));
-    let events = poll(cluster);
-    assert!(events.is_empty(), "{:?}", kinds(&events));
-    assert!(api::cluster::queued(handle).unwrap().is_empty());
-    // The live attempt times out: now, and only now, it is unknown.
+    // A live event behind the stale prefix: the live attempt times out,
+    // now, and only now, it is unknown.
     let key = (live.epoch, live.sequence, live.attempt);
     assert_eq!(
         karyos_cluster_client_timed_out(cluster, key.0, key.1, key.2),
         Status::Ok.code()
     );
+    // A poll with a limit of 1 discards the prefix, unreported, and
+    // delivers the live event behind it (Codex review of #1309, round 3:
+    // a poll that delivers nothing found nothing deliverable).
+    api::cluster::POLL_VISITS.with(|visits| visits.set(0));
+    let (status, delivered, events) = poll_limit(cluster, 1);
+    assert_eq!((status, delivered), (Status::Ok.code(), 1));
     assert_eq!(
-        kinds(&poll(cluster)),
+        kinds(&events),
         vec![(CLUSTER_EVENT_UNKNOWN, Status::OutcomeUnknown.code())]
     );
+    assert_eq!(api::cluster::POLL_VISITS.with(core::cell::Cell::get), 6);
+    assert!(api::cluster::queued(handle).unwrap().is_empty());
+    let (status, delivered, _) = poll_limit(cluster, 1);
+    assert_eq!((status, delivered), (Status::Ok.code(), 0));
     // A redirect of that attempt resends nothing without a retry.
     assert_eq!(
         replied(cluster, &live, stamp(STANDBY, 2), CLUSTER_REPLY_REDIRECT, 6),
@@ -1673,6 +1668,43 @@ fn a_full_window_under_churn_does_bounded_work_per_feed() {
     }
     let cycles = usize::try_from(CYCLES).unwrap();
     assert!(steps <= STEPS_PER_CYCLE * cycles, "{steps} steps");
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1309, round 3: a failed accounting step is reported
+/// by the call that hits it, and every call after it is refused, as
+/// `KARYOS_E_INTERNAL`.
+#[test]
+fn a_broken_queue_is_reported_by_the_call_that_hits_it_and_every_later_one() {
+    let cluster = registered(4);
+    let handle = Handle::from_raw(cluster);
+    let (_, sent, _) = submit(cluster);
+    assert_eq!(
+        karyos_cluster_client_timed_out(cluster, sent.epoch, sent.sequence, sent.attempt),
+        Status::Ok.code()
+    );
+    api::cluster::break_accounting(handle).unwrap();
+    let (status, delivered, events) = poll_limit(cluster, 1);
+    assert_eq!(
+        (status, delivered),
+        (Status::Internal.code(), 0),
+        "{:?}",
+        kinds(&events)
+    );
+    let internal = Status::Internal.code();
+    assert_eq!(submit(cluster).0, internal);
+    assert_eq!(retry(cluster, sent.sequence).0, internal);
+    assert_eq!(
+        replied(cluster, &sent, stamp(LIVE, 1), CLUSTER_REPLY_APPLIED, 0),
+        internal
+    );
+    assert_eq!(leader_changed(cluster, Some(2), stamp(LIVE, 1)), internal);
+    assert_eq!(
+        karyos_cluster_client_timed_out(cluster, sent.epoch, sent.sequence, sent.attempt),
+        internal
+    );
+    assert_eq!(register(cluster, 8, 4, 1), internal);
+    assert_eq!(poll_limit(cluster, 1).0, internal);
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 

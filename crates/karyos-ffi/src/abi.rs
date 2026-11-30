@@ -4311,7 +4311,11 @@ pub extern "C" fn karyos_cluster_client_timed_out(
 /// failure. Each event leaves the queue as it is handed over: to stop
 /// after a failed handler (ADR-0067), poll with a limit of 1 in a loop and
 /// stop calling; the events after it stay queued. From the handler, any
-/// call on the client returns KARYOS_E_REENTRANT.
+/// call on the client returns KARYOS_E_REENTRANT. KARYOS_OK with 0
+/// delivered means the queue held nothing to deliver, so a caller may
+/// drain until 0. KARYOS_E_INTERNAL once the client's event accounting
+/// failed (a broken invariant): every later call on the client returns
+/// it too.
 ///
 /// # Safety
 ///
