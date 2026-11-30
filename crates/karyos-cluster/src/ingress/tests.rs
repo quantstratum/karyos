@@ -366,21 +366,35 @@ fn a_retry_of_an_applied_request_keeps_its_outcome_when_admission_would_now_reje
     assert!(matches!(fresh, Ok(Admitted::Rejected(_))));
     assert_eq!(calls.get(), 2);
 
-    // The retry applies as its retained outcome, not a second run.
+    // The retry applies as its retained outcome, not a second run, and
+    // the mismatched copy as a payload mismatch: deduplication decided
+    // both. (A command the active version cannot run is refused before
+    // deduplication at propose and at apply alike, ADR-0122 decision 3.)
+    let mismatched = core.proposed.remove(1);
     let retried = core.proposed.remove(0);
-    let outcome = container
-        .apply(&Entry {
-            index: 3,
-            term: 1,
-            event_time: 3,
-            payload: retried,
-        })
-        .unwrap();
+    let entry = |index: u64, payload: Vec<u8>| Entry {
+        index,
+        term: 1,
+        event_time: index,
+        payload,
+    };
+    let outcome = container.apply(&entry(3, retried)).unwrap();
     assert!(
         matches!(
             outcome,
             Applied::Answered {
                 outcome: crate::Outcome::Retained(_),
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    let outcome = container.apply(&entry(4, mismatched)).unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Applied::Answered {
+                outcome: crate::Outcome::PayloadMismatch,
                 ..
             }
         ),
