@@ -20,7 +20,7 @@ reentrant poll: subscription.poll.reentrant cluster.poll.reentrant
 bounded poll stops on callback failure: subscription.poll.bounded cluster.poll.bounded
 kept fragment pointer never refers to a shared mapping: outside only a runner that sees the library's mappings can check it, and a portable one cannot; src/abi/tests.rs a_subscription_delivers_each_message_from_its_private_copy covers it
 panic poisons the handle and does not unwind: op.panic.poisons
-older minor ABI client against a newer library: pending issue 700 the ABI manifest test needs the first released header and its struct manifest, which 0.1.0-alpha.2 did not publish
+older minor ABI client against a newer library: abi.manifest.older.minor
 # Not a §13 row of its own: the size rule of SPEC.md §10.2 that both halves
 # of minor compatibility rest on. karyos_accepted's sizes need an
 # accepted offer: a subscriber, on a stream without allow_unconnected.
