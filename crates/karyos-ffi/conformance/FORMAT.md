@@ -226,7 +226,12 @@ lines give each struct's size. Before any step runs, a runner checks:
 - every such struct is in the manifest.
 
 Any of these failing fails the scenario, so a scenario whose expected
-sizes drift from what the release published never passes.
+sizes drift from what the release published never passes. A runner then
+initialises each options struct of a `released` scenario at its size
+in the released header (the `*_options_init_sized` call given that
+size), as a client of that header does, never at its own header's
+size, so the fields later versions added keep the library's defaults
+for a struct that ends before them.
 
 ### Steps
 

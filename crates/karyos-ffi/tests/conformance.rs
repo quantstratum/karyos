@@ -502,6 +502,9 @@ struct Step {
     /// or status name.
     status: Option<String>,
     results: BTreeMap<String, Expected>,
+    /// The step is a `released` scenario's: its options are initialised
+    /// at its sizes (FORMAT.md, Released headers).
+    released: bool,
 }
 
 /// A parsed scenario.
@@ -900,6 +903,7 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
                     arguments,
                     status,
                     results: expected(results, version, &at),
+                    released: false,
                 };
                 if layer == Layer::Semantic {
                     check_op(&step, &features, &names, &at);
@@ -918,6 +922,9 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
     let abi = abi.unwrap_or_else(|| panic!("{name}: no abi"));
     if let Some(release) = &released {
         check_released(release, abi, &steps, &name);
+        for step in &mut steps {
+            step.released = true;
+        }
     }
     let variables: BTreeSet<&str> = steps
         .iter()
@@ -1250,6 +1257,19 @@ fn roles_list(
 }
 
 /// The size a sized struct argument names, or `T`'s.
+/// The size a call initialises its options struct at: for a `released`
+/// scenario, the struct's size in the released header, as that header's
+/// client initialises it (FORMAT.md, Released headers); otherwise this
+/// header's.
+fn init_size<T>(step: &Step, size: u32) -> usize {
+    let own = size_of::<T>();
+    if step.released {
+        own.min(usize::try_from(size).unwrap())
+    } else {
+        own
+    }
+}
+
 fn size_argument<T>(arguments: &Arguments<'_>, name: &str) -> u32 {
     let own = u32::try_from(size_of::<T>()).unwrap();
     arguments.narrow(name, own)
@@ -1306,10 +1326,11 @@ fn call(step: &Step, at: &str) -> Returned {
         }
         "karyos_driver_create" => {
             let arguments = Arguments::new(step, &["size", "reserved"], at);
-            let (status, mut options) = abi::driver_options();
+            let size = size_argument::<abi::DriverOptions>(&arguments, "size");
+            let (status, mut options) =
+                abi::driver_options_init(init_size::<abi::DriverOptions>(step, size));
             assert_eq!(status, 0, "{at}: karyos_driver_options_init");
             options.reserved = arguments.narrow("reserved", options.reserved);
-            let size = size_argument::<abi::DriverOptions>(&arguments, "size");
             let (status, driver) = abi::driver_create_sized(&options, size);
             with_handle(status, "driver", driver)
         }
@@ -1369,7 +1390,9 @@ fn call(step: &Step, at: &str) -> Returned {
                 .integer("stream_id")
                 .map(|_| arguments.narrow("stream_id", 0))
                 .unwrap_or_else(|| panic!("{at}: `stream_id` is required"));
-            let (status, mut options) = abi::stream_options(stream_id);
+            let size = size_argument::<abi::StreamOptions>(&arguments, "size");
+            let (status, mut options) =
+                abi::stream_options_init(stream_id, init_size::<abi::StreamOptions>(step, size));
             assert_eq!(status, 0, "{at}: karyos_stream_options_init");
             options.allow_unconnected =
                 arguments.narrow("allow_unconnected", options.allow_unconnected);
@@ -1387,7 +1410,6 @@ fn call(step: &Step, at: &str) -> Returned {
             options.publication_mode =
                 arguments.narrow("publication_mode", options.publication_mode);
             options.publishers = arguments.narrow("publishers", options.publishers);
-            let size = size_argument::<abi::StreamOptions>(&arguments, "size");
             Returned {
                 status: Some(abi::driver_add_stream_sized(
                     arguments.handle("driver"),
@@ -1404,7 +1426,10 @@ fn call(step: &Step, at: &str) -> Returned {
                 .map(|_| size_argument::<abi::ClientOptions>(&arguments, "size"))
                 .unwrap_or_else(|| panic!("{at}: `size` is required"));
             Returned {
-                status: Some(abi::client_connect_sized(size)),
+                status: Some(abi::client_connect_sized_init(
+                    size,
+                    init_size::<abi::ClientOptions>(step, size),
+                )),
                 results: BTreeMap::new(),
             }
         }
@@ -1479,7 +1504,9 @@ fn call(step: &Step, at: &str) -> Returned {
                 ],
                 at,
             );
-            let (status, mut options) = abi::offer_options();
+            let size = size_argument::<abi::OfferOptions>(&arguments, "size");
+            let (status, mut options) =
+                abi::offer_options_init(init_size::<abi::OfferOptions>(step, size));
             assert_eq!(status, 0, "{at}: karyos_offer_options_init");
             options.reserved = arguments.narrow("reserved", options.reserved);
             options.reserved_value = arguments.narrow("reserved_value", options.reserved_value);
@@ -1488,7 +1515,7 @@ fn call(step: &Step, at: &str) -> Returned {
                 arguments.narrow("lane", 0),
                 &arguments.message(),
                 &options,
-                size_argument::<abi::OfferOptions>(&arguments, "size"),
+                size,
                 size_argument::<abi::Accepted>(&arguments, "accepted_size"),
             );
             with_accepted(status, &accepted)
@@ -1716,7 +1743,9 @@ fn call(step: &Step, at: &str) -> Returned {
                 .integer("stream_id")
                 .map(|_| arguments.narrow("stream_id", 0))
                 .unwrap_or_else(|| panic!("{at}: `stream_id` is required"));
-            let (status, mut options) = abi::subscription_options();
+            let size = size_argument::<abi::SubscriptionOptions>(&arguments, "size");
+            let (status, mut options) =
+                abi::subscription_options_init(init_size::<abi::SubscriptionOptions>(step, size));
             assert_eq!(status, 0, "{at}: karyos_subscription_options_init");
             options.role = arguments.narrow("role", options.role);
             options.rejoin = arguments.narrow("rejoin", options.rejoin);
@@ -1734,7 +1763,7 @@ fn call(step: &Step, at: &str) -> Returned {
                 &uri,
                 stream_id,
                 &options,
-                size_argument::<abi::SubscriptionOptions>(&arguments, "size"),
+                size,
             );
             if status == 0 {
                 with_handle(status, "subscription", subscription)
@@ -2980,6 +3009,18 @@ fn a_released_scenario_is_checked_against_its_struct_manifest() {
     };
     let accepted = parse(&scenario("0.1.7", "call karyos_driver_create size=80"));
     assert_eq!(accepted.released.as_deref(), Some("0.1.7"));
+    // Its options are initialised at the released size, not this header's.
+    let step = &accepted.steps[0];
+    assert!(step.released);
+    assert_eq!(init_size::<abi::DriverOptions>(step, 56), 56);
+    let current = parse(
+        "format 2\nid a\nabi 0.1\nsince B0\ncovers \"r\"\ncall karyos_driver_create size=56\nexpect KARYOS_OK\n",
+    );
+    assert!(!current.steps[0].released);
+    assert_eq!(
+        init_size::<abi::DriverOptions>(&current.steps[0], 56),
+        size_of::<abi::DriverOptions>()
+    );
     // A function without a sized struct needs no size.
     parse(&scenario("0.1.7", "call karyos_abi_version"));
     for broken in [
@@ -3249,6 +3290,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
         arguments: BTreeMap::new(),
         status: Some("KARYOS_OK".to_owned()),
         results: BTreeMap::new(),
+        released: false,
     };
     let scenario = |abi, since, feature: Option<&str>| Scenario {
         file: PathBuf::from("test.kcs"),

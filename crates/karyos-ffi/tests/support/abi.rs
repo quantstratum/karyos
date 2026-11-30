@@ -557,11 +557,17 @@ pub fn driver_add_stream_sized(driver: u64, options: &StreamOptions, size: u32) 
 /// `karyos_client_connect` with the default options sized as `size` and no
 /// directory: the status.
 pub fn client_connect_sized(size: u32) -> i32 {
+    client_connect_sized_init(size, size_of::<ClientOptions>())
+}
+
+/// [`client_connect_sized`] with the options initialised at `init` bytes,
+/// at most this header's size (as [`driver_options_init`]).
+pub fn client_connect_sized_init(size: u32, init: usize) -> i32 {
+    assert!(init <= size_of::<ClientOptions>());
     let mut options = core::mem::MaybeUninit::<ClientOptions>::zeroed();
-    // SAFETY: a live, aligned, writable `ClientOptions`.
-    let status = unsafe {
-        karyos_client_options_init_sized(options.as_mut_ptr(), size_of::<ClientOptions>())
-    };
+    // SAFETY: a live, aligned, writable `ClientOptions` of at least `init`
+    // bytes.
+    let status = unsafe { karyos_client_options_init_sized(options.as_mut_ptr(), init) };
     assert_eq!(status, 0);
     // SAFETY: `karyos_client_options_init` wrote every field.
     let options = SizedStruct::new(Some(&unsafe { options.assume_init() }), size);
@@ -614,11 +620,17 @@ pub fn client_add_publication_of(
 
 /// `karyos_subscription_options_init`: the status and the options.
 pub fn subscription_options() -> (i32, SubscriptionOptions) {
+    subscription_options_init(size_of::<SubscriptionOptions>())
+}
+
+/// [`subscription_options`] initialised at `init` bytes, at most this
+/// header's size (as [`driver_options_init`]).
+pub fn subscription_options_init(init: usize) -> (i32, SubscriptionOptions) {
+    assert!(init <= size_of::<SubscriptionOptions>());
     let mut options = SubscriptionOptions::default();
-    // SAFETY: a live, aligned, writable `SubscriptionOptions`.
-    let status = unsafe {
-        karyos_subscription_options_init_sized(&mut options, size_of::<SubscriptionOptions>())
-    };
+    // SAFETY: a live, aligned, writable `SubscriptionOptions` of at least
+    // `init` bytes.
+    let status = unsafe { karyos_subscription_options_init_sized(&mut options, init) };
     (status, options)
 }
 
@@ -758,10 +770,17 @@ pub fn publication_offer_on(
 
 /// `karyos_offer_options_init`: the status and the options.
 pub fn offer_options() -> (i32, OfferOptions) {
+    offer_options_init(size_of::<OfferOptions>())
+}
+
+/// [`offer_options`] initialised at `init` bytes, at most this header's
+/// size (as [`driver_options_init`]).
+pub fn offer_options_init(init: usize) -> (i32, OfferOptions) {
+    assert!(init <= size_of::<OfferOptions>());
     let mut options = OfferOptions::default();
-    // SAFETY: a live, aligned, writable `OfferOptions`.
-    let status =
-        unsafe { karyos_offer_options_init_sized(&mut options, size_of::<OfferOptions>()) };
+    // SAFETY: a live, aligned, writable `OfferOptions` of at least `init`
+    // bytes.
+    let status = unsafe { karyos_offer_options_init_sized(&mut options, init) };
     (status, options)
 }
 
@@ -902,13 +921,19 @@ pub fn publication_network_admission(publication: u64, null: bool) -> (i32, u32)
 /// `karyos_stream_options_init` with `stream_id` set: the status and the
 /// options.
 pub fn stream_options(stream_id: i32) -> (i32, StreamOptions) {
+    stream_options_init(stream_id, size_of::<StreamOptions>())
+}
+
+/// [`stream_options`] initialised at `init` bytes, at most this header's
+/// size (as [`driver_options_init`]).
+pub fn stream_options_init(stream_id: i32, init: usize) -> (i32, StreamOptions) {
+    assert!(init <= size_of::<StreamOptions>());
     let mut options = core::mem::MaybeUninit::<StreamOptions>::zeroed();
-    // SAFETY: a live, aligned, writable `StreamOptions`.
-    let status = unsafe {
-        karyos_stream_options_init_sized(options.as_mut_ptr(), size_of::<StreamOptions>())
-    };
-    // SAFETY: zeroed, then written in full on success; every field is an
-    // integer, so the zeroes are a value too.
+    // SAFETY: a live, aligned, writable `StreamOptions` of at least `init`
+    // bytes.
+    let status = unsafe { karyos_stream_options_init_sized(options.as_mut_ptr(), init) };
+    // SAFETY: zeroed, then written up to `init` on success; every field is
+    // an integer, so the zeroes are a value too.
     let mut options = unsafe { options.assume_init() };
     options.stream_id = stream_id;
     (status, options)
@@ -1223,13 +1248,20 @@ pub fn publication_offer(publication: u64, data: &[u8]) -> i32 {
 
 /// `karyos_driver_options_init`: the status and the options.
 pub fn driver_options() -> (i32, DriverOptions) {
+    driver_options_init(size_of::<DriverOptions>())
+}
+
+/// `karyos_driver_options_init_sized` at `init` bytes, at most this
+/// header's size, as a client of a header whose struct has that size
+/// initialises it: the status and the options, zero past `init`.
+pub fn driver_options_init(init: usize) -> (i32, DriverOptions) {
+    assert!(init <= size_of::<DriverOptions>());
     let mut options = core::mem::MaybeUninit::<DriverOptions>::zeroed();
-    // SAFETY: a live, aligned, writable `DriverOptions`.
-    let status = unsafe {
-        karyos_driver_options_init_sized(options.as_mut_ptr(), size_of::<DriverOptions>())
-    };
-    // SAFETY: zeroed, then written in full on success; every field is an
-    // integer, so the zeroes are a value too.
+    // SAFETY: a live, aligned, writable `DriverOptions` of at least `init`
+    // bytes.
+    let status = unsafe { karyos_driver_options_init_sized(options.as_mut_ptr(), init) };
+    // SAFETY: zeroed, then written up to `init` on success; every field is
+    // an integer, so the zeroes are a value too.
     (status, unsafe { options.assume_init() })
 }
 
