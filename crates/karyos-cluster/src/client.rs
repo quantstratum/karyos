@@ -304,6 +304,31 @@ pub enum RegisterError {
         /// The session held.
         held: u64,
     },
+    /// The client has opened as many sessions as its incarnations count:
+    /// another could not be told apart from an earlier one. Nothing
+    /// changed; a new client is needed.
+    #[error("the client's session incarnations are exhausted")]
+    Exhausted,
+}
+
+/// What a queued [`Event::Resend`] becomes when its caller acts on it
+/// ([`ClusterClient::resend_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    /// Send this: the same request and attempt, routed to the leader and
+    /// the cluster identity the client follows now, which a redirect of
+    /// another request or a higher generation may have moved since.
+    Send(Send),
+    /// The attempt is live, but no leader is known now: not sent; the
+    /// caller retries it once one is, as after [`Event::NoLeader`].
+    NoLeader {
+        /// The sequence.
+        sequence: u64,
+    },
+    /// Not the exact live attempt any more (another session, a newer
+    /// attempt, an unknown or settled request): never sent. Its request's
+    /// fate was already reported.
+    Stale,
 }
 
 /// One outstanding request.
@@ -410,16 +435,23 @@ impl ClusterClient {
             if registered.epoch == held.epoch {
                 return Ok(());
             }
+        }
+        // Each session's incarnation is unique: once they are exhausted a
+        // new session is refused, before anything changes or is reported.
+        let incarnation = self
+            .incarnations
+            .checked_add(1)
+            .ok_or(RegisterError::Exhausted)?;
+        if self.session.is_some() {
             self.report_unknown(sink);
         }
         self.generation = self.generation.max(generation);
         self.cluster = from.cluster;
-        // 2^64 registrations are out of reach: the count never saturates.
-        self.incarnations = self.incarnations.saturating_add(1);
+        self.incarnations = incarnation;
         self.session = Some(Session {
             epoch: registered.epoch,
             bounds: registered.config,
-            incarnation: self.incarnations,
+            incarnation,
         });
         self.next_sequence = 0;
         self.outstanding.clear();
@@ -698,6 +730,32 @@ impl ClusterClient {
             .is_some_and(|slot| slot.attempt == key.attempt && !slot.unknown)
     }
 
+    /// What the queued resend `send` becomes now: the exact live attempt
+    /// ([`ClusterClient::sends_now`]) is sent to the current leader and
+    /// cluster identity, never to a destination a later redirect or
+    /// generation replaced; with no leader it waits, reported; anything
+    /// else is stale. `O(log K)`.
+    #[must_use]
+    pub fn resend_now(&self, send: &Send) -> Delivery {
+        if !self.sends_now(send) {
+            return Delivery::Stale;
+        }
+        let (Some(session), Some(slot)) = (
+            self.session,
+            self.slot_at(send.key.sequence)
+                .and_then(|at| self.outstanding.get(at))
+                .copied(),
+        ) else {
+            return Delivery::Stale;
+        };
+        match self.leader {
+            Some(to) => Delivery::Send(self.send(session, to, slot)),
+            None => Delivery::NoLeader {
+                sequence: send.key.sequence,
+            },
+        }
+    }
+
     /// The send named `key` got no answer in time: its request's outcome is
     /// unknown, and it is not resent. A timer of an older attempt, or of
     /// another session, changes nothing.
@@ -719,5 +777,42 @@ impl ClusterClient {
                 sequence: key.sequence,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codex review of #1309: once the incarnations are exhausted a new
+    /// session is refused before anything changes or is reported, so no
+    /// two sessions ever share one.
+    #[test]
+    fn a_session_past_the_last_incarnation_is_refused_unchanged() {
+        let id = ClusterId([0x11; 32]);
+        let stamp = Stamp {
+            cluster: id,
+            generation: 1,
+        };
+        let config = DedupConfig::default().with_window(2);
+        let mut client = ClusterClient::new(9, Some(1), Accepted::only(id));
+        client.incarnations = u64::MAX - 1;
+        let seen = core::cell::Cell::new(0u32);
+        let mut sink = |_: Event| seen.set(seen.get().saturating_add(1));
+        assert_eq!(
+            client.registered(Registered::new(1, config), stamp, &mut sink),
+            Ok(())
+        );
+        let held = client.submit();
+        assert!(held.is_ok());
+        let before = client.clone();
+        assert_eq!(
+            client.registered(Registered::new(2, config), stamp, &mut sink),
+            Err(RegisterError::Exhausted)
+        );
+        assert_eq!(seen.get(), 0);
+        assert_eq!(client.session, before.session);
+        assert_eq!(client.outstanding, before.outstanding);
+        assert_eq!(client.incarnations, u64::MAX);
     }
 }

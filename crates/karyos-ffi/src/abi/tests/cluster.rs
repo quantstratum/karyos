@@ -1421,6 +1421,150 @@ fn a_poll_after_a_leader_change_visits_only_what_it_hands_over() {
     assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
 }
 
+/// Codex review of #1309, finding 6: the incarnation check isolated from
+/// the eager removal. The resend queued before a promotion, an expiry and
+/// a new session reusing epoch 7 is put back on the queue past every
+/// check after the live retry of sequence 0 (same epoch, sequence and
+/// attempt); the poll's fail-safe hands it over unknown, never as a send.
+#[test]
+fn a_stale_resend_past_every_check_is_handed_over_unknown_never_sent() {
+    let cluster = registered(4);
+    let handle = Handle::from_raw(cluster);
+    let (_, first, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &first, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    let stale = api::cluster::queued(handle)
+        .unwrap()
+        .into_iter()
+        .find(|record| record.kind == api::cluster::Kind::Resend)
+        .unwrap();
+    assert_eq!(
+        leader_changed(cluster, Some(5), stamp(STANDBY, 2)),
+        Status::Ok.code()
+    );
+    let (_, again, _) = retry(cluster, first.sequence);
+    assert_eq!(
+        replied(
+            cluster,
+            &again,
+            stamp(STANDBY, 2),
+            CLUSTER_REPLY_SESSION_EXPIRED,
+            0
+        ),
+        Status::Ok.code()
+    );
+    let (bounds, from) = (bounds(4), stamp(STANDBY, 2));
+    // SAFETY: live, aligned structs with their sizes.
+    let status = unsafe { karyos_cluster_client_registered(cluster, 7, &bounds, &from) };
+    assert_eq!(status, Status::Ok.code());
+    let _ = submit(cluster);
+    let (_, live, _) = retry(cluster, 0);
+    assert_eq!(
+        (live.epoch, live.sequence, live.attempt),
+        (stale.epoch, stale.sequence, stale.attempt)
+    );
+    let _ = poll(cluster);
+    api::cluster::inject(handle, stale).unwrap();
+    let events = poll(cluster);
+    assert_eq!(
+        kinds(&events),
+        vec![(CLUSTER_EVENT_UNKNOWN, Status::OutcomeUnknown.code())]
+    );
+    assert_eq!((events[0].epoch, events[0].sequence), (7, 0));
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1309, Medium: A's resend is queued for server 3, then
+/// B's redirect names server 5 before the poll. A's attempt is still live
+/// and is handed over to 5, the leader followed now, never to 3.
+#[test]
+fn a_queued_resend_is_routed_to_the_leader_followed_at_the_poll() {
+    let cluster = registered(4);
+    let (_, a, _) = submit(cluster);
+    let (_, b, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &a, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        replied(cluster, &b, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 5),
+        Status::Ok.code()
+    );
+    let resends: Vec<_> = poll(cluster)
+        .into_iter()
+        .filter(|event| event.kind == CLUSTER_EVENT_RESEND)
+        .map(|event| (event.sequence, event.attempt, event.to, event.cluster))
+        .collect();
+    assert_eq!(
+        resends,
+        vec![(a.sequence, 1, 5, LIVE), (b.sequence, 1, 5, LIVE)]
+    );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// The cluster variant: B's redirect comes from the accepted standby at
+/// generation 2, which moves the identity requests name; A's queued
+/// resend is handed over for the standby and its leader.
+#[test]
+fn a_queued_resend_is_routed_to_the_cluster_followed_at_the_poll() {
+    let cluster = registered(4);
+    let (_, a, _) = submit(cluster);
+    let (_, b, _) = submit(cluster);
+    assert_eq!(
+        replied(cluster, &a, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+        Status::Ok.code()
+    );
+    assert_eq!(
+        replied(cluster, &b, stamp(STANDBY, 2), CLUSTER_REPLY_REDIRECT, 5),
+        Status::Ok.code()
+    );
+    let resends: Vec<_> = poll(cluster)
+        .into_iter()
+        .filter(|event| event.kind == CLUSTER_EVENT_RESEND)
+        .map(|event| (event.sequence, event.to, event.cluster))
+        .collect();
+    assert_eq!(
+        resends,
+        vec![(a.sequence, 5, STANDBY), (b.sequence, 5, STANDBY)]
+    );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
+/// Codex review of #1309, Medium: K requests submitted and redirected to
+/// one server without a poll touch the queue a bounded number of times
+/// per feed, not once per resend already queued, and the polls after it
+/// visit only what they hand over.
+#[test]
+fn feeds_with_resends_queued_do_bounded_work() {
+    const WINDOW: u32 = 1_024;
+    /// A feed's queue steps at most: the request's old resend forgotten,
+    /// the new one queued and indexed, and a leader change.
+    const STEPS_PER_FEED: usize = 4;
+    let cluster = registered(WINDOW);
+    api::cluster::QUEUE_STEPS.with(|steps| steps.set(0));
+    for _ in 0..WINDOW {
+        let (status, sent, _) = submit(cluster);
+        assert_eq!(status, Status::Ok.code());
+        assert_eq!(
+            replied(cluster, &sent, stamp(LIVE, 1), CLUSTER_REPLY_REDIRECT, 3),
+            Status::Ok.code()
+        );
+    }
+    let steps = api::cluster::QUEUE_STEPS.with(core::cell::Cell::get);
+    let window = usize::try_from(WINDOW).unwrap();
+    assert!(steps <= STEPS_PER_FEED * window, "{steps} steps");
+    api::cluster::POLL_VISITS.with(|visits| visits.set(0));
+    let events = poll(cluster);
+    assert_eq!(events.len(), window + 1);
+    assert_eq!(
+        api::cluster::POLL_VISITS.with(core::cell::Cell::get),
+        window + 1
+    );
+    assert_eq!(karyos_cluster_client_close(cluster), Status::Ok.code());
+}
+
 /// Codex review of #1308, P2: each thread's harness table has a base of
 /// its own, so two threads' first harnesses get different handles and a
 /// handle used on the other thread answers CLOSED, never the other
