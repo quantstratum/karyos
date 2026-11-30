@@ -73,6 +73,16 @@ pub enum AgentKind {
 }
 
 /// The SPEC.md §3 threading modes.
+///
+/// A receiving host keeps the receiver's threads (the receiver agent, and
+/// an encrypted endpoint's receive shards and verifiers) off the CPU that
+/// serves the network interface's receive queue for the flow, and off
+/// that CPU's SMT siblings, with the host's CPU affinity or interrupt
+/// placement. One flow hashes to one queue; a thread sharing that queue's
+/// CPU delays its receive softirq, and the NIC drops datagrams before any
+/// socket sees them (its `rx_missed_errors`). At 2 000 000 datagrams a
+/// second the drops of a shared CPU failed the encrypted R4 runs between
+/// two hosts; kept apart, they held (karyos#650).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadingMode {
     /// Conductor, sender and receiver each on its own thread.

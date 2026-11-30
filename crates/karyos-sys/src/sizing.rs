@@ -14,6 +14,19 @@ pub const MAX_TERM_LENGTH: u32 = 1024 * 1024 * 1024;
 pub const DEFAULT_MTU: u32 = 1408;
 
 /// Length of one term partition: a power of two from 64 KiB to 1 GiB.
+///
+/// A publication's window is half its term (SPEC.md §4, IPC flow
+/// control), and a reliable network publication cannot move past a hole
+/// until its repair arrives. Over a real link with loss the window must
+/// therefore cover at least one NAK and repair round at the publication's
+/// rate: at 1 000 000 messages of 32 bytes a second (64 bytes reserved
+/// each, 64 MB/s), a 64 KiB term (a window of about half a millisecond)
+/// closes at each burst of losses and the publisher falls behind its
+/// schedule. With 1 MiB (about 8 ms), 9 of 10 encrypted R4 runs at that
+/// rate plus as many forged datagrams, between two hosts on 10 GbE, kept
+/// the 10 ms schedule bound; the tenth met a burst of drops at the NIC
+/// (karyos#650). Size it from the rate and the repair round of the link:
+/// 1 MiB at least at that rate, measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TermLength(u32);
 
