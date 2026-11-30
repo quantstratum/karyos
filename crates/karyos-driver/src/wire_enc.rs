@@ -1781,14 +1781,23 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    /// The envelope sequence its job carries.
-    pub(crate) fn seq(&self) -> u64 {
-        self.seq
-    }
-
     /// The epoch pair of the key slot its job selected.
     pub(crate) fn epochs(&self) -> (u32, u16) {
         self.epochs
+    }
+
+    /// Its replay context and sequence (tests).
+    #[cfg(test)]
+    pub(crate) fn replay_point(&self) -> (u64, u64) {
+        (shards::replay_context(self.opener, self.epochs), self.seq)
+    }
+}
+
+impl Pending {
+    /// Its replay context and sequence (tests).
+    #[cfg(test)]
+    pub(crate) fn replay_point(&self) -> (u64, u64) {
+        (shards::replay_context(self.opener, self.epochs), self.seq)
     }
 }
 
@@ -1834,14 +1843,6 @@ pub struct Pending {
     at: u64,
     /// The VM generation it was verified in, the opener's.
     generation: u64,
-}
-
-impl Pending {
-    /// Its replay point: the opener instance, the epoch pair and the
-    /// sequence its commit marks.
-    pub(crate) fn replay_point(&self) -> (u64, (u32, u16), u64) {
-        (self.opener, self.epochs, self.seq)
-    }
 }
 
 /// Opener instances, so a [`Pending`] commits only in the opener that

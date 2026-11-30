@@ -1,3 +1,3 @@
-### Fixed
+### Added
 
-- A too-old refusal of an encrypted shard datagram is attributed when the datagram left the replay window between its receive and its dispatch (ADR-0127 bounds only jobs in flight), and counted apart; the R4 runs fail on any other. Genuine RTTM REPLYs that gave no sample are accounted for in the R4 runs (karyos#650).
+- The encrypted R4 runs attribute each too-old refusal of a shard datagram: one received before a job dispatched first that committed a replay window past it (ADR-0127 decision 5 bounds only jobs in flight) is counted apart, from a test-only log of the role's recent commits, and the runs fail on any other. Genuine RTTM REPLYs that gave no sample are accounted for by cause (karyos#650).

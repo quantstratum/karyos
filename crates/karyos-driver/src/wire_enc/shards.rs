@@ -326,51 +326,11 @@ pub(crate) struct ShardJob<B> {
     pub(crate) publication: Option<PublicationIdentity>,
     pub(crate) fence: u64,
     pub(crate) ticket: Ticket,
-    /// The highest sequence the role had committed in the job's replay
-    /// context when its shard's receive returned, and when it dispatched
-    /// the job ([`Heights`]).
-    pub(crate) heights: Heights,
+    /// Its dispatch number (decision 5), set when the role consumes it:
+    /// what attributes a too-old refusal (tests, karyos#650).
+    #[cfg(test)]
+    pub(crate) number: u64,
 }
-
-/// The highest committed sequence of a job's replay context, plus one (0:
-/// none yet), when its shard's receive returned and when it dispatched
-/// it; `u64::MAX` when the context is not tracked (more than
-/// [`COMMITTED_CONTEXTS`] of them).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Heights {
-    pub(crate) at_receive: u64,
-    pub(crate) at_dispatch: u64,
-}
-
-impl Heights {
-    /// Not tracked.
-    pub(crate) const UNTRACKED: Self = Self {
-        at_receive: u64::MAX,
-        at_dispatch: u64::MAX,
-    };
-
-    /// Whether a datagram of sequence `seq` refused as too old at its
-    /// recheck was pushed out of the replay window between its receive
-    /// and its dispatch (ADR-0127 decision 5 bounds only jobs in flight,
-    /// which it was not yet): inside the window when its receive returned,
-    /// outside when its shard dispatched it. Exact: any other too-old
-    /// refusal is not this one.
-    pub(crate) fn pushed_out_before_dispatch(self, seq: u64) -> bool {
-        if self.at_receive == u64::MAX || self.at_dispatch == u64::MAX {
-            return false;
-        }
-        let window = karyos_protocol::protection::replay::WINDOW;
-        let inside = |plus_one: u64| {
-            plus_one
-                .checked_sub(1)
-                .is_none_or(|highest| seq > highest || highest - seq < window)
-        };
-        inside(self.at_receive) && !inside(self.at_dispatch)
-    }
-}
-
-/// Replay contexts whose highest committed sequence a set tracks.
-pub(crate) const COMMITTED_CONTEXTS: usize = 8;
 
 /// Slot states, as the verifier pool's.
 const FREE: u8 = 0;
@@ -467,8 +427,21 @@ struct LaneCell<B> {
 /// A digest of the replay context of a job under `opener`'s keys of
 /// `epochs`: one replay window each. Two contexts sharing a digest only
 /// hold each other back more.
-fn replay_context(opener: u64, (key_epoch, party_epoch): (u32, u16)) -> u64 {
+pub(crate) fn replay_context(opener: u64, (key_epoch, party_epoch): (u32, u16)) -> u64 {
     opener.rotate_left(32) ^ (u64::from(key_epoch) << 16) ^ u64::from(party_epoch)
+}
+
+/// `context` with the dispatch number of its slot `cell` (tests).
+#[cfg(test)]
+fn numbered<B>(mut context: ShardJob<B>, cell: &LaneCell<B>) -> ShardJob<B> {
+    context.number = cell.number.load(Ordering::Relaxed);
+    context
+}
+
+/// `context` (outside tests: nothing to add).
+#[cfg(not(test))]
+fn numbered<B>(context: ShardJob<B>, _: &LaneCell<B>) -> ShardJob<B> {
+    context
 }
 
 impl<B> LaneCell<B> {
@@ -742,13 +715,6 @@ struct SetShared<B> {
     /// What the shards and the verifiers check the rate intervals,
     /// overlaps and key ages against.
     clock: Padded<SetClock>,
-    /// Per tracked replay context: its digest (0: free) and its highest
-    /// committed sequence plus one, which the role publishes at each
-    /// commit ([`ShardSet::note_committed`]).
-    committed: [Padded<(AtomicU64, AtomicU64)>; COMMITTED_CONTEXTS],
-    /// Per shard, [`Self::committed`]'s heights read when its last receive
-    /// returned: written and read by that shard alone.
-    received: Box<[Padded<[AtomicU64; COMMITTED_CONTEXTS]>]>,
     /// `max_datagram + 1`, a receive slot.
     stride: usize,
     max_datagram: usize,
@@ -855,10 +821,6 @@ impl<B> SetShared<B> {
                 .collect(),
             cursor: Padded::default(),
             clock: Padded(clock),
-            committed: core::array::from_fn(|_| Padded((AtomicU64::new(0), AtomicU64::new(0)))),
-            received: (0..count)
-                .map(|_| Padded(core::array::from_fn(|_| AtomicU64::new(0))))
-                .collect(),
             stride,
             max_datagram,
             shards_stop: AtomicBool::new(false),
@@ -1065,7 +1027,8 @@ impl<B: Copy> SetShared<B> {
             alias,
             publication: head.publication,
             fence: snapshot.fence,
-            heights: Heights::UNTRACKED,
+            #[cfg(test)]
+            number: u64::MAX,
             ticket: Ticket {
                 opener: view.instance,
                 epochs: pair,
@@ -1130,7 +1093,8 @@ impl<B: Copy> SetShared<B> {
             alias,
             publication: head.publication,
             fence: snapshot.fence,
-            heights: Heights::UNTRACKED,
+            #[cfg(test)]
+            number: u64::MAX,
             ticket: Ticket {
                 opener: 0,
                 epochs: (head.key_epoch, 0),
@@ -1238,7 +1202,6 @@ impl<B: Copy> SetShared<B> {
                 replay_context(job.ticket.opener, job.ticket.epochs),
                 job.ticket.seq,
             );
-            job.heights = self.heights(me, window.0);
             held.context = Some(job);
         }
         // Nothing fails from here on: every number given out is published.
@@ -1264,42 +1227,9 @@ impl<B: Copy> SetShared<B> {
         Ok(())
     }
 
-    /// Shard `me`'s receive returned: the committed heights now, read
-    /// without a lock, are its datagrams' heights at receive.
-    fn note_received(&self, me: usize) {
-        if let Some(received) = self.received.get(me) {
-            for (at, entry) in received.0.iter().zip(&self.committed) {
-                at.store(entry.0.1.load(Ordering::Acquire), Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// The heights of a job of shard `me` in replay context `context`,
-    /// dispatched now ([`Heights`]).
-    fn heights(&self, me: usize, context: u64) -> Heights {
-        let tracked = self
-            .committed
-            .iter()
-            .position(|entry| entry.0.0.load(Ordering::Acquire) == context);
-        match (tracked, self.received.get(me)) {
-            (Some(at), Some(received)) => Heights {
-                at_receive: received
-                    .0
-                    .get(at)
-                    .map_or(u64::MAX, |height| height.load(Ordering::Relaxed)),
-                at_dispatch: self
-                    .committed
-                    .get(at)
-                    .map_or(u64::MAX, |entry| entry.0.1.load(Ordering::Acquire)),
-            },
-            _ => Heights::UNTRACKED,
-        }
-    }
-
     /// One receive batch of shard `me`: each datagram taken, dispatched or
     /// forwarded, under one read of the snapshot. Returns the datagrams.
     fn batch(&self, me: usize, slab: &[u8], results: &[RecvResult]) -> usize {
-        self.note_received(me);
         let Some(counts) = self.counts.get(me) else {
             return 0;
         };
@@ -1717,27 +1647,6 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
         self.shared.issued.0.load(Ordering::Acquire)
     }
 
-    /// The role committed sequence `seq` of the replay context of opener
-    /// `opener` and `epochs`: its tracked height rises to it. A context
-    /// takes a free entry the first time; with none free it is not
-    /// tracked. Allocates nothing.
-    pub(crate) fn note_committed(&self, opener: u64, epochs: (u32, u16), seq: u64) {
-        let context = replay_context(opener, epochs);
-        let entry = self.shared.committed.iter().find(|entry| {
-            let held = entry.0.0.load(Ordering::Acquire);
-            held == context
-                || (held == 0
-                    && entry
-                        .0
-                        .0
-                        .compare_exchange(0, context, Ordering::AcqRel, Ordering::Acquire)
-                        .map_or_else(|held| held == context, |_| true))
-        });
-        if let Some(entry) = entry {
-            entry.0.1.fetch_max(seq.saturating_add(1), Ordering::AcqRel);
-        }
-    }
-
     /// The oldest job of lane `lane`, if it is done and may be consumed
     /// now (decision 5): consumed and its slot freed, its plaintext copied
     /// to `plain` when it verified. `None` while it is not done (it holds
@@ -1775,7 +1684,7 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
             let len = job.len;
             job.forget();
             job.context.take().map(|context| Done {
-                context,
+                context: numbered(context, cell),
                 outcome,
                 lease: job.lease.take(),
                 header,

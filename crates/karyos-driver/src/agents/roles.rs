@@ -3595,6 +3595,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.posted_naks.reserve(1 << 16);
         self.posted_challenges.reserve(256);
         self.largest_in.reserve(8);
+        self.enc.reserve_commit_log();
     }
 
     /// The signed intake's digest cache entries (tests; H8 BUD-9).
