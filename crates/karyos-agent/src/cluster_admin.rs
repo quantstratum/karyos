@@ -119,6 +119,7 @@
 //! attached) and journals it as `<algorithm>:<hex digest>` in the outcome
 //! record.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -359,6 +360,14 @@ pub trait ClusterGateway: Send + core::fmt::Debug {
     /// agent's polling thread, which waits for it a bounded time; a reply
     /// that comes later is lost, and the outcome journalled as unknown.
     fn submit(&mut self, submission: &Submission<'_>) -> ClusterReply;
+
+    /// The node's view of its Cluster's replication (karyos#703; see
+    /// [`crate::cluster_view`]), read at every refresh of the agent;
+    /// `None`, the default, when the product reports none. It must not
+    /// block: it runs on the agent's polling thread.
+    fn view(&mut self) -> Option<crate::cluster_view::ClusterView> {
+        None
+    }
 }
 
 /// A gateway shared with the worker that calls it.
@@ -449,10 +458,25 @@ pub enum AttachError {
     Registration,
 }
 
+/// Why a Cluster's view cannot be shown (karyos#703).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ViewRefusal {
+    /// No Cluster is attached under the name.
+    #[error("unknown cluster")]
+    UnknownCluster,
+    /// Its gateway reported no view, or none was read yet.
+    #[error("view unavailable")]
+    Unavailable,
+}
+
 /// The Clusters attached to an agent.
 #[derive(Debug, Default)]
 pub struct Clusters {
     attached: Vec<Attached>,
+    /// Each attached Cluster's view and lag alerts, by attach instance
+    /// (karyos#703).
+    watches: BTreeMap<u64, crate::cluster_view::ClusterWatch>,
     /// The attach instances given so far (karyos#739).
     attaches: u64,
 }
@@ -503,7 +527,57 @@ impl Clusters {
     pub fn detach(&mut self, name: &str) -> bool {
         let before = self.attached.len();
         self.attached.retain(|cluster| cluster.name != name);
+        let live: Vec<u64> = self
+            .attached
+            .iter()
+            .map(|cluster| cluster.instance)
+            .collect();
+        self.watches.retain(|instance, _| live.contains(instance));
         self.attached.len() != before
+    }
+
+    /// Reads each attached Cluster's view at host time `now` and
+    /// evaluates its lag rule (karyos#703). A gateway a command holds is
+    /// not waited for: its Cluster keeps its last view and alerts.
+    pub fn refresh(&mut self, rules: &crate::alerts::AlertRules, now: u64) {
+        for cluster in &self.attached {
+            let view = match cluster.gateway.try_lock() {
+                Ok(mut gateway) => gateway.view(),
+                // A gateway that panicked reports nothing more.
+                Err(std::sync::TryLockError::Poisoned(_)) => None,
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            self.watches
+                .entry(cluster.instance)
+                .or_default()
+                .update(rules, view, now);
+        }
+    }
+
+    /// The view of the Cluster attached as `name`, the host time it was
+    /// read and its lag alerts firing.
+    ///
+    /// # Errors
+    ///
+    /// [`ViewRefusal`].
+    pub fn view(
+        &self,
+        name: &str,
+    ) -> Result<
+        (
+            &crate::cluster_view::ClusterView,
+            u64,
+            Vec<crate::api::Alert>,
+        ),
+        ViewRefusal,
+    > {
+        let cluster = self.find(name).ok_or(ViewRefusal::UnknownCluster)?;
+        let watch = self
+            .watches
+            .get(&cluster.instance)
+            .ok_or(ViewRefusal::Unavailable)?;
+        let (view, at) = watch.last().ok_or(ViewRefusal::Unavailable)?;
+        Ok((view, at, watch.firing()))
     }
 
     /// The Cluster attached as `name`.

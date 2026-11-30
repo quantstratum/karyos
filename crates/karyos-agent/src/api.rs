@@ -203,7 +203,7 @@ pub enum CapabilityState {
 
 /// The capability names of API v1, a closed list: a later agent may add
 /// names, and a client ignores the ones it does not know.
-pub const CAPABILITIES: [&str; 19] = [
+pub const CAPABILITIES: [&str; 20] = [
     "view",
     "guard-close",
     "guard-reopen",
@@ -223,6 +223,7 @@ pub const CAPABILITIES: [&str; 19] = [
     "cluster-command",
     "journal-history",
     "journal-append",
+    "cluster-view",
 ];
 
 /// The byte bound of a `trace-buckets` reply (R-CORE-23). A reply holds
@@ -491,8 +492,8 @@ pub struct CatalogRecording {
 }
 
 /// What an alert watches (SPEC §11, alerting; management-agent-gap-analysis.md,
-/// M9). Replication lag and clock divergence come with the Cluster and the
-/// Archive's retention work.
+/// M9). A Cluster's replication lag is [`AlertKind::ClusterLag`] (karyos#703);
+/// clock divergence comes with the Archive's retention work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AlertKind {
@@ -510,6 +511,11 @@ pub enum AlertKind {
     /// `participant` is `u64::MAX`, `value` the failed appends, `since` the
     /// first failure.
     JournalGap,
+    /// A Cluster member's log stayed at or above the rule's bound behind
+    /// the commit (karyos#703; [`crate::cluster_view`]): `participant` is
+    /// the member, `value` its lag in entries at the last view. Shown in
+    /// the Cluster's `cluster-view` answer.
+    ClusterLag,
 }
 
 /// One alert firing.

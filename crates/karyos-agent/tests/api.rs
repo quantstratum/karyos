@@ -184,7 +184,8 @@ fn capabilities_tell_unavailable_from_forbidden() {
             r#"{"name":"rate-limits","state":"served","reason":null},"#,
             r#"{"name":"cluster-command","state":"unavailable","reason":"not_configured"},"#,
             r#"{"name":"journal-history","state":"unavailable","reason":"not_configured"},"#,
-            r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"}]}"#,
+            r#"{"name":"journal-append","state":"unavailable","reason":"not_configured"},"#,
+            r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"}]}"#,
             "\n"
         )
     );
@@ -936,4 +937,130 @@ fn a_relay_id_of_zero_is_refused_at_bind() {
     let one =
         ApiConfig::new(api, vec![(own(), Role::Viewer)]).with_relays(vec![(own(), 1)], Vec::new());
     Server::bind(one).unwrap();
+}
+
+/// A product Cluster whose gateway reports `view` (karyos#703).
+#[derive(Debug)]
+struct Viewed {
+    view: Option<karyos_agent::cluster_view::ClusterView>,
+}
+
+impl karyos_agent::cluster_admin::ClusterGateway for Viewed {
+    fn commands(&self) -> Vec<karyos_agent::cluster_admin::AdminCommand> {
+        Vec::new()
+    }
+
+    fn submit(
+        &mut self,
+        _: &karyos_agent::cluster_admin::Submission<'_>,
+    ) -> karyos_agent::cluster_admin::ClusterReply {
+        karyos_agent::cluster_admin::ClusterReply::NoAnswer
+    }
+
+    fn view(&mut self) -> Option<karyos_agent::cluster_view::ClusterView> {
+        self.view.clone()
+    }
+}
+
+/// karyos#703: `cluster-view` over the socket, for a viewer: the view the
+/// last refresh read, with its lag alert; an unknown Cluster, a gateway
+/// that reports no view and a bad name are refused, typed; the capability
+/// is served once a Cluster is attached; the `view` answer is unchanged.
+#[test]
+fn a_viewer_reads_a_clusters_replication_view() {
+    use karyos_agent::cluster_view::{ClusterRole, ClusterView, MemberView};
+
+    let _serial = serial();
+    let dir = dir("cluster-view");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut agent = Agent::new(
+        AgentConfig::new(Vec::new()).with_alerts(
+            karyos_agent::alerts::AlertRules::default()
+                .with_cluster_lag_entries(10)
+                .with_lag_refreshes(1),
+        ),
+    );
+    let mut server =
+        Server::bind(ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])).unwrap();
+    let view_before = ask(&mut server, &mut agent, "KARYOS-AGENT 1 view\n");
+    let (answer, _) = ask(&mut server, &mut agent, "KARYOS-AGENT 1 capabilities\n");
+    assert!(
+        answer
+            .contains(r#"{"name":"cluster-view","state":"unavailable","reason":"not_configured"}"#),
+        "{answer}"
+    );
+    let view = ClusterView::new(
+        (1, ClusterRole::Leader, 3, Some(1)),
+        (40, 39),
+        vec![
+            MemberView::new(1, true, Some(40)),
+            MemberView::new(2, true, Some(40)),
+            MemberView::new(3, true, Some(12)),
+        ],
+    );
+    agent
+        .attach_cluster("sequencer", Box::new(Viewed { view }))
+        .unwrap();
+    agent
+        .attach_cluster("silent", Box::new(Viewed { view: None }))
+        .unwrap();
+    let (answer, served) = ask(
+        &mut server,
+        &mut agent,
+        "KARYOS-AGENT 1 cluster-view sequencer\n",
+    );
+    assert_eq!(served, [Served::Refused]);
+    assert_eq!(answer, "{\"error\":\"view unavailable\"}\n", "not read yet");
+    agent.refresh();
+    let (answer, served) = ask(
+        &mut server,
+        &mut agent,
+        "KARYOS-AGENT 1 cluster-view sequencer\n",
+    );
+    assert_eq!(served, [Served::ClusterView]);
+    assert!(
+        answer.starts_with(r#"{"cluster":"sequencer","read_ns":"#),
+        "{answer}"
+    );
+    assert!(
+        answer.contains(concat!(
+            r#","node":1,"role":"leader","term":3,"leader":1,"commit":40,"applied":39,"#,
+            r#""members":[{"id":1,"voter":true,"matched":40,"lag":0},"#,
+            r#"{"id":2,"voter":true,"matched":40,"lag":0},"#,
+            r#"{"id":3,"voter":true,"matched":12,"lag":28}],"#,
+            r#""alerts":[{"kind":"cluster_lag","stream":0,"lane":0,"participant":3,"value":28,"since":"#
+        )),
+        "{answer}"
+    );
+    for (request, error) in [
+        ("cluster-view silent", "{\"error\":\"view unavailable\"}\n"),
+        ("cluster-view other", "{\"error\":\"unknown cluster\"}\n"),
+        (
+            "cluster-view",
+            "{\"error\":\"bad arguments\",\"request\":\"cluster-view\"}\n",
+        ),
+        (
+            "cluster-view a b",
+            "{\"error\":\"bad arguments\",\"request\":\"cluster-view\"}\n",
+        ),
+    ] {
+        let (answer, served) = ask(
+            &mut server,
+            &mut agent,
+            &format!("KARYOS-AGENT 1 {request}\n"),
+        );
+        assert_eq!(served, [Served::Refused], "{request}");
+        assert_eq!(answer, error, "{request}");
+    }
+    let (answer, _) = ask(&mut server, &mut agent, "KARYOS-AGENT 1 capabilities\n");
+    assert!(
+        answer.contains(r#"{"name":"cluster-view","state":"served","reason":null}"#),
+        "{answer}"
+    );
+    let view_after = ask(&mut server, &mut agent, "KARYOS-AGENT 1 view\n");
+    assert_eq!(
+        view_before.0.split("\"agent\"").next(),
+        view_after.0.split("\"agent\"").next(),
+        "the view's drivers and journal are unchanged by an attached Cluster"
+    );
 }
