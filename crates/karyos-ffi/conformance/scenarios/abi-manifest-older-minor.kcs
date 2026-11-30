@@ -1,0 +1,43 @@
+# A client built against the released header 0.1.7 (v0.1.0-alpha.4) runs
+# against this newer library. Every sized struct it passes carries its
+# size in that header: the runner checks each against the header's struct
+# manifest, ../abi/released/0.1.7.txt, and fails the scenario when one
+# differs (FORMAT.md, Released headers). The library accepts each of
+# them as a newer one would (SPEC.md §10.2, §13, C ABI boundary).
+format 2
+id abi.manifest.older.minor
+abi 0.1
+since B0
+released 0.1.7
+covers "older minor ABI client against a newer library"
+
+# The library is newer than the released header.
+call karyos_abi_version
+expect KARYOS_OK major=0 minor=1 patch>=8
+call karyos_driver_create size=80
+expect KARYOS_OK driver=$driver
+call karyos_driver_add_stream driver=$driver stream_id=7 size=88
+expect KARYOS_OK
+call karyos_driver_start driver=$driver
+expect KARYOS_OK
+call karyos_driver_readiness driver=$driver size=24
+expect KARYOS_OK tail="intact"
+call karyos_driver_connect driver=$driver
+expect KARYOS_OK client=$client
+# Stream 9 does not exist: the refusal fills the released header's detail.
+call karyos_client_add_publication client=$client stream_id=9 detail_size=24
+expect KARYOS_E_REFUSED detail_written=1 code=$code value=$value detail_tail="intact"
+call karyos_client_add_publication client=$client stream_id=7 detail_size=24
+expect KARYOS_OK publication=$publication
+call karyos_client_add_subscription_with client=$client stream_id=7 size=40
+expect KARYOS_OK subscription=$subscription
+call karyos_publication_offer publication=$publication payload="x" accepted_size=16
+expect KARYOS_OK lane=0 position=0 tail="intact"
+call karyos_publication_offer_with publication=$publication payload="y" size=16 accepted_size=16
+expect KARYOS_OK lane=0 position>=1 tail="intact"
+call karyos_subscription_close subscription=$subscription
+expect KARYOS_OK
+call karyos_client_close client=$client
+expect KARYOS_OK
+call karyos_driver_close driver=$driver
+expect KARYOS_OK

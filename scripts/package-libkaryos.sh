@@ -11,6 +11,7 @@
 #   lib/pkgconfig/karyos.pc
 #   lib/pkgconfig/karyos-static.pc                 (links lib/libkaryos.a)
 #   share/karyos/conformance/                      (the suite of this commit)
+#   share/karyos/abi/released/                     (released headers' manifests)
 #   share/karyos/MANIFEST                          (versions and build)
 #   share/karyos/abi-manifest.txt                  (scripts/abi-manifest.sh)
 #   share/karyos/versions.json                     (`karyos-tools --versions`)
@@ -163,6 +164,11 @@ mkdir -p "$stage/share/karyos/conformance"
 cp "$root/crates/karyos-ffi/conformance/FORMAT.md" \
     "$root/crates/karyos-ffi/conformance/index.txt" "$stage/share/karyos/conformance/"
 cp -R "$root/crates/karyos-ffi/conformance/scenarios" "$stage/share/karyos/conformance/scenarios"
+# The released headers' struct manifests the `released` scenarios check
+# against (FORMAT.md, Released headers), at ../abi/released/ from the
+# suite as in the tree.
+mkdir -p "$stage/share/karyos/abi"
+cp -R "$root/crates/karyos-ffi/abi/released" "$stage/share/karyos/abi/released"
 cp "$root/LICENSE.md" "$stage/LICENSE.md"
 # The released header's ABI manifest, measured on this host
 # (karyos#700): what a binding asserts its declarations against.

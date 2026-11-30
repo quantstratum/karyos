@@ -515,6 +515,9 @@ struct Scenario {
     /// The step index (in [`STEPS`]) from which it is required; format 2.
     since: Option<usize>,
     features: BTreeSet<String>,
+    /// The released header whose sizes the scenario's sized structs
+    /// carry (`released`; format 2, FORMAT.md, Released headers).
+    released: Option<String>,
     steps: Vec<Step>,
 }
 
@@ -765,6 +768,7 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
     let mut format: Option<u8> = None;
     let (mut id, mut abi, mut covers) = (None, None, None);
     let mut since: Option<usize> = None;
+    let mut released: Option<String> = None;
     let mut features = BTreeSet::new();
     let mut steps: Vec<Step> = Vec::new();
     let mut open: Option<(usize, Layer, String, BTreeMap<String, Value>)> = None;
@@ -828,6 +832,11 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
                         .position(|known| *known == step)
                         .unwrap_or_else(|| panic!("{at}: unknown step `{step}`")),
                 );
+            }
+            "released" => {
+                assert_eq!(version, 2, "{at}: `released` is format 2");
+                header(&released, started, keyword, &at);
+                released = Some(single());
             }
             "feature" => {
                 assert_eq!(version, 2, "{at}: `feature` is format 2");
@@ -906,6 +915,10 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
     if format == 2 {
         assert!(since.is_some(), "{name}: format 2 needs `since`");
     }
+    let abi = abi.unwrap_or_else(|| panic!("{name}: no abi"));
+    if let Some(release) = &released {
+        check_released(release, abi, &steps, &name);
+    }
     let variables: BTreeSet<&str> = steps
         .iter()
         .flat_map(|step| {
@@ -927,11 +940,163 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
         file: file.to_path_buf(),
         format,
         id: id.unwrap_or_else(|| panic!("{name}: no id")),
-        abi: abi.unwrap_or_else(|| panic!("{name}: no abi")),
+        abi,
         covers: covers.unwrap_or_else(|| panic!("{name}: no covers")),
         since,
         features,
+        released,
         steps,
+    }
+}
+
+/// The sized structs each function takes, by argument (FORMAT.md, Calls
+/// and Sized structs): what a `released` scenario must size as its
+/// released header does.
+const SIZED_ARGUMENTS: &[(&str, &[(&str, &str)])] = &[
+    ("karyos_driver_create", &[("size", "karyos_driver_options")]),
+    ("karyos_driver_readiness", &[("size", "karyos_readiness")]),
+    (
+        "karyos_driver_add_stream",
+        &[("size", "karyos_stream_options")],
+    ),
+    (
+        "karyos_client_connect",
+        &[("size", "karyos_client_options")],
+    ),
+    (
+        "karyos_client_add_publication",
+        &[("detail_size", "karyos_detail")],
+    ),
+    (
+        "karyos_client_add_concurrent_publication",
+        &[("detail_size", "karyos_detail")],
+    ),
+    (
+        "karyos_client_add_publication_with_roles",
+        &[("detail_size", "karyos_detail")],
+    ),
+    (
+        "karyos_publication_offer",
+        &[("accepted_size", "karyos_accepted")],
+    ),
+    (
+        "karyos_publication_offer_at",
+        &[("accepted_size", "karyos_accepted")],
+    ),
+    (
+        "karyos_publication_offer_with",
+        &[
+            ("size", "karyos_offer_options"),
+            ("accepted_size", "karyos_accepted"),
+        ],
+    ),
+    (
+        "karyos_claim_commit",
+        &[("accepted_size", "karyos_accepted")],
+    ),
+    (
+        "karyos_client_add_subscription_as",
+        &[("size", "karyos_subscription_options")],
+    ),
+    (
+        "karyos_client_add_subscription_with",
+        &[("size", "karyos_subscription_options")],
+    ),
+    (
+        "karyos_archive_connect",
+        &[("size", "karyos_archive_options")],
+    ),
+    (
+        "karyos_cluster_client_open",
+        &[("size", "karyos_cluster_client_options")],
+    ),
+    (
+        "karyos_cluster_client_registered",
+        &[("size", "karyos_cluster_bounds")],
+    ),
+    (
+        "karyos_cluster_client_submit",
+        &[("size", "karyos_cluster_send")],
+    ),
+];
+
+/// The struct sizes of an ABI manifest (`scripts/abi-manifest.sh`).
+fn manifest_sizes(text: &str, at: &str) -> BTreeMap<String, u32> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("struct "))
+        .map(|line| {
+            let mut tokens = line.split_whitespace();
+            let name = tokens
+                .next()
+                .unwrap_or_else(|| panic!("{at}: a struct without a name"));
+            let size = tokens
+                .find_map(|token| token.strip_prefix("size="))
+                .and_then(|size| size.parse().ok())
+                .unwrap_or_else(|| panic!("{at}: struct `{name}` without a size"));
+            (name.to_owned(), size)
+        })
+        .collect()
+}
+
+/// The struct sizes of the released header `version`, from its manifest
+/// `../abi/released/<version>.txt` (FORMAT.md, Released headers).
+fn released_sizes(version: &str, at: &str) -> BTreeMap<String, u32> {
+    let path = root().join("abi/released").join(format!("{version}.txt"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{at}: no released manifest {}: {error}", path.display()));
+    assert_eq!(
+        text.lines().next(),
+        Some(format!("abi_version={version}").as_str()),
+        "{at}: {} is not the manifest of {version}",
+        path.display()
+    );
+    manifest_sizes(&text, at)
+}
+
+/// Checks a `released` scenario: its version is `MAJOR.MINOR.PATCH` of
+/// its `abi`, it calls the C ABI only, and every sized struct it passes
+/// names its size, equal to that struct's size in the released header.
+fn check_released(release: &str, abi: (u32, u32), steps: &[Step], name: &str) {
+    let parts: Vec<u32> = release
+        .split('.')
+        .map(|part| {
+            part.parse()
+                .unwrap_or_else(|_| panic!("{name}: `released {release}` is not MAJOR.MINOR.PATCH"))
+        })
+        .collect();
+    assert!(
+        parts.len() == 3 && (parts[0], parts[1]) == abi,
+        "{name}: `released {release}` is not a MAJOR.MINOR.PATCH of abi {}.{}",
+        abi.0,
+        abi.1
+    );
+    let sizes = released_sizes(release, name);
+    for step in steps {
+        let at = format!("{name}:{}", step.line);
+        assert_eq!(
+            step.layer,
+            Layer::Abi,
+            "{at}: a `released` scenario has `call` steps only"
+        );
+        let sized = SIZED_ARGUMENTS
+            .iter()
+            .find(|(function, _)| *function == step.function)
+            .map_or(&[][..], |(_, sized)| *sized);
+        for (argument, c_struct) in sized {
+            let released_size = sizes.get(*c_struct).unwrap_or_else(|| {
+                panic!("{at}: `{c_struct}` is not in the released header {release}")
+            });
+            match step.arguments.get(*argument) {
+                Some(Value::Integer(given)) => assert_eq!(
+                    *given,
+                    i128::from(*released_size),
+                    "{at}: `{argument}={given}` differs from {c_struct}'s size {released_size} in the released header {release}"
+                ),
+                _ => panic!(
+                    "{at}: a `released` scenario names `{argument}`, {c_struct}'s size in the released header {release}"
+                ),
+            }
+        }
     }
 }
 
@@ -2760,6 +2925,66 @@ fn the_parser_refuses_what_the_format_does_not_allow() {
     }
 }
 
+/// A `released` scenario (FORMAT.md, Released headers) is checked against
+/// its header's struct manifest: a size that differs from it, a sized
+/// struct left at the runner's size, a struct or a manifest the release
+/// lacks, and a version of another `abi` all fail it. The sized-argument
+/// table names only structs the header declares.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn a_released_scenario_is_checked_against_its_struct_manifest() {
+    let current = std::fs::read_to_string(root().join("abi/manifest.txt")).unwrap();
+    let declared = manifest_sizes(&current, "abi/manifest.txt");
+    for (function, sized) in SIZED_ARGUMENTS {
+        for (_, c_struct) in *sized {
+            assert!(
+                declared.contains_key(*c_struct),
+                "{function}: no struct `{c_struct}`"
+            );
+        }
+    }
+    let released = released_sizes("0.1.7", "test");
+    assert_eq!(released.get("karyos_driver_options"), Some(&80));
+    let statuses = statuses();
+    let file = Path::new("test.kcs");
+    let parse = |text: &str| parse_text(text, file, &statuses);
+    let scenario = |released: &str, step: &str| {
+        format!(
+            "format 2\nid a\nabi 0.1\nsince B0\nreleased {released}\ncovers \"r\"\n{step}\nexpect KARYOS_OK\n"
+        )
+    };
+    let accepted = parse(&scenario("0.1.7", "call karyos_driver_create size=80"));
+    assert_eq!(accepted.released.as_deref(), Some("0.1.7"));
+    // A function without a sized struct needs no size.
+    parse(&scenario("0.1.7", "call karyos_abi_version"));
+    for broken in [
+        // The size differs from the manifest's.
+        scenario("0.1.7", "call karyos_driver_create size=88"),
+        scenario(
+            "0.1.7",
+            "call karyos_publication_offer_with publication=1 payload=\"x\" size=16 accepted_size=24",
+        ),
+        // A sized struct left at the runner's header's size.
+        scenario("0.1.7", "call karyos_driver_create"),
+        // A struct the released header does not declare.
+        scenario("0.1.7", "call karyos_cluster_client_open size=96"),
+        // No such release, or one of another abi.
+        scenario("0.1.6", "call karyos_driver_create size=80"),
+        scenario("0.2.0", "call karyos_driver_create size=80"),
+        scenario("0.1", "call karyos_driver_create size=80"),
+        // The semantic layer has no sized structs to check.
+        "format 2\nid a\nabi 0.1\nsince B0\nreleased 0.1.7\ncovers \"r\"\nop library.version\nexpect ok\n".to_owned(),
+        // Format 1 has no `released`.
+        "format 1\nid a\nabi 0.1\nreleased 0.1.7\ncovers \"r\"\ncall karyos_driver_create size=80\nexpect KARYOS_OK\n".to_owned(),
+    ] {
+        let parsed = std::panic::catch_unwind(|| parse(&broken));
+        assert!(parsed.is_err(), "accepted:\n{broken}");
+    }
+}
+
 /// Format 2 (FORMAT.md): full 64-bit values, `since` and `feature`, one
 /// layer per scenario, the op table and its outcomes, and the bounds.
 #[test]
@@ -3006,6 +3231,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
         covers: "abi version".to_owned(),
         since,
         features: feature.into_iter().map(str::to_owned).collect(),
+        released: None,
         steps: vec![step.clone()],
     };
     let reference = Runner::reference();
