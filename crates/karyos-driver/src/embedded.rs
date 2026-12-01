@@ -2689,9 +2689,11 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .ok_or(DriverError::NotManaged)
     }
 
-    /// Tests: replaces the host clock the managed guards read.
-    #[cfg(test)]
-    pub(crate) fn set_host_clock(&mut self, clock: fn() -> u64) {
+    /// Tests: replaces the host clock the managed guards read (the
+    /// `test-hooks` feature: a simulated host, karyos#748).
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_host_clock(&mut self, clock: fn() -> u64) {
         self.host_clock = clock;
     }
 
