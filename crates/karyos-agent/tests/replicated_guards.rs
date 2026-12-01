@@ -649,13 +649,10 @@ fn a_replicated_close_on_the_ingress_publication_cuts_the_members_traffic() {
         !v.word.is_multiple_of(2)
     });
     assert!(!driver.guard_state(handle).unwrap().open);
-    // Each of A's sessions sends over the publication they share, so the
-    // gate cuts both: a request on either route is refused by the transport.
-    let sessions_a: Vec<u64> = ingress.sessions(pa).collect();
-    assert_eq!(sessions_a, [1, 2]);
-    for _session in &sessions_a {
-        assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
-    }
+    // Both of A's sessions send over this one publication, so gating it
+    // cuts both.
+    assert_eq!(ingress.sessions(pa).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
     // The gate holds: further delivery rounds bring no stale reopen.
     for _ in 0..50 {
         let _ = driver.do_work().unwrap();
