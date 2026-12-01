@@ -271,6 +271,9 @@ pub struct Agent {
     /// The last replicated guard decision imported per guard, rebuilt
     /// from the journal at start (karyos#703).
     guard_imports: crate::guard_import::GuardImports,
+    /// Whether replicated decisions must come signed, and the keys
+    /// (karyos#649).
+    guard_verification: crate::guard_import::Verification,
 }
 
 impl Agent {
@@ -389,6 +392,7 @@ impl Agent {
             clusters: crate::cluster_admin::Clusters::default(),
             approvals,
             guard_imports,
+            guard_verification: crate::guard_import::Verification::default(),
         }
     }
 
@@ -1710,21 +1714,71 @@ impl Agent {
         }
     }
 
+    /// Requires every replicated decision to come with its authority's
+    /// signed GUARD STATE once `gate` has passed, verified under the keys
+    /// `authorities` give each Cluster (karyos#649; see
+    /// [`crate::guard_import`]). Replaces any earlier setting.
+    pub fn require_verified_guard_decisions(
+        &mut self,
+        gate: karyos_protocol::network::authenticated::verify::ProfileGate,
+        authorities: Vec<crate::guard_import::GuardAuthority>,
+    ) {
+        self.guard_verification = crate::guard_import::Verification::new(gate, authorities);
+    }
+
     /// Imports a Cluster's replicated guard decision into the operations
-    /// journal by its operation id (karyos#703; [`crate::guard_import`]
-    /// states the contract): durably, the requester and the relay apart;
-    /// a stale or inconsistent decision is refused and recorded as
-    /// refused, and the last import again records nothing.
+    /// journal by its operation id (karyos#703; see [`crate::guard_import`]).
+    /// Once verified decisions are required, an unsigned one is refused
+    /// `unverified` and recorded as refused.
     pub fn import_guard_decision(
         &mut self,
         decision: &crate::guard_import::GuardDecision<'_>,
+    ) -> crate::guard_import::ImportAnswer {
+        let refusal = self
+            .guard_verification
+            .required()
+            .then_some(crate::guard_import::ImportRefusal::Unverified);
+        self.import_decision(decision, refusal, Vec::new(), false)
+    }
+
+    /// Imports a decision with `datagram`, its authority's signed GUARD
+    /// STATE (karyos#649): verified under its Cluster's keys before it is
+    /// believed, refused `forged` and recorded as refused when it does not
+    /// verify for the decision's guard and epoch, and imported with the
+    /// datagram as its evidence when it does. Before the authenticated
+    /// profile gate passes it is answered `GateClosed` and records nothing.
+    pub fn import_verified_guard_decision(
+        &mut self,
+        decision: &crate::guard_import::GuardDecision<'_>,
+        datagram: &[u8],
+    ) -> crate::guard_import::ImportAnswer {
+        if !self.guard_verification.required() {
+            return crate::guard_import::ImportAnswer::GateClosed;
+        }
+        let refusal = (!self.guard_verification.verifies(decision, datagram))
+            .then_some(crate::guard_import::ImportRefusal::Forged);
+        self.import_decision(decision, refusal, datagram.to_vec(), true)
+    }
+
+    /// Imports `decision`, or records it refused for `refusal`, with
+    /// `evidence`; `verified` when an authority signed its guard and epoch.
+    fn import_decision(
+        &mut self,
+        decision: &crate::guard_import::GuardDecision<'_>,
+        refusal: Option<crate::guard_import::ImportRefusal>,
+        evidence: Vec<u8>,
+        verified: bool,
     ) -> crate::guard_import::ImportAnswer {
         use crate::guard_import::{Check, ImportAnswer};
 
         let Some(journal) = self.journal.as_mut() else {
             return ImportAnswer::JournalUnavailable;
         };
-        let check = self.guard_imports.check(decision);
+        let check = match refusal {
+            Some(refusal) => Check::Refuse(refusal),
+            None if verified => self.guard_imports.check_verified(decision),
+            None => self.guard_imports.check(decision),
+        };
         let kind = match check {
             Check::Duplicate => return ImportAnswer::Duplicate,
             Check::Import => crate::journal::Kind::GuardDecisionImported,
@@ -1732,6 +1786,7 @@ impl Agent {
         };
         let now = host_monotonic_ns();
         let mut record = decision.record(kind, now);
+        record.evidence = evidence;
         if let Check::Refuse(refusal) = check {
             record.code = refusal.code();
         }
