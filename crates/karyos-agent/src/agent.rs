@@ -268,6 +268,9 @@ pub struct Agent {
     /// The operations in the two-person flow, rebuilt from the journal at
     /// start (karyos#739).
     approvals: crate::approval::Approvals,
+    /// The last replicated guard decision imported per guard, rebuilt
+    /// from the journal at start (karyos#703).
+    guard_imports: crate::guard_import::GuardImports,
 }
 
 impl Agent {
@@ -342,6 +345,7 @@ impl Agent {
         // without its dispatch record (karyos#739): their ends are
         // journalled now.
         let (approvals, ended) = crate::approval::Approvals::rebuild(&operations, (start, &boot));
+        let guard_imports = crate::guard_import::GuardImports::rebuild(&operations);
         if let Some(journal) = journal.as_mut() {
             for record in &ended {
                 let _ = journal.append_durable(record, record.time);
@@ -384,6 +388,7 @@ impl Agent {
             boot,
             clusters: crate::cluster_admin::Clusters::default(),
             approvals,
+            guard_imports,
         }
     }
 
@@ -1702,6 +1707,51 @@ impl Agent {
                 durable: append.waits(),
             },
             Err(_) => ProductAnswer::JournalUnavailable,
+        }
+    }
+
+    /// Imports a Cluster's replicated guard decision into the operations
+    /// journal by its operation id (karyos#703; [`crate::guard_import`]
+    /// states the contract): durably, the requester and the relay apart;
+    /// a stale or inconsistent decision is refused and recorded as
+    /// refused, and the last import again records nothing.
+    pub fn import_guard_decision(
+        &mut self,
+        decision: &crate::guard_import::GuardDecision<'_>,
+    ) -> crate::guard_import::ImportAnswer {
+        use crate::guard_import::{Check, ImportAnswer};
+
+        let Some(journal) = self.journal.as_mut() else {
+            return ImportAnswer::JournalUnavailable;
+        };
+        let check = self.guard_imports.check(decision);
+        let kind = match check {
+            Check::Duplicate => return ImportAnswer::Duplicate,
+            Check::Import => crate::journal::Kind::GuardDecisionImported,
+            Check::Refuse(_) => crate::journal::Kind::GuardDecisionRefused,
+        };
+        let now = host_monotonic_ns();
+        let mut record = decision.record(kind, now);
+        if let Check::Refuse(refusal) = check {
+            record.code = refusal.code();
+        }
+        let Ok(position) = journal.append_durable(&record, now) else {
+            return ImportAnswer::JournalUnavailable;
+        };
+        let recording = journal.recording();
+        match check {
+            Check::Refuse(refusal) => ImportAnswer::Refused {
+                refusal,
+                recording,
+                position,
+            },
+            _ => {
+                self.guard_imports.imported(decision);
+                ImportAnswer::Imported {
+                    recording,
+                    position,
+                }
+            }
         }
     }
 

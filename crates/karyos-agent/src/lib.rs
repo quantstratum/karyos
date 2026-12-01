@@ -76,6 +76,11 @@ pub mod cli;
 pub mod cluster_admin;
 pub mod cluster_view;
 pub mod exporter;
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the agent that imports is Linux only")
+)]
+pub mod guard_import;
 pub mod journal;
 pub mod json;
 #[cfg_attr(
