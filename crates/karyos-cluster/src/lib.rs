@@ -31,6 +31,7 @@ pub mod driver;
 mod file;
 pub mod guards;
 pub mod hard_state;
+pub mod ingress;
 pub mod log;
 pub mod mark;
 pub mod membership;
