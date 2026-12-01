@@ -308,6 +308,9 @@ pub(crate) struct Guards {
     /// sequences were exhausted.
     ring_overwritten: u64,
     ring_dropped: u64,
+    /// The managed guards' route is disabled (karyos#683, design §4): a
+    /// managed guard added later starts disabled too.
+    managed_disabled: bool,
 }
 
 impl Guards {
@@ -332,6 +335,7 @@ impl Guards {
             ring,
             ring_overwritten: 0,
             ring_dropped: 0,
+            managed_disabled: false,
         }
     }
 
@@ -471,7 +475,11 @@ impl Guards {
             .iter_mut()
             .find(|entry| entry.id == handle.guard)
         {
-            entry.managed = Some(crate::managed::ManagedGuard::new());
+            let mut managed = crate::managed::ManagedGuard::new();
+            if self.managed_disabled {
+                managed.disable();
+            }
+            entry.managed = Some(managed);
         }
         Ok(handle)
     }
@@ -632,20 +640,85 @@ impl Guards {
         closed
     }
 
-    /// Reads every managed guard's late exposures at host time `now`
-    /// (design §4), counting them toward `limit` within `window`:
-    /// `true` when any guard has a new one, for the driver to latch every
-    /// managed guard.
-    pub(crate) fn take_breaches(&mut self, now: u64, limit: (u32, u64)) -> bool {
-        let mut any = false;
-        for managed in self
-            .entries
+    /// Records every managed guard's late exposures at host time `now`
+    /// (design §4), in a pass that overran `θ` when `overran`: `new` when
+    /// any guard has a new one, for the driver to latch every managed
+    /// guard. When one guard's record disables the route, every managed
+    /// guard is disabled: the driver treats them as one route, as it
+    /// latches them.
+    pub(crate) fn record_breaches(
+        &mut self,
+        now: u64,
+        rules: crate::managed::BreachRules,
+        overran: bool,
+    ) -> crate::managed::Recorded {
+        let mut all = crate::managed::Recorded::default();
+        for managed in self.managed_mut() {
+            let recorded = managed.record_breaches(now, rules, overran);
+            all.new |= recorded.new;
+            all.disable |= recorded.disable;
+        }
+        if all.disable {
+            self.disable_managed();
+        }
+        all
+    }
+
+    /// Disables every managed guard (design §4, fail closed), and every one
+    /// added later: only an operator's reconfiguration, a new driver
+    /// configuration, clears it.
+    pub(crate) fn disable_managed(&mut self) {
+        self.managed_disabled = true;
+        for managed in self.managed_mut() {
+            managed.disable();
+        }
+    }
+
+    /// Every managed guard's state.
+    pub(crate) fn managed_mut(
+        &mut self,
+    ) -> impl Iterator<Item = &mut crate::managed::ManagedGuard> {
+        self.entries
             .iter_mut()
             .filter_map(|entry| entry.managed.as_mut())
-        {
-            any |= managed.take_breaches(now, limit);
+    }
+
+    /// Every managed guard, with its handle and name.
+    pub(crate) fn managed_entries(
+        &mut self,
+    ) -> impl Iterator<Item = (GuardHandle, &str, &mut crate::managed::ManagedGuard)> {
+        let driver = self.driver;
+        self.entries.iter_mut().filter_map(move |entry| {
+            let handle = GuardHandle {
+                driver,
+                guard: entry.id,
+            };
+            entry
+                .managed
+                .as_mut()
+                .map(|managed| (handle, entry.name.as_str(), managed))
+        })
+    }
+
+    /// A managed guard's state; `None` for a guard that is not managed.
+    pub(crate) fn managed_ref(&self, handle: GuardHandle) -> Option<&crate::managed::ManagedGuard> {
+        self.check(handle).ok()?.managed.as_ref()
+    }
+
+    /// A managed guard's state, to change; `None` for a guard that is not
+    /// managed.
+    pub(crate) fn managed_of(
+        &mut self,
+        handle: GuardHandle,
+    ) -> Option<&mut crate::managed::ManagedGuard> {
+        if handle.driver != self.driver {
+            return None;
         }
-        any
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)?
+            .managed
+            .as_mut()
     }
 
     /// A managed guard's late exposures, oldest first, the count its

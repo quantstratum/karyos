@@ -1386,6 +1386,32 @@ impl RemoteClient {
             .guard_reopen(guard, expected, operation, operator, reason)
     }
 
+    /// Sends a managed guard's command or read (karyos#683), as
+    /// [`ClientConductor::managed_guard`]; it completes as
+    /// [`Outcome::ManagedState`](crate::Outcome::ManagedState).
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConductor::managed_guard`].
+    pub fn managed_guard(
+        &mut self,
+        guard: u64,
+        id: karyos_protocol::cnc::ManagedId,
+        request: karyos_protocol::cnc::ManagedRequest,
+    ) -> Result<u64, ConductorError> {
+        self.conductor_mut()?.managed_guard(guard, id, request)
+    }
+
+    /// Attaches as the managed guards' agent (karyos#683), as
+    /// [`ClientConductor::managed_attach`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ClientConductor::managed_attach`].
+    pub fn managed_attach(&mut self) -> Result<u64, ConductorError> {
+        self.conductor_mut()?.managed_attach()
+    }
+
     /// Changes the rate policy of the guarded stream `stream` from version
     /// `expected`, as [`ClientConductor::rate_change`]; it completes as
     /// [`Outcome::RateState`](crate::Outcome::RateState).

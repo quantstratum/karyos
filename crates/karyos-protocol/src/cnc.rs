@@ -51,7 +51,7 @@
 //! | `0x89` | `GuardState` | client | sequence | guard | guard word (`karyos_sys::guard`) |
 //! | `0x8A` | `NetworkSubscriptionReady` | client | sequence | registration | bound family, port and scope (see below) |
 //! | `0x8B` | `RateState` | client | sequence | stream and session as `AddPublication` | the policy version after the change |
-//! | `0x8D` | `ManagedConfig` | client | sequence | the driver's handoff bound `σ`, host nanoseconds | |
+//! | `0x8D` | `ManagedConfig` | client | sequence | the driver's handoff bound `σ`, host nanoseconds | its cutoff slack `θ`, host nanoseconds |
 //! | `0x8C` | `ManagedState` | client | sequence | outcome, flags and loss count (see below) | the guard's epoch, then its generation, cutoff and recovery token |
 //!
 //! `NetworkSubscriptionReady` is exactly six words: client, sequence,
@@ -146,9 +146,9 @@
 //! `ManagedAttach` (one word, the sequence) latches every managed guard,
 //! closing every open one, and raises each generation, so a command a
 //! previous agent left in flight is refused; it answers `ManagedConfig`
-//! with the driver's handoff bound `σ`, which the agent's cutoff margin
-//! must use (design §§2, 4): an agent whose own `σ` differs refuses to
-//! start.
+//! with the driver's handoff bound `σ` and cutoff slack `θ`, which the
+//! agent's cutoff margin must use (design §§2, 4): an agent whose own `σ`
+//! differs refuses to start.
 //!
 //! `RateChange` and `RateState` (R-CORE-21, karyos#740; admission
 //! [`VERSION`](crate::admission::VERSION) 4; `quantstratum-docs:
@@ -1946,12 +1946,15 @@ pub enum Response {
         version: u64,
     },
     /// The driver's managed guard configuration, answering `ManagedAttach`
-    /// (karyos#683): its handoff bound `σ`, host nanoseconds.
+    /// (karyos#683): its handoff bound `σ` and its cutoff slack `θ`,
+    /// host nanoseconds, which the agent's cutoff margin pays for.
     ManagedConfig {
         /// The request.
         request: RequestId,
         /// `σ`.
         handoff_bound: u64,
+        /// `θ` (`guard_cutoff_slack`).
+        cutoff_slack: u64,
     },
     /// A managed guard after a `ManagedGuard` (karyos#683): the request's
     /// sequence names the command.
@@ -3276,7 +3279,16 @@ impl Response {
             Self::ManagedConfig {
                 request,
                 handoff_bound,
-            } => write_words(&[request.client, request.sequence, handoff_bound], out),
+                cutoff_slack,
+            } => write_words(
+                &[
+                    request.client,
+                    request.sequence,
+                    handoff_bound,
+                    cutoff_slack,
+                ],
+                out,
+            ),
             Self::ManagedState {
                 request,
                 outcome,
@@ -3418,10 +3430,12 @@ impl Response {
                 })
             }
             MANAGED_CONFIG => {
-                let [client, sequence, handoff_bound] = read_words::<3>(type_id, bytes)?;
+                let [client, sequence, handoff_bound, cutoff_slack] =
+                    read_words::<4>(type_id, bytes)?;
                 Ok(Self::ManagedConfig {
                     request: RequestId { client, sequence },
                     handoff_bound,
+                    cutoff_slack,
                 })
             }
             MANAGED_STATE => {
@@ -7428,10 +7442,11 @@ mod managed_tests {
                 sequence: 10,
             },
             handoff_bound: 1_000_000,
+            cutoff_slack: 10_000_000,
         };
         let mut out = [0u8; MAX_RESPONSE_LENGTH];
         let length = config.encode(&mut out).unwrap();
-        assert_eq!(length, 24);
+        assert_eq!(length, 32);
         assert_eq!(Response::decode(MANAGED_CONFIG, &out[..length]), Ok(config));
     }
 

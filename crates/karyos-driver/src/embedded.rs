@@ -329,9 +329,17 @@ pub struct DriverConfig {
     /// which a managed guard is disabled: its reopens are refused until the
     /// driver is reconfigured (restarted). At least 1.
     pub managed_breach_limit: u32,
-    /// The window of [`DriverConfig::managed_breach_limit`], host
-    /// nanoseconds. Nonzero.
+    /// The window `W` of [`DriverConfig::managed_breach_limit`], host
+    /// nanoseconds: longer than [`DriverConfig::guard_cutoff_slack`].
     pub managed_breach_window: u64,
+    /// `θ` (karyos#683; replicated-guards-delivery.md §§2 to 4): how late
+    /// the driver's duty may latch a managed guard after its cutoff, host
+    /// nanoseconds. A duty pass that comes later than this after the
+    /// previous one is a `cutoff_overrun`; a late exposure recorded more
+    /// than this after its `t1`, or by an overrunning pass, disables the
+    /// managed guards; a breach is retained `W + θ` from its `t1`. The
+    /// agent's cutoff margin pays for it. Nonzero.
+    pub guard_cutoff_slack: u64,
     /// How long, in the driver clock's unit, the host has to declare its
     /// startup complete ([`EmbeddedDriver::startup_complete`]) before the
     /// driver's readiness is failed with
@@ -423,7 +431,8 @@ impl DriverConfig {
             && self.guard_ack_timeout > 0
             && self.managed_handoff_bound > 0
             && self.managed_breach_limit > 0
-            && self.managed_breach_window > 0
+            && self.guard_cutoff_slack > 0
+            && self.managed_breach_window > self.guard_cutoff_slack
             && self.network.is_none_or(|network| {
                 crate::net::client::valid_network(&network, self.max_clients)
             });
@@ -499,6 +508,7 @@ impl Default for DriverConfig {
             managed_handoff_bound: 1_000_000,
             managed_breach_limit: 3,
             managed_breach_window: 60_000_000_000,
+            guard_cutoff_slack: 10_000_000,
             startup_timeout: 30_000_000_000,
             max_stream_bytes: None,
             network: None,
@@ -1313,6 +1323,16 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     /// The host time the managed guards last read, for the clock fault
     /// check: a reading below it latches every managed guard (karyos#683).
     pub(crate) host_seen: u64,
+    /// The managed guards' durable state (karyos#683, design §§4, 7):
+    /// breaches, the disabled flag and outstanding closes.
+    pub(crate) managed_store: Option<Box<dyn crate::managed_store::ManagedStore + Send>>,
+    /// This host's boot id, which retained breaches are read on; 0 when
+    /// unknown, which never compares.
+    pub(crate) boot: u128,
+    /// The host time of the last managed duty pass, for `cutoff_overrun`.
+    pub(crate) last_duty: Option<u64>,
+    /// The duty passes that overran `θ` (design §3).
+    pub(crate) overruns: crate::managed::Overruns,
     /// The next export id: one checked namespace, never reused, for the
     /// exports of remote clients and the occupant ids of every subscriber
     /// cell this driver registers (quantstratum-docs:
@@ -1832,6 +1852,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             guard_cells: crate::guards::GuardCells::default(),
             host_clock: karyos_sys::host_clock::host_monotonic_ns,
             host_seen: 0,
+            managed_store: None,
+            boot: crate::managed_store::boot_id(),
+            last_duty: None,
+            overruns: crate::managed::Overruns::default(),
             guard_ack_cells: crate::guard_ack::GuardAckCells::default(),
             spin_word,
             spin_taken: false,
@@ -2373,7 +2397,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     ///
     /// As [`EmbeddedDriver::add_guard`].
     pub fn add_managed_guard(&mut self, name: &str) -> Result<GuardHandle, DriverError> {
-        self.guards.add_managed(name)
+        let guard = self.guards.add_managed(name)?;
+        self.restore_managed(guard);
+        self.store_managed();
+        Ok(guard)
     }
 
     /// Serves a managed command, or a read, on `guard` for the in-process
@@ -2399,8 +2426,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         let now = self.host_now();
         let answer = self.guards.managed(guard, (0, id), request, (time, now))?;
         if answer.closed {
-            self.seal_guarded_reporting(guard);
+            self.managed_closed(guard);
         }
+        self.store_managed();
         Ok((answer.outcome, answer.view))
     }
 
@@ -2411,8 +2439,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         let time = self.clock.now();
         let now = self.host_now();
         for guard in self.guards.latch_managed(true, (time, now)) {
-            self.seal_guarded_reporting(guard);
+            self.managed_closed(guard);
         }
+        self.store_managed();
     }
 
     /// The host time, for the managed guards (karyos#683). A reading below
@@ -2424,8 +2453,14 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         if now < self.host_seen {
             let time = self.clock.now();
             for guard in self.guards.latch_managed(true, (time, now)) {
-                self.seal_guarded_reporting(guard);
+                self.managed_closed(guard);
             }
+            // A breach read before the fault cannot be compared with this
+            // clock: placed at it (design §4).
+            for managed in self.guards.managed_mut() {
+                managed.rebase_history(now);
+            }
+            self.last_duty = None;
         }
         self.host_seen = now;
         now
@@ -2439,17 +2474,172 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         }
         let time = self.clock.now();
         let now = self.host_now();
+        // A pass later than θ after the previous one overran (design §3):
+        // counted, with by how much.
+        let slack = self.config.guard_cutoff_slack;
+        let overran = self.last_duty.is_some_and(|last| {
+            let gap = now.saturating_sub(last);
+            gap > slack && {
+                self.overruns.note(gap.saturating_sub(slack));
+                true
+            }
+        });
+        self.last_duty = Some(now);
         // A late exposure on any managed guard's route latches every
         // managed guard (design §4: every guard on that route; the driver
-        // latches the superset).
-        let limit = (
-            self.config.managed_breach_limit,
-            self.config.managed_breach_window,
-        );
-        let all = self.guards.take_breaches(now, limit);
-        for guard in self.guards.latch_managed(all, (time, now)) {
-            self.seal_guarded_reporting(guard);
+        // latches the superset). The breaches noted are recorded first,
+        // then those past retention dropped.
+        let rules = crate::managed::BreachRules {
+            limit: self.config.managed_breach_limit,
+            window: self.config.managed_breach_window,
+            slack,
+        };
+        let recorded = self.guards.record_breaches(now, rules, overran);
+        for guard in self.guards.latch_managed(recorded.new, (time, now)) {
+            self.managed_closed(guard);
         }
+        self.resolve_outstanding();
+        self.store_managed();
+    }
+
+    /// A managed guard's word closed (karyos#683): its streams are sealed,
+    /// and its outstanding close records every sender registered before
+    /// it, pending until each acknowledges it (design §7).
+    pub(crate) fn managed_closed(&mut self, guard: GuardHandle) {
+        self.seal_guarded_reporting(guard);
+        let Ok(state) = self.guards.state(guard) else {
+            return;
+        };
+        let epoch = state.epoch;
+        let time = self.guards.closed_since(guard, epoch).ok().flatten();
+        let time = time.unwrap_or_else(|| self.clock.now());
+        let senders = self.guard_senders.registered_before(guard, epoch);
+        if let Some(managed) = self.guards.managed_of(guard) {
+            managed.open_outstanding(epoch, time, &senders);
+        }
+    }
+
+    /// Resolves the outstanding closes whose senders acknowledged them,
+    /// applied with nothing in flight (design §7).
+    fn resolve_outstanding(&mut self) {
+        let senders = &self.guard_senders;
+        for (_, _, managed) in self.guards.managed_entries() {
+            managed.resolve_outstanding(|sender, epoch| senders.effective(sender, epoch));
+        }
+    }
+
+    /// Stores the managed guards' durable state that changed (design §§4,
+    /// 7). A store that fails disables every managed guard (fail closed):
+    /// what is not durable cannot be counted after a restart.
+    pub(crate) fn store_managed(&mut self) {
+        let Some(store) = self.managed_store.as_mut() else {
+            return;
+        };
+        let boot = self.boot;
+        let mut failed = false;
+        for (_, name, managed) in self.guards.managed_entries() {
+            let (durable, dirty) = managed.durable(boot);
+            if !dirty {
+                continue;
+            }
+            if store.store(name, &durable).is_ok() {
+                managed.stored();
+            } else {
+                failed = true;
+            }
+        }
+        if failed {
+            // Fail closed: disabled, and latched, so no open word keeps
+            // exposing with state that is not durable. The disabled flag
+            // is stored at the next pass, when it can be.
+            self.guards.disable_managed();
+            let time = self.clock.now();
+            let now = (self.host_clock)();
+            for guard in self.guards.latch_managed(true, (time, now)) {
+                self.managed_closed(guard);
+            }
+        }
+    }
+
+    /// Sets the managed guards' durable store (karyos#683, design §§4, 7)
+    /// and restores, before anything else, what an earlier run of the
+    /// driver stored for each managed guard already added; a guard added
+    /// later is restored when it is added. A state that cannot be read
+    /// disables every managed guard (fail closed). Breaches read on another
+    /// boot are placed at the current host time; pending senders are
+    /// reported unresolved.
+    pub fn set_managed_store(&mut self, store: Box<dyn crate::managed_store::ManagedStore + Send>) {
+        self.managed_store = Some(store);
+        let handles: Vec<GuardHandle> = self
+            .guards
+            .managed_entries()
+            .map(|(handle, _, _)| handle)
+            .collect();
+        for handle in handles {
+            self.restore_managed(handle);
+        }
+        self.store_managed();
+    }
+
+    /// Restores one managed guard's durable state, if a store is set.
+    fn restore_managed(&mut self, guard: GuardHandle) {
+        let now = self.host_now();
+        let boot = self.boot;
+        let Some(store) = self.managed_store.as_ref() else {
+            return;
+        };
+        let Some((_, name, _)) = self
+            .guards
+            .managed_entries()
+            .find(|(handle, _, _)| *handle == guard)
+        else {
+            return;
+        };
+        match store.load(name) {
+            Ok(Some(durable)) => {
+                if let Some(managed) = self.guards.managed_of(guard) {
+                    managed.restore(&durable, boot, now);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                self.guards.disable_managed();
+                let time = self.clock.now();
+                for guard in self.guards.latch_managed(true, (time, now)) {
+                    self.managed_closed(guard);
+                }
+            }
+        }
+    }
+
+    /// The managed duty passes that overran `θ` (karyos#683, design §3,
+    /// `cutoff_overrun`): how many, and by how much the last and the
+    /// largest did, host nanoseconds.
+    #[must_use]
+    pub const fn managed_overruns(&self) -> crate::managed::Overruns {
+        self.overruns
+    }
+
+    /// A managed guard's loss report (karyos#683, design §7): its token,
+    /// latch, outstanding close with each pending sender's interval at the
+    /// current driver clock, late exposures and resolution.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::UnknownGuard`] and [`DriverError::NotManaged`].
+    pub fn managed_loss_report(
+        &mut self,
+        guard: GuardHandle,
+    ) -> Result<crate::managed::LossReport, DriverError> {
+        self.guards.check_known(guard)?;
+        let now = self.clock.now();
+        let overruns = self.overruns;
+        let words = self.guards.state(guard)?;
+        let managed = self
+            .guards
+            .managed_ref(guard)
+            .ok_or(DriverError::NotManaged)?;
+        Ok(managed.report(words.epoch, now, overruns))
     }
 
     /// A managed guard's late exposures (karyos#683, design §4): those read

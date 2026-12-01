@@ -180,8 +180,9 @@ impl FollowerConfig {
 
 /// A command for one managed guard (design §1). Each names the word and
 /// latch generation it was decided on; the driver refuses a mismatch.
+/// Exhaustive: the control path fixes the six kinds (karyos-protocol
+/// `ManagedGuard`), and the agent maps each one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum ManagedCommand {
     /// Closes the word at `word`.
     Close {

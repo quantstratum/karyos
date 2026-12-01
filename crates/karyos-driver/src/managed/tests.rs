@@ -392,3 +392,180 @@ fn a_corrupt_word_opens_nothing() {
             .is_some_and(|lease| !lease.admits(2, 0))
     );
 }
+
+const RULES: BreachRules = BreachRules {
+    limit: 3,
+    window: 100,
+    slack: 10,
+};
+
+/// Notes a breach with `t1` in the guard's cell.
+fn note(managed: &ManagedGuard, t1: u64) {
+    managed
+        .cell()
+        .report_breach(karyos_sys::guard_lease::Breach {
+            t0: t1.saturating_sub(1),
+            t1,
+            cutoff: u64::MAX,
+        });
+}
+
+/// karyos#683 (design §4, stage 2c): each breach is placed by its own
+/// `t1`, so breaches recorded in any order count with their neighbours in
+/// time, and `N` within one `W` disables; ones a window apart do not.
+#[test]
+fn breaches_are_counted_by_their_own_t1_in_a_sliding_window() {
+    let (_, mut managed) = fresh();
+    // The second is recorded after the first, its t1 earlier.
+    for (t1, now) in [(1_000, 1_005), (996, 1_006)] {
+        note(&managed, t1);
+        let recorded = managed.record_breaches(now, RULES, false);
+        assert_eq!(
+            recorded,
+            Recorded {
+                new: true,
+                disable: false
+            },
+            "{t1}"
+        );
+    }
+    assert_eq!(managed.window_count(RULES.window), 2);
+    // One a window after the earliest: still two in any window.
+    note(&managed, 1_096);
+    assert!(!managed.record_breaches(1_100, RULES, false).disable);
+    assert_eq!(managed.window_count(RULES.window), 2);
+    // A third within 100 of the other two: disabled.
+    note(&managed, 1_095);
+    assert!(managed.record_breaches(1_101, RULES, false).disable);
+    assert_eq!(managed.window_count(RULES.window), 3);
+    // No new breach: nothing new, the count still disables.
+    assert_eq!(
+        managed.record_breaches(1_096, RULES, false),
+        Recorded {
+            new: false,
+            disable: true
+        }
+    );
+}
+
+/// karyos#683 (design §4, fail closed): a breach recorded more than `θ`
+/// after its `t1`, or by a pass that overran `θ`, disables at once; one
+/// whose `t1` is unreadable or ahead of the driver's clock is placed at the
+/// driver's clock.
+#[test]
+fn a_late_record_or_an_overrunning_pass_disables_at_once() {
+    let (_, mut managed) = fresh();
+    note(&managed, 100);
+    assert_eq!(
+        managed.record_breaches(111, RULES, false),
+        Recorded {
+            new: true,
+            disable: true
+        },
+        "recorded 11 after t1, θ is 10"
+    );
+    let (_, mut managed) = fresh();
+    note(&managed, 100);
+    assert!(managed.record_breaches(105, RULES, true).disable);
+    let (_, mut managed) = fresh();
+    managed
+        .cell()
+        .report_breach(karyos_sys::guard_lease::Breach {
+            t0: u64::MAX,
+            t1: u64::MAX,
+            cutoff: 0,
+        });
+    assert!(!managed.record_breaches(500, RULES, false).disable);
+    note(&managed, 900);
+    assert!(!managed.record_breaches(600, RULES, false).disable);
+    assert_eq!(managed.history(), [500, 600]);
+}
+
+/// karyos#683 (design §4): a breach is retained `W + θ` from its `t1`,
+/// recorded before retention drops anything, and a clock fault places the
+/// retained ones at the clock read after it.
+#[test]
+fn a_breach_is_retained_window_plus_slack_from_its_t1() {
+    let (_, mut managed) = fresh();
+    note(&managed, 1_000);
+    let _ = managed.record_breaches(1_005, RULES, false);
+    let _ = managed.record_breaches(1_109, RULES, false);
+    assert_eq!(managed.history(), [1_000], "kept until 1_110");
+    let _ = managed.record_breaches(1_110, RULES, false);
+    assert!(managed.history().is_empty());
+    note(&managed, 2_000);
+    let _ = managed.record_breaches(2_005, RULES, false);
+    managed.rebase_history(50);
+    assert_eq!(managed.history(), [50]);
+}
+
+/// karyos#683 (design §7): a local close keeps its senders pending until
+/// each acknowledges it; a later close merges, keeping the earlier start;
+/// a deregistered sender stays pending; a recovery does not clear it; the
+/// loss report carries each interval and the resolution.
+#[test]
+fn an_outstanding_close_survives_recovery_and_deregistration() {
+    let (word, mut managed) = fresh();
+    managed.open_outstanding(3, 100, &[1, 2]);
+    managed.open_outstanding(5, 200, &[2, 3]);
+    let pending: Vec<_> = managed
+        .outstanding()
+        .iter()
+        .map(|pending| (pending.sender, pending.epoch, pending.since))
+        .collect();
+    assert_eq!(pending, [(1, 3, 100), (2, 5, 100), (3, 5, 200)]);
+    managed.deregistered(3);
+    let _ = recovered(&word, &mut managed, 9, 1_000);
+    // Sender 1 acknowledged; 2 did not; 3 is gone and stays pending.
+    managed.resolve_outstanding(|sender, _| sender != 2);
+    let report = managed.report(2, 250, Overruns::default());
+    let left: Vec<_> = report
+        .pending
+        .iter()
+        .map(|pending| {
+            (
+                pending.pending.sender,
+                pending.pending.deregistered,
+                pending.interval,
+            )
+        })
+        .collect();
+    assert_eq!(left, [(2, false, 150), (3, true, 50)]);
+    assert_eq!(
+        report.resolution,
+        Some(Resolution {
+            token: 9,
+            recovery_fence: 1,
+            reopen_fence: 2,
+        })
+    );
+    assert_eq!(report.token, Some(9));
+}
+
+/// #1322 review: two breaches noted between two records leave the first
+/// one's `t1` unknown, so the route is disabled at once (fail closed).
+#[test]
+fn two_breaches_read_together_disable_at_once() {
+    let (_, mut managed) = fresh();
+    note(&managed, 1_000);
+    note(&managed, 1_001);
+    assert_eq!(
+        managed.record_breaches(1_005, RULES, false),
+        Recorded {
+            new: true,
+            disable: true
+        }
+    );
+}
+
+/// #1322 review: pending senders past [`PENDING_KEPT`] are counted and
+/// reported, never silently lost.
+#[test]
+fn pending_senders_past_the_bound_are_counted() {
+    let (_, mut managed) = fresh();
+    let senders: Vec<u64> = (1..=u64::try_from(PENDING_KEPT).unwrap() + 2).collect();
+    managed.open_outstanding(3, 0, &senders);
+    assert_eq!(managed.outstanding().len(), PENDING_KEPT);
+    assert_eq!(managed.pending_dropped(), 2);
+    assert_eq!(managed.report(3, 0, Overruns::default()).pending_dropped, 2);
+}
