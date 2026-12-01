@@ -104,7 +104,8 @@ use crate::membership::{Membership, MembershipConfig, PublicationRoles, Roles, S
 use crate::repair::admission::Requester;
 use crate::repair::draw::{OsDelayDraw, Refill};
 use crate::repair::loss::{
-    Hole, ImageLoss, LossConfig, MulticastConfig, Observation, ReplyOutcome as NakOutcome,
+    Hole, ImageLoss, LossConfig, MAX_EXTRA_HOLES, MulticastConfig, Observation,
+    ReplyOutcome as NakOutcome,
 };
 use crate::rtt::{Probe, ReplyOutcome, RttConfig, RttProbes, RttReplies};
 use crate::sessions::OsNonces;
@@ -438,6 +439,13 @@ pub struct ReceiverCounters {
     pub naks: u64,
     /// NAKs not handed over: the control ring was full (each stays due).
     pub ring_full_nak: u64,
+    /// NAKs handed over for holes after a lane's earliest one
+    /// (karyos#650), with no report: one RTT later each is due again if
+    /// its hole persists.
+    pub extra_naks: u64,
+    /// NAKs for later holes not handed over: the control ring was full;
+    /// each stays due and the round's other later NAKs wait for the next.
+    pub ring_full_extra_nak: u64,
     /// NAK copies handed over on a later path of an image (RP-7).
     pub nak_copies: u64,
     /// NAK copies skipped: the control ring was full; never deferred.
@@ -1166,6 +1174,8 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     multicast: MulticastConfig,
     /// A unicast image's retry slack (owner item 9).
     unicast_retry_slack: u64,
+    /// `extra_nak_holes` and `extra_nak_bytes` (karyos#650).
+    extra_naks: (usize, u32),
     /// The multicast NAK delays, drawn from a pool restocked on the timer
     /// step (RC-2).
     delays: OsDelayDraw,
@@ -1568,6 +1578,65 @@ fn uncertain_candidate<T: StreamTerms>(image: &mut Installed<T>, at: usize, nak:
     }
 }
 
+/// Posts the NAKs due for the holes after `lane`'s earliest one
+/// (karyos#650) to the founding path's source, sealed as the earliest
+/// one's, with no report: [`ImageLoss::extra_due`] retries them one RTT
+/// later while their holes persist. Returns `false` once the control ring
+/// is full, so the caller stops for this round. Nothing allocates: the
+/// scan and the NAKs live in fixed arrays on the stack.
+fn post_extra_naks<T: StreamTerms>(
+    image: &mut Installed<T>,
+    to_sender: &mut RingSender<ControlItem>,
+    counters: &mut ReceiverCounters,
+    lane: Lane,
+    now: u64,
+) -> bool {
+    let mut holes = [(0u64, 0u32); MAX_EXTRA_HOLES];
+    let found = match image.owner.first_hole(lane) {
+        Ok(Some((start, length))) => {
+            let after = start.saturating_add(u64::from(length));
+            match image.owner.holes_from(lane, after, &mut holes) {
+                Ok(found) => found,
+                Err(_) => {
+                    tally(counters, |c| &mut c.hole_query_errors);
+                    0
+                }
+            }
+        }
+        Ok(None) => 0,
+        Err(_) => {
+            tally(counters, |c| &mut c.hole_query_errors);
+            0
+        }
+    };
+    let mut due = [None; MAX_EXTRA_HOLES];
+    let count = image
+        .loss
+        .extra_due(lane, holes.get(..found).unwrap_or(&[]), now, &mut due);
+    for nak in due.iter().take(count).flatten().copied() {
+        let item = ControlItem::Outgoing {
+            endpoint: image.key.endpoint,
+            destination: image.key.source,
+            control: Control::Nak(nak),
+            guard: None,
+            seal: image
+                .auth
+                .as_deref()
+                .map(ImageAuth::sealer)
+                .or_else(|| image.enc_seal.clone()),
+        };
+        if to_sender.try_post(item).is_err() {
+            tally(counters, |c| &mut c.ring_full_extra_nak);
+            return false;
+        }
+        tally(counters, |c| &mut c.extra_naks);
+        image
+            .loss
+            .extra_submitted(core::slice::from_ref(&nak), now, &image.rtt);
+    }
+    true
+}
+
 /// Posts a copy of `nak`, lane `at`'s NAK just handed over on the
 /// founding path, on every other bound path whose route is not faulted
 /// (RP-7). A copy the control ring cannot take is skipped and counted,
@@ -1780,6 +1849,10 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The founding path's subscription is gone while a later path keeps
     /// the image: control goes on the later paths only (#307 review P2-3).
     founding_gone: bool,
+    /// The lane whose later-hole NAKs go first next round: rotated, so
+    /// one lane cannot fill the control ring ahead of the others every
+    /// round (karyos#650).
+    extra_lane: usize,
     /// Its subscription's NAK control group: the endpoint joined to it and
     /// the group's address (RC-7, RC-15).
     control_group: Option<(EndpointId, SocketAddr)>,
@@ -2516,6 +2589,7 @@ pub(super) fn roles<T: StreamTerms>(
             rtt: config.rtt,
             multicast: config.multicast,
             unicast_retry_slack: config.unicast_retry_slack,
+            extra_naks: (config.extra_nak_holes, config.extra_nak_bytes),
             delays,
             clock: karyos_sys::host_clock::host_monotonic_ns,
             counters: ReceiverCounters::default(),
@@ -4111,6 +4185,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             LossConfig {
                 skew_window_ns: skew,
                 unicast_retry_slack_ns: self.unicast_retry_slack,
+                extra_holes: self.extra_naks.0,
+                extra_bytes: self.extra_naks.1,
                 ..LossConfig::default()
             },
             key.alias,
@@ -4284,6 +4360,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             anchored: [None; 4],
             uncertain_at: [None; 4],
             founding_gone: false,
+            extra_lane: 0,
             control_group,
             path_groups: vec![None; paths],
             receiver_id: named,
@@ -4772,6 +4849,23 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 Err(_) => {
                     tally(counters, |c| &mut c.ring_full_nak);
                     image.loss.not_submitted(&nak);
+                }
+            }
+        }
+        // Then the holes after each lane's earliest one (karyos#650), once
+        // every lane's earliest NAK had the ring first: scattered losses
+        // are NAKed in one round instead of one hole per round trip. The
+        // first lane rotates each round; a full ring ends the round.
+        if image.reliable && !image.founding_gone {
+            let first = image.extra_lane % lanes.max(1);
+            image.extra_lane = (first + 1) % lanes.max(1);
+            for step in 0..lanes {
+                let at = (first + step) % lanes;
+                let Some(lane) = u8::try_from(at).ok().and_then(|at| Lane::try_new(at).ok()) else {
+                    continue;
+                };
+                if !post_extra_naks(image, to_sender, counters, lane, now) {
+                    break;
                 }
             }
         }

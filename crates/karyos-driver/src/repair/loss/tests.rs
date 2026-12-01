@@ -1301,3 +1301,129 @@ fn a_unicast_retry_waits_its_slack_past_the_rtt() {
     assert_eq!(loss.due(lane(0), 1_599), None);
     assert_eq!(loss.due(lane(0), 1_600), Some(nak));
 }
+
+/// The NAKs [`ImageLoss::extra_due`] wrote, as `(start, length)`.
+fn extra(loss: &mut ImageLoss, holes: &[(u64, u32)], now: u64) -> Vec<Nak> {
+    let mut out = [None; MAX_EXTRA_HOLES];
+    let count = loss.extra_due(lane(0), holes, now, &mut out);
+    out[..count].iter().map(|nak| nak.unwrap()).collect()
+}
+
+fn ranges(naks: &[Nak]) -> Vec<(u64, u32)> {
+    naks.iter()
+        .map(|nak| (nak.range.start, nak.range.length))
+        .collect()
+}
+
+/// Scattered later holes are all NAKed in one round, in position order,
+/// with the earliest hole's alias, identity and receiver (karyos#650);
+/// none again before one RTT, each again after it while it persists.
+#[test]
+fn every_later_hole_is_naked_in_one_round_and_retried_after_an_rtt() {
+    let mut loss = image();
+    let rtt = FakeRtt::new(1_000);
+    let holes: Vec<(u64, u32)> = (1..=20).map(|i| (i * 128, 32)).collect();
+    let naks = extra(&mut loss, &holes, 0);
+    assert_eq!(ranges(&naks), holes, "all 20 at once, in order");
+    assert!(naks.iter().all(|nak| nak.alias == alias()
+        && nak.identity == identity()
+        && nak.receiver == receiver()
+        && nak.range.lane == lane(0)));
+    loss.extra_submitted(&naks, 10, &rtt);
+    assert_eq!(rtt.asked.get(), Some(1), "the image's path times them");
+    assert_eq!(loss.counters().extra_submitted, 20);
+    assert!(extra(&mut loss, &holes, 500).is_empty(), "inside the RTT");
+    // Half were repaired; the rest are due one RTT after submission.
+    let left: Vec<(u64, u32)> = holes.iter().copied().step_by(2).collect();
+    assert!(extra(&mut loss, &left, 1_009).is_empty());
+    let again = extra(&mut loss, &left, 1_010);
+    assert_eq!(ranges(&again), left);
+    loss.extra_submitted(&again, 1_010, &rtt);
+    assert_eq!(loss.counters().extra_retries, 10);
+    // The earliest decision is untouched: still no gap.
+    assert_eq!(loss.due(lane(0), 1_010), None);
+}
+
+/// A hole that shrank from its front is the same hole: it keeps its
+/// submission and is not NAKed again before its RTT.
+#[test]
+fn a_partly_repaired_later_hole_keeps_its_retry_time() {
+    let mut loss = image();
+    let rtt = FakeRtt::new(1_000);
+    let naks = extra(&mut loss, &[(256, 256)], 0);
+    loss.extra_submitted(&naks, 0, &rtt);
+    assert!(extra(&mut loss, &[(384, 128)], 600).is_empty());
+    assert_eq!(
+        ranges(&extra(&mut loss, &[(384, 128)], 1_000)),
+        [(384, 128)]
+    );
+    // A hole elsewhere is new: due at once.
+    assert_eq!(
+        ranges(&extra(&mut loss, &[(4_096, 32)], 1_001)),
+        [(4_096, 32)]
+    );
+}
+
+/// At most `extra_holes` later holes and `extra_bytes` per round; the
+/// rest wait for a later round. 0 turns the extra NAKs off.
+#[test]
+fn later_naks_respect_their_hole_and_byte_bounds() {
+    let config = LossConfig {
+        extra_holes: 4,
+        extra_bytes: 160,
+        ..LossConfig::default()
+    };
+    let mut loss = ImageLoss::new(config, alias(), identity(), receiver(), 2, 1).unwrap();
+    let holes: Vec<(u64, u32)> = (1..=10).map(|i| (i * 1_024, 64)).collect();
+    // Four tracked, 64 + 64 fit in 160 bytes, a third would not.
+    assert_eq!(ranges(&extra(&mut loss, &holes, 0)), holes[..2]);
+    // Unsubmitted ones stay due.
+    assert_eq!(ranges(&extra(&mut loss, &holes, 1)), holes[..2]);
+    let off = LossConfig {
+        extra_holes: 0,
+        ..LossConfig::default()
+    };
+    let mut loss = ImageLoss::new(off, alias(), identity(), receiver(), 2, 1).unwrap();
+    assert!(extra(&mut loss, &holes, 0).is_empty());
+    for bad in [
+        LossConfig {
+            extra_holes: MAX_EXTRA_HOLES + 1,
+            ..LossConfig::default()
+        },
+        LossConfig {
+            extra_bytes: 31,
+            ..LossConfig::default()
+        },
+    ] {
+        assert_eq!(
+            ImageLoss::new(bad, alias(), identity(), receiver(), 1, 0).err(),
+            Some(LossConfigError::ExtraHoles)
+        );
+    }
+}
+
+/// A multicast image NAKs its earliest hole alone: its cycles and
+/// suppression are per decision. So does a lane the image does not have.
+#[test]
+fn a_multicast_image_naks_no_later_hole() {
+    let mut loss = image().multicast(MulticastConfig::default()).unwrap();
+    assert!(extra(&mut loss, &[(1_024, 32)], 0).is_empty());
+    let mut loss = image();
+    let mut out = [None; MAX_EXTRA_HOLES];
+    assert_eq!(loss.extra_due(lane(3), &[(1_024, 32)], 0, &mut out), 0);
+}
+
+/// With two live paths a later hole waits the skew window from when it
+/// was first seen, as the earliest does (RP-4).
+#[test]
+fn a_later_hole_waits_the_skew_window_with_two_live_paths() {
+    let mut loss = image();
+    loss.set_live_paths(2);
+    let skew = LossConfig::default().skew_window_ns;
+    assert!(extra(&mut loss, &[(1_024, 32)], 100).is_empty());
+    assert!(extra(&mut loss, &[(1_024, 32)], 100 + skew - 1).is_empty());
+    assert_eq!(
+        ranges(&extra(&mut loss, &[(1_024, 32)], 100 + skew)),
+        [(1_024, 32)]
+    );
+}

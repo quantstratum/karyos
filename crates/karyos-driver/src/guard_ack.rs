@@ -509,5 +509,139 @@ impl GuardAckCells {
     }
 }
 
+/// One driver's part of a multi-driver effective-close acknowledgement
+/// (SPEC.md:561; karyos#689): the epoch it applied, the backend work it
+/// still has, and what is unknown about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverClose {
+    /// The driver.
+    pub driver: u64,
+    /// The close epoch every registered sender of this driver applied;
+    /// `None` while one is pending, when it registers no sender, or when
+    /// it did not answer.
+    pub applied_epoch: Option<u64>,
+    /// The backend work its applied senders still have in flight.
+    pub remaining_work: u64,
+    /// What is unknown about it.
+    pub unknown: DriverUnknown,
+}
+
+/// What a multi-driver acknowledgement cannot say about one driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverUnknown {
+    /// The driver did not answer: everything about it is unknown.
+    pub unanswered: bool,
+    /// Its answer was for an older close than the one acknowledged.
+    pub stale: bool,
+    /// Senders that have not applied the close, or could not be read.
+    pub pending_senders: usize,
+    /// Of those, the ones past `guard_ack_timeout`.
+    pub overdue_senders: usize,
+    /// It registers no sender, which says nothing about one.
+    pub no_senders: bool,
+    /// The receivers it could not reach; `None` when it did not answer.
+    pub unreachable: Option<Unreachable>,
+}
+
+impl DriverClose {
+    /// One driver's part from its answer `ack` for the close at `epoch`;
+    /// `None` when it did not answer.
+    #[must_use]
+    pub fn new(driver: u64, epoch: u64, ack: Option<&CloseAck>) -> Self {
+        let Some(ack) = ack else {
+            return Self {
+                driver,
+                applied_epoch: None,
+                remaining_work: 0,
+                unknown: DriverUnknown {
+                    unanswered: true,
+                    stale: false,
+                    pending_senders: 0,
+                    overdue_senders: 0,
+                    no_senders: false,
+                    unreachable: None,
+                },
+            };
+        };
+        let mut remaining_work = 0_u64;
+        let mut pending_senders = 0;
+        let mut overdue_senders = 0;
+        for (_, sender) in &ack.senders {
+            match sender {
+                SenderAck::Applied { in_flight, .. } => {
+                    remaining_work = remaining_work.saturating_add(*in_flight);
+                }
+                SenderAck::Pending { overdue } => {
+                    pending_senders += 1;
+                    overdue_senders += usize::from(*overdue);
+                }
+            }
+        }
+        let no_senders = ack.senders.is_empty();
+        Self {
+            driver,
+            applied_epoch: (pending_senders == 0 && !no_senders).then_some(ack.epoch),
+            remaining_work,
+            unknown: DriverUnknown {
+                unanswered: false,
+                stale: ack.epoch < epoch,
+                pending_senders,
+                overdue_senders,
+                no_senders,
+                unreachable: Some(ack.unreachable.clone()),
+            },
+        }
+    }
+
+    /// Whether the close at `epoch` is effective at this driver: it
+    /// answered for that close, every registered sender applied it, and
+    /// no backend work remains.
+    #[must_use]
+    pub fn effective(&self, epoch: u64) -> bool {
+        self.applied_epoch.is_some_and(|applied| applied >= epoch) && self.remaining_work == 0
+    }
+}
+
+/// The effective-close acknowledgement of a close across several drivers
+/// (SPEC.md:561; karyos#689): a close is complete only when every driver
+/// answers that it applied the epoch with no backend work left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterCloseAck {
+    /// The close epoch acknowledged.
+    pub epoch: u64,
+    /// Each driver's part, in the order given.
+    pub drivers: Vec<DriverClose>,
+}
+
+impl ClusterCloseAck {
+    /// The acknowledgement of the close at `epoch` from each driver's
+    /// answer, `None` for a driver that did not answer.
+    #[must_use]
+    pub fn new<'a>(
+        epoch: u64,
+        answers: impl IntoIterator<Item = (u64, Option<&'a CloseAck>)>,
+    ) -> Self {
+        Self {
+            epoch,
+            drivers: answers
+                .into_iter()
+                .map(|(driver, ack)| DriverClose::new(driver, epoch, ack))
+                .collect(),
+        }
+    }
+
+    /// Whether the close is effective at every driver; `None` with no
+    /// driver, which says nothing about one.
+    #[must_use]
+    pub fn effective(&self) -> Option<bool> {
+        (!self.drivers.is_empty()).then(|| self.drivers.iter().all(|d| d.effective(self.epoch)))
+    }
+
+    /// The drivers the close is not yet known to be effective at.
+    pub fn incomplete(&self) -> impl Iterator<Item = &DriverClose> {
+        self.drivers.iter().filter(|d| !d.effective(self.epoch))
+    }
+}
+
 #[cfg(test)]
 mod tests;
