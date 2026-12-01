@@ -152,7 +152,9 @@ pub(crate) struct PublicationEnc {
     /// keys and its own boot ids. Allocated for every receiver at
     /// construction.
     bound: Vec<Bound>,
-    retired: RetiredBoots,
+    /// Each receiver's retired boot ids (section 7), its own table: one
+    /// receiver's restarts never fill another's (karyos#649).
+    retired: Vec<(u64, RetiredBoots)>,
     /// The channel's rate counters and rejections by reason.
     pub(crate) channel: EncChannel,
     clock: fn() -> u64,
@@ -194,7 +196,7 @@ impl PublicationEnc {
             pairwise,
             setup: None,
             bound: Vec::with_capacity(pairwise_count),
-            retired: RetiredBoots::default(),
+            retired: Vec::with_capacity(pairwise_count),
             channel: EncChannel::default(),
             clock,
             bootstrap: None,
@@ -256,7 +258,7 @@ impl PublicationEnc {
         self.close();
         self.identity = identity;
         self.publication = publication_of(&identity);
-        self.retired = RetiredBoots::default();
+        self.retired.clear();
     }
 
     /// The publication's incarnation identity (tests).
@@ -288,7 +290,9 @@ impl PublicationEnc {
         // rotated or retired file's schedule survives (H8-05).
         crate::wire_enc::erase_slot(&mut self.bootstrap);
         if let Some(oldest) = self.keys.oldest_epoch() {
-            self.retired.expire(oldest);
+            for (_, retired) in &mut self.retired {
+                retired.expire(oldest);
+            }
         }
         if let Some(setup) = &mut self.setup {
             setup.apply_keys(keys);
@@ -412,7 +416,8 @@ impl PublicationEnc {
         {
             Some(old) => {
                 if old.receiver != staged.0.receiver {
-                    self.retired
+                    retired_for(&mut self.retired, receiver_id)
+                        .ok_or(EncRejection::RetiredBoot)?
                         .retire(&old.receiver, self.keys.current_epoch())?;
                 }
                 *old = staged.0;
@@ -491,7 +496,7 @@ impl PublicationEnc {
         if !opened.current_epoch {
             return Err(EncRejection::Epoch);
         }
-        if self.retired.contains(&receiver) {
+        if retired_contains(&self.retired, &receiver) {
             return Err(EncRejection::RetiredBoot);
         }
         let nonce = id128(challenge.nonce);
@@ -602,7 +607,9 @@ impl PublicationEnc {
                     .find(|held| held.is_none())
                     .ok_or(EncRejection::RetiredBoot)?;
                 *free = Some(bound.nonce);
-            } else if !self.retired.has_room() {
+            } else if !retired_for(&mut self.retired, receiver.receiver_id)
+                .is_some_and(|retired| retired.has_room())
+            {
                 return Err(EncRejection::RetiredBoot);
             }
         }
@@ -647,7 +654,7 @@ impl PublicationEnc {
     ) -> Result<(Control, Pending), EncRejection> {
         let now = (self.clock)();
         let party = party.ok_or(EncRejection::Party)?;
-        if self.retired.contains(&party) {
+        if retired_contains(&self.retired, &party) {
             return Err(EncRejection::RetiredBoot);
         }
         let alias = self.alias;
@@ -1182,6 +1189,12 @@ impl<T: StreamTerms> SenderRole<T> {
         match publication.open_staged(bytes, &mut out) {
             Ok((EncOpened::Receiver(control), _, pending)) => {
                 let pending = pending?;
+                // On a list it acts only from its receiver's own
+                // destination (karyos#649); refused, it is never committed.
+                if !self.control_from_its_destination(endpoint, alias, source, &control) {
+                    self.count(|c| &mut c.auth_rejected);
+                    return None;
+                }
                 Some((
                     control,
                     None,
@@ -1436,8 +1449,33 @@ impl<T: StreamTerms> SenderRole<T> {
     }
 }
 
+/// The retired boot table of `receiver_id`, made on first use (once per
+/// receiver the publication serves).
+pub(super) fn retired_for(
+    tables: &mut Vec<(u64, RetiredBoots)>,
+    receiver_id: u64,
+) -> Option<&mut RetiredBoots> {
+    if !tables.iter().any(|(id, _)| *id == receiver_id) {
+        tables.push((receiver_id, RetiredBoots::default()));
+    }
+    tables
+        .iter_mut()
+        .find(|(id, _)| *id == receiver_id)
+        .map(|(_, retired)| retired)
+}
+
+/// Whether `receiver`'s boot id is retired in its own table.
+pub(super) fn retired_contains(
+    tables: &[(u64, RetiredBoots)],
+    receiver: &ReceiverIdentity,
+) -> bool {
+    tables
+        .iter()
+        .any(|(id, retired)| *id == receiver.receiver_id && retired.contains(receiver))
+}
+
 /// The receiver block a receiver control names.
-fn control_receiver(control: &Control) -> Option<Receiver> {
+pub(super) fn control_receiver(control: &Control) -> Option<Receiver> {
     match control {
         Control::Status(status) => Some(status.receiver),
         Control::Nak(nak) => Some(nak.receiver),

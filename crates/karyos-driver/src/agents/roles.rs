@@ -9523,7 +9523,16 @@ impl<T: StreamTerms> SenderRole<T> {
             Some(Ok(publish_auth::Opened::RspSetup(control, establishing))) => {
                 Some((control, Some(establishing), None))
             }
-            Some(Ok(publish_auth::Opened::Receiver(control))) => Some((control, None, None)),
+            Some(Ok(publish_auth::Opened::Receiver(control))) => {
+                // Verified under its receiver's key, which the control names
+                // (`publish_auth`): on a list it acts only from that
+                // receiver's own destination (karyos#649).
+                if !self.control_from_its_destination(endpoint, alias, source, &control) {
+                    self.count(|c| &mut c.auth_rejected);
+                    return None;
+                }
+                Some((control, None, None))
+            }
             Some(Ok(publish_auth::Opened::AbortAck(ack))) => {
                 self.count(|c| &mut c.abort_acks);
                 #[cfg(test)]
@@ -9544,6 +9553,34 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.count(|c| &mut c.auth_rejected);
                 None
             }
+        }
+    }
+
+    /// Whether the verified receiver `control` of the publication `alias`
+    /// may act from `source`: on a protected list only from the
+    /// destination bound to the receiver the control names, the one whose
+    /// key verified it (karyos#649).
+    fn control_from_its_destination(
+        &self,
+        endpoint: EndpointId,
+        alias: Alias,
+        source: Option<SocketAddr>,
+        control: &Control,
+    ) -> bool {
+        let Some(outbound) = self
+            .publications
+            .iter()
+            .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+        else {
+            return false;
+        };
+        if !outbound.seals_per_destination() {
+            return true;
+        }
+        let receiver = publish_enc::control_receiver(control).map(|receiver| receiver.receiver_id);
+        match (source, receiver) {
+            (Some(source), Some(receiver_id)) => outbound.admits_control_from(source, receiver_id),
+            _ => false,
         }
     }
 
