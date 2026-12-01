@@ -60,10 +60,16 @@
 //! - **Gate closed.** Every verified import is answered
 //!   [`ImportAnswer::GateClosed`] and records nothing, and an unsigned
 //!   decision is imported as before (the unauthenticated profile).
-//! - **What is signed.** The STATE signs the authority, the guard and its
-//!   epoch. The operation id, the requester, the relay and the log index
-//!   come from the Cluster's log, unsigned; a decision's epoch and guard
-//!   cannot be claimed without the authority's signature.
+//! - **What is signed.** Only the guard and its epoch are authenticated:
+//!   the STATE signs the authority, the guard and the epoch. The operation
+//!   id, the requester, the relay, the log index and the reason are the
+//!   relaying party's claim until a signed GUARD message carries them
+//!   (karyos#649).
+//! - **One import per signed epoch.** So that a genuine STATE cannot be
+//!   imported again under another operation id, requester or index, a
+//!   verified decision at the epoch last imported for its guard is
+//!   refused [`ImportRefusal::Stale`] unless it is the same operation (then
+//!   it is the last import again, [`ImportAnswer::Duplicate`]).
 //!
 //! # The close's acknowledgement
 //!
@@ -96,7 +102,9 @@
 
 use std::collections::BTreeMap;
 
-use karyos_protocol::network::authenticated::verify::{GuardKey, ProfileGate, verify_state};
+use karyos_protocol::network::authenticated::verify::{
+    GuardKey, ProfileGate, named_key, verify_state,
+};
 use karyos_protocol::protection::signed::AuthorityVerifier;
 
 use crate::journal::{JournalRecord, Kind};
@@ -435,16 +443,20 @@ impl Verification {
         self.gate.passed()
     }
 
-    /// Whether `datagram` is the signed STATE of `decision`, under its
-    /// Cluster's keys.
+    /// Whether `datagram` is the signed STATE of `decision`, under the key
+    /// of its Cluster that the datagram names.
     pub(crate) fn verifies(&self, decision: &GuardDecision<'_>, datagram: &[u8]) -> bool {
-        let keys: Vec<GuardKey<'_>> = self
+        let Some(named) = named_key(datagram) else {
+            return false;
+        };
+        let Some(authority) = self
             .authorities
             .iter()
-            .filter(|authority| authority.cluster == decision.cluster)
-            .map(GuardAuthority::key)
-            .collect();
-        verify_state(datagram, &keys).is_ok_and(|verified| {
+            .find(|authority| authority.cluster == decision.cluster && authority.key_id == named)
+        else {
+            return false;
+        };
+        verify_state(datagram, &[authority.key()]).is_ok_and(|verified| {
             let state = verified.state();
             state.guard_id == decision.guard && state.word.epoch() == decision.epoch
         })
@@ -602,6 +614,20 @@ impl GuardImports {
                 .is_some_and(|last| {
                     last.operation == operation && last.epoch == epoch && !epoch.is_multiple_of(2)
                 })
+    }
+
+    /// As [`Self::check`], for a decision whose guard and epoch an
+    /// authority signed: a different operation at the epoch last imported
+    /// for its guard is refused stale, so each signed epoch imports once.
+    pub(crate) fn check_verified(&self, decision: &GuardDecision<'_>) -> Check {
+        let key = (decision.cluster.as_bytes().to_vec(), decision.guard);
+        match self.last.get(&key) {
+            Some(last) if last.epoch == decision.epoch && last.operation != decision.operation => {
+                Check::Refuse(ImportRefusal::Stale)
+            }
+            Some(last) if last.epoch == decision.epoch => Check::Duplicate,
+            _ => self.check(decision),
+        }
     }
 
     /// Notes an imported decision.

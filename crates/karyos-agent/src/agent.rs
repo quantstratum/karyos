@@ -1738,7 +1738,7 @@ impl Agent {
             .guard_verification
             .required()
             .then_some(crate::guard_import::ImportRefusal::Unverified);
-        self.import_decision(decision, refusal, Vec::new())
+        self.import_decision(decision, refusal, Vec::new(), false)
     }
 
     /// Imports a decision with `datagram`, its authority's signed GUARD
@@ -1757,16 +1757,17 @@ impl Agent {
         }
         let refusal = (!self.guard_verification.verifies(decision, datagram))
             .then_some(crate::guard_import::ImportRefusal::Forged);
-        self.import_decision(decision, refusal, datagram.to_vec())
+        self.import_decision(decision, refusal, datagram.to_vec(), true)
     }
 
     /// Imports `decision`, or records it refused for `refusal`, with
-    /// `evidence`.
+    /// `evidence`; `verified` when an authority signed its guard and epoch.
     fn import_decision(
         &mut self,
         decision: &crate::guard_import::GuardDecision<'_>,
         refusal: Option<crate::guard_import::ImportRefusal>,
         evidence: Vec<u8>,
+        verified: bool,
     ) -> crate::guard_import::ImportAnswer {
         use crate::guard_import::{Check, ImportAnswer};
 
@@ -1775,6 +1776,7 @@ impl Agent {
         };
         let check = match refusal {
             Some(refusal) => Check::Refuse(refusal),
+            None if verified => self.guard_imports.check_verified(decision),
             None => self.guard_imports.check(decision),
         };
         let kind = match check {

@@ -150,6 +150,14 @@ fn with_the_gate_passed_only_a_decision_its_authority_signed_is_imported() {
         agent.import_verified_guard_decision(&decision, &signed),
         ImportAnswer::Duplicate
     );
+    // The same signed STATE again under another operation id, requester
+    // and a higher index: each signed epoch imports once.
+    let replayed = GuardDecision::new(CLUSTER, GUARD, Action::Close, 999, 55, 6, 1, 20, 4);
+    assert_eq!(
+        refused(agent.import_verified_guard_decision(&replayed, &signed)),
+        Some(ImportRefusal::Stale),
+        "a genuine STATE reattributed"
+    );
     // Another Cluster's decision has none of this Cluster's keys.
     let foreign = GuardDecision::new("other", GUARD, Action::Close, 302, 77, 5, 1, 11, 4);
     assert_eq!(
@@ -174,6 +182,7 @@ fn with_the_gate_passed_only_a_decision_its_authority_signed_is_imported() {
             forged,
             forged,
             (Kind::GuardDecisionImported, 0),
+            (Kind::GuardDecisionRefused, ImportRefusal::Stale.code()),
             forged,
         ]
     );
