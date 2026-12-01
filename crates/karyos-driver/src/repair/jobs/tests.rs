@@ -240,12 +240,14 @@ fn each_lane_serves_its_oldest_job() {
     assert_eq!(jobs.next_for_lane(0), None);
 }
 
-/// The oldest of two jobs on a lane goes first, then the newer.
+/// The oldest of two jobs on a lane goes first, then the newer, across
+/// receivers (one receiver's earlier hole goes before its own later ones:
+/// [`an_earlier_nak_is_served_before_its_receivers_later_jobs_only`]).
 #[test]
 fn the_oldest_job_of_a_lane_goes_first() {
     let mut jobs = jobs(JobsConfig::default());
     let older = created(jobs.join_or_create(&request(1, 0, 4096, 64), Domain::Group, 0));
-    let newer = created(jobs.join_or_create(&request(1, 0, 0, 64), Domain::Group, 0));
+    let newer = created(jobs.join_or_create(&request(2, 0, 0, 64), Domain::Group, 0));
     assert_eq!(jobs.next_for_lane(0).unwrap().job, older);
     jobs.done(older, 0);
     assert_eq!(jobs.next_for_lane(0).unwrap().job, newer);
@@ -312,4 +314,68 @@ fn a_refused_catch_up_moves_nothing_it_did_not_submit() {
         6_336,
         "a done job submitted all of it"
     );
+}
+
+/// karyos#650: a receiver's later holes fill the table; its earliest
+/// hole's NAK evicts the highest unstarted one and is served first. A job
+/// another receiver joined, a partly sent one, another lane's or another
+/// receiver's is never evicted.
+#[test]
+fn an_earlier_nak_preempts_the_same_receivers_later_unstarted_job() {
+    let mut jobs = jobs(JobsConfig {
+        repair_jobs: 3,
+        ..JobsConfig::default()
+    });
+    let a = created(jobs.join_or_create(&request(1, 0, 1_024, 64), Domain::Group, 0));
+    let b = created(jobs.join_or_create(&request(1, 0, 2_048, 64), Domain::Group, 0));
+    let c = created(jobs.join_or_create(&request(1, 0, 4_096, 64), Domain::Group, 0));
+    let Joined::Preempted {
+        job: earliest,
+        evicted,
+    } = jobs.join_or_create(&request(1, 0, 0, 64), Domain::Group, 0)
+    else {
+        panic!("not preempted");
+    };
+    assert_eq!(evicted, c);
+    assert_eq!(jobs.counts().preempted, 1);
+    assert!(!jobs.current(c), "the highest went");
+    assert!(jobs.current(a) && jobs.current(b));
+    assert_eq!(jobs.next_for_lane(0).unwrap().job, earliest, "served first");
+    // Started (b partly sent) or shared (a joined by receiver 2): kept.
+    jobs.progress(b, 2_080);
+    assert!(matches!(
+        jobs.join_or_create(&request(2, 0, 1_024, 64), Domain::Group, 0),
+        Joined::Joined(_)
+    ));
+    assert_eq!(
+        jobs.join_or_create(&request(1, 0, 512, 64), Domain::Group, 0),
+        Joined::Full
+    );
+    // Another receiver or another lane preempts nothing.
+    assert_eq!(
+        jobs.join_or_create(&request(3, 0, 64, 64), Domain::Group, 0),
+        Joined::Full
+    );
+    assert_eq!(
+        jobs.join_or_create(&request(1, 1, 64, 64), Domain::Group, 0),
+        Joined::Full
+    );
+    assert_eq!(jobs.counts().preempted, 1);
+    assert_eq!(jobs.counts().full, 3);
+}
+
+/// Without a full table nothing is evicted, and a later hole's job keeps
+/// first-come order against other receivers.
+#[test]
+fn an_earlier_nak_is_served_before_its_receivers_later_jobs_only() {
+    let mut jobs = jobs(JobsConfig::default());
+    let other = created(jobs.join_or_create(&request(2, 0, 8_192, 64), Domain::Group, 0));
+    let later = created(jobs.join_or_create(&request(1, 0, 4_096, 64), Domain::Group, 0));
+    let earliest = created(jobs.join_or_create(&request(1, 0, 0, 64), Domain::Group, 0));
+    assert_eq!(jobs.counts().preempted, 0);
+    assert_eq!(jobs.next_for_lane(0).unwrap().job, other, "first come");
+    jobs.done(other, 0);
+    assert_eq!(jobs.next_for_lane(0).unwrap().job, earliest);
+    jobs.done(earliest, 0);
+    assert_eq!(jobs.next_for_lane(0).unwrap().job, later);
 }

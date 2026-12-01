@@ -15,7 +15,8 @@
 //!
 //! Oracles:
 //!
-//! - every job created ends exactly once (done, failed or unresolved),
+//! - every job created ends exactly once (done, failed, unresolved or
+//!   preempted by an earlier NAK of its only requester, karyos#650),
 //!   and none is served after it ended; a final drain ends them all and
 //!   the table's counts agree;
 //! - an exact duplicate within `repair_linger` of a job's last submission
@@ -97,6 +98,9 @@ struct RepairReport {
     done: u64,
     failed: u64,
     unresolved: u64,
+    /// Unstarted jobs evicted by an earlier NAK of their only requester
+    /// (karyos#650): they end unsent.
+    preempted: u64,
     errs: u64,
     digest: u64,
 }
@@ -436,8 +440,19 @@ fn run_repair(scenario: &RepairScenario, seed: u64) -> Result<RepairReport, Fail
             match admission.admit(request, &ctx, now) {
                 Admitted::Pass(passed) => {
                     let key = (passed.lane, passed.start, passed.length);
-                    match jobs.join_or_create(&passed, Domain::Group, now) {
-                        Joined::Created(job) => {
+                    let joined = jobs.join_or_create(&passed, Domain::Group, now);
+                    if let Joined::Preempted { evicted, .. } = joined {
+                        match tracked.get_mut(&(evicted.slot, evicted.generation)) {
+                            Some(job) if job.ended.is_none() => job.ended = Some("preempted"),
+                            _ => {
+                                return Err(
+                                    run.fail(format!("evicted {evicted:?}, not a pending job"))
+                                );
+                            }
+                        }
+                    }
+                    match joined {
+                        Joined::Created(job) | Joined::Preempted { job, .. } => {
                             if done_at.get(&key).is_some_and(|at| now - at < LINGER) {
                                 return Err(run.fail(format!(
                                     "a duplicate of {key:?} within the linger created a job"
@@ -554,6 +569,7 @@ fn run_repair(scenario: &RepairScenario, seed: u64) -> Result<RepairReport, Fail
             Some("done") => report.done += 1,
             Some("failed") => report.failed += 1,
             Some("unresolved") => report.unresolved += 1,
+            Some("preempted") => report.preempted += 1,
             _ => return Err(run.fail(format!("job {job:?} never ended"))),
         }
     }
@@ -563,11 +579,13 @@ fn run_repair(scenario: &RepairScenario, seed: u64) -> Result<RepairReport, Fail
         counts.done,
         counts.failed,
         counts.unresolved,
+        counts.preempted,
     ) != (
         report.created,
         report.done,
         report.failed,
         report.unresolved,
+        report.preempted,
     ) {
         return Err(run.fail(format!(
             "the table counted {counts:?}, the harness {report:?}"

@@ -428,7 +428,8 @@ impl RepairPath {
                     job,
                 }
             }
-            Joined::Lingering | Joined::Full => {
+            // A catch-up never preempts: it has no requester.
+            Joined::Lingering | Joined::Full | Joined::Preempted { .. } => {
                 self.counts.bump(|c| &mut c.catch_ups_full);
                 CatchUp::Full { from }
             }
@@ -533,7 +534,7 @@ impl RepairPath {
                     .jobs
                     .join_or_create_on(&request, Domain::Group, route, now)
                 {
-                    Joined::Created(_) => {
+                    Joined::Created(_) | Joined::Preempted { .. } => {
                         self.counts.bump(|c| &mut c.jobs_created);
                         if validated {
                             self.absorb.record(&copy_key(nak), route, now);
