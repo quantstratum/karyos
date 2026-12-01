@@ -180,8 +180,9 @@ impl FollowerConfig {
 
 /// A command for one managed guard (design §1). Each names the word and
 /// latch generation it was decided on; the driver refuses a mismatch.
+/// Exhaustive: the control path fixes the six kinds (karyos-protocol
+/// `ManagedGuard`), and the agent maps each one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum ManagedCommand {
     /// Closes the word at `word`.
     Close {
@@ -389,6 +390,10 @@ struct Managed {
     /// Timed out: an `Invalidate` is owed or in flight.
     invalidating: Option<CommandId>,
     timed_out: bool,
+    /// A reply ended a wait and the driver's view predates it: nothing is
+    /// delivered or decided until the guard is read again (§1, a re-read
+    /// after every reply).
+    stale: bool,
 }
 
 impl Managed {
@@ -410,16 +415,19 @@ impl Managed {
             in_flight: None,
             invalidating: None,
             timed_out: false,
+            stale: false,
         }
     }
 
     /// A reopen, or an install's close, without a definitive answer.
     fn barrier(&self) -> bool {
-        self.in_flight.is_some_and(|s| s.command.is_reopen()) || self.invalidating.is_some()
+        self.in_flight.is_some_and(|s| s.command.is_reopen())
+            || self.invalidating.is_some()
+            || self.stale
     }
 
     fn waiting(&self) -> bool {
-        self.in_flight.is_some() || self.invalidating.is_some() || self.timed_out
+        self.in_flight.is_some() || self.invalidating.is_some() || self.timed_out || self.stale
     }
 }
 
@@ -499,10 +507,13 @@ impl GuardFollower {
     pub fn observe(&mut self, guard: u64, view: DriverGuard) {
         if let Some(m) = self.slot(guard) {
             m.driver = Some(view);
+            m.stale = false;
         }
     }
 
-    /// The reply to command `id`: it ends only that command's wait.
+    /// The reply to command `id`: it ends only that command's wait. The
+    /// guard is then read again ([`GuardFollower::observe`]) before any
+    /// effect is delivered or any command decided (§1).
     pub fn reply(&mut self, id: CommandId, answer: Answer) {
         for m in &mut self.guards {
             if answer == Answer::Applied
@@ -528,11 +539,13 @@ impl GuardFollower {
                 m.invalidating = None;
                 m.in_flight = None;
                 m.timed_out = false;
+                m.stale = true;
             } else if m.in_flight.is_some_and(|s| s.id == id) {
                 // Its own reply is definitive too; an `Invalidate` already
                 // in flight still holds the barrier until answered.
                 m.in_flight = None;
                 m.timed_out = false;
+                m.stale = true;
             }
         }
     }
@@ -606,6 +619,10 @@ impl GuardFollower {
                     let Some(m) = self.slot(guard.guard) else {
                         continue;
                     };
+                    // An effect establishes the guard in the replicated
+                    // table: one an install disabled is served again,
+                    // closed and without provenance until §1 reopens it.
+                    m.disabled = false;
                     let word_open = m.driver.is_some_and(|d| d.open());
                     if guard.open() {
                         m.provenanced = guard.fence == m.close_fence;
@@ -760,7 +777,7 @@ impl GuardFollower {
         let grant = self.grant;
         let m = self.guards.get(at)?;
         let d = m.driver?;
-        if m.invalidating.is_some() {
+        if m.invalidating.is_some() || m.stale {
             return None;
         }
         if m.timed_out {

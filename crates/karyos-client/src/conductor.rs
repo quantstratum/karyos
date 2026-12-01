@@ -214,6 +214,21 @@ pub enum Outcome<T: TermBytes = HeapTerms> {
         /// Its state after the transition.
         state: karyos_sys::guard::GuardState,
     },
+    /// A managed guard after a managed command or read (karyos#683):
+    /// how the driver answered, and the guard after it. The request's
+    /// sequence names the command and its guard.
+    ManagedState {
+        /// How it was answered.
+        outcome: karyos_protocol::cnc::ManagedOutcome,
+        /// The guard after it.
+        view: karyos_protocol::cnc::ManagedView,
+    },
+    /// The driver's managed guard configuration after an attach
+    /// (karyos#683): its handoff bound `σ`, host nanoseconds.
+    ManagedConfig {
+        /// `σ`.
+        handoff_bound: u64,
+    },
     /// A guarded stream's rate policy version after a rate change
     /// (R-CORE-21, karyos#740): the new version, or the current one when
     /// the policy named is the one in force.
@@ -426,6 +441,10 @@ enum Kind {
     Guard,
     /// A rate policy change (R-CORE-21, karyos#740).
     RateChange,
+    /// A managed guard command or read (karyos#683).
+    Managed,
+    /// An agent attach to the managed guards (karyos#683).
+    ManagedAttach,
 }
 
 impl Kind {
@@ -1530,6 +1549,52 @@ impl<T: TermBytes> ClientConductor<T> {
         })
     }
 
+    /// Sends a managed guard's command, or reads it when `request` is
+    /// [`ManagedRequest::Read`](karyos_protocol::cnc::ManagedRequest::Read)
+    /// (karyos#683; `quantstratum-docs:
+    /// karyos/design/replicated-guards-delivery.md` §1): the management
+    /// agent's side of a guard paired with a replicated one. `id` is the
+    /// follower's command id, which the answer names. Returns the request
+    /// sequence. It completes as [`Outcome::ManagedState`] with the outcome
+    /// and the guard after it, or is refused with `UnknownGuard`,
+    /// `NotManaged` or `NotAuthorized`.
+    ///
+    /// # Errors
+    ///
+    /// The [`ConductorError`]s of a submission; nothing is submitted on
+    /// error.
+    pub fn managed_guard(
+        &mut self,
+        guard: u64,
+        id: karyos_protocol::cnc::ManagedId,
+        request: karyos_protocol::cnc::ManagedRequest,
+    ) -> Result<u64, ConductorError> {
+        self.submit(Kind::Managed, None, |sequence| Command::ManagedGuard {
+            sequence,
+            guard,
+            id,
+            request,
+        })
+    }
+
+    /// Attaches this client as the managed guards' agent (karyos#683, §6
+    /// of the design): the driver latches every managed guard, closing
+    /// every open one, and raises each generation, so a command a previous
+    /// agent left in flight is refused. Returns the request sequence. It
+    /// completes as [`Outcome::ManagedConfig`] with the driver's handoff
+    /// bound `σ`, which the agent's cutoff margin must use, or is refused
+    /// with `NotAuthorized`.
+    ///
+    /// # Errors
+    ///
+    /// The [`ConductorError`]s of a submission; nothing is submitted on
+    /// error.
+    pub fn managed_attach(&mut self) -> Result<u64, ConductorError> {
+        self.submit(Kind::ManagedAttach, None, |sequence| {
+            Command::ManagedAttach { sequence }
+        })
+    }
+
     /// Changes the rate policy of the guarded stream `stream` from version
     /// `expected` to `policy` (R-CORE-21, karyos#740; `quantstratum-docs:
     /// karyos/design/guards-and-abort.md`, Rate limit transitions), under
@@ -2136,6 +2201,12 @@ impl<T: TermBytes> ClientConductor<T> {
             }
             (Kind::Guard, Response::GuardState { guard, state, .. }) => {
                 Outcome::GuardState { guard, state }
+            }
+            (Kind::Managed, Response::ManagedState { outcome, view, .. }) => {
+                Outcome::ManagedState { outcome, view }
+            }
+            (Kind::ManagedAttach, Response::ManagedConfig { handoff_bound, .. }) => {
+                Outcome::ManagedConfig { handoff_bound }
             }
             (
                 Kind::RateChange,

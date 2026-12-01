@@ -13,10 +13,17 @@ publish.workspace = true
 [features]
 # Native TLS for karyos-exporter (karyos#887): off by default.
 exporter-tls = ["dep:rustls", "dep:rustls-graviola"]
+# Replicated guards' delivery to the drivers (karyos#683, C9 part b): the
+# agent hosts a guard follower per driver. Off by default: only this
+# feature brings in karyos-cluster, so the default graph is unchanged
+# (owner decision, 2026-11-30, karyos#683, on owner item 52).
+replicated-guards = ["dep:karyos-cluster"]
 
 [dependencies]
 karyos-archive.workspace = true
 karyos-client.workspace = true
+# Behind `replicated-guards` only (karyos#683): see the feature.
+karyos-cluster = { workspace = true, optional = true }
 karyos-protocol.workspace = true
 karyos-sys.workspace = true
 karyos-trace.workspace = true
