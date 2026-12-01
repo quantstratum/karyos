@@ -1428,3 +1428,45 @@ fn a_frame_outside_the_pool_faults_the_queue() {
     );
     assert!(h.shutdown().is_empty());
 }
+
+/// karyos#683 (design §4): the backend reports each send that exposes to
+/// its gate, with the monotonic readings taken immediately before the send
+/// and after it returned, whatever the send's result; a denial reports
+/// nothing.
+#[test]
+fn each_exposing_send_reports_its_handoff_times() {
+    let mut h = Harness::open(config(), 4);
+    h.commit_n(0, 2);
+    h.socket.push_monotonic_ns(&[100, 140]);
+    h.socket.push_send(SendResult::Sent {
+        sent: 2,
+        error: None,
+    });
+    let mut gate = Gate::default();
+    let (outcome, _) = h.flush(&mut gate);
+    assert_eq!(outcome.stop, FlushStop::Exposed);
+    assert_eq!(
+        gate.handoffs,
+        vec![crate::backend::Handoff {
+            t0: Some(100),
+            t1: Some(140),
+            count: 2,
+        }]
+    );
+    // A failed send still reports its handoff: the bytes may have left.
+    h.commit_n(2, 1);
+    h.socket.push_monotonic_ns(&[200, 210]);
+    h.socket.push_send(SendResult::Error(Errno::NOBUFS));
+    let mut gate = Gate::default();
+    let _ = h.flush(&mut gate);
+    assert_eq!(gate.handoffs.len(), 1);
+    assert_eq!(
+        (gate.handoffs[0].t0, gate.handoffs[0].t1),
+        (Some(200), Some(210))
+    );
+    // A denied flush sends nothing and reports nothing.
+    let mut gate = Gate::deny();
+    let _ = h.flush(&mut gate);
+    assert!(gate.handoffs.is_empty());
+    h.shutdown();
+}

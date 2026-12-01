@@ -1138,6 +1138,12 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 .filter(|at| *at != 0)
                 .unwrap_or_else(karyos_sys::host_clock::host_monotonic_ns)
         });
+        // A managed guard selects only a route whose handoff it can bound;
+        // the network publications' senders are sockets (design §4).
+        let lease = self.guards.lease(guard.guard);
+        if lease.is_some() {
+            crate::managed::HandoffRoute::Sockets.carries_managed()?;
+        }
         let (id, cell) = self.register_guard_sender(guard.guard)?;
         Ok(Some((
             GuardSpec {
@@ -1149,7 +1155,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 empty_since,
                 policy: Some(slot as Arc<dyn karyos_client::SharedWords>),
                 frontier,
-                lease: self.guards.lease(guard.guard),
+                lease,
+                handoff_bound: self.config.managed_handoff_bound,
             },
             id,
         )))
@@ -1465,6 +1472,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                                 policy: None,
                                 frontier: Arc::default(),
                                 lease: None,
+                                handoff_bound: 0,
                             });
                         }
                         Some(binding)

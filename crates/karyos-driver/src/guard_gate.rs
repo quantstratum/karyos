@@ -575,9 +575,36 @@ pub struct GuardGate {
     /// also needs the latch clear and the clock before the cutoff, read
     /// with the word in one sequenced read.
     lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
-    /// The host time of the last [`GuardGate::set_now`], which the cutoff
-    /// is compared with.
+    /// The host time of the last [`GuardGate::set_now`], which a probe's
+    /// cutoff check uses.
     now: u64,
+    /// The managed guard's handoff: the clock each check reads, the
+    /// declared bound `σ` on a handoff, the cutoff of the batch last
+    /// permitted, and whether a late exposure stopped this gate (karyos#683,
+    /// design §4).
+    handoff: Handoff,
+}
+
+/// A managed gate's handoff state (design §4).
+#[derive(Debug, Clone, Copy)]
+struct Handoff {
+    clock: fn() -> u64,
+    bound: u64,
+    checked: Option<u64>,
+    breached: bool,
+}
+
+/// The host clock a managed gate's check reads; on a host without one, the
+/// largest time, so every check refuses (fail closed).
+fn host_clock() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        karyos_sys::host_clock::host_monotonic_ns()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        u64::MAX
+    }
 }
 
 impl GuardGate {
@@ -694,6 +721,12 @@ impl GuardGate {
             counts: GateCounts::default(),
             lease: None,
             now,
+            handoff: Handoff {
+                clock: host_clock,
+                bound: 0,
+                checked: None,
+                breached: false,
+            },
         })
     }
 
@@ -1279,8 +1312,27 @@ impl GuardGate {
     /// [`GuardGate::set_now`] before the cutoff. A refusal of the lease
     /// alone denies without aborting the lane: the latch that follows
     /// closes the word, and the word's rule aborts it then.
-    pub fn set_lease(&mut self, lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>) {
+    ///
+    /// Each check reads the host clock afresh and compares it with the
+    /// cutoff, and the backend reports each handoff
+    /// ([`SenderGate::handed_over`]): one that returns at or past the
+    /// batch's cutoff, takes longer than `handoff_bound` (the declared
+    /// `σ`), or whose times could not be read is a late exposure. The gate
+    /// then exposes nothing more and reports it in the lease cell, for the
+    /// driver to latch (stage 2b).
+    pub fn set_lease(
+        &mut self,
+        lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
+        handoff_bound: u64,
+    ) {
         self.lease = lease;
+        self.handoff.bound = handoff_bound;
+    }
+
+    /// Tests: the clock a managed gate's check reads.
+    #[cfg(test)]
+    pub(crate) fn set_lease_clock(&mut self, clock: fn() -> u64) {
+        self.handoff.clock = clock;
     }
 
     /// Whether a managed guard's lease holds `lane` back now: latched, past
@@ -1290,10 +1342,11 @@ impl GuardGate {
     #[must_use]
     pub fn lease_holds(&self, lane: usize) -> bool {
         self.lease.is_some()
-            && self
-                .lanes
-                .get(lane)
-                .is_none_or(|state| !self.lease_admits(state.epoch))
+            && (self.handoff.breached
+                || self
+                    .lanes
+                    .get(lane)
+                    .is_none_or(|state| !self.lease_admits(state.epoch)))
     }
 
     /// Whether the lease, if any, admits open epoch `epoch` now: the word
@@ -1355,6 +1408,10 @@ impl State {
 }
 
 impl SenderGate for GuardGate {
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        self.judge_handoff(handoff);
+    }
+
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
         bump(&mut self.counts.checks, &mut self.counts.overflows);
         // The lane the sender said it flushes; without one the exposure
@@ -1378,10 +1435,19 @@ impl SenderGate for GuardGate {
             self.deny_guard(index, observed);
             return GateDecision::Deny;
         }
-        // A managed guard's lease: latched or past its cutoff, nothing is
-        // exposed (karyos#683).
-        if !self.lease_admits(state.epoch) {
-            return GateDecision::Deny;
+        // A managed guard's lease, on a fresh clock reading: the word still
+        // at the lane's epoch (I11), unlatched, before the cutoff, and no
+        // late exposure reported by this gate (karyos#683).
+        if let Some(lease) = self.lease.as_ref() {
+            let now = (self.handoff.clock)();
+            let read = lease.read_with(|| self.word.load_acquire(0));
+            let admitted = read.filter(|read| read.admits(state.epoch, now));
+            match admitted {
+                Some(read) if !self.handoff.breached => {
+                    self.handoff.checked = read.cutoff;
+                }
+                _ => return GateDecision::Deny,
+            }
         }
         // Each candidate must be its route's next head, in order; the
         // prefix whose tokens are reserved is permitted.
@@ -1447,6 +1513,39 @@ impl SenderGate for GuardGate {
         }
         NonZeroU16::new(permitted)
             .map_or(GateDecision::Deny, |count| GateDecision::Permit { count })
+    }
+}
+
+impl GuardGate {
+    /// A managed gate's handoff (design §4): a late one stops the gate and
+    /// is reported in the lease cell.
+    fn judge_handoff(&mut self, handoff: karyos_io::backend::Handoff) {
+        let (Some(lease), Some(cutoff)) = (self.lease.as_ref(), self.handoff.checked.take()) else {
+            return;
+        };
+        let late = match (handoff.t0, handoff.t1) {
+            (Some(t0), Some(t1)) => {
+                t1 >= cutoff
+                    || t1
+                        .checked_sub(t0)
+                        .is_none_or(|took| took > self.handoff.bound)
+            }
+            _ => true,
+        };
+        if late {
+            self.handoff.breached = true;
+            lease.report_breach(karyos_sys::guard_lease::Breach {
+                t0: handoff.t0.unwrap_or(u64::MAX),
+                t1: handoff.t1.unwrap_or(u64::MAX),
+                cutoff,
+            });
+        }
+    }
+
+    /// Whether a late exposure stopped this gate.
+    #[must_use]
+    pub const fn breached(&self) -> bool {
+        self.handoff.breached
     }
 }
 

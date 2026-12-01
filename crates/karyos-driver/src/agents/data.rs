@@ -626,6 +626,9 @@ pub struct GuardSpec {
     /// the latch clear and the clock before the cutoff, read with the word
     /// in one sequenced read; `None` for a guard that is not managed.
     pub lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
+    /// With a lease, the declared bound `σ` on a handoff to the kernel,
+    /// nanoseconds (`DriverConfig::managed_handoff_bound`, karyos#683).
+    pub handoff_bound: u64,
 }
 
 impl std::fmt::Debug for GuardSpec {
@@ -1057,7 +1060,7 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
-        gate.set_lease(spec.lease);
+        gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
         }

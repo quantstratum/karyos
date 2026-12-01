@@ -423,6 +423,11 @@ pub enum DriverError {
     /// A managed command named a guard that is not managed (karyos#683).
     #[error("the guard is not managed")]
     NotManaged,
+    /// A managed guard's publication selected a route whose handoff the
+    /// driver cannot bound: io_uring with SQPOLL or AF_XDP (karyos#683,
+    /// design §4). Never a silent fallback.
+    #[error("a managed guard cannot use this route: its handoff cannot be bounded")]
+    ManagedRouteUnsupported,
     /// A guard of that name already exists.
     #[error("a guard of that name already exists")]
     DuplicateGuard,

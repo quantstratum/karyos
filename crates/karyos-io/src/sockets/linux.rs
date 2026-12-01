@@ -713,6 +713,10 @@ impl SocketOps for LinuxSocket {
             .map_err(|error| Errno::from_raw(error.0))
     }
 
+    fn monotonic_now_ns(&mut self) -> Option<u64> {
+        Some(karyos_sys::host_clock::host_monotonic_ns())
+    }
+
     fn tai_now_ns(&mut self) -> Option<u64> {
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Tai);
         u64::try_from(now.tv_sec)

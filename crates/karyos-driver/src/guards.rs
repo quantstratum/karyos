@@ -447,6 +447,11 @@ impl Guards {
         self.entry(handle.guard).ok_or(DriverError::UnknownGuard)
     }
 
+    /// That `handle` names a guard of this driver.
+    pub(crate) fn check_known(&self, handle: GuardHandle) -> Result<(), DriverError> {
+        self.check(handle).map(|_| ())
+    }
+
     /// [`Self::check`] for a local transition: a managed guard is refused
     /// [`DriverError::ManagedGuard`] (karyos#683).
     fn check_local(&self, handle: GuardHandle) -> Result<&Entry, DriverError> {
@@ -625,6 +630,34 @@ impl Guards {
             closed.push(handle);
         }
         closed
+    }
+
+    /// Reads every managed guard's late exposures at host time `now`
+    /// (design §4), counting them toward `limit` within `window`:
+    /// `true` when any guard has a new one, for the driver to latch every
+    /// managed guard.
+    pub(crate) fn take_breaches(&mut self, now: u64, limit: (u32, u64)) -> bool {
+        let mut any = false;
+        for managed in self
+            .entries
+            .iter_mut()
+            .filter_map(|entry| entry.managed.as_mut())
+        {
+            any |= managed.take_breaches(now, limit);
+        }
+        any
+    }
+
+    /// A managed guard's late exposures, oldest first, the count its
+    /// senders reported, and whether they disabled it; `None` for a guard
+    /// that is not managed.
+    pub(crate) fn late_exposures(
+        &self,
+        handle: GuardHandle,
+    ) -> Option<(Vec<karyos_sys::guard_lease::Breach>, u64, bool)> {
+        let managed = self.check(handle).ok()?.managed.as_ref()?;
+        let (late, count) = managed.late();
+        Some((late, count, managed.disabled()))
     }
 
     /// Whether any guard is managed.
@@ -1029,6 +1062,7 @@ pub(crate) fn error_code(error: &DriverError) -> ErrorCode {
         DriverError::Guard(GuardError::NotClosedAt { .. }) => ErrorCode::GuardNotClosedAt,
         DriverError::ManagedGuard => ErrorCode::ManagedGuard,
         DriverError::NotManaged => ErrorCode::NotManaged,
+        DriverError::ManagedRouteUnsupported => ErrorCode::ManagedRouteUnsupported,
         DriverError::Guard(GuardError::Exhausted) => ErrorCode::GuardExhausted,
         DriverError::Guard(GuardError::NotOpenAt { .. }) => ErrorCode::GuardNotOpenAt,
         DriverError::RateChange(RateChangeError::VersionMismatch { .. }) => {

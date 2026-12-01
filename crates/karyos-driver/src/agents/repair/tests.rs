@@ -456,6 +456,7 @@ fn a_reincarnations_spec_builds_an_empty_gate() {
             .guard(
                 super::super::data::GuardSpec {
                     lease: None,
+                    handoff_bound: 0,
                     word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                     cell: Arc::new(AppliedEpoch::new()),
                     epoch: 2,
@@ -503,6 +504,7 @@ fn a_specs_reserve_becomes_its_gates_control_bucket() {
             .guard(
                 super::super::data::GuardSpec {
                     lease: None,
+                    handoff_bound: 0,
                     word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                     cell: Arc::new(AppliedEpoch::new()),
                     epoch: 2,
@@ -546,6 +548,7 @@ fn a_guard_close_stops_every_submission() {
         .guard(
             super::super::data::GuardSpec {
                 lease: None,
+                handoff_bound: 0,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -669,6 +672,7 @@ fn guarded(
         .guard(
             super::super::data::GuardSpec {
                 lease: None,
+                handoff_bound: 0,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -772,6 +776,7 @@ fn guard_spec(
     (
         super::super::data::GuardSpec {
             lease: None,
+            handoff_bound: 0,
             word: Arc::clone(word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::clone(&cell),
             epoch: 2,

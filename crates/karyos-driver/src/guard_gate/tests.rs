@@ -1545,31 +1545,52 @@ fn without_a_reserve_held_control_frames_are_the_publications_refusals() {
     assert_eq!(cells[7..], [Some(0); 5]);
 }
 
-/// karyos#683 (design §4): a managed guard's gate reads the word, the
-/// cutoff and the latch together. Before the cutoff it sends; at the
-/// cutoff, the word still open, it exposes nothing and keeps the lane; once
-/// the driver latches, closing the word, the lane aborts for good.
-#[test]
-fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
+static LEASE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn lease_clock() -> u64 {
+    LEASE_CLOCK.load(Ordering::Relaxed)
+}
+static BREACH_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn breach_clock() -> u64 {
+    BREACH_CLOCK.load(Ordering::Relaxed)
+}
+
+/// A lease open under `cutoff`, unlatched, over the fixture's word.
+fn live_lease(f: &Fixture, cutoff: u64) -> Arc<karyos_sys::guard_lease::LeaseCell> {
     use karyos_sys::guard_lease::{LeaseCell, LeaseState};
-    let mut f = Fixture::new(1, None);
     let lease = Arc::new(LeaseCell::new());
     lease.write(f.word.cell(), |_, state| {
         (
             LeaseState {
-                cutoff: Some(100),
+                cutoff: Some(cutoff),
                 latched: false,
                 ..state
             },
             (),
         )
     });
-    f.gate.set_lease(Some(Arc::clone(&lease)));
+    lease
+}
+
+/// karyos#683 (design §4): a managed guard's gate reads the word, the
+/// cutoff and the latch together, on a fresh clock reading at each check.
+/// Before the cutoff it sends; at the cutoff, the word still open, it
+/// exposes nothing and keeps the lane; once the driver latches, closing the
+/// word, the lane aborts for good.
+#[test]
+fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
+    use karyos_sys::guard_lease::LeaseState;
+    let mut f = Fixture::new(1, None);
+    let lease = live_lease(&f, 100);
+    f.gate.set_lease(Some(Arc::clone(&lease)), 1_000);
+    f.gate.set_lease_clock(lease_clock);
     f.stage(0);
     f.accept(1);
-    assert_eq!(served(&f.serve(50), 0), 64, "before the cutoff");
+    LEASE_CLOCK.store(50, Ordering::Relaxed);
+    assert_eq!(served(&f.serve(0), 0), 64, "before the cutoff");
     f.stage(0);
-    assert_eq!(served(&f.serve(100), 0), 0, "at the cutoff");
+    // The cycle's timestamp is early; the check's own reading is not.
+    LEASE_CLOCK.store(100, Ordering::Relaxed);
+    assert_eq!(served(&f.serve(0), 0), 0, "at the cutoff");
     assert_eq!(f.gate.abort_cause(0), None, "the word is still open");
     // The driver latches: the word closes in the same sequenced write.
     lease.write(f.word.cell(), |word, state| {
@@ -1583,6 +1604,75 @@ fn a_managed_gate_stops_at_the_cutoff_and_aborts_on_the_latch() {
             (),
         )
     });
+    LEASE_CLOCK.store(50, Ordering::Relaxed);
     assert_eq!(served(&f.serve(50), 0), 0);
     assert_eq!(f.gate.abort_cause(0), Some(AbortCause::Guard));
+}
+
+/// karyos#683 (design §4, late submission): the backend reports each
+/// handoff's times. One that returns at or past the batch's cutoff, or
+/// takes longer than `σ`, is a late exposure: the gate exposes nothing
+/// more and reports it in the lease cell, with its times and cutoff.
+#[test]
+fn a_late_handoff_stops_the_gate_and_is_reported() {
+    for (readings, bound, late) in [
+        // Within σ and before the cutoff.
+        ([10, 20], 50, false),
+        // Returned at the cutoff.
+        ([90, 100], 50, true),
+        // Took longer than σ.
+        ([10, 70], 50, true),
+    ] {
+        let mut f = Fixture::new(1, None);
+        let lease = live_lease(&f, 100);
+        f.gate.set_lease(Some(Arc::clone(&lease)), bound);
+        f.gate.set_lease_clock(breach_clock);
+        BREACH_CLOCK.store(5, Ordering::Relaxed);
+        f.socket.push_monotonic_ns(&readings);
+        f.stage(0);
+        f.accept(1);
+        assert_eq!(served(&f.serve(0), 0), 64, "{readings:?}");
+        assert_eq!(f.gate.breached(), late, "{readings:?}");
+        let (count, breach) = lease.breaches();
+        if late {
+            assert_eq!(count, 1);
+            assert_eq!(
+                breach,
+                karyos_sys::guard_lease::Breach {
+                    t0: readings[0],
+                    t1: readings[1],
+                    cutoff: 100,
+                }
+            );
+            // Nothing more is exposed, though the word is open and the
+            // clock before the cutoff.
+            f.stage(0);
+            f.accept(1);
+            assert_eq!(served(&f.serve(0), 0), 0);
+            assert_eq!(f.gate.abort_cause(0), None);
+        } else {
+            assert_eq!(count, 0);
+        }
+    }
+}
+
+/// A handoff whose times could not be read cannot be bounded: a late
+/// exposure.
+#[test]
+fn an_unreadable_handoff_is_late() {
+    use karyos_io::backend::{Handoff, SenderGate};
+    let mut f = Fixture::new(1, None);
+    let lease = live_lease(&f, 100);
+    f.gate.set_lease(Some(Arc::clone(&lease)), 50);
+    f.gate.set_lease_clock(breach_clock);
+    BREACH_CLOCK.store(5, Ordering::Relaxed);
+    let (token, _, _) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+    f.gate.handed_over(Handoff {
+        t0: Some(10),
+        t1: None,
+        count: 1,
+    });
+    assert!(f.gate.breached());
+    assert_eq!(lease.breaches().1.t1, u64::MAX);
 }

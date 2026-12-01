@@ -61,12 +61,32 @@ pub struct LeaseState {
     pub generation: u64,
 }
 
+/// A late exposure a sender reported (design §4): the handoff began at
+/// `t0` and returned at `t1`, under `cutoff`; a reading that could not be
+/// taken is `u64::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Breach {
+    /// Host time before the send.
+    pub t0: u64,
+    /// Host time after it returned.
+    pub t1: u64,
+    /// The cutoff the batch was checked under.
+    pub cutoff: u64,
+}
+
 /// A managed guard's lease cell (see the module).
 #[derive(Debug)]
 pub struct LeaseCell {
     sequence: AtomicU64,
     cutoff: AtomicU64,
     latch: AtomicU64,
+    /// Late exposures its senders reported (design §4), counted, never
+    /// wrapped; the last one's times beside it. Senders write these, the
+    /// driver reads them: they are not the owner's sequenced state.
+    breaches: AtomicU64,
+    breach_t0: AtomicU64,
+    breach_t1: AtomicU64,
+    breach_cutoff: AtomicU64,
 }
 
 impl Default for LeaseCell {
@@ -84,6 +104,10 @@ impl LeaseCell {
             sequence: AtomicU64::new(0),
             cutoff: AtomicU64::new(0),
             latch: AtomicU64::new(1),
+            breaches: AtomicU64::new(0),
+            breach_t0: AtomicU64::new(0),
+            breach_t1: AtomicU64::new(0),
+            breach_cutoff: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +150,35 @@ impl LeaseCell {
         self.sequence
             .store(sequence.wrapping_add(2), Ordering::Release);
         out
+    }
+
+    /// A sender reports a late exposure (design §4): the driver latches on
+    /// its next duty. Any thread; the count keeps its value at its end.
+    pub fn report_breach(&self, breach: Breach) {
+        self.breach_t0.store(breach.t0, Ordering::Relaxed);
+        self.breach_t1.store(breach.t1, Ordering::Relaxed);
+        self.breach_cutoff.store(breach.cutoff, Ordering::Relaxed);
+        let _ = self
+            .breaches
+            .try_update(Ordering::Release, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(1))
+            });
+    }
+
+    /// The late exposures reported so far, and the last one's times
+    /// (a report racing this read may mix two reports' times; the count is
+    /// what the driver acts on).
+    #[must_use]
+    pub fn breaches(&self) -> (u64, Breach) {
+        let count = self.breaches.load(Ordering::Acquire);
+        (
+            count,
+            Breach {
+                t0: self.breach_t0.load(Ordering::Relaxed),
+                t1: self.breach_t1.load(Ordering::Relaxed),
+                cutoff: self.breach_cutoff.load(Ordering::Relaxed),
+            },
+        )
     }
 
     /// The word, the cutoff and the latch in one sequence-locked read;

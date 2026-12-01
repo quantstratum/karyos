@@ -2604,6 +2604,7 @@ fn a_guard_close_applies_without_a_tx_half() {
         .guard(
             super::super::data::GuardSpec {
                 lease: None,
+                handoff_bound: 0,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -3325,6 +3326,7 @@ fn an_unestablished_guarded_publication_applies_a_close() {
         outbound: path,
         guard: Some(super::super::data::GuardSpec {
             lease: None,
+            handoff_bound: 0,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::clone(&cell),
             epoch: 2,
@@ -4518,6 +4520,7 @@ fn a_guard_closed_lane_sends_no_heartbeat() {
         outbound: path,
         guard: Some(super::super::data::GuardSpec {
             lease: None,
+            handoff_bound: 0,
             word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 2,

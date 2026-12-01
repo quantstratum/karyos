@@ -112,6 +112,8 @@ pub(super) struct Gate {
     pub(super) decision: Option<GateDecision>,
     /// Authority and tokens of each call.
     pub(super) seen: Vec<(Authority, Vec<u64>)>,
+    /// Each handoff the backend reported (karyos#683).
+    pub(super) handoffs: Vec<crate::backend::Handoff>,
 }
 
 impl Gate {
@@ -140,6 +142,10 @@ impl SenderGate for Gate {
         self.decision.unwrap_or(GateDecision::Permit {
             count: nz(u16::try_from(candidate.tokens.len()).unwrap()),
         })
+    }
+
+    fn handed_over(&mut self, handoff: crate::backend::Handoff) {
+        self.handoffs.push(handoff);
     }
 }
 

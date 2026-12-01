@@ -320,6 +320,18 @@ pub struct DriverConfig {
     /// close before the effective-close acknowledgement reports it overdue;
     /// it is still pending, never closed (guards-and-abort.md). Nonzero.
     pub guard_ack_timeout: u64,
+    /// The declared bound `σ` on a managed guard's handoff to the kernel,
+    /// host nanoseconds (karyos#683; replicated-guards-delivery.md §4): a
+    /// handoff that takes longer, or returns at or past its batch's
+    /// cutoff, is a late exposure, and the driver latches. Nonzero.
+    pub managed_handoff_bound: u64,
+    /// Late exposures within [`DriverConfig::managed_breach_window`] at
+    /// which a managed guard is disabled: its reopens are refused until the
+    /// driver is reconfigured (restarted). At least 1.
+    pub managed_breach_limit: u32,
+    /// The window of [`DriverConfig::managed_breach_limit`], host
+    /// nanoseconds. Nonzero.
+    pub managed_breach_window: u64,
     /// How long, in the driver clock's unit, the host has to declare its
     /// startup complete ([`EmbeddedDriver::startup_complete`]) before the
     /// driver's readiness is failed with
@@ -409,6 +421,9 @@ impl DriverConfig {
                 .is_some_and(|record| self.ring_capacity / 8 >= record)
             && self.broadcast_capacity >= needed
             && self.guard_ack_timeout > 0
+            && self.managed_handoff_bound > 0
+            && self.managed_breach_limit > 0
+            && self.managed_breach_window > 0
             && self.network.is_none_or(|network| {
                 crate::net::client::valid_network(&network, self.max_clients)
             });
@@ -481,6 +496,9 @@ impl Default for DriverConfig {
             guard_audit_records: 1024,
             max_guard_senders: 64,
             guard_ack_timeout: 1_000_000_000,
+            managed_handoff_bound: 1_000_000,
+            managed_breach_limit: 3,
+            managed_breach_window: 60_000_000_000,
             startup_timeout: 30_000_000_000,
             max_stream_bytes: None,
             network: None,
@@ -2421,9 +2439,35 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         }
         let time = self.clock.now();
         let now = self.host_now();
-        for guard in self.guards.latch_managed(false, (time, now)) {
+        // A late exposure on any managed guard's route latches every
+        // managed guard (design §4: every guard on that route; the driver
+        // latches the superset).
+        let limit = (
+            self.config.managed_breach_limit,
+            self.config.managed_breach_window,
+        );
+        let all = self.guards.take_breaches(now, limit);
+        for guard in self.guards.latch_managed(all, (time, now)) {
             self.seal_guarded_reporting(guard);
         }
+    }
+
+    /// A managed guard's late exposures (karyos#683, design §4): those read
+    /// from its senders, oldest first and at most
+    /// [`crate::managed::LATE_KEPT`], how many they reported, and whether
+    /// they disabled it.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::UnknownGuard`] and [`DriverError::NotManaged`].
+    pub fn managed_late_exposures(
+        &self,
+        guard: GuardHandle,
+    ) -> Result<(Vec<karyos_sys::guard_lease::Breach>, u64, bool), DriverError> {
+        self.guards.check_known(guard)?;
+        self.guards
+            .late_exposures(guard)
+            .ok_or(DriverError::NotManaged)
     }
 
     /// Tests: replaces the host clock the managed guards read.
