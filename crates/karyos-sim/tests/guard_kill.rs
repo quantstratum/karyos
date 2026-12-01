@@ -7,8 +7,9 @@
 //! Each server hosts what a Cluster host runs: the shipped node with its
 //! replicated guards ([`ClusterNode::with_guards`]), a real driver
 //! ([`EmbeddedDriver`]) with one managed guard, the agent's delivery loop
-//! ([`GuardDelivery`]) between the two, and a gateway that sends while
-//! its driver's guard is open. Every clock is the server's simulated one:
+//! ([`GuardDelivery`]) between the two, and a gateway that offers on a
+//! publication the managed guard gates, every step whatever the guard
+//! word says, so the driver alone decides what goes through. Every clock is the server's simulated one:
 //! the core's, the driver's (claims and managed cutoffs alike) and the
 //! loop's, so a run is a function of its seed.
 //!
@@ -31,6 +32,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use karyos_archive::segment::Geometry;
+use karyos_client::{ClientPublication, ClientSubscription, MessageLimit, OfferOutcome};
 use karyos_cluster::DedupConfig;
 use karyos_cluster::custom::Custom;
 use karyos_cluster::driver::ConsensusCore;
@@ -43,7 +45,10 @@ use karyos_cluster::guard_follower::{
 use karyos_cluster::guards::{GuardBounds, GuardEntry, Profile};
 use karyos_cluster::node::GuardChange;
 use karyos_cluster::service::ContainerConfig;
-use karyos_driver::{DriverConfig, DriverError, EmbeddedDriver, GuardHandle, MonotonicClock};
+use karyos_driver::{
+    DriverConfig, DriverError, EmbeddedDriver, GuardHandle, MonotonicClock, StreamConfig,
+    StreamHandle,
+};
 use karyos_protocol::cnc::{
     ManagedCommand as Wire, ManagedId, ManagedOutcome, ManagedRequest, ManagedView,
 };
@@ -52,6 +57,12 @@ use karyos_sim::disk::{SimDisk, Survives};
 use karyos_sim::harness::delivery::{AppendService, Delivery, DeliveryServer};
 use karyos_sim::net::{LinkConfig, NodeId};
 use karyos_sim::scenarios;
+use karyos_sys::frame::Lane;
+use karyos_sys::log_buffer::{
+    DEFAULT_CLAIM_DEADLINE, LogBufferConfig, LossPolicy, PublicationMode, Role,
+};
+use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+use karyos_sys::term::TermId;
 
 type CoreMessage = <Custom as ConsensusCore>::Message;
 
@@ -214,6 +225,23 @@ impl GuardProposer for Proposals {
     }
 }
 
+/// What the gateway's offer on its guarded publication returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Offered {
+    /// Appended: the driver let it through.
+    Accepted,
+    /// The guard closed: the incarnation accepts nothing again.
+    Gated,
+    /// Anything else (back pressure, an admin action): nothing appended.
+    Retry,
+}
+
+/// The gateway's stream: `C_m` of its guard. An IPC stream is never
+/// submitted to a network backend, so each accepted message keeps its
+/// reservation: `C_m` covers every offer a run accepts, and the driver's
+/// gate alone stops the gateway.
+const MESSAGES: u64 = 256;
+
 /// A Cluster host: the node, its driver, the agent's loop and a gateway.
 struct Server {
     id: NodeId,
@@ -225,13 +253,21 @@ struct Server {
     proposals: Proposals,
     /// The agents started so far: each a new session.
     sessions: u64,
-    /// The gateway sends nothing while paused.
+    /// The gateway's stream, guarded by the managed guard, and its reader.
+    stream: StreamHandle,
+    reader: ClientSubscription,
+    /// The gateway's publication: taken once the guard opens, as an
+    /// application takes a new one after a reopen (GC-8).
+    publication: Option<ClientPublication>,
+    /// The gateway offers nothing while paused.
     paused: bool,
-    /// When the gateway found the guard open and sent: the time and the
-    /// event number.
-    sent: Vec<(u64, u64)>,
-    /// Each change of the driver's word: the time and whether it opened.
-    words: Vec<(u64, bool)>,
+    /// Each offer the gateway made, every unpaused step once it holds a
+    /// publication, whatever the guard word says: the time, the event
+    /// number and what the driver answered.
+    offers: Vec<(u64, u64, Offered)>,
+    /// Each change of the driver's word: the time, whether it opened and
+    /// the event number.
+    words: Vec<(u64, bool, u64)>,
     /// The driver's cutoff when it was last open.
     cutoff: Option<u64>,
 }
@@ -269,6 +305,32 @@ impl Server {
         .unwrap();
         driver.set_host_clock(host_now);
         let handle = driver.add_managed_guard("gateway").unwrap();
+        let stream = driver
+            .add_stream(StreamConfig {
+                buffer: LogBufferConfig {
+                    term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                    spare_slots: 3,
+                    max_subscribers: 4,
+                    mtu: DEFAULT_MTU,
+                    // The gateway offers 5 bytes: `C_m` of them fit half a term.
+                    max_reserved: 64,
+                    initial_term_id: TermId::new(7),
+                    lane: Lane::ZERO,
+                    session_id: 1,
+                    stream_id: 2,
+                    claim_deadline: DEFAULT_CLAIM_DEADLINE,
+                    publication: PublicationMode::Exclusive,
+                    schedule_capacity: 0,
+                },
+                allow_unconnected: true,
+                on_required_loss: LossPolicy::Hold,
+                conflation: None,
+            })
+            .unwrap();
+        if GATED {
+            driver.guard_stream(stream, handle, MESSAGES, None).unwrap();
+        }
+        let reader = driver.subscribe(stream, Role::Required).unwrap();
         Self {
             id,
             servers: (0..servers).collect(),
@@ -278,8 +340,11 @@ impl Server {
             agent: None,
             proposals: Proposals::default(),
             sessions: 0,
+            stream,
+            reader,
+            publication: None,
             paused: false,
-            sent: Vec::new(),
+            offers: Vec::new(),
             words: Vec::new(),
             cutoff: None,
         }
@@ -351,15 +416,34 @@ impl Server {
             }
         }
         let open = self.open();
-        if self.words.last().is_none_or(|&(_, was)| was != open) {
-            self.words.push((now, open));
+        if self.words.last().is_none_or(|&(_, was, _)| was != open) {
+            self.words.push((now, open, next_event()));
         }
         if open {
             self.cutoff = self.read().cutoff;
-            if !self.paused {
-                self.sent.push((now, next_event()));
-            }
         }
+        self.offer(now, open);
+        let _ = self.reader.poll(|_, _| {}, MessageLimit::new(64)).unwrap();
+    }
+
+    /// The gateway: while not paused, an offer on its guarded publication
+    /// every step, the driver alone deciding whether it goes through.
+    fn offer(&mut self, now: u64, open: bool) {
+        if self.paused {
+            return;
+        }
+        if self.publication.is_none() && open {
+            self.publication = Some(self.driver.borrow_mut().publication(self.stream).unwrap());
+        }
+        let Some(publication) = self.publication.as_mut() else {
+            return;
+        };
+        let offered = match publication.offer(b"order").unwrap() {
+            OfferOutcome::Accepted { .. } => Offered::Accepted,
+            OfferOutcome::Gated => Offered::Gated,
+            _ => Offered::Retry,
+        };
+        self.offers.push((now, next_event(), offered));
     }
 
     fn wrap(inner: Outbox<Delivery<CoreMessage>>, out: &mut Outbox<Message>) {
@@ -445,18 +529,16 @@ fn fence(sim: &Sim, id: NodeId) -> Option<u64> {
         .map(|guard| guard.fence)
 }
 
-/// What a run shows: per server, the gateway's sends and the word's
+/// What a run shows: per server, the gateway's offers and the word's
 /// changes; the kill's time; the isolated server's cutoff before it.
 #[derive(Debug, PartialEq, Eq)]
 struct Run {
-    sent: Vec<Vec<(u64, u64)>>,
-    words: Vec<Vec<(u64, bool)>>,
-    killed: u64,
+    offers: Vec<Vec<(u64, u64, Offered)>>,
+    words: Vec<Vec<(u64, bool, u64)>>,
     paused: usize,
     /// The event numbers of the pause and of the kill.
     pause_event: u64,
     kill_event: u64,
-    resumed: u64,
     isolated: usize,
     cutoff: u64,
     digest: u64,
@@ -518,10 +600,10 @@ fn kill(seed: u64) -> Run {
     // Every gateway sends for a while before the kill.
     sim.run_for(SENDING).unwrap();
     for &id in &all {
+        let accepted = accepted(&server(&sim, id).offers);
         assert!(
-            server(&sim, id).sent.len() >= 10,
-            "server {id} sent {} times while open",
-            server(&sim, id).sent.len()
+            accepted >= 10,
+            "server {id}: {accepted} offers accepted while open"
         );
     }
 
@@ -539,14 +621,12 @@ fn kill(seed: u64) -> Run {
         reason: 3,
     };
     check_operator_close(&close).unwrap();
-    let killed = sim.now();
     let kill_event = next_event();
     operator(&mut sim, SERVERS, close);
     until(&mut sim, "the connected drivers closed", |sim| {
         [at, paused].iter().all(|&id| !server(sim, id).open())
     });
     sim.node_mut(paused).unwrap().paused = false;
-    let resumed = sim.now();
     // The isolated server hears nothing: its driver closes itself at its
     // cutoff, with nothing from its agent.
     until(&mut sim, "the isolated driver closed", |sim| {
@@ -570,48 +650,75 @@ fn kill(seed: u64) -> Run {
     sim.run_for(2 * LIFETIME).unwrap();
     let cutoff = server(&sim, isolated).cutoff.unwrap();
     Run {
-        sent: all
+        offers: all
             .iter()
-            .map(|&id| server(&sim, id).sent.clone())
+            .map(|&id| server(&sim, id).offers.clone())
             .collect(),
         words: all
             .iter()
             .map(|&id| server(&sim, id).words.clone())
             .collect(),
-        killed,
         paused: usize::try_from(paused).unwrap(),
         pause_event,
         kill_event,
-        resumed,
         isolated: usize::try_from(isolated).unwrap(),
         cutoff,
         digest: sim.digest(),
     }
 }
 
-/// The time `id`'s word last closed at or after `from`, if it did.
-fn closed_after(run: &Run, id: usize, from: u64) -> u64 {
+/// Whether the gateway stream is guarded: a mutant run sets it false.
+const GATED: bool = true;
+
+/// The offers the driver accepted.
+fn accepted(offers: &[(u64, u64, Offered)]) -> usize {
+    offers
+        .iter()
+        .filter(|(_, _, offered)| *offered == Offered::Accepted)
+        .count()
+}
+
+/// When `id`'s word first closed after the kill: its time and event.
+fn closed_after(run: &Run, id: usize) -> (u64, u64) {
     run.words[id]
         .iter()
-        .find(|&&(at, open)| at >= from && !open)
-        .map(|&(at, _)| at)
+        .find(|&&(_, open, event)| event > run.kill_event && !open)
+        .map(|&(at, _, event)| (at, event))
         .unwrap()
 }
 
 /// C-GUARD-LOCAL through R-CORE-4: a kill through a replicated guard
 /// closes every driver, the connected ones through the Cluster and the
-/// isolated one at its own cutoff; no gateway sends after its driver
-/// closed, the paused one included once it resumes; nothing reopens; and
-/// the same seed gives the same run.
+/// isolated one at its own cutoff; once a driver closed, it accepts no
+/// gateway's offer and gates them, the paused gateway's first offer after
+/// it resumes included; nothing reopens; and the same seed gives the same
+/// run.
 #[test]
 fn a_kill_through_a_replicated_guard_closes_every_driver_and_no_gateway_sends_after() {
     for seed in scenarios::seeds() {
         let run = kill(seed);
         for id in 0..run.words.len() {
-            let closed = closed_after(&run, id, run.killed);
+            let (_, closed) = closed_after(&run, id);
+            let offers = &run.offers[id];
+            // The driver let offers through before the kill.
             assert!(
-                run.sent[id].iter().all(|&(at, _)| at < closed),
-                "seed {seed}: server {id} sent after its driver closed at {closed}"
+                accepted(offers) >= 10,
+                "seed {seed}: server {id} accepted {} offers",
+                accepted(offers)
+            );
+            // Once its word closed, the driver refused every offer: none
+            // accepted, and the gateway, offering every step, was gated.
+            assert!(
+                offers
+                    .iter()
+                    .all(|&(_, event, offered)| event < closed || offered != Offered::Accepted),
+                "seed {seed}: server {id} accepted an offer after its driver closed"
+            );
+            assert!(
+                offers
+                    .iter()
+                    .any(|&(_, event, offered)| event > closed && offered == Offered::Gated),
+                "seed {seed}: server {id} offered nothing that was gated after its close"
             );
             // Closed for good: nothing reopened it.
             assert!(
@@ -620,16 +727,27 @@ fn a_kill_through_a_replicated_guard_closes_every_driver_and_no_gateway_sends_af
                 run.words[id]
             );
         }
-        // The paused gateway sent nothing from its pause on: once resumed,
-        // its driver was closed.
+        // The paused gateway offered nothing while paused, and its first
+        // offer after it resumed was gated.
+        let paused = &run.offers[run.paused];
+        let (_, closed) = closed_after(&run, run.paused);
         assert!(
-            run.sent[run.paused]
+            paused
                 .iter()
-                .all(|&(_, event)| event < run.pause_event && event < run.kill_event),
-            "seed {seed}: the paused gateway sent after the kill"
+                .all(|&(_, event, _)| event < run.pause_event || event > closed),
+            "seed {seed}: the paused gateway offered while paused"
+        );
+        let first = paused
+            .iter()
+            .find(|&&(_, event, _)| event > run.kill_event)
+            .map(|&(_, _, offered)| offered);
+        assert_eq!(
+            first,
+            Some(Offered::Gated),
+            "seed {seed}: the paused gateway's first offer after its resume"
         );
         // The isolated server's driver closed by its cutoff plus `θ`.
-        let closed = closed_after(&run, run.isolated, run.killed);
+        let (closed, _) = closed_after(&run, run.isolated);
         assert!(
             closed <= run.cutoff + SLACK,
             "seed {seed}: the isolated driver closed at {closed}, cutoff {}",
