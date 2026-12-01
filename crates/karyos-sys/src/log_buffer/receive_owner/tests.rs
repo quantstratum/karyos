@@ -341,6 +341,50 @@ fn aborted_and_pad_records_state_their_extent() {
     assert_eq!(owner.rebuild_position(Lane::ZERO), Some(u64::from(TERM)));
 }
 
+/// Every hole after the first is listed in order, term bounded and capped
+/// by the caller's room (karyos#650).
+#[test]
+fn the_holes_after_the_first_are_listed_in_order_within_their_terms() {
+    let buffer = image(0);
+    let mut owner = owner(&buffer);
+    let t = u64::from(TERM);
+    let mut out = [(0u64, 0u32); 8];
+    assert_eq!(owner.holes_from(Lane::ZERO, 0, &mut out), Ok(0), "nothing covered");
+    // Covered: [64, 128), [192, 256), [512, 576) in term 0 and [64, 128) in
+    // term 1. Holes: [0, 64), [128, 192), [256, 512), [576, TERM), [t, t+64).
+    for offset in [64, 192, 512] {
+        assert_eq!(
+            recv(&mut owner, &data(0, offset, 64, 1)),
+            committed(u64::from(offset), 64)
+        );
+    }
+    assert_eq!(recv(&mut owner, &data(1, 64, 64, 1)), committed(t + 64, 64));
+    let expected = [
+        (0, 64),
+        (128, 64),
+        (256, 256),
+        (576, TERM - 576),
+        (t, 64),
+    ];
+    assert_eq!(owner.holes_from(Lane::ZERO, 0, &mut out), Ok(5));
+    assert_eq!(&out[..5], &expected);
+    assert_eq!(owner.first_hole(Lane::ZERO), Ok(Some(expected[0])));
+    // From a position: holes that start at or after it; a position inside
+    // a hole starts there.
+    assert_eq!(owner.holes_from(Lane::ZERO, 128, &mut out), Ok(4));
+    assert_eq!(&out[..4], &expected[1..]);
+    assert_eq!(owner.holes_from(Lane::ZERO, 320, &mut out), Ok(3));
+    assert_eq!(out[0], (320, 192));
+    // The caller's room caps the list.
+    let mut two = [(0u64, 0u32); 2];
+    assert_eq!(owner.holes_from(Lane::ZERO, 0, &mut two), Ok(2));
+    assert_eq!(two, [expected[0], expected[1]]);
+    assert_eq!(
+        owner.holes_from(Lane::try_new(1).unwrap(), 0, &mut out),
+        Err(ReceiveError::Foreign)
+    );
+}
+
 #[test]
 fn the_window_is_two_terms() {
     let buffer = image(0);

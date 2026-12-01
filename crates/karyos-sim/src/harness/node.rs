@@ -1626,8 +1626,9 @@ pub enum Observation {
     /// A leader-relative trigger of a case acted, at harness step `at`
     /// ([`super::workloads::LostReply`], C5 version 2's W5 retry).
     Triggered {
-        /// The trigger: `"cut"`, `"lost"`, `"crash"`, `"restart"`, or
-        /// `"deadline"` when the deadline's step ended.
+        /// The trigger: `"cut"`, `"lost"`, `"crash"`, `"restart"`,
+        /// `"deadline"` when the deadline's step ended, or `"hold apply"`
+        /// and `"release apply"` for R-CORE-4's delayed apply.
         what: &'static str,
         /// The server it acted on, the leader `L`.
         node: NodeId,
@@ -2289,6 +2290,12 @@ pub struct ServerNode<C: ConsensusCore> {
     /// where in the observations it was dropped: the harness crashes the
     /// server ([`ServerNode::take_crash_due`]).
     crash_due: Option<(NodeId, u64, u64, usize)>,
+    /// Set by [`ServerNode::hold_apply`]: its application is held from
+    /// this index (R-CORE-4's hook 2, quantstratum/karyos#748).
+    apply_held_from: Option<u64>,
+    /// The committed entries its driver handed out while the application
+    /// was held, in order, each with what the log held then.
+    held: VecDeque<(Entry, Applying)>,
     /// Its service answers differently (karyos#1038, tests).
     #[cfg(feature = "test-hooks")]
     alters_responses: bool,
@@ -2456,6 +2463,8 @@ impl<C: ConsensusCore> ServerNode<C> {
             drive_fault: DriveFault::None,
             crash_before_reply: false,
             crash_due: None,
+            apply_held_from: None,
+            held: VecDeque::new(),
             #[cfg(feature = "test-hooks")]
             alters_responses: false,
             ready: ReadyBuf::default(),
@@ -2518,6 +2527,8 @@ impl<C: ConsensusCore> ServerNode<C> {
             drive_fault: DriveFault::None,
             crash_before_reply: false,
             crash_due: None,
+            apply_held_from: None,
+            held: VecDeque::new(),
             #[cfg(feature = "test-hooks")]
             alters_responses: false,
             ready: ReadyBuf::default(),
@@ -3409,6 +3420,29 @@ impl<C: ConsensusCore> ServerNode<C> {
         self.crash_before_reply = true;
     }
 
+    /// Holds its application from the committed entry `from` on (R-CORE-4's
+    /// hook 2, quantstratum/karyos#748): the core keeps appending,
+    /// replicating and committing, and the server keeps admitting
+    /// requests, but each committed entry from `from` on waits, in order,
+    /// unapplied and unanswered, until [`ServerNode::release_apply`]. A
+    /// crash drops what waits, as a process's memory; the restart
+    /// replays it from the log.
+    pub fn hold_apply(&mut self, from: u64) {
+        self.apply_held_from = Some(from);
+    }
+
+    /// Releases a held application: what waits is applied, in order, at
+    /// the server's next drive.
+    pub fn release_apply(&mut self) {
+        self.apply_held_from = None;
+    }
+
+    /// The committed entries waiting for a held application.
+    #[must_use]
+    pub fn held_entries(&self) -> usize {
+        self.held.len()
+    }
+
     /// The first reply an armed crash dropped (its client, index and
     /// sequence) and the number of observations recorded before the drop,
     /// once: the harness then crashes the server.
@@ -3495,6 +3529,26 @@ impl<C: ConsensusCore> ServerNode<C> {
             &mut self.standby,
         );
         let mut recorded = Vec::new();
+        // A released hold (R-CORE-4's hook 2): what waited is applied first,
+        // in order, before anything the driver hands out now.
+        let held_from = self.apply_held_from;
+        let held = &mut self.held;
+        if held_from.is_none() {
+            while let Some((entry, applying)) = held.pop_front() {
+                let done = in_apply_window(|| {
+                    apply_committed::<C>(
+                        (&mut *service, &mut *pending, &mut *answering),
+                        standby.as_mut(),
+                        (base, acts, alters),
+                        &entry,
+                    )
+                });
+                if let Some(done) = done {
+                    let response = done.applied.is_some().then(|| answering.response.clone());
+                    recorded.push((entry, applying, done, response));
+                }
+            }
+        }
         let driven = drive_inner(
             &mut core,
             &mut log,
@@ -3510,6 +3564,12 @@ impl<C: ConsensusCore> ServerNode<C> {
                 out.push((to, Wire::Core(cluster, message)));
             },
             &mut |entry, applying| {
+                // Held (R-CORE-4's hook 2): it waits, behind anything
+                // already waiting.
+                if held_from.is_some_and(|from| entry.index >= from) || !held.is_empty() {
+                    held.push_back((entry.clone(), applying));
+                    return;
+                }
                 let done = in_apply_window(|| {
                     apply_committed::<C>(
                         (&mut *service, &mut *pending, &mut *answering),
@@ -4304,6 +4364,9 @@ impl<C: ConsensusCore> Node<Wire<C::Message>> for ServerNode<C> {
         self.pending.clear();
         self.crash_before_reply = false;
         self.crash_due = None;
+        // A held application dies with it; the restart replays the log.
+        self.apply_held_from = None;
+        self.held.clear();
         // Its transfers die with it: the restart's store reopen removes
         // what a receive wrote, unpublished.
         self.incoming = None;
