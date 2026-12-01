@@ -674,6 +674,8 @@ fn test_agent_audited_operations_a_replicated_close_is_acknowledged_per_driver_o
     west_done.remaining_work = 3;
     let mut west_settled = west_done;
     west_settled.remaining_work = 0;
+    // A later epoch applied counts, as the driver's `DriverClose` takes it.
+    west_settled.applied_epoch = Some(3);
     for (report, state) in [
         (east, AckState::Incomplete),
         (west, AckState::Unknown),
@@ -750,7 +752,7 @@ fn test_agent_audited_operations_a_replicated_close_is_acknowledged_per_driver_o
             ),
             (401, 1, 1, AckState::Effective.code(), 1, text(0, 0, 0, 0)),
             (401, 1, 2, AckState::Incomplete.code(), 1, text(3, 0, 0, 0)),
-            (401, 1, 2, AckState::Effective.code(), 1, text(0, 0, 0, 0)),
+            (401, 1, 2, AckState::Effective.code(), 3, text(0, 0, 0, 0)),
         ]
     );
     assert_eq!(

@@ -58,8 +58,11 @@
 //!   is answered [`AckAnswer::Unmatched`] and records nothing, so the
 //!   journal never shows an acknowledgement without its close.
 //! - **Derived state.** [`AckState`] is derived from the fields, never
-//!   given: effective only when the driver answered for that close, applied
-//!   it, registers a sender, has none pending and no backend work left.
+//!   given, as `DriverClose::effective` derives it: effective only when
+//!   the driver answered for that close, applied it or a later epoch,
+//!   registers a sender, has none pending and no backend work left. Its
+//!   overdue senders (a subset of the pending ones) and its unreachable
+//!   receivers are recorded, not part of the state.
 //! - **Each report.** Every report is recorded, a driver's pending part and
 //!   its later effective one alike: the entries are the history.
 
@@ -276,7 +279,7 @@ impl DriverCloseAck {
     pub fn state(&self, epoch: u64) -> AckState {
         if self.unanswered || self.stale {
             AckState::Unknown
-        } else if self.applied_epoch == Some(epoch)
+        } else if self.applied_epoch.is_some_and(|applied| applied >= epoch)
             && self.remaining_work == 0
             && self.pending_senders == 0
             && !self.no_senders
