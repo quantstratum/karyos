@@ -133,7 +133,7 @@ impl ManagedGuard {
             latched: state.latched,
             generation: state.generation,
             loss: self.loss,
-            recovery: self.recovery,
+            recovery: self.recovery.map(|(token, _)| token),
             cutoff: state.cutoff,
             live: state.cutoff.is_some_and(|cutoff| now < cutoff),
         }

@@ -1458,7 +1458,9 @@ impl<T: StreamTerms> Outbound<T> {
             guard.set_now(now);
             guard.between_gates();
             for (lane, closed) in closed.iter_mut().enumerate() {
-                *closed = LaneGate::aborting(&*guard, lane);
+                // A managed guard's lease holds repairs back as it holds
+                // first sends (karyos#683).
+                *closed = LaneGate::aborting(&*guard, lane) || guard.lease_holds(lane);
             }
         }
         // An authenticated publication repairs only under its sealer, and

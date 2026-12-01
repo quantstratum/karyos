@@ -117,7 +117,7 @@ fn recovery_needs_its_tokens_cutoff_then_a_reopen_in_one_step() {
     let view = managed.view(&word, 10);
     assert_eq!(
         (view.latched, view.recovery, view.cutoff),
-        (true, Some((9, 5)), Some(100))
+        (true, Some(9), Some(100))
     );
     assert_eq!(
         managed.apply(

@@ -517,6 +517,33 @@ impl Guards {
         else {
             return Err(DriverError::NotManaged);
         };
+        // The cutoff is checked first, and an expiry found here is the
+        // driver's own latch, audited as its own close, never under the
+        // command that came with it.
+        let expired = managed.expire(word, now).and_then(|latched| latched.closed);
+        let before = if expired.is_some() {
+            let latched = word.load(karyos_sys::sync::Ordering::Relaxed);
+            self.record(
+                time,
+                handle.guard,
+                before,
+                latched,
+                (0, Requester::InProcess, 0),
+                AuditOutcome::Closed,
+            );
+            self.note_close(handle, latched >> 1, time);
+            latched
+        } else {
+            before
+        };
+        let Some(managed) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)
+            .and_then(|entry| entry.managed.as_mut())
+        else {
+            return Err(DriverError::NotManaged);
+        };
         let outcome = match request {
             ManagedRequest::Command(command) => match managed.apply(word, command, now) {
                 Ok(_) => ManagedOutcome::Applied,
@@ -549,7 +576,7 @@ impl Guards {
         Ok(ManagedAnswer {
             outcome,
             view,
-            closed,
+            closed: closed || expired.is_some(),
         })
     }
 

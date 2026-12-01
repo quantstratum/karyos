@@ -1836,8 +1836,6 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 }
                 Response::ManagedState {
                     request,
-                    guard,
-                    id,
                     outcome: answer.outcome,
                     view: answer.view,
                 }
@@ -6477,22 +6475,16 @@ mod tests {
             },
             Response::ManagedState {
                 request: request(4),
-                guard: managed.id(),
-                id: id(2),
                 outcome: ManagedOutcome::Applied,
-                view: latched(1, Some((token, 8)), Some(5_000)),
+                view: latched(1, Some(token), Some(5_000)),
             },
             Response::ManagedState {
                 request: request(5),
-                guard: managed.id(),
-                id: id(3),
                 outcome: ManagedOutcome::Stale,
-                view: latched(1, Some((token, 8)), Some(5_000)),
+                view: latched(1, Some(token), Some(5_000)),
             },
             Response::ManagedState {
                 request: request(6),
-                guard: managed.id(),
-                id: id(4),
                 outcome: ManagedOutcome::Applied,
                 view: ManagedView {
                     word: 2,
@@ -6526,6 +6518,77 @@ mod tests {
             driver.reopen_guard(managed, 2, 9),
             Err(DriverError::ManagedGuard)
         ));
+    }
+
+    static CMD_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn cmd_host() -> u64 {
+        CMD_HOST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// karyos#683 review: an expiry that a command finds before the duty
+    /// does is the driver's own latch, audited as the driver's close, never
+    /// under the command's requester and operation.
+    #[test]
+    fn an_expiry_a_command_finds_is_audited_as_the_drivers_close() {
+        use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+        CMD_HOST.store(10, std::sync::atomic::Ordering::Relaxed);
+        let (mut driver, _stream) = driver_with_stream();
+        driver.set_host_clock(cmd_host);
+        let guard = driver.add_managed_guard("replicated").unwrap();
+        let id = |sequence| ManagedId {
+            session: 3,
+            sequence,
+        };
+        let token = 1 << 63;
+        for (sequence, command) in [
+            (
+                1,
+                ManagedCommand::RecoveryCutoff {
+                    generation: 0,
+                    token,
+                    until: 100,
+                    grant: 1,
+                },
+            ),
+            (
+                2,
+                ManagedCommand::RecoveryReopen {
+                    word: 1,
+                    generation: 0,
+                    token,
+                },
+            ),
+        ] {
+            let (outcome, _) = driver
+                .managed_guard(guard, id(sequence), ManagedRequest::Command(command))
+                .unwrap();
+            assert_eq!(outcome, ManagedOutcome::Applied);
+        }
+        CMD_HOST.store(100, std::sync::atomic::Ordering::Relaxed);
+        // No duty ran: the extension finds the expiry, latches, and is
+        // refused on the generation it raised.
+        let (outcome, view) = driver
+            .managed_guard(
+                guard,
+                id(3),
+                ManagedRequest::Command(ManagedCommand::ExtendCutoff {
+                    generation: 0,
+                    until: 500,
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            (outcome, view.latched, view.word),
+            (ManagedOutcome::Stale, true, 3)
+        );
+        let closes: Vec<_> = driver
+            .guard_audit()
+            .records
+            .into_iter()
+            .filter(|record| record.outcome == crate::guards::AuditOutcome::Closed)
+            .map(|record| (record.requester, record.operation))
+            .collect();
+        assert_eq!(closes, [(crate::guards::Requester::InProcess, 0)]);
     }
 
     /// karyos#683 (design §3, "Driver-owned expiry"): with no agent at all,
@@ -6576,6 +6639,12 @@ mod tests {
         // At it, the duty closes and latches it, with nothing asked.
         DUTY_HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
         let _ = driver.do_work().unwrap();
+        // An expiry a command finds is the driver's own close, never
+        // audited under the command (karyos#683 review).
+        assert!(!driver.guard_audit().records.iter().any(|record| {
+            record.outcome == crate::guards::AuditOutcome::Closed
+                && record.requester == crate::guards::Requester::Client(0)
+        }));
         let state = driver.guard_state(guard).unwrap();
         assert_eq!((state.epoch, state.open), (3, false));
         let (_, view) = run(&mut driver, ManagedRequest::Read);

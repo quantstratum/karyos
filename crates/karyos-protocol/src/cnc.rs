@@ -51,7 +51,7 @@
 //! | `0x89` | `GuardState` | client | sequence | guard | guard word (`karyos_sys::guard`) |
 //! | `0x8A` | `NetworkSubscriptionReady` | client | sequence | registration | bound family, port and scope (see below) |
 //! | `0x8B` | `RateState` | client | sequence | stream and session as `AddPublication` | the policy version after the change |
-//! | `0x8C` | `ManagedState` | client | sequence | guard | command id and the guard's view (see below) |
+//! | `0x8C` | `ManagedState` | client | sequence | outcome, flags and loss count (see below) | the guard's epoch, then its generation, cutoff and recovery token |
 //!
 //! `NetworkSubscriptionReady` is exactly six words: client, sequence,
 //! registration, then the subscription's bound local address in words 3
@@ -133,12 +133,15 @@
 //! | 6 | `Invalidate` | generation | | | |
 //!
 //! Every cutoff is host monotonic time. The answer is `ManagedState`,
-//! exactly thirteen words: client, sequence, guard, the command id's two
-//! words, the outcome (0 read, 1 applied, 2 stale, 3 condition, 4 word),
-//! then the guard after it: its epoch, flags (bit 0 latched, bit 1 live,
-//! bit 2 a recovery cutoff installed, bit 3 a cutoff set; the others
-//! zero), the latch generation, the loss count, the recovery cutoff's
-//! token and grant index (0 without one) and the cutoff (0 without one).
+//! exactly seven words, the longest a response may be: client, sequence
+//! (which names the command: the id is the requester's), then the guard
+//! after it. Word 2 holds the outcome in bits 2 to 0 (0 read, 1 applied,
+//! 2 stale, 3 condition, 4 word), flags in bits 7 to 3 (bit 3 latched,
+//! bit 4 live, bit 5 a recovery cutoff installed, bit 6 a cutoff set, bit
+//! 7 zero) and the loss count in bits 63 to 8; then the epoch, the latch
+//! generation, the cutoff (0 without one) and the installed recovery
+//! cutoff's token (0 without one). Its grant stays the requester's own
+//! record: it sent it.
 //! `ManagedAttach` (one word, the sequence) latches every managed guard,
 //! closing every open one, and raises each generation, so a command a
 //! previous agent left in flight is refused; it answers
@@ -399,9 +402,10 @@ pub const MAX_COMMAND_LENGTH: usize =
     };
 /// Words of an encoded `ConflatedReady`: four, and the configuration.
 const CONFLATED_READY_WORDS: usize = 7;
-/// Largest encoded response, in bytes: `ManagedState` (karyos#683).
-pub const MAX_RESPONSE_LENGTH: usize = MANAGED_STATE_WORDS * 8;
-const _: () = assert!(CONFLATED_READY_WORDS <= MANAGED_STATE_WORDS);
+/// Largest encoded response, in bytes: `ConflatedReady`, and
+/// `ManagedState` (karyos#683), which is as long.
+pub const MAX_RESPONSE_LENGTH: usize = CONFLATED_READY_WORDS * 8;
+const _: () = assert!(MANAGED_STATE_WORDS <= CONFLATED_READY_WORDS);
 /// Largest encoded driver event, in bytes: `ImageAvailable`.
 pub const MAX_EVENT_LENGTH: usize = IMAGE_AVAILABLE_WORDS * 8;
 /// Words of an encoded `ImageAvailable`.
@@ -448,7 +452,7 @@ const MANAGED_STATE: u32 = 0x8C;
 /// Words of an encoded `ManagedGuard`.
 const MANAGED_GUARD_WORDS: usize = 9;
 /// Words of an encoded `ManagedState`.
-const MANAGED_STATE_WORDS: usize = 13;
+const MANAGED_STATE_WORDS: usize = 7;
 /// Words of an encoded `RateChange`.
 const RATE_CHANGE_WORDS: usize = 11;
 
@@ -1484,7 +1488,7 @@ impl ManagedOutcome {
 }
 
 /// A managed guard as the driver reports it (the follower's
-/// `DriverGuard`).
+/// `DriverGuard`, with the recovery cutoff named by its token).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ManagedView {
     /// The local epoch: odd closed, even open.
@@ -1493,49 +1497,58 @@ pub struct ManagedView {
     pub latched: bool,
     /// The latch generation.
     pub generation: u64,
-    /// The losses the driver counted for it.
+    /// The losses the driver counted for it, below `2^56`.
     pub loss: u64,
-    /// The installed recovery cutoff's token and grant index.
-    pub recovery: Option<(u64, u64)>,
+    /// The token of the installed recovery cutoff.
+    pub recovery: Option<u64>,
     /// The cutoff, host time.
     pub cutoff: Option<u64>,
     /// Whether the driver's clock was before the cutoff.
     pub live: bool,
 }
 
+/// The loss counts word 2 of `ManagedState` holds: below `2^56`; a larger
+/// count is written as the largest.
+const MANAGED_LOSS_LIMIT: u64 = (1 << 56) - 1;
+
 impl ManagedView {
-    const fn words(self) -> [u64; 7] {
-        let (token, grant) = match self.recovery {
-            Some(recovery) => recovery,
-            None => (0, 0),
-        };
+    /// Word 2 (with `outcome`) and words 3 to 6.
+    const fn words(self, outcome: ManagedOutcome) -> [u64; 5] {
         let flags = self.latched as u64
             | (self.live as u64) << 1
             | (self.recovery.is_some() as u64) << 2
             | (self.cutoff.is_some() as u64) << 3;
+        let loss = if self.loss > MANAGED_LOSS_LIMIT {
+            MANAGED_LOSS_LIMIT
+        } else {
+            self.loss
+        };
+        let status = outcome.word() | flags << 3 | loss << 8;
         let cutoff = match self.cutoff {
             Some(cutoff) => cutoff,
             None => 0,
         };
-        [
-            self.word,
-            flags,
-            self.generation,
-            self.loss,
-            token,
-            grant,
-            cutoff,
-        ]
+        let token = match self.recovery {
+            Some(token) => token,
+            None => 0,
+        };
+        [status, self.word, self.generation, cutoff, token]
     }
 
-    const fn from_words(words: [u64; 7]) -> Option<Self> {
-        let [word, flags, generation, loss, token, grant, cutoff] = words;
+    /// The outcome and view of words 2 to 6; `None` for a reserved bit, an
+    /// unknown outcome, or a cutoff or token without its flag.
+    const fn from_words(words: [u64; 5]) -> Option<(ManagedOutcome, Self)> {
+        let [status, word, generation, cutoff, token] = words;
+        let Some(outcome) = ManagedOutcome::from_word(status & 7) else {
+            return None;
+        };
+        let flags = (status >> 3) & 0x1F;
         if flags >> 4 != 0 {
             return None;
         }
         let recovery = if flags & 4 != 0 {
-            Some((token, grant))
-        } else if token == 0 && grant == 0 {
+            Some(token)
+        } else if token == 0 {
             None
         } else {
             return None;
@@ -1547,15 +1560,18 @@ impl ManagedView {
         } else {
             return None;
         };
-        Some(Self {
-            word,
-            latched: flags & 1 != 0,
-            generation,
-            loss,
-            recovery,
-            cutoff,
-            live: flags & 2 != 0,
-        })
+        Some((
+            outcome,
+            Self {
+                word,
+                latched: flags & 1 != 0,
+                generation,
+                loss: status >> 8,
+                recovery,
+                cutoff,
+                live: flags & 2 != 0,
+            },
+        ))
     }
 }
 
@@ -1920,14 +1936,11 @@ pub enum Response {
         /// The policy version after the change.
         version: u64,
     },
-    /// A managed guard after a `ManagedGuard` (karyos#683).
+    /// A managed guard after a `ManagedGuard` (karyos#683): the request's
+    /// sequence names the command.
     ManagedState {
         /// The request.
         request: RequestId,
-        /// The guard.
-        guard: u64,
-        /// The command's id.
-        id: ManagedId,
         /// How it was answered.
         outcome: ManagedOutcome,
         /// The guard after it.
@@ -3243,27 +3256,19 @@ impl Response {
             ),
             Self::ManagedState {
                 request,
-                guard,
-                id,
                 outcome,
                 view,
             } => {
-                let [word, flags, generation, loss, token, grant, cutoff] = view.words();
+                let [status, word, generation, cutoff, token] = view.words(outcome);
                 write_words(
                     &[
                         request.client,
                         request.sequence,
-                        guard,
-                        id.session,
-                        id.sequence,
-                        outcome.word(),
+                        status,
                         word,
-                        flags,
                         generation,
-                        loss,
-                        token,
-                        grant,
                         cutoff,
+                        token,
                     ],
                     out,
                 )
@@ -3390,33 +3395,13 @@ impl Response {
                 })
             }
             MANAGED_STATE => {
-                let [
-                    client,
-                    sequence,
-                    guard,
-                    session,
-                    id,
-                    outcome,
-                    word,
-                    flags,
-                    generation,
-                    loss,
-                    token,
-                    grant,
-                    cutoff,
-                ] = read_words::<MANAGED_STATE_WORDS>(type_id, bytes)?;
-                let outcome =
-                    ManagedOutcome::from_word(outcome).ok_or(CncError::Reserved { type_id })?;
-                let view =
-                    ManagedView::from_words([word, flags, generation, loss, token, grant, cutoff])
+                let [client, sequence, status, word, generation, cutoff, token] =
+                    read_words::<MANAGED_STATE_WORDS>(type_id, bytes)?;
+                let (outcome, view) =
+                    ManagedView::from_words([status, word, generation, cutoff, token])
                         .ok_or(CncError::Reserved { type_id })?;
                 Ok(Self::ManagedState {
                     request: RequestId { client, sequence },
-                    guard,
-                    id: ManagedId {
-                        session,
-                        sequence: id,
-                    },
                     outcome,
                     view,
                 })
@@ -5112,7 +5097,7 @@ mod tests {
         };
         let length = response.encode(&mut out).unwrap();
         assert_eq!(response.type_id(), 0x88);
-        assert_eq!(length, 7 * 8);
+        assert_eq!(length, MAX_RESPONSE_LENGTH);
         assert_eq!(
             &out[..length],
             &[
@@ -7351,7 +7336,11 @@ mod image_start_join_vectors {
 /// karyos#683: the managed guard commands and their answer.
 #[cfg(test)]
 mod managed_tests {
-    #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "tests, as ADR-0007 allows"
+    )]
 
     use super::*;
 
@@ -7451,7 +7440,7 @@ mod managed_tests {
                 latched: false,
                 generation: 4,
                 loss: 2,
-                recovery: Some((1 << 63 | 3, 12)),
+                recovery: Some(1 << 63 | 3),
                 cutoff: Some(5_000),
                 live: true,
             },
@@ -7468,45 +7457,28 @@ mod managed_tests {
                     client: 3,
                     sequence: 9,
                 },
-                guard: 2,
-                id: ID,
                 outcome,
                 view,
             };
             let mut out = [0u8; MAX_RESPONSE_LENGTH];
             let length = state.encode(&mut out).unwrap();
-            assert_eq!(length, MAX_RESPONSE_LENGTH);
+            assert_eq!(length, MAX_RESPONSE_LENGTH, "the longest response");
             assert_eq!(Response::decode(MANAGED_STATE, &out[..length]), Ok(state));
         }
-        let encoded = |flags: u64, token: u64, cutoff: u64, outcome: u64| {
-            let all = [
-                3,
-                9,
-                2,
-                ID.session,
-                ID.sequence,
-                outcome,
-                1,
-                flags,
-                0,
-                0,
-                token,
-                0,
-                cutoff,
-            ];
+        let encoded = |status: u64, cutoff: u64, token: u64| {
             let mut bytes = Vec::new();
-            for word in all {
+            for word in [3, 9, status, 1, 0, cutoff, token] {
                 bytes.extend_from_slice(&word.to_le_bytes());
             }
             bytes
         };
-        // A reserved flag, a token without its flag, a cutoff without its
+        // A reserved flag, a cutoff without its flag, a token without its
         // flag, an unknown outcome.
         for bytes in [
-            encoded(1 << 4, 0, 0, 0),
-            encoded(0, 5, 0, 0),
-            encoded(0, 0, 5, 0),
-            encoded(0, 0, 0, 5),
+            encoded(1 << 7, 0, 0),
+            encoded(0, 5, 0),
+            encoded(0, 0, 5),
+            encoded(5, 0, 0),
         ] {
             assert_eq!(
                 Response::decode(MANAGED_STATE, &bytes),
@@ -7515,6 +7487,26 @@ mod managed_tests {
                 })
             );
         }
+        // The loss count saturates at 2^56 - 1.
+        let state = Response::ManagedState {
+            request: RequestId {
+                client: 3,
+                sequence: 9,
+            },
+            outcome: ManagedOutcome::Read,
+            view: ManagedView {
+                loss: u64::MAX,
+                ..views[0]
+            },
+        };
+        let mut out = [0u8; MAX_RESPONSE_LENGTH];
+        let length = state.encode(&mut out).unwrap();
+        let Ok(Response::ManagedState { view, .. }) =
+            Response::decode(MANAGED_STATE, &out[..length])
+        else {
+            panic!("decodes");
+        };
+        assert_eq!(view.loss, (1 << 56) - 1);
     }
 
     #[test]

@@ -1283,9 +1283,26 @@ impl GuardGate {
         self.lease = lease;
     }
 
+    /// Whether a managed guard's lease holds `lane` back now: latched, past
+    /// its cutoff, or not read whole (karyos#683). A gate without a lease
+    /// holds nothing back. Repairs, which do not pass this gate's check,
+    /// read it before they run (design §4: every send and every retry).
+    #[must_use]
+    pub fn lease_holds(&self, lane: usize) -> bool {
+        self.lease.is_some()
+            && self
+                .lanes
+                .get(lane)
+                .is_none_or(|state| !self.lease_admits(state.epoch))
+    }
+
     /// Whether the lease, if any, admits open epoch `epoch` now: the word
     /// still at it, the latch clear, the clock before the cutoff. A read
-    /// that overlaps the driver's write refuses.
+    /// that overlaps the driver's write refuses. "Now" is the cycle's
+    /// timestamp, from the last [`GuardGate::set_now`]: the check that
+    /// bounds the exposure itself is the backend handoff's, with its own
+    /// clock reading immediately before the send (stage 2b, design §4);
+    /// this one only stops a cycle from offering work.
     fn lease_admits(&self, epoch: u64) -> bool {
         self.lease.as_ref().is_none_or(|lease| {
             lease
