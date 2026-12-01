@@ -42,9 +42,9 @@ pub use karyos_protocol::cnc::{ManagedCommand, ManagedView};
 /// carry a managed guard").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffRoute {
-    /// UDP sockets (\`sendmmsg\`): the kernel takes the batch in the call.
+    /// UDP sockets (`sendmmsg`): the kernel takes the batch in the call.
     Sockets,
-    /// io_uring without SQPOLL, \`t1\` read after \`io_uring_enter\`.
+    /// io_uring without SQPOLL, `t1` read after `io_uring_enter`.
     Uring,
     /// io_uring with SQPOLL: the kernel consumes the ring after the call.
     UringSqpoll,
@@ -58,7 +58,7 @@ impl HandoffRoute {
     ///
     /// # Errors
     ///
-    /// [\`crate::error::DriverError::ManagedRouteUnsupported\`] for io_uring
+    /// [`crate::error::DriverError::ManagedRouteUnsupported`] for io_uring
     /// with SQPOLL and AF_XDP.
     pub const fn carries_managed(self) -> Result<(), crate::error::DriverError> {
         match self {
