@@ -211,6 +211,47 @@ pub struct Resolution {
     pub reopen_fence: u64,
 }
 
+/// Why the managed guards' route was disabled (design §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableCause {
+    /// Breaches: `N` in one window, one recorded more than `θ` after its
+    /// `t1` or by an overrunning pass, several read together, or a full
+    /// history.
+    Breaches,
+    /// The durable state could not be stored.
+    Store,
+    /// A stored state could not be read.
+    Unreadable,
+    /// A stored state was disabled, or held more breaches than kept.
+    Restored,
+}
+
+/// The managed guards' route disables, by cause.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteDisables {
+    /// By breaches.
+    pub breaches: u64,
+    /// By a failed store.
+    pub store: u64,
+    /// By an unreadable state.
+    pub unreadable: u64,
+    /// By a restored state.
+    pub restored: u64,
+}
+
+impl RouteDisables {
+    /// Counts one disable for `cause`.
+    pub fn note(&mut self, cause: DisableCause) {
+        let count = match cause {
+            DisableCause::Breaches => &mut self.breaches,
+            DisableCause::Store => &mut self.store,
+            DisableCause::Unreadable => &mut self.unreadable,
+            DisableCause::Restored => &mut self.restored,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
 /// The managed duty passes that overran `θ` (design §3, `cutoff_overrun`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Overruns {
@@ -286,6 +327,8 @@ pub struct Durable {
     pub breaches: Vec<(u128, u64)>,
     /// The pending senders: sender, close epoch, driver clock time.
     pub pending: Vec<(u64, u64, u64)>,
+    /// Pending senders not kept past [`PENDING_KEPT`].
+    pub pending_dropped: u64,
 }
 
 impl Default for ManagedGuard {
@@ -433,8 +476,10 @@ impl ManagedGuard {
         self.dirty = true;
     }
 
-    /// Disables it (design §4): its reopens are refused for good.
-    pub fn disable(&mut self) {
+    /// Disables it (design §4): its reopens are refused for good. Only the
+    /// route's disable sets it ([`crate::guards`] for every managed guard,
+    /// from `EmbeddedDriver::disable_managed_route`), which also latches.
+    pub(crate) fn disable(&mut self) {
         if !self.disabled {
             self.disabled = true;
             self.dirty = true;
@@ -463,6 +508,7 @@ impl ManagedGuard {
             }
             if self.outstanding.len() >= PENDING_KEPT {
                 self.pending_dropped = self.pending_dropped.saturating_add(1);
+                self.dirty = true;
                 continue;
             }
             self.outstanding.push(Pending {
@@ -538,6 +584,7 @@ impl ManagedGuard {
                     .iter()
                     .map(|pending| (pending.sender, pending.epoch, pending.since))
                     .collect(),
+                pending_dropped: self.pending_dropped,
             },
             self.dirty,
         )
@@ -578,17 +625,19 @@ impl ManagedGuard {
     }
 
     /// Restores the durable state an earlier run stored, at start, on boot
-    /// `boot` at host time `now` (design §§4, 7): the disabled flag; each
-    /// breach, placed at `now` when it was read on another boot (or
-    /// `boot` is unknown, 0) or ahead of `now`; the pending senders,
-    /// unresolved for good.
-    pub fn restore(&mut self, durable: &Durable, boot: u128, now: u64) {
-        if durable.disabled {
-            self.disabled = true;
-        }
+    /// `boot` at host time `now` (design §§4, 7): each breach, placed at
+    /// `now` when it was read on another boot (or `boot` is unknown, 0) or
+    /// ahead of `now`; the pending senders, unresolved for good; the
+    /// dropped count. Returns whether the route must be disabled: stored
+    /// disabled, or more breaches than [`HISTORY_KEPT`]. It never sets the
+    /// flag itself: the driver disables the route, which latches.
+    #[must_use]
+    pub fn restore(&mut self, durable: &Durable, boot: u128, now: u64) -> bool {
+        let mut disable = durable.disabled;
+        self.pending_dropped = self.pending_dropped.saturating_add(durable.pending_dropped);
         for &(at, t1) in &durable.breaches {
             if self.history.len() >= HISTORY_KEPT {
-                self.disabled = true;
+                disable = true;
                 break;
             }
             let comparable = boot != 0 && at == boot && t1 <= now;
@@ -610,6 +659,7 @@ impl ManagedGuard {
         // Stored again under this boot, so a later restart on it keeps
         // each breach where it was placed now.
         self.dirty = true;
+        disable
     }
 
     /// The late exposures read, oldest first, at most [`LATE_KEPT`], and

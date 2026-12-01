@@ -10,7 +10,8 @@
 //! durable replace.
 //!
 //! A state that cannot be read is never taken as empty: the driver then
-//! disables every managed guard (fail closed).
+//! disables and latches every managed guard (fail closed), as it does for
+//! a state stored disabled.
 
 use crate::managed::Durable;
 use crate::remote_guard::MarkError;
@@ -33,7 +34,11 @@ pub trait ManagedStore: core::fmt::Debug {
 }
 
 /// The format's first line.
-const FORMAT: &str = "karyos-managed-guard-v1";
+const FORMAT: &str = "karyos-managed-guard-v2";
+
+/// The format's first line before the dropped pending senders were stored
+/// (a state written by an earlier build): it is read with none dropped.
+const FORMAT_V1: &str = "karyos-managed-guard-v1";
 
 /// The largest state file read: the format line, the flag, and the kept
 /// breaches and pending senders, with room.
@@ -78,17 +83,15 @@ fn file_name(guard: &str) -> Option<String> {
 /// Parses a state file; `None` when it is malformed.
 fn parse(text: &str) -> Option<Durable> {
     let mut lines = text.split('\n');
-    if lines.next() != Some(FORMAT) {
-        return None;
-    }
+    let v1 = match lines.next() {
+        Some(FORMAT) => false,
+        Some(FORMAT_V1) => true,
+        _ => return None,
+    };
     let disabled = match lines.next() {
         Some("disabled=0") => false,
         Some("disabled=1") => true,
         _ => return None,
-    };
-    let mut durable = Durable {
-        disabled,
-        ..Durable::default()
     };
     let number = |value: &str| -> Option<u64> {
         value
@@ -96,6 +99,16 @@ fn parse(text: &str) -> Option<Durable> {
             .all(|byte| byte.is_ascii_digit())
             .then(|| value.parse::<u64>().ok())
             .flatten()
+    };
+    let pending_dropped = if v1 {
+        0
+    } else {
+        number(lines.next()?.strip_prefix("dropped=")?)?
+    };
+    let mut durable = Durable {
+        disabled,
+        pending_dropped,
+        ..Durable::default()
     };
     let mut ended = false;
     for line in lines {
@@ -130,7 +143,11 @@ fn parse(text: &str) -> Option<Durable> {
 
 /// The text of a state file.
 fn render(durable: &Durable) -> String {
-    let mut text = format!("{FORMAT}\ndisabled={}\n", u8::from(durable.disabled));
+    let mut text = format!(
+        "{FORMAT}\ndisabled={}\ndropped={}\n",
+        u8::from(durable.disabled),
+        durable.pending_dropped
+    );
     for (boot, t1) in &durable.breaches {
         text.push_str(&format!("breach={boot:032x}:{t1}\n"));
     }
