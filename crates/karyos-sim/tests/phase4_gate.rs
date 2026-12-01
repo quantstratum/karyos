@@ -375,6 +375,20 @@ fn test_cluster_release_before_persistence_is_caught() {
 
 // Gate item 3: partition and crash simulation.
 
+/// The step bound of [`partitions`]. Once a leader holds, the 96
+/// operations (4 clients, window 1, 24 each) over the lossy links take
+/// about 690 steps: a request, its append and its reply each wait 1 to 8
+/// steps and some are lost and retried. Before that, the election can take
+/// most of the faults' window: under seed 122 of the CI corpus, with
+/// the leader isolated at step 65 and healed at 200, the two other
+/// servers split their votes in terms 3 to 6 (their election timeouts,
+/// 16 to 32 ticks, against a pre-vote and a vote of up to 8 steps each
+/// way), the term 7 leader of step 218 is displaced at once by the healed
+/// server's longer log, and the term 8 leader holds from step 234; its
+/// clients finish at step 924. 900 steps failed that seed's liveness
+/// with no safety violation; 1,500 passes it, with margin.
+const PARTITION_STEPS: u64 = 1_500;
+
 /// The faults of C1: lossy, reordering and duplicating links with
 /// delays, skewed clocks, a two-way isolation, a one-way cut, a split,
 /// and crashed nodes restarted; each case under each of C2's crash modes.
@@ -433,7 +447,7 @@ fn partitions() -> Vec<Case> {
             case.drift_ppm = vec![0, 200, -200];
             case.survives = survives;
             case.schedule = schedule.clone();
-            case.steps = 900;
+            case.steps = PARTITION_STEPS;
             cases.push(case);
         }
     }
