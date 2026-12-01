@@ -158,11 +158,17 @@ impl LeaseCell {
         self.breach_t0.store(breach.t0, Ordering::Relaxed);
         self.breach_t1.store(breach.t1, Ordering::Relaxed);
         self.breach_cutoff.store(breach.cutoff, Ordering::Relaxed);
-        let _ = self
-            .breaches
-            .try_update(Ordering::Release, Ordering::Relaxed, |count| {
-                Some(count.saturating_add(1))
-            });
+        // A compare-exchange loop, not `try_update`: loom's atomics (the
+        // `loom` gate) do not have it.
+        let mut count = self.breaches.load(Ordering::Relaxed);
+        while let Err(seen) = self.breaches.compare_exchange_weak(
+            count,
+            count.saturating_add(1),
+            Ordering::Release,
+            Ordering::Relaxed,
+        ) {
+            count = seen;
+        }
     }
 
     /// The late exposures reported so far, and the last one's times
