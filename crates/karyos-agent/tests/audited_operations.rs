@@ -8,9 +8,12 @@
 //! hold goes ahead and still inhibits a purge with the journal down; a
 //! release and a purge fail closed); a relayed operator and the relay
 //! recorded apart; every request ending in an outcome or inside an
-//! unknown interval. The guard close and reopen clauses are in
-//! `tests/operations.rs`; the standby promotion and the replicated close
-//! wait on karyos#714 and karyos#703.
+//! unknown interval. The standby promotion is the product Cluster's
+//! registered admin command `promote` (SPEC §11; karyos#1316), tested by
+//! unauthorised and authorised operators, with the journal down, relayed,
+//! and to its outcome or unknown interval; a replicated close is imported
+//! by operation id and a stale one refused. The guard close and reopen
+//! clauses are in `tests/operations.rs`.
 
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
@@ -22,8 +25,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use karyos_agent::cluster_admin::{
+    AdminCommand, Authority, ClusterGateway, ClusterReply, RefusalCode, Submission,
+};
+use karyos_agent::guard_import::{Action, GuardDecision, ImportAnswer, ImportRefusal};
 use karyos_agent::journal::retention::{REFUSED, refusal_word};
-use karyos_agent::journal::{HISTORY_MAX, Journal, JournalRecord, Kind};
+use karyos_agent::journal::{HISTORY_MAX, Journal, JournalRecord, Kind, UNKNOWN_OUTCOME};
 use karyos_agent::retention::{RangeOutcome, RetentionBackend, RetentionReply};
 use karyos_agent::server::{ApiConfig, Principal, Role, Served, Server};
 use karyos_agent::{Agent, AgentConfig};
@@ -368,5 +375,266 @@ fn test_agent_audited_operations_every_request_ends_in_an_outcome_or_an_unknown_
             .any(|record| record.kind == Kind::PurgeOutcome && record.operation == 99)
     );
     assert_eq!(records[at + 1].kind, Kind::UnknownInterval);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A product Cluster that registers standby promotion as the admin
+/// command `promote` (SPEC §11: a standby is promoted by its product's
+/// Cluster, never by an agent operation; karyos#1316), for administrators
+/// only. It records each submission, and answers with the log index it
+/// sequenced the promotion at, or no answer when `lose` is set.
+#[derive(Debug, Default, Clone)]
+struct Standby {
+    submitted: Arc<Mutex<Vec<(u64, u32, u64)>>>,
+    lose: Arc<Mutex<bool>>,
+}
+
+impl ClusterGateway for Standby {
+    fn commands(&self) -> Vec<AdminCommand> {
+        vec![AdminCommand::new("promote", Authority::Administrator).unwrap()]
+    }
+
+    fn submit(&mut self, submission: &Submission<'_>) -> ClusterReply {
+        let mut submitted = self.submitted.lock().unwrap();
+        submitted.push((submission.operation, submission.operator, submission.relay));
+        if *self.lose.lock().unwrap() {
+            return ClusterReply::NoAnswer;
+        }
+        let index = u64::try_from(submitted.len()).unwrap() + 10;
+        ClusterReply::sequenced(index, 3, b"promoted", None).unwrap()
+    }
+}
+
+/// An agent journalling in `journal`, with `standby` attached as
+/// `replica`.
+fn promoting(journal: &Path, standby: &Standby) -> Agent {
+    let mut agent = Agent::new(AgentConfig::new(Vec::new()).with_journal(journal.to_path_buf()));
+    agent
+        .attach_cluster("replica", Box::new(standby.clone()))
+        .unwrap();
+    agent
+}
+
+/// A standby promotion requested by every unauthorised role and then by
+/// an administrator: only the administrator's reaches the product's
+/// Cluster; each refusal is journalled `forbidden` under the command's
+/// name, unsent, and the administrator's is journalled request then
+/// outcome under its operation id, with the requester and the reason.
+#[test]
+fn test_agent_audited_operations_a_promotion_by_unauthorised_and_authorised_operators_is_journalled()
+ {
+    let dir = dir("promote");
+    let standby = Standby::default();
+    let mut agent = promoting(&dir.join("journal"), &standby);
+    for (operation, role) in [
+        (1, Role::Viewer),
+        (2, Role::Registrar),
+        (3, Role::Operator),
+        (4, Role::RiskOfficer),
+    ] {
+        let answer = ask(
+            &mut server(&dir, role),
+            &mut agent,
+            &format!("cluster-command {operation} replica promote - failover"),
+        );
+        assert_eq!(
+            answer, r#"{"error":"forbidden","journalled":true}"#,
+            "{role:?}"
+        );
+    }
+    assert!(standby.submitted.lock().unwrap().is_empty(), "nothing sent");
+    let answer = ask(
+        &mut server(&dir, Role::Administrator),
+        &mut agent,
+        "cluster-command 5 replica promote - failover",
+    );
+    assert!(answer.contains(r#""outcome":"sequenced""#), "{answer}");
+    assert_eq!(*standby.submitted.lock().unwrap(), [(5, own(), 0)]);
+
+    let records = records(&mut agent);
+    let refused = of(&records, Kind::ClusterRefused);
+    assert_eq!(refused.len(), 4);
+    for record in &refused {
+        assert_eq!(record.code, RefusalCode::Forbidden.code());
+        assert_eq!(record.operator, u64::from(own()));
+        assert_eq!(
+            (record.target.as_slice(), record.command.as_slice()),
+            (&b"replica"[..], &b"promote"[..])
+        );
+    }
+    let requests = of(&records, Kind::ClusterRequest);
+    let outcomes = of(&records, Kind::ClusterOutcome);
+    assert_eq!((requests.len(), outcomes.len()), (1, 1));
+    let (request, outcome) = (requests[0], outcomes[0]);
+    assert_eq!((request.operation, outcome.operation), (5, 5));
+    assert_eq!(request.operator, u64::from(own()));
+    assert_eq!(request.reason, b"failover");
+    assert_eq!(request.command, b"promote");
+    assert_eq!((outcome.code, outcome.word, outcome.expected), (0, 11, 3));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Owner item 51's clause for the promotion: with the journal down, a
+/// standby promotion fails closed, unsent, its operation id still free.
+#[test]
+fn test_agent_audited_operations_with_the_journal_down_a_promotion_fails_closed() {
+    let dir = dir("promote-down");
+    let journal = dir.join("journal");
+    std::fs::write(&journal, b"not a directory").unwrap();
+    let standby = Standby::default();
+    let mut down = promoting(&journal, &standby);
+    assert!(down.view().journal.unwrap().unavailable);
+    assert_eq!(
+        ask(
+            &mut server(&dir, Role::Administrator),
+            &mut down,
+            "cluster-command 5 replica promote -"
+        ),
+        r#"{"error":"journal unavailable"}"#
+    );
+    assert!(standby.submitted.lock().unwrap().is_empty(), "never sent");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A relayed principal's promotion: the journal records the principal's
+/// operator id and the relay's id as separate fields, and the product's
+/// Cluster receives them apart too.
+#[test]
+fn test_agent_audited_operations_a_relayed_promotion_records_the_operator_and_the_relay_apart() {
+    let dir = dir("promote-relayed");
+    let standby = Standby::default();
+    let mut agent = promoting(&dir.join("journal"), &standby);
+    let principals = vec![
+        Principal::new("alice@example", 50_001, Role::Administrator).unwrap(),
+        Principal::new("bob@example", 50_002, Role::Operator).unwrap(),
+    ];
+    let mut server = Server::bind(
+        ApiConfig::new(dir.join("api"), vec![(own(), Role::Viewer)])
+            .with_relays(vec![(own(), 7)], principals),
+    )
+    .unwrap();
+    assert_eq!(
+        ask(
+            &mut server,
+            &mut agent,
+            "relay bob@example cluster-command 1 replica promote -"
+        ),
+        r#"{"error":"forbidden","journalled":true}"#
+    );
+    let answer = ask(
+        &mut server,
+        &mut agent,
+        "relay alice@example cluster-command 2 replica promote -",
+    );
+    assert!(answer.contains(r#""outcome":"sequenced""#), "{answer}");
+    assert_eq!(*standby.submitted.lock().unwrap(), [(2, 50_001, 7)]);
+    let records = records(&mut agent);
+    let refused = of(&records, Kind::ClusterRefused);
+    assert_eq!((refused[0].operator, refused[0].relay), (50_002, 7));
+    let requests = of(&records, Kind::ClusterRequest);
+    assert_eq!((requests[0].operator, requests[0].relay), (50_001, 7));
+    assert!(
+        of(&records, Kind::ClusterOutcome)
+            .iter()
+            .all(|outcome| outcome.relay == 7)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A promotion whose answer never came ends in an outcome record of an
+/// unknown outcome, never success; one cut off by a stop between its
+/// request and its outcome falls inside the next start's unknown
+/// interval. There is no third case.
+#[test]
+fn test_agent_audited_operations_a_promotion_ends_in_an_outcome_or_an_unknown_interval() {
+    let dir = dir("promote-outcomes");
+    let journal = dir.join("journal");
+    let standby = Standby::default();
+    *standby.lose.lock().unwrap() = true;
+    let mut agent = promoting(&journal, &standby);
+    let answer = ask(
+        &mut server(&dir, Role::Administrator),
+        &mut agent,
+        "cluster-command 5 replica promote -",
+    );
+    assert!(answer.contains(r#""outcome":"unknown""#), "{answer}");
+    let records = records(&mut agent);
+    let outcomes = of(&records, Kind::ClusterOutcome);
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(
+        (outcomes[0].operation, outcomes[0].code),
+        (5, UNKNOWN_OUTCOME)
+    );
+    agent.stop().unwrap();
+    drop(agent);
+
+    let mut cut = Journal::open(&journal, 1).unwrap();
+    let mut request = JournalRecord::new(Kind::ClusterRequest, 2);
+    request.operation = 99;
+    request.target = b"replica".to_vec();
+    request.command = b"promote".to_vec();
+    let _ = cut.append_durable(&request, 2).unwrap();
+    drop(cut);
+    let mut agent = promoting(&journal, &standby);
+    let gap = agent.view().journal.unwrap().gap.unwrap();
+    assert_eq!(gap.reason, "request_without_outcome");
+    let records = self::records(&mut agent);
+    let at = records
+        .iter()
+        .position(|record| record.operation == 99)
+        .unwrap();
+    assert!(
+        !records[at + 1..]
+            .iter()
+            .any(|record| record.kind == Kind::ClusterOutcome && record.operation == 99)
+    );
+    assert_eq!(records[at + 1].kind, Kind::UnknownInterval);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A replicated guard close is imported into the operations journal by
+/// the Cluster's operation id, with its requester and the relay apart;
+/// a stale close (one at an older log index, replayed after a later
+/// decision) is refused and recorded as refused.
+#[test]
+fn test_agent_audited_operations_a_replicated_close_is_imported_by_operation_id_and_a_stale_one_refused()
+ {
+    let dir = dir("replicated");
+    let mut agent = agent(&dir.join("journal"), &Archive::default());
+    let close = GuardDecision::new("orders", 9, Action::Close, 301, 77, 5, 1, 10, 4);
+    let reopen = GuardDecision::new("orders", 9, Action::Reopen, 302, 77, 5, 2, 12, 4);
+    for decision in [&close, &reopen] {
+        assert!(matches!(
+            agent.import_guard_decision(decision),
+            ImportAnswer::Imported { .. }
+        ));
+    }
+    assert!(matches!(
+        agent.import_guard_decision(&close),
+        ImportAnswer::Refused {
+            refusal: ImportRefusal::Stale,
+            ..
+        }
+    ));
+    let records = records(&mut agent);
+    let imported = of(&records, Kind::GuardDecisionImported);
+    assert_eq!(
+        imported
+            .iter()
+            .map(|record| (
+                record.operation,
+                record.command.as_slice(),
+                record.operator,
+                record.relay
+            ))
+            .collect::<Vec<_>>(),
+        [(301, &b"close"[..], 77, 5), (302, &b"reopen"[..], 77, 5)]
+    );
+    let refused = of(&records, Kind::GuardDecisionRefused);
+    assert_eq!(refused.len(), 1);
+    assert_eq!(
+        (refused[0].operation, refused[0].code),
+        (301, ImportRefusal::Stale.code())
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
