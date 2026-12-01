@@ -47,6 +47,9 @@ struct Bound {
     boot: [u64; 2],
     nonce: [u64; 2],
     verifier: Verifier,
+    /// The endpoint the establishment was answered at: a dynamic
+    /// registrant's slot is taken only from there (ADR-0130 decision 3).
+    source: Option<std::net::SocketAddr>,
 }
 
 /// A terminal incarnation's retirement, reported to the conductor.
@@ -111,6 +114,72 @@ pub(crate) struct PublicationAuth {
     /// The monotonic clock in nanoseconds, for the in-band epoch overlap
     /// (H8 finding 7: never the wall clock).
     clock: fn() -> u64,
+    /// The registration roster of a `control-mode=dynamic` publication
+    /// (ADR-0130 decision 1); `None` for any other.
+    registration: Option<RegisterAuth>,
+}
+
+/// Why a REGISTER on a protected channel is refused (ADR-0130 decisions
+/// 2 to 4). Each is counted; none occupies a pending or destination
+/// entry or gets a reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegisterReason {
+    /// A `key_id` not on the roster: dropped with no derivation.
+    OffRoster,
+    /// The envelope or its tag does not verify; on `encrypted` also a
+    /// missing or wrong pairwise trailer (`enc_pairwise`).
+    Tag,
+    /// It verifies only under the previous file epoch's key: it creates
+    /// no pending entry (ADR-0086 section 7).
+    PreviousEpoch,
+    /// The inner frame is not a REGISTER of the publication's stream.
+    Inner,
+    /// Its receiver block names another `receiver_id` than its key
+    /// (`reg_wrong_receiver`).
+    WrongReceiver,
+    /// A retired boot id, or its boot id's `envelope_seq` at or below the
+    /// recorded one (`reg_replay`).
+    Replay,
+    /// No room to retire the previous boot id (fail closed).
+    Full,
+}
+
+/// One roster entry: a registrant's REGISTER proof and its freshness slot
+/// (ADR-0130 decision 4).
+#[derive(Debug)]
+struct RegisterEntry {
+    receiver_id: u64,
+    /// Domain 7, verify only.
+    proof: Proof,
+    /// The boot id of its last accepted REGISTER and the highest
+    /// `envelope_seq` verified under it.
+    slot: Option<([u64; 2], u64)>,
+}
+
+/// The registration roster of a dynamic publication: one entry per
+/// provisioned pairwise key, allocated at creation.
+#[derive(Debug)]
+pub(crate) struct RegisterAuth {
+    stream_id: i32,
+    entries: Vec<RegisterEntry>,
+}
+
+/// A REGISTER that verified and is fresh: its receiver is authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VerifiedRegister {
+    /// The REGISTER.
+    pub(crate) register: karyos_protocol::network::RspRegister,
+    entry: usize,
+    seq: u64,
+    file_epoch: u32,
+}
+
+/// The `envelope_seq` of an envelope's header.
+pub(crate) fn envelope_seq(datagram: &[u8]) -> Option<u64> {
+    datagram
+        .get(24..32)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_le_bytes)
 }
 
 /// A control that verified.
@@ -285,7 +354,223 @@ impl PublicationAuth {
             retire: None,
             lane_starts: None,
             clock: super::receive_auth::monotonic_ns,
+            registration: None,
         })
+    }
+
+    /// Makes the publication a dynamic one's: each of `roster`, the files
+    /// of one pairwise key, may register under its REGISTER proof (domain
+    /// 7, ADR-0130 decisions 1 and 2). Allocated now.
+    ///
+    /// # Errors
+    ///
+    /// [`KeyError`] when a file is not a pairwise file.
+    pub(crate) fn enable_registration(&mut self, roster: &[&[&KeyFile]]) -> Result<(), KeyError> {
+        let alias = Alias {
+            session_id: 0,
+            stream_id: self.alias.stream_id,
+        };
+        let mut entries = Vec::with_capacity(roster.len());
+        for files in roster {
+            let Some(file) = files.iter().max_by_key(|file| file.file_epoch) else {
+                return Err(KeyError::NoKey);
+            };
+            let crate::wire_keys::Scope::Pairwise { receiver_id, .. } = file.scope else {
+                return Err(KeyError::Purpose);
+            };
+            let proof = Proof::new(
+                ProofKind::Register { receiver_id },
+                alias,
+                None,
+                files.iter().copied(),
+                file.file_epoch,
+            )?;
+            entries.push(RegisterEntry {
+                receiver_id,
+                proof,
+                slot: None,
+            });
+        }
+        self.registration = Some(RegisterAuth {
+            stream_id: self.alias.stream_id,
+            entries,
+        });
+        Ok(())
+    }
+
+    /// The domain 1 sealer of `receiver_id`'s bound establishment, for a
+    /// dynamic registrant whose destination slot its first valid SM took
+    /// after the ANSWER (design 3.2): the ANSWER found no slot to install
+    /// into, so the sealer is derived again here, never having sealed.
+    pub(crate) fn bound_sealer(
+        &self,
+        receiver_id: u64,
+        identity: Identity,
+        lane_count: u8,
+    ) -> Option<Sealer> {
+        let bound = self
+            .receivers
+            .iter()
+            .find(|receiver| receiver.receiver_id == receiver_id)?
+            .bound
+            .as_ref()?;
+        self.sealer(Party::Sender {
+            identity,
+            lane_count,
+            receiver_boot_id: bound.boot,
+            nonce: bound.nonce,
+        })
+        .ok()
+    }
+
+    /// Records `source` as the endpoint `receiver_id`'s bound
+    /// establishment was answered at.
+    /// The first answer of the binding records it; only a new binding's
+    /// (`bind`) moves it.
+    pub(crate) fn answered_at(
+        &mut self,
+        receiver_id: u64,
+        source: std::net::SocketAddr,
+        bind: bool,
+    ) {
+        if let Some(bound) = self
+            .receivers
+            .iter_mut()
+            .find(|receiver| receiver.receiver_id == receiver_id)
+            .and_then(|receiver| receiver.bound.as_mut())
+            && (bind || bound.source.is_none())
+        {
+            bound.source = Some(source);
+        }
+    }
+
+    /// Whether `receiver_id`'s bound establishment was answered at
+    /// `source`: only then may its first SM take a dynamic slot there, so a
+    /// registrant cannot take a slot at another receiver's address
+    /// (ADR-0130 decision 3; #1335 review M1).
+    pub(crate) fn bound_at(&self, receiver_id: u64, source: std::net::SocketAddr) -> bool {
+        self.receivers
+            .iter()
+            .find(|receiver| receiver.receiver_id == receiver_id)
+            .and_then(|receiver| receiver.bound.as_ref())
+            .is_some_and(|bound| bound.source == Some(source))
+    }
+
+    /// Whether the publication takes registrations.
+    pub(crate) fn registers(&self) -> bool {
+        self.registration.is_some()
+    }
+
+    /// Verifies a domain 7 REGISTER (ADR-0130 decision 3, steps 5 to 7):
+    /// its `key_id` on the roster, its tag, its receiver and its
+    /// freshness. Changes nothing but the slot's sequence under its own
+    /// recorded boot id; a new boot id changes the slot only once
+    /// [`PublicationAuth::accept_register`] accepts it. Allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// The [`RegisterReason`].
+    pub(crate) fn open_register(
+        &mut self,
+        datagram: &[u8],
+    ) -> Result<VerifiedRegister, RegisterReason> {
+        let roster = self
+            .registration
+            .as_mut()
+            .ok_or(RegisterReason::OffRoster)?;
+        let key_id = datagram
+            .get(20..24)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map(u32::from_le_bytes)
+            .ok_or(RegisterReason::Tag)?;
+        let index = roster
+            .entries
+            .iter()
+            .position(|entry| entry.proof.key_id() == key_id)
+            .ok_or(RegisterReason::OffRoster)?;
+        let entry = roster
+            .entries
+            .get_mut(index)
+            .ok_or(RegisterReason::OffRoster)?;
+        let proved = entry
+            .proof
+            .verify(datagram)
+            .map_err(|_| RegisterReason::Tag)?;
+        if !proved.current {
+            return Err(RegisterReason::PreviousEpoch);
+        }
+        let inner = datagram
+            .get(proved.opened.start..)
+            .and_then(|rest| rest.get(..proved.opened.frames))
+            .ok_or(RegisterReason::Inner)?;
+        let register = match classify(inner) {
+            Ok(Datagram::Control(Control::Register(register)))
+                if register.stream_id == roster.stream_id =>
+            {
+                register
+            }
+            _ => return Err(RegisterReason::Inner),
+        };
+        if register.receiver.receiver_id != entry.receiver_id {
+            return Err(RegisterReason::WrongReceiver);
+        }
+        let seq = envelope_seq(datagram).ok_or(RegisterReason::Tag)?;
+        let boot = register.receiver.receiver_boot_id;
+        if self.boots.is_retired(entry.receiver_id, boot) {
+            return Err(RegisterReason::Replay);
+        }
+        if let Some((recorded, highest)) = entry.slot
+            && recorded == boot
+        {
+            if seq <= highest {
+                return Err(RegisterReason::Replay);
+            }
+            entry.slot = Some((boot, seq));
+        }
+        Ok(VerifiedRegister {
+            register,
+            entry: index,
+            seq,
+            file_epoch: proved.file_epoch,
+        })
+    }
+
+    /// Accepts `verified`, whose REGISTER took or retried a pending entry
+    /// (ADR-0130 decision 4): under a new boot id the recorded one is
+    /// retired at once, before any CHALLENGE binds the new one, so a
+    /// replayed REGISTER of the old boot can no longer replace the new
+    /// boot's pending entry.
+    ///
+    /// # Errors
+    ///
+    /// [`RegisterReason::Full`] when the old boot id cannot be retired:
+    /// the REGISTER is then not accepted (fail closed).
+    pub(crate) fn accept_register(
+        &mut self,
+        verified: &VerifiedRegister,
+    ) -> Result<(), RegisterReason> {
+        let Some(entry) = self
+            .registration
+            .as_mut()
+            .and_then(|roster| roster.entries.get_mut(verified.entry))
+        else {
+            return Err(RegisterReason::OffRoster);
+        };
+        let boot = verified.register.receiver.receiver_boot_id;
+        match entry.slot {
+            Some((recorded, _)) if recorded == boot => {}
+            Some((recorded, _)) => {
+                if !self
+                    .boots
+                    .retire(entry.receiver_id, recorded, verified.file_epoch)
+                {
+                    return Err(RegisterReason::Full);
+                }
+                entry.slot = Some((boot, verified.seq));
+            }
+            None => entry.slot = Some((boot, verified.seq)),
+        }
+        Ok(())
     }
 
     /// Forgets every receiver binding and boot id (a VM generation
@@ -321,6 +606,11 @@ impl PublicationAuth {
             match channel.map(|file| self.prototype.rekeyed(file)) {
                 Some(Ok(rekeyed)) => self.prototype = rekeyed,
                 Some(Err(_)) | None => self.prototype.withdraw(),
+            }
+        }
+        if let Some(roster) = self.registration.as_mut() {
+            for entry in &mut roster.entries {
+                entry.proof.apply(keys);
             }
         }
         for receiver in &mut self.receivers {
@@ -506,6 +796,7 @@ impl PublicationAuth {
             boot,
             nonce,
             verifier,
+            source: None,
         });
         Ok(Opened::RspSetup(control, establishing(true)))
     }

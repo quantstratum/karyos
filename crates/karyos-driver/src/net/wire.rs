@@ -150,10 +150,19 @@ pub(crate) fn unsupported(
 
     match &channel.destination {
         Destination::Multicast { .. } => return Some(Op::Multicast),
+        // A dynamic publication or registering subscription is
+        // authenticated by its roster (ADR-0130); without a guard
+        // authority, as a manual list. Encrypted registration is not yet.
         Destination::MultiDestination {
             mode: ControlMode::Dynamic,
             ..
-        } => return Some(Op::Dynamic),
+        } => {
+            use karyos_protocol::channel::Security;
+            return match &channel.security {
+                Security::Authenticated(auth) if auth.authority.is_none() => extra,
+                _ => Some(Op::Dynamic),
+            };
+        }
         // A manual list is protected per destination (karyos#649): one
         // receiver per destination, and no guard authority (an abort names
         // one bound receiver).
@@ -979,6 +988,7 @@ impl WireKeys {
         &mut self,
         channel: &AuthenticatedChannel,
         publication: &crate::sessions::send::Publication,
+        dynamic: bool,
     ) -> Result<PublicationBinding, DriverError> {
         use crate::agents::roles::publish_auth::{AbortAuthority, PublicationAuth};
 
@@ -1003,7 +1013,7 @@ impl WireKeys {
             .map(|files| files.iter().collect())
             .collect();
         let receivers: Vec<&[&KeyFile]> = files.iter().map(Vec::as_slice).collect();
-        let auth = PublicationAuth::new(
+        let mut auth = PublicationAuth::new(
             publication.endpoint,
             publication.alias,
             publication.identity,
@@ -1012,6 +1022,12 @@ impl WireKeys {
             &receivers,
         )
         .map_err(|_| refused(AuthRefusal::ChannelKey))?;
+        // A dynamic publication's receivers are its registration roster
+        // (ADR-0130 decision 1): each may register in domain 7.
+        if dynamic {
+            auth.enable_registration(&receivers)
+                .map_err(|_| refused(AuthRefusal::PairwiseKey))?;
+        }
         let abort = match keys.abort {
             None => None,
             Some((file, authority_id)) => {

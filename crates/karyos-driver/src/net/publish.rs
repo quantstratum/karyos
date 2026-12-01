@@ -1483,7 +1483,26 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                                 .ok_or(DriverError::AuthenticatedRefused {
                                     reason: crate::error::AuthRefusal::NoKeyStore,
                                 })?;
-                        let binding = wire.publication_binding(auth, &publication(endpoint))?;
+                        // A dynamic publication's roster (ADR-0130
+                        // decision 1): at most `max_destinations` keys, and
+                        // every required receiver id on it.
+                        let roster = auth.receivers.as_slice();
+                        let dynamic = match outbound.registration() {
+                            Some(policy) => {
+                                let off_roster = policy.required().iter().any(|required| {
+                                    !roster.iter().any(|entry| entry.receiver_id == *required)
+                                });
+                                if off_roster || roster.len() > max_destinations {
+                                    return Err(DriverError::AuthenticatedRefused {
+                                        reason: crate::error::AuthRefusal::PairwiseKey,
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        };
+                        let binding =
+                            wire.publication_binding(auth, &publication(endpoint), dynamic)?;
                         // A remotely guarded incarnation is
                         // admission-pending until the followed guard's word
                         // first reads open, and holds no live incarnation

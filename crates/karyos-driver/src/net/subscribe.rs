@@ -711,7 +711,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 // list is the publisher's (karyos#649).
                 matches!(
                     channel.destination,
-                    karyos_protocol::channel::Destination::MultiDestination { .. }
+                    karyos_protocol::channel::Destination::MultiDestination {
+                        mode: karyos_protocol::channel::ControlMode::Manual,
+                        ..
+                    }
                 )
                 .then_some(crate::error::AuthUnsupported::MultiDestination),
             )

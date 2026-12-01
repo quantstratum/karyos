@@ -1691,6 +1691,10 @@ mod auth_mtu;
 /// destination (karyos#649).
 mod multi_destination;
 
+/// Authenticated dynamic registration, REGISTER in domain 7 (ADR-0130;
+/// karyos#649).
+mod dynamic_registration;
+
 /// The authenticated profile challenge-table ceilings at admission
 /// (ADR-0086 section 6; H8 R5-04).
 mod challenge_ceilings;
@@ -2001,6 +2005,8 @@ fn every_unsupported_authenticated_operation_is_refused_typed() {
             security,
         )
     };
+    // A dynamic channel is authenticated by its roster (ADR-0130), but not
+    // under a guard authority, whose abort names one bound receiver.
     let dynamic = || {
         udp(
             Destination::MultiDestination {
@@ -2008,7 +2014,7 @@ fn every_unsupported_authenticated_operation_is_refused_typed() {
                 control: Some(control),
                 mode: ControlMode::Dynamic,
             },
-            security,
+            Security::Authenticated(auth(Some(authority(control)))),
         )
     };
     let routed = |to| UdpConfig {
@@ -2067,7 +2073,7 @@ fn every_unsupported_authenticated_operation_is_refused_typed() {
             AuthUnsupported::MultiDestination,
         ),
         (
-            "dynamic registration",
+            "guarded dynamic registration",
             publisher.add_dynamic_network_publication(
                 aggregate(STREAM),
                 &dynamic(),
@@ -2121,7 +2127,7 @@ fn every_unsupported_authenticated_operation_is_refused_typed() {
             AuthUnsupported::MultiDestination,
         ),
         (
-            "dynamic registration",
+            "guarded dynamic registration",
             subscriber.add_dynamic_network_subscription(STREAM, &dynamic(), identity(RECEIVER)),
             AuthUnsupported::Dynamic,
         ),

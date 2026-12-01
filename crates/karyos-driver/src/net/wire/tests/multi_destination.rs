@@ -197,7 +197,7 @@ fn an_encrypted_manual_list_seals_toward_each_destination_under_its_own_key() {
 }
 
 /// The forms still refused, typed, before anything exists: a dynamic
-/// list (its registration is karyos#649's next stage), a manual list under
+/// list under a guard authority (ADR-0130 serves one without), a manual list under
 /// a guard authority (an abort names one bound receiver), and a
 /// subscription naming a list.
 #[test]
@@ -243,7 +243,7 @@ fn a_dynamic_or_guarded_list_and_a_subscription_to_a_list_are_refused() {
         control: Some(control()),
         mode: karyos_protocol::channel::ControlMode::Dynamic,
     };
-    security.authority = None;
+    // Under a guard authority: an abort names one bound receiver.
     assert_eq!(
         publisher
             .add_network_publication(

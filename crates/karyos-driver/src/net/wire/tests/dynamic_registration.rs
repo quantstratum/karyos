@@ -1,0 +1,441 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Authenticated dynamic registration (ADR-0130; karyos#649): a dynamic
+//! publication names a roster of pairwise keys, each registrant sends its
+//! REGISTER sealed in domain 7 under its own key, and only a verified,
+//! fresh REGISTER reaches the pending table. An unauthenticated or
+//! unverifiable one occupies no entry and gets no reply (SPEC.md §13,
+//! "Multi-destination isolation").
+
+use super::*;
+
+use std::net::UdpSocket;
+
+use karyos_client::OfferOutcome;
+use karyos_protocol::lanes::drr::Budget;
+use karyos_protocol::network::{Alias, Control, Receiver, RspRegister};
+use karyos_sys::log_buffer::Role;
+
+use crate::sessions::register::{AddressRange, RegistrationAllowlist, RegistrationCounters};
+use crate::wire_auth::{Proof, ProofKind};
+use crate::wire_keys::{KeyFile, Scope, parse};
+
+/// The second registrant of the roster.
+const SECOND: u64 = 78;
+
+/// A pairwise key file of `receiver_id` under `key_id`, its secret filled
+/// with `fill`.
+fn pairwise_key(key_id: u32, receiver_id: u64, fill: &str) -> String {
+    format!(
+        "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={}\nreceiver_id={receiver_id}\npublisher_id=5\n",
+        fill.repeat(32)
+    )
+}
+
+fn loopback() -> RegistrationAllowlist {
+    let network = std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 0));
+    RegistrationAllowlist::new(&[AddressRange::new(network, 8).unwrap()]).unwrap()
+}
+
+/// The dynamic publication of `STREAM` at `control`, its roster the
+/// pairwise keys 9 (receiver 77) and 29 (receiver 78).
+fn publication_uri(control: SocketAddr) -> String {
+    format!(
+        "karyos:udp?control={control}|control-mode=dynamic|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9;29|receiver-id={RECEIVER};{SECOND}"
+    )
+}
+
+fn publisher_roster() -> Vec<(&'static str, String)> {
+    vec![
+        ("3-1.key", channel_key(3, STREAM)),
+        ("9-1.key", PAIRWISE.to_owned()),
+        ("29-1.key", pairwise_key(29, SECOND, "55")),
+    ]
+}
+
+fn sender(driver: &EmbeddedDriver) -> crate::agents::roles::SenderCounters {
+    driver.net.as_ref().unwrap().sender_counters().unwrap()
+}
+
+fn registrations(driver: &EmbeddedDriver) -> RegistrationCounters {
+    driver
+        .net
+        .as_ref()
+        .unwrap()
+        .registration_counters()
+        .unwrap()
+}
+
+/// Two Karyos receivers register to an authenticated dynamic publication,
+/// each under its own roster key in domain 7, establish, take a slot at
+/// their first SM and receive every message in order, sealed toward each
+/// under its own establishment; nothing is refused on the way.
+#[test]
+fn an_authenticated_dynamic_publication_registers_its_roster_and_serves_each_registrant() {
+    const COUNT: u32 = 48;
+
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let mut subscribers = Vec::new();
+    for (key_id, receiver_id, name, file) in [
+        (9, RECEIVER, "9-1.key", PAIRWISE.to_owned()),
+        (29, SECOND, "29-1.key", pairwise_key(29, SECOND, "55")),
+    ] {
+        let files = [("3-1.key", channel_key(3, STREAM)), (name, file)];
+        let (mut subscriber, keys) = keyed(&borrowed(&files));
+        let channel = parsed(&format!(
+            "karyos:udp?control={control}|control-mode=dynamic|interface=127.0.0.1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key={key_id}|receiver-id={receiver_id}"
+        ));
+        subscriber
+            .add_dynamic_network_subscription(STREAM, &channel, identity(receiver_id))
+            .unwrap();
+        subscribers.push((subscriber, keys));
+    }
+    let [(first, _), (second, _)] = &mut subscribers[..] else {
+        unreachable!()
+    };
+    let mut images = [None, None];
+    assert!(
+        pump(&mut [&mut publisher, first, second], |drivers| {
+            images[0] = drivers[1].network_image(STREAM, 1);
+            images[1] = drivers[2].network_image(STREAM, 1);
+            images.iter().all(Option::is_some)
+        }),
+        "a registrant never established: {images:?}\nsender {:?}\nregistrations {:?}",
+        sender(&publisher),
+        registrations(&publisher)
+    );
+    let mut readers = [
+        first
+            .subscribe_aggregate(&images[0].unwrap(), Role::Required)
+            .unwrap(),
+        second
+            .subscribe_aggregate(&images[1].unwrap(), Role::Required)
+            .unwrap(),
+    ];
+    let mut lane = publisher
+        .publication(handle.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let (mut sent, mut seen) = (0_u32, [0_u32; 2]);
+    let budget = Budget {
+        work: 256,
+        bytes: 1 << 22,
+    };
+    let delivered = pump(&mut [&mut publisher, first, second], |_| {
+        while sent < COUNT {
+            let mut payload = [0_u8; 160];
+            payload[..4].copy_from_slice(&sent.to_le_bytes());
+            match lane.offer(&payload).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        for (reader, seen) in readers.iter_mut().zip(seen.iter_mut()) {
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(index, *seen, "in order, exactly once");
+                    *seen += 1;
+                },
+                budget,
+            );
+        }
+        seen == [COUNT; 2]
+    });
+    let counters = sender(&publisher);
+    assert!(
+        delivered,
+        "{seen:?} of {COUNT} delivered\nsender {counters:?}\nregistrations {:?}",
+        registrations(&publisher)
+    );
+    assert_eq!(counters.registrants_joined, 2, "{counters:?}");
+    assert!(counters.auth_sealers_installed >= 2, "{counters:?}");
+    assert_eq!(
+        (
+            counters.reg_unauthenticated,
+            counters.reg_off_roster,
+            counters.reg_rejected,
+            counters.reg_wrong_receiver,
+            counters.reg_replay,
+        ),
+        (0, 0, 0, 0, 0),
+        "{counters:?}"
+    );
+    assert!(registrations(&publisher).registered >= 2);
+}
+
+/// `file`'s REGISTER of `receiver` sealed in domain 7 with sequence `seq`,
+/// as a registrant seals it.
+fn sealed_register(file: &KeyFile, receiver: Receiver, seq: u64) -> Vec<u8> {
+    let Scope::Pairwise { receiver_id, .. } = file.scope else {
+        panic!("a pairwise file");
+    };
+    let proof = Proof::new(
+        ProofKind::Register { receiver_id },
+        Alias {
+            session_id: 0,
+            stream_id: STREAM,
+        },
+        Some(file),
+        [file],
+        file.file_epoch,
+    )
+    .unwrap();
+    let mut out = [0_u8; 256];
+    let frames = Control::Register(RspRegister {
+        stream_id: STREAM,
+        receiver,
+    })
+    .encode(&mut out)
+    .unwrap();
+    let length = proof.seal_at(&mut out, frames, seq).unwrap();
+    out[..length].to_vec()
+}
+
+/// Every datagram `socket` holds now.
+fn replies(socket: &UdpSocket) -> usize {
+    let mut buf = [0_u8; 2048];
+    let mut count = 0;
+    while socket.recv_from(&mut buf).is_ok() {
+        count += 1;
+    }
+    count
+}
+
+/// ADR-0130 decisions 2 to 4 at the publisher, from a raw socket: a bare
+/// REGISTER, one under a key off the roster, one with a wrong tag and one
+/// whose receiver block names another receiver than its key each occupy
+/// no entry, get no reply and are counted under their reason. A fresh
+/// verified REGISTER gets one SETUP ANNOUNCE; replayed, nothing. A
+/// restart's REGISTER under a new boot id retires the old boot at once:
+/// a REGISTER of the old boot is then a replay, and the new boot's
+/// pending entry stays.
+#[test]
+fn only_a_verified_fresh_register_takes_an_entry_or_gets_a_reply() {
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let _handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let socket = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let own = parse("9-1.key", PAIRWISE.as_bytes()).unwrap();
+    let off = parse("99-1.key", pairwise_key(99, 79, "66").as_bytes()).unwrap();
+    let boot = |word: u64| Receiver {
+        receiver_boot_id: [word, word],
+        receiver_id: RECEIVER,
+    };
+    // Sends `datagram` until `counted` reads it at the publisher.
+    let send = |publisher: &mut EmbeddedDriver,
+                datagram: &[u8],
+                counted: &dyn Fn(&EmbeddedDriver) -> bool| {
+        let mut polls = 0_u32;
+        assert!(pump(&mut [publisher], |drivers| {
+            if polls.is_multiple_of(2000) {
+                socket.send_to(datagram, control).unwrap();
+            }
+            polls += 1;
+            counted(drivers[0])
+        }));
+    };
+
+    let mut bare = [0_u8; 256];
+    let length = Control::Register(RspRegister {
+        stream_id: STREAM,
+        receiver: boot(1),
+    })
+    .encode(&mut bare)
+    .unwrap();
+    send(&mut publisher, &bare[..length], &|d| {
+        sender(d).reg_unauthenticated >= 1
+    });
+    send(
+        &mut publisher,
+        &sealed_register(
+            &off,
+            Receiver {
+                receiver_boot_id: [1, 1],
+                receiver_id: 79,
+            },
+            0,
+        ),
+        &|d| sender(d).reg_off_roster >= 1,
+    );
+    let mut forged = sealed_register(&own, boot(1), 0);
+    *forged.last_mut().unwrap() ^= 1;
+    send(&mut publisher, &forged, &|d| sender(d).reg_rejected >= 1);
+    send(
+        &mut publisher,
+        &sealed_register(
+            &own,
+            Receiver {
+                receiver_boot_id: [1, 1],
+                receiver_id: SECOND,
+            },
+            0,
+        ),
+        &|d| sender(d).reg_wrong_receiver >= 1,
+    );
+    // None of them took an entry or got a reply.
+    assert_eq!(registrations(&publisher).registered, 0);
+    assert_eq!(replies(&socket), 0);
+
+    // Boot 1, verified and fresh: one ANNOUNCE.
+    let first = sealed_register(&own, boot(1), 0);
+    send(&mut publisher, &first, &|d| {
+        registrations(d).registered >= 1
+    });
+    // Replayed: nothing more.
+    send(&mut publisher, &first, &|d| sender(d).reg_replay >= 1);
+    // A restart under boot 2: accepted, and boot 1 is retired at once.
+    send(&mut publisher, &sealed_register(&own, boot(2), 0), &|d| {
+        registrations(d).registered >= 2
+    });
+    // Boot 1 again, even under a fresh sequence: a replay.
+    send(&mut publisher, &sealed_register(&own, boot(1), 7), &|d| {
+        sender(d).reg_replay >= 2
+    });
+    let counters = sender(&publisher);
+    assert_eq!(
+        (
+            counters.reg_unauthenticated,
+            counters.reg_off_roster,
+            counters.reg_rejected,
+            counters.reg_wrong_receiver,
+        ),
+        (1, 1, 1, 1),
+        "{counters:?}"
+    );
+    assert_eq!(registrations(&publisher).registered, 2);
+    // Boot 2's pending entry stayed: its REGISTER retries its ANNOUNCE.
+    let retried = registrations(&publisher).retried;
+    send(&mut publisher, &sealed_register(&own, boot(2), 1), &|d| {
+        registrations(d).retried > retried
+    });
+    // One ANNOUNCE per accepted REGISTER and per retry, nothing else.
+    std::thread::sleep(Duration::from_millis(50));
+    let _ = publisher.do_work().unwrap();
+    assert_eq!(replies(&socket), 3);
+}
+
+/// #1335 review M1 for registrants (ADR-0130 decision 3): a registrant
+/// takes a slot only at the endpoint its verified establishment was
+/// answered at. A relay between a registrant and the publication copies
+/// the registrant's first CHALLENGE and first SM, both verified under its
+/// own key, from a second socket, ahead of the originals: the copies get
+/// an answer at the second socket but take no slot there, and the
+/// registrant still joins at its own endpoint and receives.
+#[test]
+fn a_registrants_status_from_another_endpoint_takes_no_slot() {
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    // The relay: the registrant talks to `front`; `back` carries its
+    // traffic to the publication; `spoof` sends the copies.
+    let bind = || {
+        let socket = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let (front, back, spoof) = (bind(), bind(), bind());
+    let files = [
+        ("3-1.key", channel_key(3, STREAM)),
+        ("9-1.key", PAIRWISE.to_owned()),
+    ];
+    let (mut registrant, _sub_keys) = keyed(&borrowed(&files));
+    let channel = parsed(&format!(
+        "karyos:udp?control={}|control-mode=dynamic|interface=127.0.0.1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id={RECEIVER}",
+        front.local_addr().unwrap()
+    ));
+    registrant
+        .add_dynamic_network_subscription(STREAM, &channel, identity(RECEIVER))
+        .unwrap();
+    let mut client = None;
+    let mut copied = [false; 2];
+    let mut buf = [0_u8; 4096];
+    let mut relay = |copied: &mut [bool; 2], client: &mut Option<SocketAddr>| {
+        while let Ok((length, from)) = front.recv_from(&mut buf) {
+            *client = Some(from);
+            let datagram = &buf[..length];
+            let envelope = datagram.get(6..8) == Some(&[0x20, 0x00][..]);
+            // Domain 6 (the CHALLENGE), then domain 4 (the first SM).
+            for (slot, domain) in [(0, 6_u8), (1, 4_u8)] {
+                if envelope && datagram.get(10) == Some(&domain) && !copied[slot] {
+                    copied[slot] = true;
+                    spoof.send_to(datagram, control).unwrap();
+                }
+            }
+            back.send_to(datagram, control).unwrap();
+        }
+        while let Ok((length, _)) = back.recv_from(&mut buf) {
+            if let Some(client) = *client {
+                front.send_to(&buf[..length], client).unwrap();
+            }
+        }
+        while spoof.recv_from(&mut buf).is_ok() {}
+    };
+    let mut image = None;
+    assert!(
+        pump(&mut [&mut publisher, &mut registrant], |drivers| {
+            relay(&mut copied, &mut client);
+            image = drivers[1].network_image(STREAM, 1);
+            image.is_some() && sender(drivers[0]).registrants_joined >= 1
+        }),
+        "never joined\nsender {:?}",
+        sender(&publisher)
+    );
+    let mut reader = registrant
+        .subscribe_aggregate(&image.unwrap(), Role::Required)
+        .unwrap();
+    let mut lane = publisher
+        .publication(handle.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let budget = Budget {
+        work: 256,
+        bytes: 1 << 22,
+    };
+    let (mut sent, mut seen) = (0_u32, 0_u32);
+    assert!(pump(&mut [&mut publisher, &mut registrant], |_| {
+        relay(&mut copied, &mut client);
+        while sent < 16 {
+            match lane.offer(&sent.to_le_bytes()).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(|_, _, _| seen += 1, budget);
+        seen == 16
+    }));
+    let counters = sender(&publisher);
+    assert_eq!(copied, [true, true]);
+    assert_eq!(counters.registrants_joined, 1, "{counters:?}");
+    // The copied SM took no slot: dropped unbound at the second socket, or
+    // refused there once a copied CHALLENGE was answered at it.
+    assert!(
+        counters.sm_unbound + counters.registrants_refused >= 1,
+        "{counters:?}"
+    );
+}

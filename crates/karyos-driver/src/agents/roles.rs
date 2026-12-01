@@ -183,6 +183,10 @@ pub struct ReceiverCounters {
     /// REGISTERs due that their `control` address's own bucket refused
     /// (karyos#941 item 1); also counted in `registers_unsent`.
     pub registers_rate_limited: u64,
+    /// REGISTERs of a protected subscription not sent because no
+    /// pairwise key signs or the control did not encode (ADR-0130
+    /// decision 2): a bare one is never sent instead.
+    pub registers_unsealed: u64,
     /// SETUP ANNOUNCEs and ANSWERs dropped on a `control-mode=dynamic`
     /// key because they came from another source than its `control`
     /// address (karyos#941 item 5).
@@ -755,6 +759,30 @@ pub struct SenderCounters {
     /// The one SETUP ANNOUNCE or ERR REGISTRATION a REGISTER caused, not
     /// sent (no route or queue, or the kernel refused it).
     pub registration_replies_unsent: u64,
+    /// Bare REGISTERs to a dynamic publication on a protected channel:
+    /// dropped, no entry, no reply (`reg_unauthenticated`, ADR-0130
+    /// decision 2).
+    pub reg_unauthenticated: u64,
+    /// Domain 7 REGISTERs under a `key_id` off the publication's roster:
+    /// dropped before any derivation (ADR-0130 decision 3 step 5).
+    pub reg_off_roster: u64,
+    /// Domain 7 REGISTERs whose envelope or tag did not verify, or, on
+    /// `encrypted`, whose pairwise trailer did not (`enc_pairwise`).
+    pub reg_rejected: u64,
+    /// Domain 7 REGISTERs that verified only under the previous file
+    /// epoch: no pending entry (ADR-0086 section 7).
+    pub reg_previous_epoch: u64,
+    /// Domain 7 REGISTERs whose inner frame is no REGISTER of the stream.
+    pub reg_inner: u64,
+    /// Domain 7 REGISTERs whose receiver block names another receiver than
+    /// their key (`reg_wrong_receiver`).
+    pub reg_wrong_receiver: u64,
+    /// Domain 7 REGISTERs of a retired boot id, or at or below their boot
+    /// id's recorded sequence (`reg_replay`, ADR-0130 decision 4).
+    pub reg_replay: u64,
+    /// Domain 7 REGISTERs not accepted for want of room to retire the
+    /// previous boot id (fail closed).
+    pub reg_full: u64,
     /// Registrants whose first valid SM took an optional destination slot
     /// (design 3.2).
     pub registrants_joined: u64,
@@ -5309,6 +5337,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                             receiver_id,
                         },
                     });
+                    // On a protected channel only a domain 7 REGISTER,
+                    // never a bare one (ADR-0130 decision 2).
+                    let protected = self
+                        .subscription_auth
+                        .iter()
+                        .position(|auth| auth.endpoint == endpoint && auth.stream_id == stream_id);
                     let mut intake = Intake {
                         endpoint,
                         now,
@@ -5316,7 +5350,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         sessions,
                         work: 0,
                     };
-                    intake.register_to(control, register)
+                    match protected {
+                        Some(index) => intake.register_sealed_to(control, &register, index),
+                        None => intake.register_to(control, register),
+                    }
                 }
                 None => false,
             };
@@ -6210,6 +6247,49 @@ impl<T: StreamTerms> Intake<'_, T> {
         })
     }
 
+    /// [`Intake::register_to`] for a protected subscription, its
+    /// `subscription_auth` at `index`: the REGISTER goes sealed in domain 7
+    /// under its pairwise key, or not at all (ADR-0130 decision 2).
+    fn register_sealed_to(
+        &mut self,
+        control: SocketAddr,
+        register: &Control,
+        index: usize,
+    ) -> bool {
+        if !answerable(control) {
+            self.role.count(|c| &mut c.unanswerable_source);
+            return false;
+        }
+        let address = SocketAddr::new(normalized(control).ip(), 0);
+        if self.role.register_rates.admit(address, self.now).is_err() {
+            self.role.count(|c| &mut c.registers_rate_limited);
+            return false;
+        }
+        let generation = self.role.keys_applied;
+        let mut bytes =
+            [0u8; karyos_protocol::network::MAX_CONTROL_LENGTH + crate::wire_auth::ENVELOPE_LEN];
+        let Some(length) = self
+            .role
+            .subscription_auth
+            .get_mut(index)
+            .and_then(|auth| auth.seal_register(register, &mut bytes))
+        else {
+            self.role.count(|c| &mut c.registers_unsealed);
+            return false;
+        };
+        let Some(raw) = bytes.get(..length).and_then(SealedBytes::copy) else {
+            return false;
+        };
+        #[cfg(test)]
+        self.role.posted_challenges.push((self.endpoint, *register));
+        self.forward(ControlItem::Raw {
+            endpoint: self.endpoint,
+            destination: control,
+            bytes: raw,
+            generation,
+        })
+    }
+
     /// DATA for `key`, which has no active binding, on a subscribed stream
     /// (network-control-schemas.md §6.3): one SOLICIT per entry to the
     /// validated unicast source, under the RSP_SETUP limits. A source that
@@ -6907,6 +6987,19 @@ impl<T: StreamTerms> Intake<'_, T> {
             }
             let alias = receive_auth::envelope_alias(bytes);
             let domain = bytes.get(10).copied();
+            // A REGISTER (domain 7) names no publication, only its stream
+            // (ADR-0130 decision 2): handed to the sender agent when an
+            // authenticated publication of that stream is on this
+            // endpoint, which verifies it under its roster.
+            if domain == Some(karyos_protocol::protection::hmac_sha256::Domain::Register as u8) {
+                if alias.is_some_and(|alias| self.published_stream_authenticated(alias.stream_id)) {
+                    self.sealed_for_publication(source, bytes);
+                } else {
+                    self.role.auth_unattributed.bump(AuthReason::Unbound);
+                    self.role.count(|c| &mut c.auth_unbound);
+                }
+                return;
+            }
             if alias.is_some_and(|alias| self.published_authenticated(alias)) {
                 self.sealed_for_publication(source, bytes);
             } else if domain
@@ -7416,6 +7509,15 @@ impl<T: StreamTerms> Intake<'_, T> {
     /// endpoint.
     fn published_authenticated(&self, alias: Alias) -> bool {
         self.role.published_auth.contains(&(self.endpoint, alias))
+    }
+
+    /// Whether an authenticated publication of `stream_id` is on this
+    /// endpoint: the one a domain 7 REGISTER may be for.
+    fn published_stream_authenticated(&self, stream_id: i32) -> bool {
+        self.role
+            .published_auth
+            .iter()
+            .any(|(endpoint, alias)| *endpoint == self.endpoint && alias.stream_id == stream_id)
     }
 
     /// Whether the subscription to `stream_id` on this endpoint is
@@ -9601,6 +9703,16 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(index) = self.publication_auth_index(endpoint, answer.alias) else {
             return;
         };
+        // The binding commits at verification, before any answer (a copy
+        // verified first and then refused answers nothing): the endpoint is
+        // the first one actually answered, and only a new binding moves it.
+        if let Some(auth) = self.publication_auth.get_mut(index) {
+            auth.answered_at(
+                establishing.receiver_id,
+                normalized(destination),
+                establishing.bind,
+            );
+        }
         let sealer = self
             .publication_auth
             .get(index)
@@ -9976,6 +10088,19 @@ impl<T: StreamTerms> SenderRole<T> {
             // A verified RSP_SETUP's establishment travels with its own
             // item, never in a field a later item could find.
             let (item, establishing) = match item {
+                // A REGISTER in domain 7 (ADR-0130 decision 3): rates
+                // before its MAC, then the registration steps.
+                ControlItem::Sealed {
+                    endpoint,
+                    source,
+                    ref bytes,
+                    ..
+                } if bytes.get().get(10).copied()
+                    == Some(karyos_protocol::protection::hmac_sha256::Domain::Register as u8) =>
+                {
+                    self.register_sealed(halves, endpoint, source, bytes.get(), now);
+                    continue;
+                }
                 ControlItem::Sealed {
                     endpoint,
                     source,
@@ -11576,6 +11701,17 @@ impl<T: StreamTerms> SenderRole<T> {
         use karyos_protocol::network::{Registration, RegistrationReason};
 
         let quarantine = self.membership.receiver_timeout;
+        // An authenticated registrant takes a slot only at the endpoint its
+        // verified establishment was answered at (ADR-0130 decision 3).
+        let elsewhere = self
+            .publication_auth_index(endpoint, status.alias)
+            .and_then(|index| self.publication_auth.get(index))
+            .is_some_and(|auth| !auth.bound_at(status.receiver.receiver_id, normalized(source)));
+        if elsewhere {
+            self.count(|c| &mut c.registrants_refused);
+            self.remove_binding(index, now, |c| &mut c.registrants_refused);
+            return Some(None);
+        }
         let outcome = self
             .publications
             .iter_mut()
@@ -11591,6 +11727,12 @@ impl<T: StreamTerms> SenderRole<T> {
         match outcome {
             DestinationChange::Added => {
                 self.count(|c| &mut c.registrants_joined);
+                self.install_registrant_sealer(
+                    endpoint,
+                    source,
+                    status.alias,
+                    status.receiver.receiver_id,
+                );
                 None
             }
             DestinationChange::Full => {
@@ -11609,6 +11751,53 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.remove_binding(index, now, |c| &mut c.registrants_refused);
                 Some(None)
             }
+        }
+    }
+
+    /// Installs the domain 1 sealer of an authenticated dynamic
+    /// publication's registrant at `destination`, once its first valid SM
+    /// took its slot (ADR-0130 decision 3): until then the target stays
+    /// pending and sends nothing, sealed or bare.
+    fn install_registrant_sealer(
+        &mut self,
+        endpoint: EndpointId,
+        destination: SocketAddr,
+        alias: Alias,
+        receiver_id: u64,
+    ) {
+        let Some(index) = self.publication_auth_index(endpoint, alias) else {
+            return;
+        };
+        let identity = self.sessions.identity(endpoint, alias);
+        let lane_count = self
+            .publications
+            .iter()
+            .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+            .and_then(|outbound| u8::try_from(outbound.readers().len()).ok());
+        let (Some(identity), Some(lane_count)) = (identity, lane_count) else {
+            return;
+        };
+        let Some(sealer) = self
+            .publication_auth
+            .get(index)
+            .and_then(|auth| auth.bound_sealer(receiver_id, identity, lane_count))
+        else {
+            return;
+        };
+        let fence = Arc::clone(&self.key_generation);
+        let installed = self
+            .publications
+            .iter_mut()
+            .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+            .is_some_and(|outbound| {
+                let installed = outbound
+                    .install_sealer_to(destination, receiver_id, sealer)
+                    .is_ok();
+                outbound.set_key_fence(fence);
+                installed
+            });
+        if installed {
+            self.count(|c| &mut c.auth_sealers_installed);
         }
     }
 
@@ -11639,30 +11828,20 @@ impl<T: StreamTerms> SenderRole<T> {
             self.count(|c| &mut c.registers_unknown);
             return None;
         };
-        let outbound = self.publications.get(at)?;
-        let alias = outbound.alias();
-        let reused =
-            outbound.registrant_at(normalized(source)) == Some(register.receiver.receiver_id);
-        let capacity = if reused {
-            crate::sessions::register::Capacity::Free
-        } else {
-            outbound.registration_capacity()
-        };
-        let required = outbound
-            .registration()?
-            .is_required(register.receiver.receiver_id);
-        let existing = self.registrant_lookup(
-            endpoint,
-            alias,
-            normalized(source),
-            register.receiver,
-            required,
-            now,
-        );
+        let alias = self.publications.get(at)?.alias();
+        // On a protected channel only a verified domain 7 REGISTER reaches
+        // the pending table (ADR-0130 decision 2).
+        if self.publication_auth_index(endpoint, alias).is_some()
+            || self.needs_auth_binding(endpoint, alias)
+        {
+            self.count(|c| &mut c.reg_unauthenticated);
+            return None;
+        }
+        let state = self.registrant_state(at, endpoint, source, register.receiver, now)?;
         let policy = self.publications.get_mut(at)?.registration_mut()?;
-        let outcome =
-            self.registrations
-                .register(policy, source, register, (existing, capacity), now);
+        let outcome = self
+            .registrations
+            .register(policy, source, register, state, now);
         match outcome {
             RegisterOutcome::Announce { source } => self
                 .sessions
@@ -11676,6 +11855,158 @@ impl<T: StreamTerms> SenderRole<T> {
                 }),
             )),
             RegisterOutcome::Drop(_) => None,
+        }
+    }
+
+    /// What the dynamic publication at `at` holds of `receiver`
+    /// registering from `source` at `now`, and its capacity for it (design
+    /// 3.2 steps 4 and 6). A receiver restarting at the endpoint of its own
+    /// optional slot needs no new slot.
+    fn registrant_state(
+        &self,
+        at: usize,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        receiver: Receiver,
+        now: u64,
+    ) -> Option<(
+        crate::sessions::register::Existing,
+        crate::sessions::register::Capacity,
+    )> {
+        let outbound = self.publications.get(at)?;
+        let alias = outbound.alias();
+        let reused = outbound.registrant_at(normalized(source)) == Some(receiver.receiver_id);
+        let capacity = if reused {
+            crate::sessions::register::Capacity::Free
+        } else {
+            outbound.registration_capacity()
+        };
+        let required = outbound.registration()?.is_required(receiver.receiver_id);
+        let existing =
+            self.registrant_lookup(endpoint, alias, normalized(source), receiver, required, now);
+        Some((existing, capacity))
+    }
+
+    /// A REGISTER envelope in domain 7 from `source` on `endpoint`
+    /// (ADR-0130 decision 3): the source, allowlist and rates first,
+    /// charged before any MAC work; then the roster key, tag, receiver
+    /// and freshness of its dynamic publication; then the registration
+    /// steps with its now authenticated `receiver_id`. Only an accepted
+    /// REGISTER gets the one SETUP ANNOUNCE, sealed in domain 5, and only a
+    /// verified one an ERR REGISTRATION, bare. A refused one occupies no
+    /// entry and gets no reply.
+    fn register_sealed<O: SocketOps>(
+        &mut self,
+        halves: &mut [(EndpointId, Half<O>)],
+        endpoint: EndpointId,
+        source: SocketAddr,
+        bytes: &[u8],
+        now: u64,
+    ) {
+        use crate::sessions::register::RegisterOutcome;
+        use karyos_protocol::network::{Registration, RegistrationReason};
+        use publish_auth::RegisterReason;
+
+        let Some(stream_id) = receive_auth::envelope_alias(bytes).map(|alias| alias.stream_id)
+        else {
+            self.count(|c| &mut c.reg_rejected);
+            return;
+        };
+        let Some(at) = self.publications.iter().position(|outbound| {
+            outbound.serves(endpoint)
+                && outbound.alias().stream_id == stream_id
+                && outbound.registration().is_some()
+                && !outbound.removing()
+        }) else {
+            self.count(|c| &mut c.registers_unknown);
+            return;
+        };
+        let Some(alias) = self.publications.get(at).map(|outbound| outbound.alias()) else {
+            return;
+        };
+        let Some(index) = self
+            .publication_auth_index(endpoint, alias)
+            .filter(|&index| {
+                self.publication_auth
+                    .get(index)
+                    .is_some_and(|auth| auth.registers())
+            })
+        else {
+            self.count(|c| &mut c.registers_unknown);
+            return;
+        };
+        let Some(policy) = self
+            .publications
+            .get(at)
+            .and_then(|outbound| outbound.registration())
+        else {
+            return;
+        };
+        let Ok(source) = self.registrations.admit(policy, source, now) else {
+            return;
+        };
+        let verified = match self
+            .publication_auth
+            .get_mut(index)
+            .map(|auth| auth.open_register(bytes))
+        {
+            Some(Ok(verified)) => verified,
+            Some(Err(reason)) => {
+                self.count(match reason {
+                    RegisterReason::OffRoster => |c| &mut c.reg_off_roster,
+                    RegisterReason::Tag => |c| &mut c.reg_rejected,
+                    RegisterReason::PreviousEpoch => |c| &mut c.reg_previous_epoch,
+                    RegisterReason::Inner => |c| &mut c.reg_inner,
+                    RegisterReason::WrongReceiver => |c| &mut c.reg_wrong_receiver,
+                    RegisterReason::Replay => |c| &mut c.reg_replay,
+                    RegisterReason::Full => |c| &mut c.reg_full,
+                });
+                return;
+            }
+            None => return,
+        };
+        let register = verified.register;
+        let Some(state) = self.registrant_state(at, endpoint, source, register.receiver, now)
+        else {
+            return;
+        };
+        let Some(policy) = self
+            .publications
+            .get_mut(at)
+            .and_then(|outbound| outbound.registration_mut())
+        else {
+            return;
+        };
+        match self
+            .registrations
+            .register_verified(policy, source, &register, state, now)
+        {
+            RegisterOutcome::Announce { source } => {
+                let accepted = self
+                    .publication_auth
+                    .get_mut(index)
+                    .map(|auth| auth.accept_register(&verified));
+                if !matches!(accepted, Some(Ok(()))) {
+                    self.count(|c| &mut c.reg_full);
+                    return;
+                }
+                if let Some(announce) = self.sessions.announcement(endpoint, alias) {
+                    self.announce_to(halves, endpoint, source, announce);
+                }
+            }
+            RegisterOutcome::Refuse { source } => {
+                let reply = Control::Registration(Registration {
+                    stream_id,
+                    reason: RegistrationReason::DestinationsFull,
+                });
+                if !self
+                    .send_reply(halves, endpoint, source, &reply)
+                    .submitted()
+                {
+                    self.count(|c| &mut c.registration_replies_unsent);
+                }
+            }
+            RegisterOutcome::Drop(_) => {}
         }
     }
 

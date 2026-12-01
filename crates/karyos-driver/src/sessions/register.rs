@@ -803,7 +803,50 @@ impl Registrations {
         (existing, capacity): (Existing, Capacity),
         now: u64,
     ) -> RegisterOutcome {
+        let outcome = match self.admit_source(policy, source, now) {
+            Ok(source) => self.decide(policy, source, register, (existing, capacity), now),
+            Err(drop) => RegisterOutcome::Drop(drop),
+        };
+        self.counted(outcome)
+    }
+
+    /// Steps 1 to 3 of a REGISTER from `source` on a protected channel,
+    /// before its MAC is checked (ADR-0130 decision 3, steps 1 to 4): the
+    /// source, the allowlist and both rates, charged now. The rates are
+    /// the per-driver domain 7 verification budget too: a REGISTER they
+    /// refuse is never verified. Returns the normalized source to verify
+    /// it from, or the drop, counted.
+    ///
+    /// # Errors
+    ///
+    /// The counted [`RegisterOutcome::Drop`].
+    pub fn admit(
+        &mut self,
+        policy: &RegistrationPolicy,
+        source: SocketAddr,
+        now: u64,
+    ) -> Result<SocketAddr, RegisterOutcome> {
+        self.admit_source(policy, source, now)
+            .map_err(|drop| self.counted(RegisterOutcome::Drop(drop)))
+    }
+
+    /// Steps 4 to 7 of a REGISTER whose source [`Registrations::admit`]
+    /// admitted and whose MAC and freshness then verified (ADR-0130
+    /// decision 3, step 8 and 9): its `receiver_id` is authenticated.
+    pub fn register_verified(
+        &mut self,
+        policy: &mut RegistrationPolicy,
+        source: SocketAddr,
+        register: &RspRegister,
+        (existing, capacity): (Existing, Capacity),
+        now: u64,
+    ) -> RegisterOutcome {
         let outcome = self.decide(policy, source, register, (existing, capacity), now);
+        self.counted(outcome)
+    }
+
+    /// Counts `outcome` under its reason and returns it.
+    fn counted(&mut self, outcome: RegisterOutcome) -> RegisterOutcome {
         let counter: fn(&mut RegistrationCounters) -> &mut u64 = match outcome {
             RegisterOutcome::Announce { .. } => return outcome,
             RegisterOutcome::Refuse { .. } => |c| &mut c.refused_full,
@@ -826,22 +869,21 @@ impl Registrations {
         outcome
     }
 
-    fn decide(
+    /// Steps 1 to 3: the normalized source, or why it is dropped.
+    fn admit_source(
         &mut self,
-        policy: &mut RegistrationPolicy,
+        policy: &RegistrationPolicy,
         source: SocketAddr,
-        register: &RspRegister,
-        (existing, capacity): (Existing, Capacity),
         now: u64,
-    ) -> RegisterOutcome {
+    ) -> Result<SocketAddr, RegisterDrop> {
         // Step 1: the source.
         let source = normalized(source);
         if !valid_source(source, policy.ipv4) {
-            return RegisterOutcome::Drop(RegisterDrop::Source);
+            return Err(RegisterDrop::Source);
         }
         // Step 2: the allowlist, before any state is charged.
         if !policy.allowlist.admits(source.ip()) {
-            return RegisterOutcome::Drop(RegisterDrop::NotAllowed);
+            return Err(RegisterDrop::NotAllowed);
         }
         // Step 3: both rates must admit before either is charged. The
         // source's bucket is its address's: a source varying its port
@@ -855,22 +897,34 @@ impl Registrations {
         let tracked = match self.source_rates.would_admit(address, now) {
             Ok(()) => true,
             Err(RateRefused::Limited) => {
-                return RegisterOutcome::Drop(RegisterDrop::SourceRate);
+                return Err(RegisterDrop::SourceRate);
             }
             Err(RateRefused::TableFull) => false,
         };
         if !self.rate.would_admit(now) {
-            return RegisterOutcome::Drop(RegisterDrop::Rate);
+            return Err(RegisterDrop::Rate);
         }
         if tracked && self.source_rates.admit(address, now).is_err() {
-            return RegisterOutcome::Drop(RegisterDrop::SourceRate);
+            return Err(RegisterDrop::SourceRate);
         }
         if !self.rate.admit(now) {
-            return RegisterOutcome::Drop(RegisterDrop::Rate);
+            return Err(RegisterDrop::Rate);
         }
         if !tracked {
             self.counters.bump(|c| &mut c.source_rates_full);
         }
+        Ok(source)
+    }
+
+    /// Steps 4 to 7 for an admitted, normalized `source`.
+    fn decide(
+        &mut self,
+        policy: &mut RegistrationPolicy,
+        source: SocketAddr,
+        register: &RspRegister,
+        (existing, capacity): (Existing, Capacity),
+        now: u64,
+    ) -> RegisterOutcome {
         self.expire(now);
         self.expire_reserved(policy, now);
         // Step 4: a retry resends its one ANNOUNCE; it matches the source

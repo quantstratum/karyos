@@ -172,6 +172,12 @@ pub(crate) struct SubscriptionAuth {
     receiver: Sealer,
     /// Its refusals by reason: the SETUPs of its stream.
     pub(crate) rejections: AuthRejections,
+    /// Signing, domain 7: the REGISTERs of a registering subscription
+    /// (ADR-0130 decision 2).
+    register: crate::wire_auth::Proof,
+    /// The next REGISTER `envelope_seq`: one counter for this boot, kept
+    /// across key reloads (ADR-0130 decision 4).
+    register_seq: u64,
 }
 
 impl SubscriptionAuth {
@@ -226,6 +232,16 @@ impl SubscriptionAuth {
             },
             alias,
         )?;
+        let register = Proof::new(
+            ProofKind::Register { receiver_id },
+            Alias {
+                session_id: 0,
+                stream_id: alias.stream_id,
+            },
+            Some(pairwise),
+            [pairwise],
+            pairwise.file_epoch,
+        )?;
         Ok(Self {
             endpoint,
             stream_id: alias.stream_id,
@@ -234,6 +250,8 @@ impl SubscriptionAuth {
             sender,
             receiver,
             rejections: AuthRejections::default(),
+            register,
+            register_seq: 0,
         })
     }
 
@@ -245,6 +263,7 @@ impl SubscriptionAuth {
     pub(crate) fn apply_keys(&mut self, keys: &dyn KeySet) {
         self.setup.apply(keys);
         self.rsp.apply(keys);
+        self.register.apply(keys);
         self.sender.apply(keys);
         let signing = keys.signing(self.receiver.key_ref().0);
         if self.receiver.signs_under(signing) {
@@ -268,6 +287,21 @@ impl SubscriptionAuth {
         datagram: &[u8],
     ) -> Result<crate::wire_auth::Proved, Rejection> {
         self.setup.for_alias(alias).verify(datagram)
+    }
+
+    /// Seals `register`, a REGISTER of this subscription's stream, into
+    /// `out` in domain 7 under the pairwise key with the next sequence of
+    /// this boot, and returns its length; `None` when it does not encode
+    /// or no key signs (ADR-0130 decision 2).
+    pub(crate) fn seal_register(
+        &mut self,
+        register: &karyos_protocol::network::Control,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let frames = register.encode(out).ok()?;
+        let length = self.register.seal_at(out, frames, self.register_seq).ok()?;
+        self.register_seq = self.register_seq.checked_add(1)?;
+        Some(length)
     }
 
     /// The sealer of a CHALLENGE or SOLICIT on `alias` (domain 6).
