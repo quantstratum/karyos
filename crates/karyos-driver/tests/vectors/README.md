@@ -11,6 +11,8 @@ and checked against the product byte for byte.
 | --- | --- |
 | `wire_auth_v1.py` | The second implementation: Python 3 standard library only (`hmac`, `hashlib`), with the RFC 8032 section 6 reference arithmetic written out for Ed25519 and its cofactorless strict verification. Written from the documents (ADR-0086 sections 1, 2, 4, 7 and 7a; network-control-schemas.md sections 3 and 4; authenticated-control-schemas.md sections 4 to 6 and 9; SPEC.md section 4), never from the Rust code. It checks itself against RFC 4231, RFC 5869 and RFC 8032 section 7.1 first, and its control bodies against the binary vectors of authenticated-control-schemas.md section 9 |
 | `wire-auth-v1.txt` | Its output, one `<vector> <field> <value>` per line (hex bytes) |
+| `auth_mc_v1.py` | A second implementation of authenticated multicast (ADR-0129 decisions 2 to 4), Python standard library only, written from the documents: SETUP variant 4 AUTH MC ANSWER and its floor block, the domain 1 and 5 keys of a `group` file, the ANSWER sealed in domain 5, a heartbeat sealed at the floor, and the party epoch rollover at 75% of the HMAC usage limit (manifest 4.3). It self-checks against RFC 4231 and RFC 5869 |
+| `auth-mc-v1.txt` | Its output, checked byte for byte by `crates/karyos-driver/src/wire_auth/mc_vectors.rs` |
 
 The vectors use the shared values of network-control-schemas.md 5.1 and
 the canonical key files of wire-key-files.md 2.7. They are:
@@ -43,3 +45,8 @@ To regenerate (the file must not change):
 
     python3 crates/karyos-driver/tests/vectors/wire_auth_v1.py \
         > crates/karyos-driver/tests/vectors/wire-auth-v1.txt
+
+To regenerate the multicast vectors (the file must not change):
+
+    python3 crates/karyos-driver/tests/vectors/auth_mc_v1.py \
+        > crates/karyos-driver/tests/vectors/auth-mc-v1.txt
