@@ -7,11 +7,13 @@
 //!
 //! The agent hosts one [`GuardDelivery`] per driver: a [`GuardFollower`]
 //! driven against the driver's control path (a [`ManagedPort`]) and the
-//! product's Cluster (a [`Proposer`]). On Linux, [`DriverPort`] is that
-//! control path over a [`RemoteClient`](karyos_client::ipc::RemoteClient):
+//! product's Cluster (a [`Proposer`]). On Linux, `DriverPort` is that
+//! control path over a `karyos_client::ipc::RemoteClient`:
 //! `ManagedAttach` and `ManagedGuard`, each answer correlated by its
 //! request sequence, never reused under the client's id (design §1).
-//! [`ReplicatedGuards`] is the loop over it.
+//! `ReplicatedGuards` is the loop over it. These three are Linux only, so
+//! they are named here, not linked: the links would not resolve when the
+//! crate is documented on another platform.
 //!
 //! The product feeds the loop what its Cluster applies: each guard entry's
 //! effects ([`GuardDelivery::effect`]) and each snapshot install
