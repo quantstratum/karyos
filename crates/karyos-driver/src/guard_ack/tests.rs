@@ -399,3 +399,85 @@ fn a_guard_may_not_take_an_acknowledgement_label_as_its_name() {
     }
     assert!(driver.add_guard("guard ack").is_ok());
 }
+
+fn close_sender(driver: u64, id: u64) -> GuardSenderId {
+    GuardSenderId { driver, id }
+}
+
+fn sender_applied(in_flight: u64) -> SenderAck {
+    SenderAck::Applied {
+        positions: [0; Lane::COUNT as usize],
+        in_flight,
+    }
+}
+
+fn close_ack(epoch: u64, driver: u64, senders: &[SenderAck]) -> CloseAck {
+    CloseAck {
+        epoch,
+        senders: senders
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (close_sender(driver, i as u64 + 1), *s))
+            .collect(),
+        unreachable: Unreachable::NotTracked,
+    }
+}
+
+/// SPEC.md:561: per driver, the applied epoch, the remaining backend
+/// work and what is unknown; complete only when every driver answers
+/// effective (karyos#689).
+#[test]
+fn a_multi_driver_close_names_each_drivers_epoch_work_and_unknowns() {
+    let done = close_ack(5, 1, &[sender_applied(0), sender_applied(0)]);
+    let busy = close_ack(5, 2, &[sender_applied(3), sender_applied(4)]);
+    let pending = close_ack(
+        5,
+        3,
+        &[
+            sender_applied(0),
+            SenderAck::Pending { overdue: true },
+            SenderAck::Pending { overdue: false },
+        ],
+    );
+    let stale = close_ack(3, 4, &[sender_applied(0)]);
+    let empty = close_ack(5, 5, &[]);
+    let cluster = ClusterCloseAck::new(
+        5,
+        [
+            (1, Some(&done)),
+            (2, Some(&busy)),
+            (3, Some(&pending)),
+            (4, Some(&stale)),
+            (5, Some(&empty)),
+            (6, None),
+        ],
+    );
+    let d = &cluster.drivers;
+    assert_eq!((d[0].applied_epoch, d[0].remaining_work), (Some(5), 0));
+    assert!(d[0].effective(5));
+    assert_eq!((d[1].applied_epoch, d[1].remaining_work), (Some(5), 7));
+    assert!(!d[1].effective(5));
+    assert_eq!(d[2].applied_epoch, None);
+    assert_eq!(
+        (d[2].unknown.pending_senders, d[2].unknown.overdue_senders),
+        (2, 1)
+    );
+    assert_eq!(d[3].applied_epoch, Some(3));
+    assert!(d[3].unknown.stale && !d[3].effective(5));
+    assert!(d[4].unknown.no_senders && d[4].applied_epoch.is_none());
+    assert!(d[5].unknown.unanswered && d[5].unknown.unreachable.is_none());
+    assert_eq!(d[0].unknown.unreachable, Some(Unreachable::NotTracked));
+    assert_eq!(cluster.effective(), Some(false));
+    let incomplete: Vec<u64> = cluster.incomplete().map(|d| d.driver).collect();
+    assert_eq!(incomplete, [2, 3, 4, 5, 6]);
+
+    let complete = ClusterCloseAck::new(
+        5,
+        [
+            (1, Some(&done)),
+            (7, Some(&close_ack(6, 7, &[sender_applied(0)]))),
+        ],
+    );
+    assert_eq!(complete.effective(), Some(true));
+    assert_eq!(ClusterCloseAck::new(5, []).effective(), None);
+}
