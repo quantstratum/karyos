@@ -2285,9 +2285,10 @@ pub struct ServerNode<C: ConsensusCore> {
     /// Armed by [`ServerNode::arm_crash_before_reply`]: the next replies
     /// it would release are dropped and it is due to crash.
     crash_before_reply: bool,
-    /// The first reply dropped so (its client, index and sequence): the
-    /// harness crashes the server ([`ServerNode::take_crash_due`]).
-    crash_due: Option<(NodeId, u64, u64)>,
+    /// The first reply dropped so (its client, index and sequence), and
+    /// where in the observations it was dropped: the harness crashes the
+    /// server ([`ServerNode::take_crash_due`]).
+    crash_due: Option<(NodeId, u64, u64, usize)>,
     /// Its service answers differently (karyos#1038, tests).
     #[cfg(feature = "test-hooks")]
     alters_responses: bool,
@@ -3409,8 +3410,9 @@ impl<C: ConsensusCore> ServerNode<C> {
     }
 
     /// The first reply an armed crash dropped (its client, index and
-    /// sequence), once: the harness then crashes the server.
-    pub fn take_crash_due(&mut self) -> Option<(NodeId, u64, u64)> {
+    /// sequence) and the number of observations recorded before the drop,
+    /// once: the harness then crashes the server.
+    pub fn take_crash_due(&mut self) -> Option<(NodeId, u64, u64, usize)> {
         self.crash_due.take()
     }
 
@@ -3541,11 +3543,12 @@ impl<C: ConsensusCore> ServerNode<C> {
         let dropped = self.crash_before_reply && !self.answering.replies.is_empty();
         if dropped {
             if self.crash_due.is_none() {
+                let seen = self.recorder.borrow().observations.len();
                 self.crash_due = self
                     .answering
                     .replies
                     .first()
-                    .map(|reply| (reply.client, reply.index, reply.sequence));
+                    .map(|reply| (reply.client, reply.index, reply.sequence, seen));
             }
             self.answering.replies.clear();
         }
