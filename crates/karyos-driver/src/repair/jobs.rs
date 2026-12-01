@@ -97,6 +97,14 @@ pub enum Joined {
     Lingering,
     /// No free job: dropped and counted; the receiver retries.
     Full,
+    /// A new job in the slot of `evicted`, an unstarted later job of the
+    /// same receiver on the same lane, which ends here unsent (karyos#650).
+    Preempted {
+        /// The new job.
+        job: JobRef,
+        /// The job it evicted.
+        evicted: JobRef,
+    },
 }
 
 /// Why a [`Jobs`] table was refused.
@@ -348,6 +356,7 @@ impl Jobs {
             .slots
             .iter()
             .position(|slot| !slot.retired && slot.job.is_none());
+        let mut evicted = None;
         if free.is_none() {
             let victim = self
                 .slots
@@ -361,6 +370,7 @@ impl Jobs {
                 && let Some(slot) = self.slots.get_mut(at)
             {
                 slot.job = None;
+                evicted = Some(job_ref(at, slot.generation));
                 self.counts.bump(|c| &mut c.preempted);
                 free = Some(at);
             }
@@ -400,7 +410,13 @@ impl Jobs {
             None => self.counts.overflowed = true,
         }
         self.counts.bump(|c| &mut c.created);
-        Joined::Created(job_ref(at, generation))
+        match evicted {
+            Some(evicted) => Joined::Preempted {
+                job: job_ref(at, generation),
+                evicted,
+            },
+            None => Joined::Created(job_ref(at, generation)),
+        }
     }
 
     /// A sender-initiated catch-up job over `length` bytes of `lane` from

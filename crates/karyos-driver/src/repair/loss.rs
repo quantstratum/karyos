@@ -1099,9 +1099,13 @@ impl ImageLoss {
     /// tracked; each is due when first seen (after the skew wait, RP-4,
     /// with two or more live paths) and again one RTT plus the unicast
     /// slack after its last submission, the rule of the earliest hole.
-    /// The NAKs due name at most `extra_nak_bytes` together. A hole gone
-    /// from `holes` was repaired, or became the earliest, and is
-    /// forgotten. A multicast image NAKs its earliest hole alone (its
+    /// The NAKs due name at most `extra_nak_bytes` together; a hole no
+    /// NAK can name, or one past what is left of that budget, is skipped
+    /// this round while smaller ones after it are still NAKed, so a hole
+    /// too large for the budget waits until it is the earliest. A hole
+    /// gone from `holes` was repaired, or became the earliest, and is
+    /// forgotten; one that became the earliest is NAKed at once by its
+    /// decision, which can repeat its later NAK within one RTT. A multicast image NAKs its earliest hole alone (its
     /// cycles and suppression are per decision), as does a faulted or
     /// closed one. Nothing changes until the caller reports the
     /// submissions ([`ImageLoss::extra_submitted`]).

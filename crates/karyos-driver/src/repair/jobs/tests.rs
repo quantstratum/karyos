@@ -329,7 +329,14 @@ fn an_earlier_nak_preempts_the_same_receivers_later_unstarted_job() {
     let a = created(jobs.join_or_create(&request(1, 0, 1_024, 64), Domain::Group, 0));
     let b = created(jobs.join_or_create(&request(1, 0, 2_048, 64), Domain::Group, 0));
     let c = created(jobs.join_or_create(&request(1, 0, 4_096, 64), Domain::Group, 0));
-    let earliest = created(jobs.join_or_create(&request(1, 0, 0, 64), Domain::Group, 0));
+    let Joined::Preempted {
+        job: earliest,
+        evicted,
+    } = jobs.join_or_create(&request(1, 0, 0, 64), Domain::Group, 0)
+    else {
+        panic!("not preempted");
+    };
+    assert_eq!(evicted, c);
     assert_eq!(jobs.counts().preempted, 1);
     assert!(!jobs.current(c), "the highest went");
     assert!(jobs.current(a) && jobs.current(b));
