@@ -517,6 +517,30 @@ impl<T: TermBytes> ReceiveOwner<T> {
         Ok(owner.first_hole()?)
     }
 
+    /// The holes of `lane` below its covered end that start at or after
+    /// `from` (never below the resolved prefix), as `(position, extent)` in
+    /// position order, each within one term (GU-4); at most `out.len()`,
+    /// written to `out`. Returns how many. A receiver NAKs the holes after
+    /// its first in the same round, so scattered losses are repaired in one
+    /// round trip (karyos#650). Nothing allocates.
+    ///
+    /// # Errors
+    ///
+    /// [`ReceiveError::Foreign`] for a lane the image does not have,
+    /// [`ReceiveError::Sys`] for a corrupt owner state.
+    pub fn holes_from(
+        &self,
+        lane: Lane,
+        from: u64,
+        out: &mut [(u64, u32)],
+    ) -> Result<usize, ReceiveError> {
+        let owner = self
+            .lanes
+            .get(usize::from(lane.get()))
+            .ok_or(ReceiveError::Foreign)?;
+        Ok(owner.holes_from(from, out)?)
+    }
+
     /// The tail hole of `lane` a sender's heartbeat at `mark` reveals, as
     /// `(position, extent)`: from the resolved prefix to `mark`, within the
     /// prefix's term, when nothing above the prefix is covered
@@ -961,6 +985,52 @@ impl<T: TermBytes> LaneOwner<T> {
                 reason: "hole extent",
             })?;
         Ok(Some((self.rebuild, end_offset - offset)))
+    }
+
+    /// The holes below the covered end that start at or after `from`, in
+    /// position order, each within one term; at most `out.len()`, written
+    /// to `out`. Returns how many. A term with nothing received is one hole
+    /// to its end, or to the covered end.
+    fn holes_from(&self, from: u64, out: &mut [(u64, u32)]) -> Result<usize, SysError> {
+        let term_length = u64::from(self.buffer.term_length);
+        let mut at = from.max(self.rebuild);
+        let mut found = 0;
+        while at < self.high && found < out.len() {
+            let (count, offset) = self.buffer.split(at)?;
+            let base = at - u64::from(offset);
+            let term_end = base
+                .checked_add(term_length)
+                .ok_or(SysError::ResourcesUnavailable)?;
+            let unit = (offset / FRAME_ALIGNMENT) as usize;
+            let (start, end) = match self.set_of(count) {
+                None => (at, term_end),
+                Some(index) => {
+                    let covered = &self.set(index)?.covered;
+                    let zero = first_zero(covered, unit, self.units);
+                    let one = first_one(covered, zero, self.units);
+                    let unit_bytes = u64::from(FRAME_ALIGNMENT);
+                    (
+                        base + zero as u64 * unit_bytes,
+                        base + one as u64 * unit_bytes,
+                    )
+                }
+            };
+            let end = end.min(self.high);
+            if start < end {
+                let length = u32::try_from(end - start).map_err(|_| SysError::CorruptTerm {
+                    offset,
+                    reason: "hole extent",
+                })?;
+                if let Some(slot) = out.get_mut(found) {
+                    *slot = (start, length);
+                    found += 1;
+                }
+                at = end;
+            } else {
+                at = term_end;
+            }
+        }
+        Ok(found)
     }
 
     /// The tail hole a heartbeat at `mark` reveals: from the resolved
