@@ -657,7 +657,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             let extra = if !required_destinations.is_empty() && !listed {
                 Some(AuthUnsupported::MultiDestination)
             } else {
-                roles.is_some().then_some(AuthUnsupported::Roles)
+                // A dynamic publication's required receiver ids are on its
+                // roster (ADR-0130 decision 1): its roles are served.
+                (roles.is_some() && allowlist.is_none()).then_some(AuthUnsupported::Roles)
             };
             if let Some(operation) = super::wire::unsupported(channel, allowlist.is_some(), extra) {
                 if operation == AuthUnsupported::Etf

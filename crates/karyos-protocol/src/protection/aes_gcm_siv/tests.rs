@@ -1749,3 +1749,29 @@ fn a_register_without_its_preg_trailer_is_refused() {
     };
     assert_eq!(anonymous.validate(), Err(ContextError::Identity));
 }
+
+/// "Encrypted nonce uniqueness", the dynamic registration case (ADR-0130
+/// decision 2; ADR-0114 section 5): the domain 7 key is one encrypting
+/// party's, its receiver boot id in its `info`, so two boots of one
+/// receiver (or two receivers registering at once) never share a key, and
+/// so never a nonce.
+#[test]
+fn domain_7_keys_are_distinct_per_boot_id() {
+    let mut other = receiver();
+    other.receiver_boot_id = words(0x6162_6364_6566_6768, 0x7172_7374_7576_7778);
+    let restarted = KeyContext {
+        receiver: Some(other),
+        ..register_context()
+    };
+    let second = KeyContext {
+        receiver: Some(ReceiverIdentity {
+            receiver_id: 43,
+            ..receiver()
+        }),
+        ..register_context()
+    };
+    let key = register_context().derive(&IKM);
+    assert_ne!(key[..], restarted.derive(&IKM)[..]);
+    assert_ne!(key[..], second.derive(&IKM)[..]);
+    assert_ne!(restarted.derive(&IKM)[..], second.derive(&IKM)[..]);
+}
