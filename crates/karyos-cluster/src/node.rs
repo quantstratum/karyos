@@ -101,6 +101,19 @@ pub enum GuardChange {
     },
 }
 
+/// Why [`ClusterNode::propose_guard`] proposed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GuardProposal {
+    /// The node is down, or its core does not lead or refused it: another
+    /// server may take it.
+    #[error(transparent)]
+    NotLeader(NotLeader),
+    /// The entry does not encode.
+    #[error("the guard entry does not encode: {0:?}")]
+    Encode(karyos_codec::CodecError),
+}
+
 /// The longest a committed tail waits unsealed by default, in ticks.
 pub const DEFAULT_SEAL_INTERVAL: u64 = 64;
 
@@ -797,7 +810,11 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     }
 
     /// The guard changes since the last call, in log order: empty unless
-    /// [`ClusterNode::with_guards`].
+    /// [`ClusterNode::with_guards`]. The host drains them after every
+    /// [`ClusterNode::tick`] and [`ClusterNode::deliver`], as its delivery
+    /// loop needs them; until it does they accumulate, one per guard entry
+    /// applied (a crash drops them, and the restart's
+    /// [`GuardChange::Install`] stands in for them).
     pub fn take_guard_changes(&mut self) -> Vec<GuardChange> {
         std::mem::take(&mut self.guard_changes)
     }
@@ -808,17 +825,19 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     ///
     /// # Errors
     ///
-    /// [`NotLeader`] when the node is down or its core does not lead, or
-    /// the core refuses it.
-    pub fn propose_guard(&mut self, entry: GuardEntry) -> Result<(), NotLeader> {
+    /// [`GuardProposal::NotLeader`] when the node is down or its core does
+    /// not lead, or the core refuses it; [`GuardProposal::Encode`] for an
+    /// entry its codec refuses (a value out of range): the caller's, and
+    /// no other server would take it either.
+    pub fn propose_guard(&mut self, entry: GuardEntry) -> Result<(), GuardProposal> {
+        let payload = entry.to_vec().map_err(GuardProposal::Encode)?;
         let base = self.base;
         let Some((core, log)) = self.running.as_mut() else {
-            return Err(NotLeader::new(None));
+            return Err(GuardProposal::NotLeader(NotLeader::new(None)));
         };
-        let Ok(payload) = entry.to_vec() else {
-            return Err(NotLeader::new(None));
-        };
-        Proposer::new(core, &mut LogView::new(log).with_base(base)).propose(payload)
+        Proposer::new(core, &mut LogView::new(log).with_base(base))
+            .propose(payload)
+            .map_err(GuardProposal::NotLeader)
     }
 
     /// Every entry applied since the last start, with its index and its
@@ -1055,12 +1074,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         };
         if !core.leads() {
             if self.guards {
-                // Forgets its last renewal, so it renews at once when it
-                // leads again.
-                let mut view = LogView::new(log).with_base(base);
-                let _ = self
-                    .container
-                    .propose_renew(&mut Proposer::new(core, &mut view), now);
+                self.container.forget_renewal();
             }
             return;
         }
