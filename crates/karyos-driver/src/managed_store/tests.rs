@@ -59,6 +59,7 @@ fn a_state_reads_back_as_stored_and_a_missing_one_is_none() {
         disabled: true,
         breaches: vec![(7, 100), (u128::MAX, 0)],
         pending: vec![(3, 5, 9)],
+        pending_dropped: 4,
     };
     store.store("g", &durable).unwrap();
     assert_eq!(ManagedFiles::new(mem).load("g").unwrap(), Some(durable));
@@ -73,11 +74,13 @@ fn a_malformed_or_oversized_state_is_unreadable_never_empty() {
         "",
         "karyos-managed-guard-v0\ndisabled=0\n",
         "karyos-managed-guard-v1\ndisabled=2\n",
-        "karyos-managed-guard-v1\ndisabled=0",
-        "karyos-managed-guard-v1\ndisabled=0\nbreach=1:2\n",
-        "karyos-managed-guard-v1\ndisabled=0\npending=1:2\n",
-        "karyos-managed-guard-v1\ndisabled=0\n\nextra",
-        "karyos-managed-guard-v1\ndisabled=0\nother=1\n",
+        "karyos-managed-guard-v1\ndisabled=0\n",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=x\n",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\nbreach=1:2\n",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\npending=1:2\n",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\n\nextra",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\nother=1\n",
     ] {
         mem.files
             .lock()
@@ -122,6 +125,7 @@ fn a_restarted_driver_keeps_the_disabled_flag_the_breaches_and_the_pending_sende
                 disabled: true,
                 breaches: vec![(0xfeed, 10)],
                 pending: vec![(4, 3, 77)],
+                pending_dropped: 6,
             },
         )
         .unwrap();
@@ -149,6 +153,8 @@ fn a_restarted_driver_keeps_the_disabled_flag_the_breaches_and_the_pending_sende
     let stored = ManagedFiles::new(mem).load("g").unwrap().unwrap();
     assert_eq!(stored.breaches, [(0xbeef, 1_000)]);
     assert!(stored.disabled);
+    assert_eq!(stored.pending_dropped, 6, "dropped pending senders survive");
+    assert_eq!(report.pending_dropped, 6);
 }
 
 /// karyos#683 (design §4): a state it cannot read disables every managed
@@ -438,7 +444,158 @@ fn a_failed_store_latches_every_managed_guard() {
 fn a_disable_holds_for_a_managed_guard_added_later() {
     let mem = Mem::default();
     let (mut driver, _guard) = open_driver(&mem);
-    driver.guards.disable_managed();
+    driver.disable_managed_route(crate::managed::DisableCause::Store, 1_000);
     let later = driver.add_managed_guard("later").unwrap();
     assert!(driver.managed_loss_report(later).unwrap().disabled);
+}
+
+/// #1322 re-review, point 1: a disable with no new breach (a restored
+/// history already at `N`) latches every managed guard too, so a guard
+/// recovered before it does not stay open.
+#[test]
+fn a_disable_without_a_new_breach_latches_every_managed_guard() {
+    let mem = Mem::default();
+    let boot = 0xabc;
+    ManagedFiles::new(mem.clone())
+        .store(
+            "g",
+            &Durable {
+                breaches: vec![(boot, 990), (boot, 991), (boot, 992)],
+                ..Durable::default()
+            },
+        )
+        .unwrap();
+    REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mut driver = new_driver();
+    driver.set_host_clock(review_host);
+    driver.boot = boot;
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem)));
+    let guard = driver.add_managed_guard("g").unwrap();
+    open_managed(&mut driver, guard, 1 << 63 | 3);
+    let _ = driver.do_work().unwrap();
+    let report = driver.managed_loss_report(guard).unwrap();
+    assert!(report.disabled && report.latched, "{report:?}");
+    assert!(!driver.guard_state(guard).unwrap().open);
+}
+
+/// #1322 re-review, point 2: a state stored disabled disables the route:
+/// an open managed guard is latched, and one added later starts disabled.
+#[test]
+fn a_restored_disable_is_the_routes() {
+    let mem = Mem::default();
+    ManagedFiles::new(mem.clone())
+        .store(
+            "g",
+            &Durable {
+                disabled: true,
+                ..Durable::default()
+            },
+        )
+        .unwrap();
+    REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mut driver = new_driver();
+    driver.set_host_clock(review_host);
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem)));
+    let other = driver.add_managed_guard("other").unwrap();
+    open_managed(&mut driver, other, 1 << 63 | 4);
+    let _ = driver.add_managed_guard("g").unwrap();
+    let report = driver.managed_loss_report(other).unwrap();
+    assert!(report.disabled && report.latched, "{report:?}");
+    assert!(!driver.guard_state(other).unwrap().open);
+    let later = driver.add_managed_guard("later").unwrap();
+    assert!(driver.managed_loss_report(later).unwrap().disabled);
+}
+
+/// karyos#683 (#1322 review, structural): every cause of a route disable
+/// goes through `disable_managed_route`. For each cause, an open managed
+/// guard ends disabled, latched and closed; the cause is counted; a guard
+/// added after it starts disabled; and, where the store works, the
+/// disabled flag is durable.
+#[test]
+fn every_cause_of_a_disable_latches_and_counts() {
+    use crate::managed::RouteDisables;
+    let causes: [(&str, RouteDisables); 4] = [
+        (
+            "breaches",
+            RouteDisables {
+                breaches: 1,
+                ..RouteDisables::default()
+            },
+        ),
+        (
+            "store",
+            RouteDisables {
+                store: 1,
+                ..RouteDisables::default()
+            },
+        ),
+        (
+            "unreadable",
+            RouteDisables {
+                unreadable: 1,
+                ..RouteDisables::default()
+            },
+        ),
+        (
+            "restored",
+            RouteDisables {
+                restored: 1,
+                ..RouteDisables::default()
+            },
+        ),
+    ];
+    for (cause, counted) in causes {
+        let mem = Mem::default();
+        let (mut driver, guard) = open_driver(&mem);
+        match cause {
+            "breaches" => {
+                driver.config.managed_breach_limit = 1;
+                driver.guards.lease(guard).unwrap().report_breach(
+                    karyos_sys::guard_lease::Breach {
+                        t0: 990,
+                        t1: 995,
+                        cutoff: u64::MAX >> 1,
+                    },
+                );
+                let _ = driver.do_work().unwrap();
+            }
+            "store" => {
+                *mem.fail_writes.lock().unwrap() = true;
+                let _ = driver.register_guard_sender(guard).unwrap();
+                let _ = remote_close(&mut driver, guard);
+            }
+            "unreadable" => {
+                mem.files
+                    .lock()
+                    .unwrap()
+                    .insert(file_name("bad").unwrap(), b"not a state".to_vec());
+                let _ = driver.add_managed_guard("bad").unwrap();
+            }
+            _ => {
+                ManagedFiles::new(mem.clone())
+                    .store(
+                        "stored",
+                        &Durable {
+                            disabled: true,
+                            ..Durable::default()
+                        },
+                    )
+                    .unwrap();
+                let _ = driver.add_managed_guard("stored").unwrap();
+            }
+        }
+        let report = driver.managed_loss_report(guard).unwrap();
+        assert!(report.disabled && report.latched, "{cause}: {report:?}");
+        assert!(!driver.guard_state(guard).unwrap().open, "{cause}");
+        assert_eq!(driver.managed_route_disables(), counted, "{cause}");
+        let later = driver.add_managed_guard("later").unwrap();
+        assert!(
+            driver.managed_loss_report(later).unwrap().disabled,
+            "{cause}"
+        );
+        if cause != "store" {
+            let stored = ManagedFiles::new(mem.clone()).load("g").unwrap().unwrap();
+            assert!(stored.disabled, "{cause}: the flag is durable");
+        }
+    }
 }
