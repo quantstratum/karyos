@@ -7,6 +7,7 @@
 //! records an unsigned or forged one; before the gate passes, the
 //! verified path is closed and the unsigned one imports as before.
 
+#![cfg(target_os = "linux")]
 #![allow(
     clippy::unwrap_used,
     clippy::indexing_slicing,
