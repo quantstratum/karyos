@@ -534,5 +534,7 @@ fn check_lifetime(lifetime_ms: u32) -> Result<(), ControlError> {
     Ok(())
 }
 
+pub mod verify;
+
 #[cfg(test)]
 mod tests;
