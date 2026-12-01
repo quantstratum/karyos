@@ -121,6 +121,16 @@ impl Checked {
     pub fn opened(&self) -> Opened {
         self.opened
     }
+
+    /// The file epoch of the key that verified it.
+    pub fn file_epoch(&self) -> u32 {
+        self.file_epoch
+    }
+
+    /// The in-band `party_epoch` it was sealed under.
+    pub fn party_epoch(&self) -> u8 {
+        self.party_epoch
+    }
 }
 
 /// The party a domain 1 or 4 key is derived for (ADR-0086 section 4).
@@ -467,6 +477,21 @@ impl Sealer {
         self.party_epoch
     }
 
+    /// Where its next datagram will be sealed: the file epoch, the in-band
+    /// `party_epoch` and the `envelope_seq`, after the move to the next
+    /// in-band epoch that [`Sealer::seal`] makes at [`ROTATE_AT`]. An
+    /// authenticated multicast ANSWER states it as its floor (ADR-0129
+    /// decision 4).
+    #[must_use]
+    pub fn position(&self) -> (u32, u8, u64) {
+        let seq = self.profile.next_seq();
+        if seq >= ROTATE_AT && self.party_epoch < u8::MAX {
+            (self.file_epoch, self.party_epoch.saturating_add(1), 0)
+        } else {
+            (self.file_epoch, self.party_epoch, seq)
+        }
+    }
+
     /// Whether [`Sealer::seal`] can seal one more datagram: false once the
     /// usage limit is reached with no in-band epoch left. A sender asks
     /// before it reads anything it would then have to drop.
@@ -732,6 +757,11 @@ impl Verifier {
     #[must_use]
     pub fn key_id(&self) -> u32 {
         self.key_id
+    }
+
+    /// The file epochs this verifier holds keys of, at most two.
+    pub fn file_epochs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.epochs.iter().flatten().map(|keys| keys.file_epoch)
     }
 
     /// Applies the store's current key set (H8 finding 4): the files that
@@ -2013,6 +2043,68 @@ impl BootTable {
 mod tests;
 #[cfg(test)]
 mod vectors;
+
+/// The sequence floor an authenticated multicast receiver installs for an
+/// image from the AUTH MC ANSWER it accepted (ADR-0129 decision 4): the
+/// epoch pair of the sender's domain 1 key and the first `envelope_seq` it
+/// will use under that pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqFloor {
+    /// The `group` key the image is bound to: the ANSWER's `key_id`.
+    pub key_id: u32,
+    /// The file epoch of the sender's domain 1 key.
+    pub file_epoch: u32,
+    /// The sender's domain 1 `party_epoch`.
+    pub party_epoch: u8,
+    /// The first sequence processed under that pair.
+    pub seq_floor: u64,
+}
+
+/// Why a domain 1 datagram is dropped by [`SeqFloor::admits`], before its
+/// MAC is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorDrop {
+    /// Under another `key_id` than the image's (`auth_wrong_sender`).
+    WrongSender,
+    /// Under an earlier epoch pair, or below the floor of its pair
+    /// (`auth_before_floor`).
+    BeforeFloor,
+}
+
+impl SeqFloor {
+    /// Whether a domain 1 datagram whose envelope names `key_id`,
+    /// `file_epoch`, `party_epoch` and `seq` may go on to its MAC check:
+    /// under the floor's pair at or above `seq_floor`, or under a later
+    /// pair of the same key (a later file epoch, or a later party epoch of
+    /// the same file epoch). Reads only the envelope's fixed fields; the
+    /// MAC and the replay window decide afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The [`FloorDrop`]: the datagram moves no window, refreshes no
+    /// liveness and is not delivered.
+    pub fn admits(
+        &self,
+        key_id: u32,
+        file_epoch: u32,
+        party_epoch: u8,
+        seq: u64,
+    ) -> Result<(), FloorDrop> {
+        if key_id != self.key_id {
+            return Err(FloorDrop::WrongSender);
+        }
+        let later = file_epoch > self.file_epoch
+            || (file_epoch == self.file_epoch && party_epoch > self.party_epoch);
+        let at_or_above = file_epoch == self.file_epoch
+            && party_epoch == self.party_epoch
+            && seq >= self.seq_floor;
+        if later || at_or_above {
+            Ok(())
+        } else {
+            Err(FloorDrop::BeforeFloor)
+        }
+    }
+}
 
 #[cfg(test)]
 mod mc_vectors;

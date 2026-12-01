@@ -2286,6 +2286,12 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
         served.checked_add(work).ok_or(overflow)
     }
 
+    /// The sequence floors of its authenticated multicast images (tests).
+    #[cfg(test)]
+    pub(crate) fn image_floors(&self) -> Vec<crate::wire_auth::SeqFloor> {
+        self.role.image_floors()
+    }
+
     /// The receiver's counters.
     #[must_use]
     pub fn counters(&self) -> roles::ReceiverCounters {

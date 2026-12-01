@@ -280,3 +280,42 @@ fn a_group_file_keys_only_the_multicast_parties() {
     assert!(Sealer::new(&group, unicast, ALIAS).is_err());
     assert!(Proof::new(ProofKind::Setup, ALIAS, Some(&group), [&group], 2).is_err());
 }
+
+/// ADR-0129 decision 4: after an ANSWER with floor `(2, 1, 4660)` under key
+/// 21, a domain 1 datagram goes on to its MAC only under key 21 and at or
+/// above the floor of that pair, or under a later pair; anything else is
+/// dropped before the MAC.
+#[test]
+fn the_floor_admits_only_the_answers_pair_at_or_above_it_or_a_later_pair() {
+    let floor = SeqFloor {
+        key_id: 21,
+        file_epoch: 2,
+        party_epoch: 1,
+        seq_floor: SEQ_FLOOR,
+    };
+    assert_eq!(floor.admits(21, 2, 1, SEQ_FLOOR), Ok(()));
+    assert_eq!(floor.admits(21, 2, 1, u64::MAX), Ok(()));
+    // A later party epoch, a later file epoch: any sequence.
+    assert_eq!(floor.admits(21, 2, 2, 0), Ok(()));
+    assert_eq!(floor.admits(21, 3, 0, 0), Ok(()));
+    // Below the floor, an earlier party epoch, an earlier file epoch.
+    assert_eq!(
+        floor.admits(21, 2, 1, SEQ_FLOOR - 1),
+        Err(FloorDrop::BeforeFloor)
+    );
+    assert_eq!(floor.admits(21, 2, 1, 0), Err(FloorDrop::BeforeFloor));
+    assert_eq!(
+        floor.admits(21, 2, 0, u64::MAX),
+        Err(FloorDrop::BeforeFloor)
+    );
+    assert_eq!(
+        floor.admits(21, 1, 9, u64::MAX),
+        Err(FloorDrop::BeforeFloor)
+    );
+    // Another sender's key, whatever it carries.
+    assert_eq!(
+        floor.admits(22, 2, 1, SEQ_FLOOR),
+        Err(FloorDrop::WrongSender)
+    );
+    assert_eq!(floor.admits(22, 3, 0, 0), Err(FloorDrop::WrongSender));
+}

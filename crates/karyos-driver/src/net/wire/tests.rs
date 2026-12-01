@@ -1700,6 +1700,10 @@ mod dynamic_registration;
 /// (ADR-0086 section 6; H8 R5-04).
 mod challenge_ceilings;
 
+/// Authenticated multicast admission: one `group` key per sender, the
+/// receiver roster (ADR-0129; karyos#649).
+mod multicast;
+
 /// H8 RLD-4: freshness is granted only once a reload has completed and
 /// both roles have applied its view, and it runs the revocation bound
 /// from the start of that reload's read. A conductor that stalls, or a

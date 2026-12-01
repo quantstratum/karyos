@@ -22,7 +22,9 @@ use karyos_protocol::protection::hmac_sha256::Opened;
 use karyos_protocol::protection::replay::Replay;
 
 use super::super::control::{ControlSeal, SharedSealer};
-use crate::wire_auth::{Checked, KeyError, KeySet, Party, Refusal, Sealer, Verifier};
+use crate::wire_auth::{
+    Checked, FloorDrop, KeyError, KeySet, Party, Refusal, Sealer, SeqFloor, Verifier,
+};
 use crate::wire_keys::KeyFile;
 
 /// Why a received datagram was refused, one counter each (ADR-0086
@@ -149,6 +151,10 @@ pub(crate) struct ImageAuth {
     /// The monotonic clock in nanoseconds, for the in-band epoch overlap
     /// (H8 finding 7: never the wall clock).
     clock: fn() -> u64,
+    /// On authenticated multicast, the sender key and sequence floor of
+    /// the AUTH MC ANSWER that established the image (ADR-0129 decision
+    /// 4); `None` elsewhere.
+    floor: Option<SeqFloor>,
 }
 
 /// An authenticated subscription's keys (ADR-0086 sections 4 and 7a):
@@ -178,6 +184,10 @@ pub(crate) struct SubscriptionAuth {
     /// The next REGISTER `envelope_seq`: one counter for this boot, kept
     /// across key reloads (ADR-0130 decision 4).
     register_seq: u64,
+    /// On authenticated multicast, the one sender's `group` key these keys
+    /// serve (ADR-0129 decisions 2 and 3): a subscription to several
+    /// senders holds one of these per sender. `None` elsewhere.
+    group_key: Option<u32>,
 }
 
 impl SubscriptionAuth {
@@ -205,7 +215,20 @@ impl SubscriptionAuth {
             registration_id: 0,
             incarnation: 0,
         };
-        let setup = Proof::new(ProofKind::Setup, alias, None, [channel], channel.file_epoch)?;
+        // On authenticated multicast `channel` is one sender's `group` key
+        // (ADR-0129 decision 3): its SETUP proof and unsalted domain 1 key.
+        let group = channel.purpose == crate::wire_keys::Purpose::Group;
+        let setup = Proof::new(
+            if group {
+                ProofKind::GroupSetup
+            } else {
+                ProofKind::Setup
+            },
+            alias,
+            None,
+            [channel],
+            channel.file_epoch,
+        )?;
         let rsp = Proof::new(
             ProofKind::RspSetup { receiver_id },
             alias,
@@ -213,16 +236,20 @@ impl SubscriptionAuth {
             [pairwise],
             pairwise.file_epoch,
         )?;
-        let sender = Verifier::new(
-            [channel],
+        let party = if group {
+            Party::GroupSender {
+                identity,
+                lane_count: 1,
+            }
+        } else {
             Party::Sender {
                 identity,
                 lane_count: 1,
                 receiver_boot_id: none,
                 nonce: none,
-            },
-            alias,
-        )?;
+            }
+        };
+        let sender = Verifier::new([channel], party, alias)?;
         let receiver = Sealer::new(
             pairwise,
             Party::Receiver {
@@ -252,7 +279,25 @@ impl SubscriptionAuth {
             rejections: AuthRejections::default(),
             register,
             register_seq: 0,
+            group_key: group.then_some(channel.key_id),
         })
+    }
+
+    /// The `group` key of the one multicast sender these keys serve
+    /// (ADR-0129); `None` on every other channel.
+    pub(crate) fn group_key(&self) -> Option<u32> {
+        self.group_key
+    }
+
+    /// Whether these keys open a SETUP or RSP_SETUP envelope under
+    /// `key_id`: any on a unicast or multi-destination channel (one key);
+    /// on multicast only their own sender's `group` key.
+    pub(crate) fn serves_key(&self, key_id: Option<u32>) -> bool {
+        match (self.group_key, key_id) {
+            (None, _) => true,
+            (Some(own), Some(named)) => own == named,
+            (Some(_), None) => false,
+        }
     }
 
     /// Applies the store's current key set (H8 finding 4): the SETUP and
@@ -335,6 +380,7 @@ impl SubscriptionAuth {
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
+            floor: None,
         })
     }
 }
@@ -376,7 +422,54 @@ impl ImageAuth {
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
+            floor: None,
         })
+    }
+
+    /// Installs the sender key and sequence floor of the AUTH MC ANSWER
+    /// that established this multicast image (ADR-0129 decision 4).
+    pub(crate) fn set_floor(&mut self, floor: SeqFloor) {
+        self.floor = Some(floor);
+    }
+
+    /// The floor of a multicast image, if it has one (tests).
+    #[cfg(test)]
+    pub(crate) fn floor(&self) -> Option<SeqFloor> {
+        self.floor
+    }
+
+    /// The floor's verdict on `datagram` before its MAC (ADR-0129 decision
+    /// 4): its envelope's `key_id`, `party_epoch` and sequence against the
+    /// floor, under any file epoch this image's verifier holds (the header
+    /// does not name one). `None` lets it go on to its MAC; an image
+    /// without a floor drops nothing here.
+    pub(crate) fn floor_before(&self, datagram: &[u8]) -> Option<FloorDrop> {
+        let floor = self.floor?;
+        let Some((key_id, party_epoch, seq)) = envelope_selectors(datagram) else {
+            return Some(FloorDrop::BeforeFloor);
+        };
+        if key_id != floor.key_id {
+            return Some(FloorDrop::WrongSender);
+        }
+        let admitted = self
+            .verifier
+            .file_epochs()
+            .any(|file_epoch| floor.admits(key_id, file_epoch, party_epoch, seq).is_ok());
+        (!admitted).then_some(FloorDrop::BeforeFloor)
+    }
+
+    /// The floor's verdict on a datagram whose MAC verified, under the file
+    /// epoch that verified it: `None` when it passes.
+    pub(crate) fn floor_after(&self, checked: &Checked) -> Option<FloorDrop> {
+        let floor = self.floor?;
+        floor
+            .admits(
+                floor.key_id,
+                checked.file_epoch(),
+                checked.party_epoch(),
+                checked.opened().seq,
+            )
+            .err()
     }
 
     /// Uses `clock` as the monotonic clock in nanoseconds (tests).
@@ -458,6 +551,21 @@ impl ImageAuth {
     pub(crate) fn sealer(&self) -> SharedSealer {
         self.sealer.clone()
     }
+}
+
+/// The `key_id` (offset 20), `party_epoch` (offset 11) and
+/// `envelope_seq` (offset 24) of an envelope, read before its tag only to
+/// apply a multicast image's floor (ADR-0129 decision 4).
+pub(crate) fn envelope_selectors(bytes: &[u8]) -> Option<(u32, u8, u64)> {
+    let key_id = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
+    let party_epoch = *bytes.get(11)?;
+    let seq = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
+    Some((key_id, party_epoch, seq))
+}
+
+/// The `key_id` an envelope names (offset 20).
+pub(crate) fn envelope_key_id(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?))
 }
 
 /// Whether `bytes` starts like a wire authentication envelope: its frame
