@@ -9680,10 +9680,20 @@ impl<T: StreamTerms> SenderRole<T> {
             return true;
         }
         let receiver = publish_enc::control_receiver(control).map(|receiver| receiver.receiver_id);
-        match (source, receiver) {
-            (Some(source), Some(receiver_id)) => outbound.admits_control_from(source, receiver_id),
-            _ => false,
+        let (Some(source), Some(receiver_id)) = (source, receiver) else {
+            return false;
+        };
+        if outbound.admits_control_from(source, receiver_id) {
+            return true;
         }
+        // A dynamic registrant has no destination before its first SM
+        // takes one (design 3.2): until then it acts only from the endpoint
+        // its verified establishment was answered at (ADR-0130 decision 3).
+        outbound.registration().is_some()
+            && self
+                .publication_auth_index(endpoint, alias)
+                .and_then(|index| self.publication_auth.get(index))
+                .is_some_and(|auth| auth.bound_at(receiver_id, normalized(source)))
     }
 
     /// Installs the session sealer of a verified establishment on the

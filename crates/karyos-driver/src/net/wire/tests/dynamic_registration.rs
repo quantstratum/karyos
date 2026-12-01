@@ -432,10 +432,144 @@ fn a_registrants_status_from_another_endpoint_takes_no_slot() {
     let counters = sender(&publisher);
     assert_eq!(copied, [true, true]);
     assert_eq!(counters.registrants_joined, 1, "{counters:?}");
-    // The copied SM took no slot: dropped unbound at the second socket, or
-    // refused there once a copied CHALLENGE was answered at it.
+    // The copied SM took no slot: refused at the second socket, as the
+    // control of a receiver whose establishment was answered elsewhere,
+    // dropped there unbound, or refused at its join.
     assert!(
-        counters.sm_unbound + counters.registrants_refused >= 1,
+        counters.auth_rejected + counters.sm_unbound + counters.registrants_refused >= 1,
         "{counters:?}"
+    );
+}
+
+/// The endpoint check itself (ADR-0130 decision 3; #1335 review M1): a
+/// verified registrant with a pending entry and an answered CHALLENGE at
+/// two endpoints acts, and takes its slot, only at the one its
+/// establishment was first answered at. A relay sends the registrant's
+/// first REGISTER from `back` and its retry from `side`, holding the
+/// ANNOUNCE back until both are pending; its CHALLENGE from `back` and
+/// then from `side`, so both are answered; and its first SM from `side`
+/// only. That SM verifies under the registrant's key at an endpoint with a
+/// binding, and is refused there: no DATA ever goes to `side`, and every
+/// message reaches the registrant through `back`.
+#[test]
+fn a_registrant_acts_only_at_its_first_answered_endpoint() {
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let bind = || {
+        let socket = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let (front, back, side) = (bind(), bind(), bind());
+    let files = [
+        ("3-1.key", channel_key(3, STREAM)),
+        ("9-1.key", PAIRWISE.to_owned()),
+    ];
+    let (mut registrant, _sub_keys) = keyed(&borrowed(&files));
+    let channel = parsed(&format!(
+        "karyos:udp?control={}|control-mode=dynamic|interface=127.0.0.1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id={RECEIVER}",
+        front.local_addr().unwrap()
+    ));
+    registrant
+        .add_dynamic_network_subscription(STREAM, &channel, identity(RECEIVER))
+        .unwrap();
+    // (client, REGISTERs seen, CHALLENGE copied, SM diverted, DATA at side)
+    let mut state = (None::<SocketAddr>, 0_u32, false, false, 0_u32);
+    let mut buf = [0_u8; 4096];
+    let mut relay = |state: &mut (Option<SocketAddr>, u32, bool, bool, u32)| {
+        let (client, registers, challenged, diverted, side_data) = state;
+        while let Ok((length, from)) = front.recv_from(&mut buf) {
+            *client = Some(from);
+            let datagram = &buf[..length];
+            let domain = (datagram.get(6..8) == Some(&[0x20, 0x00][..]))
+                .then(|| datagram.get(10).copied())
+                .flatten();
+            match domain {
+                Some(7) => {
+                    *registers += 1;
+                    let via = if *registers == 2 { &side } else { &back };
+                    via.send_to(datagram, control).unwrap();
+                }
+                Some(6) if !*challenged && *registers >= 2 => {
+                    *challenged = true;
+                    back.send_to(datagram, control).unwrap();
+                    side.send_to(datagram, control).unwrap();
+                }
+                Some(4) if !*diverted && *challenged => {
+                    *diverted = true;
+                    side.send_to(datagram, control).unwrap();
+                }
+                _ => {
+                    back.send_to(datagram, control).unwrap();
+                }
+            }
+        }
+        while let Ok((length, _)) = back.recv_from(&mut buf) {
+            // The ANNOUNCE waits until both REGISTERs are pending.
+            if *registers >= 2
+                && let Some(client) = *client
+            {
+                front.send_to(&buf[..length], client).unwrap();
+            }
+        }
+        while let Ok((length, _)) = side.recv_from(&mut buf) {
+            if buf[..length].get(10) == Some(&1) {
+                *side_data += 1;
+            }
+        }
+    };
+    let mut image = None;
+    assert!(
+        pump(&mut [&mut publisher, &mut registrant], |drivers| {
+            relay(&mut state);
+            image = drivers[1].network_image(STREAM, 1);
+            state.3 && image.is_some() && sender(drivers[0]).registrants_joined >= 1
+        }),
+        "{:?}\nsender {:?}\nregistrations {:?}",
+        (state.1, state.2, state.3),
+        sender(&publisher),
+        registrations(&publisher)
+    );
+    let mut reader = registrant
+        .subscribe_aggregate(&image.unwrap(), Role::Required)
+        .unwrap();
+    let mut lane = publisher
+        .publication(handle.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let budget = Budget {
+        work: 256,
+        bytes: 1 << 22,
+    };
+    let (mut sent, mut seen) = (0_u32, 0_u32);
+    assert!(pump(&mut [&mut publisher, &mut registrant], |_| {
+        relay(&mut state);
+        while sent < 16 {
+            match lane.offer(&sent.to_le_bytes()).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(|_, _, _| seen += 1, budget);
+        seen == 16
+    }));
+    let counters = sender(&publisher);
+    assert!(
+        registrations(&publisher).registered >= 2,
+        "{:?}",
+        registrations(&publisher)
+    );
+    assert_eq!(counters.registrants_joined, 1, "{counters:?}");
+    assert_eq!(
+        state.4, 0,
+        "DATA went to the diverted endpoint: {counters:?}"
     );
 }

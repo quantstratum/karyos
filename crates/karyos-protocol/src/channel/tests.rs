@@ -907,13 +907,13 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
             ..
         }
     ));
-    // One unicast endpoint only: multicast and the multi-receiver forms
-    // are refused at parse (ADM-15).
+    // One unicast endpoint or a manual list only: multicast, paths and a
+    // dynamic list are refused at parse (ADM-15; a manual list's one key
+    // per destination is
+    // `a_manual_list_names_one_pairwise_key_and_receiver_per_destination`).
     for other in [
         "karyos:udp?group=239.1.1.1:4000|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
-        "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
         "karyos:udp?endpoint=10.0.0.5:1|paths=eth1;eth2|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
-        "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
     ] {
         assert!(
             matches!(
@@ -1570,8 +1570,6 @@ fn an_encrypted_channel_needs_its_keys_and_one_unicast_receiver() {
     );
     for other in [
         "group=239.1.1.1:4000",
-        "destinations=10.0.0.5:1;10.0.0.6:1",
-        "control=10.0.0.5:1|control-mode=dynamic",
         "endpoint=10.0.0.5:1|paths=10.0.0.1;10.0.0.2",
         "paths=10.0.0.1@10.0.0.5:1;10.0.0.2@10.0.0.6:1",
     ] {
@@ -1579,7 +1577,7 @@ fn an_encrypted_channel_needs_its_keys_and_one_unicast_receiver() {
             refused(&format!("karyos:udp?{other}|security=encrypted|{ENC_KEYS}")),
             ChannelError::InvalidValue {
                 key: "security",
-                reason: "`encrypted` on a channel other than one unicast `endpoint`"
+                reason: "`encrypted` on a channel other than one unicast `endpoint` or manual `destinations`"
             },
             "{other}"
         );
@@ -1665,18 +1663,42 @@ fn a_manual_list_names_one_pairwise_key_and_receiver_per_destination() {
                 refused(&uri)
             );
         }
-        let dynamic = format!(
-            "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security={class}|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77"
+        // A dynamic channel's lists are its registration roster (ADR-0130
+        // decision 1), any length up to the bound, aligned: a registering
+        // subscription names its one key, a publication every registrant's.
+        for (keys, ids, roster) in [
+            ("9", "77", &[(9, 77)][..]),
+            ("9;29;39", "77;78;79", &[(9, 77), (29, 78), (39, 79)][..]),
+        ] {
+            let dynamic = format!(
+                "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security={class}|channel-key=3|channel-id=7|publisher-id=5|pairwise-key={keys}|receiver-id={ids}"
+            );
+            let parsed = match udp(&dynamic).security {
+                Security::Authenticated(auth) => auth.receivers,
+                Security::Encrypted(enc) => enc.receivers,
+                other => panic!("{other:?}"),
+            };
+            let expected: Vec<ChannelReceiver> = roster
+                .iter()
+                .map(|&(pairwise_key_id, receiver_id)| ChannelReceiver {
+                    pairwise_key_id,
+                    receiver_id,
+                })
+                .collect();
+            assert_eq!(parsed.as_slice(), &expected[..], "{dynamic}");
+        }
+        let misaligned = format!(
+            "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security={class}|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9;29|receiver-id=77"
         );
         assert!(
             matches!(
-                refused(&dynamic),
+                refused(&misaligned),
                 ChannelError::InvalidValue {
-                    key: "security",
+                    key: "receiver-id",
                     ..
                 }
             ),
-            "{dynamic}"
+            "{misaligned}"
         );
     }
     // A unicast endpoint names one receiver: a list there does not match.
