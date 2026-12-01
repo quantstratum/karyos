@@ -50,11 +50,11 @@
 
 use std::collections::BTreeMap;
 
+use karyos_protocol::network::authenticated::verify::{GuardKey, VerifyError, body_unverified};
 use karyos_protocol::network::authenticated::{AuthControl, GuardState, GuardWord};
 use karyos_protocol::protection::Rejection;
 use karyos_protocol::protection::signed::{
-    AuthoritySigner, MAX_BODY_LEN, SIGNATURE_LEN, SignedBinding, SignedDomain, open_signed,
-    seal_signed,
+    AuthoritySigner, MAX_BODY_LEN, SIGNATURE_LEN, SignedBinding, SignedDomain, seal_signed,
 };
 use thiserror::Error;
 
@@ -77,47 +77,14 @@ pub const AUDIT_MAGIC: [u8; 4] = *b"KYGA";
 /// The audit format's version.
 pub const AUDIT_VERSION: u16 = 1;
 
-/// Whether the authenticated profile gate has passed (ADR-0076 clause 5,
-/// karyos#648). Until it has, every authenticated guard path is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProfileGate {
-    /// The gate has not passed: everything here is refused.
-    #[default]
-    Closed,
-    /// The gate passed for this profile: the signed-domain profile id
-    /// ([`karyos_protocol::protection::signed::PROFILE_ID`]).
-    Passed {
-        /// The profile the gate passed for.
-        profile_id: u8,
-    },
-}
+pub use karyos_protocol::network::authenticated::verify::ProfileGate;
 
-impl ProfileGate {
-    /// The gate as a channel's protection class sets it: passed only for
-    /// the authenticated class, which owner decision D56 enabled
-    /// (karyos#648); closed for every other class.
-    #[must_use]
-    pub const fn of(security: &karyos_protocol::channel::Security) -> Self {
-        match security {
-            karyos_protocol::channel::Security::Authenticated(_) => Self::Passed {
-                profile_id: karyos_protocol::protection::signed::PROFILE_ID,
-            },
-            _ => Self::Closed,
-        }
-    }
-
-    /// Whether the gate passed for the profile this build signs with.
-    #[must_use]
-    pub const fn passed(self) -> bool {
-        matches!(self, Self::Passed { profile_id } if profile_id == karyos_protocol::protection::signed::PROFILE_ID)
-    }
-
-    const fn check(self) -> Result<(), AuthError> {
-        if self.passed() {
-            Ok(())
-        } else {
-            Err(AuthError::GateClosed)
-        }
+/// Refuses with [`AuthError::GateClosed`] until `gate` has passed.
+const fn check(gate: ProfileGate) -> Result<(), AuthError> {
+    if gate.passed() {
+        Ok(())
+    } else {
+        Err(AuthError::GateClosed)
     }
 }
 
@@ -135,13 +102,13 @@ pub struct TrustedAuthority {
 }
 
 impl TrustedAuthority {
-    const fn binding(&self) -> SignedBinding {
-        SignedBinding {
-            domain: SignedDomain::Guard,
-            party_epoch: self.party_epoch,
-            session_id: 0,
-            stream_id: 0,
+    /// As the protocol's verification takes it.
+    fn key(&self) -> GuardKey<'_> {
+        GuardKey {
+            authority_id: self.authority_id,
             key_id: self.key_id,
+            party_epoch: self.party_epoch,
+            verifier: &self.verifier,
         }
     }
 }
@@ -262,7 +229,7 @@ impl ReplicatedAuthority {
         lifetime_ms: u32,
         out: &mut [u8; MAX_DATAGRAM_LEN],
     ) -> Result<usize, AuthError> {
-        self.gate.check()?;
+        check(self.gate)?;
         let word = GuardWord::from_epoch(epoch).map_err(|_| AuthError::Epoch(epoch))?;
         // The encoder does not check the lifetime; a receiver's decoder
         // would refuse the STATE, so it is never signed.
@@ -303,7 +270,7 @@ impl ReplicatedAuthority {
         epoch: u64,
         out: &mut [u8; MAX_DATAGRAM_LEN],
     ) -> Result<usize, AuthError> {
-        self.gate.check()?;
+        check(self.gate)?;
         let word = GuardWord::from_epoch(epoch).map_err(|_| AuthError::Epoch(epoch))?;
         let body = AuthControl::Status(karyos_protocol::network::authenticated::GuardStatus {
             authority_id: self.authority_id,
@@ -764,51 +731,26 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The key id a signed envelope names (header bytes 20 to 23).
-fn key_id(datagram: &[u8]) -> Option<u32> {
-    datagram
-        .get(20..24)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u32::from_le_bytes)
-}
-
 /// Verifies `datagram` under the trusted key it names and decodes its
-/// GUARD STATE or STATUS, checked against that key's authority.
+/// GUARD STATE or STATUS, checked against that key's authority (the
+/// protocol's [`verify`](karyos_protocol::network::authenticated::verify::verify)).
 fn verify(datagram: &[u8], trusted: &[TrustedAuthority]) -> Result<AuthControl, AuthError> {
-    let named = key_id(datagram).ok_or(AuthError::Unauthenticated(Rejection::Short))?;
-    let authority = trusted
-        .iter()
-        .find(|t| t.key_id == named)
-        .ok_or(AuthError::UnknownKey { key_id: named })?;
-    let opened = open_signed(datagram, &authority.binding(), &authority.verifier)
-        .map_err(AuthError::Unauthenticated)?;
-    let body = datagram
-        .get(opened.start..opened.start.saturating_add(opened.body))
-        .ok_or(AuthError::NotGuard)?;
-    let control = AuthControl::decode(body).map_err(|_| AuthError::NotGuard)?;
-    let named_authority = match control {
-        AuthControl::State(s) => s.authority_id,
-        AuthControl::Status(s) => s.authority_id,
-        _ => return Err(AuthError::NotGuard),
-    };
-    if named_authority != authority.authority_id {
-        return Err(AuthError::Scope {
-            named: named_authority,
-            key_id: named,
-        });
-    }
-    Ok(control)
+    let keys: Vec<GuardKey<'_>> = trusted.iter().map(TrustedAuthority::key).collect();
+    karyos_protocol::network::authenticated::verify::verify(datagram, &keys).map_err(|error| {
+        match error {
+            VerifyError::UnknownKey { key_id } => AuthError::UnknownKey { key_id },
+            VerifyError::Unauthenticated(rejection) => AuthError::Unauthenticated(rejection),
+            VerifyError::Scope { named, key_id } => AuthError::Scope { named, key_id },
+            _ => AuthError::NotGuard,
+        }
+    })
 }
 
 /// The control a datagram carries, read without verifying it: for the
 /// replay of records already verified.
 fn body_of(datagram: &[u8]) -> Option<AuthControl> {
-    let body = datagram.get(HEADER..datagram.len().checked_sub(SIGNATURE_LEN)?)?;
-    AuthControl::decode(body).ok()
+    body_unverified(datagram)
 }
-
-/// The signed envelope's header length.
-const HEADER: usize = 32;
 
 /// A driver's authenticated view of the replicated guards it follows:
 /// verifies every authority message before its guard sees it, and
@@ -849,7 +791,7 @@ impl AuthenticatedGuards {
         now: u64,
         marks: &dyn MarkStore,
     ) -> Result<(), AuthError> {
-        self.gate.check()?;
+        check(self.gate)?;
         let now = self.monotonic(now);
         if self.find(authority_id, guard_id).is_some() {
             return Err(AuthError::AlreadyFollowed {
@@ -925,7 +867,7 @@ impl AuthenticatedGuards {
         now: u64,
         nonces: &mut dyn NonceSource,
     ) -> Result<Option<karyos_protocol::network::authenticated::StatusChallenge>, AuthError> {
-        self.gate.check()?;
+        check(self.gate)?;
         Ok(self
             .guard(authority_id, guard_id)?
             .challenge(receiver, now, nonces))
@@ -973,7 +915,7 @@ impl AuthenticatedGuards {
         now: u64,
         marks: &mut dyn MarkStore,
     ) -> Result<GuardChange, AuthError> {
-        self.gate.check()?;
+        check(self.gate)?;
         if self.log.records.len() >= MAX_RECORDS {
             return Err(AuthError::Full);
         }
