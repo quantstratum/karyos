@@ -79,20 +79,19 @@ fn reproduced(case: &Case, seed: u64) -> Outcome {
     first
 }
 
-/// The leader commits of a run, as `(term, entry_term)`.
-fn leader_commits(observations: &[Observation]) -> Vec<(u64, u64)> {
-    observations
-        .iter()
-        .filter_map(|observation| match observation {
-            Observation::Commit {
-                leader: true,
-                term,
-                entry_term,
-                ..
-            } => Some((*term, *entry_term)),
-            _ => None,
-        })
-        .collect()
+/// The servers that committed as leader, in the order each first did.
+fn committing_leaders(observations: &[Observation]) -> Vec<NodeId> {
+    let mut leaders = Vec::new();
+    for observation in observations {
+        if let Observation::Commit {
+            node, leader: true, ..
+        } = observation
+            && !leaders.contains(node)
+        {
+            leaders.push(*node);
+        }
+    }
+    leaders
 }
 
 /// W1, W3 and W4, every case: the healthy, crash and partition runs.
@@ -121,8 +120,9 @@ fn test_cluster_leader_changes_commit_only_current_term_entries() {
                 case.name,
                 outcome.safety
             );
-            let commits = leader_commits(&outcome.observations);
-            if commits.iter().any(|(term, _)| *term > 1) {
+            // A leader change: a second server commits as leader, not
+            // only a later term (a contested first election is one).
+            if committing_leaders(&outcome.observations).len() > 1 {
                 changed += 1;
             }
         }
@@ -314,7 +314,9 @@ fn test_cluster_crash_at_every_point_recovers_the_vote_and_log() {
 }
 
 /// A failed persistence stops the server that failed it: W4's failed
-/// flushes never reply on a vote or entry that was not saved.
+/// flushes never reply on a vote or entry that was not saved. Each run
+/// shows a flush failed (`Triggered { what: "failed_flush" }`), so a fault
+/// never applied fails the test.
 #[test]
 fn test_cluster_failed_persistence_gives_no_dependent_reply() {
     for seed in SEEDS {
@@ -323,6 +325,17 @@ fn test_cluster_failed_persistence_gives_no_dependent_reply() {
                 continue;
             }
             let outcome = run(&case, seed);
+            assert!(
+                outcome.observations.iter().any(|observation| matches!(
+                    observation,
+                    Observation::Triggered {
+                        what: "failed_flush",
+                        ..
+                    }
+                )),
+                "{} seed {seed}: no flush failed",
+                case.name
+            );
             assert!(
                 outcome.safety.is_ok(),
                 "{} seed {seed}: {:?}",
