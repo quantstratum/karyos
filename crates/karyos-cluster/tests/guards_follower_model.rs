@@ -59,7 +59,9 @@
 //!   was open) is never dropped: an idle follower, with nothing queued or
 //!   undelivered, never holds one. An exposure before the driver acts on
 //!   that close is in-flight work, judged by I1 as the local guard judges
-//!   it.
+//!   it;
+//! - **I11** a batch is handed to the backend only at the open epoch it
+//!   was checked under: old work is aborted for good.
 
 #![allow(clippy::unwrap_used, clippy::panic, missing_docs)]
 
@@ -202,6 +204,9 @@ enum Flaw {
     KeepQueueNoProvenance,
     /// The batch is exposed without the backend's re-check.
     NoBackendCheck,
+    /// The backend's re-check reads the cutoff and the latch, not the
+    /// batch's epoch: a batch checked before a loss survives recovery.
+    NoHandoffEpoch,
     /// A local reopen of a managed guard is obeyed.
     ManagedBypass,
     /// Tokens are per-driver counters, matched without the requester.
@@ -357,9 +362,11 @@ struct Driver {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// A sender's batch, with the cutoff and the open epoch (word) it was
+/// checked under: the handoff refuses it once the word moved (design §4).
 enum Batch {
-    Checked { cutoff: u64 },
-    Handed { cutoff: u64 },
+    Checked { cutoff: u64, word: u64 },
+    Handed { cutoff: u64, word: u64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -383,6 +390,9 @@ struct World {
     queue: Vec<(u64, Command)>,
     /// Replies in flight, by command identifier, delivered in any order.
     replies: Vec<u64>,
+    /// The snapshot an install began from: its index `S`, its table, and
+    /// the last grant at or below `S` (design §6).
+    snapshot: Option<(u64, GuardTable, Option<Grant>)>,
     /// Commands sent so far, at most [`SENDS`].
     sends: u64,
     losses: u8,
@@ -465,6 +475,7 @@ impl World {
             },
             queue: Vec::new(),
             replies: Vec::new(),
+            snapshot: None,
             sends: 0,
             losses: 0,
             sender: Sender {
@@ -686,10 +697,16 @@ impl World {
             return Ok(());
         }
         let (id, command) = self.queue.remove(at);
-        // A reply goes in flight for a command the follower is waiting on;
-        // it may arrive after that command no longer is (a stale reply).
-        let f = &self.follower;
-        if [f.outstanding, f.invalidating, f.install_close].contains(&Some(id)) {
+        // Every applied command that a follower can wait on (a close, a
+        // reopen, an `Invalidate`) answers, whatever the follower now
+        // expects: a reply can reach a follower that no longer waits on
+        // that command, a previous agent's included (design §1). Cutoff
+        // commands are never waited on, so their replies change nothing
+        // and are not generated.
+        if !matches!(
+            command,
+            Command::Extend { .. } | Command::RecoveryCutoff { .. }
+        ) {
             self.replies.push(id);
         }
         match command {
@@ -981,14 +998,37 @@ impl World {
         self.loss_tokens.push((self.driver.loss, t));
     }
 
-    /// The install's replacement, once the word is closed (design §6).
+    /// The snapshot at the log's current index, as an install takes it.
+    fn take_snapshot(&mut self) {
+        let index = self.log.index;
+        let grant = self
+            .log
+            .grants
+            .iter()
+            .rev()
+            .find(|g| g.index <= index)
+            .copied();
+        self.snapshot = Some((index, self.log.guards.clone(), grant));
+    }
+
+    /// The install's replacement, once the word is closed (design §6): the
+    /// image is the snapshot at `S`, and only the effects at or below `S`
+    /// are discarded; later ones are delivered after it.
     fn complete_install(&mut self, flaw: Flaw) {
+        let Some((index, table, grant)) = self.snapshot.take() else {
+            return;
+        };
+        let through = self
+            .effects
+            .iter()
+            .take_while(|&&(i, _)| i <= index)
+            .count();
         let f = &mut self.follower;
         f.installing = false;
         if flaw != Flaw::InstallKeepsQueue && flaw != Flaw::KeepQueueNoProvenance {
-            f.delivered = self.effects.len();
+            f.delivered = f.delivered.max(through);
         }
-        let g = self.log.guards.guard(GUARD).unwrap();
+        let g = *table.guard(GUARD).unwrap();
         let installed_open = g.open();
         f.provenanced = installed_open && g.fence >= f.close_fence;
         f.fence = g.fence;
@@ -999,8 +1039,8 @@ impl World {
             f.recovery = None;
         }
         self.applied_close_fence = self.applied_close_fence.max(g.fence);
-        if let TableLease::Active { .. } = self.log.guards.lease()
-            && let Some(last) = self.log.grants.last()
+        if let TableLease::Active { .. } = table.lease()
+            && let Some(last) = grant
         {
             f.grants = vec![(last.index, last.until, last.after_lapse)];
         }
@@ -1012,10 +1052,10 @@ impl World {
     // ---- the sender ----
 
     fn expose(&mut self) -> Result<(), String> {
-        let Some(Batch::Handed { cutoff }) = self.sender.batch.take() else {
+        let Some(Batch::Handed { cutoff, word }) = self.sender.batch.take() else {
             return Ok(());
         };
-        let _ = cutoff;
+        let _ = (cutoff, word);
         let lane = self.sender.lane.unwrap_or(0);
         let applied = self.sender.applied;
         let reduced = applied > lane;
@@ -1248,6 +1288,7 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
         push("install begins".into(), &|w| {
             w.follower.installs += 1;
             w.follower.installing = true;
+            w.take_snapshot();
             Ok(())
         });
     }
@@ -1271,6 +1312,7 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             // its own token.
             w.latch();
             w.follower.installing = true;
+            w.take_snapshot();
             Ok(())
         });
     }
@@ -1307,7 +1349,8 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
             if lane_ok(world) && !world.driver.latched && world.live() {
                 push("sender checks".into(), &|w| {
                     let cutoff = w.driver.cutoff.unwrap();
-                    w.sender.batch = Some(Batch::Checked { cutoff });
+                    let word = w.driver.word;
+                    w.sender.batch = Some(Batch::Checked { cutoff, word });
                     Ok(())
                 });
             }
@@ -1318,10 +1361,22 @@ fn successors(world: &World, flaw: Flaw, bounds: Bounds) -> Vec<(String, Result<
                 });
             }
         }
-        Some(Batch::Checked { cutoff }) => {
+        Some(Batch::Checked { cutoff, word }) => {
             push("backend checks".into(), &|w| {
-                if flaw == Flaw::NoBackendCheck || (w.clock() < cutoff && !w.driver.latched) {
-                    w.sender.batch = Some(Batch::Handed { cutoff });
+                let epoch = flaw == Flaw::NoHandoffEpoch || w.driver.word == word;
+                if flaw == Flaw::NoBackendCheck
+                    || (w.clock() < cutoff && !w.driver.latched && epoch)
+                {
+                    // I11: old work is aborted for good: a batch is handed
+                    // to the backend only at the open epoch it was checked
+                    // under (design §4).
+                    if w.driver.word != word {
+                        return Err(format!(
+                            "I11: a batch checked at epoch {word} handed over at epoch {}",
+                            w.driver.word
+                        ));
+                    }
+                    w.sender.batch = Some(Batch::Handed { cutoff, word });
                 } else {
                     w.sender.batch = None;
                 }
@@ -1385,8 +1440,8 @@ fn search_at(flaw: Flaw, bounds: Bounds, skew: i64) -> Option<(String, Vec<Strin
 
 // The gate's searches, one per fault dimension, each at a bound that fits
 // its share of the gate's hour (design §8; optimised, on studiom4: base
-// 8,5 in 243 s, reordering 6,4 in 24 s, losses 6,4 in 32 s, clock 6,4 in
-// 117 s, installs 5,4 in 273 s, every fault 1,3 in 265 s). Every one runs
+// 8,5 in 260 s, reordering 6,4 in 28 s, losses 6,4 in 34 s, clock 6,4 in
+// 116 s, installs 5,4 in 386 s, every fault 1,3 in 321 s). Every one runs
 // every driver skew in `[-δ, δ]`.
 
 #[test]
@@ -1448,7 +1503,7 @@ fn each_flawed_rule_is_caught() {
         (Flaw::LiftWithoutToken, &["I5"][..]),
         (Flaw::StaleGrantRecovery, &["I5"][..]),
         (Flaw::NoMargin, &["I6"][..]),
-        (Flaw::NoBackendCheck, &["I6"][..]),
+        (Flaw::NoBackendCheck, &["I6", "I11"][..]),
         (Flaw::ManagedBypass, &["I7"][..]),
     ] {
         let found = search(flaw, bounds);
@@ -1588,6 +1643,7 @@ fn a_timed_out_reopen_holds_its_barrier_until_invalidated() {
         "deliver",
         "follower sends Close",
         "driver applies",
+        "reply delivered #0",
         "reopen fence3",
         "deliver",
         "follower sends Reopen",
@@ -1781,6 +1837,7 @@ fn an_invalidate_overtakes_a_delayed_reopen() {
         "deliver",
         "follower sends Close",
         "driver applies #0",
+        "reply delivered #0",
         "reopen fence3",
         "deliver",
         "follower sends Reopen",
@@ -1841,6 +1898,7 @@ fn an_old_reply_does_not_end_a_newer_barrier() {
         "deliver",
         "follower sends Close",
         "driver applies #0",
+        "reply delivered #0",
         "reopen fence3",
         "deliver",
         "follower sends Reopen",
@@ -1852,6 +1910,7 @@ fn an_old_reply_does_not_end_a_newer_barrier() {
         "deliver",
         "follower sends Close",
         "driver applies #0",
+        "reply delivered #0",
         "reopen fence4",
         "deliver",
         "follower sends Reopen",
@@ -1952,4 +2011,151 @@ fn an_agent_restart_needs_a_fresh_recovery() {
         flawed.as_ref().is_err_and(|v| v.starts_with("I5")),
         "{flawed:?}"
     );
+}
+
+/// A batch checked before a loss, handed over after a full recovery: the
+/// handoff compares the batch's epoch with the word and drops it. Without
+/// that comparison it is handed over under the new epoch (I11).
+#[test]
+fn a_batch_checked_before_a_loss_is_not_exposed_after_recovery() {
+    let steps = after_recover(&[
+        "sender checks",
+        "clock fault",
+        "follower mints",
+        "recovery close",
+        "tick",
+        "renew issued now-0",
+        "reopen fence3",
+        "deliver",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies",
+        "follower sends RecoveryReopen",
+        "driver applies",
+        "backend checks",
+    ]);
+    let design = replay(Flaw::None, &steps).unwrap();
+    assert!(design.open() && !design.driver.latched, "recovered");
+    assert_eq!(design.sender.batch, None, "the old batch is dropped");
+    let flawed = replay(Flaw::NoHandoffEpoch, &steps);
+    assert!(
+        flawed.as_ref().is_err_and(|v| v.starts_with("I11")),
+        "{flawed:?}"
+    );
+}
+
+/// Two full recoveries, the second with its own token, close, grant and
+/// reopen; reusing the first loss's token is caught (I5).
+#[test]
+fn a_second_loss_needs_its_own_full_recovery() {
+    let second = after_recover(&[
+        "clock fault",
+        "follower mints",
+        "recovery close",
+        "tick",
+        "renew issued now-0",
+        "reopen fence3",
+        "deliver",
+        "deliver",
+        "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies",
+        "follower sends RecoveryReopen",
+        "driver applies",
+    ]);
+    let world = replay(Flaw::None, &second).unwrap();
+    assert!(world.open() && !world.driver.latched);
+    assert_eq!(world.loss_tokens.len(), 2);
+    assert_ne!(world.loss_tokens[0].1, world.loss_tokens[1].1);
+    let reused = replay(
+        Flaw::ReuseOldToken,
+        // The first loss's token, close and grant, reused for the second.
+        &after_recover(&[
+            "clock fault",
+            "follower sends RecoveryCutoff",
+            "driver applies",
+            "follower sends RecoveryReopen",
+            "driver applies",
+        ]),
+    );
+    assert!(
+        reused.as_ref().is_err_and(|v| v.starts_with("I5")),
+        "{reused:?}"
+    );
+}
+
+/// A previous agent's reopen, applied after the restart, is refused and
+/// answered; that reply ends nothing for the new agent, whose own
+/// barrier holds until its own reply (design §1).
+#[test]
+fn a_previous_agents_reply_ends_no_barrier_of_the_new_agent() {
+    let mut steps = after_recover(&[
+        "close op",
+        "deliver",
+        "follower sends Close",
+        "driver applies",
+        "reply delivered",
+        "reopen fence3",
+        "deliver",
+        "follower sends Reopen",
+        "agent restarts",
+    ]);
+    let world = replay(Flaw::None, &steps).unwrap();
+    let old = world.queue.first().map(|&(id, _)| id).unwrap();
+    // The new agent's barrier: its install's close is answered, then it
+    // recovers up to its recovery reopen, sent and unanswered.
+    steps.extend_from_slice(&[
+        "install completes",
+        "recovery close",
+        "tick",
+        "renew issued now-0",
+        "deliver",
+        "deliver",
+    ]);
+    let world = replay(Flaw::None, &steps).unwrap();
+    // The old agent's reopen arrives and is refused; its reply arrives.
+    let at = world.queue.iter().position(|&(id, _)| id == old).unwrap();
+    let mut late = world.clone();
+    late.drive(Flaw::None, at).unwrap();
+    assert!(late.replies.contains(&old), "a refusal still answers");
+    let barrier = late.follower.outstanding.or(late.follower.install_close);
+    late.receive(old, Flaw::None);
+    assert_eq!(
+        late.follower.outstanding.or(late.follower.install_close),
+        barrier,
+        "the previous agent's reply ends nothing"
+    );
+    let mut any = world;
+    any.drive(Flaw::AcceptAnyReply, at).unwrap();
+    any.receive(old, Flaw::AcceptAnyReply);
+    assert!(any.follower.outstanding.is_none());
+}
+
+/// An install begun at `S` while a close applies at `S + 1`: the image is
+/// the snapshot at `S`, and the close's effect is delivered after it.
+#[test]
+fn an_install_keeps_the_effects_after_its_snapshot() {
+    let steps = after_recover(&[
+        "install begins",
+        "follower sends Close",
+        "driver applies",
+        "reply delivered",
+        "close op",
+    ]);
+    let world = replay(Flaw::None, &steps).unwrap();
+    let (index, _, _) = world.snapshot.clone().unwrap();
+    assert!(world.log.index > index, "a close applied after S");
+    let installed = replay(Flaw::None, &[&steps[..], &["install completes"]].concat()).unwrap();
+    assert!(installed.follower.open, "the image is the snapshot at S");
+    assert!(
+        installed.follower.delivered < installed.effects.len(),
+        "the effect above S is still to deliver"
+    );
+    let delivered = replay(
+        Flaw::None,
+        &[&steps[..], &["install completes", "deliver"]].concat(),
+    )
+    .unwrap();
+    assert!(!delivered.follower.open, "then the close applies");
 }
