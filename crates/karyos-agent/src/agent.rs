@@ -1755,6 +1755,35 @@ impl Agent {
         }
     }
 
+    /// Records driver `ack.driver`'s part of the acknowledgement of
+    /// `cluster`'s replicated close `operation` of `guard` at `epoch`, a
+    /// close this agent imported (karyos#719; see [`crate::guard_import`]),
+    /// as a separate durable entry.
+    pub fn record_close_ack(
+        &mut self,
+        (cluster, guard, operation, epoch): (&str, u64, u64, u64),
+        ack: &crate::guard_import::DriverCloseAck,
+    ) -> crate::guard_import::AckAnswer {
+        use crate::guard_import::AckAnswer;
+
+        if !self.guard_imports.matches(cluster, guard, operation, epoch) {
+            return AckAnswer::Unmatched;
+        }
+        let Some(journal) = self.journal.as_mut() else {
+            return AckAnswer::JournalUnavailable;
+        };
+        let now = host_monotonic_ns();
+        let record = ack.record(cluster, guard, operation, epoch, now);
+        let Ok(position) = journal.append_durable(&record, now) else {
+            return AckAnswer::JournalUnavailable;
+        };
+        AckAnswer::Recorded {
+            state: ack.state(epoch),
+            recording: journal.recording(),
+            position,
+        }
+    }
+
     /// Makes every journal record already written durable before a view
     /// is taken, so the view's `journal.head` follows every record
     /// written before it (R-CORE-14; karyos#725; [`Journal::settle`]).
