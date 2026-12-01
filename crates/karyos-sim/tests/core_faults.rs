@@ -124,15 +124,15 @@ fn crashed_before_reply(observations: &[Observation]) -> Option<u32> {
             _ => None,
         })
         .expect("R's retry was not answered from deduplication by another server");
-    // That server led a later term when it answered: its last commit
-    // before the answer was as leader, in a term above the armed one.
+    // That server led a later term when it answered: the last leadership
+    // it took before the answer, with no crash since, is in a term above
+    // the armed one. (A commit would not do: a duty records its answers
+    // before its commit, so a new leader's first commit can follow them.)
     let led = observations[..dedup]
         .iter()
         .rev()
         .find_map(|observation| match observation {
-            Observation::Commit {
-                node, term, leader, ..
-            } if *node == server => Some(leader.then_some(*term)),
+            Observation::Leading { node, term } if *node == server => Some(Some(*term)),
             Observation::Crashed { node } if *node == server => Some(None),
             _ => None,
         })
@@ -371,6 +371,29 @@ fn a_clock_step_moves_only_that_node_s_clock() {
 /// The first entry hook 2 holds.
 const HELD_FROM: u64 = 6;
 
+/// Where `node`'s release was recorded.
+fn released(observations: &[Observation], node: u32) -> usize {
+    observations
+        .iter()
+        .position(|observation| {
+            matches!(observation, Observation::Triggered { what: "release apply", node: n, .. }
+                if *n == node)
+        })
+        .expect("no release")
+}
+
+/// The highest index `node`'s core committed.
+fn last_commit(observations: &[Observation], node: u32) -> u64 {
+    observations
+        .iter()
+        .filter_map(|observation| match observation {
+            Observation::Commit { node: n, index, .. } if *n == node => Some(*index),
+            _ => None,
+        })
+        .max()
+        .unwrap()
+}
+
 #[test]
 fn a_held_application_waits_while_commits_continue_then_applies_in_order() {
     // On each server in turn, so the leader is held on some seeds.
@@ -410,25 +433,102 @@ fn a_held_application_waits_while_commits_continue_then_applies_in_order() {
                 applied.windows(2).all(|pair| pair[0].1 < pair[1].1),
                 "node {node} seed {seed}: applied out of order"
             );
-            // The first held entry was applied only after the server's
-            // core had committed it, in an earlier drive: unheld, a drive
-            // applies an entry before it records the commit.
-            let (first, _) = *applied
-                .iter()
-                .find(|(_, index)| *index >= HELD_FROM)
-                .expect("the held entries were never applied");
+            // Held until the release: the core committed past `from`
+            // before it, and nothing from `from` on was applied before it.
+            let released = released(observations, node);
             assert!(
-                observations[..first].iter().any(|observation| {
+                observations[..released].iter().any(|observation| {
                     matches!(observation, Observation::Commit { node: n, index, .. }
                         if *n == node && *index >= HELD_FROM)
                 }),
-                "node {node} seed {seed}: the held entry was applied without waiting"
+                "node {node} seed {seed}: nothing committed past the hold before the release"
+            );
+            assert!(
+                applied
+                    .iter()
+                    .all(|&(at, index)| index < HELD_FROM || at > released),
+                "node {node} seed {seed}: a held entry was applied before the release"
+            );
+            // After it, every committed index from `from` on, once.
+            let after: Vec<u64> = applied
+                .iter()
+                .filter(|(_, index)| *index >= HELD_FROM)
+                .map(|&(_, index)| index)
+                .collect();
+            assert_eq!(
+                after,
+                (HELD_FROM..=last_commit(observations, node)).collect::<Vec<_>>(),
+                "node {node} seed {seed}: the held entries were not each applied once"
             );
             let again = workloads::run::<Custom>(&case, seed).unwrap();
             assert_eq!(
                 outcome.digest, again.digest,
                 "node {node} seed {seed} not reproduced"
             );
+        }
+    }
+}
+
+/// A crash during a hold drops what waited, as a process's memory would:
+/// the restarted server is no longer held, replays the log and applies
+/// each committed index once, in order.
+#[test]
+fn a_crash_during_a_hold_drops_it_and_the_restart_replays_the_log() {
+    for node in 0..3 {
+        let mut case = Case::healthy("R-CORE-4 hook 2: crash while held", 3, 2, 8);
+        case.schedule = vec![
+            (
+                5,
+                Action::HoldApply {
+                    node,
+                    from: HELD_FROM,
+                },
+            ),
+            (100, Action::Crash(node)),
+            (120, Action::Restart(node)),
+        ];
+        for seed in SEEDS {
+            let outcome = workloads::run::<Custom>(&case, seed).unwrap();
+            assert_eq!(
+                workloads::pass(&case, &outcome),
+                Ok(None),
+                "node {node} seed {seed}"
+            );
+            let observations = &outcome.observations;
+            let crashed = observations
+                .iter()
+                .position(|o| matches!(o, Observation::Crashed { node: n } if *n == node))
+                .unwrap();
+            // Held until the crash.
+            assert!(
+                !observations[..crashed].iter().any(|o| matches!(o,
+                    Observation::Applied { node: n, entry, .. }
+                        if *n == node && entry.index >= HELD_FROM)),
+                "node {node} seed {seed}: applied a held entry before the crash"
+            );
+            // After the restart, with no release: the log replayed, each
+            // index once and in order, up to the last commit.
+            let replayed: Vec<u64> = observations[crashed..]
+                .iter()
+                .filter_map(|o| match o {
+                    Observation::Applied { node: n, entry, .. } if *n == node => Some(entry.index),
+                    _ => None,
+                })
+                .collect();
+            let last = last_commit(observations, node);
+            // From its snapshot's next index, or the log's first.
+            let first = *replayed.first().unwrap();
+            assert!(
+                first <= HELD_FROM,
+                "node {node} seed {seed}: replay began at {first}"
+            );
+            assert_eq!(
+                replayed,
+                (first..=last).collect::<Vec<_>>(),
+                "node {node} seed {seed}: the restart did not replay the log once, in order"
+            );
+            let again = workloads::run::<Custom>(&case, seed).unwrap();
+            assert_eq!(outcome.digest, again.digest, "node {node} seed {seed}");
         }
     }
 }

@@ -1626,8 +1626,9 @@ pub enum Observation {
     /// A leader-relative trigger of a case acted, at harness step `at`
     /// ([`super::workloads::LostReply`], C5 version 2's W5 retry).
     Triggered {
-        /// The trigger: `"cut"`, `"lost"`, `"crash"`, `"restart"`, or
-        /// `"deadline"` when the deadline's step ended.
+        /// The trigger: `"cut"`, `"lost"`, `"crash"`, `"restart"`,
+        /// `"deadline"` when the deadline's step ended, or `"hold apply"`
+        /// and `"release apply"` for R-CORE-4's delayed apply.
         what: &'static str,
         /// The server it acted on, the leader `L`.
         node: NodeId,

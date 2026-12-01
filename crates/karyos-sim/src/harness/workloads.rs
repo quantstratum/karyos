@@ -1359,11 +1359,12 @@ fn crash_due<C: ConsensusCore>(
         }
     }
     // Inserted from the latest offset down, so an insert never shifts an
-    // offset still to be used.
-    due.sort_by_key(|(_, (_, _, _, seen))| std::cmp::Reverse(*seen));
+    // offset still to be used; the servers still crash in joined order.
+    let mut by_offset = due.clone();
+    by_offset.sort_by_key(|(_, (_, _, _, seen))| std::cmp::Reverse(*seen));
     {
         let mut recorder = stepping.recorder.borrow_mut();
-        for &(id, (client, index, sequence, seen)) in &due {
+        for &(id, (client, index, sequence, seen)) in &by_offset {
             let at = seen.min(recorder.observations.len());
             recorder.observations.insert(
                 at,
@@ -1744,12 +1745,32 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
                     .and_then(Member::server_mut)
                     .ok_or(RunError::Count)?
                     .hold_apply(from);
+                recorder
+                    .borrow_mut()
+                    .observations
+                    .push(Observation::Triggered {
+                        what: "hold apply",
+                        node,
+                        client: 0,
+                        at: stepping.done,
+                        request: None,
+                    });
             }
             Action::ReleaseApply(node) => {
                 sim.node_mut(node)
                     .and_then(Member::server_mut)
                     .ok_or(RunError::Count)?
                     .release_apply();
+                recorder
+                    .borrow_mut()
+                    .observations
+                    .push(Observation::Triggered {
+                        what: "release apply",
+                        node,
+                        client: 0,
+                        at: stepping.done,
+                        request: None,
+                    });
             }
             Action::Restart(id) => sim.restart(id).map_err(RunError::Node)?,
             Action::Isolate(id) => sim.net_mut().isolate(id, &everyone),
