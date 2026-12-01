@@ -236,12 +236,32 @@ impl ManagedCommand {
     }
 }
 
+/// A command's identifier: the agent's session epoch and a sequence
+/// number within it, so a reply to a previous session's command never
+/// matches a new session's (design §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub struct CommandId {
+    /// The session epoch of the agent that sent it.
+    pub session: u64,
+    /// Its sequence number within that session, from 1.
+    pub seq: u64,
+}
+
+impl CommandId {
+    /// An identifier.
+    #[must_use]
+    pub const fn new(session: u64, seq: u64) -> Self {
+        Self { session, seq }
+    }
+}
+
 /// A command with its identifier and guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub struct Sent {
     /// The identifier its reply names.
-    pub id: u64,
+    pub id: CommandId,
     /// The managed guard.
     pub guard: u64,
     /// The command.
@@ -271,8 +291,10 @@ pub struct DriverGuard {
     pub generation: u64,
     /// The driver's loss count for this guard.
     pub loss: u64,
-    /// The token of the installed recovery cutoff, with its grant index.
-    pub recovery: Option<(u64, u64)>,
+    /// The token of the installed recovery cutoff. Its grant is not
+    /// reported: the follower remembers the grant of its own applied
+    /// `RecoveryCutoff`, and the driver enforces a later grant itself.
+    pub recovery: Option<u64>,
     /// The current cutoff, host time.
     pub cutoff: Option<u64>,
     /// Whether the driver's clock is before the cutoff.
@@ -287,7 +309,7 @@ impl DriverGuard {
         latched: bool,
         generation: u64,
         loss: u64,
-        recovery: Option<(u64, u64)>,
+        recovery: Option<u64>,
         cutoff: Option<u64>,
         live: bool,
     ) -> Self {
@@ -356,12 +378,16 @@ struct Managed {
     recovery: Option<(u64, u64)>,
     /// Whether this token's close was proposed.
     proposed: bool,
+    /// The grant of its own applied `RecoveryCutoff`: (token, generation,
+    /// grant), valid while the driver reports that token at that
+    /// generation.
+    recovery_grant: Option<(u64, u64, u64)>,
     /// A close owed for this open word.
     obligation: Option<u64>,
     /// The command in flight, without a definitive answer.
     in_flight: Option<Sent>,
     /// Timed out: an `Invalidate` is owed or in flight.
-    invalidating: Option<u64>,
+    invalidating: Option<CommandId>,
     timed_out: bool,
 }
 
@@ -379,6 +405,7 @@ impl Managed {
             token_loss: 0,
             recovery: None,
             proposed: false,
+            recovery_grant: None,
             obligation: None,
             in_flight: None,
             invalidating: None,
@@ -416,7 +443,7 @@ pub struct GuardFollower {
     /// A pending install: its index and table.
     install: Option<(u64, GuardTable)>,
     losses: u32,
-    next_id: u64,
+    next_seq: u64,
     reports: Vec<Report>,
 }
 
@@ -445,7 +472,7 @@ impl GuardFollower {
             lease: Lease::NeverGranted,
             install: None,
             losses: 0,
-            next_id: 1,
+            next_seq: 1,
             reports: Vec::new(),
         })
     }
@@ -476,8 +503,24 @@ impl GuardFollower {
     }
 
     /// The reply to command `id`: it ends only that command's wait.
-    pub fn reply(&mut self, id: u64, _answer: Answer) {
+    pub fn reply(&mut self, id: CommandId, answer: Answer) {
         for m in &mut self.guards {
+            if answer == Answer::Applied
+                && let Some(Sent {
+                    id: sent,
+                    command:
+                        ManagedCommand::RecoveryCutoff {
+                            generation,
+                            token,
+                            grant,
+                            ..
+                        },
+                    ..
+                }) = m.in_flight
+                && sent == id
+            {
+                m.recovery_grant = Some((token, generation, grant));
+            }
             if m.invalidating == Some(id) {
                 // The `Invalidate`'s reply, applied or refused (the
                 // generation already moved), is definitive for every
@@ -496,7 +539,7 @@ impl GuardFollower {
 
     /// Command `id` timed out, or its answer was `NoAnswer`: its guard
     /// sends an `Invalidate`, and waits for that reply.
-    pub fn timeout(&mut self, id: u64) {
+    pub fn timeout(&mut self, id: CommandId) {
         for m in &mut self.guards {
             if m.in_flight.is_some_and(|s| s.id == id) || m.invalidating == Some(id) {
                 m.timed_out = true;
@@ -504,6 +547,23 @@ impl GuardFollower {
                 m.invalidating = None;
             }
         }
+    }
+
+    /// Whether `entry` is a recovery close this follower still awaits: its
+    /// guard's current token, whose close it has not yet seen applied.
+    #[must_use]
+    pub fn awaits_close(&self, entry: &GuardEntry) -> bool {
+        let GuardEntry::Close {
+            guard, operation, ..
+        } = *entry
+        else {
+            return false;
+        };
+        self.guards
+            .binary_search_by_key(&guard, |m| m.guard)
+            .ok()
+            .and_then(|at| self.guards.get(at))
+            .is_some_and(|m| m.token == Some(operation) && m.recovery.is_none())
     }
 
     /// The guards reported since the last call.
@@ -516,7 +576,11 @@ impl GuardFollower {
     pub fn step(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         self.deliver();
-        self.complete_install();
+        // An install that completes lets the effects above its snapshot
+        // apply in the same step.
+        if self.complete_install() {
+            self.deliver();
+        }
         self.mint();
         for at in 0..self.guards.len() {
             if let Some(action) = self.decide(at) {
@@ -579,19 +643,19 @@ impl GuardFollower {
 
     /// Completes a pending install once every managed word is closed and
     /// no command waits (design §6).
-    fn complete_install(&mut self) {
+    fn complete_install(&mut self) -> bool {
         let Some((index, _)) = self.install else {
-            return;
+            return false;
         };
         let ready = self
             .guards
             .iter()
             .all(|m| !m.waiting() && m.driver.is_some_and(|d| !d.open()));
         if !ready {
-            return;
+            return false;
         }
         let Some((_, table)) = self.install.take() else {
-            return;
+            return false;
         };
         self.queue.retain(|e| match e {
             GuardEffect::Guard { index: i, .. } | GuardEffect::Lease { index: i, .. } => *i > index,
@@ -611,6 +675,7 @@ impl GuardFollower {
             m.recovery = None;
             m.token = None;
             m.proposed = false;
+            m.recovery_grant = None;
             m.token_loss = 0;
             match table.guard(m.guard) {
                 Some(g) => {
@@ -628,6 +693,7 @@ impl GuardFollower {
                 }
             }
         }
+        true
     }
 
     /// A token for each latched guard's current loss (design §3).
@@ -668,8 +734,8 @@ impl GuardFollower {
     }
 
     fn send(&mut self, at: usize, command: ManagedCommand) -> Option<Action> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = CommandId::new(self.config.session_epoch, self.next_seq);
+        self.next_seq = self.next_seq.saturating_add(1);
         let m = self.guards.get_mut(at)?;
         let sent = Sent {
             id,
@@ -716,7 +782,16 @@ impl GuardFollower {
             m.obligation = None;
         }
         let m = self.guards.get(at)?;
-        if d.open() && (m.obligation == Some(d.word) || installing || !m.open || m.disabled) {
+        // The word may be open only while the image is open with
+        // provenance (§1's rule): a fence gap loses provenance and closes
+        // it, and it is never extended meanwhile.
+        if d.open()
+            && (m.obligation == Some(d.word)
+                || installing
+                || !m.open
+                || !m.provenanced
+                || m.disabled)
+        {
             return self.send(at, ManagedCommand::Close { word: d.word });
         }
         if installing || m.disabled {
@@ -742,10 +817,17 @@ impl GuardFollower {
                     reason: DRIVER_LOSS_REASON,
                 }));
             };
-            let installed = d.recovery.filter(|&(t, _)| t == token);
+            let installed = d.recovery == Some(token);
+            // The grant of the installed cutoff, if this follower applied
+            // it at this generation; unknown otherwise, and the driver
+            // refuses an equal or earlier grant itself.
+            let known = m
+                .recovery_grant
+                .filter(|&(t, generation, _)| t == token && generation == d.generation)
+                .map(|(_, _, grant)| grant);
             if let Some(g) = grant
                 && g.index > close_index
-                && installed.is_none_or(|(_, index)| g.index > index && !d.live)
+                && (!installed || (!d.live && known.is_none_or(|index| g.index > index)))
                 && let Some(cutoff) = config.cutoff(g.until)
             {
                 return self.send(
@@ -758,8 +840,7 @@ impl GuardFollower {
                     },
                 );
             }
-            if m.open && m.provenanced && m.fence >= recovery_fence && installed.is_some() && d.live
-            {
+            if m.open && m.provenanced && m.fence >= recovery_fence && installed && d.live {
                 return self.send(
                     at,
                     ManagedCommand::RecoveryReopen {

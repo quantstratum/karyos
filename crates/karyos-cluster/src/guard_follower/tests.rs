@@ -97,7 +97,7 @@ impl Driver {
             self.latched,
             self.generation,
             self.loss,
-            self.recovery,
+            self.recovery.map(|(token, _)| token),
             self.cutoff,
             self.live(),
         )
@@ -467,7 +467,15 @@ fn a_reopen_without_a_definitive_answer_holds_every_effect() {
     rig.close(G, 2);
     assert!(rig.f.step().is_empty());
     // Another command's reply ends nothing.
-    rig.f.reply(reopen.id + 100, Answer::Refused);
+    rig.f.reply(
+        CommandId::new(reopen.id.session, reopen.id.seq + 100),
+        Answer::Refused,
+    );
+    // Nor does a previous session's reply with the same sequence number.
+    rig.f.reply(
+        CommandId::new(reopen.id.session - 1, reopen.id.seq),
+        Answer::Applied,
+    );
     assert!(rig.f.step().is_empty());
     // The reopen times out: an `Invalidate`, still holding the close.
     rig.f.timeout(reopen.id);
@@ -699,4 +707,87 @@ fn a_grant_that_ended_a_lapse_does_not_extend_an_open_word() {
             .all(|c| !matches!(c, ManagedCommand::ExtendCutoff { .. }))
     );
     assert_eq!(rig.driver(G).cutoff, Some(old));
+}
+
+#[test]
+fn an_open_word_whose_image_loses_provenance_is_closed_and_not_extended() {
+    let mut rig = open_rig();
+    let word = rig.driver(G).word;
+    let cutoff = rig.driver(G).cutoff;
+    // A close and its reopen apply in the log; the follower misses the
+    // close (a fence gap) and sees only the reopen.
+    rig.log.apply(
+        GuardEntry::Close {
+            guard: G,
+            operation: 1,
+            requester: 1,
+            reason: 1,
+        },
+        None,
+    );
+    rig.reopen(G);
+    rig.log.time += 1;
+    rig.renew();
+    rig.observe();
+    let actions = rig.f.step();
+    assert_eq!(Rig::sends(&actions), vec![ManagedCommand::Close { word }]);
+    for a in actions {
+        if let Action::Send(s) = a {
+            let answer = rig.driver(G).apply(s.command);
+            rig.f.reply(s.id, answer);
+        }
+    }
+    rig.settle();
+    assert!(!rig.driver(G).open(), "closed until a snapshot");
+    // Closed, it may be extended; it is never reopened without provenance.
+    assert!(rig.driver(G).cutoff >= cutoff);
+}
+
+#[test]
+fn command_ids_are_scoped_to_the_session() {
+    let other = FollowerConfig::new(REQUESTER, 6, 2, 2, 2);
+    // An open word the image does not hold open: each follower's first
+    // command is its close.
+    let ids = |actions: Vec<Action>| -> Vec<CommandId> {
+        actions
+            .into_iter()
+            .filter_map(|x| match x {
+                Action::Send(s) => Some(s.id),
+                Action::Propose(_) => None,
+            })
+            .collect()
+    };
+    let mut c = GuardFollower::new(config(), &[G], LIFETIME, RENEW).unwrap();
+    c.observe(G, DriverGuard::new(2, false, 1, 0, None, Some(50), true));
+    let first = ids(c.step());
+    let mut d = GuardFollower::new(other, &[G], LIFETIME, RENEW).unwrap();
+    d.observe(G, DriverGuard::new(2, false, 1, 0, None, Some(50), true));
+    let second = ids(d.step());
+    assert_eq!(first.len(), 1);
+    assert_eq!(second.len(), 1);
+    assert_eq!(first[0].seq, second[0].seq);
+    assert_ne!(first[0], second[0], "same sequence, different sessions");
+}
+
+#[test]
+fn an_expired_recovery_cutoff_is_refreshed_only_from_a_later_grant() {
+    let mut rig = Rig::new(&[G]);
+    rig.settle();
+    rig.renew();
+    rig.settle();
+    let (token, first) = rig.driver(G).recovery.unwrap();
+    // The recovery cutoff expires before the reopen: with no later grant,
+    // nothing is resent (the driver would refuse an equal grant).
+    let cutoff = rig.driver(G).cutoff.unwrap();
+    rig.driver(G).clock = cutoff;
+    rig.observe();
+    assert!(Rig::sends(&rig.f.step()).is_empty());
+    // A later grant refreshes it for the same token.
+    rig.log.time += 1;
+    rig.renew();
+    rig.settle();
+    let (again, second) = rig.driver(G).recovery.unwrap();
+    assert_eq!(again, token);
+    assert!(second > first);
+    assert!(rig.driver(G).live());
 }
