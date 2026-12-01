@@ -1821,6 +1821,10 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The founding path's subscription is gone while a later path keeps
     /// the image: control goes on the later paths only (#307 review P2-3).
     founding_gone: bool,
+    /// The lane whose later-hole NAKs go first next round: rotated, so
+    /// one lane cannot fill the control ring ahead of the others every
+    /// round (karyos#650).
+    extra_lane: usize,
     /// Its subscription's NAK control group: the endpoint joined to it and
     /// the group's address (RC-7, RC-15).
     control_group: Option<(EndpointId, SocketAddr)>,
@@ -4328,6 +4332,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             anchored: [None; 4],
             uncertain_at: [None; 4],
             founding_gone: false,
+            extra_lane: 0,
             control_group,
             path_groups: vec![None; paths],
             receiver_id: named,
@@ -4821,9 +4826,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
         // Then the holes after each lane's earliest one (karyos#650), once
         // every lane's earliest NAK had the ring first: scattered losses
-        // are NAKed in one round instead of one hole per round trip.
+        // are NAKed in one round instead of one hole per round trip. The
+        // first lane rotates each round; a full ring ends the round.
         if image.reliable && !image.founding_gone {
-            for at in 0..lanes {
+            let first = image.extra_lane % lanes.max(1);
+            image.extra_lane = (first + 1) % lanes.max(1);
+            for step in 0..lanes {
+                let at = (first + step) % lanes;
                 let Some(lane) = u8::try_from(at).ok().and_then(|at| Lane::try_new(at).ok()) else {
                     continue;
                 };
