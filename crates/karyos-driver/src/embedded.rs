@@ -1333,6 +1333,8 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     pub(crate) last_duty: Option<u64>,
     /// The duty passes that overran `θ` (design §3).
     pub(crate) overruns: crate::managed::Overruns,
+    /// The route disables, by cause (design §4).
+    pub(crate) route_disables: crate::managed::RouteDisables,
     /// The next export id: one checked namespace, never reused, for the
     /// exports of remote clients and the occupant ids of every subscriber
     /// cell this driver registers (quantstratum-docs:
@@ -1856,6 +1858,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             boot: crate::managed_store::boot_id(),
             last_duty: None,
             overruns: crate::managed::Overruns::default(),
+            route_disables: crate::managed::RouteDisables::default(),
             guard_ack_cells: crate::guard_ack::GuardAckCells::default(),
             spin_word,
             spin_taken: false,
@@ -2498,6 +2501,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         for guard in self.guards.latch_managed(recorded.new, (time, now)) {
             self.managed_closed(guard);
         }
+        if recorded.disable {
+            self.disable_managed_route(crate::managed::DisableCause::Breaches, now);
+        }
         self.resolve_outstanding();
         self.store_managed();
     }
@@ -2548,16 +2554,12 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 failed = true;
             }
         }
-        if failed {
-            // Fail closed: disabled, and latched, so no open word keeps
-            // exposing with state that is not durable. The disabled flag
-            // is stored at the next pass, when it can be.
-            self.guards.disable_managed();
-            let time = self.clock.now();
+        // Fail closed: what is not durable cannot be counted after a
+        // restart. A route already disabled is latched and stays so; its
+        // flag is stored at the next pass that can.
+        if failed && !self.guards.managed_route_disabled() {
             let now = (self.host_clock)();
-            for guard in self.guards.latch_managed(true, (time, now)) {
-                self.managed_closed(guard);
-            }
+            self.disable_managed_route(crate::managed::DisableCause::Store, now);
         }
     }
 
@@ -2595,21 +2597,48 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         else {
             return;
         };
-        match store.load(name) {
+        let cause = match store.load(name) {
             Ok(Some(durable)) => {
-                if let Some(managed) = self.guards.managed_of(guard) {
-                    managed.restore(&durable, boot, now);
-                }
+                // A stored disable is the route's: every managed guard,
+                // and every one added later.
+                let disable = self
+                    .guards
+                    .managed_of(guard)
+                    .is_some_and(|managed| managed.restore(&durable, boot, now));
+                disable.then_some(crate::managed::DisableCause::Restored)
             }
-            Ok(None) => {}
-            Err(_) => {
-                self.guards.disable_managed();
-                let time = self.clock.now();
-                for guard in self.guards.latch_managed(true, (time, now)) {
-                    self.managed_closed(guard);
-                }
-            }
+            Ok(None) => None,
+            Err(_) => Some(crate::managed::DisableCause::Unreadable),
+        };
+        // One disable of the route counts once: every guard of a disabled
+        // route stores the flag, so restoring each must not count again.
+        if let Some(cause) = cause
+            && !self.guards.managed_route_disabled()
+        {
+            self.disable_managed_route(cause, now);
         }
+    }
+
+    /// Disables the managed guards' route for `cause` (design §4, fail
+    /// closed): the one way the disabled flag is set. It counts the cause,
+    /// sets the flag on every managed guard and on every one added later,
+    /// latches them all at host time `now`, closing every open word, and
+    /// stores the state.
+    pub(crate) fn disable_managed_route(&mut self, cause: crate::managed::DisableCause, now: u64) {
+        self.route_disables.note(cause);
+        self.guards.disable_managed();
+        let time = self.clock.now();
+        for guard in self.guards.latch_managed(true, (time, now)) {
+            self.managed_closed(guard);
+        }
+        self.store_managed();
+    }
+
+    /// The managed guards' route disables, by cause (karyos#683, design
+    /// §4).
+    #[must_use]
+    pub const fn managed_route_disables(&self) -> crate::managed::RouteDisables {
+        self.route_disables
     }
 
     /// The managed duty passes that overran `θ` (karyos#683, design §3,
