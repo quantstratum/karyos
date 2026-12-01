@@ -69,6 +69,9 @@ pub enum Evidence {
     /// change (karyos#691): evidence once version 3's run record names
     /// the commit it ran at.
     C5Version3,
+    /// A run of the phase 4 gate under the chosen core (karyos#684):
+    /// evidence once the gate's record names the commit it ran at.
+    Phase4Gate,
 }
 
 impl Evidence {
@@ -79,6 +82,7 @@ impl Evidence {
             Self::HarnessValidation => "harness validation, not C5 evidence",
             Self::C5Version2 => "C5 version 2",
             Self::C5Version3 => "C5 version 3",
+            Self::Phase4Gate => "phase 4 gate",
         }
     }
 }
