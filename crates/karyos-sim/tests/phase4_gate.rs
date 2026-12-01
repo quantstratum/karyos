@@ -14,8 +14,8 @@
 //!   driver that releases early, a client that records a value no one
 //!   wrote; the `test-hooks` feature, karyos#1038), or, for the old-term
 //!   commit, which no fault around a correct core can produce, a mutant
-//!   that wraps the core and reports each leader commit one term ahead of
-//!   the entry it lands on.
+//!   core whose commit rule counts replicas of an older term's entry
+//!   (`Custom::commit_old_terms`, `test-hooks`).
 //! - **Every seed reproduces**: each failing run here is run twice under
 //!   its seed and gives the same outcome, trace digest included.
 //!
@@ -56,6 +56,10 @@ const SEEDS: [u64; 4] = [1, 0xC5, 0x0043, 0xDEAD_BEEF];
 
 /// The manifest's CI corpus.
 const CI_SEEDS: std::ops::RangeInclusive<u64> = 1..=1_000;
+
+/// Runs of each corpus case under its seed: the determinism mode, so a
+/// seed whose runs differ is reported, not passed.
+const REPETITIONS: u32 = 2;
 
 /// Runs `case` under `seed` on the custom core.
 fn run(case: &Case, seed: u64) -> Outcome {
@@ -126,10 +130,10 @@ fn test_cluster_leader_changes_commit_only_current_term_entries() {
     assert!(changed > 0, "no run committed under a later leader");
 }
 
-/// The custom core, reporting as leader a term one ahead of the term its
-/// entries carry: every commit it makes as leader lands on an entry of an
-/// older term than the one it reports, the way a core that commits an
-/// old-term entry directly would. Every other call goes to the core.
+/// The old-term commit mutant: the custom core with its commit rule
+/// changed (`Custom::commit_old_terms`, the `test-hooks` feature), so as
+/// leader it commits the index a majority holds whatever its entry's
+/// term, an older term's entry included. Every call goes to that core.
 #[derive(Debug)]
 struct OldTermLeader(Custom);
 
@@ -137,7 +141,9 @@ impl ConsensusCore for OldTermLeader {
     type Message = <Custom as ConsensusCore>::Message;
 
     fn recover(id: NodeId, peers: &[NodeId], log: &mut LogView<'_>) -> Self {
-        Self(Custom::recover(id, peers, log))
+        let mut core = Custom::recover(id, peers, log);
+        core.commit_old_terms();
+        Self(core)
     }
 
     fn recover_with(
@@ -146,7 +152,9 @@ impl ConsensusCore for OldTermLeader {
         limits: &Limits,
         log: &mut LogView<'_>,
     ) -> Result<Self, Unsupported> {
-        Ok(Self(Custom::recover_with(id, peers, limits, log)?))
+        let mut core = Custom::recover_with(id, peers, limits, log)?;
+        core.commit_old_terms();
+        Ok(Self(core))
     }
 
     fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
@@ -186,11 +194,7 @@ impl ConsensusCore for OldTermLeader {
     }
 
     fn term(&self) -> u64 {
-        if self.0.leads() {
-            self.0.term() + 1
-        } else {
-            self.0.term()
-        }
+        self.0.term()
     }
 
     fn leads(&self) -> bool {
@@ -226,32 +230,51 @@ impl ConsensusCore for OldTermLeader {
     }
 }
 
-/// The current-term check catches an old-term direct commit with the
-/// core behind it: [`OldTermLeader`] wraps the custom core, so each
-/// commit it makes as a later leader lands on an entry of an older term
-/// than the one it reports. The run names `OldTermCommit`, the unwrapped
-/// core passes the same case, and the mutant's run reproduces under its
-/// seed.
+/// A follower cut off from step 20 lags the leader by more than a
+/// batch (`custom::BATCH`, 16 entries) when the leader crashes at step
+/// 120 and the cut heals. The next leader catches the follower up a batch
+/// at a time, so the follower's acks reach entries of the old term above
+/// the new leader's commit before they reach its no-op.
+fn lagging_follower() -> Case {
+    let mut case = Case::healthy("current term: lagging follower", 3, 4, 24);
+    case.schedule = vec![
+        (20, Action::Isolate(2)),
+        (120, Action::Leader(LeaderAction::Crash)),
+        (120, Action::Heal),
+        (220, Action::Leader(LeaderAction::RestartCrashed)),
+    ];
+    case.steps = 900;
+    case
+}
+
+/// The current-term check catches an old-term direct commit made by the
+/// core: [`OldTermLeader`] is the custom core with its commit rule
+/// changed (counting replicas of an older term's entry), nothing in its
+/// observations edited. Over seeds 1 to 100 of [`lagging_follower`], the
+/// unmutated core passes and commits only entries of its term; the
+/// mutant's runs are named `OldTermCommit` on some seeds, and each such
+/// run reproduces under its seed.
 #[test]
 fn test_cluster_old_term_direct_commit_of_the_core_is_caught() {
-    let mut case = Case::healthy("current term: leader crash", 3, 4, 24);
-    case.schedule = vec![
-        (60, Action::Leader(LeaderAction::Crash)),
-        (160, Action::Leader(LeaderAction::RestartCrashed)),
-    ];
-    let outcome = reproduced(&case, 1);
-    check::no_old_term_direct_commit(&outcome.observations).unwrap();
-    assert!(outcome.safety.is_ok(), "{:?}", outcome.safety);
-    let first = workloads::run::<OldTermLeader>(&case, 1).unwrap();
-    let second = workloads::run::<OldTermLeader>(&case, 1).unwrap();
-    assert_eq!(first, second, "the mutant's run does not reproduce");
-    assert!(
-        matches!(
-            check::no_old_term_direct_commit(&first.observations),
-            Err(Violation::OldTermCommit { .. })
-        ),
-        "the mutant's commits were not named"
-    );
+    let case = lagging_follower();
+    let mut caught = 0;
+    for seed in 1..=100 {
+        let outcome = run(&case, seed);
+        check::no_old_term_direct_commit(&outcome.observations)
+            .unwrap_or_else(|violation| panic!("seed {seed}: {violation:?}"));
+        assert_eq!(workloads::pass(&case, &outcome), Ok(None), "seed {seed}");
+        let first = workloads::run::<OldTermLeader>(&case, seed).unwrap();
+        if let Err(violation) = check::no_old_term_direct_commit(&first.observations) {
+            assert!(
+                matches!(violation, Violation::OldTermCommit { .. }),
+                "seed {seed}: {violation:?}"
+            );
+            let second = workloads::run::<OldTermLeader>(&case, seed).unwrap();
+            assert_eq!(first, second, "seed {seed} does not reproduce");
+            caught += 1;
+        }
+    }
+    assert!(caught > 0, "the mutant's old-term commits were never named");
 }
 
 // Gate item 2: durable vote and log recovery.
@@ -560,7 +583,7 @@ fn test_gate_corpus_of_the_custom_core_passes() {
         "custom",
         Evidence::Phase4Gate,
         &workloads,
-        (seeds.clone(), 1),
+        (seeds.clone(), REPETITIONS),
         &mut file,
     )
     .unwrap();

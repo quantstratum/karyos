@@ -637,6 +637,14 @@ fn frame_len(payload: usize) -> Option<u64> {
 }
 
 impl Custom {
+    /// Makes this core the old-term commit mutant (the `test-hooks`
+    /// feature, karyos#684): as leader it commits a majority-held entry of
+    /// an older term directly. Tests only.
+    #[cfg(feature = "test-hooks")]
+    pub fn commit_old_terms(&mut self) {
+        self.core.commit_old_terms();
+    }
+
     fn start(
         id: NodeId,
         peers: &[NodeId],
