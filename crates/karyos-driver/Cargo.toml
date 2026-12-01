@@ -36,5 +36,10 @@ karyos-driver = { path = ".", features = ["test-hooks"] }
 karyos-io = { workspace = true, features = ["test-hooks"] }
 karyos-sys = { workspace = true, features = ["test-hooks"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The two-host R4 receiver moves its threads off the flow's receive
+# interrupt CPU (karyos#650): `sched_setaffinity`, test code only.
+rustix = { workspace = true, features = ["thread"] }
+
 [lints]
 workspace = true

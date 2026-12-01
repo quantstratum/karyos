@@ -326,6 +326,10 @@ pub(crate) struct ShardJob<B> {
     pub(crate) publication: Option<PublicationIdentity>,
     pub(crate) fence: u64,
     pub(crate) ticket: Ticket,
+    /// Its dispatch number (decision 5), set when the role consumes it:
+    /// what attributes a too-old refusal (tests, karyos#650).
+    #[cfg(test)]
+    pub(crate) number: u64,
 }
 
 /// Slot states, as the verifier pool's.
@@ -423,8 +427,21 @@ struct LaneCell<B> {
 /// A digest of the replay context of a job under `opener`'s keys of
 /// `epochs`: one replay window each. Two contexts sharing a digest only
 /// hold each other back more.
-fn replay_context(opener: u64, (key_epoch, party_epoch): (u32, u16)) -> u64 {
+pub(crate) fn replay_context(opener: u64, (key_epoch, party_epoch): (u32, u16)) -> u64 {
     opener.rotate_left(32) ^ (u64::from(key_epoch) << 16) ^ u64::from(party_epoch)
+}
+
+/// `context` with the dispatch number of its slot `cell` (tests).
+#[cfg(test)]
+fn numbered<B>(mut context: ShardJob<B>, cell: &LaneCell<B>) -> ShardJob<B> {
+    context.number = cell.number.load(Ordering::Relaxed);
+    context
+}
+
+/// `context` (outside tests: nothing to add).
+#[cfg(not(test))]
+fn numbered<B>(context: ShardJob<B>, _: &LaneCell<B>) -> ShardJob<B> {
+    context
 }
 
 impl<B> LaneCell<B> {
@@ -1010,6 +1027,8 @@ impl<B: Copy> SetShared<B> {
             alias,
             publication: head.publication,
             fence: snapshot.fence,
+            #[cfg(test)]
+            number: u64::MAX,
             ticket: Ticket {
                 opener: view.instance,
                 epochs: pair,
@@ -1074,6 +1093,8 @@ impl<B: Copy> SetShared<B> {
             alias,
             publication: head.publication,
             fence: snapshot.fence,
+            #[cfg(test)]
+            number: u64::MAX,
             ticket: Ticket {
                 opener: 0,
                 epochs: (head.key_epoch, 0),
@@ -1663,7 +1684,7 @@ impl<B: Copy + Send + Sync + 'static> ShardSet<B> {
             let len = job.len;
             job.forget();
             job.context.take().map(|context| Done {
-                context,
+                context: numbered(context, cell),
                 outcome,
                 lease: job.lease.take(),
                 header,

@@ -401,6 +401,10 @@ pub(super) struct EncJob {
     publication: Option<PublicationIdentity>,
     fence: u64,
     ticket: Ticket,
+    /// A shard job's dispatch number (tests, karyos#650); `None` for the
+    /// pool's own.
+    #[cfg(test)]
+    number: Option<u64>,
 }
 
 /// The encrypted class of a receiver role.
@@ -482,6 +486,14 @@ pub(crate) struct ReceiverEnc {
     /// Refusals no encrypted subscription owns, by reason:
     /// `enc_unexpected` on a trusted or authenticated stream among them.
     pub(crate) unattributed: EncRejections,
+    /// Recent commits of shard jobs, which attribute a too-old refusal
+    /// (tests, karyos#650; [`commit_log`]).
+    #[cfg(test)]
+    commit_log: commit_log::CommitLog,
+    /// Too-old refusals of shard datagrams pushed out of the window by a
+    /// job dispatched before them (tests, karyos#650).
+    #[cfg(test)]
+    too_old_undispatched: u64,
     /// The VM generation signal, read once the role has an encrypted
     /// incarnation (section 10).
     watch: Option<VmGenerationWatch>,
@@ -493,6 +505,12 @@ pub(crate) struct ReceiverEnc {
 }
 
 impl ReceiverEnc {
+    /// Reserves the commit log of too-old attribution (tests, karyos#650).
+    #[cfg(test)]
+    pub(super) fn reserve_commit_log(&mut self) {
+        self.commit_log.reserve();
+    }
+
     /// The encrypted class of a role whose verifier pool is `verify` and
     /// whose encrypted endpoints run the receive shards of `shards`.
     pub(crate) fn new(verify: EncVerifyConfig, shards: EncShardConfig) -> Self {
@@ -1141,6 +1159,9 @@ fn setup_names(alias: Alias) -> impl FnOnce(&Header, &[u8]) -> Result<(), EncRej
 pub(super) struct EncQueued {
     slot: SlotRef,
     pending: Pending,
+    /// Its shard job's dispatch number (tests, karyos#650).
+    #[cfg(test)]
+    number: Option<u64>,
 }
 
 /// What the inner frames of a verified domain 1 datagram of the binding
@@ -1450,14 +1471,25 @@ impl<T: StreamTerms> Intake<'_, T> {
         let promotes = image.opener.commit_promotes(&pending);
         if promotes && !self.role.enc.shards.is_empty() {
             self.role.enc.shards_take_back();
-            if let Err(reason) = self.enc_check(EncQueued { slot, pending }) {
+            if let Err(reason) = self.enc_check(EncQueued {
+                slot,
+                pending,
+                #[cfg(test)]
+                number: None,
+            }) {
                 zeroize::Zeroize::zeroize(&mut *out);
                 return Err(reason);
             }
         }
         let frames = out.get(..pending.frames).ok_or(EncRejection::Short)?;
         let data = data.ok_or(EncRejection::InnerRejected)?;
-        self.enc_handle(source, alias, frames, EncQueued { slot, pending }, data)
+        let queued = EncQueued {
+            slot,
+            pending,
+            #[cfg(test)]
+            number: None,
+        };
+        self.enc_handle(source, alias, frames, queued, data)
     }
 
     /// ADR-0126 decision 2: a domain 1 datagram of a bound image, with a
@@ -1531,6 +1563,8 @@ impl<T: StreamTerms> Intake<'_, T> {
             publication: head.publication,
             fence,
             ticket,
+            #[cfg(test)]
+            number: None,
         };
         match enc.pool.as_mut() {
             // A refused dispatch hands the lease back, and it returns here.
@@ -1547,6 +1581,21 @@ impl<T: StreamTerms> Intake<'_, T> {
     fn enc_verified(&mut self, done: Done<EncJob>, plain: &mut [u8; MAX_PLAINTEXT]) {
         let job = done.context;
         if let Err(reason) = self.enc_recheck(done, plain) {
+            #[cfg(test)]
+            if reason == EncRejection::TooOld
+                && let Some(number) = job.number
+            {
+                let (context, seq) = job.ticket.replay_point();
+                if self
+                    .role
+                    .enc
+                    .commit_log
+                    .pushed_by_earlier(context, number, seq)
+                {
+                    self.role.enc.too_old_undispatched =
+                        self.role.enc.too_old_undispatched.saturating_add(1);
+                }
+            }
             let index = self
                 .role
                 .enc
@@ -1657,7 +1706,12 @@ impl<T: StreamTerms> Intake<'_, T> {
             job.source,
             job.alias,
             frames,
-            EncQueued { slot, pending },
+            EncQueued {
+                slot,
+                pending,
+                #[cfg(test)]
+                number: job.number,
+            },
             data,
         )
     }
@@ -1775,6 +1829,8 @@ impl<T: StreamTerms> Intake<'_, T> {
         if promotes && !self.role.enc.shards.is_empty() {
             self.role.enc.shards_take_back();
         }
+        #[cfg(test)]
+        let (logged, point) = (queued.number, queued.pending.replay_point());
         let committed = self
             .role
             .enc
@@ -1785,6 +1841,13 @@ impl<T: StreamTerms> Intake<'_, T> {
             .and_then(|image| image.opener.commit(queued.pending))
             .map(|_| ());
         debug_assert!(committed.is_ok(), "an accepted datagram commits");
+        #[cfg(test)]
+        if committed.is_ok()
+            && let Some(number) = logged
+        {
+            let (context, seq) = point;
+            self.role.enc.commit_log.record(context, number, seq);
+        }
         if promotes && !self.role.enc.shards.is_empty() {
             self.role.enc_shards_publish(self.now);
         }
@@ -2360,6 +2423,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 .sum::<usize>()
     }
 
+    /// Too-old refusals of shard datagrams pushed out of the window by a
+    /// job dispatched before them (tests, karyos#650).
+    #[cfg(test)]
+    pub(crate) fn enc_too_old_undispatched(&self) -> u64 {
+        self.enc.too_old_undispatched
+    }
+
     /// What the receive shards of `endpoint` counted (tests).
     #[cfg(test)]
     pub(crate) fn enc_shard_stats(
@@ -2678,6 +2748,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             sessions,
             work: 0,
         };
+        #[cfg(test)]
+        let number = context.number;
         let ShardJob {
             tag,
             kind,
@@ -2705,6 +2777,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 publication,
                 fence,
                 ticket,
+                #[cfg(test)]
+                number: Some(number),
             },
             outcome,
             lease,
@@ -3068,5 +3142,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     }
 }
 
+#[cfg(test)]
+mod commit_log;
 #[cfg(test)]
 mod tests;

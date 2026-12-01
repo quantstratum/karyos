@@ -1075,6 +1075,7 @@ dependencies = [
  "karyos-protocol",
  "karyos-sys",
  "proptest",
+ "rustix",
  "sha2",
  "thiserror",
  "zeroize",
