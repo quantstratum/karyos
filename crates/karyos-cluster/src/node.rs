@@ -39,6 +39,15 @@
 //! - **Restart.** [`ClusterNode::restart`] reopens the log, recovers the
 //!   core, and rebuilds the container from the committed entries the core
 //!   hands out again.
+//! - **Replicated guards** (karyos#683, opt in with
+//!   [`ClusterNode::with_guards`]). A leader proposes the guard table's
+//!   bounds once per leadership while the log carries none
+//!   ([`ServiceContainer::propose_guard_bounds`]) and renews the lease on
+//!   its clock ([`ServiceContainer::propose_renew`]); an operator's or an
+//!   agent's guard entry goes to the core through
+//!   [`ClusterNode::propose_guard`]. What the table becomes reaches the
+//!   host as [`GuardChange`]s, in log order, for the agent's delivery loop
+//!   ([`crate::guard_delivery::GuardDelivery`]).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -52,6 +61,7 @@ use crate::driver::{
     Change, ConsensusCore, Detail, DriveFault, LogView, NodeId, ReadyBuf, Refused, Release,
     SnapshotBase, Step, drive_inner,
 };
+use crate::guards::{GuardEffect, GuardEntry, GuardTable};
 use crate::log::HoldSource;
 use crate::service::{
     Applied, ApplyError, ClusteredService, ContainerConfig, Envelope, NotLeader, Propose,
@@ -64,6 +74,32 @@ use crate::{Entry, LogError, RaftLog};
 
 /// What a node sends: to whom, and the message.
 pub type Outbox<M> = Vec<(NodeId, M)>;
+
+/// What became of the guard table, for the host's delivery loop
+/// ([`ClusterNode::with_guards`], karyos#683), in log order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardChange {
+    /// The container was rebuilt (a start, a restart or a snapshot
+    /// install): the table as it stands at `index` (0 before any entry).
+    /// The delivery loop installs it ([`GuardDelivery::install`]); the
+    /// [`GuardChange::Applied`] that follow are the entries after it.
+    ///
+    /// [`GuardDelivery::install`]: crate::guard_delivery::GuardDelivery::install
+    Install {
+        /// The index the table stands at.
+        index: u64,
+        /// The table.
+        table: GuardTable,
+    },
+    /// A guard entry applied at `index`, with every change it made, in
+    /// the order the host hands them to its driver.
+    Applied {
+        /// The entry's index.
+        index: u64,
+        /// Its effects.
+        effects: Vec<GuardEffect>,
+    },
+}
 
 /// The longest a committed tail waits unsealed by default, in ticks.
 pub const DEFAULT_SEAL_INTERVAL: u64 = 64;
@@ -376,6 +412,13 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// Whether this server proposes the session bounds as a leader (a
     /// test turns it off to hold registrations deterministically).
     proposes_bounds: bool,
+    /// Whether it runs the replicated guards ([`ClusterNode::with_guards`]).
+    guards: bool,
+    /// Whether this server proposed the guard bounds in its leadership;
+    /// cleared when its leadership changes.
+    guard_bounds_proposed: bool,
+    /// The guard changes the host has not taken.
+    guard_changes: Vec<GuardChange>,
     /// Which of the core's own entries are configuration changes.
     configurations: fn(&[u8]) -> bool,
     /// Every entry applied since the last start: its index and kind.
@@ -521,6 +564,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             ),
             held_capacity: usize::try_from(config.dedup.sessions).unwrap_or(usize::MAX),
             proposes_bounds: true,
+            guards: false,
+            guard_bounds_proposed: false,
+            guard_changes: Vec::new(),
             configurations: |_| false,
             kinds: Vec::new(),
             outcomes: Vec::new(),
@@ -731,6 +777,50 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self
     }
 
+    /// Runs the replicated guards (karyos#683): as a leader it proposes
+    /// the guard bounds and renews the lease, and every change of the
+    /// guard table is kept for [`ClusterNode::take_guard_changes`],
+    /// starting with the table as it stands now.
+    #[must_use]
+    pub fn with_guards(mut self) -> Self {
+        self.guards = true;
+        self.guard_changes = vec![self.installed()];
+        self
+    }
+
+    /// The guard table as the container stands, as an install.
+    fn installed(&self) -> GuardChange {
+        GuardChange::Install {
+            index: self.container.applied().unwrap_or(0),
+            table: self.container.guards().clone(),
+        }
+    }
+
+    /// The guard changes since the last call, in log order: empty unless
+    /// [`ClusterNode::with_guards`].
+    pub fn take_guard_changes(&mut self) -> Vec<GuardChange> {
+        std::mem::take(&mut self.guard_changes)
+    }
+
+    /// Proposes a guard entry (karyos#683): an operator's close, reopen or
+    /// define, or a delivery loop's recovery close. The table decides it
+    /// when it applies, the same on every replica.
+    ///
+    /// # Errors
+    ///
+    /// [`NotLeader`] when the node is down or its core does not lead, or
+    /// the core refuses it.
+    pub fn propose_guard(&mut self, entry: GuardEntry) -> Result<(), NotLeader> {
+        let base = self.base;
+        let Some((core, log)) = self.running.as_mut() else {
+            return Err(NotLeader::new(None));
+        };
+        let Ok(payload) = entry.to_vec() else {
+            return Err(NotLeader::new(None));
+        };
+        Proposer::new(core, &mut LogView::new(log).with_base(base)).propose(payload)
+    }
+
     /// Every entry applied since the last start, with its index and its
     /// kind: `register`, `close`, `request`, `timer`, `configuration`,
     /// `bounds` or `core`.
@@ -938,6 +1028,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.led != now {
             self.fired.clear();
             self.bounds_proposed = false;
+            self.guard_bounds_proposed = false;
             // A held registration is answered, never dropped silently:
             // proposing it now forwards it to the leader this core knows,
             // or answers NotLeader with that hint. A server that leads
@@ -963,7 +1054,29 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             return;
         };
         if !core.leads() {
+            if self.guards {
+                // Forgets its last renewal, so it renews at once when it
+                // leads again.
+                let mut view = LogView::new(log).with_base(base);
+                let _ = self
+                    .container
+                    .propose_renew(&mut Proposer::new(core, &mut view), now);
+            }
             return;
+        }
+        // The guard bounds once per leadership while the log carries none,
+        // then the lease renewed on the core's clock (karyos#683).
+        if self.guards {
+            let mut view = LogView::new(log).with_base(base);
+            let mut proposer = Proposer::new(core, &mut view);
+            if !self.guard_bounds_proposed
+                && self.container.propose_guard_bounds(&mut proposer) == Ok(true)
+            {
+                self.guard_bounds_proposed = true;
+            }
+            if self.container.guards().bounds_logged() {
+                let _ = self.container.propose_renew(&mut proposer, now);
+            }
         }
         // The session bounds, once per leadership while the log carries
         // none (karyos#927).
@@ -1243,6 +1356,9 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.container = container;
         self.configuration = consensus_section(sections);
         self.base = Some(base);
+        if self.guards {
+            self.guard_changes.push(self.installed());
+        }
         self.since = (base.index, 0);
         // Admitted above, so never refused; were it, the core would not
         // stand on the log, and a restart recovers both from the disk.
@@ -1313,6 +1429,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
                 request,
                 answer: Answer::of(outcome, &mut self.replies),
             }),
+            Ok(Applied::Guard { index, effects, .. }) if self.guards => {
+                self.guard_changes.push(GuardChange::Applied {
+                    index,
+                    effects: effects.to_vec(),
+                });
+                None
+            }
             Ok(_) => None,
             Err(error) => {
                 self.halted = Some(error);
@@ -1342,6 +1465,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.pending.clear();
         self.deferred.clear();
         self.led = None;
+        self.guard_changes.clear();
     }
 
     /// Restarts on `disk` (what survived): opens the log, recovers the core
@@ -1416,8 +1540,12 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.kinds.clear();
         self.fired.clear();
         self.bounds_proposed = false;
+        self.guard_bounds_proposed = false;
         self.deferred.clear();
         self.halted = None;
+        if self.guards {
+            self.guard_changes = vec![self.installed()];
+        }
         self.running = Some((core, log));
         Ok(())
     }
