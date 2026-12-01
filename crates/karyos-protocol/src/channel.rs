@@ -336,6 +336,89 @@ impl core::fmt::Debug for ChannelReceivers {
     }
 }
 
+/// The most authorised senders one authenticated multicast channel names
+/// (ADR-0129 decision 2). An implementation bound, recorded with the
+/// defaults of ADR-0129 open point 1: it keeps [`AuthenticatedChannel`]
+/// `Copy` and sized at parse.
+pub const MAX_GROUP_SENDERS: usize = 8;
+
+/// One authorised sender of an authenticated multicast channel (ADR-0129
+/// decision 2): its `group` key and that key's `publisher_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelSender {
+    /// Its `group` key (`purpose=group`): its domain 1 and 5 keys.
+    pub group_key_id: u32,
+    /// The publishing driver the key names, nonzero.
+    pub publisher_id: u64,
+}
+
+/// The authorised senders of an authenticated multicast channel (ADR-0129
+/// decision 2): `channel-key` and `publisher-id` as aligned `;`-separated
+/// lists, one `group` key per sender. Empty on every other channel. At
+/// most [`MAX_GROUP_SENDERS`]; no key and no publisher repeats.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ChannelSenders {
+    len: u8,
+    entries: [ChannelSender; MAX_GROUP_SENDERS],
+}
+
+impl ChannelSenders {
+    /// No sender list: a channel that is not authenticated multicast.
+    pub const NONE: Self = Self {
+        len: 0,
+        entries: [ChannelSender {
+            group_key_id: 0,
+            publisher_id: 0,
+        }; MAX_GROUP_SENDERS],
+    };
+
+    /// The senders of `list`, in order: `None` when it is empty, longer
+    /// than [`MAX_GROUP_SENDERS`], or repeats a key or a publisher.
+    #[must_use]
+    pub fn from_slice(list: &[ChannelSender]) -> Option<Self> {
+        if list.is_empty() || list.len() > MAX_GROUP_SENDERS {
+            return None;
+        }
+        let repeated = list.iter().enumerate().any(|(at, one)| {
+            list.iter().skip(at.saturating_add(1)).any(|other| {
+                other.group_key_id == one.group_key_id || other.publisher_id == one.publisher_id
+            })
+        });
+        if repeated {
+            return None;
+        }
+        let mut entries = [ChannelSender::default(); MAX_GROUP_SENDERS];
+        entries.get_mut(..list.len())?.copy_from_slice(list);
+        Some(Self {
+            len: u8::try_from(list.len()).ok()?,
+            entries,
+        })
+    }
+
+    /// The senders, in configuration order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[ChannelSender] {
+        self.entries
+            .get(..usize::from(self.len))
+            .unwrap_or_default()
+    }
+
+    /// The sender whose `group` key is `key_id`, if it is one.
+    #[must_use]
+    pub fn by_key(&self, key_id: u32) -> Option<ChannelSender> {
+        self.as_slice()
+            .iter()
+            .find(|sender| sender.group_key_id == key_id)
+            .copied()
+    }
+}
+
+impl core::fmt::Debug for ChannelSenders {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
 /// What an encrypted channel binds at publication and subscription
 /// admission (ADR-0114 section 4a): the key ids each side must find valid
 /// in its driver's key store, both `profile_id` 16, and the one unicast
@@ -389,8 +472,14 @@ pub struct AuthenticatedChannel {
     /// channel.
     pub receiver_id: u64,
     /// Every receiver, in destination order ([`ChannelReceivers`]); the
-    /// first is `pairwise_key_id` and `receiver_id`.
+    /// first is `pairwise_key_id` and `receiver_id`. On a multicast
+    /// channel, the receiver roster of the publication (ADR-0129 decision
+    /// 6), or the subscription's own receiver.
     pub receivers: ChannelReceivers,
+    /// On a multicast channel, every authorised sender and its `group` key
+    /// (ADR-0129 decision 2); the first is `channel_key_id` and
+    /// `publisher_id`. [`ChannelSenders::NONE`] on every other channel.
+    pub senders: ChannelSenders,
     /// The abort and guard authority of the publication (ADR-0118 (a): only
     /// the authority that guards a publication may abort it); `None` when
     /// nothing may abort it remotely.
@@ -1061,6 +1150,52 @@ fn protected_form(destination: &Destination, paths: &[Interface]) -> bool {
         )
 }
 
+/// Whether `destination` and `paths` are a form the `authenticated` class
+/// serves: a [`protected_form`], or a single-path multicast `group`
+/// (ADR-0129 consequences: the multicast refusal is lifted for single-path
+/// multicast only).
+fn authenticated_form(destination: &Destination, paths: &[Interface]) -> bool {
+    protected_form(destination, paths)
+        || (paths.is_empty() && matches!(destination, Destination::Multicast { .. }))
+}
+
+/// The authorised senders of an authenticated multicast channel
+/// (ADR-0129 decision 2): `channel-key` and `publisher-id` as aligned
+/// `;`-separated lists, each id nonzero, no key and no publisher repeated.
+fn parse_senders<'a>(
+    get: &impl Fn(Key) -> Option<&'a str>,
+) -> Result<ChannelSenders, ChannelError> {
+    const NARROW: &str = "an integer from 1 to 4294967295";
+    const WIDE: &str = "an integer from 1 to 18446744073709551615";
+    const REQUIRED: &str = "required on an `authenticated` channel";
+    let keys: Vec<&str> = get(Key::ChannelKeyId)
+        .ok_or(invalid(Key::ChannelKeyId, REQUIRED))?
+        .split(';')
+        .collect();
+    let ids: Vec<&str> = get(Key::PublisherId)
+        .ok_or(invalid(Key::PublisherId, REQUIRED))?
+        .split(';')
+        .collect();
+    if ids.len() != keys.len() {
+        return Err(invalid(Key::PublisherId, "one per `channel-key`"));
+    }
+    let mut list = Vec::with_capacity(keys.len());
+    for (key, id) in keys.into_iter().zip(ids) {
+        list.push(ChannelSender {
+            group_key_id: decimal::<u32>(key)
+                .filter(|&key| key != 0)
+                .ok_or(invalid(Key::ChannelKeyId, NARROW))?,
+            publisher_id: decimal::<u64>(id)
+                .filter(|&id| id != 0)
+                .ok_or(invalid(Key::PublisherId, WIDE))?,
+        });
+    }
+    ChannelSenders::from_slice(&list).ok_or(invalid(
+        Key::ChannelKeyId,
+        "a group key or publisher repeats, or more than 8",
+    ))
+}
+
 /// The receivers of a protected channel: `pairwise-key` and `receiver-id`
 /// once each for a unicast `endpoint`; on a manual multi-destination
 /// channel, `;`-separated lists of one entry per destination, in its
@@ -1086,6 +1221,9 @@ fn parse_receivers<'a>(
             ..
         } => keys.len(),
         Destination::MultiDestination { destinations, .. } => destinations.len(),
+        // An authenticated multicast channel's lists are its receiver
+        // roster (ADR-0129 decision 6): any length up to the bound.
+        Destination::Multicast { .. } => keys.len(),
         _ => 1,
     };
     if keys.len() != count {
@@ -1183,12 +1321,13 @@ fn parse_authenticated<'a>(
     destination: &Destination,
     paths: &[Interface],
 ) -> Result<AuthenticatedChannel, ChannelError> {
-    if !protected_form(destination, paths) {
+    if !authenticated_form(destination, paths) {
         return Err(invalid(
             Key::Security,
-            "`authenticated` on a channel other than one unicast `endpoint` or manual `destinations`",
+            "`authenticated` on a channel other than one unicast `endpoint`, manual `destinations` or a single-path multicast `group`",
         ));
     }
+    let multicast = matches!(destination, Destination::Multicast { .. });
     let receivers = parse_receivers(get, destination, "required on an `authenticated` channel")?;
     let id = |key: Key, what: &'static str| -> Result<u64, ChannelError> {
         let value = get(key).ok_or(invalid(key, "required on an `authenticated` channel"))?;
@@ -1242,13 +1381,28 @@ fn parse_authenticated<'a>(
             ));
         }
     };
+    // On multicast, one `group` key per authorised sender (ADR-0129
+    // decision 2); the first is the channel's `channel_key_id` and
+    // `publisher_id`.
+    let (channel_key_id, publisher_id, senders) = if multicast {
+        let senders = parse_senders(get)?;
+        let first = senders.as_slice().first().copied().unwrap_or_default();
+        (first.group_key_id, first.publisher_id, senders)
+    } else {
+        (
+            narrow(Key::ChannelKeyId)?,
+            id(Key::PublisherId, WIDE)?,
+            ChannelSenders::NONE,
+        )
+    };
     Ok(AuthenticatedChannel {
-        channel_key_id: narrow(Key::ChannelKeyId)?,
+        channel_key_id,
         channel_id: id(Key::ChannelId, WIDE)?,
-        publisher_id: id(Key::PublisherId, WIDE)?,
+        publisher_id,
         pairwise_key_id: receivers.first().pairwise_key_id,
         receiver_id: receivers.first().receiver_id,
         receivers,
+        senders,
         authority,
     })
 }

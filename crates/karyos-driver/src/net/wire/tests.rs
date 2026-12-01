@@ -212,6 +212,7 @@ fn auth(authority: Option<ChannelAuthority>) -> AuthenticatedChannel {
         pairwise_key_id: 9,
         receiver_id: RECEIVER,
         receivers: karyos_protocol::channel::ChannelReceivers::one(9, RECEIVER),
+        senders: karyos_protocol::channel::ChannelSenders::NONE,
         authority,
     }
 }
