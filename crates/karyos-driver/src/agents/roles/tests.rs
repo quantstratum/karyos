@@ -1622,6 +1622,7 @@ fn installed_image_with(
         anchored: [None; 4],
         uncertain_at: [None; 4],
         founding_gone: false,
+        extra_lane: 0,
         control_group: None,
         path_groups: Vec::new(),
         receiver_id: super::receiver_id(super::SlotRef {
