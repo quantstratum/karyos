@@ -200,6 +200,11 @@ pub struct GuardDelivery<P, L> {
     proposer: L,
     /// Correlation to command.
     pending: BTreeMap<u64, Pending>,
+    /// Correlation to an unanswered read: its guard, and when it was sent
+    /// (`None` until the next step sees it). A read unanswered after the
+    /// timeout is sent again, so a lost answer never leaves a guard
+    /// unread.
+    reads: BTreeMap<u64, (u64, Option<u64>)>,
     /// Recovery closes the follower asked for, until their close is seen
     /// applied, with when each was last proposed (`None`: not yet, or its
     /// last proposal failed).
@@ -224,6 +229,7 @@ impl<P: ManagedPort, L: Proposer> GuardDelivery<P, L> {
             port,
             proposer,
             pending: BTreeMap::new(),
+            reads: BTreeMap::new(),
             proposals: Vec::new(),
             timeout,
             guards: guards.to_vec(),
@@ -236,12 +242,19 @@ impl<P: ManagedPort, L: Proposer> GuardDelivery<P, L> {
     /// # Errors
     ///
     /// The port's: nothing is decided until an attach succeeds.
+    /// Every command still pending is timed out in the follower first:
+    /// its answer may never come, and the follower then invalidates it
+    /// under the new attach.
     pub fn attach(&mut self) -> Result<(), P::Error> {
         self.port.attach()?;
-        self.pending.clear();
+        for (_, pending) in std::mem::take(&mut self.pending) {
+            self.follower.timeout(pending.id);
+        }
+        self.reads.clear();
         for at in 0..self.guards.len() {
             if let Some(&guard) = self.guards.get(at) {
-                self.port.send(guard, READ_ID, None)?;
+                let correlation = self.port.send(guard, READ_ID, None)?;
+                self.reads.insert(correlation, (guard, None));
             }
         }
         Ok(())
@@ -294,6 +307,7 @@ impl<P: ManagedPort, L: Proposer> GuardDelivery<P, L> {
         // Answers: the reply, then the state after it, which is the re-read
         // the follower waits for before it delivers or decides again (§1).
         for response in self.port.poll() {
+            self.reads.remove(&response.correlation);
             if let Some(pending) = self.pending.remove(&response.correlation) {
                 let answer = match response.outcome {
                     Outcome::Applied => Answer::Applied,
@@ -302,6 +316,30 @@ impl<P: ManagedPort, L: Proposer> GuardDelivery<P, L> {
                 self.follower.reply(pending.id, answer);
             }
             self.follower.observe(response.guard, response.view);
+        }
+        // Reads: one unanswered past the timeout is sent again.
+        let mut again = Vec::new();
+        for (&correlation, (guard, sent)) in &mut self.reads {
+            match *sent {
+                None => *sent = Some(now),
+                Some(at) if now.saturating_sub(at) >= self.timeout => {
+                    again.push((correlation, *guard));
+                }
+                Some(_) => {}
+            }
+        }
+        for (correlation, guard) in again {
+            self.reads.remove(&correlation);
+            match self.port.send(guard, READ_ID, None) {
+                Ok(next) => {
+                    self.reads.insert(next, (guard, Some(now)));
+                }
+                Err(_) => {
+                    // Sent again on the next step.
+                    self.reads.insert(correlation, (guard, None));
+                    stepped.failures += 1;
+                }
+            }
         }
         // Timeouts: the follower sends an `Invalidate` for each.
         let due: Vec<u64> = self

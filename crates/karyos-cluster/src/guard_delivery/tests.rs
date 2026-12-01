@@ -259,3 +259,76 @@ fn an_operator_close_with_a_reserved_reason_or_a_token_operation_is_refused() {
         Ok(())
     );
 }
+
+/// An attach times out every command still pending: its answer may never
+/// come, so the follower invalidates it rather than wait for good
+/// (#1321 review).
+#[test]
+fn an_attach_times_out_every_pending_command() {
+    let mut d = delivery();
+    let (mut t, _) = table();
+    t.apply(GuardEntry::Renew { issued: 0 }, 3, 0).unwrap();
+    for &e in t.effects() {
+        d.effect(e);
+    }
+    t.apply(
+        GuardEntry::Reopen {
+            guard: G,
+            fence: 1,
+            operation: 1,
+            requester: 1,
+            reason: 1,
+        },
+        4,
+        0,
+    )
+    .unwrap();
+    for &e in t.effects() {
+        d.effect(e);
+    }
+    d.port_mut()
+        .inbox
+        .push(Response::new(99, G, Outcome::Read, closed_live(1, 1)));
+    let s = d.step(0);
+    let [reopen] = s.sent[..] else {
+        panic!("{s:?}");
+    };
+    // A new attach, the reopen unanswered: the follower invalidates it.
+    d.attach().unwrap();
+    let s = d.step(1);
+    assert!(
+        matches!(
+            s.sent[..],
+            [Sent {
+                command: ManagedCommand::Invalidate { .. },
+                ..
+            }]
+        ),
+        "{s:?} after {reopen:?}"
+    );
+}
+
+/// An initial read whose answer is lost is sent again after the timeout,
+/// so no guard stays unread (#1321 review).
+#[test]
+fn a_lost_read_is_sent_again() {
+    let mut d = delivery();
+    d.attach().unwrap();
+    assert_eq!(d.port().sent, vec![(1, G, None)]);
+    let _ = d.step(0);
+    let _ = d.step(TIMEOUT - 1);
+    assert_eq!(d.port().sent.len(), 1, "not before the timeout");
+    let _ = d.step(TIMEOUT);
+    assert_eq!(d.port().sent, vec![(1, G, None), (2, G, None)]);
+    // Its answer ends the read: nothing is sent again.
+    d.port_mut()
+        .inbox
+        .push(Response::new(2, G, Outcome::Read, latched()));
+    let _ = d.step(TIMEOUT + 1);
+    let _ = d.step(3 * TIMEOUT);
+    assert!(
+        d.port().sent.iter().filter(|(_, _, c)| c.is_none()).count() == 2,
+        "{:?}",
+        d.port().sent
+    );
+}
