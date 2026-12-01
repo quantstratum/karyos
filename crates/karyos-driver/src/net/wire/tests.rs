@@ -211,6 +211,7 @@ fn auth(authority: Option<ChannelAuthority>) -> AuthenticatedChannel {
         publisher_id: 5,
         pairwise_key_id: 9,
         receiver_id: RECEIVER,
+        receivers: karyos_protocol::channel::ChannelReceivers::one(9, RECEIVER),
         authority,
     }
 }
@@ -1685,6 +1686,10 @@ mod encrypted;
 
 /// The inner budget of authenticated publications (ADR-0086 section 5).
 mod auth_mtu;
+
+/// Protected multi-destination publications, one key and sealer per
+/// destination (karyos#649).
+mod multi_destination;
 
 /// The authenticated profile challenge-table ceilings at admission
 /// (ADR-0086 section 6; H8 R5-04).

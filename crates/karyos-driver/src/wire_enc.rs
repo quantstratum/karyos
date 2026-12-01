@@ -1845,6 +1845,14 @@ pub struct Pending {
     generation: u64,
 }
 
+impl Pending {
+    /// Whether `opener` verified it: only that opener commits it.
+    #[must_use]
+    pub fn verified_by(&self, opener: &EncOpener) -> bool {
+        self.opener == opener.instance
+    }
+}
+
 /// Opener instances, so a [`Pending`] commits only in the opener that
 /// verified it: a binding made again has a new one.
 static OPENERS: AtomicU64 = AtomicU64::new(1);

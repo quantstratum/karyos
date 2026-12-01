@@ -7629,7 +7629,8 @@ impl<T: StreamTerms> SenderRole<T> {
         answer: &Control,
         establishing: Establishing,
     ) {
-        self.establish(endpoint, answer, establishing);
+        let destination = SocketAddr::from(([127, 0, 0, 1], 0));
+        self.establish(endpoint, destination, answer, establishing);
     }
 
     /// Gives the authenticated publication `alias` on `endpoint` an abort
@@ -9550,7 +9551,13 @@ impl<T: StreamTerms> SenderRole<T> {
     /// publication `answer` names: a new binding's, or the bound one's if
     /// none is installed yet. The bound establishment's own sealer is
     /// never replaced, so its envelope sequence is kept.
-    fn establish(&mut self, endpoint: EndpointId, answer: &Control, establishing: Establishing) {
+    fn establish(
+        &mut self,
+        endpoint: EndpointId,
+        destination: SocketAddr,
+        answer: &Control,
+        establishing: Establishing,
+    ) {
         let Control::SetupAnswer(answer) = answer else {
             return;
         };
@@ -9569,7 +9576,12 @@ impl<T: StreamTerms> SenderRole<T> {
             .iter_mut()
             .find(|outbound| outbound.serves(endpoint) && outbound.alias() == answer.alias)
             .is_some_and(|outbound| {
-                let installed = outbound.install_sealer(sealer).is_ok();
+                // On a multi-destination publication, into the answered
+                // destination's own slot, and only when that destination
+                // is the proving receiver's (karyos#649).
+                let installed = outbound
+                    .install_sealer_to(destination, establishing.receiver_id, sealer)
+                    .is_ok();
                 outbound.set_key_fence(Arc::clone(&self.key_generation));
                 installed
             });
@@ -9579,6 +9591,44 @@ impl<T: StreamTerms> SenderRole<T> {
             // prefix is never below it (H8 ABT-10).
             if let Some(auth) = self.publication_auth.get_mut(index) {
                 auth.lane_starts = Some(answer.joins);
+            }
+        }
+    }
+
+    /// Sends `announce` to `destination`: an authenticated publication's
+    /// sealed now (domain 5) or not at all, since the waiting room would
+    /// send it bare (it is announced again); an encrypted one's sealed in
+    /// its own domain 5; a trusted one's now or through the waiting room.
+    fn announce_to<O: SocketOps>(
+        &mut self,
+        halves: &mut [(EndpointId, Half<O>)],
+        endpoint: EndpointId,
+        destination: SocketAddr,
+        announce: SetupAnnounce,
+    ) {
+        match self.publication_auth_index(endpoint, announce.alias) {
+            // An authenticated publication whose binding is missing
+            // announces nothing (ADM-9).
+            None if self.needs_auth_binding(endpoint, announce.alias) => {
+                self.count(|c| &mut c.auth_unbound);
+            }
+            Some(index) => {
+                let _ = self.send_setup(
+                    halves,
+                    endpoint,
+                    destination,
+                    &Control::SetupAnnounce(announce),
+                    index,
+                );
+            }
+            None => {
+                let control = Control::SetupAnnounce(announce);
+                if self
+                    .send_enc_setup(halves, endpoint, destination, &control)
+                    .is_none()
+                {
+                    let _ = self.send_or_wait(halves, endpoint, destination, &control);
+                }
             }
         }
     }
@@ -9649,9 +9699,11 @@ impl<T: StreamTerms> SenderRole<T> {
             .publications
             .iter()
             .position(|outbound| outbound.serves(endpoint) && outbound.alias() == alias);
+        // A multi-destination publication's control toward one destination
+        // is sealed under that destination's own sealer (karyos#649).
         let sealer = index
             .and_then(|index| self.publications.get_mut(index))
-            .and_then(|outbound| outbound.lend_sealer());
+            .and_then(|outbound| outbound.lend_sealer_to(destination));
         let (Some(index), Some(mut sealer)) = (index, sealer) else {
             self.count(|c| &mut c.seal_failures);
             return Sent::NotSubmitted;
@@ -9665,7 +9717,7 @@ impl<T: StreamTerms> SenderRole<T> {
             Some(&mut *sealer),
         );
         if let Some(outbound) = self.publications.get_mut(index) {
-            outbound.return_sealer(sealer);
+            outbound.return_sealer_to(destination, sealer);
         }
         sent
     }
@@ -10015,7 +10067,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     if let Some((destination, answer)) = answered {
                         match (authenticated, establishing) {
                             (Some(index), Some(establishing)) => {
-                                self.establish(endpoint, &answer, establishing);
+                                self.establish(endpoint, destination, &answer, establishing);
                                 let _ =
                                     self.send_setup(halves, endpoint, destination, &answer, index);
                             }
@@ -10111,50 +10163,15 @@ impl<T: StreamTerms> SenderRole<T> {
                         }
                         targets
                     });
-                match targets {
-                    Some(targets) => {
-                        for address in targets.into_iter().flatten() {
-                            work = work.checked_add(1).ok_or(overflow.clone())?;
-                            let _ = self.send_or_wait(
-                                halves,
-                                endpoint,
-                                address,
-                                &Control::SetupAnnounce(announce),
-                            );
-                        }
-                    }
-                    None => {
-                        work = work.checked_add(1).ok_or(overflow.clone())?;
-                        // An authenticated publication's ANNOUNCE goes
-                        // sealed now (domain 5) or not at all: the waiting
-                        // room would send it bare. It is announced again.
-                        match self.publication_auth_index(endpoint, announce.alias) {
-                            // An authenticated publication whose binding
-                            // is missing announces nothing (ADM-9).
-                            None if self.needs_auth_binding(endpoint, announce.alias) => {
-                                self.count(|c| &mut c.auth_unbound);
-                            }
-                            Some(index) => {
-                                let _ = self.send_setup(
-                                    halves,
-                                    endpoint,
-                                    destination,
-                                    &Control::SetupAnnounce(announce),
-                                    index,
-                                );
-                            }
-                            None => {
-                                let control = Control::SetupAnnounce(announce);
-                                if self
-                                    .send_enc_setup(halves, endpoint, destination, &control)
-                                    .is_none()
-                                {
-                                    let _ =
-                                        self.send_or_wait(halves, endpoint, destination, &control);
-                                }
-                            }
-                        }
-                    }
+                // Each destination of a protected list is announced as a
+                // unicast receiver is (karyos#649): sealed, never bare.
+                let mut single = [None; super::data::MAX_MAX_DESTINATIONS];
+                if let Some(slot) = single.first_mut() {
+                    *slot = Some(destination);
+                }
+                for address in targets.unwrap_or(single).into_iter().flatten() {
+                    work = work.checked_add(1).ok_or(overflow.clone())?;
+                    self.announce_to(halves, endpoint, address, announce);
                 }
             }
         }

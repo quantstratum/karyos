@@ -1103,7 +1103,15 @@ fn lifecycle_rig() -> (
         SubscriptionAuth::new(b, alias(), &channel, &current, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&previous, &current]).unwrap(),
+        PublicationAuth::new(
+            a,
+            alias(),
+            identity(),
+            2,
+            &channel,
+            &[&[&previous, &current]],
+        )
+        .unwrap(),
     );
     (rig, b, channel, previous, current)
 }

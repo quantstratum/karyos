@@ -71,6 +71,10 @@ pub(crate) struct Establishing {
     pub(crate) party: Party,
     /// Whether it is a new binding (a [`BootDecision::Bind`]).
     pub(crate) bind: bool,
+    /// The receiver whose pairwise key proved the RSP_SETUP: on a
+    /// multi-destination publication, only its destination takes the
+    /// sealer (karyos#649).
+    pub(crate) receiver_id: u64,
 }
 
 /// The authentication of one authenticated publication.
@@ -195,16 +199,17 @@ const NO_BOOT: [u64; 2] = [0, 0];
 impl PublicationAuth {
     /// The authentication of the publication `alias` on `endpoint` of
     /// `identity` and `lane_count` lanes: `channel` is its channel signing
-    /// key (domain 5 SETUP proof and the domain 1 sealer), `pairwise` the
-    /// key files of its one receiver: one or two file epochs of one key,
-    /// the highest the current one. The boot id table is allocated now.
+    /// key (domain 5 SETUP proof and the domain 1 sealer), `receivers` the
+    /// key files of each receiver it serves, one or two file epochs of one
+    /// key each, the highest the current one: one for a unicast
+    /// publication, one per destination of a manual multi-destination one
+    /// (karyos#649). Every receiver and the boot id table are allocated
+    /// now.
     ///
-    /// An authenticated publication is unicast with a single receiver:
-    /// [`crate::agents::data::Outbound::require_auth`] refuses fan-out,
-    /// dynamic and routed publications (ADR-0086 open point 6, ADR-0076
-    /// clause 4), and the publication has one domain 1 sealer, which a
-    /// second receiver's binding would replace. Per-destination sealers
-    /// come with karyos#649.
+    /// Each receiver binds through its own RSP_SETUP; its establishment
+    /// ([`Establishing::receiver_id`]) installs the domain 1 sealer of its
+    /// own destination only, so no receiver's binding replaces another's
+    /// ([`crate::agents::data::Outbound::install_sealer_to`]).
     ///
     /// # Errors
     ///
@@ -215,9 +220,9 @@ impl PublicationAuth {
         identity: Identity,
         lane_count: u8,
         channel: &KeyFile,
-        pairwise: &[&KeyFile],
+        receivers: &[&[&KeyFile]],
     ) -> Result<Self, KeyError> {
-        let pairwise = [pairwise];
+        let pairwise = receivers;
         let setup = Proof::new(
             ProofKind::Setup,
             alias,
@@ -456,6 +461,7 @@ impl PublicationAuth {
                 nonce,
             },
             bind,
+            receiver_id,
         };
         // A boot id already bound to another nonce would need a new
         // domain 1 key, which only a new binding derives: dropped, so a
@@ -635,7 +641,7 @@ mod tests {
 
     fn publication(files: &[&KeyFile]) -> PublicationAuth {
         let mut auth =
-            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &channel(), files).unwrap();
+            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &channel(), &[files]).unwrap();
         auth.set_clock(|| 1_795_000_000_000_000_000);
         auth
     }
@@ -996,7 +1002,7 @@ mod tests {
         let c1 = channel_epoch(1, '1');
         let p1 = pairwise(1, '2');
         let mut auth =
-            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &c1, &[&p1]).unwrap();
+            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &c1, &[&[&p1]]).unwrap();
         auth.set_clock(|| 1_000);
         let Ok(Opened::RspSetup(_, establishing)) =
             open(&mut auth, &challenge(&p1, [1, 1], [9, 9]))
@@ -1095,7 +1101,7 @@ mod tests {
             files: vec![channel_epoch(1, '1'), pairwise(1, '2')],
         };
         let mut auth =
-            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &c1, &[&p1]).unwrap();
+            PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &c1, &[&[&p1]]).unwrap();
         auth.set_clock(|| 1_000);
         let Ok(Opened::RspSetup(_, establishing)) =
             open(&mut auth, &challenge(&p1, [1, 1], [9, 9]))

@@ -7523,7 +7523,7 @@ fn sender_controls_of_an_authenticated_publication_go_sealed_in_domain_1() {
     path.require_auth().unwrap();
     sender.publications.push(path);
     let auth =
-        PublicationAuth::new(EndpointId(1), alias(), identity(), 1, &channel, &[&pair]).unwrap();
+        PublicationAuth::new(EndpointId(1), alias(), identity(), 1, &channel, &[&[&pair]]).unwrap();
     let party = Party::Sender {
         identity: identity(),
         lane_count: 1,
@@ -7608,7 +7608,7 @@ fn a_reload_without_the_channel_key_stops_an_authenticated_publication() {
         identity(),
         1,
         &parse("3-1.key", channel_text),
-        &[&parse("9-1.key", pair_text)],
+        &[&[&parse("9-1.key", pair_text)]],
     )
     .unwrap();
     let party = Party::Sender {
@@ -7735,7 +7735,7 @@ fn an_unsent_answer_is_recovered_by_the_receivers_retry() {
     sender.publications.push(path);
     sender.sessions.add(publication(EndpointId(1))).unwrap();
     sender.authenticate_publication(
-        PublicationAuth::new(EndpointId(1), alias(), identity(), 1, &channel, &[&ours]).unwrap(),
+        PublicationAuth::new(EndpointId(1), alias(), identity(), 1, &channel, &[&[&ours]]).unwrap(),
     );
     let challenge = |file: &crate::wire_keys::KeyFile, receiver_id: u64| {
         let proof = Proof::new(

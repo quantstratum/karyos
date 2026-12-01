@@ -958,7 +958,7 @@ fn inv_r6_a_verify_only_publication_never_binds_under_the_retiring_key() {
         SubscriptionAuth::new(b, alias(), &channel, &previous, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&previous]).unwrap(),
+        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&[&previous]]).unwrap(),
     );
     reload_and_apply(&mut rig, &mut wire, 0);
     keys_dir.put("9-2.key", P2_AHEAD);

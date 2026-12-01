@@ -146,7 +146,12 @@ pub(crate) struct PublicationEnc {
     /// the publication's life under its `key_epoch`; `None` once a VM
     /// generation change closed the publication (section 10).
     setup: Option<EncSealer>,
-    bound: Option<Bound>,
+    /// One binding per receiver it serves, at most one per `receiver_id`:
+    /// a unicast publication's one, or each destination's of a manual
+    /// multi-destination one (karyos#649), each with its own domain 4
+    /// keys and its own boot ids. Allocated for every receiver at
+    /// construction.
+    bound: Vec<Bound>,
     retired: RetiredBoots,
     /// The channel's rate counters and rejections by reason.
     pub(crate) channel: EncChannel,
@@ -178,6 +183,7 @@ impl PublicationEnc {
         clock: fn() -> u64,
     ) -> Result<Self, EncKeyError> {
         let keys = ChannelKeys::new(channel)?;
+        let pairwise_count = pairwise.len();
         let pairwise = PairwiseFiles::new(pairwise)?;
         let mut made = Self {
             endpoint,
@@ -187,7 +193,7 @@ impl PublicationEnc {
             keys,
             pairwise,
             setup: None,
-            bound: None,
+            bound: Vec::with_capacity(pairwise_count),
             retired: RetiredBoots::default(),
             channel: EncChannel::default(),
             clock,
@@ -287,7 +293,7 @@ impl PublicationEnc {
         if let Some(setup) = &mut self.setup {
             setup.apply_keys(keys);
         }
-        if let Some(bound) = self.bound.as_mut() {
+        for bound in &mut self.bound {
             bound.opener.apply_keys(keys);
         }
     }
@@ -356,7 +362,8 @@ impl PublicationEnc {
         // (H8-39): no second reading.
         let result = self
             .bound
-            .as_mut()
+            .iter_mut()
+            .find(|bound| pending.verified_by(&bound.opener))
             .ok_or(EncRejection::Party)
             .and_then(|bound| {
                 bound.opener.commit(pending)?;
@@ -378,8 +385,8 @@ impl PublicationEnc {
     pub(crate) fn answered(&mut self, establishing: &EncEstablishing) {
         if let Some(bound) = self
             .bound
-            .as_mut()
-            .filter(|bound| bound.receiver == establishing.receiver)
+            .iter_mut()
+            .find(|bound| bound.receiver == establishing.receiver)
             && establishing.position > bound.position
         {
             bound.position = establishing.position;
@@ -394,16 +401,24 @@ impl PublicationEnc {
     /// [`EncRejection::RetiredBoot`] when the retired table is full (the
     /// staging checked it); nothing changes.
     pub(crate) fn commit(&mut self, staged: Staged) -> Result<(), EncRejection> {
-        // A re-key of the same boot (H8-30) retires nothing.
-        if let Some(old) = self
+        // Each receiver's own binding (karyos#649): a re-key of the same
+        // boot (H8-30) retires nothing, a new boot of the receiver retires
+        // its old one.
+        let receiver_id = staged.0.receiver.receiver_id;
+        match self
             .bound
-            .as_ref()
-            .filter(|old| old.receiver != staged.0.receiver)
+            .iter_mut()
+            .find(|old| old.receiver.receiver_id == receiver_id)
         {
-            self.retired
-                .retire(&old.receiver, self.keys.current_epoch())?;
+            Some(old) => {
+                if old.receiver != staged.0.receiver {
+                    self.retired
+                        .retire(&old.receiver, self.keys.current_epoch())?;
+                }
+                *old = staged.0;
+            }
+            None => self.bound.push(staged.0),
         }
-        self.bound = Some(staged.0);
         Ok(())
     }
 
@@ -484,7 +499,13 @@ impl PublicationEnc {
         // publication (H8-42): lexicographic, key epoch first.
         let position = (opened.header.key_epoch, opened.header.seq);
         let mut superseded = [None; MAX_RECHALLENGES];
-        if let Some(bound) = &self.bound {
+        // The receiver's own binding, if any: each receiver binds apart
+        // (karyos#649).
+        if let Some(bound) = self
+            .bound
+            .iter()
+            .find(|bound| bound.receiver.receiver_id == receiver.receiver_id)
+        {
             let same = bound.receiver == receiver;
             // No earlier nonce of this boot binds or is answered again,
             // whatever the binding's state (H8-36): its domain 1 key may
@@ -581,9 +602,6 @@ impl PublicationEnc {
                     .find(|held| held.is_none())
                     .ok_or(EncRejection::RetiredBoot)?;
                 *free = Some(bound.nonce);
-            } else if bound.receiver.receiver_id != receiver.receiver_id {
-                // One receiver per publication (unicast).
-                return Err(EncRejection::Party);
             } else if !self.retired.has_room() {
                 return Err(EncRejection::RetiredBoot);
             }
@@ -633,7 +651,7 @@ impl PublicationEnc {
             return Err(EncRejection::RetiredBoot);
         }
         let alias = self.alias;
-        let Some(bound) = self.bound.as_mut().filter(|bound| bound.receiver == party) else {
+        let Some(bound) = self.bound.iter_mut().find(|bound| bound.receiver == party) else {
             // No slot is made for an unverified header identity.
             return Err(EncRejection::Party);
         };
@@ -761,7 +779,7 @@ impl PublicationEnc {
     /// stay, so that it sends nothing bare and opens nothing.
     fn close(&mut self) {
         self.setup = None;
-        self.bound = None;
+        self.bound.clear();
         self.bootstrap = None;
     }
 
@@ -769,7 +787,7 @@ impl PublicationEnc {
     /// has passed (H8-16): [`EncOpener::expire_previous`].
     fn expire_previous(&mut self) {
         let now = (self.clock)();
-        if let Some(bound) = self.bound.as_mut() {
+        for bound in &mut self.bound {
             bound.opener.expire_previous(now);
         }
     }
@@ -777,7 +795,7 @@ impl PublicationEnc {
     /// The bound receiver's domain 4 epoch pair (tests).
     #[cfg(test)]
     pub(crate) fn bound_epochs(&self) -> Option<(u32, u16)> {
-        self.bound.as_ref().map(|bound| bound.opener.epochs())
+        self.bound.first().map(|bound| bound.opener.epochs())
     }
 
     /// Whether the bound receiver's opener holds a previous epoch's key
@@ -785,14 +803,14 @@ impl PublicationEnc {
     #[cfg(test)]
     pub(crate) fn bound_has_previous(&self) -> bool {
         self.bound
-            .as_ref()
+            .first()
             .is_some_and(|bound| bound.opener.has_previous())
     }
 
     /// The bound receiver (tests).
     #[cfg(test)]
     pub(crate) fn bound_receiver(&self) -> Option<ReceiverIdentity> {
-        self.bound.as_ref().map(|bound| bound.receiver)
+        self.bound.first().map(|bound| bound.receiver)
     }
 }
 
@@ -1191,11 +1209,23 @@ impl<T: StreamTerms> SenderRole<T> {
                         .get(at)?
                         .data_sealer(&establishing)
                         .ok()?;
+                    // On a multi-destination publication, into the
+                    // answered destination's own slot, bound to this
+                    // receiver (karyos#649).
+                    let receiver_id = establishing.receiver.receiver_id;
                     let installable = self
                         .publications
-                        .iter()
+                        .iter_mut()
                         .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
-                        .is_some_and(|outbound| outbound.admits_enc_sealer(&sealer));
+                        .is_some_and(|outbound| match source {
+                            Some(source) => {
+                                outbound.admits_enc_sealer_to(source, receiver_id, &sealer)
+                            }
+                            None => {
+                                !outbound.seals_per_destination()
+                                    && outbound.admits_enc_sealer(&sealer)
+                            }
+                        });
                     if !installable {
                         self.count(|c| &mut c.establishment_refused);
                         return None;
@@ -1209,7 +1239,12 @@ impl<T: StreamTerms> SenderRole<T> {
                         .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
                     {
                         // Admitted above: it installs.
-                        let _ = outbound.install_enc_sealer(sealer);
+                        let _ = match source {
+                            Some(source) => {
+                                outbound.install_enc_sealer_to(source, receiver_id, sealer)
+                            }
+                            None => outbound.install_enc_sealer(sealer),
+                        };
                         outbound.set_key_fence(fence);
                     }
                 } else {
@@ -1342,9 +1377,9 @@ impl<T: StreamTerms> SenderRole<T> {
         })?;
         let session = self
             .publications
-            .iter()
+            .iter_mut()
             .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
-            .and_then(|outbound| outbound.enc_epochs());
+            .and_then(|outbound| outbound.enc_epochs_to(destination));
         let mut bytes = [0_u8; crate::wire_enc::MAX_SEALED];
         let publication = self.enc.publications.get_mut(index)?;
         let length = match control {
@@ -1381,7 +1416,7 @@ impl<T: StreamTerms> SenderRole<T> {
             .position(|outbound| outbound.serves(endpoint) && outbound.alias() == alias);
         let sealer = index
             .and_then(|index| self.publications.get_mut(index))
-            .and_then(|outbound| outbound.lend_enc_sealer());
+            .and_then(|outbound| outbound.lend_enc_sealer_to(destination));
         let (Some(index), Some(mut sealer)) = (index, sealer) else {
             self.count(|c| &mut c.seal_failures);
             return Some(Sent::NotSubmitted);
@@ -1395,7 +1430,7 @@ impl<T: StreamTerms> SenderRole<T> {
             Some(&mut *sealer),
         );
         if let Some(outbound) = self.publications.get_mut(index) {
-            outbound.return_enc_sealer(sealer);
+            outbound.return_enc_sealer_to(destination, sealer);
         }
         Some(sent)
     }

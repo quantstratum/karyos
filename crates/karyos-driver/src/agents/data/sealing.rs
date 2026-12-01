@@ -15,9 +15,12 @@
 //! network admission sizes the log at the channel MTU less the envelope
 //! and gives the sender the channel MTU back (section 5).
 //!
-//! Unicast single-path only: a multi-destination or routed publication
-//! refuses authentication (ADR-0086 open point 6; ADR-0076 clause 4 is
-//! karyos#649). Nothing enables an authenticated channel yet.
+//! A manual multi-destination publication is protected per destination
+//! (karyos#649; SPEC.md section 6, ADR-0114 section 5): each destination
+//! is a receiver with its own establishment, so each fan-out target holds
+//! its own sealer slot, and the publication's own slot only marks the
+//! class (pending, never sealing). A routed or dynamic publication still
+//! refuses protection.
 //!
 //! The `encrypted` class (ADR-0114, karyos#650) rides the same slot: an
 //! encrypted publication waits in [`SenderAuth::EncPending`] until its
@@ -164,7 +167,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// [`AuthUnsupported::NotUnicast`] for a multi-destination, dynamic or
     /// routed publication; nothing changes.
     pub fn require_auth(&mut self) -> Result<(), AuthUnsupported> {
-        if self.routed.is_some() || self.fanout.is_some() || self.registration.is_some() {
+        if self.routed.is_some() || self.registration.is_some() {
             return Err(AuthUnsupported::NotUnicast);
         }
         match self.auth {
@@ -184,6 +187,9 @@ impl<T: StreamTerms> Outbound<T> {
         }
         if let Some(repair) = self.repair.as_deref_mut() {
             repair.reserve_envelope(ENVELOPE_LEN);
+        }
+        if let Some(fanout) = self.fanout.as_deref_mut() {
+            fanout.set_protected(false);
         }
         self.auth = SenderAuth::Pending;
         Ok(())
@@ -279,6 +285,15 @@ impl<T: StreamTerms> Outbound<T> {
     /// under its key; only a new establishment, with new key derivation
     /// inputs, replaces it.
     pub(crate) fn follow_keys(&mut self, keys: &dyn crate::wire_auth::KeySet) {
+        // Each destination's own sealer follows the keys as the
+        // publication's would (karyos#649).
+        if let Some(fanout) = self.fanout.as_deref_mut() {
+            for (auth, epoch) in fanout.sealer_slots() {
+                if follow_one(auth, keys) {
+                    *epoch = epoch.wrapping_add(1);
+                }
+            }
+        }
         let live = self.auth.live();
         let mut rekeyed = false;
         match &mut self.auth {
@@ -357,7 +372,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// was staged or sent bare, or the publication is already of another
     /// class; nothing changes.
     pub fn require_enc(&mut self) -> Result<(), AuthUnsupported> {
-        if self.routed.is_some() || self.fanout.is_some() || self.registration.is_some() {
+        if self.routed.is_some() || self.registration.is_some() {
             return Err(AuthUnsupported::NotUnicast);
         }
         match self.auth {
@@ -372,6 +387,9 @@ impl<T: StreamTerms> Outbound<T> {
         }
         if let Some(repair) = self.repair.as_deref_mut() {
             repair.reserve_envelope(ENC_ENVELOPE_LEN);
+        }
+        if let Some(fanout) = self.fanout.as_deref_mut() {
+            fanout.set_protected(true);
         }
         self.auth = SenderAuth::EncPending;
         Ok(())
@@ -494,6 +512,289 @@ impl<T: StreamTerms> Outbound<T> {
     #[must_use]
     pub fn authenticated(&self) -> bool {
         !matches!(self.auth, SenderAuth::Off)
+    }
+}
+
+/// Applies `keys` to one sealer slot as [`Outbound::follow_keys`] does to
+/// the publication's; true when what it sealed became obsolete (a
+/// withdrawal or a re-key).
+fn follow_one(auth: &mut SenderAuth, keys: &dyn crate::wire_auth::KeySet) -> bool {
+    let live = auth.live();
+    let mut rekeyed = false;
+    match auth {
+        SenderAuth::Sealing(sealer) => {
+            let before = sealer.key_ref();
+            sealer.follow(keys);
+            rekeyed = sealer.key_ref() != before;
+        }
+        SenderAuth::Encrypting(sealer) => sealer.apply_keys(keys),
+        SenderAuth::Off | SenderAuth::Pending | SenderAuth::EncPending => {}
+    }
+    (live && !auth.live()) || rekeyed
+}
+
+/// Installs `sealer` in an authenticated slot under
+/// [`Outbound::install_sealer`]'s rules.
+fn install_into(auth: &mut SenderAuth, sealer: Sealer) -> Result<(), AuthUnsupported> {
+    match &*auth {
+        SenderAuth::Off => return Err(AuthUnsupported::NotAuthenticated),
+        SenderAuth::Sealing(current) if current.party() == sealer.party() => {
+            return Err(AuthUnsupported::SameEstablishment);
+        }
+        SenderAuth::Pending | SenderAuth::Sealing(_) => {}
+        SenderAuth::EncPending | SenderAuth::Encrypting(_) => {
+            return Err(AuthUnsupported::NotAuthenticated);
+        }
+    }
+    if sealer.domain() != karyos_protocol::protection::hmac_sha256::Domain::Data {
+        return Err(AuthUnsupported::SameEstablishment);
+    }
+    *auth = SenderAuth::Sealing(Box::new(sealer));
+    Ok(())
+}
+
+/// Whether an encrypted slot would take `sealer` under
+/// [`Outbound::install_enc_sealer`]'s rules.
+fn admits_enc(auth: &SenderAuth, sealer: &EncSealer) -> bool {
+    let state = match auth {
+        SenderAuth::EncPending => true,
+        SenderAuth::Encrypting(current) => current.context().salt != sealer.context().salt,
+        SenderAuth::Off | SenderAuth::Pending | SenderAuth::Sealing(_) => false,
+    };
+    state && sealer.domain() == EncDomain::Sender
+}
+
+impl<T: StreamTerms> Outbound<T> {
+    /// Binds a protected multi-destination publication's destinations to
+    /// their receivers, `(destination, receiver_id)` in configuration
+    /// order (karyos#649): only that receiver's establishment installs a
+    /// destination's sealer.
+    pub(crate) fn key_destinations(&mut self, receivers: &[(std::net::SocketAddr, u64)]) {
+        if let Some(fanout) = self.fanout.as_deref_mut() {
+            fanout.key_destinations(receivers);
+        }
+    }
+
+    /// Whether its sends go to several destinations, each with its own
+    /// sealer.
+    pub(crate) fn seals_per_destination(&self) -> bool {
+        self.fanout
+            .as_deref()
+            .is_some_and(|fanout| fanout.protected())
+    }
+
+    /// Installs `sealer`, the domain 1 sealer of `receiver_id`'s
+    /// establishment answered at `destination`: on a protected
+    /// multi-destination publication into that destination's own slot,
+    /// and only when the destination is bound to that receiver
+    /// (karyos#649); otherwise as [`Outbound::install_sealer`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Outbound::install_sealer`]; [`AuthUnsupported::NotUnicast`]
+    /// when no destination at `destination` is bound to `receiver_id`.
+    pub(crate) fn install_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+        receiver_id: u64,
+        sealer: Sealer,
+    ) -> Result<(), AuthUnsupported> {
+        if !self.seals_per_destination() {
+            return self.install_sealer(sealer);
+        }
+        let target = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.keyed_target(destination, receiver_id))
+            .ok_or(AuthUnsupported::NotUnicast)?;
+        install_into(&mut target.auth, sealer)?;
+        target.sealer_epoch = target.sealer_epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Whether [`Outbound::install_enc_sealer_to`] would install `sealer`,
+    /// changing nothing.
+    pub(crate) fn admits_enc_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+        receiver_id: u64,
+        sealer: &EncSealer,
+    ) -> bool {
+        if !self.seals_per_destination() {
+            return self.admits_enc_sealer(sealer);
+        }
+        self.fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.keyed_target(destination, receiver_id))
+            .is_some_and(|target| admits_enc(&target.auth, sealer))
+    }
+
+    /// [`Outbound::install_sealer_to`] for an encrypted publication's
+    /// domain 1 sealer.
+    ///
+    /// # Errors
+    ///
+    /// As [`Outbound::install_enc_sealer`]; [`AuthUnsupported::NotUnicast`]
+    /// when no destination at `destination` is bound to `receiver_id`.
+    pub(crate) fn install_enc_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+        receiver_id: u64,
+        sealer: EncSealer,
+    ) -> Result<(), AuthUnsupported> {
+        if !self.seals_per_destination() {
+            return self.install_enc_sealer(sealer);
+        }
+        let target = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.keyed_target(destination, receiver_id))
+            .ok_or(AuthUnsupported::NotUnicast)?;
+        if !admits_enc(&target.auth, &sealer) {
+            return Err(if matches!(target.auth, SenderAuth::Encrypting(_)) {
+                AuthUnsupported::SameEstablishment
+            } else {
+                AuthUnsupported::NotAuthenticated
+            });
+        }
+        target.auth = SenderAuth::Encrypting(Box::new(sealer));
+        target.sealer_epoch = target.sealer_epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// The key and party epochs of the encrypted sealer that seals toward
+    /// `destination`: that destination's own on a protected
+    /// multi-destination publication.
+    pub(crate) fn enc_epochs_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+    ) -> Option<(u32, u16)> {
+        if !self.seals_per_destination() {
+            return self.enc_epochs();
+        }
+        match &self.fanout.as_deref_mut()?.target_to(destination)?.auth {
+            SenderAuth::Encrypting(sealer) => {
+                Some((sealer.context().key_epoch, sealer.context().party_epoch))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lends the authenticated sealer that seals toward `destination`, as
+    /// [`Outbound::lend_sealer`]: that destination's own on a protected
+    /// multi-destination publication.
+    pub(crate) fn lend_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+    ) -> Option<Box<Sealer>> {
+        if !self.seals_per_destination() {
+            return self.lend_sealer();
+        }
+        if !self.fence_admits() {
+            return None;
+        }
+        let target = self.fanout.as_deref_mut()?.target_to(destination)?;
+        match core::mem::replace(&mut target.auth, SenderAuth::Pending) {
+            SenderAuth::Sealing(sealer) => Some(sealer),
+            other => {
+                target.auth = other;
+                None
+            }
+        }
+    }
+
+    /// Gives back the sealer [`Outbound::lend_sealer_to`] lent.
+    pub(crate) fn return_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+        sealer: Box<Sealer>,
+    ) {
+        if !self.seals_per_destination() {
+            return self.return_sealer(sealer);
+        }
+        if let Some(target) = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.target_to(destination))
+            && matches!(target.auth, SenderAuth::Pending)
+        {
+            target.auth = SenderAuth::Sealing(sealer);
+        }
+    }
+
+    /// Lends the encrypted sealer that seals toward `destination`, as
+    /// [`Outbound::lend_enc_sealer`].
+    pub(crate) fn lend_enc_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+    ) -> Option<Box<EncSealer>> {
+        if !self.seals_per_destination() {
+            return self.lend_enc_sealer();
+        }
+        if !self.fence_admits() {
+            return None;
+        }
+        let target = self.fanout.as_deref_mut()?.target_to(destination)?;
+        match core::mem::replace(&mut target.auth, SenderAuth::EncPending) {
+            SenderAuth::Encrypting(sealer) => Some(sealer),
+            other => {
+                target.auth = other;
+                None
+            }
+        }
+    }
+
+    /// Gives back the sealer [`Outbound::lend_enc_sealer_to`] lent.
+    pub(crate) fn return_enc_sealer_to(
+        &mut self,
+        destination: std::net::SocketAddr,
+        sealer: Box<EncSealer>,
+    ) {
+        if !self.seals_per_destination() {
+            return self.return_enc_sealer(sealer);
+        }
+        if let Some(target) = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.target_to(destination))
+            && matches!(target.auth, SenderAuth::EncPending)
+        {
+            target.auth = SenderAuth::Encrypting(sealer);
+        }
+    }
+
+    /// Runs `send` with target `at`'s sealer as the publication's own, so
+    /// the unicast send paths (heartbeats, EOS) seal toward that
+    /// destination under its key (karyos#649); as `send` alone on a
+    /// trusted publication.
+    pub(super) fn with_target_auth<R>(
+        &mut self,
+        at: usize,
+        send: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let slot = self
+            .fanout
+            .as_deref_mut()
+            .filter(|fanout| fanout.protected())
+            .and_then(|fanout| fanout.sealer_slots().nth(at))
+            .map(|(auth, epoch)| (core::mem::take(auth), *epoch));
+        let Some((auth, epoch)) = slot else {
+            return send(self);
+        };
+        let own = core::mem::replace(&mut self.auth, auth);
+        let own_epoch = core::mem::replace(&mut self.sealer_epoch, epoch);
+        let result = send(self);
+        let auth = core::mem::replace(&mut self.auth, own);
+        let epoch = core::mem::replace(&mut self.sealer_epoch, own_epoch);
+        if let Some((slot, slot_epoch)) = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.sealer_slots().nth(at))
+        {
+            *slot = auth;
+            *slot_epoch = epoch;
+        }
+        result
     }
 }
 

@@ -7541,7 +7541,7 @@ fn authenticated_rig() -> (Rig, EndpointId, crate::wire_keys::KeyFile) {
         SubscriptionAuth::new(b, alias(), &channel, &pairwise, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&pairwise]).unwrap(),
+        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&[&pairwise]]).unwrap(),
     );
     (rig, b, channel)
 }
@@ -8225,7 +8225,7 @@ fn guarded_abort_rig_with(
         SubscriptionAuth::new(b, alias(), &channel, &pairwise, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&pairwise]).unwrap(),
+        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&[&pairwise]]).unwrap(),
     );
     let signer = Ed25519Signer::from_seed(&[9; 32]);
     if trusted {
@@ -9971,7 +9971,7 @@ fn an_admission_pending_publication_does_not_establish() {
         SubscriptionAuth::new(b, alias(), &channel, &pairwise, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&pairwise]).unwrap(),
+        PublicationAuth::new(a, alias(), identity(), 2, &channel, &[&[&pairwise]]).unwrap(),
     );
     for _ in 0..300 {
         rig.round(true);
@@ -10525,7 +10525,7 @@ fn an_exhausted_abort_table_still_makes_the_close_terminal() {
     let (channel, pairwise) = auth_keys(77);
     rig.agents.receiver.role.authenticate_published(a2, alias());
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a2, alias(), other, 2, &channel, &[&pairwise]).unwrap(),
+        PublicationAuth::new(a2, alias(), other, 2, &channel, &[&[&pairwise]]).unwrap(),
     );
     rig.agents.sender.role.set_abort_authority(
         a2,
@@ -11138,7 +11138,7 @@ fn abort_record_rig(state: &MemDir, incarnation: u64) -> (Rig, EndpointId) {
         SubscriptionAuth::new(b, alias(), &channel, &pairwise, 77).unwrap(),
     );
     rig.agents.sender.role.authenticate_publication(
-        PublicationAuth::new(a, alias(), id, 2, &channel, &[&pairwise]).unwrap(),
+        PublicationAuth::new(a, alias(), id, 2, &channel, &[&[&pairwise]]).unwrap(),
     );
     rig.agents.receiver.role.trust_authorities(
         vec![Authority::of(
