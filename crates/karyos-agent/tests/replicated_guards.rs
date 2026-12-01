@@ -27,11 +27,19 @@ use karyos_agent::replicated_guards::{
     ManagedCommand, ManagedPort, Outcome, PortError, Proposer, ReplicatedGuards,
     check_operator_close,
 };
+use karyos_client::OfferOutcome;
 use karyos_client::ipc::{RemoteClient, attach};
 use karyos_cluster::guards::{GuardBounds, GuardEntry, GuardTable, Profile};
-use karyos_driver::{DriverConfig, EmbeddedDriver, GuardHandle, IpcConfig, SystemClock};
+use karyos_cluster::ingress::{Candidate, Ingress, IngressConfig, Publication, Route, Verdict};
+use karyos_driver::{
+    DriverConfig, EmbeddedDriver, GuardHandle, IpcConfig, StreamConfig, StreamHandle, SystemClock,
+};
 use karyos_protocol::cnc::{ManagedId, ManagedOutcome, ManagedRequest, ManagedView};
+use karyos_sys::frame::Lane;
 use karyos_sys::host_clock::host_monotonic_ns;
+use karyos_sys::log_buffer::{LogBufferConfig, PublicationMode};
+use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+use karyos_sys::term::TermId;
 use karyos_sys::term_bytes::SharedTerms;
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -509,4 +517,166 @@ fn an_agent_with_a_smaller_cutoff_slack_sends_no_command() {
         "{refused:?}"
     );
     assert!(view(&mut driver, handle).latched);
+}
+
+/// A member's ingress stream: an exclusive stream guarded by `guard`,
+/// the guarded publication a gateway reaches the leader over (SPEC.md
+/// §20.1, one per gateway instance, member and destination).
+fn ingress_stream(driver: &mut IpcDriver, stream_id: i32, guard: GuardHandle) -> StreamHandle {
+    let handle = driver
+        .add_stream(StreamConfig {
+            buffer: LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 6,
+                max_subscribers: 4,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 1,
+                stream_id,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            },
+            allow_unconnected: true,
+            on_required_loss: karyos_sys::log_buffer::LossPolicy::Hold,
+            conflation: None,
+        })
+        .unwrap();
+    driver.guard_stream(handle, guard, 4, None).unwrap();
+    handle
+}
+
+/// R-CORE-6a (karyos#743): a guard close the Cluster decides on a
+/// member's ingress publication cuts that member's traffic end to end.
+/// Two members each reach the leader over their own guarded publication,
+/// with two ingress sessions on the first; the Cluster's close of the
+/// first member's replicated guard reaches its driver through the agent's
+/// delivery loop, which gates that publication, the one both its
+/// sessions share, and keeps it gated, while the other member's traffic still flows.
+#[test]
+fn a_replicated_close_on_the_ingress_publication_cuts_the_members_traffic() {
+    let _serial = serial();
+    let dir = dir("ingress");
+    let mut driver = driver(&dir);
+    let handle = driver.add_managed_guard("member-a").unwrap();
+    let g = handle.id();
+    let a = ingress_stream(&mut driver, 2, handle);
+    // The other member's publication, under its own (local) guard.
+    let other = driver.add_guard("member-b").unwrap();
+    let b = ingress_stream(&mut driver, 3, other);
+    driver.reopen_guard(other, 1, 1).unwrap();
+
+    // The ingress sessions: two on member A's publication, one on B's.
+    let config = IngressConfig {
+        sessions: 4,
+        lanes: 2,
+    };
+    let mut ingress = Ingress::new(config, |_: &Candidate<'_>| Verdict::Admit).unwrap();
+    let pa = Publication(2);
+    let pb = Publication(3);
+    for (route, client) in [
+        (
+            Route {
+                publication: pa,
+                session: 1,
+            },
+            11,
+        ),
+        (
+            Route {
+                publication: pa,
+                session: 2,
+            },
+            12,
+        ),
+        (
+            Route {
+                publication: pb,
+                session: 1,
+            },
+            21,
+        ),
+    ] {
+        ingress.open(route, client, 2).unwrap();
+    }
+    assert_eq!(ingress.sessions(pa).count(), 2);
+
+    // The Cluster recovers the guard and reopens it: member A may send.
+    let mut cluster = Cluster::new(g);
+    let port = connect(&mut driver, &dir);
+    let mut d = delivery(port, &cluster, g, 5);
+    d.attach().unwrap();
+    let defined = cluster.fence(g);
+    run(&mut driver, &mut cluster, &mut d, handle, |c, _| {
+        c.fence(g) > defined
+    });
+    let fence = cluster.fence(g);
+    cluster.apply(
+        &mut d,
+        GuardEntry::Reopen {
+            guard: g,
+            fence,
+            operation: 1001,
+            requester: 1,
+            reason: 2,
+        },
+    );
+    run(&mut driver, &mut cluster, &mut d, handle, |_, v| {
+        v.word.is_multiple_of(2)
+    });
+    let mut member_a = driver.publication(a).unwrap();
+    let mut member_b = driver.publication(b).unwrap();
+    for publication in [&mut member_a, &mut member_b] {
+        assert!(matches!(
+            publication.offer(b"order").unwrap(),
+            OfferOutcome::Accepted { .. }
+        ));
+    }
+
+    // The Cluster closes member A's guard: the close reaches the driver
+    // through the agent and gates A's publication, every session on it.
+    let close = GuardEntry::Close {
+        guard: g,
+        operation: 2001,
+        requester: 1,
+        reason: 3,
+    };
+    check_operator_close(&close).unwrap();
+    cluster.apply(&mut d, close);
+    run(&mut driver, &mut cluster, &mut d, handle, |_, v| {
+        !v.word.is_multiple_of(2)
+    });
+    assert!(!driver.guard_state(handle).unwrap().open);
+    // Both of A's sessions send over this one publication, so gating it
+    // cuts both.
+    assert_eq!(ingress.sessions(pa).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
+    // The gate holds: further delivery rounds bring no stale reopen.
+    for _ in 0..50 {
+        let _ = driver.do_work().unwrap();
+        let _ = d.step(host_monotonic_ns());
+        cluster.serve(&mut d);
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    assert!(!driver.guard_state(handle).unwrap().open);
+    assert!(!view(&mut driver, handle).word.is_multiple_of(2));
+    assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
+    // Member B's traffic still flows, and its session still routes.
+    assert!(matches!(
+        member_b.offer(b"order").unwrap(),
+        OfferOutcome::Accepted { .. }
+    ));
+    assert!(
+        ingress
+            .route_response(
+                21,
+                Route {
+                    publication: pb,
+                    session: 1
+                }
+            )
+            .is_ok()
+    );
 }
