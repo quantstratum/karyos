@@ -1946,11 +1946,11 @@ pub enum Response {
         version: u64,
     },
     /// The driver's managed guard configuration, answering `ManagedAttach`
-    /// (karyos#683): its handoff bound \`σ\`, host nanoseconds.
+    /// (karyos#683): its handoff bound `σ`, host nanoseconds.
     ManagedConfig {
         /// The request.
         request: RequestId,
-        /// \`σ\`.
+        /// `σ`.
         handoff_bound: u64,
     },
     /// A managed guard after a `ManagedGuard` (karyos#683): the request's
