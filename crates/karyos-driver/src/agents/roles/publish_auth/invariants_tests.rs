@@ -62,8 +62,15 @@ fn authority(epoch: u32, fill: char) -> KeyFile {
 /// 1, as admission binds it (`net/wire.rs` `publication_binding`).
 fn pinned() -> PublicationAuth {
     let pairwise = pairwise();
-    let mut auth =
-        PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &channel(), &[&pairwise]).unwrap();
+    let mut auth = PublicationAuth::new(
+        EndpointId(1),
+        ALIAS,
+        IDENTITY,
+        1,
+        &channel(),
+        &[&[&pairwise]],
+    )
+    .unwrap();
     auth.set_clock(|| 1_795_000_000_000_000_000);
     let file = authority(1, '9');
     let crate::wire_keys::Material::Secret(seed) = &file.material else {

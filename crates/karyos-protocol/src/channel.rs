@@ -254,6 +254,88 @@ pub enum Security {
     Encrypted(EncryptedChannel),
 }
 
+/// One receiver an authenticated or encrypted channel serves: its
+/// pairwise key (`purpose=pairwise`) and that key's `receiver_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelReceiver {
+    /// Its pairwise key: the trailer of every domain 4 and 6 datagram.
+    pub pairwise_key_id: u32,
+    /// Its `receiver_id`, nonzero.
+    pub receiver_id: u64,
+}
+
+/// The receivers an authenticated or encrypted channel serves, in the
+/// order of its destinations: one for a unicast `endpoint`, one per
+/// destination of a manual multi-destination channel (karyos#649), whose
+/// `pairwise-key` and `receiver-id` are `;`-separated lists aligned with
+/// `destinations`. At most [`MAX_URI_DESTINATIONS`]; no pairwise key and
+/// no receiver repeats.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ChannelReceivers {
+    len: u8,
+    entries: [ChannelReceiver; MAX_URI_DESTINATIONS],
+}
+
+impl ChannelReceivers {
+    /// The single receiver of a unicast channel.
+    #[must_use]
+    pub const fn one(pairwise_key_id: u32, receiver_id: u64) -> Self {
+        let mut entries = [ChannelReceiver {
+            pairwise_key_id: 0,
+            receiver_id: 0,
+        }; MAX_URI_DESTINATIONS];
+        entries[0] = ChannelReceiver {
+            pairwise_key_id,
+            receiver_id,
+        };
+        Self { len: 1, entries }
+    }
+
+    /// The receivers of `list`, in order: `None` when it is empty, longer
+    /// than [`MAX_URI_DESTINATIONS`], or repeats a pairwise key or a
+    /// receiver.
+    #[must_use]
+    pub fn from_slice(list: &[ChannelReceiver]) -> Option<Self> {
+        if list.is_empty() || list.len() > MAX_URI_DESTINATIONS {
+            return None;
+        }
+        let repeated = list.iter().enumerate().any(|(at, one)| {
+            list.iter().skip(at.saturating_add(1)).any(|other| {
+                other.pairwise_key_id == one.pairwise_key_id || other.receiver_id == one.receiver_id
+            })
+        });
+        if repeated {
+            return None;
+        }
+        let mut entries = [ChannelReceiver::default(); MAX_URI_DESTINATIONS];
+        entries.get_mut(..list.len())?.copy_from_slice(list);
+        Some(Self {
+            len: u8::try_from(list.len()).ok()?,
+            entries,
+        })
+    }
+
+    /// The receivers, in destination order.
+    #[must_use]
+    pub fn as_slice(&self) -> &[ChannelReceiver] {
+        self.entries
+            .get(..usize::from(self.len))
+            .unwrap_or_default()
+    }
+
+    /// The first receiver: the only one of a unicast channel.
+    #[must_use]
+    pub fn first(&self) -> ChannelReceiver {
+        self.as_slice().first().copied().unwrap_or_default()
+    }
+}
+
+impl core::fmt::Debug for ChannelReceivers {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
 /// What an encrypted channel binds at publication and subscription
 /// admission (ADR-0114 section 4a): the key ids each side must find valid
 /// in its driver's key store, both `profile_id` 16, and the one unicast
@@ -267,9 +349,12 @@ pub struct EncryptedChannel {
     /// The receiver's pairwise key (`purpose=pairwise`, `profile_id` 16):
     /// the trailer of every domain 4 and 6 datagram (`pairwise-key`).
     pub pairwise_key_id: u32,
-    /// The single unicast receiver: the pairwise key's `receiver_id`
-    /// (`receiver-id`), nonzero.
+    /// The first receiver: the pairwise key's `receiver_id`
+    /// (`receiver-id`), nonzero; the only one on a unicast channel.
     pub receiver_id: u64,
+    /// Every receiver, in destination order ([`ChannelReceivers`]); the
+    /// first is `pairwise_key_id` and `receiver_id`.
+    pub receivers: ChannelReceivers,
     /// The channel's operator-assigned identity (`channel-id`), nonzero:
     /// admission uses a channel file only when its `channel_id` is this one
     /// (wire-key-files.md section 2.2).
@@ -299,9 +384,13 @@ pub struct AuthenticatedChannel {
     /// The receiver's pairwise key (`purpose=pairwise`): RSP_SETUP and the
     /// receiver's controls.
     pub pairwise_key_id: u32,
-    /// The single unicast receiver: the pairwise key's `receiver_id` and the
-    /// subscription's receiver identity.
+    /// The first receiver: the pairwise key's `receiver_id` and the
+    /// subscription's receiver identity; the only one on a unicast
+    /// channel.
     pub receiver_id: u64,
+    /// Every receiver, in destination order ([`ChannelReceivers`]); the
+    /// first is `pairwise_key_id` and `receiver_id`.
+    pub receivers: ChannelReceivers,
     /// The abort and guard authority of the publication (ADR-0118 (a): only
     /// the authority that guards a publication may abort it); `None` when
     /// nothing may abort it remotely.
@@ -961,6 +1050,66 @@ fn parse_udp<'a>(get: &impl Fn(Key) -> Option<&'a str>) -> Result<UdpConfig, Cha
     })
 }
 
+/// Whether `destination` and `paths` are a form the protected classes
+/// serve: one unicast `endpoint`, or a manual multi-destination list
+/// (karyos#649), never `paths`.
+fn protected_form(destination: &Destination, paths: &[Interface]) -> bool {
+    paths.is_empty()
+        && matches!(
+            destination,
+            Destination::Unicast(_)
+                | Destination::MultiDestination {
+                    mode: ControlMode::Manual,
+                    ..
+                }
+        )
+}
+
+/// The receivers of a protected channel: `pairwise-key` and `receiver-id`
+/// once each for a unicast `endpoint`; on a manual multi-destination
+/// channel, `;`-separated lists of one entry per destination, in its
+/// order (karyos#649). Each id nonzero; no pairwise key and no receiver
+/// repeats.
+fn parse_receivers<'a>(
+    get: &impl Fn(Key) -> Option<&'a str>,
+    destination: &Destination,
+    class: &'static str,
+) -> Result<ChannelReceivers, ChannelError> {
+    const NARROW: &str = "an integer from 1 to 4294967295";
+    const WIDE: &str = "an integer from 1 to 18446744073709551615";
+    let keys = get(Key::PairwiseKeyId).ok_or(invalid(Key::PairwiseKeyId, class))?;
+    let ids = get(Key::ReceiverId).ok_or(invalid(Key::ReceiverId, class))?;
+    let count = match destination {
+        Destination::MultiDestination { destinations, .. } => destinations.len(),
+        _ => 1,
+    };
+    let keys: Vec<&str> = keys.split(';').collect();
+    let ids: Vec<&str> = ids.split(';').collect();
+    if keys.len() != count {
+        return Err(invalid(Key::PairwiseKeyId, "one per destination"));
+    }
+    if ids.len() != count {
+        return Err(invalid(Key::ReceiverId, "one per destination"));
+    }
+    let mut list = Vec::with_capacity(count);
+    for (key, id) in keys.into_iter().zip(ids) {
+        let pairwise_key_id = decimal::<u32>(key)
+            .filter(|&key| key != 0)
+            .ok_or(invalid(Key::PairwiseKeyId, NARROW))?;
+        let receiver_id = decimal::<u64>(id)
+            .filter(|&id| id != 0)
+            .ok_or(invalid(Key::ReceiverId, WIDE))?;
+        list.push(ChannelReceiver {
+            pairwise_key_id,
+            receiver_id,
+        });
+    }
+    ChannelReceivers::from_slice(&list).ok_or(invalid(
+        Key::PairwiseKeyId,
+        "a pairwise key or receiver repeats",
+    ))
+}
+
 /// An `encrypted` channel (ADR-0114 sections 4a, 6 and 11): `mtu` at most
 /// [`MAX_ENCRYPTED_MTU`], refused first whatever else holds; one unicast
 /// `endpoint` (no `group`, `destinations`, `control` or `paths`: v1 binds
@@ -979,12 +1128,13 @@ fn parse_encrypted<'a>(
     {
         return Err(invalid(Key::Mtu, "above 1408 on an `encrypted` channel"));
     }
-    if !matches!(destination, Destination::Unicast(_)) || !paths.is_empty() {
+    if !protected_form(destination, paths) {
         return Err(invalid(
             Key::Security,
-            "`encrypted` on a channel other than one unicast `endpoint`",
+            "`encrypted` on a channel other than one unicast `endpoint` or manual `destinations`",
         ));
     }
+    let receivers = parse_receivers(get, destination, "required on an `encrypted` channel")?;
     let id = |key: Key, what: &'static str| -> Result<u64, ChannelError> {
         let value = get(key).ok_or(invalid(key, "required on an `encrypted` channel"))?;
         decimal::<u64>(value)
@@ -999,11 +1149,9 @@ fn parse_encrypted<'a>(
             Key::ChannelKeyId,
             id(Key::ChannelKeyId, "an integer from 1 to 4294967295")?,
         )?,
-        pairwise_key_id: narrow(
-            Key::PairwiseKeyId,
-            id(Key::PairwiseKeyId, "an integer from 1 to 4294967295")?,
-        )?,
-        receiver_id: id(Key::ReceiverId, "an integer from 1 to 18446744073709551615")?,
+        pairwise_key_id: receivers.first().pairwise_key_id,
+        receiver_id: receivers.first().receiver_id,
+        receivers,
         channel_id: id(Key::ChannelId, "an integer from 1 to 18446744073709551615")?,
         publisher_id: id(
             Key::PublisherId,
@@ -1032,12 +1180,13 @@ fn parse_authenticated<'a>(
     destination: &Destination,
     paths: &[Interface],
 ) -> Result<AuthenticatedChannel, ChannelError> {
-    if !matches!(destination, Destination::Unicast(_)) || !paths.is_empty() {
+    if !protected_form(destination, paths) {
         return Err(invalid(
             Key::Security,
-            "`authenticated` on a channel other than one unicast `endpoint`",
+            "`authenticated` on a channel other than one unicast `endpoint` or manual `destinations`",
         ));
     }
+    let receivers = parse_receivers(get, destination, "required on an `authenticated` channel")?;
     let id = |key: Key, what: &'static str| -> Result<u64, ChannelError> {
         let value = get(key).ok_or(invalid(key, "required on an `authenticated` channel"))?;
         decimal::<u64>(value)
@@ -1094,8 +1243,9 @@ fn parse_authenticated<'a>(
         channel_key_id: narrow(Key::ChannelKeyId)?,
         channel_id: id(Key::ChannelId, WIDE)?,
         publisher_id: id(Key::PublisherId, WIDE)?,
-        pairwise_key_id: narrow(Key::PairwiseKeyId)?,
-        receiver_id: id(Key::ReceiverId, WIDE)?,
+        pairwise_key_id: receivers.first().pairwise_key_id,
+        receiver_id: receivers.first().receiver_id,
+        receivers,
         authority,
     })
 }

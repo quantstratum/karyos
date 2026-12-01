@@ -51,6 +51,7 @@ fn enc(channel_key_id: u32, pairwise_key_id: u32) -> Security {
         channel_key_id,
         pairwise_key_id,
         receiver_id: RECEIVER,
+        receivers: karyos_protocol::channel::ChannelReceivers::one(pairwise_key_id, RECEIVER),
         channel_id: CHANNEL_ID,
         publisher_id: PUBLISHER_ID,
     })

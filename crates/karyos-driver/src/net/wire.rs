@@ -154,7 +154,23 @@ pub(crate) fn unsupported(
             mode: ControlMode::Dynamic,
             ..
         } => return Some(Op::Dynamic),
-        Destination::MultiDestination { .. } => return Some(Op::MultiDestination),
+        // A manual list is protected per destination (karyos#649): one
+        // receiver per destination, and no guard authority (an abort names
+        // one bound receiver).
+        Destination::MultiDestination { destinations, .. } => {
+            use karyos_protocol::channel::Security;
+            let keyed = match &channel.security {
+                Security::Authenticated(auth) => {
+                    auth.authority.is_none()
+                        && auth.receivers.as_slice().len() == destinations.len()
+                }
+                Security::Encrypted(enc) => enc.receivers.as_slice().len() == destinations.len(),
+                _ => false,
+            };
+            if !keyed {
+                return Some(Op::MultiDestination);
+            }
+        }
         Destination::PairedPaths { .. } => return Some(Op::PairedPaths),
         _ => {}
     }
@@ -168,6 +184,23 @@ pub(crate) fn unsupported(
         return Some(Op::Etf);
     }
     extra
+}
+
+/// The receivers a protected channel serves, in destination order: a
+/// unicast channel's one, named by its `pairwise_key_id` and
+/// `receiver_id`, or each destination's of a manual list (karyos#649).
+pub(crate) fn receivers_of(
+    receivers: &karyos_protocol::channel::ChannelReceivers,
+    pairwise_key_id: u32,
+    receiver_id: u64,
+) -> Vec<karyos_protocol::channel::ChannelReceiver> {
+    match receivers.as_slice() {
+        list @ [_, _, ..] => list.to_vec(),
+        _ => vec![karyos_protocol::channel::ChannelReceiver {
+            pairwise_key_id,
+            receiver_id,
+        }],
+    }
 }
 
 fn refused(reason: AuthRefusal) -> DriverError {
@@ -482,8 +515,9 @@ impl crate::remote_guard::MarkStore for SharedMarks {
 pub(crate) struct PublicationKeys {
     /// The channel signing key.
     pub(crate) channel: KeyFile,
-    /// The receiver's pairwise files, one or two epochs.
-    pub(crate) pairwise: Vec<KeyFile>,
+    /// Each receiver's pairwise files, one or two epochs each, in
+    /// destination order (karyos#649).
+    pub(crate) pairwise: Vec<Vec<KeyFile>>,
     /// The abort authority's signing key, with its `authority_id`.
     pub(crate) abort: Option<(KeyFile, u64)>,
     /// The remote guard it follows, through the authority's public key.
@@ -869,22 +903,32 @@ impl WireKeys {
         {
             return Err(refused(AuthRefusal::ChannelScope));
         }
-        let pair_scope = pairwise_scope(channel);
-        let files: Vec<&KeyFile> = view
-            .verifying(channel.pairwise_key_id)
-            .into_iter()
-            .flatten()
-            .filter(|file| file.purpose == Purpose::Pairwise)
-            .collect();
-        if files.is_empty() {
-            return Err(refused(AuthRefusal::PairwiseKey));
+        // Each receiver's pairwise key, of its own scope (karyos#649: one
+        // per destination of a manual list).
+        let receivers = receivers_of(
+            &channel.receivers,
+            channel.pairwise_key_id,
+            channel.receiver_id,
+        );
+        let mut pairwise = Vec::with_capacity(receivers.len());
+        for receiver in &receivers {
+            let pair_scope = receiver_scope(channel, receiver.receiver_id);
+            let files: Vec<&KeyFile> = view
+                .verifying(receiver.pairwise_key_id)
+                .into_iter()
+                .flatten()
+                .filter(|file| file.purpose == Purpose::Pairwise)
+                .collect();
+            if files.is_empty() {
+                return Err(refused(AuthRefusal::PairwiseKey));
+            }
+            if files.iter().any(|file| file.scope != pair_scope)
+                || self.bound_elsewhere(receiver.pairwise_key_id, &pair_scope)
+            {
+                return Err(refused(AuthRefusal::PairwiseScope));
+            }
+            pairwise.push(files.into_iter().map(duplicate).collect::<Vec<KeyFile>>());
         }
-        if files.iter().any(|file| file.scope != pair_scope)
-            || self.bound_elsewhere(channel.pairwise_key_id, &pair_scope)
-        {
-            return Err(refused(AuthRefusal::PairwiseScope));
-        }
-        let pairwise: Vec<KeyFile> = files.into_iter().map(duplicate).collect();
         // The authority that guards it (ADR-0118 (a)): this driver itself,
         // signing its aborts, or a remote one whose guard it follows
         // through the authority's public key, its marks durable.
@@ -943,15 +987,29 @@ impl WireKeys {
             channel.channel_key_id,
             channel_scope(channel, publication.alias.stream_id),
         );
-        self.bind_scope(channel.pairwise_key_id, pairwise_scope(channel));
-        let pairwise: Vec<&KeyFile> = keys.pairwise.iter().collect();
+        for receiver in receivers_of(
+            &channel.receivers,
+            channel.pairwise_key_id,
+            channel.receiver_id,
+        ) {
+            self.bind_scope(
+                receiver.pairwise_key_id,
+                receiver_scope(channel, receiver.receiver_id),
+            );
+        }
+        let files: Vec<Vec<&KeyFile>> = keys
+            .pairwise
+            .iter()
+            .map(|files| files.iter().collect())
+            .collect();
+        let receivers: Vec<&[&KeyFile]> = files.iter().map(Vec::as_slice).collect();
         let auth = PublicationAuth::new(
             publication.endpoint,
             publication.alias,
             publication.identity,
             publication.lane_count,
             &keys.channel,
-            &pairwise,
+            &receivers,
         )
         .map_err(|_| refused(AuthRefusal::ChannelKey))?;
         let abort = match keys.abort {
@@ -1032,55 +1090,66 @@ impl WireKeys {
         if self.store.is_disabled() {
             return Err(refused(AuthRefusal::KeyStoreDisabled));
         }
-        let select = |key_id: u32, purpose: Purpose, missing: AuthRefusal, limit: usize| {
-            let named: Vec<&KeyFile> = view
-                .verifying(key_id)
-                .into_iter()
-                .flatten()
-                .filter(|file| {
-                    file.purpose == purpose
-                        && match file.scope {
-                            Scope::Channel {
-                                channel_id,
-                                stream_id: stream,
-                            } => {
-                                channel_id == channel.channel_id
-                                    && stream_id.is_none_or(|wanted| wanted == stream)
+        let select =
+            |key_id: u32, receiver: u64, purpose: Purpose, missing: AuthRefusal, limit: usize| {
+                let named: Vec<&KeyFile> = view
+                    .verifying(key_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|file| {
+                        file.purpose == purpose
+                            && match file.scope {
+                                Scope::Channel {
+                                    channel_id,
+                                    stream_id: stream,
+                                } => {
+                                    channel_id == channel.channel_id
+                                        && stream_id.is_none_or(|wanted| wanted == stream)
+                                }
+                                Scope::Pairwise {
+                                    receiver_id,
+                                    publisher_id,
+                                } => {
+                                    receiver_id == receiver && publisher_id == channel.publisher_id
+                                }
+                                Scope::Authority { .. } => false,
                             }
-                            Scope::Pairwise {
-                                receiver_id,
-                                publisher_id,
-                            } => {
-                                receiver_id == channel.receiver_id
-                                    && publisher_id == channel.publisher_id
-                            }
-                            Scope::Authority { .. } => false,
-                        }
-                })
-                .collect();
-            if named.is_empty() {
-                return Err(refused(missing));
-            }
-            if named
-                .iter()
-                .any(|file| file.serves(Class::Encrypted, purpose).is_err())
-            {
-                return Err(refused(AuthRefusal::KeyClass));
-            }
-            Ok(named.into_iter().take(limit).map(duplicate).collect())
-        };
+                    })
+                    .collect();
+                if named.is_empty() {
+                    return Err(refused(missing));
+                }
+                if named
+                    .iter()
+                    .any(|file| file.serves(Class::Encrypted, purpose).is_err())
+                {
+                    return Err(refused(AuthRefusal::KeyClass));
+                }
+                Ok(named.into_iter().take(limit).map(duplicate).collect())
+            };
         let channel_files: Vec<KeyFile> = select(
             channel.channel_key_id,
+            0,
             Purpose::Channel,
             AuthRefusal::ChannelKey,
             CHANNEL_FILES,
         )?;
-        let pairwise = select(
+        // Each receiver's files, in destination order (karyos#649): one
+        // receiver on a unicast channel.
+        let mut pairwise = Vec::new();
+        for receiver in receivers_of(
+            &channel.receivers,
             channel.pairwise_key_id,
-            Purpose::Pairwise,
-            AuthRefusal::PairwiseKey,
-            PAIRWISE_FILES,
-        )?;
+            channel.receiver_id,
+        ) {
+            pairwise.extend(select(
+                receiver.pairwise_key_id,
+                receiver.receiver_id,
+                Purpose::Pairwise,
+                AuthRefusal::PairwiseKey,
+                PAIRWISE_FILES,
+            )?);
+        }
         // Sending selects by the signing window, never by the wider verify
         // window (H8-06): no file of the selected ones signs now, nothing
         // can be sent, and the channel is refused.
@@ -1116,18 +1185,27 @@ impl WireKeys {
             channel_id: channel.channel_id,
             stream_id,
         };
-        let pair_scope = Scope::Pairwise {
-            receiver_id: channel.receiver_id,
-            publisher_id: channel.publisher_id,
-        };
         if self.bound_elsewhere(channel.channel_key_id, &channel_scope) {
             return Err(refused(AuthRefusal::ChannelScope));
         }
-        if self.bound_elsewhere(channel.pairwise_key_id, &pair_scope) {
-            return Err(refused(AuthRefusal::PairwiseScope));
+        let pair_scope = |receiver_id| Scope::Pairwise {
+            receiver_id,
+            publisher_id: channel.publisher_id,
+        };
+        let receivers = receivers_of(
+            &channel.receivers,
+            channel.pairwise_key_id,
+            channel.receiver_id,
+        );
+        for receiver in &receivers {
+            if self.bound_elsewhere(receiver.pairwise_key_id, &pair_scope(receiver.receiver_id)) {
+                return Err(refused(AuthRefusal::PairwiseScope));
+            }
         }
         self.bind_scope(channel.channel_key_id, channel_scope);
-        self.bind_scope(channel.pairwise_key_id, pair_scope);
+        for receiver in &receivers {
+            self.bind_scope(receiver.pairwise_key_id, pair_scope(receiver.receiver_id));
+        }
         Ok(())
     }
 
@@ -1465,6 +1543,15 @@ fn channel_scope(channel: &AuthenticatedChannel, stream_id: i32) -> Scope {
     Scope::Channel {
         channel_id: channel.channel_id,
         stream_id,
+    }
+}
+
+/// The scope the pairwise key file of `channel`'s receiver `receiver_id`
+/// names.
+fn receiver_scope(channel: &AuthenticatedChannel, receiver_id: u64) -> Scope {
+    Scope::Pairwise {
+        receiver_id,
+        publisher_id: channel.publisher_id,
     }
 }
 

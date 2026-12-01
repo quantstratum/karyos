@@ -648,7 +648,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             // typed, before anything exists (fail closed; ADR-0035,
             // ADR-0076).
             use crate::error::AuthUnsupported;
-            let extra = if !required_destinations.is_empty() {
+            // Required destinations belong to a manual list, each keyed
+            // to its receiver (karyos#649); elsewhere they are refused.
+            let listed = matches!(
+                channel.destination,
+                karyos_protocol::channel::Destination::MultiDestination { .. }
+            );
+            let extra = if !required_destinations.is_empty() && !listed {
                 Some(AuthUnsupported::MultiDestination)
             } else {
                 roles.is_some().then_some(AuthUnsupported::Roles)
@@ -1433,6 +1439,19 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                             .map_err(|_| DriverError::AuthenticatedRefused {
                                 reason: crate::error::AuthRefusal::Ambiguous,
                             })?;
+                        // Each destination of a manual list is bound to
+                        // its receiver, in order (karyos#649).
+                        let keyed: Vec<(std::net::SocketAddr, u64)> = destinations
+                            .iter()
+                            .copied()
+                            .zip(
+                                enc.receivers
+                                    .as_slice()
+                                    .iter()
+                                    .map(|receiver| receiver.receiver_id),
+                            )
+                            .collect();
+                        outbound.key_destinations(&keyed);
                         let wire =
                             net.wire_keys_mut()
                                 .ok_or(DriverError::AuthenticatedRefused {
@@ -1446,6 +1465,19 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                             .map_err(|_| DriverError::AuthenticatedRefused {
                                 reason: crate::error::AuthRefusal::Ambiguous,
                             })?;
+                        // Each destination of a manual list is bound to
+                        // its receiver, in order (karyos#649).
+                        let keyed: Vec<(std::net::SocketAddr, u64)> = destinations
+                            .iter()
+                            .copied()
+                            .zip(
+                                auth.receivers
+                                    .as_slice()
+                                    .iter()
+                                    .map(|receiver| receiver.receiver_id),
+                            )
+                            .collect();
+                        outbound.key_destinations(&keyed);
                         let wire =
                             net.wire_keys_mut()
                                 .ok_or(DriverError::AuthenticatedRefused {

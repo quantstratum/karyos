@@ -91,8 +91,14 @@ pub(crate) const BOOTSTRAP_SEALS_PER_S: u32 = 100;
 /// Channel key files held at once: the current file epoch and the one
 /// before it, for the 24-hour overlap (wire-key-files.md 2.3).
 pub const CHANNEL_FILES: usize = 2;
-/// Pairwise files held at once: two epochs for each of two receivers.
+/// Pairwise files held at once for one receiver: its file epochs through
+/// an overlap. A publication serving a manual list holds this many for
+/// each destination's receiver (karyos#649).
 pub const PAIRWISE_FILES: usize = 4;
+/// Pairwise files one publication may hold: [`PAIRWISE_FILES`] for each
+/// of at most `MAX_URI_DESTINATIONS` receivers.
+pub const MAX_PAIRWISE_FILES: usize =
+    PAIRWISE_FILES * karyos_protocol::channel::MAX_URI_DESTINATIONS;
 /// Retired boot ids a publication keeps per receiver id under the current
 /// file epoch (section 7). The ADR fixes no size; when it is full a new
 /// boot id is refused (fail closed).
@@ -748,7 +754,9 @@ struct PairwiseFile {
 /// for each receiver it serves.
 #[derive(Debug, Clone)]
 pub struct PairwiseFiles {
-    files: [Option<PairwiseFile>; PAIRWISE_FILES],
+    /// Allocated at construction: [`PAIRWISE_FILES`] slots for each
+    /// receiver named, so a rotation always finds room.
+    files: Box<[Option<PairwiseFile>]>,
 }
 
 impl PairwiseFiles {
@@ -761,10 +769,31 @@ impl PairwiseFiles {
     /// receiver and epoch. A receiver whose configuration names no
     /// pairwise key cannot join an `encrypted` channel (section 4).
     pub fn new(files: &[&KeyFile]) -> Result<Self, EncKeyError> {
-        if files.is_empty() || files.len() > PAIRWISE_FILES {
+        if files.is_empty() || files.len() > MAX_PAIRWISE_FILES {
             return Err(EncKeyError::Files);
         }
-        let mut slots: [Option<PairwiseFile>; PAIRWISE_FILES] = [None, None, None, None];
+        // At most [`PAIRWISE_FILES`] per receiver, each receiver with that
+        // many slots (karyos#649).
+        let mut receivers: Vec<u64> = Vec::with_capacity(files.len());
+        for file in files {
+            let Scope::Pairwise { receiver_id, .. } = file.scope else {
+                return Err(EncKeyError::Class);
+            };
+            let held = files
+                .iter()
+                .filter(|other| matches!(other.scope, Scope::Pairwise { receiver_id: id, .. } if id == receiver_id))
+                .count();
+            if held > PAIRWISE_FILES {
+                return Err(EncKeyError::Files);
+            }
+            if !receivers.contains(&receiver_id) {
+                receivers.push(receiver_id);
+            }
+        }
+        let mut slots: Box<[Option<PairwiseFile>]> =
+            (0..receivers.len().saturating_mul(PAIRWISE_FILES))
+                .map(|_| None)
+                .collect();
         for (index, file) in files.iter().enumerate() {
             let Scope::Pairwise { receiver_id, .. } = file.scope else {
                 return Err(EncKeyError::Class);
@@ -789,7 +818,7 @@ impl PairwiseFiles {
         // Until a key set names the signing files, each receiver's highest
         // epoch signs: every key set applied, the admission view first,
         // sets the one it signs with ([`Self::follow_signing`]).
-        for at in 0..PAIRWISE_FILES {
+        for at in 0..files.files.len() {
             let Some((receiver_id, epoch)) = files
                 .files
                 .get(at)
@@ -839,12 +868,16 @@ impl PairwiseFiles {
     /// free slot, or in place of that receiver's lower epoch. Returns
     /// whether one was.
     pub fn admit(&mut self, keys: &dyn crate::wire_auth::KeySet) -> bool {
-        let mut key_ids: [Option<u32>; PAIRWISE_FILES] = [None; PAIRWISE_FILES];
-        for (slot, file) in key_ids.iter_mut().zip(self.files.iter().flatten()) {
-            *slot = Some(file.secret.key_id);
-        }
+        // A key reload, off the data path.
+        let mut key_ids: Vec<u32> = self
+            .files
+            .iter()
+            .flatten()
+            .map(|file| file.secret.key_id)
+            .collect();
+        key_ids.dedup();
         let mut admitted = false;
-        for key_id in key_ids.into_iter().flatten() {
+        for key_id in key_ids {
             for file in keys.verifying(key_id).into_iter().flatten() {
                 let Scope::Pairwise { receiver_id, .. } = file.scope else {
                     continue;
@@ -1843,6 +1876,14 @@ pub struct Pending {
     at: u64,
     /// The VM generation it was verified in, the opener's.
     generation: u64,
+}
+
+impl Pending {
+    /// Whether `opener` verified it: only that opener commits it.
+    #[must_use]
+    pub fn verified_by(&self, opener: &EncOpener) -> bool {
+        self.opener == opener.instance
+    }
 }
 
 /// Opener instances, so a [`Pending`] commits only in the opener that

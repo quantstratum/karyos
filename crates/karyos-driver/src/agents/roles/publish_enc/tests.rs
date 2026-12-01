@@ -841,19 +841,44 @@ fn retired_boot_ids_expire_once_their_file_epoch_stops_verifying() {
         receiver_id: 66,
     };
     for boot in 1..=u64::try_from(RETIRED_BOOTS).unwrap() {
-        publication.retired.retire(&receiver(boot), 1).unwrap();
+        super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .retire(&receiver(boot), 1)
+            .unwrap();
     }
-    assert!(!publication.retired.has_room());
+    assert!(
+        !super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .has_room()
+    );
     publication.apply_keys(&FixedKeys {
         files: vec![channel(1, 0x11), channel(2, 0x33), pairwise(0x22)],
     });
-    assert!(!publication.retired.has_room(), "kept through the overlap");
-    assert!(publication.retired.contains(&receiver(1)));
+    assert!(
+        !super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .has_room(),
+        "kept through the overlap"
+    );
+    assert!(
+        super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .contains(&receiver(1))
+    );
     publication.apply_keys(&FixedKeys {
         files: vec![channel(2, 0x33), pairwise(0x22)],
     });
-    assert!(publication.retired.has_room(), "expired with their epoch");
-    assert!(!publication.retired.contains(&receiver(1)));
+    assert!(
+        super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .has_room(),
+        "expired with their epoch"
+    );
+    assert!(
+        !super::retired_for(&mut publication.retired, 66)
+            .unwrap()
+            .contains(&receiver(1))
+    );
 }
 
 /// The view of a successor's activation at the publisher: `signing` the
@@ -1685,7 +1710,10 @@ fn a_refused_domain_6_establishment_changes_nothing() {
             );
             let publication = &sender.enc.publications[0];
             assert_eq!(publication.bound_receiver(), Some(first.receiver));
-            assert!(!publication.retired.contains(&first.receiver));
+            assert!(!super::retired_contains(
+                &publication.retired,
+                &first.receiver
+            ));
             assert_eq!(session_salt(&mut sender), salt, "no sealer installed");
             let after: Vec<_> = sender
                 .bindings
@@ -1703,7 +1731,10 @@ fn a_refused_domain_6_establishment_changes_nothing() {
             );
             let publication = &sender.enc.publications[0];
             assert_eq!(publication.bound_receiver(), Some(second.receiver));
-            assert!(publication.retired.contains(&first.receiver));
+            assert!(super::retired_contains(
+                &publication.retired,
+                &first.receiver
+            ));
             assert_ne!(session_salt(&mut sender), salt);
             assert!(
                 sender
@@ -2565,4 +2596,165 @@ fn an_obsolete_challenge_under_an_older_key_epoch_is_refused() {
     };
     assert!(!again.bind);
     assert_eq!(again.nonce, id128(current.nonce));
+}
+
+/// A manual list of two encrypted destinations, receivers 66 and 67, each
+/// keyed to its own address (karyos#649).
+fn listed() -> (super::super::SenderRole, [SocketAddr; 2]) {
+    let (mut sender, _): (super::super::SenderRole, super::super::ReceiverRole) =
+        super::super::roles(&crate::agents::AgentConfig::default()).unwrap();
+    let destinations: [SocketAddr; 2] = [
+        "10.0.0.9:5000".parse().unwrap(),
+        "10.0.0.10:5000".parse().unwrap(),
+    ];
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 0,
+        mtu: 1408,
+    };
+    let (mut path, _log) = crate::agents::data::testing::outbound(
+        EndpointId(1),
+        ALIAS,
+        destinations[0],
+        term,
+        1,
+        false,
+    );
+    path.set_destinations(4, &destinations, &[], Some(true))
+        .unwrap();
+    path.require_enc().unwrap();
+    path.key_destinations(&[(destinations[0], 66), (destinations[1], 67)]);
+    sender.clock = clock;
+    sender.publications.push(path);
+    sender
+        .sessions
+        .add(crate::sessions::send::Publication {
+            endpoint: EndpointId(1),
+            alias: ALIAS,
+            identity: IDENTITY,
+            term,
+            lane_count: 1,
+        })
+        .unwrap();
+    sender.enc.publish(
+        PublicationEnc::new(
+            EndpointId(1),
+            ALIAS,
+            IDENTITY,
+            &[&channel(1, 0x11)],
+            &[&pairwise(0x22), &pairwise_of(67, 0x33)],
+            clock,
+        )
+        .unwrap(),
+    );
+    (sender, destinations)
+}
+
+/// Review of karyos#1335, M1: on a list, a receiver's SM or NAK, sealed
+/// under its own domain 4 key and verified, acts only from its own
+/// destination. Receiver 66, established at its address, sends the same
+/// verified controls from the other destination's address: each is
+/// refused and counted, commits nothing, and moves no binding of the
+/// other destination; from its own address it passes this check.
+#[test]
+fn a_receivers_verified_controls_from_another_destination_are_refused() {
+    let (mut sender, [own, other]) = listed();
+    let mut receiver = peer(5, 0x22, 1, &keys());
+    assert!(establish(&mut sender, own, &receiver.challenge()).is_some());
+    let (mut sealer, _) = receiver.data_keys();
+    let nak = seal_control(&mut sealer, &receiver.nak());
+    let sm = seal_control(&mut sealer, &Control::Status(sm_at(&receiver, 0, 32_768)));
+    let before = sender.counters().auth_rejected;
+    for bytes in [&nak, &sm] {
+        assert!(
+            sender
+                .open_sealed_from(EndpointId(1), other, bytes)
+                .is_none()
+        );
+    }
+    assert_eq!(sender.counters().auth_rejected, before + 2);
+    assert_eq!(sender.enc.publications[0].bound_epochs(), Some((1, 0)));
+    // From its own destination the same receiver's next control is not
+    // refused by the destination check.
+    let nak = seal_control(&mut sealer, &receiver.nak());
+    let _ = sender.open_sealed_from(EndpointId(1), own, &nak);
+    assert_eq!(sender.counters().auth_rejected, before + 2);
+}
+
+/// Review of karyos#1335, M2 and its Low: an encrypted publication holds
+/// [`crate::wire_enc::PAIRWISE_FILES`] files for each receiver it serves,
+/// so a list of more than four destinations is admitted, with each
+/// receiver's two epochs through a rotation; more than that for one
+/// receiver is refused. Each receiver keeps its own retired boot table:
+/// one receiver's restarts filling its own leave the other's room.
+#[test]
+fn an_encrypted_list_holds_each_receivers_files_and_retired_boots() {
+    use crate::wire_enc::{PAIRWISE_FILES, RETIRED_BOOTS};
+
+    let epoch = |receiver_id: u64, file_epoch: u32, fill: u8| {
+        let secret: String = (0..KEY_LEN).map(|_| format!("{fill:02x}")).collect();
+        file(
+            format!(
+                "format=karyos-wire-key-v1\nkey_id={receiver_id}\nfile_epoch={file_epoch}\npurpose=pairwise\nprofile_id=16\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={secret}\nreceiver_id={receiver_id}\npublisher_id=5\n"
+            ),
+            &format!("{receiver_id}-{file_epoch}.key"),
+        )
+    };
+    // Six receivers, each through a rotation (two epochs): 12 files.
+    let files: Vec<KeyFile> = (0..6_u8)
+        .flat_map(|at| {
+            let id = 100 + u64::from(at);
+            [epoch(id, 1, 0x40 + at), epoch(id, 2, 0x60 + at)]
+        })
+        .collect();
+    let named: Vec<&KeyFile> = files.iter().collect();
+    let mut publication = PublicationEnc::new(
+        EndpointId(1),
+        ALIAS,
+        IDENTITY,
+        &[&channel(1, 0x11)],
+        &named,
+        clock,
+    )
+    .unwrap();
+    // One receiver with more files than it may hold is refused.
+    let many: Vec<KeyFile> = (1..=u32::try_from(PAIRWISE_FILES).unwrap() + 1)
+        .map(|file_epoch| epoch(200, file_epoch, 0x70))
+        .collect();
+    let many: Vec<&KeyFile> = many.iter().collect();
+    assert!(
+        PublicationEnc::new(
+            EndpointId(1),
+            ALIAS,
+            IDENTITY,
+            &[&channel(1, 0x11)],
+            &many,
+            clock
+        )
+        .is_err()
+    );
+    let receiver = |receiver_id: u64, boot: u64| ReceiverIdentity {
+        receiver_boot_id: id128([boot, boot]),
+        receiver_id,
+    };
+    for boot in 1..=u64::try_from(RETIRED_BOOTS).unwrap() {
+        super::retired_for(&mut publication.retired, 100)
+            .unwrap()
+            .retire(&receiver(100, boot), 1)
+            .unwrap();
+    }
+    assert!(
+        !super::retired_for(&mut publication.retired, 100)
+            .unwrap()
+            .has_room()
+    );
+    assert!(
+        super::retired_for(&mut publication.retired, 101)
+            .unwrap()
+            .has_room()
+    );
+    assert!(!super::retired_contains(
+        &publication.retired,
+        &receiver(101, 1)
+    ));
 }

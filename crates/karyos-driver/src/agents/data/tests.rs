@@ -1561,11 +1561,14 @@ fn an_authenticated_heartbeat_is_sealed() {
     assert_eq!(heartbeats, 2);
 }
 
-/// Authentication is unicast single-path only: a publication that has
-/// several destinations refuses it, and an authenticated one refuses
-/// destinations; a sealer needs an authenticated publication.
+/// A sealer needs an authenticated publication, and an authenticated
+/// unicast publication refuses destinations added later. A manual
+/// multi-destination publication is authenticated per destination
+/// (karyos#649): a destination takes only the sealer of its own
+/// receiver's establishment, each establishment keys once, and one
+/// destination's sealer leaves the others pending.
 #[test]
-fn only_a_unicast_publication_is_authenticated() {
+fn each_destination_takes_only_its_own_receivers_sealer() {
     use crate::wire_auth::Sealer;
     let (_tx, _seen, mut path, _log) = recorded_path();
     let (file, party) = sender_key();
@@ -1586,10 +1589,35 @@ fn only_a_unicast_publication_is_authenticated() {
     fanned
         .set_destinations(4, &destinations, &[], Some(true))
         .unwrap();
+    fanned.require_auth().unwrap();
+    fanned.key_destinations(&[(destinations[0], 77), (destinations[1], 78)]);
+    assert!(fanned.seals_per_destination());
+    let sealer = || Sealer::new(&file, party, AUTH_ALIAS).unwrap();
+    // Another receiver's establishment, or an address that is no
+    // destination, installs nothing.
     assert_eq!(
-        fanned.require_auth(),
+        fanned.install_sealer_to(destinations[0], 78, sealer()),
         Err(super::AuthUnsupported::NotUnicast)
     );
+    assert_eq!(
+        fanned.install_sealer_to(SocketAddr::from(([127, 0, 0, 1], 41_003)), 77, sealer()),
+        Err(super::AuthUnsupported::NotUnicast)
+    );
+    assert!(fanned.lend_sealer_to(destinations[0]).is_none());
+    fanned
+        .install_sealer_to(destinations[0], 77, sealer())
+        .unwrap();
+    // Each establishment keys once: no sequence restarts under its key.
+    assert_eq!(
+        fanned.install_sealer_to(destinations[0], 77, sealer()),
+        Err(super::AuthUnsupported::SameEstablishment)
+    );
+    // The first destination seals; the second, not yet established, has
+    // no sealer to lend.
+    let lent = fanned.lend_sealer_to(destinations[0]).unwrap();
+    fanned.return_sealer_to(destinations[0], lent);
+    assert!(fanned.lend_sealer_to(destinations[0]).is_some());
+    assert!(fanned.lend_sealer_to(destinations[1]).is_none());
 }
 
 /// Authentication is set before any traffic: a publication that already
