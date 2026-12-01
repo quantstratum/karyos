@@ -36,6 +36,35 @@
 //! - **Restart.** The agent rebuilds the last import of each guard from
 //!   the journal at start, so a stale decision stays refused across
 //!   restarts.
+//!
+//! # The close's acknowledgement
+//!
+//! A replicated close is effective only when every driver that enforces
+//! the guard is (SPEC §13, the Audited operations row). Each driver's part
+//! after an imported close is a separate entry: a [`DriverCloseAck`],
+//! the fields of `karyos_driver::guard_ack::DriverClose` (karyos#689), the
+//! product converting one into the other, recorded with
+//! `Agent::record_close_ack` as [`Kind::GuardCloseAcknowledged`], durable:
+//! `guard`, `operation` (the close's), `expected` (the close's epoch),
+//! `parameters` the driver, `word` the epoch it applied
+//! ([`crate::journal::UNKNOWN_OUTCOME`] for none), `code` its
+//! [`AckState`], `target` the Cluster, `command` the state's name, and in
+//! `reason` its remaining backend work, its pending and overdue senders,
+//! whether it registers none, did not answer or answered stale, and its
+//! unreachable receivers ([`UnreachableReceivers`], which the state does
+//! not depend on).
+//! - **Matched.** It is recorded only for the close last imported for that
+//!   guard of that Cluster, at its epoch: an acknowledgement of any other
+//!   is answered [`AckAnswer::Unmatched`] and records nothing, so the
+//!   journal never shows an acknowledgement without its close.
+//! - **Derived state.** [`AckState`] is derived from the fields, never
+//!   given, as `DriverClose::effective` derives it: effective only when
+//!   the driver answered for that close, applied it or a later epoch,
+//!   registers a sender, has none pending and no backend work left. Its
+//!   overdue senders (a subset of the pending ones) and its unreachable
+//!   receivers are recorded, not part of the state.
+//! - **Each report.** Every report is recorded, a driver's pending part and
+//!   its later effective one alike: the entries are the history.
 
 use std::collections::BTreeMap;
 
@@ -138,6 +167,185 @@ impl<'a> GuardDecision<'a> {
         record.command = self.action.name().as_bytes().to_vec();
         record
     }
+}
+
+/// A driver's state after a replicated close, derived from its
+/// [`DriverCloseAck`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AckState {
+    /// Effective: applied, every sender resolved, no backend work left.
+    Effective,
+    /// Answered for the close, and not yet effective: senders pending,
+    /// work in flight, or no sender registered.
+    Incomplete,
+    /// No answer, or one for an older close: what it applied is unknown.
+    Unknown,
+}
+
+impl AckState {
+    /// Its code in the record's `code`.
+    #[must_use]
+    pub const fn code(self) -> u64 {
+        match self {
+            Self::Effective => 0,
+            Self::Incomplete => 1,
+            Self::Unknown => 2,
+        }
+    }
+
+    /// Its name in the record's `command`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Effective => "effective",
+            Self::Incomplete => "incomplete",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// One driver's part of a replicated close's acknowledgement: the fields
+/// of `karyos_driver::guard_ack::DriverClose` (karyos#689).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DriverCloseAck {
+    /// The driver.
+    pub driver: u64,
+    /// The close epoch every registered sender applied; `None` while one
+    /// is pending, with no sender, or without an answer.
+    pub applied_epoch: Option<u64>,
+    /// The backend work its applied senders still have in flight.
+    pub remaining_work: u64,
+    /// It did not answer.
+    pub unanswered: bool,
+    /// Its answer was for an older close.
+    pub stale: bool,
+    /// Senders that have not applied the close, or could not be read.
+    pub pending_senders: u64,
+    /// Of those, the ones past the driver's acknowledgement timeout.
+    pub overdue_senders: u64,
+    /// It registers no sender.
+    pub no_senders: bool,
+    /// The receivers it could not reach.
+    pub unreachable: UnreachableReceivers,
+}
+
+/// The receivers a driver could not reach, as `karyos_driver::guard_ack`
+/// reports them: no count yet, since receiver membership is not tracked
+/// (`Unreachable::NotTracked`); a count variant comes with it. Never read
+/// as "none unreachable".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnreachableReceivers {
+    /// The driver did not answer.
+    #[default]
+    Unanswered,
+    /// The driver tracks no receiver membership.
+    NotTracked,
+}
+
+impl UnreachableReceivers {
+    /// Its name in the record's `reason`.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Unanswered => "unanswered",
+            Self::NotTracked => "not_tracked",
+        }
+    }
+}
+
+impl DriverCloseAck {
+    /// Driver `driver`'s part: no answer yet. Set the fields its answer
+    /// gives.
+    #[must_use]
+    pub const fn new(driver: u64) -> Self {
+        Self {
+            driver,
+            applied_epoch: None,
+            remaining_work: 0,
+            unanswered: true,
+            stale: false,
+            pending_senders: 0,
+            overdue_senders: 0,
+            no_senders: false,
+            unreachable: UnreachableReceivers::Unanswered,
+        }
+    }
+
+    /// Its state for the close at `epoch`.
+    #[must_use]
+    pub fn state(&self, epoch: u64) -> AckState {
+        if self.unanswered || self.stale {
+            AckState::Unknown
+        } else if self.applied_epoch.is_some_and(|applied| applied >= epoch)
+            && self.remaining_work == 0
+            && self.pending_senders == 0
+            && !self.no_senders
+        {
+            AckState::Effective
+        } else {
+            AckState::Incomplete
+        }
+    }
+
+    /// Its journal record for `cluster`'s close `operation` of `guard` at
+    /// `epoch`, at host time `now`.
+    #[must_use]
+    pub fn record(
+        &self,
+        cluster: &str,
+        guard: u64,
+        operation: u64,
+        epoch: u64,
+        now: u64,
+    ) -> JournalRecord {
+        let state = self.state(epoch);
+        let mut record = JournalRecord::new(Kind::GuardCloseAcknowledged, now);
+        record.guard = guard;
+        record.operation = operation;
+        record.expected = epoch;
+        record.parameters = self.driver;
+        record.word = self
+            .applied_epoch
+            .unwrap_or(crate::journal::UNKNOWN_OUTCOME);
+        record.code = state.code();
+        record.target = cluster.as_bytes().to_vec();
+        record.command = state.name().as_bytes().to_vec();
+        record.reason = format!(
+            "remaining_work={} pending={} overdue={} no_senders={} unanswered={} stale={} unreachable={}",
+            self.remaining_work,
+            self.pending_senders,
+            self.overdue_senders,
+            u8::from(self.no_senders),
+            u8::from(self.unanswered),
+            u8::from(self.stale),
+            self.unreachable.name(),
+        )
+        .into_bytes();
+        record
+    }
+}
+
+/// How the agent answered an acknowledgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AckAnswer {
+    /// Recorded at `position` of `recording`, durable, with its state.
+    Recorded {
+        /// The driver's state.
+        state: AckState,
+        /// The journal recording.
+        recording: u64,
+        /// The record's position.
+        position: u64,
+    },
+    /// Not the close last imported for its guard: nothing recorded.
+    Unmatched,
+    /// No journal, or it could not make the record durable: nothing is
+    /// recorded.
+    JournalUnavailable,
 }
 
 /// Why a decision was refused.
@@ -267,6 +475,18 @@ impl GuardImports {
             }
             _ => Check::Import,
         }
+    }
+
+    /// Whether `operation` at `epoch` is the close last imported for
+    /// `cluster`'s `guard`.
+    pub(crate) fn matches(&self, cluster: &str, guard: u64, operation: u64, epoch: u64) -> bool {
+        operation != 0
+            && self
+                .last
+                .get(&(cluster.as_bytes().to_vec(), guard))
+                .is_some_and(|last| {
+                    last.operation == operation && last.epoch == epoch && !epoch.is_multiple_of(2)
+                })
     }
 
     /// Notes an imported decision.

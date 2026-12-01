@@ -1183,6 +1183,13 @@ impl<S: ClusteredService> ServiceContainer<S> {
         Ok(true)
     }
 
+    /// Forgets this node's last lease renewal (local, not replicated): a
+    /// node that stopped leading calls it, so it renews at once when it
+    /// leads again.
+    pub fn forget_renewal(&mut self) {
+        self.renewed_at = None;
+    }
+
     /// Replaces the guard table with a snapshot section's (of `version`), for a snapshot
     /// at `index` whose log time is `log_time`: validated whole first.
     ///

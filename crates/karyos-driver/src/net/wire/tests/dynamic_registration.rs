@@ -856,11 +856,87 @@ fn a_required_registrant_takes_its_reserved_slot_and_is_never_restarted() {
 }
 
 /// ADR-0130 threat model, the off-path attacker inside the allowlist: a
-/// flood of forged REGISTERs from another address at the rate bounds
-/// spends the verification budget and takes nothing; a legitimate
-/// registrant still registers, establishes and receives.
+/// stream of forged REGISTERs from the registrant's own address, inside
+/// that address's rate (20 a second, design 3.2 step 3) so the bucket
+/// they share is never empty, is charged, verified and refused, and takes
+/// nothing; a legitimate registrant still registers, establishes and
+/// receives. (A flood above the address's rate empties its bucket for the
+/// registrant too: the rates bound it, as ADR-0056 requires.) Loopback
+/// only: portable to hosts with no other loopback address.
 #[test]
 fn a_forged_register_flood_does_not_keep_a_registrant_out() {
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let _handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let flood = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    flood.set_nonblocking(true).unwrap();
+    // The first forged REGISTER goes at once, the next ones paced.
+    let mut last: Option<std::time::Instant> = None;
+    // Under the registrant's own key id, its tag forged.
+    let own = parse("9-1.key", PAIRWISE.as_bytes()).unwrap();
+    let mut forged = sealed_register(
+        &own,
+        Receiver {
+            receiver_boot_id: [9, 9],
+            receiver_id: RECEIVER,
+        },
+        0,
+    );
+    *forged.last_mut().unwrap() ^= 1;
+    let files = [
+        ("3-1.key", channel_key(3, STREAM)),
+        ("9-1.key", PAIRWISE.to_owned()),
+    ];
+    let (mut registrant, _sub_keys) = keyed(&borrowed(&files));
+    let channel = parsed(&format!(
+        "karyos:udp?control={control}|control-mode=dynamic|interface=127.0.0.1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id={RECEIVER}"
+    ));
+    registrant
+        .add_dynamic_network_subscription(STREAM, &channel, identity(RECEIVER))
+        .unwrap();
+    let mut image = None;
+    assert!(
+        pump(&mut [&mut publisher, &mut registrant], |drivers| {
+            // Ten a second: half the address's rate.
+            if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(100)) {
+                let _ = flood.send_to(&forged, control);
+                last = Some(std::time::Instant::now());
+            }
+            image = drivers[1].network_image(STREAM, 1);
+            // Until the registrant joined and a forged REGISTER was refused.
+            image.is_some()
+                && sender(drivers[0]).registrants_joined >= 1
+                && sender(drivers[0]).reg_rejected >= 1
+        }),
+        "sender {:?}\nregistrations {:?}",
+        sender(&publisher),
+        registrations(&publisher)
+    );
+    let counters = sender(&publisher);
+    let registrations = registrations(&publisher);
+    // The forged REGISTERs were charged, verified and refused; none took
+    // an entry.
+    assert!(counters.reg_rejected >= 1, "{counters:?} {registrations:?}");
+    assert_eq!(counters.registrants_joined, 1);
+}
+
+/// ADR-0130 threat model, the off-path attacker inside the allowlist,
+/// flooding from another address: forged REGISTERs from 127.0.0.2 as fast
+/// as the pump goes are charged to that address's rate and the driver's,
+/// refused or rate limited, and take nothing; a legitimate registrant on
+/// 127.0.0.1 still registers, establishes and receives. Linux only: other
+/// hosts route no second loopback address; the variant above runs on all.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forged_register_flood_from_another_address_does_not_keep_a_registrant_out() {
     let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
     let files = publisher_roster();
     let (mut publisher, _keys) = keyed(&borrowed(&files));

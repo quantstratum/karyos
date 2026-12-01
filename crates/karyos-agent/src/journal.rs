@@ -233,6 +233,11 @@ pub enum Kind {
     /// inconsistent, recorded as refused: its
     /// [`crate::guard_import::ImportRefusal`] code in `code`.
     GuardDecisionRefused,
+    /// A driver's effective-close acknowledgement of an imported
+    /// replicated close, or what it still waits on (karyos#719; SPEC §13's
+    /// Audited operations row; [`crate::guard_import::DriverCloseAck`] states the
+    /// fields): a separate entry per driver, after the close's own.
+    GuardCloseAcknowledged,
 }
 
 impl Kind {
@@ -270,6 +275,7 @@ impl Kind {
             Self::ProductOutcomeImported => 30,
             Self::GuardDecisionImported => 31,
             Self::GuardDecisionRefused => 32,
+            Self::GuardCloseAcknowledged => 33,
         }
     }
 
@@ -309,6 +315,7 @@ impl Kind {
             Self::ProductOutcomeImported => "product_outcome_imported",
             Self::GuardDecisionImported => "guard_decision_imported",
             Self::GuardDecisionRefused => "guard_decision_refused",
+            Self::GuardCloseAcknowledged => "guard_close_acknowledged",
         }
     }
 
@@ -346,6 +353,7 @@ impl Kind {
             30 => Self::ProductOutcomeImported,
             31 => Self::GuardDecisionImported,
             32 => Self::GuardDecisionRefused,
+            33 => Self::GuardCloseAcknowledged,
             _ => return None,
         })
     }
@@ -388,6 +396,7 @@ impl Kind {
                 | Self::ClusterRefused
                 | Self::GuardDecisionImported
                 | Self::GuardDecisionRefused
+                | Self::GuardCloseAcknowledged
         )
     }
 

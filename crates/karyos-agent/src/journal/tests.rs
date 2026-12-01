@@ -377,7 +377,15 @@ fn the_retention_kinds_keep_the_existing_codes() {
         assert_eq!(kind.code(), code);
         assert_eq!(Kind::from_code(code), Some(kind));
     }
-    assert_eq!(Kind::from_code(33), None);
+    // karyos#719: a driver's acknowledgement of an imported close.
+    assert_eq!(Kind::GuardCloseAcknowledged.code(), 33);
+    assert_eq!(Kind::from_code(33), Some(Kind::GuardCloseAcknowledged));
+    let mut record = JournalRecord::new(Kind::GuardCloseAcknowledged, 5);
+    record.target = b"orders".to_vec();
+    record.command = b"incomplete".to_vec();
+    record.reason = b"pending=2".to_vec();
+    assert_eq!(JournalRecord::decode(&record.encode()), Some(record));
+    assert_eq!(Kind::from_code(34), None);
 }
 
 /// karyos#739: an approval record round-trips with its target, command,
