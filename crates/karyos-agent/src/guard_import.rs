@@ -37,6 +37,40 @@
 //!   the journal at start, so a stale decision stays refused across
 //!   restarts.
 //!
+//! # Verified decisions
+//!
+//! With the authenticated capability (karyos#649; owner item 36,
+//! ADR-0076 clause 5), a decision is imported only with the authority's
+//! signed GUARD STATE for it. The product sets the gate and the authority
+//! keys of each Cluster with `Agent::require_verified_guard_decisions`
+//! ([`GuardAuthority`]):
+//!
+//! - **Gate passed.** An unsigned decision (`Agent::import_guard_decision`)
+//!   is refused [`ImportRefusal::Unverified`] and recorded as refused. A
+//!   decision with its datagram (`Agent::import_verified_guard_decision`)
+//!   is verified under its Cluster's keys
+//!   (`karyos_protocol::network::authenticated::verify`): the datagram
+//!   must be a GUARD STATE that a key of that Cluster signed, for the
+//!   decision's guard and at its epoch. A datagram that does not verify,
+//!   or verifies for another guard or epoch, is refused
+//!   [`ImportRefusal::Forged`] and recorded as refused. One that verifies
+//!   is imported as above, the signed datagram kept as the record's
+//!   [`JournalRecord::evidence`], so the journal holds what the authority
+//!   signed.
+//! - **Gate closed.** Every verified import is answered
+//!   [`ImportAnswer::GateClosed`] and records nothing, and an unsigned
+//!   decision is imported as before (the unauthenticated profile).
+//! - **What is signed.** Only the guard and its epoch are authenticated:
+//!   the STATE signs the authority, the guard and the epoch. The operation
+//!   id, the requester, the relay, the log index and the reason are the
+//!   relaying party's claim until a signed GUARD message carries them
+//!   (karyos#649).
+//! - **One import per signed epoch.** So that a genuine STATE cannot be
+//!   imported again under another operation id, requester or index, a
+//!   verified decision at the epoch last imported for its guard is
+//!   refused [`ImportRefusal::Stale`] unless it is the same operation (then
+//!   it is the last import again, [`ImportAnswer::Duplicate`]).
+//!
 //! # The close's acknowledgement
 //!
 //! A replicated close is effective only when every driver that enforces
@@ -67,6 +101,11 @@
 //!   its later effective one alike: the entries are the history.
 
 use std::collections::BTreeMap;
+
+use karyos_protocol::network::authenticated::verify::{
+    GuardKey, ProfileGate, named_key, verify_state,
+};
+use karyos_protocol::protection::signed::AuthorityVerifier;
 
 use crate::journal::{JournalRecord, Kind};
 
@@ -348,6 +387,82 @@ pub enum AckAnswer {
     JournalUnavailable,
 }
 
+/// A Cluster's guard authority key: the decisions of Cluster `cluster`
+/// verify under it.
+pub struct GuardAuthority {
+    /// The Cluster's name.
+    pub cluster: String,
+    /// The authority, at least 1.
+    pub authority_id: u64,
+    /// The authority key file.
+    pub key_id: u32,
+    /// The key's epoch.
+    pub party_epoch: u8,
+    /// Its public key.
+    pub verifier: Box<dyn AuthorityVerifier + Send>,
+}
+
+impl core::fmt::Debug for GuardAuthority {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GuardAuthority")
+            .field("cluster", &self.cluster)
+            .field("authority_id", &self.authority_id)
+            .field("key_id", &self.key_id)
+            .field("party_epoch", &self.party_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuardAuthority {
+    /// As the protocol's verification takes it.
+    fn key(&self) -> GuardKey<'_> {
+        GuardKey {
+            authority_id: self.authority_id,
+            key_id: self.key_id,
+            party_epoch: self.party_epoch,
+            verifier: self.verifier.as_ref(),
+        }
+    }
+}
+
+/// The agent's verification of replicated decisions: the gate and the
+/// keys of each Cluster.
+#[derive(Debug, Default)]
+pub(crate) struct Verification {
+    gate: ProfileGate,
+    authorities: Vec<GuardAuthority>,
+}
+
+impl Verification {
+    pub(crate) fn new(gate: ProfileGate, authorities: Vec<GuardAuthority>) -> Self {
+        Self { gate, authorities }
+    }
+
+    /// Whether a decision must come with its signed STATE.
+    pub(crate) const fn required(&self) -> bool {
+        self.gate.passed()
+    }
+
+    /// Whether `datagram` is the signed STATE of `decision`, under the key
+    /// of its Cluster that the datagram names.
+    pub(crate) fn verifies(&self, decision: &GuardDecision<'_>, datagram: &[u8]) -> bool {
+        let Some(named) = named_key(datagram) else {
+            return false;
+        };
+        let Some(authority) = self
+            .authorities
+            .iter()
+            .find(|authority| authority.cluster == decision.cluster && authority.key_id == named)
+        else {
+            return false;
+        };
+        verify_state(datagram, &[authority.key()]).is_ok_and(|verified| {
+            let state = verified.state();
+            state.guard_id == decision.guard && state.word.epoch() == decision.epoch
+        })
+    }
+}
+
 /// Why a decision was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -359,6 +474,11 @@ pub enum ImportRefusal {
     Inconsistent,
     /// An operation id or a requester of 0, or no Cluster name.
     Malformed,
+    /// No signed STATE, while verified decisions are required.
+    Unverified,
+    /// Its datagram does not verify under its Cluster's keys, or is the
+    /// STATE of another guard or epoch.
+    Forged,
 }
 
 impl ImportRefusal {
@@ -369,6 +489,8 @@ impl ImportRefusal {
             Self::Stale => 1,
             Self::Inconsistent => 2,
             Self::Malformed => 3,
+            Self::Unverified => 4,
+            Self::Forged => 5,
         }
     }
 
@@ -379,6 +501,8 @@ impl ImportRefusal {
             Self::Stale => "stale",
             Self::Inconsistent => "inconsistent",
             Self::Malformed => "malformed",
+            Self::Unverified => "unverified",
+            Self::Forged => "forged",
         }
     }
 }
@@ -408,6 +532,9 @@ pub enum ImportAnswer {
     /// No journal, or it could not make the record durable: nothing is
     /// recorded.
     JournalUnavailable,
+    /// A verified import before the authenticated profile gate passed:
+    /// nothing is recorded.
+    GateClosed,
 }
 
 /// The last decision imported per guard of each Cluster.
@@ -487,6 +614,20 @@ impl GuardImports {
                 .is_some_and(|last| {
                     last.operation == operation && last.epoch == epoch && !epoch.is_multiple_of(2)
                 })
+    }
+
+    /// As [`Self::check`], for a decision whose guard and epoch an
+    /// authority signed: a different operation at the epoch last imported
+    /// for its guard is refused stale, so each signed epoch imports once.
+    pub(crate) fn check_verified(&self, decision: &GuardDecision<'_>) -> Check {
+        let key = (decision.cluster.as_bytes().to_vec(), decision.guard);
+        match self.last.get(&key) {
+            Some(last) if last.epoch == decision.epoch && last.operation != decision.operation => {
+                Check::Refuse(ImportRefusal::Stale)
+            }
+            Some(last) if last.epoch == decision.epoch => Check::Duplicate,
+            _ => self.check(decision),
+        }
     }
 
     /// Notes an imported decision.
