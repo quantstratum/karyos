@@ -4185,6 +4185,10 @@ impl<T: StreamTerms> Network<T> {
     /// The Shared receiver's authenticated multicast image floors, for
     /// tests.
     #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
     pub(crate) fn image_floors(&self) -> Vec<crate::wire_auth::SeqFloor> {
         match &self.agents {
             Agents::Shared(agents) => agents.receiver.image_floors(),

@@ -540,3 +540,136 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         (0, 0, 0)
     );
 }
+
+/// The `group` file `key_id` of `publisher_id` at `epoch`, its secret
+/// fresh for the epoch.
+#[cfg(target_os = "linux")]
+fn group_key_at(key_id: u32, publisher_id: u64, epoch: u32) -> String {
+    format!(
+        "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch={epoch}\npurpose=group\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={:02x}{:02x}{}\nchannel_id=7\nstream_id={STREAM}\npublisher_id={publisher_id}\n",
+        key_id % 256,
+        epoch % 256,
+        "66".repeat(30)
+    )
+}
+
+/// ADR-0129 decision 6 (revocation, owner decision Q-13): a roster member
+/// is revoked by revoking its pairwise file and the `group` file it holds,
+/// installing a new `group` epoch with a new secret on the remaining
+/// members and starting a fresh incarnation; the old one is closed
+/// explicitly. The remaining receiver binds the fresh incarnation and
+/// receives; the revoked member, still holding its old files, verifies
+/// nothing of it and never gets an image.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_revoked_member_verifies_nothing_of_the_fresh_incarnation() {
+    use karyos_sys::log_buffer::Role;
+    if let Err(why) = loopback_multicast() {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "SKIPPED a_revoked_member_verifies_nothing_of_the_fresh_incarnation: {why}\n"
+            ),
+        );
+        return;
+    }
+    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 43)), free_port());
+    let g1 = group_key(21, 5);
+    let (p77, p78) = (pairwise_key(9, 77, 5), pairwise_key(12, 78, 5));
+    let (mut publisher, pub_keys) =
+        keyed(&[("21-1.key", &g1), ("9-1.key", &p77), ("12-1.key", &p78)]);
+    let (mut kept, kept_keys) = keyed(&[("21-1.key", &g1), ("9-1.key", &p77)]);
+    let (mut revoked, _) = keyed(&[("21-1.key", &g1), ("12-1.key", &p78)]);
+    kept.add_network_subscription_as(
+        STREAM,
+        &on_group(group, multicast(&[(21, 5)], &[(9, 77)])),
+        identity(77),
+    )
+    .unwrap();
+    revoked
+        .add_network_subscription_as(
+            STREAM,
+            &on_group(group, multicast(&[(21, 5)], &[(12, 78)])),
+            identity(78),
+        )
+        .unwrap();
+    let old = publisher
+        .add_network_publication(
+            aggregate(STREAM),
+            &on_group(group, multicast(&[(21, 5)], &[(9, 77), (12, 78)])),
+        )
+        .unwrap();
+    assert!(pump(
+        &mut [&mut publisher, &mut kept, &mut revoked],
+        |drivers| {
+            drivers[1].network_image(STREAM, 1).is_some()
+                && drivers[2].network_image(STREAM, 1).is_some()
+        }
+    ));
+
+    // Revoke member 78: its pairwise file and the group epoch it holds,
+    // on the remaining members; a new group epoch with a new secret.
+    let g2 = group_key_at(21, 5, 2);
+    for keys in [&pub_keys, &kept_keys] {
+        keys.put("revoked", "12-1\n21-1\n");
+        keys.put("21-2.key", &g2);
+    }
+    let applied = |driver: &EmbeddedDriver| driver.wire_key_counters().unwrap().applied;
+    let before = (applied(&publisher), applied(&kept));
+    advance(RELOAD_INTERVAL_S);
+    assert!(
+        pump(&mut [&mut publisher, &mut kept, &mut revoked], |drivers| {
+            applied(drivers[0]) > before.0 && applied(drivers[1]) > before.1
+        }),
+        "the revocation never applied: publisher {:?} {:?}, kept {:?} {:?}",
+        publisher.wire_key_events(),
+        publisher.wire_key_counters(),
+        kept.wire_key_events(),
+        kept.wire_key_counters()
+    );
+    // The old incarnation is closed explicitly; a fresh one starts with
+    // the remaining roster.
+    publisher.remove_aggregate(&old).unwrap();
+    let mut fresh_config = aggregate(STREAM);
+    fresh_config.stream.buffer.session_id = 2;
+    let fresh = publisher
+        .add_network_publication(
+            fresh_config,
+            &on_group(group, multicast(&[(21, 5)], &[(9, 77)])),
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "the fresh incarnation was refused: {error:?}; reload report {:?}; counters {:?}",
+                publisher.wire_key_events(),
+                publisher.wire_key_counters()
+            )
+        });
+    assert!(
+        pump(&mut [&mut publisher, &mut kept, &mut revoked], |drivers| {
+            drivers[1].network_image(STREAM, 2).is_some()
+        }),
+        "the remaining member never bound the fresh incarnation"
+    );
+    let image = kept.network_image(STREAM, 2).unwrap();
+    let mut readers = vec![(kept.subscribe_aggregate(&image, Role::Required).unwrap(), 0)];
+    let mut lanes = vec![
+        publisher
+            .publication(fresh.lane(Lane::ZERO).unwrap())
+            .unwrap(),
+    ];
+    assert!(deliver(
+        &mut [&mut publisher, &mut kept, &mut revoked],
+        &mut lanes,
+        &mut readers,
+        16
+    ));
+    // The revoked member saw the fresh incarnation's traffic and bound
+    // nothing of it: its SETUPs and DATA are under a key epoch it does not
+    // hold.
+    assert!(revoked.network_image(STREAM, 2).is_none());
+    let counters = revoked.net.as_ref().unwrap().receiver_counters().unwrap();
+    assert!(
+        counters.auth_rejected + counters.auth_unbound > 0,
+        "{counters:?}"
+    );
+}

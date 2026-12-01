@@ -183,3 +183,105 @@ fn the_multicast_answer_carries_its_floor() {
     .unwrap();
     assert!(seal.seal_control(&mut other, frames).is_none());
 }
+
+/// A receiver's domain 4 sealer under `file` for `boot`, naming itself as
+/// `receiver_id`.
+fn receiver_sealer(file: &KeyFile, receiver_id: u64, boot: [u64; 2]) -> crate::wire_auth::Sealer {
+    crate::wire_auth::Sealer::new(
+        file,
+        Party::Receiver {
+            identity: IDENTITY,
+            receiver_boot_id: boot,
+            receiver_id,
+        },
+        ALIAS,
+    )
+    .unwrap()
+}
+
+/// An SM of `named` sealed by `sealer`.
+fn status(
+    sealer: &mut crate::wire_auth::Sealer,
+    named: karyos_protocol::network::Receiver,
+) -> Vec<u8> {
+    use karyos_protocol::network::{LaneStatus, Lanes, StatusMessage};
+    let control = Control::Status(StatusMessage {
+        alias: ALIAS,
+        identity: IDENTITY,
+        receiver: named,
+        group_tag: 0,
+        lanes: Lanes::new(&[LaneStatus {
+            consumption: 0,
+            window: 65_536,
+        }])
+        .unwrap(),
+    });
+    let mut bytes = vec![0u8; karyos_protocol::network::MAX_CONTROL_LENGTH + ENVELOPE_LEN];
+    let length = control.encode(&mut bytes).unwrap();
+    let length = sealer.seal(&mut bytes, length).unwrap();
+    bytes.truncate(length);
+    bytes
+}
+
+/// ADR-0129 test (manifest H3): a roster receiver that holds the group key
+/// cannot forge another receiver's controls: its SM naming the other
+/// receiver under its own key, its SM and RSP_SETUP under the other's
+/// key id without the other's secret, are each refused and counted, and
+/// bind or move nothing; the other receiver's own SM still opens.
+#[test]
+fn a_roster_receiver_cannot_forge_another_receivers_controls() {
+    use karyos_protocol::network::Receiver;
+    let (p77, p78) = (pairwise(9, 77, '7'), pairwise(12, 78, '8'));
+    let mut auth = PublicationAuth::new(
+        EndpointId(1),
+        ALIAS,
+        IDENTITY,
+        1,
+        &group(),
+        &[&[&p77], &[&p78]],
+    )
+    .unwrap();
+    auth.set_clock(|| 1_795_000_000_000_000_000);
+    let (b77, b78) = ([1, 1], [3, 3]);
+    assert!(matches!(
+        auth.open(&challenge(&p77, 77, b77, [2, 2]), IDENTITY, 1),
+        Ok(Opened::RspSetup(..))
+    ));
+    assert!(matches!(
+        auth.open(&challenge(&p78, 78, b78, [4, 4]), IDENTITY, 1),
+        Ok(Opened::RspSetup(..))
+    ));
+    let victim = Receiver {
+        receiver_boot_id: b77,
+        receiver_id: 77,
+    };
+
+    // 78 names 77 in an SM under its own pairwise key.
+    let mut own = receiver_sealer(&p78, 78, b78);
+    assert_eq!(
+        auth.open(&status(&mut own, victim), IDENTITY, 1)
+            .unwrap_err(),
+        AuthReason::Inner
+    );
+    // 78 seals under 77's key id with its own secret: the tag fails.
+    let forged_file = pairwise(9, 77, '8');
+    let mut forged = receiver_sealer(&forged_file, 77, b77);
+    assert!(
+        auth.open(&status(&mut forged, victim), IDENTITY, 1)
+            .is_err()
+    );
+    // And an RSP_SETUP for 77 the same way: no binding moves.
+    assert!(
+        auth.open(&challenge(&forged_file, 77, [9, 9], [9, 9]), IDENTITY, 1)
+            .is_err()
+    );
+    let refused: u64 = auth.rejections.counts().iter().sum();
+    assert_eq!(refused, 3, "each forgery is counted");
+
+    // 77's own SM opens under its bound boot id.
+    let mut genuine = receiver_sealer(&p77, 77, b77);
+    assert!(matches!(
+        auth.open(&status(&mut genuine, victim), IDENTITY, 1),
+        Ok(Opened::Receiver(..))
+    ));
+}

@@ -207,6 +207,9 @@ fn a_group_file_rotation_with_the_floor_under_the_older_epoch() {
     let checked = image.check(&below, 1_000).unwrap();
     assert_eq!(checked.file_epoch(), 1);
     assert_eq!(image.floor_after(&checked), Some(FloorDrop::BeforeFloor));
+    // Its MAC verified, yet the drop moved no window: the same sequence
+    // still checks, which a recorded one would not.
+    assert!(image.check(&below, 1_000).is_ok());
     open(&mut image, &run(&older, 0, 50, 51)[0]).unwrap();
     for datagram in run(&newer, 0, 0, 3) {
         open(&mut image, &datagram).unwrap();

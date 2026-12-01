@@ -434,6 +434,10 @@ impl ImageAuth {
 
     /// The floor of a multicast image, if it has one (tests).
     #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
     pub(crate) fn floor(&self) -> Option<SeqFloor> {
         self.floor
     }
