@@ -684,6 +684,7 @@ fn render_alerts(families: &mut Families, dir: &str, alerts: &[Alert]) {
                     AlertKind::Loss => "loss",
                     AlertKind::GuardAck => "guard_ack",
                     AlertKind::JournalGap => "journal_gap",
+                    AlertKind::ClusterLag => "cluster_lag",
                 }
                 .to_owned(),
             ),

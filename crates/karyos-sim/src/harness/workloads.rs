@@ -538,6 +538,16 @@ pub enum Action {
     },
     /// Restores every link.
     Heal,
+    /// Moves `node`'s clock ahead by `by` at this step (R-CORE-4's skewed
+    /// leader clock, quantstratum/karyos#748; [`ClusterSim::step_clock`]).
+    /// Time never goes back: a server is left behind by moving the
+    /// others ahead.
+    ClockStep {
+        /// The node.
+        node: NodeId,
+        /// How far ahead.
+        by: u64,
+    },
     /// Starts a spare server ([`Case::spares`]) with an empty log, the
     /// initial servers as its bootstrap peers: a member only once a
     /// configuration entry makes it one.
@@ -573,6 +583,17 @@ pub enum Action {
 pub enum LeaderAction {
     /// Crashes `L`.
     Crash,
+    /// Crashes `L` between an entry's commit and its reply's release
+    /// (R-CORE-4's hook 1, quantstratum/karyos#748): `L` is armed now,
+    /// and at its first drive that queues a reply the entries are
+    /// committed and applied, every reply of that drive is dropped
+    /// unsent, and `L` crashes before the next step, recorded as
+    /// `Triggered:crash before reply` with the first dropped reply's
+    /// client. [`LeaderAction::RestartCrashed`] restarts it.
+    CrashBeforeReply,
+    /// Moves `L`'s clock ahead by the value ([`Action::ClockStep`]), so a
+    /// later leader's clock is behind it.
+    ClockStep(u64),
     /// Restarts the server the last [`LeaderAction::Crash`] crashed.
     RestartCrashed,
     /// Cuts `L` from every other server, both ways.
@@ -928,8 +949,10 @@ impl FaultPhase {
 
 /// The [`Observation::Triggered`] of an [`Action::Leader`]: the action's
 /// own mark, taken when it acted, covers it ([`phases`]).
-const LEADER_TRIGGERS: [&str; 7] = [
+const LEADER_TRIGGERS: [&str; 9] = [
     "leader crash",
+    "leader crash before reply",
+    "leader clock step",
     "leader isolate",
     "leader mute",
     "leader split",
@@ -1172,6 +1195,9 @@ struct Stepping<'a> {
     recorder: &'a Shared,
     ensuring: Ensuring,
     done: u64,
+    /// The server the last leader crash crashed, which
+    /// [`LeaderAction::RestartCrashed`] restarts.
+    crashed: Option<NodeId>,
     /// The servers whose flushes fail ([`Case::failing_flushes`]), each
     /// with the failures already recorded.
     flushing: Vec<(NodeId, usize)>,
@@ -1291,8 +1317,50 @@ fn advance<C: ConsensusCore>(
         sim.run_for(1).map_err(RunError::Sim)?;
         stepping.done = step;
         note_failed_flushes(sim, stepping, step);
+        let _ = crash_due(sim, stepping, joined, step)?;
     }
     Ok(())
+}
+
+/// Crashes each server armed by [`LeaderAction::CrashBeforeReply`] that
+/// dropped its replies in step `step`, before the next step, recording
+/// `Triggered:crash before reply` with the dropped reply's client and its
+/// (index, 0, sequence) where the first reply was dropped, so whatever the
+/// server did after the drop follows the trigger. Every stepping path
+/// calls it after each step, the quiet period included, so a hook that
+/// fires late still crashes. Returns the servers it crashed.
+fn crash_due<C: ConsensusCore>(
+    sim: &mut Sim<C>,
+    stepping: &mut Stepping<'_>,
+    joined: &[NodeId],
+    step: u64,
+) -> Result<Vec<NodeId>, RunError> {
+    let mut crashed = Vec::new();
+    for &id in joined {
+        let due = sim
+            .node_mut(id)
+            .and_then(Member::server_mut)
+            .and_then(ServerNode::take_crash_due);
+        if let Some((client, index, sequence, seen)) = due {
+            let mut recorder = stepping.recorder.borrow_mut();
+            let at = seen.min(recorder.observations.len());
+            recorder.observations.insert(
+                at,
+                Observation::Triggered {
+                    what: "crash before reply",
+                    node: id,
+                    client,
+                    at: step,
+                    request: Some((index, 0, sequence)),
+                },
+            );
+            drop(recorder);
+            sim.crash(id).map_err(RunError::Node)?;
+            stepping.crashed = Some(id);
+            crashed.push(id);
+        }
+    }
+    Ok(crashed)
 }
 
 /// Runs `case` of core `C` under `seed`.
@@ -1515,12 +1583,12 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
         recorder: &recorder,
         ensuring: Ensuring::default(),
         done: 0,
+        crashed: None,
         flushing: case.failing_flushes.iter().map(|id| (*id, 0)).collect(),
     };
     // What the last leader-relative action acted on, and whom it crashed.
     let mut acted: Option<(NodeId, u64)> = None;
     let mut marks: Vec<(u64, String, usize)> = Vec::new();
-    let mut crashed: Option<NodeId> = None;
     for (step, action) in schedule {
         if let Some(steps) = step.checked_sub(stepping.done).filter(|steps| *steps > 0) {
             advance(&mut sim, steps, &mut stepping, &joined)?;
@@ -1538,7 +1606,7 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
         match action {
             Action::Ensure(change) => stepping.ensuring.queue.push_back(change),
             Action::Leader(LeaderAction::RestartCrashed) => {
-                if let Some(id) = crashed.take() {
+                if let Some(id) = stepping.crashed.take() {
                     sim.restart(id).map_err(RunError::Node)?;
                 }
             }
@@ -1571,8 +1639,19 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
                 let what = match act {
                     LeaderAction::Crash => {
                         sim.crash(leader).map_err(RunError::Node)?;
-                        crashed = Some(leader);
+                        stepping.crashed = Some(leader);
                         "leader crash"
+                    }
+                    LeaderAction::CrashBeforeReply => {
+                        sim.node_mut(leader)
+                            .and_then(Member::server_mut)
+                            .ok_or(RunError::Count)?
+                            .arm_crash_before_reply();
+                        "leader crash before reply"
+                    }
+                    LeaderAction::ClockStep(by) => {
+                        sim.step_clock(leader, by).map_err(RunError::Node)?;
+                        "leader clock step"
                     }
                     LeaderAction::Isolate => {
                         sim.net_mut().isolate(leader, &everyone);
@@ -1636,6 +1715,7 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
                     });
             }
             Action::Crash(id) => sim.crash(id).map_err(RunError::Node)?,
+            Action::ClockStep { node, by } => sim.step_clock(node, by).map_err(RunError::Node)?,
             Action::Restart(id) => sim.restart(id).map_err(RunError::Node)?,
             Action::Isolate(id) => sim.net_mut().isolate(id, &everyone),
             Action::Cut { from, to } => sim.net_mut().cut(from, to),
@@ -1963,7 +2043,22 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
         }
         sim.restart(id).map_err(RunError::Node)?;
     }
-    sim.run_for(case.quiet).map_err(RunError::Sim)?;
+    // One step at a time, so a hook armed late still crashes its server;
+    // a server crashed so restarts at once, so what it held durably is
+    // verified as the sweep above verifies the others.
+    let quiet_start = stepping.done.max(done);
+    for offset in 1..=case.quiet {
+        sim.run_for(1).map_err(RunError::Sim)?;
+        let crashed = crash_due(
+            &mut sim,
+            &mut stepping,
+            &joined,
+            quiet_start.saturating_add(offset),
+        )?;
+        for id in crashed {
+            sim.restart(id).map_err(RunError::Node)?;
+        }
+    }
     // A flush that failed in the quiet period, stamped at its end.
     let quiet_end = stepping.done.max(done).saturating_add(case.quiet);
     note_failed_flushes(&sim, &mut stepping, quiet_end);

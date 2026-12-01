@@ -884,28 +884,44 @@ pub(crate) fn poll(
 ///
 /// # Errors
 ///
-/// The handle's failures.
+/// [`Status::Internal`] once the queue's accounting failed, and the
+/// handle's failures.
 pub(crate) fn generation(cluster: Handle) -> Result<u64, Status> {
-    table().with(cluster, |entry| entry.client.generation())
+    table()
+        .with(cluster, |entry| {
+            entry.intact()?;
+            Ok(entry.client.generation())
+        })
+        .and_then(core::convert::identity)
 }
 
 /// The leader `cluster` sends to, if known.
 ///
 /// # Errors
 ///
-/// The handle's failures.
+/// [`Status::Internal`] once the queue's accounting failed, and the
+/// handle's failures.
 pub(crate) fn leader(cluster: Handle) -> Result<Option<u64>, Status> {
-    table().with(cluster, |entry| entry.client.leader())
+    table()
+        .with(cluster, |entry| {
+            entry.intact()?;
+            Ok(entry.client.leader())
+        })
+        .and_then(core::convert::identity)
 }
 
 /// The bounds the cluster advertised to `cluster`'s session.
 ///
 /// # Errors
 ///
-/// [`Status::NotRegistered`] without a session, and the handle's failures.
+/// [`Status::NotRegistered`] without a session, [`Status::Internal`] once
+/// the queue's accounting failed, and the handle's failures.
 pub(crate) fn bounds(cluster: Handle) -> Result<Bounds, Status> {
     table()
-        .with(cluster, |entry| entry.client.bounds().map(Bounds::of))?
+        .with(cluster, |entry| {
+            entry.intact()?;
+            Ok(entry.client.bounds().map(Bounds::of))
+        })??
         .ok_or(Status::NotRegistered)
 }
 

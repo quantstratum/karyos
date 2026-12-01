@@ -1,0 +1,3 @@
+### Added
+
+- `karyos_cluster::ingress`, the first half of R-CORE-6: ingress sessions over an application-provided guarded publication (`Route`: publication and session), several per publication, each with its own lanes; the leader admission callback (`Admission`) run before append, whose rejection (`Rejection`, with `decided_by`) is never appended and carries no event identity; and response routing that refuses a response addressed to a route not authorised for its client (`Ingress::route_response`). The end-to-end guard kill waits for the replicated guards (karyos#683); deduplication and retry are karyos#750 (karyos#743, part).

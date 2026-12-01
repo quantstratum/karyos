@@ -55,9 +55,10 @@ inside a string, is a failure. So `text="a # b"` is one token, the name
 | `expect` | an optional status name, then `name=value` results | Checks the last call |
 | `since` | a step | Format 2 only, and required there (Format 2) |
 | `feature` | a feature name | Format 2 only; repeatable (Format 2) |
+| `released` | `MAJOR.MINOR.PATCH` | Format 2 only: the released header the scenario is a client of (Released headers) |
 | `op` | an op name, then `name=value` arguments | Format 2 only: runs the op (Format 2) |
 
-`format`, `id`, `abi`, `covers` and `since` come once each, and
+`format`, `id`, `abi`, `covers`, `since` and `released` come once each, and
 `feature` once per feature, in any order after `format` and all before
 the first step. A step is a `call` or an `op`; every step is followed by
 exactly one `expect`, before the next step. A scenario has at least one
@@ -198,6 +199,39 @@ a failure.
   the raw C answers: a second close is `ok` where the C ABI answers
   `KARYOS_E_CLOSED`. Every runner runs it, the reference runner through
   its adapter.
+
+### Released headers
+
+`released` names a released header, `MAJOR.MINOR.PATCH` of the
+scenario's `abi`, and makes the scenario a client built against it: an
+older ABI version running against the newer library under test (SPEC.md
+§13, "older minor ABI client against a newer library"). The header's
+struct manifest is `../abi/released/<MAJOR.MINOR.PATCH>.txt` from this
+directory (`share/karyos/abi/released/` in the libkaryos package), the
+manifest the release published, whose first line is
+`abi_version=<MAJOR.MINOR.PATCH>` and whose `struct <name> size=<n>`
+lines give each struct's size. Before any step runs, a runner checks:
+
+- the manifest exists, and its version is the one named;
+- the scenario's steps are all `call`;
+- every call passes only structs the scenario sizes, or none: the
+  calls of Calls but `karyos_client_add_subscription_as`,
+  `karyos_client_add_publication_with_roles`, the poll, outcome, list
+  and `karyos_cluster_client_*` calls, which pass a struct at the size
+  of the runner's own header;
+- every sized struct a call passes (Calls, Sized structs: `size`,
+  `detail_size`, `accepted_size`) is named, never left at the size of
+  the runner's own header, and equals that struct's `size=` in the
+  manifest;
+- every such struct is in the manifest.
+
+Any of these failing fails the scenario, so a scenario whose expected
+sizes drift from what the release published never passes. A runner then
+initialises each options struct of a `released` scenario at its size
+in the released header (the `*_options_init_sized` call given that
+size), as a client of that header does, never at its own header's
+size, so the fields later versions added keep the library's defaults
+for a struct that ends before them.
 
 ### Steps
 
@@ -622,7 +656,8 @@ A scenario fails, and is reported as failed, on any of these:
   the scenario, never skips it, so an older runner never passes a newer
   scenario by ignoring part of it;
 - a header line repeated, missing, or after a step; `since` missing in
-  format 2; `since`, `feature`, `op` or `>=` in format 1;
+  format 2; `since`, `feature`, `released`, `op` or `>=` in format 1;
+- in a `released` scenario, a breach of Released headers;
 - a step without its `expect`, an `expect` without a step, no step at
   all, or `call` and `op` in one scenario;
 - an op used without the feature it needs, or an object argument not

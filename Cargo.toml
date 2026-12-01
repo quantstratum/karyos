@@ -125,5 +125,11 @@ dbg_macro = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
 
+# The follower model's exhaustive search (crates/karyos-cluster/tests/
+# guards_follower_model.rs, karyos#683) runs in the gate's test profile;
+# optimised, it reaches a larger bound within the gate's hour.
+[profile.dev.package.karyos-cluster]
+opt-level = 3
+
 [profile.release]
 debug = "line-tables-only"

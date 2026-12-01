@@ -263,6 +263,11 @@ impl<N: Node<M>, M: Clone + Debug> ClusterSim<N, M> {
         self.slot(id).map(|slot| &slot.node)
     }
 
+    /// The node `id`, to change.
+    pub fn node_mut(&mut self, id: NodeId) -> Option<&mut N> {
+        self.slot_mut(id).map(|slot| &mut slot.node)
+    }
+
     fn slot(&self, id: NodeId) -> Option<&Slot<N>> {
         self.nodes.get(usize::try_from(id).ok()?)
     }
@@ -422,6 +427,34 @@ impl<N: Node<M>, M: Clone + Debug> ClusterSim<N, M> {
         slot.node.restart(now);
         self.absorb();
         self.note(format!("node {id} restarted at {now}"));
+        Ok(())
+    }
+
+    /// Moves `id`'s clock ahead by `by` now: a clock offset applied at a
+    /// step (R-CORE-4's skewed clock, quantstratum/karyos#748). A node's
+    /// time never goes back, so a node is put behind by moving the
+    /// others ahead. A node that is down keeps the step.
+    ///
+    /// # Errors
+    ///
+    /// [`NodeError::Unknown`], and [`NodeError::Clock`] when the node's
+    /// time would no longer fit in `u64`; nothing changes.
+    pub fn step_clock(&mut self, id: NodeId, by: u64) -> Result<(), NodeError> {
+        let slot = self.slot(id).ok_or(NodeError::Unknown(id))?;
+        let mut clock = slot.clock.clone();
+        let overflow = ClockError::Overflow {
+            base: self.base.get(),
+            offset: clock.offset,
+            drift_ppm: clock.drift_ppm,
+        };
+        clock.offset = clock
+            .offset
+            .checked_add(by)
+            .ok_or(NodeError::Clock(id, overflow))?;
+        let now = clock.now().map_err(|error| NodeError::Clock(id, error))?;
+        let slot = self.slot_mut(id).ok_or(NodeError::Unknown(id))?;
+        slot.clock = clock;
+        self.note(format!("node {id} clock stepped by {by} to {now}"));
         Ok(())
     }
 

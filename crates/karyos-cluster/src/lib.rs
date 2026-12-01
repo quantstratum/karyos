@@ -33,6 +33,7 @@ pub mod guard_delivery;
 pub mod guard_follower;
 pub mod guards;
 pub mod hard_state;
+pub mod ingress;
 pub mod log;
 pub mod mark;
 pub mod membership;

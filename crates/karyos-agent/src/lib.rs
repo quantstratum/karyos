@@ -74,6 +74,7 @@ pub mod api;
 pub mod catalog;
 pub mod cli;
 pub mod cluster_admin;
+pub mod cluster_view;
 pub mod exporter;
 pub mod journal;
 pub mod json;

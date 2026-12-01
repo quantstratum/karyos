@@ -1067,6 +1067,7 @@ fn alert_json(out: &mut Out<'_>, alert: &Alert) {
                 AlertKind::Loss => "loss",
                 AlertKind::GuardAck => "guard_ack",
                 AlertKind::JournalGap => "journal_gap",
+                AlertKind::ClusterLag => "cluster_lag",
             },
         );
         fields.number("stream", alert.stream);
@@ -1885,4 +1886,56 @@ fn limiter(out: &mut Out<'_>, limiter: &Limiter) {
             fields.number("refusals", refusals);
         }
     });
+}
+
+/// `cluster-view` as one JSON object (karyos#703;
+/// [`crate::cluster_view`]): the Cluster's name, the host time of the
+/// read, the node's role, term, leader, commit and applied indices, each
+/// member with its progress and lag (`null` where the node does not know
+/// them), and the lag alerts firing.
+#[must_use]
+pub fn cluster_view(
+    cluster: &str,
+    view: &crate::cluster_view::ClusterView,
+    read_ns: u64,
+    alerts: &[Alert],
+) -> String {
+    let mut text = String::new();
+    Out(&mut text).object(|fields| {
+        fields.string("cluster", cluster);
+        fields.number("read_ns", read_ns);
+        fields.number("node", view.node);
+        fields.string("role", view.role.name());
+        fields.number("term", view.term);
+        fields
+            .key("leader")
+            .option(view.leader, |out, leader| out.number(leader));
+        fields.number("commit", view.commit);
+        fields.number("applied", view.applied);
+        fields.key("members").array(&view.members, |out, member| {
+            out.object(|fields| {
+                fields.number("id", member.id);
+                fields.key("voter").bool(member.voter);
+                fields
+                    .key("matched")
+                    .option(member.matched, |out, matched| out.number(matched));
+                fields
+                    .key("lag")
+                    .option(view.lag(member), |out, lag| out.number(lag));
+            });
+        });
+        fields
+            .key("alerts")
+            .array(alerts, |out, alert| alert_json(out, alert));
+    });
+    text
+}
+
+/// A `cluster-view` refusal (karyos#703): `{"error":"unknown cluster"}` or
+/// `{"error":"view unavailable"}`.
+#[must_use]
+pub fn view_refusal(refusal: crate::cluster_admin::ViewRefusal) -> String {
+    let mut text = String::new();
+    Out(&mut text).object(|fields| fields.string("error", &refusal.to_string()));
+    text
 }

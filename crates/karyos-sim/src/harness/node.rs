@@ -2282,6 +2282,13 @@ pub struct ServerNode<C: ConsensusCore> {
     since_bytes: (u64, u64),
     /// The fault its driver injects (karyos#1038, tests).
     drive_fault: DriveFault,
+    /// Armed by [`ServerNode::arm_crash_before_reply`]: the next replies
+    /// it would release are dropped and it is due to crash.
+    crash_before_reply: bool,
+    /// The first reply dropped so (its client, index and sequence), and
+    /// where in the observations it was dropped: the harness crashes the
+    /// server ([`ServerNode::take_crash_due`]).
+    crash_due: Option<(NodeId, u64, u64, usize)>,
     /// Its service answers differently (karyos#1038, tests).
     #[cfg(feature = "test-hooks")]
     alters_responses: bool,
@@ -2447,6 +2454,8 @@ impl<C: ConsensusCore> ServerNode<C> {
             since_bytes: (0, 0),
             base: None,
             drive_fault: DriveFault::None,
+            crash_before_reply: false,
+            crash_due: None,
             #[cfg(feature = "test-hooks")]
             alters_responses: false,
             ready: ReadyBuf::default(),
@@ -2507,6 +2516,8 @@ impl<C: ConsensusCore> ServerNode<C> {
             since_bytes: (0, 0),
             base: None,
             drive_fault: DriveFault::None,
+            crash_before_reply: false,
+            crash_due: None,
             #[cfg(feature = "test-hooks")]
             alters_responses: false,
             ready: ReadyBuf::default(),
@@ -3388,6 +3399,23 @@ impl<C: ConsensusCore> ServerNode<C> {
         self.running.is_some()
     }
 
+    /// Arms the crash between commit and response (R-CORE-4's hook 1,
+    /// quantstratum/karyos#748): the next drive that queues a reply drops
+    /// every reply it queued, unsent, after the entries are committed and
+    /// applied, and leaves the server due to crash
+    /// ([`ServerNode::take_crash_due`]). It drops every reply until it
+    /// crashes; a crash disarms it.
+    pub fn arm_crash_before_reply(&mut self) {
+        self.crash_before_reply = true;
+    }
+
+    /// The first reply an armed crash dropped (its client, index and
+    /// sequence) and the number of observations recorded before the drop,
+    /// once: the harness then crashes the server.
+    pub fn take_crash_due(&mut self) -> Option<(NodeId, u64, u64, usize)> {
+        self.crash_due.take()
+    }
+
     /// The core, while up.
     #[must_use]
     pub fn core(&self) -> Option<&C> {
@@ -3505,6 +3533,25 @@ impl<C: ConsensusCore> ServerNode<C> {
                     .push(Observation::Drive { node, step });
             },
         );
+        // Armed to crash between commit and response (R-CORE-4's hook 1,
+        // quantstratum/karyos#748): the entries are committed and applied,
+        // and every reply this drive queued is dropped unsent; the harness
+        // crashes the server before the next step.
+        // It stays armed until the crash, so a later drive in the same
+        // step (a retransmission answered from the retained response)
+        // drops its replies too: no reply leaves before the crash.
+        let dropped = self.crash_before_reply && !self.answering.replies.is_empty();
+        if dropped {
+            if self.crash_due.is_none() {
+                let seen = self.recorder.borrow().observations.len();
+                self.crash_due = self
+                    .answering
+                    .replies
+                    .first()
+                    .map(|reply| (reply.client, reply.index, reply.sequence, seen));
+            }
+            self.answering.replies.clear();
+        }
         // The replies leave through the simulated network, which carries
         // each as its own message, as a process's connection carries the
         // bytes its application queued: the network's, not the
@@ -3542,6 +3589,7 @@ impl<C: ConsensusCore> ServerNode<C> {
             }
             if let Some(applied) = done.applied
                 && done.answered
+                && !dropped
             {
                 // The evidence of a retry is a retained answer actually sent
                 // to a waiting client, not a replica's application.
@@ -4254,6 +4302,8 @@ impl<C: ConsensusCore> Node<Wire<C::Message>> for ServerNode<C> {
     fn crash(&mut self) {
         self.running = None;
         self.pending.clear();
+        self.crash_before_reply = false;
+        self.crash_due = None;
         // Its transfers die with it: the restart's store reopen removes
         // what a receive wrote, unpublished.
         self.incoming = None;
@@ -4853,6 +4903,14 @@ impl<C: ConsensusCore> Member<C> {
     /// The server, if it is one.
     #[must_use]
     pub fn server(&self) -> Option<&ServerNode<C>> {
+        match self {
+            Self::Server(server) => Some(server),
+            Self::Client(_) => None,
+        }
+    }
+
+    /// The server, if it is one, to change.
+    pub fn server_mut(&mut self) -> Option<&mut ServerNode<C>> {
         match self {
             Self::Server(server) => Some(server),
             Self::Client(_) => None,

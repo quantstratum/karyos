@@ -258,34 +258,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         .filter(|record| record.context.domain == Domain::Sender)
         .max_by_key(|record| record.seq)
         .unwrap();
-    let forged_keys = ChannelKeys::new(&[&crate::wire_keys::parse(
-        "3-1.key",
-        b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=16\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=9999999999999999999999999999999999999999999999999999999999999999\nchannel_id=7\nstream_id=6\n",
-    )
-    .unwrap()])
-    .unwrap();
-    let mut sealer = EncSealer::new(
-        &forged_keys,
-        None,
-        last.context,
-        crate::wire_enc::monotonic_ns,
-    )
-    .unwrap();
-    // Sequences ahead of every genuine one of the run: each forged datagram
-    // passes the replay precheck and is refused for its tag.
-    sealer.key().set_next_seq(last.seq + 10 * rate * SECONDS);
-    let pool: Arc<Vec<Vec<u8>>> = (0..POOL)
-        .map(|_| {
-            let mut bytes = vec![0_u8; MAX_SEALED];
-            bytes[..last.frames.len()].copy_from_slice(&last.frames);
-            let length = sealer
-                .seal(&mut bytes, last.frames.len() + FORGED_PAD)
-                .unwrap();
-            bytes.truncate(length);
-            bytes
-        })
-        .collect::<Vec<_>>()
-        .into();
+    let pool = forged_pool(&last, rate);
     let forged_length = pool[0].len();
     // The forger: a duplicate of the publisher's own socket, so its
     // datagrams name the bound publication's source, sending to the
@@ -300,6 +273,8 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
     };
     let before = refusals(&rig);
     let unmatched_before = unmatched_replies(&rig, slot);
+    let undispatched_before = rig.agents.receiver.role.enc_too_old_undispatched();
+    let rttm_ignored_before = rig.agents.receiver.counters().rttm_replies_ignored;
     let epochs = rig.agents.receiver.role.enc_epochs(slot);
     let challenges = rig.agents.receiver.role.posted_challenges().len();
     let committed_before = rig.agents.receiver.counters().data_committed;
@@ -324,49 +299,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
     // The flood, on its own thread, on its own schedule from the start
     // both loads share: forged sent, send calls refused, largest lag.
     let forgers = r4_forgers(forged_rate);
-    let floods: Vec<_> = (0..forgers)
-        .map(|share| {
-            let go = Arc::clone(&go);
-            let pool = Arc::clone(&pool);
-            let route = RouteAddr::new(receiver_address);
-            let mut forger = rig.agents.sender.tx_socket(rig.publisher).unwrap();
-            std::thread::spawn(move || {
-                while !go.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                let start = Instant::now();
-                let (mut sent, mut refused, mut late_ns) = (0_u64, 0_u64, 0_u64);
-                let mut batch: [&[u8]; SEND_BATCH] = [&[]; SEND_BATCH];
-                loop {
-                    let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
-                    if elapsed >= total_ns {
-                        break;
-                    }
-                    // This thread's share of the datagrams due by now.
-                    let due =
-                        (elapsed * forged_rate / 1_000_000_000 + forgers - 1 - share) / forgers;
-                    let behind = due.saturating_sub(sent);
-                    late_ns = late_ns.max(behind * forgers * 1_000_000_000 / forged_rate.max(1));
-                    if behind == 0 {
-                        // Nothing due: the core goes back to the agents.
-                        std::thread::yield_now();
-                        continue;
-                    }
-                    let count = usize::try_from(behind.min(SEND_BATCH as u64)).unwrap();
-                    for (at, slot) in batch[..count].iter_mut().enumerate() {
-                        #[allow(clippy::cast_possible_truncation, reason = "below POOL")]
-                        let index = ((share + forgers * (sent + at as u64)) % POOL) as usize;
-                        *slot = &pool[index];
-                    }
-                    match forger.send(&route, &batch[..count]) {
-                        SendResult::Sent { sent: more, .. } if more > 0 => sent += more as u64,
-                        _ => refused += 1,
-                    }
-                }
-                (sent, refused, late_ns)
-            })
-        })
-        .collect();
+    let floods = spawn_forgers(&rig, forgers, forged_rate, &pool, receiver_address, &go);
     go.store(true, Ordering::Release);
     let start = Instant::now();
     let done = AtomicBool::new(false);
@@ -494,6 +427,10 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
     }
     let after = refusals(&rig);
     let unmatched = unmatched_replies(&rig, slot) - unmatched_before;
+    // Genuine RTTM REPLYs that gave no sample (late, duplicate or naming
+    // a probe no longer pending): refused by their handler, never
+    // committed (H8-38, H8-41).
+    let rttm_ignored = rig.agents.receiver.counters().rttm_replies_ignored - rttm_ignored_before;
     let forged = rig.agents.receiver.role.watched_in();
     let drops = forged_sent.saturating_sub(forged);
     let new_challenges = rig.agents.receiver.role.posted_challenges().len() - challenges;
@@ -554,6 +491,19 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         before.total()
     );
     let _ = writeln!(report, "rejections after: {after:?}");
+    let _ = writeln!(
+        report,
+        "too old: {} (of shard datagrams pushed out of the window between their receive and \
+         their dispatch: {})",
+        after.get(EncRejection::TooOld) - before.get(EncRejection::TooOld),
+        rig.agents.receiver.role.enc_too_old_undispatched() - undispatched_before
+    );
+    let _ = writeln!(
+        report,
+        "genuine datagrams their handler refused (enc_inner={}): unmatched NAK_REPLYs={unmatched} \
+         ignored RTTM REPLYs={rttm_ignored}",
+        after.get(EncRejection::InnerRejected) - before.get(EncRejection::InnerRejected)
+    );
     let _ = writeln!(
         report,
         "verifier pool (ADR-0126): verifiers={} slots={} enc_verify_busy={} in_flight_after={}",
@@ -656,13 +606,24 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
     // the hole (H8-34). Each is an unmatched reply of the repair state,
     // never committed; nothing else is refused.
     let inner = after.get(EncRejection::InnerRejected) - before.get(EncRejection::InnerRejected);
+    // A too-old refusal is only of a shard datagram pushed out of the
+    // window between its receive and its dispatch, each attributed
+    // (ADR-0127 bounds the jobs in flight): any other fails the run.
+    let too_old = after.get(EncRejection::TooOld) - before.get(EncRejection::TooOld);
+    let undispatched = rig.agents.receiver.role.enc_too_old_undispatched() - undispatched_before;
+    assert_eq!(
+        too_old, undispatched,
+        "{too_old} too-old refusals, {undispatched} pushed out before their dispatch\n{report}"
+    );
+    // A genuine RTTM REPLY that gave no sample is refused the same way: on
+    // a real link a REPLY can arrive after its probe stopped pending.
     assert!(
-        inner <= unmatched,
-        "{inner} > {unmatched} unmatched NAK_REPLYs\n{report}"
+        inner <= unmatched + rttm_ignored,
+        "{inner} > {unmatched} unmatched NAK_REPLYs + {rttm_ignored} ignored RTTM REPLYs\n{report}"
     );
     assert_eq!(
         after.total() - before.total(),
-        tags + busy + inner,
+        tags + busy + inner + too_old,
         "{report}"
     );
     assert_eq!(delivered, appended, "{report}");
@@ -674,6 +635,101 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         "{report}"
     );
     report
+}
+
+/// [`POOL`] distinct datagrams forged after `last`, the publisher's last
+/// genuine seal: its context under a wrong key, with sequences ahead of
+/// every genuine one of a run at `rate`, so each passes the replay
+/// precheck and is refused for its tag.
+fn forged_pool(last: &crate::wire_enc::SealedRecord, rate: u64) -> Arc<Vec<Vec<u8>>> {
+    let forged_keys = ChannelKeys::new(&[&crate::wire_keys::parse(
+        "3-1.key",
+        b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=16\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=9999999999999999999999999999999999999999999999999999999999999999\nchannel_id=7\nstream_id=6\n",
+    )
+    .unwrap()])
+    .unwrap();
+    let mut sealer = EncSealer::new(
+        &forged_keys,
+        None,
+        last.context,
+        crate::wire_enc::monotonic_ns,
+    )
+    .unwrap();
+    // Sequences ahead of every genuine one of the run: each forged datagram
+    // passes the replay precheck and is refused for its tag.
+    sealer.key().set_next_seq(last.seq + 10 * rate * SECONDS);
+    (0..POOL)
+        .map(|_| {
+            let mut bytes = vec![0_u8; MAX_SEALED];
+            bytes[..last.frames.len()].copy_from_slice(&last.frames);
+            let length = sealer
+                .seal(&mut bytes, last.frames.len() + FORGED_PAD)
+                .unwrap();
+            bytes.truncate(length);
+            bytes
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+/// The flood: `forgers` threads, each on its own duplicate of the
+/// publisher's socket (so its datagrams name the bound publication's
+/// source) and its share of `forged_rate`, sending `pool` to
+/// `receiver_address` from when `go` is set for [`SECONDS`]. Each returns
+/// the forged datagrams it sent, its refused send calls and its largest
+/// lag.
+fn spawn_forgers(
+    rig: &Rig,
+    forgers: u64,
+    forged_rate: u64,
+    pool: &Arc<Vec<Vec<u8>>>,
+    receiver_address: std::net::SocketAddr,
+    go: &Arc<AtomicBool>,
+) -> Vec<std::thread::JoinHandle<(u64, u64, u64)>> {
+    let total_ns = SECONDS * 1_000_000_000;
+    (0..forgers)
+        .map(|share| {
+            let go = Arc::clone(go);
+            let pool = Arc::clone(pool);
+            let route = RouteAddr::new(receiver_address);
+            let mut forger = rig.agents.sender.tx_socket(rig.publisher).unwrap();
+            std::thread::spawn(move || {
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                let start = Instant::now();
+                let (mut sent, mut refused, mut late_ns) = (0_u64, 0_u64, 0_u64);
+                let mut batch: [&[u8]; SEND_BATCH] = [&[]; SEND_BATCH];
+                loop {
+                    let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                    if elapsed >= total_ns {
+                        break;
+                    }
+                    // This thread's share of the datagrams due by now.
+                    let due =
+                        (elapsed * forged_rate / 1_000_000_000 + forgers - 1 - share) / forgers;
+                    let behind = due.saturating_sub(sent);
+                    late_ns = late_ns.max(behind * forgers * 1_000_000_000 / forged_rate.max(1));
+                    if behind == 0 {
+                        // Nothing due: the core goes back to the agents.
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let count = usize::try_from(behind.min(SEND_BATCH as u64)).unwrap();
+                    for (at, slot) in batch[..count].iter_mut().enumerate() {
+                        #[allow(clippy::cast_possible_truncation, reason = "below POOL")]
+                        let index = ((share + forgers * (sent + at as u64)) % POOL) as usize;
+                        *slot = &pool[index];
+                    }
+                    match forger.send(&route, &batch[..count]) {
+                        SendResult::Sent { sent: more, .. } if more > 0 => sent += more as u64,
+                        _ => refused += 1,
+                    }
+                }
+                (sent, refused, late_ns)
+            })
+        })
+        .collect()
 }
 
 /// The ERR NAK_REPLYs the repair state of the image at `slot` found
@@ -815,3 +871,6 @@ fn an_underloaded_r4_run_is_refused() {
         assert!(ok(100, load(full, full, full, 0, samples - 1)).is_err());
     }
 }
+
+/// H10 R4 between two hosts (karyos#650): the same run, split.
+mod two_host;
