@@ -5343,6 +5343,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .subscription_auth
                         .iter()
                         .position(|auth| auth.endpoint == endpoint && auth.stream_id == stream_id);
+                    let encrypted = self.enc.subscription(endpoint, stream_id);
                     let mut intake = Intake {
                         endpoint,
                         now,
@@ -5350,9 +5351,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         sessions,
                         work: 0,
                     };
-                    match protected {
-                        Some(index) => intake.register_sealed_to(control, &register, index),
-                        None => intake.register_to(control, register),
+                    match (protected, encrypted) {
+                        (Some(index), _) => intake.register_sealed_to(control, &register, index),
+                        (None, Some(index)) => {
+                            intake.register_enc_sealed_to(control, &register, index)
+                        }
+                        (None, None) => intake.register_to(control, register),
                     }
                 }
                 None => false,
@@ -6273,6 +6277,51 @@ impl<T: StreamTerms> Intake<'_, T> {
             .subscription_auth
             .get_mut(index)
             .and_then(|auth| auth.seal_register(register, &mut bytes))
+        else {
+            self.role.count(|c| &mut c.registers_unsealed);
+            return false;
+        };
+        let Some(raw) = bytes.get(..length).and_then(SealedBytes::copy) else {
+            return false;
+        };
+        #[cfg(test)]
+        self.role.posted_challenges.push((self.endpoint, *register));
+        self.forward(ControlItem::Raw {
+            endpoint: self.endpoint,
+            destination: control,
+            bytes: raw,
+            generation,
+        })
+    }
+
+    /// [`Intake::register_sealed_to`] for an encrypted subscription, its
+    /// subscription at `index`: the REGISTER goes in domain 7 with its
+    /// `preg` trailer, or not at all (ADR-0130 decision 2).
+    fn register_enc_sealed_to(
+        &mut self,
+        control: SocketAddr,
+        register: &Control,
+        index: usize,
+    ) -> bool {
+        if !answerable(control) {
+            self.role.count(|c| &mut c.unanswerable_source);
+            return false;
+        }
+        let address = SocketAddr::new(normalized(control).ip(), 0);
+        if self.role.register_rates.admit(address, self.now).is_err() {
+            self.role.count(|c| &mut c.registers_rate_limited);
+            return false;
+        }
+        let generation = self.role.keys_applied;
+        let boot = crate::wire_enc::id128(self.role.sessions.boot_id());
+        let mut bytes = [0u8; karyos_protocol::network::MAX_CONTROL_LENGTH
+            + crate::wire_enc::MAX_CONTROL_ENVELOPE];
+        let Some(length) = self
+            .role
+            .enc
+            .subscriptions
+            .get_mut(index)
+            .and_then(|subscription| subscription.seal_register(boot, register, &mut bytes))
         else {
             self.role.count(|c| &mut c.registers_unsealed);
             return false;
@@ -9690,10 +9739,7 @@ impl<T: StreamTerms> SenderRole<T> {
         // takes one (design 3.2): until then it acts only from the endpoint
         // its verified establishment was answered at (ADR-0130 decision 3).
         outbound.registration().is_some()
-            && self
-                .publication_auth_index(endpoint, alias)
-                .and_then(|index| self.publication_auth.get(index))
-                .is_some_and(|auth| auth.bound_at(receiver_id, normalized(source)))
+            && self.registrant_at(endpoint, alias, receiver_id, normalized(source))
     }
 
     /// Installs the session sealer of a verified establishment on the
@@ -11713,10 +11759,12 @@ impl<T: StreamTerms> SenderRole<T> {
         let quarantine = self.membership.receiver_timeout;
         // An authenticated registrant takes a slot only at the endpoint its
         // verified establishment was answered at (ADR-0130 decision 3).
-        let elsewhere = self
-            .publication_auth_index(endpoint, status.alias)
-            .and_then(|index| self.publication_auth.get(index))
-            .is_some_and(|auth| !auth.bound_at(status.receiver.receiver_id, normalized(source)));
+        let elsewhere = !self.registrant_at(
+            endpoint,
+            status.alias,
+            status.receiver.receiver_id,
+            normalized(source),
+        );
         if elsewhere {
             self.count(|c| &mut c.registrants_refused);
             self.remove_binding(index, now, |c| &mut c.registrants_refused);
@@ -11764,6 +11812,35 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
+    /// Whether `receiver_id`'s protected establishment on the publication
+    /// `alias` was answered at `source` (ADR-0130 decision 3; #1335 review
+    /// M1): the bound endpoint of an authenticated one, the parked one of
+    /// an encrypted one. A trusted publication has no establishment to
+    /// check: always.
+    fn registrant_at(
+        &self,
+        endpoint: EndpointId,
+        alias: Alias,
+        receiver_id: u64,
+        source: SocketAddr,
+    ) -> bool {
+        if let Some(auth) = self
+            .publication_auth_index(endpoint, alias)
+            .and_then(|index| self.publication_auth.get(index))
+        {
+            return auth.bound_at(receiver_id, source);
+        }
+        match self
+            .enc
+            .publications
+            .iter()
+            .find(|publication| publication.endpoint == endpoint && publication.alias == alias)
+        {
+            Some(publication) => publication.parked_at(receiver_id, source),
+            None => true,
+        }
+    }
+
     /// Installs the domain 1 sealer of an authenticated dynamic
     /// publication's registrant at `destination`, once its first valid SM
     /// took its slot (ADR-0130 decision 3): until then the target stays
@@ -11775,6 +11852,31 @@ impl<T: StreamTerms> SenderRole<T> {
         alias: Alias,
         receiver_id: u64,
     ) {
+        // An encrypted registrant's parked sealer, answered here.
+        if let Some(sealer) = self
+            .enc
+            .publications
+            .iter_mut()
+            .find(|publication| publication.endpoint == endpoint && publication.alias == alias)
+            .and_then(|publication| publication.unpark(receiver_id, normalized(destination)))
+        {
+            let fence = Arc::clone(&self.key_generation);
+            let installed = self
+                .publications
+                .iter_mut()
+                .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+                .is_some_and(|outbound| {
+                    let installed = outbound
+                        .install_enc_sealer_to(destination, receiver_id, sealer)
+                        .is_ok();
+                    outbound.set_key_fence(fence);
+                    installed
+                });
+            if installed {
+                self.count(|c| &mut c.auth_sealers_installed);
+            }
+            return;
+        }
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return;
         };
@@ -11917,8 +12019,16 @@ impl<T: StreamTerms> SenderRole<T> {
         use karyos_protocol::network::{Registration, RegistrationReason};
         use publish_auth::RegisterReason;
 
-        let Some(stream_id) = receive_auth::envelope_alias(bytes).map(|alias| alias.stream_id)
-        else {
+        // Each class's own header: the encrypted one lays its selectors out
+        // apart from the authenticated one.
+        let stream_id = if crate::wire_enc::is_envelope(bytes) {
+            crate::wire_enc::header(bytes)
+                .ok()
+                .map(|head| head.stream_id)
+        } else {
+            receive_auth::envelope_alias(bytes).map(|alias| alias.stream_id)
+        };
+        let Some(stream_id) = stream_id else {
             self.count(|c| &mut c.reg_rejected);
             return;
         };
@@ -11934,17 +12044,23 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(alias) = self.publications.get(at).map(|outbound| outbound.alias()) else {
             return;
         };
-        let Some(index) = self
+        // Its class: an authenticated or an encrypted dynamic publication.
+        let auth = self
             .publication_auth_index(endpoint, alias)
             .filter(|&index| {
                 self.publication_auth
                     .get(index)
                     .is_some_and(|auth| auth.registers())
-            })
-        else {
+            });
+        let enc = self.enc.publications.iter().position(|publication| {
+            publication.endpoint == endpoint
+                && publication.alias == alias
+                && publication.registers()
+        });
+        if auth.is_none() && enc.is_none() {
             self.count(|c| &mut c.registers_unknown);
             return;
-        };
+        }
         let Some(policy) = self
             .publications
             .get(at)
@@ -11955,11 +12071,19 @@ impl<T: StreamTerms> SenderRole<T> {
         let Ok(source) = self.registrations.admit(policy, source, now) else {
             return;
         };
-        let verified = match self
-            .publication_auth
-            .get_mut(index)
-            .map(|auth| auth.open_register(bytes))
-        {
+        let opened = match (auth, enc) {
+            (Some(index), _) => self
+                .publication_auth
+                .get_mut(index)
+                .map(|auth| auth.open_register(bytes).map(Ok)),
+            (None, Some(index)) => self
+                .enc
+                .publications
+                .get_mut(index)
+                .map(|publication| publication.open_register(bytes).map(Err)),
+            (None, None) => None,
+        };
+        let verified = match opened {
             Some(Ok(verified)) => verified,
             Some(Err(reason)) => {
                 self.count(match reason {
@@ -11975,7 +12099,10 @@ impl<T: StreamTerms> SenderRole<T> {
             }
             None => return,
         };
-        let register = verified.register;
+        let register = match &verified {
+            Ok(auth) => auth.register,
+            Err(enc) => enc.register,
+        };
         let Some(state) = self.registrant_state(at, endpoint, source, register.receiver, now)
         else {
             return;
@@ -11992,10 +12119,18 @@ impl<T: StreamTerms> SenderRole<T> {
             .register_verified(policy, source, &register, state, now)
         {
             RegisterOutcome::Announce { source } => {
-                let accepted = self
-                    .publication_auth
-                    .get_mut(index)
-                    .map(|auth| auth.accept_register(&verified));
+                let accepted = match (&verified, auth, enc) {
+                    (Ok(verified), Some(index), _) => self
+                        .publication_auth
+                        .get_mut(index)
+                        .map(|auth| auth.accept_register(verified)),
+                    (Err(verified), _, Some(index)) => self
+                        .enc
+                        .publications
+                        .get_mut(index)
+                        .map(|publication| publication.accept_register(verified)),
+                    _ => None,
+                };
                 if !matches!(accepted, Some(Ok(()))) {
                     self.count(|c| &mut c.reg_full);
                     return;

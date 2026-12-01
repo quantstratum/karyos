@@ -1457,7 +1457,24 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                                 .ok_or(DriverError::AuthenticatedRefused {
                                     reason: crate::error::AuthRefusal::NoKeyStore,
                                 })?;
-                        Some(wire.enc_publication_binding(enc, &publication(endpoint))?)
+                        // A dynamic publication's roster (ADR-0130
+                        // decision 1), as for the authenticated class.
+                        let roster = enc.receivers.as_slice();
+                        let dynamic = match outbound.registration() {
+                            Some(policy) => {
+                                let off_roster = policy.required().iter().any(|required| {
+                                    !roster.iter().any(|entry| entry.receiver_id == *required)
+                                });
+                                if off_roster || roster.len() > max_destinations {
+                                    return Err(DriverError::AuthenticatedRefused {
+                                        reason: crate::error::AuthRefusal::PairwiseKey,
+                                    });
+                                }
+                                true
+                            }
+                            None => false,
+                        };
+                        Some(wire.enc_publication_binding(enc, &publication(endpoint), dynamic)?)
                     }
                     Some(super::wire::Protected::Auth(auth)) => {
                         outbound

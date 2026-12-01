@@ -173,6 +173,143 @@ fn an_authenticated_dynamic_publication_registers_its_roster_and_serves_each_reg
     assert!(registrations(&publisher).registered >= 2);
 }
 
+/// A `profile_id=16` channel key file of `stream_id` under `key_id`.
+fn enc_channel_key(key_id: u32, stream_id: i32) -> String {
+    format!(
+        "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=channel\nprofile_id=16\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={}\nchannel_id=7\nstream_id={stream_id}\n",
+        "33".repeat(32)
+    )
+}
+
+/// A `profile_id=16` pairwise key file of `receiver_id` under `key_id`.
+fn enc_pairwise(key_id: u32, receiver_id: u64, fill: &str) -> String {
+    pairwise_key(key_id, receiver_id, fill).replace("profile_id=1\n", "profile_id=16\n")
+}
+
+/// The encrypted dynamic publication of `STREAM` at `control`, its roster
+/// the pairwise keys 19 (receiver 77) and 39 (receiver 78).
+fn enc_publication_uri(control: SocketAddr) -> String {
+    format!(
+        "karyos:udp?control={control}|control-mode=dynamic|security=encrypted|channel-key=13|channel-id=7|publisher-id=5|pairwise-key=19;39|receiver-id={RECEIVER};{SECOND}"
+    )
+}
+
+fn enc_roster() -> Vec<(&'static str, String)> {
+    vec![
+        ("13-1.key", enc_channel_key(13, STREAM)),
+        ("19-1.key", enc_pairwise(19, RECEIVER, "44")),
+        ("39-1.key", enc_pairwise(39, SECOND, "66")),
+    ]
+}
+
+/// The encrypted class (ADR-0130 decision 2): two Karyos receivers register
+/// to an encrypted dynamic publication, each in domain 7 under its own
+/// `preg` trailer, establish, take a slot at
+/// their first SM and receive every message in order, sealed toward each
+/// under its own establishment; nothing is refused on the way.
+#[test]
+fn an_encrypted_dynamic_publication_registers_its_roster_and_serves_each_registrant() {
+    const COUNT: u32 = 48;
+
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = enc_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&enc_publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let mut subscribers = Vec::new();
+    for (key_id, receiver_id, name, file) in [
+        (19, RECEIVER, "19-1.key", enc_pairwise(19, RECEIVER, "44")),
+        (39, SECOND, "39-1.key", enc_pairwise(39, SECOND, "66")),
+    ] {
+        let files = [("13-1.key", enc_channel_key(13, STREAM)), (name, file)];
+        let (mut subscriber, keys) = keyed(&borrowed(&files));
+        let channel = parsed(&format!(
+            "karyos:udp?control={control}|control-mode=dynamic|interface=127.0.0.1|security=encrypted|channel-key=13|channel-id=7|publisher-id=5|pairwise-key={key_id}|receiver-id={receiver_id}"
+        ));
+        subscriber
+            .add_dynamic_network_subscription(STREAM, &channel, identity(receiver_id))
+            .unwrap();
+        subscribers.push((subscriber, keys));
+    }
+    let [(first, _), (second, _)] = &mut subscribers[..] else {
+        unreachable!()
+    };
+    let mut images = [None, None];
+    assert!(
+        pump(&mut [&mut publisher, first, second], |drivers| {
+            images[0] = drivers[1].network_image(STREAM, 1);
+            images[1] = drivers[2].network_image(STREAM, 1);
+            images.iter().all(Option::is_some)
+        }),
+        "a registrant never established: {images:?}\nsender {:?}\nregistrations {:?}",
+        sender(&publisher),
+        registrations(&publisher)
+    );
+    let mut readers = [
+        first
+            .subscribe_aggregate(&images[0].unwrap(), Role::Required)
+            .unwrap(),
+        second
+            .subscribe_aggregate(&images[1].unwrap(), Role::Required)
+            .unwrap(),
+    ];
+    let mut lane = publisher
+        .publication(handle.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let (mut sent, mut seen) = (0_u32, [0_u32; 2]);
+    let budget = Budget {
+        work: 256,
+        bytes: 1 << 22,
+    };
+    let delivered = pump(&mut [&mut publisher, first, second], |_| {
+        while sent < COUNT {
+            let mut payload = [0_u8; 160];
+            payload[..4].copy_from_slice(&sent.to_le_bytes());
+            match lane.offer(&payload).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        for (reader, seen) in readers.iter_mut().zip(seen.iter_mut()) {
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(index, *seen, "in order, exactly once");
+                    *seen += 1;
+                },
+                budget,
+            );
+        }
+        seen == [COUNT; 2]
+    });
+    let counters = sender(&publisher);
+    assert!(
+        delivered,
+        "{seen:?} of {COUNT} delivered\nsender {counters:?}\nregistrations {:?}",
+        registrations(&publisher)
+    );
+    assert_eq!(counters.registrants_joined, 2, "{counters:?}");
+    assert!(counters.auth_sealers_installed >= 2, "{counters:?}");
+    assert_eq!(
+        (
+            counters.reg_unauthenticated,
+            counters.reg_off_roster,
+            counters.reg_rejected,
+            counters.reg_wrong_receiver,
+            counters.reg_replay,
+        ),
+        (0, 0, 0, 0, 0),
+        "{counters:?}"
+    );
+    assert!(registrations(&publisher).registered >= 2);
+}
+
 /// `file`'s REGISTER of `receiver` sealed in domain 7 with sequence `seq`,
 /// as a registrant seals it.
 fn sealed_register(file: &KeyFile, receiver: Receiver, seq: u64) -> Vec<u8> {

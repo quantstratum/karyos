@@ -150,9 +150,9 @@ pub(crate) fn unsupported(
 
     match &channel.destination {
         Destination::Multicast { .. } => return Some(Op::Multicast),
-        // A dynamic publication or registering subscription is
-        // authenticated by its roster (ADR-0130); without a guard
-        // authority, as a manual list. Encrypted registration is not yet.
+        // A dynamic publication or registering subscription is protected
+        // by its roster (ADR-0130); an authenticated one without a guard
+        // authority, as a manual list.
         Destination::MultiDestination {
             mode: ControlMode::Dynamic,
             ..
@@ -160,6 +160,7 @@ pub(crate) fn unsupported(
             use karyos_protocol::channel::Security;
             return match &channel.security {
                 Security::Authenticated(auth) if auth.authority.is_none() => extra,
+                Security::Encrypted(_) => extra,
                 _ => Some(Op::Dynamic),
             };
         }
@@ -1242,6 +1243,7 @@ impl WireKeys {
         &mut self,
         channel: &EncryptedChannel,
         publication: &crate::sessions::send::Publication,
+        dynamic: bool,
     ) -> Result<PublicationBinding, DriverError> {
         // The channel file's stream restriction holds on the publisher too
         // (H8-03): the publication's own stream.
@@ -1259,6 +1261,17 @@ impl WireKeys {
         .map_err(|error| enc_refused(error, AuthRefusal::ChannelKey))?;
         enc.sign_with(files.signing)
             .map_err(|error| enc_refused(error, AuthRefusal::ChannelKey))?;
+        // A dynamic publication's receivers are its registration roster
+        // (ADR-0130 decision 1): each may register in domain 7.
+        if dynamic {
+            let roster: Vec<u64> = channel
+                .receivers
+                .as_slice()
+                .iter()
+                .map(|receiver| receiver.receiver_id)
+                .collect();
+            enc.enable_registration(&roster);
+        }
         self.bind_enc_scopes(channel, publication.alias.stream_id)?;
         Ok(PublicationBinding {
             sender: crate::agents::roles::Binding::EncPublication { enc: Box::new(enc) },

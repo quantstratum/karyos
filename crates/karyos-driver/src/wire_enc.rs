@@ -392,11 +392,23 @@ fn still_verifies(secret: &Secret, keys: &dyn crate::wire_auth::KeySet) -> bool 
 /// is never used: a withdrawn sealer or opener refuses before any key is
 /// read.
 fn erase_context(context: &KeyContext) -> Result<KeyContext, ContextError> {
+    // A domain 7 key names no publication (ADR-0130 decision 2); its erase
+    // context, a domain 5 one, takes a placeholder: it keys nothing.
+    let publication = if context.domain.is_stream_scoped() {
+        PublicationIdentity {
+            driver_id: [1; 16],
+            registration_id: 1,
+            incarnation: 1,
+        }
+    } else {
+        context.publication
+    };
     let erase = KeyContext {
         domain: Domain::Setup,
         party_epoch: 0,
         receiver: None,
         salt: Salt::Empty,
+        publication,
         ..*context
     };
     erase.validate()?;
@@ -945,8 +957,9 @@ impl PairwiseFiles {
             .any(|file| file.receiver_id == receiver_id)
     }
 
-    /// The pairwise keys of `receiver` for the target `publication`, the
-    /// first the one that seals, every one verifying. For a sealer
+    /// The pairwise keys of `receiver` for `context`'s target publication,
+    /// or, in domain 7, for its stream (the `preg` keys of ADR-0130
+    /// decision 2), the first the one that seals, every one verifying. For a sealer
     /// (`seal`) the first is the receiver's signing file (H8-06); for an
     /// opener the highest epoch comes first. Allocates nothing.
     ///
@@ -957,7 +970,7 @@ impl PairwiseFiles {
     pub fn keys(
         &self,
         receiver: &ReceiverIdentity,
-        publication: &PublicationIdentity,
+        context: &KeyContext,
         seal: bool,
     ) -> Result<([Option<PairwiseKey>; 2], usize), EncKeyError> {
         let mut out: [Option<PairwiseKey>; 2] = [None, None];
@@ -1000,12 +1013,21 @@ impl PairwiseFiles {
                 file.receiver_id == receiver.receiver_id && file.secret.epoch == epoch
             });
             if let Some(file) = file {
-                *slot = Some(PairwiseKey::derive(
-                    &*file.secret.secret,
-                    epoch,
-                    receiver,
-                    publication,
-                )?);
+                *slot = Some(if context.domain.is_stream_scoped() {
+                    PairwiseKey::derive_register(
+                        &*file.secret.secret,
+                        epoch,
+                        receiver,
+                        context.stream_id,
+                    )?
+                } else {
+                    PairwiseKey::derive(
+                        &*file.secret.secret,
+                        epoch,
+                        receiver,
+                        &context.publication,
+                    )?
+                });
             }
         }
         Ok((out, count))
@@ -1026,7 +1048,7 @@ fn derive(
     let ikm = keys.ikm(context.key_epoch).ok_or(EncKeyError::NoKey)?;
     match (context.domain.is_receiver(), context.receiver, pairwise) {
         (true, Some(receiver), Some(files)) => {
-            let ([first, second], _) = files.keys(&receiver, &context.publication, seal)?;
+            let ([first, second], _) = files.keys(&receiver, &context, seal)?;
             match (first, second) {
                 (Some(a), Some(b)) => Ok(AesGcmSiv::new(ikm, context, &[a, b])?),
                 (Some(a), None) => Ok(AesGcmSiv::new(ikm, context, &[a])?),
@@ -1054,7 +1076,7 @@ fn derive_into(
     let ikm = keys.ikm(context.key_epoch).ok_or(EncKeyError::NoKey)?;
     match (context.domain.is_receiver(), context.receiver, pairwise) {
         (true, Some(receiver), Some(files)) => {
-            let ([first, second], _) = files.keys(&receiver, &context.publication, seal)?;
+            let ([first, second], _) = files.keys(&receiver, &context, seal)?;
             match (first, second) {
                 (Some(a), Some(b)) => Ok(slot.rekey(ikm, context, &[a, b])?),
                 (Some(a), None) => Ok(slot.rekey(ikm, context, &[a])?),
@@ -1087,7 +1109,7 @@ fn refresh_pairwise(
         return Ok(());
     };
     let files = files.ok_or(EncKeyError::Receiver)?;
-    let ([first, second], _) = files.keys(&receiver, &context.publication, seal)?;
+    let ([first, second], _) = files.keys(&receiver, &context, seal)?;
     match (first, second) {
         (Some(a), Some(b)) => Ok(key.set_pairwise(&[a, b])?),
         (Some(a), None) => Ok(key.set_pairwise(&[a])?),
@@ -2865,12 +2887,15 @@ pub fn open_bootstrap_in(
         return Err(EncRejection::SequenceCap);
     }
     rate.charge(KeyKind::Scratch, now_ns)?;
+    // Domain 7 is scoped by its stream, never a publication (ADR-0130
+    // decision 2).
     let publication = match header.domain {
         Domain::Setup => header.publication,
+        Domain::Register => Some(PublicationIdentity::NONE),
         _ => target,
     }
     .ok_or(EncRejection::Party)?;
-    if header.domain == Domain::RspSetup
+    if matches!(header.domain, Domain::RspSetup | Domain::Register)
         && let (Some(files), Some(receiver)) = (pairwise, header.receiver)
         && !files.names(receiver.receiver_id)
     {
