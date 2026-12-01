@@ -103,12 +103,17 @@ compile without its own case.
 | `guard` | ipc, udp | 1 to 64 bytes of `A-Z a-z 0-9 . _ -` |
 | `trace` | ipc, udp | `off`, `all` or `sampled:` `decimal`, at least 1 |
 | `fc` | udp | `min`, `max` or `tagged:` `decimal` (a `u64`, 0 included) |
-| `security` | udp | `trusted` or `encrypted`; `authenticated` is `SecurityUnsupported`. `encrypted` (ADR-0114) takes one unicast `endpoint` only (no `group`, `destinations`, `control` or `paths`), `mtu` at most 1408, and requires `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id` |
-| `channel-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the `profile_id` 16 `channel` file; only with `security=encrypted` |
-| `pairwise-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the receiver's `profile_id` 16 `pairwise` file; only with `security=encrypted` |
-| `receiver-id` | udp | `decimal`, 1 to 18446744073709551615: the receiver the pairwise file names; only with `security=encrypted` |
-| `channel-id` | udp | `decimal`, 1 to 18446744073709551615: the channel's operator-assigned identity; the `channel` file's `channel_id` must equal it (wire-key-files.md section 2.2); only with `security=encrypted` |
-| `publisher-id` | udp | `decimal`, 1 to 18446744073709551615: the configured identity of the publishing driver; the `pairwise` file's `publisher_id` must equal it, on both sides; only with `security=encrypted` |
+| `security` | udp | `trusted`, `authenticated` or `encrypted`. `authenticated` (ADR-0086, ADR-0118; owner decision D56) takes one unicast `endpoint` only (no `group`, `destinations`, `control` or `paths`) and requires `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id`; its guard authority is optional (`authority-key`, `authority-id`, `guard-id` and `guard-control` together, `follower-id` with them). `encrypted` (ADR-0114) takes one unicast `endpoint` only (no `group`, `destinations`, `control` or `paths`), `mtu` at most 1408, and requires `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id` |
+| `channel-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the `profile_id` 16 `channel` file; only with `security=authenticated` or `security=encrypted` |
+| `pairwise-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the receiver's `profile_id` 16 `pairwise` file; only with `security=authenticated` or `security=encrypted` |
+| `receiver-id` | udp | `decimal`, 1 to 18446744073709551615: the receiver the pairwise file names; only with `security=authenticated` or `security=encrypted` |
+| `channel-id` | udp | `decimal`, 1 to 18446744073709551615: the channel's operator-assigned identity; the `channel` file's `channel_id` must equal it (wire-key-files.md section 2.2); only with `security=authenticated` or `security=encrypted` |
+| `publisher-id` | udp | `decimal`, 1 to 18446744073709551615: the configured identity of the publishing driver; the `pairwise` file's `publisher_id` must equal it, on both sides; only with `security=authenticated` or `security=encrypted` |
+| `authority-key` | udp | `decimal`, 1 to 4294967295: the `key_id` of the guard authority's key (`authority-signing` at the publisher, `authority-public` at the receiver); only with `security=authenticated` |
+| `authority-id` | udp | `decimal`, 1 to 18446744073709551615: the `authority_id` the authority's key file names; only with `security=authenticated` |
+| `guard-id` | udp | `decimal`, 1 to 18446744073709551615: the guard the authority serves for this publication, which its file must list; only with `security=authenticated` |
+| `guard-control` | udp | a unicast `socket-address`, nonzero port: the authority's guard control endpoint, the only source of its signed controls; only with `security=authenticated` |
+| `follower-id` | udp | `decimal`, 1 to 18446744073709551615: at a remotely guarded publisher, the receiver id it follows the guard as; default none; only with the other authority keys |
 | `destinations` | udp | 1 to 64 `socket-address` elements separated by `;`, none multicast, none repeated |
 | `control` | udp | `socket-address`; not multicast |
 | `control-mode` | udp | `manual` or `dynamic` |
@@ -211,7 +216,7 @@ The common URI rule binds every key added after the sixteen above.
 | `path-skew` | udp | duration, 0 to 1 s; default the driver's skew windows (1 ms) |
 | `etf-priority` | udp | `decimal` `SO_PRIORITY`, 0 to 2^32 - 1; with `etf-delta`, a unicast `endpoint` and an `interface` address; default none |
 | `etf-delta` | udp | duration, positive, below 2^32 ns; with `etf-priority`; default none |
-| `require-abort-ack` | udp | `true` or `false`; default `false`. `true` is `SecurityUnsupported` with class `authenticated` until the authenticated capability is supported |
+| `require-abort-ack` | udp | `true` or `false`; default `false`. `true` holds on `security=authenticated` with a guard authority; without an authority it is `InvalidValue`, and on any other class `SecurityUnsupported` with class `authenticated` |
 
 - **`retransmit-window`** (owner item 63) is fixed at channel creation and
   overrides the driver's repair setting for that channel. It applies only
@@ -276,11 +281,14 @@ The common URI rule binds every key added after the sixteen above.
 
 - **`require-abort-ack`** (owner item 8) asks that a remote
   `SESSION_ABORT` be acknowledged. It belongs to the authenticated
-  capability, so until that capability is supported `true` is refused as
-  `SecurityUnsupported` for the class `authenticated`, the same refusal as
-  `security=authenticated`, and is never downgraded to a channel without
-  the acknowledgement. `false` states no requirement and changes nothing.
-  Any other value is `InvalidValue`.
+  capability (karyos#648): an authenticated channel with a guard
+  authority acknowledges every applied `SESSION_ABORT` with
+  `SESSION_ABORT_ACK`, so `true` holds there. Without an authority nothing
+  may abort the channel remotely, and `true` is `InvalidValue`; on any
+  other class it is `SecurityUnsupported` for the class `authenticated`.
+  It is never downgraded to a channel without the acknowledgement.
+  `false` states no requirement and changes nothing. Any other value is
+  `InvalidValue`.
 
 ### Durations
 
