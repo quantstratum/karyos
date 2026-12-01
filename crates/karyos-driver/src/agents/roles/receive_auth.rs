@@ -630,6 +630,10 @@ pub(crate) fn authorities_for(
     changed.then_some(authorities)
 }
 
+/// Authenticated multicast with real group keys (ADR-0129).
+#[cfg(test)]
+mod mc_tests;
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
