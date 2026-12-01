@@ -315,6 +315,44 @@ impl ChannelReceivers {
         })
     }
 
+    /// The pairwise keys of one receiver on an authenticated multicast
+    /// subscription (ADR-0129 decision 3): one per authorised sender, each
+    /// naming the same `receiver_id`. `None` when `list` is empty, longer
+    /// than [`MAX_URI_DESTINATIONS`], names two receivers or repeats a
+    /// pairwise key.
+    #[must_use]
+    pub fn per_sender(list: &[ChannelReceiver]) -> Option<Self> {
+        let first = list.first()?;
+        if list.len() > MAX_URI_DESTINATIONS
+            || list.iter().any(|one| one.receiver_id != first.receiver_id)
+        {
+            return None;
+        }
+        let repeated = list.iter().enumerate().any(|(at, one)| {
+            list.iter()
+                .skip(at.saturating_add(1))
+                .any(|other| other.pairwise_key_id == one.pairwise_key_id)
+        });
+        if repeated {
+            return None;
+        }
+        let mut entries = [ChannelReceiver::default(); MAX_URI_DESTINATIONS];
+        entries.get_mut(..list.len())?.copy_from_slice(list);
+        Some(Self {
+            len: u8::try_from(list.len()).ok()?,
+            entries,
+        })
+    }
+
+    /// Whether every entry names the same receiver: one receiver's
+    /// pairwise key per sender on an authenticated multicast subscription,
+    /// rather than a publication's roster.
+    #[must_use]
+    pub fn one_receiver(&self) -> bool {
+        let first = self.first().receiver_id;
+        self.as_slice().iter().all(|one| one.receiver_id == first)
+    }
+
     /// The receivers, in destination order.
     #[must_use]
     pub fn as_slice(&self) -> &[ChannelReceiver] {
@@ -1245,6 +1283,18 @@ fn parse_receivers<'a>(
             receiver_id,
         });
     }
+    // On multicast a subscription names its own receiver once per sender,
+    // one pairwise key each (ADR-0129 decision 3); a publication names its
+    // roster of distinct receivers.
+    let per_sender = matches!(destination, Destination::Multicast { .. })
+        && list.len() > 1
+        && list
+            .iter()
+            .all(|one| Some(one.receiver_id) == list.first().map(|f| f.receiver_id));
+    if per_sender {
+        return ChannelReceivers::per_sender(&list)
+            .ok_or(invalid(Key::PairwiseKeyId, "a pairwise key repeats"));
+    }
     ChannelReceivers::from_slice(&list).ok_or(invalid(
         Key::PairwiseKeyId,
         "a pairwise key or receiver repeats",
@@ -1386,6 +1436,13 @@ fn parse_authenticated<'a>(
     // `publisher_id`.
     let (channel_key_id, publisher_id, senders) = if multicast {
         let senders = parse_senders(get)?;
+        // A subscription's pairwise keys align with the senders, one each.
+        if receivers.one_receiver()
+            && receivers.as_slice().len() > 1
+            && receivers.as_slice().len() != senders.as_slice().len()
+        {
+            return Err(invalid(Key::PairwiseKeyId, "one per `channel-key`"));
+        }
         let first = senders.as_slice().first().copied().unwrap_or_default();
         (first.group_key_id, first.publisher_id, senders)
     } else {

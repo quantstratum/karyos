@@ -1782,6 +1782,52 @@ fn an_authenticated_multicast_channel_names_its_senders_and_roster() {
             },
         ]
     );
+    // A subscription to two senders: its one receiver, one pairwise key
+    // per sender, aligned.
+    let Security::Authenticated(sub) = udp(&format!(
+        "{MC}|channel-key=21;22|publisher-id=5;6|pairwise-key=9;10|receiver-id=77;77"
+    ))
+    .security
+    else {
+        panic!("authenticated")
+    };
+    assert!(sub.receivers.one_receiver());
+    assert_eq!(sub.receiver_id, 77);
+    assert_eq!(
+        sub.receivers
+            .as_slice()
+            .iter()
+            .map(|r| r.pairwise_key_id)
+            .collect::<Vec<_>>(),
+        [9, 10]
+    );
+    assert!(!many.receivers.one_receiver());
+    for (uri, key) in [
+        // Not one per sender, or a repeated pairwise key.
+        (
+            "channel-key=21;22|publisher-id=5;6|pairwise-key=9;10;11|receiver-id=77;77;77",
+            "pairwise-key",
+        ),
+        (
+            "channel-key=21;22|publisher-id=5;6|pairwise-key=9;9|receiver-id=77;77",
+            "pairwise-key",
+        ),
+    ] {
+        match refused(&format!("{MC}|{uri}")) {
+            ChannelError::InvalidValue { key: got, .. } => assert_eq!(got, key, "{uri}"),
+            other => panic!("{uri}: {other:?}"),
+        }
+    }
+    // A repeated receiver stays refused on unicast lists.
+    assert!(matches!(
+        refused(
+            "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9;10|receiver-id=77;77"
+        ),
+        ChannelError::InvalidValue {
+            key: "pairwise-key",
+            ..
+        }
+    ));
     // A unicast channel has no sender list, and takes no list of keys.
     let Security::Authenticated(unicast) = udp(AUTH).security else {
         panic!("authenticated")
