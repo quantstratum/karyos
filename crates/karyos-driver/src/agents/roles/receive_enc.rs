@@ -232,6 +232,10 @@ pub(crate) struct SubscriptionEnc {
     /// (ADR-0127 decision 2, step 4): withdrawn with the subscription, so
     /// a queued SETUP of a dropped subscription is cancelled, not opened.
     setup_share: Arc<OpenerShare>,
+    /// Its domain 7 sealer for this boot (ADR-0130 decision 2), with the
+    /// file epoch it was keyed under: made at the first REGISTER, made
+    /// again under a new signing epoch, whose key and sequence are new.
+    register: Option<(u32, EncSealer)>,
 }
 
 impl Drop for SubscriptionEnc {
@@ -289,7 +293,46 @@ impl SubscriptionEnc {
             shard_counts: Arc::new(SharedRejections::default()),
             bootstrap: Some(bootstrap),
             setup_share: Arc::new(OpenerShare::default()),
+            register: None,
         })
+    }
+
+    /// Seals `register`, a REGISTER of this subscription's stream from
+    /// boot `boot`, into `out` in domain 7 under its pairwise trailer
+    /// (ADR-0130 decision 2), and returns its length; `None` when no key
+    /// signs or it does not fit. One sealer and one sequence per boot and
+    /// signing epoch: the publisher orders its freshness by both.
+    pub(crate) fn seal_register(
+        &mut self,
+        boot: [u8; 16],
+        register: &Control,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let epoch = self.keys.signing_epoch()?;
+        if self
+            .register
+            .as_ref()
+            .is_none_or(|(held, _)| *held != epoch)
+        {
+            let context = KeyContext {
+                domain: Domain::Register,
+                key_epoch: epoch,
+                party_epoch: 0,
+                session_id: 0,
+                stream_id: self.stream_id,
+                publication: PublicationIdentity::NONE,
+                receiver: Some(ReceiverIdentity {
+                    receiver_boot_id: boot,
+                    receiver_id: self.receiver_id,
+                }),
+                salt: Salt::Empty,
+            };
+            let sealer =
+                EncSealer::new(&self.keys, Some(&self.pairwise), context, monotonic_ns).ok()?;
+            self.register = Some((epoch, sealer));
+        }
+        let frames = register.encode(out).ok()?;
+        self.register.as_mut()?.1.seal(out, frames).ok()
     }
 }
 
@@ -453,7 +496,7 @@ pub(crate) struct ReceiverEnc {
     /// Results are not consumed while set (tests: jobs held in flight).
     #[cfg(test)]
     pub(super) hold: bool,
-    subscriptions: Vec<SubscriptionEnc>,
+    pub(crate) subscriptions: Vec<SubscriptionEnc>,
     images: Vec<ImageEnc>,
     /// The local encrypted publications, by endpoint and alias: their
     /// receivers' envelopes go to the sender undecoded.
@@ -1042,7 +1085,7 @@ impl ReceiverEnc {
             .map(|sub| sub.shard_counts.merged(sub.channel.rejections))
     }
 
-    fn subscription(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
+    pub(super) fn subscription(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
         self.subscriptions
             .iter()
             .position(|sub| sub.endpoint == endpoint && sub.stream_id == stream_id)
@@ -1050,6 +1093,13 @@ impl ReceiverEnc {
 
     fn published(&self, endpoint: EndpointId, alias: Alias) -> bool {
         self.published.contains(&(endpoint, alias))
+    }
+
+    /// Whether an encrypted publication of `stream_id` is on `endpoint`.
+    fn published_stream(&self, endpoint: EndpointId, stream_id: i32) -> bool {
+        self.published
+            .iter()
+            .any(|(held, alias)| *held == endpoint && alias.stream_id == stream_id)
     }
 
     /// Reads the signal with `watch`, the platform's or a test's, and
@@ -1325,7 +1375,15 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.enc_reject(index, EncRejection::VmGeneration);
             return;
         }
-        if self.role.enc.published(endpoint, alias) {
+        // A REGISTER (domain 7) names its stream only (ADR-0130 decision
+        // 2): handed to the sender when an encrypted publication of that
+        // stream is on this endpoint.
+        let register = bytes.get(10).copied() == Some(Domain::Register as u8);
+        if register && !self.role.enc.published_stream(endpoint, alias.stream_id) {
+            self.role.enc.unattributed.bump(EncRejection::Unexpected);
+            return;
+        }
+        if register || self.role.enc.published(endpoint, alias) {
             match SealedBytes::copy(bytes) {
                 Some(sealed) => {
                     let _ = self.forward(ControlItem::Sealed {

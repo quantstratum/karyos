@@ -164,6 +164,39 @@ pub(crate) struct PublicationEnc {
     /// How long after its ANSWER an unconfirmed binding is re-keyed by no
     /// fresh CHALLENGE ([`rekey_holdoff`], H8-40).
     rekey_holdoff: u64,
+    /// The registration roster of a `control-mode=dynamic` publication
+    /// (ADR-0130 decision 1): each roster receiver's freshness slot, the
+    /// boot id of its last accepted REGISTER and the highest domain 7
+    /// sequence verified under it. `None` for any other publication.
+    registration: Option<EncRoster>,
+    /// Each registrant's domain 1 sealer, made at its establishment and
+    /// held until its first verified SM takes its slot (design 3.2): the
+    /// ANSWER finds no slot to install into.
+    parked: Vec<(u64, SocketAddr, EncSealer)>,
+}
+
+/// A roster receiver's freshness slot: the boot id of its last accepted
+/// REGISTER and the highest `(key_epoch, envelope_seq)` verified under it.
+type RegisterSlot = Option<([u8; 16], (u32, u64))>;
+
+/// The roster of an encrypted dynamic publication.
+#[derive(Debug)]
+struct EncRoster {
+    stream_id: i32,
+    /// Per receiver: the boot id of its last accepted REGISTER and the
+    /// highest `(key_epoch, envelope_seq)` verified under it.
+    slots: Vec<(u64, RegisterSlot)>,
+}
+
+/// An encrypted REGISTER that verified and is fresh (ADR-0130 decisions 2
+/// to 4): its receiver is authenticated by its `preg` trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EncVerifiedRegister {
+    /// The REGISTER.
+    pub(crate) register: karyos_protocol::network::RspRegister,
+    receiver: ReceiverIdentity,
+    seq: (u32, u64),
+    key_epoch: u32,
 }
 
 impl PublicationEnc {
@@ -201,6 +234,8 @@ impl PublicationEnc {
             clock,
             bootstrap: None,
             rekey_holdoff: REKEY_HOLDOFF_NS,
+            registration: None,
+            parked: Vec::new(),
         };
         made.rekey()?;
         Ok(made)
@@ -816,6 +851,200 @@ impl PublicationEnc {
             .is_some_and(|bound| bound.opener.has_previous())
     }
 
+    /// Makes the publication a dynamic one's (ADR-0130 decision 1): every
+    /// receiver of its pairwise files may register, in domain 7. Allocated
+    /// now, with room to park each one's sealer.
+    pub(crate) fn enable_registration(&mut self, roster: &[u64]) {
+        self.registration = Some(EncRoster {
+            stream_id: self.alias.stream_id,
+            slots: roster.iter().map(|&id| (id, None)).collect(),
+        });
+        self.parked = Vec::with_capacity(roster.len());
+    }
+
+    /// Whether the publication takes registrations.
+    pub(crate) fn registers(&self) -> bool {
+        self.registration.is_some()
+    }
+
+    /// Opens a domain 7 REGISTER (ADR-0130 decision 3, steps 5 to 7): its
+    /// receiver on the roster before any derivation, then its AEAD tag
+    /// and `preg` trailer, its body's receiver block equal to its party,
+    /// the current file epoch, and freshness. Changes nothing but the
+    /// open rate and the slot's sequence under its own recorded boot id.
+    ///
+    /// # Errors
+    ///
+    /// The [`super::publish_auth::RegisterReason`].
+    pub(crate) fn open_register(
+        &mut self,
+        datagram: &[u8],
+    ) -> Result<EncVerifiedRegister, super::publish_auth::RegisterReason> {
+        use super::publish_auth::RegisterReason;
+
+        let now = (self.clock)();
+        let roster = self
+            .registration
+            .as_ref()
+            .ok_or(RegisterReason::OffRoster)?;
+        let stream_id = roster.stream_id;
+        let head = header(datagram).map_err(|_| RegisterReason::Tag)?;
+        let receiver = head.receiver.ok_or(RegisterReason::Tag)?;
+        if !roster
+            .slots
+            .iter()
+            .any(|(id, _)| *id == receiver.receiver_id)
+        {
+            return Err(RegisterReason::OffRoster);
+        }
+        let mut out = [0_u8; MAX_PLAINTEXT];
+        let mut found = None;
+        let opened = open_bootstrap_in(
+            &mut self.bootstrap,
+            &self.keys,
+            Some(&self.pairwise),
+            None,
+            datagram,
+            &mut out,
+            &mut self.channel.rate,
+            now,
+            |_, frames| {
+                found = match classify(frames) {
+                    Ok(Datagram::Control(Control::Register(register)))
+                        if register.stream_id == stream_id =>
+                    {
+                        Some(register)
+                    }
+                    _ => None,
+                };
+                found.map(|_| ()).ok_or(EncRejection::InnerRejected)
+            },
+        );
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(reason) => {
+                self.channel.rejections.bump(reason);
+                return Err(match reason {
+                    EncRejection::InnerRejected => RegisterReason::Inner,
+                    _ => RegisterReason::Tag,
+                });
+            }
+        };
+        let register = found.ok_or(RegisterReason::Inner)?;
+        if register.receiver.receiver_id != receiver.receiver_id
+            || id128(register.receiver.receiver_boot_id) != receiver.receiver_boot_id
+        {
+            return Err(RegisterReason::WrongReceiver);
+        }
+        if !opened.current_epoch {
+            return Err(RegisterReason::PreviousEpoch);
+        }
+        if retired_contains(&self.retired, &receiver) {
+            return Err(RegisterReason::Replay);
+        }
+        let seq = (opened.header.key_epoch, opened.header.seq);
+        let slot = self
+            .registration
+            .as_mut()
+            .and_then(|roster| {
+                roster
+                    .slots
+                    .iter_mut()
+                    .find(|(id, _)| *id == receiver.receiver_id)
+            })
+            .ok_or(RegisterReason::OffRoster)?;
+        if let Some((recorded, highest)) = slot.1
+            && recorded == receiver.receiver_boot_id
+        {
+            if seq <= highest {
+                return Err(RegisterReason::Replay);
+            }
+            slot.1 = Some((recorded, seq));
+        }
+        Ok(EncVerifiedRegister {
+            register,
+            receiver,
+            seq,
+            key_epoch: opened.header.key_epoch,
+        })
+    }
+
+    /// Accepts `verified`, whose REGISTER took or retried a pending entry
+    /// (ADR-0130 decision 4): under a new boot id the recorded one is
+    /// retired at once, in the receiver's own retired table.
+    ///
+    /// # Errors
+    ///
+    /// [`super::publish_auth::RegisterReason::Full`] when it cannot be
+    /// retired: the REGISTER is then not accepted (fail closed).
+    pub(crate) fn accept_register(
+        &mut self,
+        verified: &EncVerifiedRegister,
+    ) -> Result<(), super::publish_auth::RegisterReason> {
+        use super::publish_auth::RegisterReason;
+
+        let receiver_id = verified.receiver.receiver_id;
+        let recorded = self
+            .registration
+            .as_ref()
+            .and_then(|roster| roster.slots.iter().find(|(id, _)| *id == receiver_id))
+            .map(|(_, slot)| *slot)
+            .ok_or(RegisterReason::OffRoster)?;
+        let boot = verified.receiver.receiver_boot_id;
+        if let Some((old, _)) = recorded
+            && old != boot
+        {
+            let retired =
+                retired_for(&mut self.retired, receiver_id).ok_or(RegisterReason::Full)?;
+            retired
+                .retire(
+                    &ReceiverIdentity {
+                        receiver_boot_id: old,
+                        receiver_id,
+                    },
+                    verified.key_epoch,
+                )
+                .map_err(|_| RegisterReason::Full)?;
+        }
+        if recorded.is_none_or(|(old, _)| old != boot)
+            && let Some(slot) = self
+                .registration
+                .as_mut()
+                .and_then(|roster| roster.slots.iter_mut().find(|(id, _)| *id == receiver_id))
+        {
+            slot.1 = Some((boot, verified.seq));
+        }
+        Ok(())
+    }
+
+    /// Parks `sealer`, the domain 1 sealer of `receiver_id`'s establishment
+    /// answered at `source`, until its first SM takes its slot; a later
+    /// establishment's replaces it.
+    pub(crate) fn park(&mut self, receiver_id: u64, source: SocketAddr, sealer: EncSealer) {
+        self.parked.retain(|(id, ..)| *id != receiver_id);
+        if self.parked.len() < self.parked.capacity() {
+            self.parked.push((receiver_id, source, sealer));
+        }
+    }
+
+    /// Whether `receiver_id`'s parked establishment was answered at
+    /// `source` (ADR-0130 decision 3; #1335 review M1).
+    pub(crate) fn parked_at(&self, receiver_id: u64, source: SocketAddr) -> bool {
+        self.parked
+            .iter()
+            .any(|(id, at, _)| *id == receiver_id && *at == source)
+    }
+
+    /// Takes `receiver_id`'s parked sealer, if its establishment was
+    /// answered at `source`.
+    pub(crate) fn unpark(&mut self, receiver_id: u64, source: SocketAddr) -> Option<EncSealer> {
+        let at = self
+            .parked
+            .iter()
+            .position(|(id, at, _)| *id == receiver_id && *at == source)?;
+        Some(self.parked.swap_remove(at).2)
+    }
+
     /// The bound receiver (tests).
     #[cfg(test)]
     pub(crate) fn bound_receiver(&self) -> Option<ReceiverIdentity> {
@@ -826,7 +1055,7 @@ impl PublicationEnc {
 /// The encrypted class of a sender role.
 #[derive(Debug, Default)]
 pub(crate) struct SenderEnc {
-    publications: Vec<PublicationEnc>,
+    pub(crate) publications: Vec<PublicationEnc>,
     /// Envelopes for no encrypted publication, by reason.
     pub(crate) unattributed: EncRejections,
     /// The VM generation signal, read once the role has an encrypted
@@ -1216,7 +1445,27 @@ impl<T: StreamTerms> SenderRole<T> {
                     self.count(|c| &mut c.establishment_refused);
                     return None;
                 }
-                if let Some(staged) = staged {
+                let dynamic = self
+                    .publications
+                    .iter()
+                    .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+                    .is_some_and(|outbound| outbound.registration().is_some());
+                if dynamic && let Some(staged) = staged {
+                    // A registrant has no slot before its first SM (design
+                    // 3.2): its sealer is parked with the endpoint it is
+                    // answered at, and installed there when that SM takes
+                    // the slot (ADR-0130 decision 3).
+                    let source = source.map(crate::sessions::rate::normalized)?;
+                    let sealer = self
+                        .enc
+                        .publications
+                        .get(at)?
+                        .data_sealer(&establishing)
+                        .ok()?;
+                    let publication = self.enc.publications.get_mut(at)?;
+                    publication.commit(staged).ok()?;
+                    publication.park(establishing.receiver.receiver_id, source, sealer);
+                } else if let Some(staged) = staged {
                     // Admit: everything else that could still refuse it.
                     let sealer = self
                         .enc
@@ -1336,10 +1585,14 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some((_, joins)) = self.route_of(endpoint, alias) else {
             return false;
         };
-        if self.registration_of(endpoint, alias) {
-            return false;
-        }
         let normal = crate::sessions::rate::normalized(source);
+        // A dynamic publication answers its pending registrant from the
+        // endpoint it registered from, when it can bind it (design 3.2;
+        // ADR-0130): as `answer_for` decides it.
+        if self.registration_of(endpoint, alias) {
+            return self.registrant_challenge(endpoint, normal, control, now)
+                && self.can_bind(endpoint, source, control, now);
+        }
         if self.destinations_of(endpoint, alias) == Some(true)
             && !self.sends_to(endpoint, alias, normal)
         {

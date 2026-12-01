@@ -107,6 +107,44 @@ pub const fn outcome(outcome: cnc::ManagedOutcome) -> Outcome {
     }
 }
 
+/// The replicated decision an applied guard `effect` of `cluster`
+/// records, for the journal's import by operation id (karyos#703; see
+/// [`crate::guard_import`]), relayed to this agent by `relay` (0 when the
+/// agent read it from the Cluster itself). `None` for an effect that is no
+/// operator decision: a definition, a lapse, or a lease change.
+#[must_use]
+pub fn decision<'a>(
+    effect: &karyos_cluster::guards::GuardEffect,
+    cluster: &'a str,
+    relay: u64,
+) -> Option<crate::guard_import::GuardDecision<'a>> {
+    use crate::guard_import::{Action, GuardDecision};
+    use karyos_cluster::guards::GuardEffect;
+
+    let GuardEffect::Guard { guard, index, .. } = *effect else {
+        return None;
+    };
+    if guard.last.operation == 0 || guard.last.index != index {
+        return None;
+    }
+    let action = if guard.open() {
+        Action::Reopen
+    } else {
+        Action::Close
+    };
+    Some(GuardDecision::new(
+        cluster,
+        guard.guard,
+        action,
+        guard.last.operation,
+        guard.last.requester,
+        relay,
+        guard.epoch,
+        index,
+        guard.last.reason,
+    ))
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{AttachState, DriverPort, PortError, ReplicatedGuards};
 

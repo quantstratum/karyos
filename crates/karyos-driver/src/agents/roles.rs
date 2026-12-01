@@ -104,7 +104,8 @@ use crate::membership::{Membership, MembershipConfig, PublicationRoles, Roles, S
 use crate::repair::admission::Requester;
 use crate::repair::draw::{OsDelayDraw, Refill};
 use crate::repair::loss::{
-    Hole, ImageLoss, LossConfig, MulticastConfig, Observation, ReplyOutcome as NakOutcome,
+    Hole, ImageLoss, LossConfig, MAX_EXTRA_HOLES, MulticastConfig, Observation,
+    ReplyOutcome as NakOutcome,
 };
 use crate::rtt::{Probe, ReplyOutcome, RttConfig, RttProbes, RttReplies};
 use crate::sessions::OsNonces;
@@ -446,6 +447,13 @@ pub struct ReceiverCounters {
     pub naks: u64,
     /// NAKs not handed over: the control ring was full (each stays due).
     pub ring_full_nak: u64,
+    /// NAKs handed over for holes after a lane's earliest one
+    /// (karyos#650), with no report: one RTT later each is due again if
+    /// its hole persists.
+    pub extra_naks: u64,
+    /// NAKs for later holes not handed over: the control ring was full;
+    /// each stays due and the round's other later NAKs wait for the next.
+    pub ring_full_extra_nak: u64,
     /// NAK copies handed over on a later path of an image (RP-7).
     pub nak_copies: u64,
     /// NAK copies skipped: the control ring was full; never deferred.
@@ -1184,6 +1192,8 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     multicast: MulticastConfig,
     /// A unicast image's retry slack (owner item 9).
     unicast_retry_slack: u64,
+    /// `extra_nak_holes` and `extra_nak_bytes` (karyos#650).
+    extra_naks: (usize, u32),
     /// The multicast NAK delays, drawn from a pool restocked on the timer
     /// step (RC-2).
     delays: OsDelayDraw,
@@ -1586,6 +1596,65 @@ fn uncertain_candidate<T: StreamTerms>(image: &mut Installed<T>, at: usize, nak:
     }
 }
 
+/// Posts the NAKs due for the holes after `lane`'s earliest one
+/// (karyos#650) to the founding path's source, sealed as the earliest
+/// one's, with no report: [`ImageLoss::extra_due`] retries them one RTT
+/// later while their holes persist. Returns `false` once the control ring
+/// is full, so the caller stops for this round. Nothing allocates: the
+/// scan and the NAKs live in fixed arrays on the stack.
+fn post_extra_naks<T: StreamTerms>(
+    image: &mut Installed<T>,
+    to_sender: &mut RingSender<ControlItem>,
+    counters: &mut ReceiverCounters,
+    lane: Lane,
+    now: u64,
+) -> bool {
+    let mut holes = [(0u64, 0u32); MAX_EXTRA_HOLES];
+    let found = match image.owner.first_hole(lane) {
+        Ok(Some((start, length))) => {
+            let after = start.saturating_add(u64::from(length));
+            match image.owner.holes_from(lane, after, &mut holes) {
+                Ok(found) => found,
+                Err(_) => {
+                    tally(counters, |c| &mut c.hole_query_errors);
+                    0
+                }
+            }
+        }
+        Ok(None) => 0,
+        Err(_) => {
+            tally(counters, |c| &mut c.hole_query_errors);
+            0
+        }
+    };
+    let mut due = [None; MAX_EXTRA_HOLES];
+    let count = image
+        .loss
+        .extra_due(lane, holes.get(..found).unwrap_or(&[]), now, &mut due);
+    for nak in due.iter().take(count).flatten().copied() {
+        let item = ControlItem::Outgoing {
+            endpoint: image.key.endpoint,
+            destination: image.key.source,
+            control: Control::Nak(nak),
+            guard: None,
+            seal: image
+                .auth
+                .as_deref()
+                .map(ImageAuth::sealer)
+                .or_else(|| image.enc_seal.clone()),
+        };
+        if to_sender.try_post(item).is_err() {
+            tally(counters, |c| &mut c.ring_full_extra_nak);
+            return false;
+        }
+        tally(counters, |c| &mut c.extra_naks);
+        image
+            .loss
+            .extra_submitted(core::slice::from_ref(&nak), now, &image.rtt);
+    }
+    true
+}
+
 /// Posts a copy of `nak`, lane `at`'s NAK just handed over on the
 /// founding path, on every other bound path whose route is not faulted
 /// (RP-7). A copy the control ring cannot take is skipped and counted,
@@ -1802,6 +1871,10 @@ struct Installed<T: StreamTerms = HeapTerms> {
     /// The founding path's subscription is gone while a later path keeps
     /// the image: control goes on the later paths only (#307 review P2-3).
     founding_gone: bool,
+    /// The lane whose later-hole NAKs go first next round: rotated, so
+    /// one lane cannot fill the control ring ahead of the others every
+    /// round (karyos#650).
+    extra_lane: usize,
     /// Its subscription's NAK control group: the endpoint joined to it and
     /// the group's address (RC-7, RC-15).
     control_group: Option<(EndpointId, SocketAddr)>,
@@ -2540,6 +2613,7 @@ pub(super) fn roles<T: StreamTerms>(
             rtt: config.rtt,
             multicast: config.multicast,
             unicast_retry_slack: config.unicast_retry_slack,
+            extra_naks: (config.extra_nak_holes, config.extra_nak_bytes),
             delays,
             clock: karyos_sys::host_clock::host_monotonic_ns,
             counters: ReceiverCounters::default(),
@@ -4135,6 +4209,8 @@ impl<T: StreamTerms> ReceiverRole<T> {
             LossConfig {
                 skew_window_ns: skew,
                 unicast_retry_slack_ns: self.unicast_retry_slack,
+                extra_holes: self.extra_naks.0,
+                extra_bytes: self.extra_naks.1,
                 ..LossConfig::default()
             },
             key.alias,
@@ -4332,6 +4408,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             anchored: [None; 4],
             uncertain_at: [None; 4],
             founding_gone: false,
+            extra_lane: 0,
             control_group,
             path_groups: vec![None; paths],
             receiver_id: named,
@@ -4820,6 +4897,23 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 Err(_) => {
                     tally(counters, |c| &mut c.ring_full_nak);
                     image.loss.not_submitted(&nak);
+                }
+            }
+        }
+        // Then the holes after each lane's earliest one (karyos#650), once
+        // every lane's earliest NAK had the ring first: scattered losses
+        // are NAKed in one round instead of one hole per round trip. The
+        // first lane rotates each round; a full ring ends the round.
+        if image.reliable && !image.founding_gone {
+            let first = image.extra_lane % lanes.max(1);
+            image.extra_lane = (first + 1) % lanes.max(1);
+            for step in 0..lanes {
+                let at = (first + step) % lanes;
+                let Some(lane) = u8::try_from(at).ok().and_then(|at| Lane::try_new(at).ok()) else {
+                    continue;
+                };
+                if !post_extra_naks(image, to_sender, counters, lane, now) {
+                    break;
                 }
             }
         }
@@ -5404,6 +5498,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         .subscription_auth
                         .iter()
                         .position(|auth| auth.endpoint == endpoint && auth.stream_id == stream_id);
+                    let encrypted = self.enc.subscription(endpoint, stream_id);
                     let mut intake = Intake {
                         endpoint,
                         now,
@@ -5411,9 +5506,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         sessions,
                         work: 0,
                     };
-                    match protected {
-                        Some(index) => intake.register_sealed_to(control, &register, index),
-                        None => intake.register_to(control, register),
+                    match (protected, encrypted) {
+                        (Some(index), _) => intake.register_sealed_to(control, &register, index),
+                        (None, Some(index)) => {
+                            intake.register_enc_sealed_to(control, &register, index)
+                        }
+                        (None, None) => intake.register_to(control, register),
                     }
                 }
                 None => false,
@@ -6345,6 +6443,51 @@ impl<T: StreamTerms> Intake<'_, T> {
             .subscription_auth
             .get_mut(index)
             .and_then(|auth| auth.seal_register(register, &mut bytes))
+        else {
+            self.role.count(|c| &mut c.registers_unsealed);
+            return false;
+        };
+        let Some(raw) = bytes.get(..length).and_then(SealedBytes::copy) else {
+            return false;
+        };
+        #[cfg(test)]
+        self.role.posted_challenges.push((self.endpoint, *register));
+        self.forward(ControlItem::Raw {
+            endpoint: self.endpoint,
+            destination: control,
+            bytes: raw,
+            generation,
+        })
+    }
+
+    /// [`Intake::register_sealed_to`] for an encrypted subscription, its
+    /// subscription at `index`: the REGISTER goes in domain 7 with its
+    /// `preg` trailer, or not at all (ADR-0130 decision 2).
+    fn register_enc_sealed_to(
+        &mut self,
+        control: SocketAddr,
+        register: &Control,
+        index: usize,
+    ) -> bool {
+        if !answerable(control) {
+            self.role.count(|c| &mut c.unanswerable_source);
+            return false;
+        }
+        let address = SocketAddr::new(normalized(control).ip(), 0);
+        if self.role.register_rates.admit(address, self.now).is_err() {
+            self.role.count(|c| &mut c.registers_rate_limited);
+            return false;
+        }
+        let generation = self.role.keys_applied;
+        let boot = crate::wire_enc::id128(self.role.sessions.boot_id());
+        let mut bytes = [0u8; karyos_protocol::network::MAX_CONTROL_LENGTH
+            + crate::wire_enc::MAX_CONTROL_ENVELOPE];
+        let Some(length) = self
+            .role
+            .enc
+            .subscriptions
+            .get_mut(index)
+            .and_then(|subscription| subscription.seal_register(boot, register, &mut bytes))
         else {
             self.role.count(|c| &mut c.registers_unsealed);
             return false;
@@ -9883,10 +10026,7 @@ impl<T: StreamTerms> SenderRole<T> {
         // takes one (design 3.2): until then it acts only from the endpoint
         // its verified establishment was answered at (ADR-0130 decision 3).
         outbound.registration().is_some()
-            && self
-                .publication_auth_index(endpoint, alias)
-                .and_then(|index| self.publication_auth.get(index))
-                .is_some_and(|auth| auth.bound_at(receiver_id, normalized(source)))
+            && self.registrant_at(endpoint, alias, receiver_id, normalized(source))
     }
 
     /// Installs the session sealer of a verified establishment on the
@@ -11952,10 +12092,12 @@ impl<T: StreamTerms> SenderRole<T> {
         let quarantine = self.membership.receiver_timeout;
         // An authenticated registrant takes a slot only at the endpoint its
         // verified establishment was answered at (ADR-0130 decision 3).
-        let elsewhere = self
-            .publication_auth_index(endpoint, status.alias)
-            .and_then(|index| self.publication_auth.get(index))
-            .is_some_and(|auth| !auth.bound_at(status.receiver.receiver_id, normalized(source)));
+        let elsewhere = !self.registrant_at(
+            endpoint,
+            status.alias,
+            status.receiver.receiver_id,
+            normalized(source),
+        );
         if elsewhere {
             self.count(|c| &mut c.registrants_refused);
             self.remove_binding(index, now, |c| &mut c.registrants_refused);
@@ -12003,6 +12145,35 @@ impl<T: StreamTerms> SenderRole<T> {
         }
     }
 
+    /// Whether `receiver_id`'s protected establishment on the publication
+    /// `alias` was answered at `source` (ADR-0130 decision 3; #1335 review
+    /// M1): the bound endpoint of an authenticated one, the parked one of
+    /// an encrypted one. A trusted publication has no establishment to
+    /// check: always.
+    fn registrant_at(
+        &self,
+        endpoint: EndpointId,
+        alias: Alias,
+        receiver_id: u64,
+        source: SocketAddr,
+    ) -> bool {
+        if let Some(auth) = self
+            .publication_auth_index(endpoint, alias)
+            .and_then(|index| self.publication_auth.get(index))
+        {
+            return auth.bound_at(receiver_id, source);
+        }
+        match self
+            .enc
+            .publications
+            .iter()
+            .find(|publication| publication.endpoint == endpoint && publication.alias == alias)
+        {
+            Some(publication) => publication.parked_at(receiver_id, source),
+            None => true,
+        }
+    }
+
     /// Installs the domain 1 sealer of an authenticated dynamic
     /// publication's registrant at `destination`, once its first valid SM
     /// took its slot (ADR-0130 decision 3): until then the target stays
@@ -12014,6 +12185,31 @@ impl<T: StreamTerms> SenderRole<T> {
         alias: Alias,
         receiver_id: u64,
     ) {
+        // An encrypted registrant's parked sealer, answered here.
+        if let Some(sealer) = self
+            .enc
+            .publications
+            .iter_mut()
+            .find(|publication| publication.endpoint == endpoint && publication.alias == alias)
+            .and_then(|publication| publication.unpark(receiver_id, normalized(destination)))
+        {
+            let fence = Arc::clone(&self.key_generation);
+            let installed = self
+                .publications
+                .iter_mut()
+                .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+                .is_some_and(|outbound| {
+                    let installed = outbound
+                        .install_enc_sealer_to(destination, receiver_id, sealer)
+                        .is_ok();
+                    outbound.set_key_fence(fence);
+                    installed
+                });
+            if installed {
+                self.count(|c| &mut c.auth_sealers_installed);
+            }
+            return;
+        }
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return;
         };
@@ -12156,8 +12352,16 @@ impl<T: StreamTerms> SenderRole<T> {
         use karyos_protocol::network::{Registration, RegistrationReason};
         use publish_auth::RegisterReason;
 
-        let Some(stream_id) = receive_auth::envelope_alias(bytes).map(|alias| alias.stream_id)
-        else {
+        // Each class's own header: the encrypted one lays its selectors out
+        // apart from the authenticated one.
+        let stream_id = if crate::wire_enc::is_envelope(bytes) {
+            crate::wire_enc::header(bytes)
+                .ok()
+                .map(|head| head.stream_id)
+        } else {
+            receive_auth::envelope_alias(bytes).map(|alias| alias.stream_id)
+        };
+        let Some(stream_id) = stream_id else {
             self.count(|c| &mut c.reg_rejected);
             return;
         };
@@ -12173,17 +12377,23 @@ impl<T: StreamTerms> SenderRole<T> {
         let Some(alias) = self.publications.get(at).map(|outbound| outbound.alias()) else {
             return;
         };
-        let Some(index) = self
+        // Its class: an authenticated or an encrypted dynamic publication.
+        let auth = self
             .publication_auth_index(endpoint, alias)
             .filter(|&index| {
                 self.publication_auth
                     .get(index)
                     .is_some_and(|auth| auth.registers())
-            })
-        else {
+            });
+        let enc = self.enc.publications.iter().position(|publication| {
+            publication.endpoint == endpoint
+                && publication.alias == alias
+                && publication.registers()
+        });
+        if auth.is_none() && enc.is_none() {
             self.count(|c| &mut c.registers_unknown);
             return;
-        };
+        }
         let Some(policy) = self
             .publications
             .get(at)
@@ -12194,11 +12404,19 @@ impl<T: StreamTerms> SenderRole<T> {
         let Ok(source) = self.registrations.admit(policy, source, now) else {
             return;
         };
-        let verified = match self
-            .publication_auth
-            .get_mut(index)
-            .map(|auth| auth.open_register(bytes))
-        {
+        let opened = match (auth, enc) {
+            (Some(index), _) => self
+                .publication_auth
+                .get_mut(index)
+                .map(|auth| auth.open_register(bytes).map(Ok)),
+            (None, Some(index)) => self
+                .enc
+                .publications
+                .get_mut(index)
+                .map(|publication| publication.open_register(bytes).map(Err)),
+            (None, None) => None,
+        };
+        let verified = match opened {
             Some(Ok(verified)) => verified,
             Some(Err(reason)) => {
                 self.count(match reason {
@@ -12214,7 +12432,10 @@ impl<T: StreamTerms> SenderRole<T> {
             }
             None => return,
         };
-        let register = verified.register;
+        let register = match &verified {
+            Ok(auth) => auth.register,
+            Err(enc) => enc.register,
+        };
         let Some(state) = self.registrant_state(at, endpoint, source, register.receiver, now)
         else {
             return;
@@ -12231,10 +12452,18 @@ impl<T: StreamTerms> SenderRole<T> {
             .register_verified(policy, source, &register, state, now)
         {
             RegisterOutcome::Announce { source } => {
-                let accepted = self
-                    .publication_auth
-                    .get_mut(index)
-                    .map(|auth| auth.accept_register(&verified));
+                let accepted = match (&verified, auth, enc) {
+                    (Ok(verified), Some(index), _) => self
+                        .publication_auth
+                        .get_mut(index)
+                        .map(|auth| auth.accept_register(verified)),
+                    (Err(verified), _, Some(index)) => self
+                        .enc
+                        .publications
+                        .get_mut(index)
+                        .map(|publication| publication.accept_register(verified)),
+                    _ => None,
+                };
                 if !matches!(accepted, Some(Ok(()))) {
                     self.count(|c| &mut c.reg_full);
                     return;

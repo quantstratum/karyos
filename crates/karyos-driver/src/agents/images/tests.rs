@@ -2193,6 +2193,93 @@ fn a_lost_datagram_is_repaired() {
     assert_eq!(rig.agents.receiver.counters().naks, naks);
 }
 
+/// Ten scattered losses on a rig whose sender repairs (`repairs`) or
+/// ignores NAKs, with `extra_nak_holes` 32 or 0: appends 24 messages,
+/// losing every second from the second, and runs until all 24 are
+/// committed or, without repairs, until every message was seen and one
+/// three rounds more passed. Returns the rig and the run clock's time
+/// from the first append to the end.
+fn scattered_losses(repairs: bool, extra: bool) -> (Rig, u64) {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    fn off(config: &mut AgentConfig) {
+        config.extra_nak_holes = 0;
+    }
+    let (mut rig, _b) = Rig::new(Setup {
+        reliable: true,
+        repairs,
+        tune: (!extra).then_some(off as fn(&mut AgentConfig)),
+        ..Setup::default()
+    });
+    let _ = established(&mut rig);
+    let committed = rig.agents.receiver.counters().data_committed;
+    let lost: Vec<u64> = (0..10).map(|i| 1 + 2 * i).collect();
+    rig.agents.receiver.role.drop_data(&lost);
+    let start = rig.now;
+    for i in 0..24u8 {
+        let log = rig.log.as_mut().unwrap();
+        let _ = log.publications[0]
+            .append(&[i; 900], AppendOptions::default())
+            .unwrap();
+    }
+    if repairs {
+        rig.until(true, |rig| {
+            rig.agents.receiver.counters().data_committed >= committed + 24
+        });
+    } else {
+        rig.until(true, |rig| {
+            rig.agents.receiver.counters().data_committed >= committed + 14
+        });
+        for _ in 0..3 {
+            rig.round(true);
+        }
+    }
+    let elapsed = rig.now - start;
+    (rig, elapsed)
+}
+
+/// karyos#650: scattered losses are NAKed together, the earliest by its
+/// decision and the ones after it as later holes, as soon as they are
+/// seen (the sender here ignores NAKs). With `extra_nak_holes` 0 only the
+/// earliest is NAKed.
+#[test]
+fn scattered_losses_are_all_naked_together() {
+    let (rig, _) = scattered_losses(false, true);
+    let counters = rig.agents.receiver.counters();
+    assert!(counters.naks >= 1, "{}", counters.naks);
+    assert!(counters.extra_naks >= 9, "every later hole: {counters:?}");
+    assert_eq!(counters.ring_full_extra_nak, 0);
+    let (rig, _) = scattered_losses(false, false);
+    assert_eq!(rig.agents.receiver.counters().extra_naks, 0);
+}
+
+/// karyos#650, both sides: with the later holes NAKed in the same round,
+/// ten scattered losses are repaired in fewer round trips than one hole
+/// per round trip takes, with fewer earliest-hole NAKs.
+#[test]
+fn scattered_losses_are_repaired_in_fewer_round_trips() {
+    let (with, with_time) = scattered_losses(true, true);
+    let (without, without_time) = scattered_losses(true, false);
+    let (with_naks, without_naks) = (
+        with.agents.receiver.counters().naks,
+        without.agents.receiver.counters().naks,
+    );
+    assert!(
+        with.agents.receiver.counters().extra_naks >= 9,
+        "{:?}",
+        with.agents.receiver.counters()
+    );
+    assert!(
+        with_time < without_time,
+        "{with_time} ns with, {without_time} ns without"
+    );
+    assert!(
+        with_naks < without_naks,
+        "{with_naks} with, {without_naks} without"
+    );
+    assert!(with.agents.sender.counters().repairs >= 10);
+}
+
 /// Polls `subscription` until it returns something other than `Pending`,
 /// for at most 200 rounds of `rig`; a message is acknowledged.
 fn next_outcome(

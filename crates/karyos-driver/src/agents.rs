@@ -341,6 +341,13 @@ pub struct AgentConfig {
     /// accepted rule; distinct from the multicast `repair_slack`, which it
     /// leaves unchanged.
     pub unicast_retry_slack: u64,
+    /// `extra_nak_holes`: on a unicast reliable image, how many holes
+    /// after a lane's earliest one are NAKed in the same round, 0 to 64,
+    /// default 32 (karyos#650). 0 NAKs the earliest hole alone.
+    pub extra_nak_holes: usize,
+    /// `extra_nak_bytes`: the most bytes those NAKs name in one round of
+    /// one lane, at least 32, default 256 KiB (karyos#650).
+    pub extra_nak_bytes: u32,
     /// `group_nak_budget`: control group datagrams the receiver reads per
     /// cycle, at least 1 (default 64, provisional, RC-15).
     pub group_nak_budget: u32,
@@ -426,6 +433,8 @@ impl Default for AgentConfig {
             registration: crate::sessions::register::RegistrationConfig::default(),
             multicast: crate::repair::loss::MulticastConfig::default(),
             unicast_retry_slack: 0,
+            extra_nak_holes: 32,
+            extra_nak_bytes: 256 * 1024,
             group_nak_budget: 64,
             stop_timeout: Duration::from_secs(1),
             barrier_ack_timeout: conflated_gate::DEFAULT_BARRIER_ACK_TIMEOUT_NS,
@@ -555,6 +564,12 @@ impl AgentConfig {
             .map_err(|_| AgentError::InvalidConfig("invalid multicast NAK timing"))?;
         if self.unicast_retry_slack > crate::repair::loss::MAX_UNICAST_RETRY_SLACK_NS {
             return Err(AgentError::InvalidConfig("unicast_retry_slack above 1 s"));
+        }
+        if self.extra_nak_holes > crate::repair::loss::MAX_EXTRA_HOLES || self.extra_nak_bytes < 32
+        {
+            return Err(AgentError::InvalidConfig(
+                "extra_nak_holes above 64 or extra_nak_bytes below 32",
+            ));
         }
         if self.group_nak_budget == 0 {
             return Err(AgentError::InvalidConfig(
