@@ -795,6 +795,12 @@ impl<G: LaneGate> SenderGate for TimedView<'_, G> {
             GateDecision::Deny => GateDecision::Deny,
         }
     }
+
+    // The inner gate saw the due prefix the backend handed over; it judges
+    // the handoff (karyos#683, design §4).
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        self.inner.handed_over(handoff);
+    }
 }
 
 impl<G: LaneGate> LaneGate for TimedView<'_, G> {
@@ -915,6 +921,10 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
 impl<G: LaneGate> SenderGate for TimedGate<G> {
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
         self.view().check(candidate)
+    }
+
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        self.view().handed_over(handoff);
     }
 }
 

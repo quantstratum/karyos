@@ -1029,8 +1029,11 @@ fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
     let (mut spec, _cell) = guard_spec(&word, None);
     spec.lease = Some(Arc::clone(&lease));
     rig.path.guard(spec, 0).unwrap();
+    // The first sends' check reads this clock, before the cutoff.
+    rig.path.set_guard_lease_clock(early_clock);
     rig.publish(2);
     let sent = rig.datagrams().len();
+    assert_eq!(sent, 2, "sent before the cutoff");
     // Before the cutoff, repaired.
     assert_eq!(rig.nak(0, 1056, 10), NakOutcome::Queued);
     rig.scripted(1);
@@ -1054,5 +1057,49 @@ fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
     });
     assert_eq!(rig.repair(&mut RepairBudget::default(), 200), 0);
     assert_eq!(rig.datagrams().len(), sent + 1, "no repair while latched");
+    rig.finish();
+}
+
+/// A managed guard's check clock, well before the tests' cutoffs.
+fn early_clock() -> u64 {
+    10
+}
+
+/// #1319 review: a publication's handoff reaches its guard's gate through
+/// the gates the sockets backend really holds (the publication's
+/// `DataGate`), so a late handoff is reported in the lease and the gate
+/// exposes nothing more (karyos#683, design §4).
+#[test]
+fn a_late_handoff_through_a_publications_gates_is_a_breach() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+    let mut rig = Rig::new(&RepairConfig::default());
+    let word = open_guard();
+    let lease = Arc::new(LeaseCell::new());
+    lease.write(&word.words()[0], |_, state| {
+        (
+            LeaseState {
+                cutoff: Some(100),
+                latched: false,
+                ..state
+            },
+            (),
+        )
+    });
+    let (mut spec, _cell) = guard_spec(&word, None);
+    spec.lease = Some(Arc::clone(&lease));
+    spec.handoff_bound = 1_000;
+    rig.path.guard(spec, 0).unwrap();
+    rig.path.set_guard_lease_clock(early_clock);
+    // Checked at 10, handed over between 10 and 200: it returned past the
+    // cutoff, a late exposure.
+    rig.observer.push_monotonic_ns(&[10, 200]);
+    rig.publish(1);
+    assert_eq!(rig.datagrams().len(), 1, "the late send itself went out");
+    let (count, breach) = lease.breaches();
+    assert_eq!(count, 1, "the handoff reached the guard's gate");
+    assert_eq!((breach.t0, breach.t1, breach.cutoff), (10, 200, 100));
+    // The gate exposes nothing more.
+    rig.publish(1);
+    assert_eq!(rig.datagrams().len(), 1, "nothing after a late exposure");
     rig.finish();
 }
