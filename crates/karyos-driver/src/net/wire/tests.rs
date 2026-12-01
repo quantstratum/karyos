@@ -200,6 +200,7 @@ fn authority(control: SocketAddr) -> ChannelAuthority {
         guard_id: 11,
         control,
         follower_id: 0,
+        require_abort_ack: false,
     }
 }
 
@@ -2255,7 +2256,12 @@ fn the_subscription_hands_its_abort_scope_to_the_image() {
     files.push(("4-1.key", channel_key(4, STREAM + 1)));
     files.push(("20-1.key", other));
     let (mut subscriber, _) = keyed(&borrowed(&files));
-    let guarded = Security::Authenticated(auth(Some(authority(control()))));
+    // The subscription requires the acknowledgement (`require-abort-ack`):
+    // the receiver acks the applied abort below.
+    let guarded = Security::Authenticated(auth(Some(ChannelAuthority {
+        require_abort_ack: true,
+        ..authority(control())
+    })));
     subscriber
         .add_network_subscription_as(
             STREAM,
@@ -2271,6 +2277,7 @@ fn the_subscription_hands_its_abort_scope_to_the_image() {
             guard_id: 21,
             control: SocketAddr::new(LOOPBACK, 8),
             follower_id: 0,
+            require_abort_ack: false,
         }))
     });
     subscriber
