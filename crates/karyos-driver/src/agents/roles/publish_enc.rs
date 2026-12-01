@@ -175,13 +175,17 @@ pub(crate) struct PublicationEnc {
     parked: Vec<(u64, SocketAddr, EncSealer)>,
 }
 
+/// A roster receiver's freshness slot: the boot id of its last accepted
+/// REGISTER and the highest `(key_epoch, envelope_seq)` verified under it.
+type RegisterSlot = Option<([u8; 16], (u32, u64))>;
+
 /// The roster of an encrypted dynamic publication.
 #[derive(Debug)]
 struct EncRoster {
     stream_id: i32,
     /// Per receiver: the boot id of its last accepted REGISTER and the
     /// highest `(key_epoch, envelope_seq)` verified under it.
-    slots: Vec<(u64, Option<([u8; 16], (u32, u64))>)>,
+    slots: Vec<(u64, RegisterSlot)>,
 }
 
 /// An encrypted REGISTER that verified and is fresh (ADR-0130 decisions 2
