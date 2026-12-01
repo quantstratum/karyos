@@ -2495,7 +2495,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             slack,
         };
         let recorded = self.guards.record_breaches(now, rules, overran);
-        for guard in self.guards.latch_managed(recorded.new, (time, now)) {
+        // A disable latches every managed guard as well, with or without a
+        // new breach (a restored or overflowing history), so no guard
+        // recovered before it stays open.
+        for guard in self
+            .guards
+            .latch_managed(recorded.new || recorded.disable, (time, now))
+        {
             self.managed_closed(guard);
         }
         self.resolve_outstanding();
@@ -2552,12 +2558,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             // Fail closed: disabled, and latched, so no open word keeps
             // exposing with state that is not durable. The disabled flag
             // is stored at the next pass, when it can be.
-            self.guards.disable_managed();
-            let time = self.clock.now();
             let now = (self.host_clock)();
-            for guard in self.guards.latch_managed(true, (time, now)) {
-                self.managed_closed(guard);
-            }
+            self.disable_and_latch_managed(now);
         }
     }
 
@@ -2595,20 +2597,30 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         else {
             return;
         };
-        match store.load(name) {
+        let disable = match store.load(name) {
             Ok(Some(durable)) => {
                 if let Some(managed) = self.guards.managed_of(guard) {
                     managed.restore(&durable, boot, now);
                 }
+                // A stored disable is the route's: every managed guard,
+                // and every one added later.
+                durable.disabled
             }
-            Ok(None) => {}
-            Err(_) => {
-                self.guards.disable_managed();
-                let time = self.clock.now();
-                for guard in self.guards.latch_managed(true, (time, now)) {
-                    self.managed_closed(guard);
-                }
-            }
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if disable {
+            self.disable_and_latch_managed(now);
+        }
+    }
+
+    /// Disables every managed guard, and every one added later, and latches
+    /// them all, closing every open word (design §4, fail closed).
+    fn disable_and_latch_managed(&mut self, now: u64) {
+        self.guards.disable_managed();
+        let time = self.clock.now();
+        for guard in self.guards.latch_managed(true, (time, now)) {
+            self.managed_closed(guard);
         }
     }
 

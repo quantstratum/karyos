@@ -286,6 +286,8 @@ pub struct Durable {
     pub breaches: Vec<(u128, u64)>,
     /// The pending senders: sender, close epoch, driver clock time.
     pub pending: Vec<(u64, u64, u64)>,
+    /// Pending senders not kept past [`PENDING_KEPT`].
+    pub pending_dropped: u64,
 }
 
 impl Default for ManagedGuard {
@@ -463,6 +465,7 @@ impl ManagedGuard {
             }
             if self.outstanding.len() >= PENDING_KEPT {
                 self.pending_dropped = self.pending_dropped.saturating_add(1);
+                self.dirty = true;
                 continue;
             }
             self.outstanding.push(Pending {
@@ -538,6 +541,7 @@ impl ManagedGuard {
                     .iter()
                     .map(|pending| (pending.sender, pending.epoch, pending.since))
                     .collect(),
+                pending_dropped: self.pending_dropped,
             },
             self.dirty,
         )
@@ -586,6 +590,7 @@ impl ManagedGuard {
         if durable.disabled {
             self.disabled = true;
         }
+        self.pending_dropped = self.pending_dropped.saturating_add(durable.pending_dropped);
         for &(at, t1) in &durable.breaches {
             if self.history.len() >= HISTORY_KEPT {
                 self.disabled = true;
