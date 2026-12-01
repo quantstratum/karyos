@@ -3402,7 +3402,8 @@ impl<C: ConsensusCore> ServerNode<C> {
     /// quantstratum/karyos#748): the next drive that queues a reply drops
     /// every reply it queued, unsent, after the entries are committed and
     /// applied, and leaves the server due to crash
-    /// ([`ServerNode::take_crash_due`]). A crash disarms it.
+    /// ([`ServerNode::take_crash_due`]). It drops every reply until it
+    /// crashes; a crash disarms it.
     pub fn arm_crash_before_reply(&mut self) {
         self.crash_before_reply = true;
     }
@@ -3534,14 +3535,18 @@ impl<C: ConsensusCore> ServerNode<C> {
         // quantstratum/karyos#748): the entries are committed and applied,
         // and every reply this drive queued is dropped unsent; the harness
         // crashes the server before the next step.
+        // It stays armed until the crash, so a later drive in the same
+        // step (a retransmission answered from the retained response)
+        // drops its replies too: no reply leaves before the crash.
         let dropped = self.crash_before_reply && !self.answering.replies.is_empty();
         if dropped {
-            self.crash_before_reply = false;
-            self.crash_due = self
-                .answering
-                .replies
-                .first()
-                .map(|reply| (reply.client, reply.index, reply.sequence));
+            if self.crash_due.is_none() {
+                self.crash_due = self
+                    .answering
+                    .replies
+                    .first()
+                    .map(|reply| (reply.client, reply.index, reply.sequence));
+            }
             self.answering.replies.clear();
         }
         // The replies leave through the simulated network, which carries

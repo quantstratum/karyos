@@ -15,6 +15,7 @@
 
 #![allow(
     clippy::unwrap_used,
+    clippy::expect_used,
     clippy::indexing_slicing,
     clippy::panic,
     reason = "test helpers, as ADR-0007 allows in tests"
@@ -39,7 +40,11 @@ fn crash_before_reply() -> Case {
     case
 }
 
-/// Where the armed leader dropped its replies and crashed: the server.
+/// The armed leader's run, in order: it committed the affected request
+/// `R` (its client, index and sequence, from the trigger), released no
+/// reply to that client between that commit and its crash, crashed; then
+/// a later leader answered `R`'s retry from deduplication, replied to the
+/// client, and the client took that reply. Returns the armed server.
 fn crashed_before_reply(observations: &[Observation]) -> Option<u32> {
     let at = observations.iter().position(|observation| {
         matches!(
@@ -50,17 +55,76 @@ fn crashed_before_reply(observations: &[Observation]) -> Option<u32> {
             }
         )
     })?;
-    let Observation::Triggered { node, .. } = &observations[at] else {
-        unreachable!()
+    let Observation::Triggered {
+        node: armed,
+        client,
+        request: Some((index, _, sequence)),
+        ..
+    } = &observations[at]
+    else {
+        panic!("the trigger does not name its request")
     };
-    // It crashed right after, and released no reply in between.
+    let (armed, client, index, sequence) = (*armed, *client, *index, *sequence);
+    // The commit of `R` by the armed leader, before the trigger.
+    let committed = observations[..at]
+        .iter()
+        .rposition(|observation| {
+            matches!(observation, Observation::Commit { node, leader: true, index: i, .. }
+                if *node == armed && *i >= index)
+        })
+        .expect("the armed leader did not commit R before the trigger");
+    // Its crash, right after the trigger.
+    let crashed = at + observations[at..]
+        .iter()
+        .position(
+            |observation| matches!(observation, Observation::Crashed { node } if *node == armed),
+        )
+        .expect("the armed leader did not crash");
+    // No reply from the armed leader to R's client between the commit and
+    // the crash.
     assert!(
-        observations[at..]
-            .iter()
-            .any(|observation| matches!(observation, Observation::Crashed { node: crashed } if crashed == node)),
-        "the armed leader did not crash"
+        !observations[committed..crashed].iter().any(|observation| {
+            matches!(observation, Observation::Reply { node, client: c, .. } if *node == armed && *c == client)
+        }),
+        "the armed leader replied to client {client} before it crashed"
     );
-    Some(*node)
+    // The retry, answered from deduplication by another server after the
+    // crash; its reply to the client; the client's success for it.
+    let (dedup, server) = observations
+        .iter()
+        .enumerate()
+        .skip(crashed)
+        .find_map(|(seen, observation)| match observation {
+            Observation::Deduplicated {
+                node,
+                client: c,
+                sequence: s,
+            } if *c == client && *s == sequence && *node != armed => Some((seen, *node)),
+            _ => None,
+        })
+        .expect("R's retry was not answered from deduplication by a later leader");
+    let (replied, reply_index) = observations
+        .iter()
+        .enumerate()
+        .skip(dedup)
+        .find_map(|(seen, observation)| match observation {
+            Observation::Reply {
+                node,
+                client: c,
+                index: i,
+                ..
+            } if *node == server && *c == client => Some((seen, *i)),
+            _ => None,
+        })
+        .expect("the later leader did not reply to R's client");
+    assert!(
+        observations[replied..].iter().any(|observation| {
+            matches!(observation, Observation::Success { client: c, index: i, .. }
+                if *c == client && *i == reply_index)
+        }),
+        "the client did not take the later leader's reply"
+    );
+    Some(armed)
 }
 
 #[test]
@@ -75,19 +139,50 @@ fn a_leader_crash_between_commit_and_reply_is_answered_from_deduplication() {
             "{} seed {seed}",
             case.name
         );
-        if let Some(node) = crashed_before_reply(&outcome.observations) {
+        if crashed_before_reply(&outcome.observations).is_some() {
             fired += 1;
-            // The dropped reply's command took effect once: its retry
-            // was answered from the deduplication table.
-            assert!(
-                outcome.deduplicated > 0,
-                "seed {seed}: server {node} dropped a committed reply, and no retry was deduplicated"
-            );
         }
         let again = workloads::run::<Custom>(&case, seed).unwrap();
         assert_eq!(outcome.digest, again.digest, "seed {seed} not reproduced");
     }
     assert_eq!(fired, SEEDS.len(), "the hook did not fire on every seed");
+}
+
+#[test]
+fn a_crash_before_reply_armed_at_the_last_step_fires_in_the_quiet_period() {
+    let mut case = crash_before_reply();
+    // Armed at the last scheduled step, with commands still in flight:
+    // the commit, and so the crash,
+    // lands in the quiet period.
+    case.steps = 20;
+    case.schedule = vec![(case.steps, Action::Leader(LeaderAction::CrashBeforeReply))];
+    let mut late = 0;
+    for seed in SEEDS {
+        let outcome = workloads::run::<Custom>(&case, seed).unwrap();
+        let fired = outcome.observations.iter().position(|observation| {
+            matches!(
+                observation,
+                Observation::Triggered {
+                    what: "crash before reply",
+                    ..
+                }
+            )
+        });
+        let Some(at) = fired else {
+            continue;
+        };
+        late += 1;
+        let Observation::Triggered { node, .. } = &outcome.observations[at] else {
+            unreachable!()
+        };
+        assert!(
+            outcome.observations[at..].iter().any(
+                |observation| matches!(observation, Observation::Crashed { node: n } if n == node)
+            ),
+            "seed {seed}: the hook fired in the quiet period and the server did not crash"
+        );
+    }
+    assert!(late > 0, "the late hook never fired");
 }
 
 #[test]
@@ -97,7 +192,9 @@ fn a_clock_step_moves_one_server_ahead_at_its_step() {
         Action::Leader(LeaderAction::ClockStep(AHEAD)),
     ] {
         let mut case = Case::healthy("R-CORE-4 hook 3: clock step", 3, 2, 8);
-        case.schedule = vec![(30, action.clone())];
+        // After a leader has served for a while, with commands in flight.
+        case.schedule = vec![(50, action.clone())];
+        let mut stepped_seeds = 0;
         for seed in SEEDS {
             let outcome = workloads::run::<Custom>(&case, seed).unwrap();
             assert_eq!(
@@ -112,25 +209,53 @@ fn a_clock_step_moves_one_server_ahead_at_its_step() {
                     .any(|line| line.contains(&format!("clock stepped by {AHEAD}"))),
                 "{action:?} seed {seed}: no clock step in the trace"
             );
-            // Replies stamped by a stepped server carry its new time.
-            let stepped_replies = outcome
-                .observations
+            // The stepped server, from the trace.
+            let stepped: u32 = outcome
+                .trace
                 .iter()
-                .filter(|observation| matches!(observation, Observation::Reply { at, .. } if *at >= AHEAD))
-                .count();
-            let all_replies = outcome
-                .observations
-                .iter()
-                .filter(|observation| matches!(observation, Observation::Reply { .. }))
-                .count();
+                .find_map(|line| {
+                    let rest = line.split("node ").nth(1)?;
+                    let (id, tail) = rest.split_once(' ')?;
+                    tail.starts_with("clock stepped").then(|| id.parse().ok())?
+                })
+                .unwrap();
+            // Only the stepped server stamps a reply with the new time, and
+            // only after its step: some replies came before it.
+            let mut stepped_replies = 0;
+            let mut earlier_replies = 0;
+            for observation in &outcome.observations {
+                if let Observation::Reply { node, at, .. } = observation {
+                    if *at >= AHEAD {
+                        assert_eq!(
+                            *node, stepped,
+                            "{action:?} seed {seed}: an unstepped server is ahead"
+                        );
+                        stepped_replies += 1;
+                    } else {
+                        earlier_replies += 1;
+                    }
+                }
+            }
             assert!(
-                stepped_replies < all_replies,
+                earlier_replies > 0,
                 "{action:?} seed {seed}: stepped before its step"
             );
+            if stepped_replies > 0 {
+                stepped_seeds += 1;
+            }
             let again = workloads::run::<Custom>(&case, seed).unwrap();
             assert_eq!(
                 outcome.digest, again.digest,
                 "{action:?} seed {seed} not reproduced"
+            );
+        }
+        // The leader replies, so a stepped leader stamps replies ahead
+        // (on a seed where it loses its leadership first, another
+        // server answers at the old time).
+        if matches!(action, Action::Leader(_)) {
+            assert!(
+                stepped_seeds > 0,
+                "{action:?}: no stepped leader's reply carried its new time"
             );
         }
     }
@@ -150,4 +275,41 @@ fn a_clock_step_past_u64_is_refused() {
         workloads::run::<Custom>(&case, 1),
         Err(RunError::Node(NodeError::Clock(1, _)))
     ));
+}
+
+#[test]
+fn a_clock_step_moves_only_that_node_s_clock() {
+    use karyos_sim::cluster::{ClusterSim, Echo, EchoNode};
+    use karyos_sim::net::LinkConfig;
+
+    // Node 1 pings node 0 every unit; node 0 answers each, so each node
+    // records receipts stamped with its own clock.
+    let mut sim =
+        ClusterSim::<EchoNode, Echo>::new("clock step", 1, LinkConfig::default()).unwrap();
+    let zero = sim.add_node(EchoNode::new(0, Vec::new()), 0, 0).unwrap();
+    let one = sim.add_node(EchoNode::new(1, vec![0]), 0, 0).unwrap();
+    sim.run_for(20).unwrap();
+    let before = |sim: &ClusterSim<EchoNode, Echo>, id| {
+        sim.node(id)
+            .unwrap()
+            .received
+            .last()
+            .map(|(_, _, at)| *at)
+            .unwrap()
+    };
+    let (zero_before, one_before) = (before(&sim, zero), before(&sim, one));
+    assert!(zero_before < AHEAD && one_before < AHEAD);
+    sim.step_clock(zero, AHEAD).unwrap();
+    sim.run_for(20).unwrap();
+    let (zero_after, one_after) = (before(&sim, zero), before(&sim, one));
+    // The stepped node's readings jumped by the step; the other's did not.
+    assert!(
+        zero_after >= zero_before + AHEAD,
+        "node 0's clock was not stepped: {zero_after}"
+    );
+    assert!(
+        one_after < AHEAD,
+        "node 1's clock moved with node 0's: {one_after}"
+    );
+    assert!(one_after > one_before);
 }

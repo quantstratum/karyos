@@ -1317,28 +1317,41 @@ fn advance<C: ConsensusCore>(
         sim.run_for(1).map_err(RunError::Sim)?;
         stepping.done = step;
         note_failed_flushes(sim, stepping, step);
-        // A server armed by [`LeaderAction::CrashBeforeReply`] that dropped
-        // its replies crashes now, before the next step.
-        for &id in joined {
-            let due = sim
-                .node_mut(id)
-                .and_then(Member::server_mut)
-                .and_then(ServerNode::take_crash_due);
-            if let Some((client, _, _)) = due {
-                stepping
-                    .recorder
-                    .borrow_mut()
-                    .observations
-                    .push(Observation::Triggered {
-                        what: "crash before reply",
-                        node: id,
-                        client,
-                        at: step,
-                        request: None,
-                    });
-                sim.crash(id).map_err(RunError::Node)?;
-                stepping.crashed = Some(id);
-            }
+        crash_due(sim, stepping, joined, step)?;
+    }
+    Ok(())
+}
+
+/// Crashes each server armed by [`LeaderAction::CrashBeforeReply`] that
+/// dropped its replies in step `step`, before the next step, recording
+/// `Triggered:crash before reply` with the dropped reply's client and its
+/// (index, 0, sequence). Every stepping path calls it after each step, the
+/// quiet period included, so a hook that fires late still crashes.
+fn crash_due<C: ConsensusCore>(
+    sim: &mut Sim<C>,
+    stepping: &mut Stepping<'_>,
+    joined: &[NodeId],
+    step: u64,
+) -> Result<(), RunError> {
+    for &id in joined {
+        let due = sim
+            .node_mut(id)
+            .and_then(Member::server_mut)
+            .and_then(ServerNode::take_crash_due);
+        if let Some((client, index, sequence)) = due {
+            stepping
+                .recorder
+                .borrow_mut()
+                .observations
+                .push(Observation::Triggered {
+                    what: "crash before reply",
+                    node: id,
+                    client,
+                    at: step,
+                    request: Some((index, 0, sequence)),
+                });
+            sim.crash(id).map_err(RunError::Node)?;
+            stepping.crashed = Some(id);
         }
     }
     Ok(())
@@ -2024,7 +2037,17 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
         }
         sim.restart(id).map_err(RunError::Node)?;
     }
-    sim.run_for(case.quiet).map_err(RunError::Sim)?;
+    // One step at a time, so a hook armed late still crashes its server.
+    let quiet_start = stepping.done.max(done);
+    for offset in 1..=case.quiet {
+        sim.run_for(1).map_err(RunError::Sim)?;
+        crash_due(
+            &mut sim,
+            &mut stepping,
+            &joined,
+            quiet_start.saturating_add(offset),
+        )?;
+    }
     // A flush that failed in the quiet period, stamped at its end.
     let quiet_end = stepping.done.max(done).saturating_add(case.quiet);
     note_failed_flushes(&sim, &mut stepping, quiet_end);
