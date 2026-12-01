@@ -328,6 +328,13 @@ pub struct ChannelAuthority {
     /// entry in the authority's configuration, nonzero. Unused where the
     /// publisher holds the authority's signing key.
     pub follower_id: u64,
+    /// `require-abort-ack=true` (owner decision item 8): the channel was
+    /// admitted only because its receiver acknowledges every applied
+    /// `SESSION_ABORT` (`SESSION_ABORT_ACK`, ADR-0118). Carried, not
+    /// folded away, so the requirement reaches the driver: every receiver
+    /// with an authority acknowledges today, and a receiver path that
+    /// stops acknowledging must refuse a channel that sets it (karyos#648).
+    pub require_abort_ack: bool,
 }
 
 /// How a multi-destination channel learns its receivers (ADR-0056).
@@ -1054,13 +1061,11 @@ fn parse_authenticated<'a>(
             None
         }
         4 => {
-            let control = get(Key::GuardControl)
-                .map(|value| parse_unicast(Key::GuardControl, value))
-                .transpose()?
-                .ok_or(invalid(
-                    Key::GuardControl,
-                    "required with a guard authority",
-                ))?;
+            // `named == 4` means `guard-control` is present.
+            let control = parse_unicast(
+                Key::GuardControl,
+                get(Key::GuardControl).unwrap_or_default(),
+            )?;
             let follower_id = match get(Key::FollowerId) {
                 None => 0,
                 Some(_) => id(Key::FollowerId, WIDE)?,
@@ -1071,6 +1076,7 @@ fn parse_authenticated<'a>(
                 guard_id: id(Key::GuardId, WIDE)?,
                 control,
                 follower_id,
+                require_abort_ack: get(Key::RequireAbortAck) == Some("true"),
             })
         }
         _ => {

@@ -486,6 +486,7 @@ fn published_keys_keep_their_meaning() {
                         guard_id: 42,
                         control: addr("10.0.0.9:7"),
                         follower_id: 12,
+                        require_abort_ack: false,
                     }),
                     ..authenticated(None)
                 })
@@ -833,6 +834,7 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
             guard_id: 42,
             control: addr("10.0.0.9:7"),
             follower_id: 0,
+            require_abort_ack: false,
         })))
     );
     for missing in [
@@ -840,32 +842,57 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
         "channel-id=7|",
         "publisher-id=5|",
         "pairwise-key=9|",
+        "|receiver-id=77",
     ] {
         let uri = AUTH.replace(missing, "");
+        let key = missing.trim_matches('|').split('=').next().unwrap();
         assert!(
-            matches!(refused(&uri), ChannelError::InvalidValue { .. }),
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
             "{uri}"
         );
     }
-    for partial in [
-        "authority-key=10|authority-id=11|guard-id=42",
-        "authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
-        "follower-id=12",
+    // `follower-id=0` is refused like any zero id.
+    assert!(matches!(
+        refused(&format!("{AUTH}|{AUTHORITY}|follower-id=0")),
+        ChannelError::InvalidValue {
+            key: "follower-id",
+            ..
+        }
+    ));
+    for (partial, key) in [
+        (
+            "authority-key=10|authority-id=11|guard-id=42",
+            "guard-control",
+        ),
+        (
+            "authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-key",
+        ),
+        ("follower-id=12", "follower-id"),
     ] {
         let uri = format!("{AUTH}|{partial}");
         assert!(
-            matches!(refused(&uri), ChannelError::InvalidValue { .. }),
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
             "{uri}"
         );
     }
-    for zero in [
-        "authority-key=0|authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
-        "authority-key=10|authority-id=0|guard-id=42|guard-control=10.0.0.9:7",
-        "authority-key=10|authority-id=11|guard-id=0|guard-control=10.0.0.9:7",
+    for (zero, key) in [
+        (
+            "authority-key=0|authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-key",
+        ),
+        (
+            "authority-key=10|authority-id=0|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-id",
+        ),
+        (
+            "authority-key=10|authority-id=11|guard-id=0|guard-control=10.0.0.9:7",
+            "guard-id",
+        ),
     ] {
         let uri = format!("{AUTH}|{zero}");
         assert!(
-            matches!(refused(&uri), ChannelError::InvalidValue { .. }),
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
             "{uri}"
         );
     }
@@ -883,6 +910,8 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
     for other in [
         "karyos:udp?group=239.1.1.1:4000|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
         "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+        "karyos:udp?endpoint=10.0.0.5:1|paths=eth1;eth2|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+        "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
     ] {
         assert!(
             matches!(
@@ -910,8 +939,22 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
 /// karyos#648).
 #[test]
 fn require_abort_ack_holds_only_where_an_abort_is_acknowledged() {
+    // `true` is carried to the driver in the authority; `false` and the
+    // default are the same channel.
     let required = udp(&format!("{AUTH}|{AUTHORITY}|require-abort-ack=true"));
-    assert_eq!(required, udp(&format!("{AUTH}|{AUTHORITY}")));
+    let Security::Authenticated(AuthenticatedChannel {
+        authority: Some(carried),
+        ..
+    }) = &required.security
+    else {
+        panic!("{required:?}")
+    };
+    assert!(carried.require_abort_ack);
+    assert_eq!(
+        udp(&format!("{AUTH}|{AUTHORITY}|require-abort-ack=false")),
+        udp(&format!("{AUTH}|{AUTHORITY}"))
+    );
+    assert_ne!(required, udp(&format!("{AUTH}|{AUTHORITY}")));
     assert!(matches!(
         refused(&format!("{AUTH}|require-abort-ack=true")),
         ChannelError::InvalidValue {
@@ -927,6 +970,14 @@ fn require_abort_ack_holds_only_where_an_abort_is_acknowledged() {
     );
     assert_eq!(
         refused("karyos:udp?endpoint=10.0.0.5:1|security=trusted|require-abort-ack=true"),
+        ChannelError::SecurityUnsupported {
+            class: "authenticated"
+        }
+    );
+    assert_eq!(
+        refused(
+            "karyos:udp?endpoint=10.0.0.5:1|security=encrypted|channel-key=3|pairwise-key=9|receiver-id=77|channel-id=7|publisher-id=5|require-abort-ack=true"
+        ),
         ChannelError::SecurityUnsupported {
             class: "authenticated"
         }
