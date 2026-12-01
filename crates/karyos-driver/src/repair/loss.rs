@@ -246,6 +246,13 @@ pub struct LossConfig {
     /// unchanged. A non-zero default waits for a recorded comparison of
     /// repair duplication and recovery latency under low RTT and loss.
     pub unicast_retry_slack_ns: u64,
+    /// `extra_nak_holes` (karyos#650): on a unicast image, how many holes
+    /// after a lane's earliest one are NAKed in the same round, 0 to
+    /// [`MAX_EXTRA_HOLES`], default 32. 0 NAKs the earliest hole alone.
+    pub extra_holes: usize,
+    /// `extra_nak_bytes` (karyos#650): the most bytes those NAKs name in
+    /// one round of one lane, at least one frame, default 256 KiB.
+    pub extra_bytes: u32,
 }
 
 /// The largest `path_skew_window` (RP-4): one second.
@@ -254,12 +261,18 @@ pub const MAX_SKEW_WINDOW_NS: u64 = 1_000_000_000;
 /// The largest `unicast_retry_slack` (owner item 9): one second.
 pub const MAX_UNICAST_RETRY_SLACK_NS: u64 = 1_000_000_000;
 
+/// The most holes after the earliest one a lane tracks (`extra_nak_holes`,
+/// karyos#650): the bound of its fixed record table.
+pub const MAX_EXTRA_HOLES: usize = 64;
+
 impl Default for LossConfig {
     fn default() -> Self {
         Self {
             range_invalid_limit: 3,
             skew_window_ns: 1_000_000,
             unicast_retry_slack_ns: 0,
+            extra_holes: 32,
+            extra_bytes: 256 * 1024,
         }
     }
 }
@@ -293,6 +306,10 @@ pub enum LossConfigError {
     /// `unicast_retry_slack` above [`MAX_UNICAST_RETRY_SLACK_NS`].
     #[error("unicast_retry_slack above 1 s")]
     UnicastRetrySlack,
+    /// `extra_nak_holes` above [`MAX_EXTRA_HOLES`], or `extra_nak_bytes`
+    /// below one frame.
+    #[error("extra_nak_holes above 64 or extra_nak_bytes below 32")]
+    ExtraHoles,
 }
 
 /// One missing interval of a lane, within one term.
@@ -530,6 +547,11 @@ pub struct LossCounters {
     pub peer_suppression_disabled: u64,
     /// The most consecutive suppressed cycles of any hole (a gauge).
     pub max_suppressed_run: u64,
+    /// NAKs for holes after a lane's earliest one (karyos#650), first
+    /// sends and retries.
+    pub extra_submitted: u64,
+    /// Of those, retries: due again one RTT after their last submission.
+    pub extra_retries: u64,
     /// Multicast timings past `u64` (an RTT beyond what
     /// [`MulticastConfig::validate_for`] admitted): the cycle's NAK went
     /// at once, or its window was the RTT alone.
@@ -578,7 +600,40 @@ pub struct ImageLoss {
     /// Another path route of the image is healthy
     /// ([`ImageLoss::set_other_route_healthy`]).
     other_route_healthy: bool,
+    /// The holes after each lane's earliest one, NAKed in the same round
+    /// (karyos#650).
+    extra: [ExtraLane; MAX_LANES],
     counters: LossCounters,
+}
+
+/// A hole after its lane's earliest one, tracked for its NAK
+/// (karyos#650): its interval as last scanned, when it was first seen
+/// (RP-4's skew wait) and its last submission with the RTT then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExtraHole {
+    hole: Hole,
+    detected: u64,
+    submitted: Option<(u64, u64)>,
+}
+
+/// One lane's tracked later holes, in position order; a fixed table.
+#[derive(Debug, Clone, Copy)]
+struct ExtraLane {
+    holes: [Option<ExtraHole>; MAX_EXTRA_HOLES],
+}
+
+impl ExtraLane {
+    const EMPTY: Self = Self {
+        holes: [None; MAX_EXTRA_HOLES],
+    };
+
+    /// The record whose interval holds `start`: the same hole, maybe
+    /// shrunk from its front by a partial repair.
+    fn find(&self, start: u64) -> Option<ExtraHole> {
+        self.holes.iter().flatten().copied().find(|record| {
+            record.hole.start <= start && record.hole.end().is_some_and(|end| start < end)
+        })
+    }
 }
 
 impl ImageLoss {
@@ -604,6 +659,9 @@ impl ImageLoss {
         if config.unicast_retry_slack_ns > MAX_UNICAST_RETRY_SLACK_NS {
             return Err(LossConfigError::UnicastRetrySlack);
         }
+        if config.extra_holes > MAX_EXTRA_HOLES || config.extra_bytes < FRAME {
+            return Err(LossConfigError::ExtraHoles);
+        }
         let lane_count = usize::from(lane_count);
         if !(1..=MAX_LANES).contains(&lane_count) {
             return Err(LossConfigError::LaneCount);
@@ -622,6 +680,7 @@ impl ImageLoss {
             multicast: None,
             live_paths: 1,
             other_route_healthy: false,
+            extra: [ExtraLane::EMPTY; MAX_LANES],
             counters: LossCounters::default(),
         })
     }
@@ -1031,6 +1090,119 @@ impl ImageLoss {
                 start: hole.start,
             },
         })
+    }
+
+    /// The NAKs due on `lane` at `now` for the holes after its earliest
+    /// one (karyos#650), written to `out`; returns how many. `holes` are
+    /// the lane's holes after the earliest decision's, in position order
+    /// (`ReceiveOwner::holes_from`). Up to `extra_nak_holes` of them are
+    /// tracked; each is due when first seen (after the skew wait, RP-4,
+    /// with two or more live paths) and again one RTT plus the unicast
+    /// slack after its last submission, the rule of the earliest hole.
+    /// The NAKs due name at most `extra_nak_bytes` together. A hole gone
+    /// from `holes` was repaired, or became the earliest, and is
+    /// forgotten. A multicast image NAKs its earliest hole alone (its
+    /// cycles and suppression are per decision), as does a faulted or
+    /// closed one. Nothing changes until the caller reports the
+    /// submissions ([`ImageLoss::extra_submitted`]).
+    pub fn extra_due(
+        &mut self,
+        lane: Lane,
+        holes: &[(u64, u32)],
+        now: u64,
+        out: &mut [Option<Nak>],
+    ) -> usize {
+        let index = usize::from(lane.get());
+        if index >= self.lane_count {
+            return 0;
+        }
+        let blocked =
+            self.multicast.is_some() || self.closed || (self.faulted && !self.other_route_healthy);
+        let limit = if blocked { 0 } else { self.config.extra_holes };
+        let (alias, identity, receiver) = (self.alias, self.identity, self.receiver);
+        let (slack, skew) = (
+            self.config.unicast_retry_slack_ns,
+            self.config.skew_window_ns,
+        );
+        let wait_skew = self.live_paths >= 2;
+        let Some(old) = self.extra.get(index).copied() else {
+            return 0;
+        };
+        let mut next = ExtraLane::EMPTY;
+        let (mut count, mut bytes) = (0usize, 0u32);
+        for (slot, &(start, length)) in next.holes.iter_mut().zip(holes.iter().take(limit)) {
+            let hole = Hole { start, length };
+            let record = old.find(start).map_or(
+                ExtraHole {
+                    hole,
+                    detected: now,
+                    submitted: None,
+                },
+                |record| ExtraHole { hole, ..record },
+            );
+            *slot = Some(record);
+            let nameable = (FRAME..=MAX_NAK_LENGTH).contains(&length)
+                && length.is_multiple_of(FRAME)
+                && start.is_multiple_of(u64::from(FRAME))
+                && hole.end().is_some();
+            let skewed = !wait_skew || age_ns(now, record.detected) >= skew;
+            let due = match record.submitted {
+                None => true,
+                Some((at, rtt)) => unicast_retry_due(age_ns(now, at), rtt, slack),
+            };
+            let within = bytes
+                .checked_add(length)
+                .filter(|total| *total <= self.config.extra_bytes);
+            if !(nameable && skewed && due) {
+                continue;
+            }
+            let (Some(total), Some(nak)) = (within, out.get_mut(count)) else {
+                continue;
+            };
+            *nak = Some(Nak {
+                alias,
+                identity,
+                receiver,
+                range: NakRange {
+                    lane,
+                    length,
+                    start,
+                },
+            });
+            bytes = total;
+            count += 1;
+        }
+        if let Some(lane) = self.extra.get_mut(index) {
+            *lane = next;
+        }
+        count
+    }
+
+    /// `naks`, from [`ImageLoss::extra_due`], were submitted at `now`:
+    /// each is due again one RTT later, the snapshot copied now from
+    /// `rtt`. Ones the caller could not submit it leaves out, and they
+    /// stay due.
+    pub fn extra_submitted(&mut self, naks: &[Nak], now: u64, rtt: &impl RttSource) {
+        let snapshot = rtt.rtt_snapshot(self.path);
+        for nak in naks {
+            let index = usize::from(nak.range.lane.get());
+            let Some(lane) = self.extra.get_mut(index) else {
+                continue;
+            };
+            let Some(record) = lane
+                .holes
+                .iter_mut()
+                .flatten()
+                .find(|record| record.hole.start == nak.range.start)
+            else {
+                continue;
+            };
+            if record.submitted.is_some() {
+                self.counters.bump(|c| &mut c.extra_retries);
+            }
+            record.submitted = Some((now, snapshot));
+            self.counters.bump(|c| &mut c.extra_submitted);
+        }
     }
 
     /// `nak`, from [`ImageLoss::due`], was submitted at `now`. On a
