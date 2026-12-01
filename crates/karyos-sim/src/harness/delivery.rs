@@ -112,6 +112,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
         self
     }
 
+    /// As [`ClusterNode::with_guards`].
+    #[must_use]
+    pub fn with_guards(mut self) -> Self {
+        self.node = self.node.with_guards();
+        self
+    }
+
     /// As [`ClusterNode::with_drive_fault`].
     #[cfg(feature = "test-hooks")]
     #[must_use]
