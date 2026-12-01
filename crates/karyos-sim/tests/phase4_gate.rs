@@ -13,8 +13,9 @@
 //!   it: a fault injected around the unmutated core (a lying disk, a
 //!   driver that releases early, a client that records a value no one
 //!   wrote; the `test-hooks` feature, karyos#1038), or, for the old-term
-//!   commit, which no fault around a correct core can produce, the core's
-//!   own observations with one leader commit moved onto an older entry.
+//!   commit, which no fault around a correct core can produce, a mutant
+//!   that wraps the core and reports each leader commit one term ahead of
+//!   the entry it lands on.
 //! - **Every seed reproduces**: each failing run here is run twice under
 //!   its seed and gives the same outcome, trace digest included.
 //!
@@ -37,7 +38,10 @@ use std::time::Instant;
 
 use karyos_sim::disk::Survives;
 use karyos_sim::harness::check::{self, Violation};
-use karyos_sim::harness::core::DriveFault;
+use karyos_sim::harness::core::{
+    Configuration, ConsensusCore, DriveFault, InstallRefused, Limits, LogView, Persisted, Ready,
+    ReadyBuf, Refused, SnapshotBase, Unsupported,
+};
 use karyos_sim::harness::corpus::{Evidence, Workload, run_corpus};
 use karyos_sim::harness::custom::Custom;
 use karyos_sim::harness::node::Observation;
@@ -45,7 +49,7 @@ use karyos_sim::harness::workloads::{
     self, Action, Case, Faults, LeaderAction, Liveness, Outcome, Progress, RunError, W1, W2, W3,
     W4, W5, W6,
 };
-use karyos_sim::net::{LinkConfig, LinkFaults, LinkState};
+use karyos_sim::net::{LinkConfig, LinkFaults, LinkState, NodeId};
 
 /// Seeds every sweep runs: the candidates' suite's, as `tests/custom.rs`.
 const SEEDS: [u64; 4] = [1, 0xC5, 0x0043, 0xDEAD_BEEF];
@@ -122,9 +126,112 @@ fn test_cluster_leader_changes_commit_only_current_term_entries() {
     assert!(changed > 0, "no run committed under a later leader");
 }
 
-/// The check catches an old-term direct commit in the core's own run: a
-/// later leader's first commit moved onto an entry of an older term is
-/// named, and the run as the core made it is not.
+/// The custom core, reporting as leader a term one ahead of the term its
+/// entries carry: every commit it makes as leader lands on an entry of an
+/// older term than the one it reports, the way a core that commits an
+/// old-term entry directly would. Every other call goes to the core.
+#[derive(Debug)]
+struct OldTermLeader(Custom);
+
+impl ConsensusCore for OldTermLeader {
+    type Message = <Custom as ConsensusCore>::Message;
+
+    fn recover(id: NodeId, peers: &[NodeId], log: &mut LogView<'_>) -> Self {
+        Self(Custom::recover(id, peers, log))
+    }
+
+    fn recover_with(
+        id: NodeId,
+        peers: &[NodeId],
+        limits: &Limits,
+        log: &mut LogView<'_>,
+    ) -> Result<Self, Unsupported> {
+        Ok(Self(Custom::recover_with(id, peers, limits, log)?))
+    }
+
+    fn propose(&mut self, command: Vec<u8>, log: &mut LogView<'_>) -> Result<(), Refused> {
+        self.0.propose(command, log)
+    }
+
+    fn propose_slice(&mut self, command: &[u8], log: &mut LogView<'_>) -> Result<(), Refused> {
+        self.0.propose_slice(command, log)
+    }
+
+    fn ready_into(&mut self, out: &mut ReadyBuf<Self::Message>, log: &mut LogView<'_>) -> bool {
+        self.0.ready_into(out, log)
+    }
+
+    fn recycle_ready(&mut self, out: &mut ReadyBuf<Self::Message>) {
+        self.0.recycle_ready(out);
+    }
+
+    fn step(&mut self, from: NodeId, message: Self::Message, log: &mut LogView<'_>) {
+        self.0.step(from, message, log);
+    }
+
+    fn step_lent(&mut self, from: NodeId, message: &mut Self::Message, log: &mut LogView<'_>) {
+        self.0.step_lent(from, message, log);
+    }
+
+    fn tick(&mut self, now: u64, log: &mut LogView<'_>) {
+        self.0.tick(now, log);
+    }
+
+    fn ready(&mut self, log: &mut LogView<'_>) -> Option<Ready<Self::Message>> {
+        self.0.ready(log)
+    }
+
+    fn advance(&mut self, persisted: Persisted, log: &mut LogView<'_>) {
+        self.0.advance(persisted, log);
+    }
+
+    fn term(&self) -> u64 {
+        if self.0.leads() {
+            self.0.term() + 1
+        } else {
+            self.0.term()
+        }
+    }
+
+    fn leads(&self) -> bool {
+        self.0.leads()
+    }
+
+    fn received(&self) -> Option<u64> {
+        self.0.received()
+    }
+
+    fn committed(&self) -> Option<u64> {
+        self.0.committed()
+    }
+
+    fn configuration(&self) -> Option<Configuration> {
+        self.0.configuration()
+    }
+
+    fn configuration_stamp(&self) -> Option<u64> {
+        self.0.configuration_stamp()
+    }
+
+    fn is_configuration_entry(payload: &[u8]) -> bool {
+        Custom::is_configuration_entry(payload)
+    }
+
+    fn compacted(&mut self, base: SnapshotBase, log: &mut LogView<'_>) -> Result<(), Unsupported> {
+        self.0.compacted(base, log)
+    }
+
+    fn install(&mut self, base: SnapshotBase, log: &mut LogView<'_>) -> Result<(), InstallRefused> {
+        self.0.install(base, log)
+    }
+}
+
+/// The current-term check catches an old-term direct commit with the
+/// core behind it: [`OldTermLeader`] wraps the custom core, so each
+/// commit it makes as a later leader lands on an entry of an older term
+/// than the one it reports. The run names `OldTermCommit`, the unwrapped
+/// core passes the same case, and the mutant's run reproduces under its
+/// seed.
 #[test]
 fn test_cluster_old_term_direct_commit_of_the_core_is_caught() {
     let mut case = Case::healthy("current term: leader crash", 3, 4, 24);
@@ -134,23 +241,17 @@ fn test_cluster_old_term_direct_commit_of_the_core_is_caught() {
     ];
     let outcome = reproduced(&case, 1);
     check::no_old_term_direct_commit(&outcome.observations).unwrap();
-    let mut observations = outcome.observations;
-    let at = observations
-        .iter()
-        .position(|observation| {
-            matches!(observation, Observation::Commit { leader: true, term, .. } if *term > 1)
-        })
-        .expect("a commit under a later leader");
-    if let Observation::Commit {
-        term, entry_term, ..
-    } = &mut observations[at]
-    {
-        *entry_term = *term - 1;
-    }
-    assert!(matches!(
-        check::no_old_term_direct_commit(&observations),
-        Err(Violation::OldTermCommit { .. })
-    ));
+    assert!(outcome.safety.is_ok(), "{:?}", outcome.safety);
+    let first = workloads::run::<OldTermLeader>(&case, 1).unwrap();
+    let second = workloads::run::<OldTermLeader>(&case, 1).unwrap();
+    assert_eq!(first, second, "the mutant's run does not reproduce");
+    assert!(
+        matches!(
+            check::no_old_term_direct_commit(&first.observations),
+            Err(Violation::OldTermCommit { .. })
+        ),
+        "the mutant's commits were not named"
+    );
 }
 
 // Gate item 2: durable vote and log recovery.
@@ -485,7 +586,9 @@ fn test_gate_corpus_of_the_custom_core_passes() {
 /// W5 on the core: compaction, a follower behind it installs the
 /// leader's snapshot, and the runs pass. The handover retry needs a
 /// leadership transfer the custom core does not take (ADR-0105); it is
-/// reported unsupported, never passed.
+/// reported unsupported, never passed, and the retry after a fault-forced
+/// leader change stands in for it
+/// (`test_cluster_w5_lost_reply_retry_passes_whoever_leads`).
 #[test]
 fn test_cluster_w5_snapshots_install_through_the_core() {
     for case in W5::skeleton().cases().unwrap() {
@@ -507,6 +610,27 @@ fn test_cluster_w5_snapshots_install_through_the_core() {
                 case.name
             );
         }
+    }
+}
+
+/// W5's retry after a fault-forced leader change, in place of the
+/// handover retry the core cannot take (ADR-0105 has no leadership
+/// transfer): the leader is cut, loses a request's reply and crashes; the
+/// client retries the request under a later leader, and the runs pass on
+/// every seed (`tests/custom.rs`,
+/// `the_lost_reply_whoever_leads_passes_on_its_own_witness`, checks the
+/// triggers and the witness).
+#[test]
+fn test_cluster_w5_lost_reply_retry_passes_whoever_leads() {
+    let case = W5::manifest().lost_reply_whoever_leads();
+    for seed in SEEDS {
+        let outcome = reproduced(&case, seed);
+        assert_eq!(
+            workloads::pass(&case, &outcome),
+            Ok(None),
+            "{} seed {seed}",
+            case.name
+        );
     }
 }
 
