@@ -1505,6 +1505,9 @@ mod tests {
 /// The H8 invariants of the publication key holders (karyos#648).
 #[cfg(test)]
 mod invariants_tests;
+/// Authenticated multicast publications (ADR-0129).
+#[cfg(test)]
+mod mc_tests;
 #[cfg(test)]
 mod registration_tests;
 
