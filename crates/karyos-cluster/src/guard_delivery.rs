@@ -335,8 +335,9 @@ impl<P: ManagedPort, L: Proposer> GuardDelivery<P, L> {
                     self.reads.insert(next, (guard, Some(now)));
                 }
                 Err(_) => {
-                    // Sent again on the next step.
-                    self.reads.insert(correlation, (guard, None));
+                    // Nothing was sent: it is due again on the next step.
+                    self.reads
+                        .insert(correlation, (guard, Some(now.saturating_sub(self.timeout))));
                     stepped.failures += 1;
                 }
             }

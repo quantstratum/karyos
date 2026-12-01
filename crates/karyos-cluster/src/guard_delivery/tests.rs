@@ -332,3 +332,18 @@ fn a_lost_read_is_sent_again() {
         d.port().sent
     );
 }
+
+/// A read that could not be sent again is retried on the next step, not
+/// after another full timeout (#1321 review).
+#[test]
+fn a_read_that_fails_to_send_is_retried_on_the_next_step() {
+    let mut d = delivery();
+    d.attach().unwrap();
+    let _ = d.step(0);
+    d.port_mut().fail = true;
+    let s = d.step(TIMEOUT);
+    assert_eq!(s.failures, 1);
+    d.port_mut().fail = false;
+    let _ = d.step(TIMEOUT + 1);
+    assert_eq!(d.port().sent, vec![(1, G, None), (2, G, None)]);
+}
