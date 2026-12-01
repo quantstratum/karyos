@@ -658,20 +658,23 @@ impl Guards {
             all.new |= recorded.new;
             all.disable |= recorded.disable;
         }
-        if all.disable {
-            self.disable_managed();
-        }
         all
     }
 
-    /// Disables every managed guard (design §4, fail closed), and every one
-    /// added later: only an operator's reconfiguration, a new driver
-    /// configuration, clears it.
+    /// Sets the route's disabled flag on every managed guard, and on every
+    /// one added later (design §4): only an operator's reconfiguration, a
+    /// new driver configuration, clears it. Called by
+    /// `EmbeddedDriver::disable_managed_route` alone, which latches too.
     pub(crate) fn disable_managed(&mut self) {
         self.managed_disabled = true;
         for managed in self.managed_mut() {
             managed.disable();
         }
+    }
+
+    /// Whether the managed guards' route is disabled.
+    pub(crate) const fn managed_route_disabled(&self) -> bool {
+        self.managed_disabled
     }
 
     /// Every managed guard's state.
