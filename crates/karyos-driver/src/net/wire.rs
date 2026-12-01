@@ -118,7 +118,6 @@ impl Protected {
 pub(crate) fn protected(security: Security) -> Result<Option<Protected>, DriverError> {
     match security {
         Security::Trusted => Ok(None),
-        #[cfg(feature = "test-hooks")]
         Security::Authenticated(channel) => Ok(Some(Protected::Auth(channel))),
         Security::Encrypted(channel) => Ok(Some(Protected::Enc(channel))),
         _ => Err(DriverError::UnsupportedChannel),

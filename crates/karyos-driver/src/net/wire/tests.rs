@@ -200,6 +200,7 @@ fn authority(control: SocketAddr) -> ChannelAuthority {
         guard_id: 11,
         control,
         follower_id: 0,
+        require_abort_ack: false,
     }
 }
 
@@ -566,6 +567,51 @@ fn established_publication() -> (
         roles(&subscriber)
     );
     (publisher, pub_keys, subscriber, sub_keys, handle)
+}
+
+/// The UDP configuration a channel URI parses to.
+fn parsed(uri: &str) -> UdpConfig {
+    match karyos_protocol::channel::ChannelConfig::parse(uri)
+        .unwrap()
+        .media
+    {
+        karyos_protocol::channel::Media::Udp(udp) => udp,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `security=authenticated` is enabled (owner decision D56, karyos#648): a
+/// channel parsed from its URI is the one the authenticated tests admit,
+/// and it establishes through production admission, so the remote guard
+/// and `SESSION_ABORT` tests below run on a channel an application can
+/// open.
+#[test]
+fn an_authenticated_channel_opened_from_its_uri_establishes() {
+    const KEYS: &str = "security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77|authority-key=10|authority-id=10|guard-id=11|guard-control=127.0.0.1:7|interface=127.0.0.1";
+    let sub = parsed(&format!("karyos:udp?endpoint=127.0.0.1:0|{KEYS}"));
+    let security = Security::Authenticated(auth(Some(authority(control()))));
+    assert_eq!(sub.security, security);
+    let (mut subscriber, _) = keyed(&borrowed(&subscriber_files()));
+    subscriber
+        .add_network_subscription_as(STREAM, &sub, identity(RECEIVER))
+        .unwrap();
+    let to = subscriber.network_subscription_address(STREAM).unwrap();
+    let publication = parsed(&format!("karyos:udp?endpoint={to}|{KEYS}"));
+    assert_eq!(publication.security, security);
+    let (mut publisher, _) = keyed(&borrowed(&publisher_files()));
+    let handle = publisher
+        .add_network_publication(aggregate(STREAM), &publication)
+        .unwrap();
+    let registration = handle.registration();
+    let up = pump(&mut [&mut publisher, &mut subscriber], |drivers| {
+        drivers[0]
+            .net
+            .as_ref()
+            .unwrap()
+            .publication_established(registration)
+            && !drivers[1].network_images(STREAM).is_empty()
+    });
+    assert!(up, "never established");
 }
 
 /// An authenticated publisher on port 0 whose port another socket takes
@@ -2210,7 +2256,12 @@ fn the_subscription_hands_its_abort_scope_to_the_image() {
     files.push(("4-1.key", channel_key(4, STREAM + 1)));
     files.push(("20-1.key", other));
     let (mut subscriber, _) = keyed(&borrowed(&files));
-    let guarded = Security::Authenticated(auth(Some(authority(control()))));
+    // The subscription requires the acknowledgement (`require-abort-ack`):
+    // the receiver acks the applied abort below.
+    let guarded = Security::Authenticated(auth(Some(ChannelAuthority {
+        require_abort_ack: true,
+        ..authority(control())
+    })));
     subscriber
         .add_network_subscription_as(
             STREAM,
@@ -2226,6 +2277,7 @@ fn the_subscription_hands_its_abort_scope_to_the_image() {
             guard_id: 21,
             control: SocketAddr::new(LOOPBACK, 8),
             follower_id: 0,
+            require_abort_ack: false,
         }))
     });
     subscriber
