@@ -21,8 +21,11 @@
 //!
 //! Nothing here is wired into the data path yet, and no channel can be
 //! `authenticated`: `karyos_protocol::channel` still refuses the class.
-//! Multicast with several authorised senders is out (ADR-0086 open point
-//! 6), so [`Party::Sender`] always salts with the unicast establishment.
+//! [`Party::Sender`] always salts with the unicast establishment. On an
+//! authenticated multicast channel each authorised sender has its own
+//! `group` key (ADR-0129 decision 2, closing ADR-0086 open point 6):
+//! [`Party::GroupSender`] derives domain 1 from it with an empty salt, and
+//! [`ProofKind::GroupSetup`] the SETUP proof of domain 5.
 
 use karyos_protocol::network::{Alias, Identity};
 use karyos_protocol::protection::hmac_sha256::{
@@ -136,6 +139,14 @@ pub enum Party {
         /// The establishment's challenge nonce.
         nonce: [u64; 2],
     },
+    /// The sender of an authenticated multicast publication, domain 1
+    /// (ADR-0129 decision 3): its own `group` key, an empty salt.
+    GroupSender {
+        /// The full publication identity.
+        identity: Identity,
+        /// Lanes 0 to `lane_count - 1`.
+        lane_count: u8,
+    },
     /// A receiver of a publication, domain 4.
     Receiver {
         /// The full publication identity.
@@ -153,7 +164,8 @@ impl Party {
     /// a key already checked against its file.
     fn same_scope(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Sender { .. }, Self::Sender { .. }) => true,
+            (Self::Sender { .. }, Self::Sender { .. })
+            | (Self::GroupSender { .. }, Self::GroupSender { .. }) => true,
             (
                 Self::Receiver {
                     receiver_id: mine, ..
@@ -169,7 +181,7 @@ impl Party {
 
     fn domain(&self) -> Domain {
         match self {
-            Self::Sender { .. } => Domain::Data,
+            Self::Sender { .. } | Self::GroupSender { .. } => Domain::Data,
             Self::Receiver { .. } => Domain::ReceiverToPublisher,
         }
     }
@@ -189,6 +201,18 @@ impl Party {
                 key_id,
                 profile_id: PROFILE_ID,
                 unicast: Some((receiver_boot_id, nonce)),
+            },
+            Self::GroupSender {
+                identity,
+                lane_count,
+            } => Context::Data {
+                file_epoch,
+                party_epoch,
+                identity,
+                lane_count,
+                key_id,
+                profile_id: PROFILE_ID,
+                unicast: None,
             },
             Self::Receiver {
                 identity,
@@ -213,6 +237,11 @@ impl Party {
     fn check(&self, file: &KeyFile) -> Result<(), KeyError> {
         match (self, &file.scope) {
             (Self::Sender { .. }, Scope::Channel { .. }) if file.purpose == Purpose::Channel => {
+                Ok(())
+            }
+            // A multicast sender's key names its one publisher; that it is
+            // this publication's is checked where channels map to key ids.
+            (Self::GroupSender { .. }, Scope::Group { .. }) if file.purpose == Purpose::Group => {
                 Ok(())
             }
             (
@@ -1433,6 +1462,10 @@ impl core::fmt::Debug for Proof {
 pub enum ProofKind {
     /// The SETUP proof under a channel key, domain 5.
     Setup,
+    /// The SETUP proof of one authorised sender of an authenticated
+    /// multicast channel, under its `group` key, domain 5 (ADR-0129
+    /// decision 3).
+    GroupSetup,
     /// RSP_SETUP under the pairwise key of `receiver_id`, domain 6.
     RspSetup {
         /// The receiver of the pair.
@@ -1462,7 +1495,8 @@ pub struct Proved {
 impl ProofKind {
     fn check(self, file: &KeyFile) -> Result<(), KeyError> {
         match (self, &file.scope, file.purpose) {
-            (Self::Setup, Scope::Channel { .. }, Purpose::Channel) => Ok(()),
+            (Self::Setup, Scope::Channel { .. }, Purpose::Channel)
+            | (Self::GroupSetup, Scope::Group { .. }, Purpose::Group) => Ok(()),
             (
                 Self::RspSetup { receiver_id } | Self::Register { receiver_id },
                 Scope::Pairwise {
@@ -1482,7 +1516,7 @@ impl ProofKind {
 
     fn domain(self) -> Domain {
         match self {
-            Self::Setup => Domain::SetupProof,
+            Self::Setup | Self::GroupSetup => Domain::SetupProof,
             Self::RspSetup { .. } => Domain::RspSetup,
             Self::Register { .. } => Domain::Register,
         }
@@ -1495,7 +1529,7 @@ impl ProofKind {
     ) -> Result<(Zeroizing<[u8; KEY_LEN]>, HmacSha256), KeyError> {
         self.check(file)?;
         let context = match self {
-            Self::Setup => Context::Setup {
+            Self::Setup | Self::GroupSetup => Context::Setup {
                 file_epoch: file.file_epoch,
                 key_id: file.key_id,
                 profile_id: PROFILE_ID,
@@ -1979,3 +2013,6 @@ impl BootTable {
 mod tests;
 #[cfg(test)]
 mod vectors;
+
+#[cfg(test)]
+mod mc_vectors;

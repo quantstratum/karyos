@@ -1128,7 +1128,8 @@ impl WireKeys {
                                 } => {
                                     receiver_id == receiver && publisher_id == channel.publisher_id
                                 }
-                                Scope::Authority { .. } => false,
+                                // A `group` file is `authenticated` only (ADR-0129).
+                                Scope::Group { .. } | Scope::Authority { .. } => false,
                             }
                     })
                     .collect();
@@ -1596,7 +1597,7 @@ fn serves(file: &KeyFile, authority_id: u64, guard_id: u64) -> bool {
                     .get(..*guard_count)
                     .is_some_and(|guards| guards.contains(&guard_id))
         }
-        Scope::Channel { .. } | Scope::Pairwise { .. } => false,
+        Scope::Channel { .. } | Scope::Group { .. } | Scope::Pairwise { .. } => false,
     }
 }
 
