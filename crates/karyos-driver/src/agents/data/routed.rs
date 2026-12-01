@@ -612,6 +612,14 @@ impl SenderGate for RoutedGate<'_> {
             None => GateDecision::Deny,
         }
     }
+
+    // The handoff reaches the guard's gate, which judges it (karyos#683,
+    // design §4); a gate without a guard has nothing to judge.
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.handed_over(handoff);
+        }
+    }
 }
 
 impl LaneGate for RoutedGate<'_> {
