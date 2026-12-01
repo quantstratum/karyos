@@ -522,6 +522,7 @@ fn published_keys_keep_their_meaning() {
                     channel_key_id: 3,
                     pairwise_key_id: 9,
                     receiver_id: 77,
+                    receivers: crate::channel::ChannelReceivers::one(9, 77),
                     channel_id: 7,
                     publisher_id: 5,
                 })
@@ -812,6 +813,7 @@ fn authenticated(authority: Option<ChannelAuthority>) -> AuthenticatedChannel {
         publisher_id: 5,
         pairwise_key_id: 9,
         receiver_id: 77,
+        receivers: crate::channel::ChannelReceivers::one(9, 77),
         authority,
     }
 }
@@ -905,11 +907,12 @@ fn an_authenticated_channel_parses_its_keys_and_authority() {
             ..
         }
     ));
-    // One unicast endpoint only: multicast and the multi-receiver forms
-    // are refused at parse (ADM-15).
+    // One unicast endpoint or a manual list only: multicast, paths and a
+    // dynamic list are refused at parse (ADM-15; a manual list's one key
+    // per destination is
+    // `a_manual_list_names_one_pairwise_key_and_receiver_per_destination`).
     for other in [
         "karyos:udp?group=239.1.1.1:4000|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
-        "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
         "karyos:udp?endpoint=10.0.0.5:1|paths=eth1;eth2|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
         "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
     ] {
@@ -1437,6 +1440,7 @@ fn an_encrypted_channel_takes_mtu_at_most_1408() {
                 channel_key_id: 3,
                 pairwise_key_id: 4,
                 receiver_id: 42,
+                receivers: crate::channel::ChannelReceivers::one(4, 42),
                 channel_id: 7,
                 publisher_id: 5,
             })
@@ -1560,13 +1564,13 @@ fn an_encrypted_channel_needs_its_keys_and_one_unicast_receiver() {
             channel_key_id: u32::MAX,
             pairwise_key_id: 1,
             receiver_id: u64::MAX,
+            receivers: crate::channel::ChannelReceivers::one(1, u64::MAX),
             channel_id: u64::MAX,
             publisher_id: 1,
         })
     );
     for other in [
         "group=239.1.1.1:4000",
-        "destinations=10.0.0.5:1;10.0.0.6:1",
         "control=10.0.0.5:1|control-mode=dynamic",
         "endpoint=10.0.0.5:1|paths=10.0.0.1;10.0.0.2",
         "paths=10.0.0.1@10.0.0.5:1;10.0.0.2@10.0.0.6:1",
@@ -1575,7 +1579,7 @@ fn an_encrypted_channel_needs_its_keys_and_one_unicast_receiver() {
             refused(&format!("karyos:udp?{other}|security=encrypted|{ENC_KEYS}")),
             ChannelError::InvalidValue {
                 key: "security",
-                reason: "`encrypted` on a channel other than one unicast `endpoint`"
+                reason: "`encrypted` on a channel other than one unicast `endpoint` or manual `destinations`"
             },
             "{other}"
         );
@@ -1604,4 +1608,85 @@ fn an_encrypted_channel_needs_its_keys_and_one_unicast_receiver() {
             }
         );
     }
+}
+
+/// A manual multi-destination list is protected per destination
+/// (karyos#649): `pairwise-key` and `receiver-id` are `;`-separated lists
+/// aligned with `destinations`, one entry each, none repeated; the first
+/// entry is also `pairwise_key_id` and `receiver_id`. A dynamic list, a
+/// count that does not match and a repeated key or receiver are refused,
+/// on both protected classes.
+#[test]
+fn a_manual_list_names_one_pairwise_key_and_receiver_per_destination() {
+    use crate::channel::{ChannelReceiver, ChannelReceivers};
+
+    const LIST: &str =
+        "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|channel-key=3|channel-id=7|publisher-id=5";
+    let receivers = ChannelReceivers::from_slice(&[
+        ChannelReceiver {
+            pairwise_key_id: 9,
+            receiver_id: 77,
+        },
+        ChannelReceiver {
+            pairwise_key_id: 29,
+            receiver_id: 78,
+        },
+    ])
+    .unwrap();
+    let parsed = udp(&format!(
+        "{LIST}|security=authenticated|pairwise-key=9;29|receiver-id=77;78"
+    ));
+    let Security::Authenticated(channel) = parsed.security else {
+        panic!("{:?}", parsed.security);
+    };
+    assert_eq!(channel.receivers, receivers);
+    assert_eq!((channel.pairwise_key_id, channel.receiver_id), (9, 77));
+    let parsed = udp(&format!(
+        "{LIST}|security=encrypted|pairwise-key=9;29|receiver-id=77;78"
+    ));
+    let Security::Encrypted(channel) = parsed.security else {
+        panic!("{:?}", parsed.security);
+    };
+    assert_eq!(channel.receivers, receivers);
+    for class in ["authenticated", "encrypted"] {
+        for (keys, ids, key) in [
+            ("9", "77;78", "pairwise-key"),
+            ("9;29", "77", "receiver-id"),
+            ("9;29;39", "77;78;79", "pairwise-key"),
+            ("9;9", "77;78", "pairwise-key"),
+            ("9;29", "77;77", "pairwise-key"),
+            ("9;0", "77;78", "pairwise-key"),
+            ("9;29", "77;", "receiver-id"),
+        ] {
+            let uri = format!("{LIST}|security={class}|pairwise-key={keys}|receiver-id={ids}");
+            assert!(
+                matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
+                "{uri}: {:?}",
+                refused(&uri)
+            );
+        }
+        let dynamic = format!(
+            "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security={class}|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77"
+        );
+        assert!(
+            matches!(
+                refused(&dynamic),
+                ChannelError::InvalidValue {
+                    key: "security",
+                    ..
+                }
+            ),
+            "{dynamic}"
+        );
+    }
+    // A unicast endpoint names one receiver: a list there does not match.
+    assert!(matches!(
+        refused(
+            "karyos:udp?endpoint=10.0.0.5:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9;29|receiver-id=77;78"
+        ),
+        ChannelError::InvalidValue {
+            key: "pairwise-key",
+            ..
+        }
+    ));
 }

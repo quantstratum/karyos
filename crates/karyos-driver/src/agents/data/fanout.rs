@@ -193,8 +193,10 @@ pub(crate) type CatchUpView = (
 /// One target's lane: its staged heads, in order, and what left.
 #[derive(Debug)]
 struct TargetLane {
-    /// Ticket and the stream position after it, per staged datagram.
-    staged: VecDeque<(TxTicket, u64)>,
+    /// Ticket, the stream position after it and, on a protected
+    /// publication, the provenance of its seal (H8 R5-03), per staged
+    /// datagram.
+    staged: VecDeque<(TxTicket, u64, super::SealStamp)>,
     /// The highest position a submitted head reached.
     high: u64,
     /// A head was returned unsent or of unknown exposure.
@@ -303,9 +305,31 @@ pub(super) struct Target {
     joined: bool,
     /// A reliable publication's repair path toward it (MD-8).
     repair: Option<Box<crate::agents::repair::RepairPath>>,
+    /// On a protected publication, its own domain 1 sealer (karyos#649):
+    /// each destination is a receiver with its own establishment, so its
+    /// DATA, heartbeats, EOS, repairs and sender controls are sealed under
+    /// its own key, salted by its own challenge (SPEC.md section 6;
+    /// ADR-0114 section 5). Pending until its establishment installs it;
+    /// nothing leaves toward it before. `Off` on a trusted publication.
+    pub(super) auth: super::sealing::SenderAuth,
+    /// Bumped whenever its sealer is installed, replaced or withdrawn: a
+    /// head sealed before is obsolete (H8 R5-03).
+    pub(super) sealer_epoch: u64,
+    /// The receiver whose pairwise key this destination is bound to on a
+    /// protected publication (the channel's receivers, in destination
+    /// order): only that receiver's establishment installs its sealer.
+    keyed: Option<u64>,
 }
 
 impl Target {
+    /// The provenance a datagram sealed for it now carries.
+    fn seal_stamp(&self) -> super::SealStamp {
+        super::SealStamp {
+            vm: crate::wire_enc::vm_generation::generation(),
+            sealer: self.sealer_epoch,
+        }
+    }
+
     /// A destination toward `address`, required or not, with `lanes.len()`
     /// lanes served under `drr`, each joining at its position in `joins`,
     /// and its repair path if the publication repairs.
@@ -356,6 +380,9 @@ impl Target {
             open_tried: None,
             joined: false,
             repair,
+            auth: super::sealing::SenderAuth::Off,
+            sealer_epoch: 0,
+            keyed: None,
         })
     }
 }
@@ -427,6 +454,10 @@ pub(super) struct Fanout {
     ipv4: bool,
     /// Retired targets' routes and queues, for the sender to close.
     retired: Vec<Opened>,
+    /// The protection of every target (karyos#649): `None` on a trusted
+    /// publication, `Some(false)` authenticated, `Some(true)` encrypted. A
+    /// destination added later starts pending in it.
+    protected: Option<bool>,
 }
 
 /// The gate of one target's first sends: every candidate is permitted,
@@ -436,10 +467,37 @@ struct TargetGate<'a> {
     held: bool,
     /// Per lane, the target's own edge (MD-1).
     edges: [u64; 4],
+    /// On a protected publication, the target's own seal gate: a head
+    /// sealed under a sealer of the target that is no longer current, or
+    /// under another VM generation, never reaches the backend (H8 R5-03;
+    /// karyos#649).
+    seal: Option<super::SealGate<'a>>,
+    /// The lane whose head the backend is about to expose.
+    flushing: Option<usize>,
+}
+
+impl TargetGate<'_> {
+    /// Whether `lane`'s next head may leave under the target's seal gate:
+    /// always on a trusted publication.
+    fn sealed_head_admits(&self, lane: usize) -> bool {
+        let Some(seal) = self.seal.as_ref() else {
+            return true;
+        };
+        self.lanes
+            .get(lane)
+            .and_then(|track| track.staged.front())
+            .is_some_and(|&(_, _, stamp)| seal.admits(stamp))
+    }
 }
 
 impl SenderGate for TargetGate<'_> {
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
+        if self.seal.is_some() {
+            let lane = self.flushing.take();
+            if !lane.is_some_and(|lane| self.sealed_head_admits(lane)) {
+                return GateDecision::Deny;
+            }
+        }
         match u16::try_from(candidate.tokens.len())
             .ok()
             .and_then(NonZeroU16::new)
@@ -458,22 +516,24 @@ impl LaneGate for TargetGate<'_> {
             .lanes
             .get(lane)
             .and_then(|track| track.staged.front())
-            .is_none_or(|(_, next)| self.edges.get(lane).is_some_and(|edge| next <= edge));
-        !self.held && fits
+            .is_none_or(|(_, next, _)| self.edges.get(lane).is_some_and(|edge| next <= edge));
+        !self.held && fits && self.sealed_head_admits(lane)
     }
 
     fn aborting(&self, _lane: usize) -> bool {
         false
     }
 
-    fn flushing(&mut self, _lane: usize) {}
+    fn flushing(&mut self, lane: usize) {
+        self.flushing = Some(lane);
+    }
 
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         let Some(track) = self.lanes.get_mut(lane) else {
             return;
         };
         match track.staged.pop_front() {
-            Some((ticket, next)) if ticket == staged.ticket => track.left(next, how),
+            Some((ticket, next, _)) if ticket == staged.ticket => track.left(next, how),
             _ => track.mismatched = true,
         }
     }
@@ -588,6 +648,7 @@ impl Fanout {
             repair: None,
             drr,
             mtu,
+            protected: None,
         })
     }
 
@@ -1405,6 +1466,7 @@ impl<T: StreamTerms> Outbound<T> {
         let epoch = tx.capabilities().epoch;
         let mut failure = None;
         let mut backpressure = false;
+        let key_fence = self.key_fence.clone();
         for visit in 0..count {
             let at = (fanout.rotation + visit) % count;
             let Some(target) = fanout.targets.get_mut(at) else {
@@ -1423,6 +1485,13 @@ impl<T: StreamTerms> Outbound<T> {
                 lanes: &mut target.lanes,
                 held,
                 edges: target.edges,
+                seal: (!matches!(target.auth, super::sealing::SenderAuth::Off)).then_some(
+                    super::SealGate {
+                        sealer: target.sealer_epoch,
+                        fence: key_fence.as_deref(),
+                    },
+                ),
+                flushing: None,
             };
             let report = target.sender.serve(tx, &mut gate, budget);
             if report.failure.is_some() {
@@ -1527,9 +1596,13 @@ impl<T: StreamTerms> Outbound<T> {
         let epoch = tx.capabilities().epoch;
         let mut staged = 0u32;
         loop {
+            // A protected publication's targets seal only while its role's
+            // key fence admits the sender (H8 R3-1).
+            let fenced = !self.fence_admits();
             let Some(fanout) = self.fanout.as_deref_mut() else {
                 return Ok(staged);
             };
+            let protected = fanout.protected();
             let Some(reader) = self.readers.get_mut(lane) else {
                 return Ok(staged);
             };
@@ -1617,9 +1690,11 @@ impl<T: StreamTerms> Outbound<T> {
                 if done || !target.live {
                     continue;
                 }
-                if target.opened != Some(epoch) {
-                    // Not open in this epoch yet: a required one bounds the
-                    // publisher; an optional one misses it.
+                if target.opened != Some(epoch) || (protected && (fenced || !target.auth.ready())) {
+                    // Not open in this epoch yet, or a protected one not
+                    // established (or fenced): a required one bounds the
+                    // publisher; an optional one misses it, and NAKs it
+                    // once established (MD-15).
                     waiting |= target.required;
                     continue;
                 }
@@ -1664,10 +1739,19 @@ impl<T: StreamTerms> Outbound<T> {
                     continue;
                 };
                 out.copy_from_slice(bytes);
+                // A protected target's copy is sealed under its own
+                // sealer, with a fresh envelope sequence of its key; one it
+                // cannot seal is not sent.
+                let stamp = target.seal_stamp();
+                let Some(sent_len) = target.auth.seal(frame.bytes_mut(), pending.len) else {
+                    self.counters.bump(|c| &mut c.seal_failures, 1);
+                    waiting |= target.required;
+                    continue;
+                };
                 let token = SenderToken::new(self.next_token);
                 self.next_token = self.next_token.checked_add(1).ok_or(overflow.clone())?;
                 let Ok(ticket) = frame.commit(Commit {
-                    len: pending.len,
+                    len: sent_len,
                     token,
                     options: TxOptions::none(),
                 }) else {
@@ -1675,11 +1759,12 @@ impl<T: StreamTerms> Outbound<T> {
                     waiting = true;
                     continue;
                 };
-                let charge = u32::try_from(pending.len)
+                // The charge is the datagram sent, sealed, as on unicast.
+                let charge = u32::try_from(sent_len)
                     .ok()
                     .and_then(|len| align_frame(len).ok())
                     .map(u64::from);
-                let (Some(charge), Ok(len16)) = (charge, u16::try_from(pending.len)) else {
+                let (Some(charge), Ok(len16)) = (charge, u16::try_from(sent_len)) else {
                     waiting = true;
                     continue;
                 };
@@ -1700,7 +1785,7 @@ impl<T: StreamTerms> Outbound<T> {
                     continue;
                 }
                 if let Some(track) = target.lanes.get_mut(lane) {
-                    track.staged.push_back((ticket, pending.next));
+                    track.staged.push_back((ticket, pending.next, stamp));
                 }
                 target.counters.staged = target.counters.staged.saturating_add(1);
                 if let Some(flag) = fanout
@@ -1765,7 +1850,9 @@ impl<T: StreamTerms> Outbound<T> {
                 let Some(position) = self.readers.get(lane).map(|reader| reader.position()) else {
                     continue;
                 };
-                if self.write_heartbeat_on(tx, queue, lane, position, false) {
+                if self.with_target_auth(at, |outbound| {
+                    outbound.write_heartbeat_on(tx, queue, lane, position, false)
+                }) {
                     if let Some(slot) = self
                         .fanout
                         .as_deref_mut()
@@ -1818,7 +1905,9 @@ impl<T: StreamTerms> Outbound<T> {
                         .filter(|target| target.removed.is_none())
                         .and_then(|target| target.queues.get(lane).copied());
                     if let Some(queue) = queue {
-                        any |= outbound.write_heartbeat_on(tx, queue, lane, seal, true);
+                        any |= outbound.with_target_auth(at, |outbound| {
+                            outbound.write_heartbeat_on(tx, queue, lane, seal, true)
+                        });
                     }
                 }
                 if any {
@@ -2088,12 +2177,17 @@ impl<T: StreamTerms> Outbound<T> {
         let config = destination_share(config, fanout.max)?;
         fanout.repair = Some((config, term_length, alias, identity));
         for target in &mut fanout.targets {
-            target.repair = Some(Box::new(crate::agents::repair::RepairPath::new(
+            let mut repair = Box::new(crate::agents::repair::RepairPath::new(
                 &config,
                 drr,
                 mtu,
                 (term_length, alias, identity),
-            )?));
+            )?);
+            let envelope = target.auth.envelope();
+            if envelope > 0 {
+                repair.reserve_envelope(envelope);
+            }
+            target.repair = Some(repair);
         }
         Ok(())
     }
@@ -2138,6 +2232,7 @@ impl<T: StreamTerms> Outbound<T> {
             return 0;
         }
         let max_frame = self.max_frame;
+        let fenced = !self.fence_admits();
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return 0;
         };
@@ -2158,6 +2253,11 @@ impl<T: StreamTerms> Outbound<T> {
                 *high = track.high.max(track.catch_up_to.min(edge));
             }
             let closed = [false; karyos_protocol::network::MAX_LANES];
+            // A protected target repairs only under its own sealer.
+            let protected = !matches!(target.auth, super::sealing::SenderAuth::Off);
+            if protected && (fenced || !target.auth.ready()) {
+                continue;
+            }
             let Some(repair) = target.repair.as_deref_mut() else {
                 continue;
             };
@@ -2218,7 +2318,7 @@ impl<T: StreamTerms> Outbound<T> {
                 (&sent_high, &closed),
                 budget,
                 now,
-                None,
+                target.auth.sealer(),
             );
             let after = repair.counts().submitted;
             // What the catch-up submitted is the destination's: its
@@ -2274,7 +2374,97 @@ impl Fanout {
             )),
             None => None,
         };
-        Target::new(address, false, self.drr, joins, repair)
+        let mut target = Target::new(address, false, self.drr, joins, repair)?;
+        self.protect(&mut target);
+        Some(target)
+    }
+
+    /// Puts `target` under the publication's protection: pending its own
+    /// sealer, its repair path's scratch keeping room for the envelope.
+    fn protect(&self, target: &mut Target) {
+        let Some(encrypted) = self.protected else {
+            return;
+        };
+        target.auth = if encrypted {
+            super::sealing::SenderAuth::EncPending
+        } else {
+            super::sealing::SenderAuth::Pending
+        };
+        let envelope = target.auth.envelope();
+        if let Some(repair) = target.repair.as_deref_mut() {
+            repair.reserve_envelope(envelope);
+        }
+    }
+
+    /// Makes every target protected, `encrypted` or authenticated
+    /// (karyos#649): each pending its own sealer.
+    pub(super) fn set_protected(&mut self, encrypted: bool) {
+        self.protected = Some(encrypted);
+        let mut targets = core::mem::take(&mut self.targets);
+        for target in &mut targets {
+            self.protect(target);
+        }
+        self.targets = targets;
+    }
+
+    /// Whether the targets are protected.
+    pub(super) const fn protected(&self) -> bool {
+        self.protected.is_some()
+    }
+
+    /// Binds each destination, in configuration order, to the receiver of
+    /// the same position in `receivers` (karyos#649).
+    pub(super) fn key_destinations(&mut self, receivers: &[(SocketAddr, u64)]) {
+        for (address, receiver) in receivers {
+            if let Some(target) = self
+                .targets
+                .iter_mut()
+                .find(|target| target.address == *address)
+            {
+                target.keyed = Some(*receiver);
+            }
+        }
+    }
+
+    /// The live target at `address` whose sealer slot `receiver_id`'s
+    /// establishment may fill: its keyed receiver, or a dynamic
+    /// registrant's own id.
+    pub(super) fn keyed_target(
+        &mut self,
+        address: SocketAddr,
+        receiver_id: u64,
+    ) -> Option<&mut Target> {
+        self.targets.iter_mut().find(|target| {
+            target.address == address
+                && target.removed.is_none()
+                && (target.keyed == Some(receiver_id) || target.receiver_id == Some(receiver_id))
+        })
+    }
+
+    /// The receiver the destination at `address` is bound to: its keyed
+    /// receiver, or a dynamic registrant's own id; `None` for an address
+    /// that is no destination.
+    pub(super) fn receiver_at(&self, address: SocketAddr) -> Option<u64> {
+        self.targets
+            .iter()
+            .find(|target| target.address == address && target.removed.is_none())
+            .and_then(|target| target.keyed.or(target.receiver_id))
+    }
+
+    /// The target at `address`, not removed.
+    pub(super) fn target_to(&mut self, address: SocketAddr) -> Option<&mut Target> {
+        self.targets
+            .iter_mut()
+            .find(|target| target.address == address && target.removed.is_none())
+    }
+
+    /// Each target's sealer slot.
+    pub(super) fn sealer_slots(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut super::sealing::SenderAuth, &mut u64)> {
+        self.targets
+            .iter_mut()
+            .map(|target| (&mut target.auth, &mut target.sealer_epoch))
     }
 
     /// Whether `address` was retired less than `quarantine` before `now`
@@ -2580,13 +2770,17 @@ mod tests {
             len: 64,
         };
         let mut lanes = [lane_at(1_000)];
-        lanes[0].staged.push_back((ticket, 2_000));
+        lanes[0]
+            .staged
+            .push_back((ticket, 2_000, super::super::SealStamp::default()));
         // The reopen clears what was staged, as `open_targets` does.
         lanes[0].staged.clear();
         let mut gate = TargetGate {
             lanes: &mut lanes,
             held: false,
             edges: [u64::MAX; 4],
+            seal: None,
+            flushing: None,
         };
         gate.left(0, staged, Left::Returned);
         assert_eq!(
@@ -2595,11 +2789,15 @@ mod tests {
         );
         // Staged in the same epoch, the same outcome records its hole.
         let mut lanes = [lane_at(1_000)];
-        lanes[0].staged.push_back((ticket, 2_000));
+        lanes[0]
+            .staged
+            .push_back((ticket, 2_000, super::super::SealStamp::default()));
         let mut gate = TargetGate {
             lanes: &mut lanes,
             held: false,
             edges: [u64::MAX; 4],
+            seal: None,
+            flushing: None,
         };
         gate.left(0, staged, Left::Returned);
         assert_eq!((lanes[0].hole, lanes[0].mismatched), (Some(1_000), false));
@@ -2890,6 +3088,49 @@ mod tests {
             .set_destinations(max, &[first], &[], Some(true))
             .unwrap();
         outbound
+    }
+
+    /// A protected target's gate lets a staged head reach the backend only
+    /// under the target's current sealer epoch (H8 R5-03; karyos#649): a
+    /// head sealed before a re-key or withdrawal is denied at the lane
+    /// gate and at exposure; one of the current epoch passes.
+    #[test]
+    fn a_targets_gate_denies_a_head_sealed_under_an_obsolete_sealer() {
+        let ticket = ticket();
+        let stamp = |sealer| super::super::SealStamp {
+            vm: crate::wire_enc::vm_generation::generation(),
+            sealer,
+        };
+        for (sealed, admitted) in [(1, false), (2, true)] {
+            let mut lanes = [lane_at(1_000)];
+            lanes[0].staged.push_back((ticket, 2_000, stamp(sealed)));
+            let mut gate = TargetGate {
+                lanes: &mut lanes,
+                held: false,
+                edges: [u64::MAX; 4],
+                seal: Some(super::super::SealGate {
+                    sealer: 2,
+                    fence: None,
+                }),
+                flushing: None,
+            };
+            assert_eq!(LaneGate::admits(&mut gate, 0), admitted, "sealed {sealed}");
+            LaneGate::flushing(&mut gate, 0);
+            let tokens = [SenderToken::new(1)];
+            let lengths = [64_u16];
+            let exposure = Exposure {
+                authority: Authority::FIRST,
+                route: RouteId::new(BackendEpoch::FIRST, 0, NonZeroU32::MIN),
+                epoch: BackendEpoch::FIRST,
+                tokens: &tokens,
+                lengths: &lengths,
+            };
+            assert_eq!(
+                matches!(gate.check(&exposure), GateDecision::Permit { .. }),
+                admitted,
+                "sealed {sealed}"
+            );
+        }
     }
 
     /// karyos#889: a publication takes up to `max_destinations`
@@ -3360,7 +3601,9 @@ mod tests {
         assert_eq!(first.lanes[0].high, 100, "first join");
         join_at(&mut first, [200].into_iter());
         assert_eq!(first.lanes[0].high, 200, "back live, nothing held");
-        first.lanes[0].staged.push_back((ticket(), 210));
+        first.lanes[0]
+            .staged
+            .push_back((ticket(), 210, super::super::SealStamp::default()));
         join_at(&mut first, [300].into_iter());
         assert_eq!(first.lanes[0].high, 200, "back live with data staged");
     }

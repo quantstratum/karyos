@@ -704,8 +704,17 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         // support, refused typed before any other check (fail closed;
         // ADR-0035, ADR-0076).
         if super::wire::protected(channel.security)?.is_some()
-            && let Some(operation) =
-                super::wire::unsupported(channel, dynamic || register_at(channel).is_some(), None)
+            && let Some(operation) = super::wire::unsupported(
+                channel,
+                dynamic || register_at(channel).is_some(),
+                // A subscription is one receiver: a multi-destination
+                // list is the publisher's (karyos#649).
+                matches!(
+                    channel.destination,
+                    karyos_protocol::channel::Destination::MultiDestination { .. }
+                )
+                .then_some(crate::error::AuthUnsupported::MultiDestination),
+            )
         {
             if operation == crate::error::AuthUnsupported::Etf
                 && let Some(wire) = net.wire_keys_mut()

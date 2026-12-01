@@ -1,0 +1,3 @@
+### Added
+
+- A manual multi-destination publication can be `authenticated` or `encrypted` (karyos#649): each destination is a receiver with its own pairwise key, named positionally by `pairwise-key` and `receiver-id` lists aligned with `destinations` (`destinations=a;b|pairwise-key=9;29|receiver-id=77;78`), its own establishment and its own domain 1 sealer, salted by its own challenge (SPEC.md section 6, ADR-0114 section 5). Each fan-out target seals its DATA, heartbeats, EOS, repairs and sender controls under its own key; a destination takes only its own receiver's sealer. A dynamic list, a manual list under a guard authority, and a subscription naming a list stay refused, typed.
