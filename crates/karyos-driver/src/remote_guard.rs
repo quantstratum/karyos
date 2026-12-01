@@ -745,6 +745,12 @@ impl RemoteGuard {
         }
     }
 
+    /// The authority id.
+    #[must_use]
+    pub fn authority_id(&self) -> u64 {
+        self.authority_id
+    }
+
     /// The guard id.
     #[must_use]
     pub fn guard_id(&self) -> u64 {
