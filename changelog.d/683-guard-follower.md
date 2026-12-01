@@ -1,0 +1,3 @@
+### Added
+
+- `karyos_cluster::guard_follower::GuardFollower`, the agent side of replicated guards delivery to a driver (C9 part b): a pure state machine that consumes the guard table effects and snapshot installs and decides managed guard commands, each with an identifier (the session epoch and a sequence number) its reply must name, and recovery closes carrying this session token and the reserved `DRIVER_LOSS_REASON`. A reopen holds every later effect until its own reply or an answered `Invalidate`; a close owed to an open word is never erased by a later open; an install closes every word and waits for each close reply before it replaces the image (part of karyos#683).
