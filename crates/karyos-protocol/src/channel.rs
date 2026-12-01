@@ -22,9 +22,12 @@
 //! this crate's manifest. [`parse_duration`] is the duration grammar new
 //! keys use.
 //!
-//! The `trusted` and `encrypted` protection classes parse; `authenticated`
-//! is refused with [`ChannelError::SecurityUnsupported`] until its
-//! capability gate passes. An `encrypted` channel (ADR-0114) names its
+//! The `trusted`, `authenticated` and `encrypted` protection classes
+//! parse (`authenticated` enabled by owner decision D56, karyos#648). An
+//! `authenticated` channel (ADR-0086, ADR-0118) names its channel key, its
+//! receiver's pairwise key and that receiver, and optionally the guard
+//! authority that may abort it remotely; it serves one unicast receiver.
+//! An `encrypted` channel (ADR-0114) names its
 //! channel key, its receiver's pairwise key and that receiver, serves one
 //! unicast receiver and takes `mtu` at most 1408; multicast and every
 //! multi-receiver form are refused at parse.
@@ -242,10 +245,8 @@ pub enum Security {
     #[default]
     Trusted,
     /// The authenticated class (ADR-0086, ADR-0107, ADR-0118) with the key
-    /// ids and the single unicast receiver it binds at admission. Built in
-    /// code by tests only (`test-hooks`, karyos#648): `security=authenticated`
-    /// is still refused at parse until its capability gate passes.
-    #[cfg(feature = "test-hooks")]
+    /// ids and the single unicast receiver it binds at admission, enabled
+    /// by owner decision D56 (karyos#648).
     Authenticated(AuthenticatedChannel),
     /// The encrypted class (ADR-0114, AES-256-GCM-SIV, `profile_id` 16)
     /// with the key ids and the single unicast receiver it binds at
@@ -512,9 +513,14 @@ enum Key {
     ReceiverId,
     ChannelId,
     PublisherId,
+    AuthorityKeyId,
+    AuthorityId,
+    GuardId,
+    GuardControl,
+    FollowerId,
 }
 
-const KEYS: [(&str, Key); 28] = [
+const KEYS: [(&str, Key); 33] = [
     ("endpoint", Key::Endpoint),
     ("group", Key::Group),
     ("interface", Key::Interface),
@@ -543,6 +549,11 @@ const KEYS: [(&str, Key); 28] = [
     ("receiver-id", Key::ReceiverId),
     ("channel-id", Key::ChannelId),
     ("publisher-id", Key::PublisherId),
+    ("authority-key", Key::AuthorityKeyId),
+    ("authority-id", Key::AuthorityId),
+    ("guard-id", Key::GuardId),
+    ("guard-control", Key::GuardControl),
+    ("follower-id", Key::FollowerId),
 ];
 
 /// Whether `name` is kebab-case (`CHANNEL-URI.md` section 2): words of
@@ -849,9 +860,9 @@ fn parse_udp<'a>(get: &impl Fn(Key) -> Option<&'a str>) -> Result<UdpConfig, Cha
     let security = get(Key::Security)
         .map(|value| match value {
             "trusted" => Ok(Security::Trusted),
-            "authenticated" => Err(ChannelError::SecurityUnsupported {
-                class: "authenticated",
-            }),
+            "authenticated" => {
+                parse_authenticated(get, &destination, &paths).map(Security::Authenticated)
+            }
             "encrypted" => parse_encrypted(get, &destination, &paths).map(Security::Encrypted),
             _ => Err(invalid(
                 Key::Security,
@@ -860,7 +871,7 @@ fn parse_udp<'a>(get: &impl Fn(Key) -> Option<&'a str>) -> Result<UdpConfig, Cha
         })
         .transpose()?
         .unwrap_or_default();
-    if !matches!(security, Security::Encrypted(_))
+    if matches!(security, Security::Trusted)
         && let Some(key) = [
             Key::ChannelKeyId,
             Key::PairwiseKeyId,
@@ -873,17 +884,36 @@ fn parse_udp<'a>(get: &impl Fn(Key) -> Option<&'a str>) -> Result<UdpConfig, Cha
     {
         return Err(ChannelError::NotApplicable { key: key.name() });
     }
+    if !matches!(security, Security::Authenticated(_))
+        && let Some(key) = AUTHORITY_KEYS.into_iter().find(|&key| get(key).is_some())
+    {
+        return Err(ChannelError::NotApplicable { key: key.name() });
+    }
     // `require-abort-ack` (owner decision item 8) is defined with the
-    // authenticated capability. Until that capability is supported a
-    // request requiring it is refused, typed, and never downgraded to a
-    // channel without the acknowledgement (#648).
+    // authenticated capability: an authenticated channel with a guard
+    // authority acknowledges every applied `SESSION_ABORT`
+    // (`SESSION_ABORT_ACK`, ADR-0118), so `true` holds there. Anywhere
+    // else nothing would acknowledge an abort, and the request is refused,
+    // typed, never downgraded to a channel without the acknowledgement
+    // (karyos#648).
     match get(Key::RequireAbortAck) {
         None | Some("false") => {}
-        Some("true") => {
-            return Err(ChannelError::SecurityUnsupported {
-                class: "authenticated",
-            });
-        }
+        Some("true") => match security {
+            Security::Authenticated(AuthenticatedChannel {
+                authority: Some(_), ..
+            }) => {}
+            Security::Authenticated(_) => {
+                return Err(invalid(
+                    Key::RequireAbortAck,
+                    "`true` without a guard authority",
+                ));
+            }
+            Security::Trusted | Security::Encrypted(_) => {
+                return Err(ChannelError::SecurityUnsupported {
+                    class: "authenticated",
+                });
+            }
+        },
         Some(_) => return Err(invalid(Key::RequireAbortAck, "`true` or `false`")),
     }
     let path_skew = get(Key::PathSkew)
@@ -972,6 +1002,95 @@ fn parse_encrypted<'a>(
             Key::PublisherId,
             "an integer from 1 to 18446744073709551615",
         )?,
+    })
+}
+
+/// The keys of an authenticated channel's guard authority.
+const AUTHORITY_KEYS: [Key; 5] = [
+    Key::AuthorityKeyId,
+    Key::AuthorityId,
+    Key::GuardId,
+    Key::GuardControl,
+    Key::FollowerId,
+];
+
+/// An `authenticated` channel (ADR-0086, ADR-0118; karyos#648): one
+/// unicast `endpoint` (no `group`, `destinations`, `control` or `paths`;
+/// multicast and the multi-receiver forms are refused, ADM-15), its key
+/// ids and receiver, and optionally its guard authority: `authority-key`,
+/// `authority-id`, `guard-id` and `guard-control` together, with an
+/// optional `follower-id`.
+fn parse_authenticated<'a>(
+    get: &impl Fn(Key) -> Option<&'a str>,
+    destination: &Destination,
+    paths: &[Interface],
+) -> Result<AuthenticatedChannel, ChannelError> {
+    if !matches!(destination, Destination::Unicast(_)) || !paths.is_empty() {
+        return Err(invalid(
+            Key::Security,
+            "`authenticated` on a channel other than one unicast `endpoint`",
+        ));
+    }
+    let id = |key: Key, what: &'static str| -> Result<u64, ChannelError> {
+        let value = get(key).ok_or(invalid(key, "required on an `authenticated` channel"))?;
+        decimal::<u64>(value)
+            .filter(|&id| id != 0)
+            .ok_or(invalid(key, what))
+    };
+    let narrow = |key: Key| -> Result<u32, ChannelError> {
+        u32::try_from(id(key, "an integer from 1 to 4294967295")?)
+            .map_err(|_| invalid(key, "an integer from 1 to 4294967295"))
+    };
+    const WIDE: &str = "an integer from 1 to 18446744073709551615";
+    let named = AUTHORITY_KEYS
+        .iter()
+        .filter(|&&key| key != Key::FollowerId && get(key).is_some())
+        .count();
+    let authority = match named {
+        0 => {
+            if get(Key::FollowerId).is_some() {
+                return Err(invalid(Key::FollowerId, "without a guard authority"));
+            }
+            None
+        }
+        4 => {
+            let control = get(Key::GuardControl)
+                .map(|value| parse_unicast(Key::GuardControl, value))
+                .transpose()?
+                .ok_or(invalid(
+                    Key::GuardControl,
+                    "required with a guard authority",
+                ))?;
+            let follower_id = match get(Key::FollowerId) {
+                None => 0,
+                Some(_) => id(Key::FollowerId, WIDE)?,
+            };
+            Some(ChannelAuthority {
+                key_id: narrow(Key::AuthorityKeyId)?,
+                authority_id: id(Key::AuthorityId, WIDE)?,
+                guard_id: id(Key::GuardId, WIDE)?,
+                control,
+                follower_id,
+            })
+        }
+        _ => {
+            let missing = AUTHORITY_KEYS
+                .into_iter()
+                .find(|&key| key != Key::FollowerId && get(key).is_none())
+                .unwrap_or(Key::AuthorityKeyId);
+            return Err(invalid(
+                missing,
+                "`authority-key`, `authority-id`, `guard-id` and `guard-control` go together",
+            ));
+        }
+    };
+    Ok(AuthenticatedChannel {
+        channel_key_id: narrow(Key::ChannelKeyId)?,
+        channel_id: id(Key::ChannelId, WIDE)?,
+        publisher_id: id(Key::PublisherId, WIDE)?,
+        pairwise_key_id: narrow(Key::PairwiseKeyId)?,
+        receiver_id: id(Key::ReceiverId, WIDE)?,
+        authority,
     })
 }
 

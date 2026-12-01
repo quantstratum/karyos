@@ -568,6 +568,51 @@ fn established_publication() -> (
     (publisher, pub_keys, subscriber, sub_keys, handle)
 }
 
+/// The UDP configuration a channel URI parses to.
+fn parsed(uri: &str) -> UdpConfig {
+    match karyos_protocol::channel::ChannelConfig::parse(uri)
+        .unwrap()
+        .media
+    {
+        karyos_protocol::channel::Media::Udp(udp) => udp,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `security=authenticated` is enabled (owner decision D56, karyos#648): a
+/// channel parsed from its URI is the one the authenticated tests admit,
+/// and it establishes through production admission, so the remote guard
+/// and `SESSION_ABORT` tests below run on a channel an application can
+/// open.
+#[test]
+fn an_authenticated_channel_opened_from_its_uri_establishes() {
+    const KEYS: &str = "security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77|authority-key=10|authority-id=10|guard-id=11|guard-control=127.0.0.1:7|interface=127.0.0.1";
+    let sub = parsed(&format!("karyos:udp?endpoint=127.0.0.1:0|{KEYS}"));
+    let security = Security::Authenticated(auth(Some(authority(control()))));
+    assert_eq!(sub.security, security);
+    let (mut subscriber, _) = keyed(&borrowed(&subscriber_files()));
+    subscriber
+        .add_network_subscription_as(STREAM, &sub, identity(RECEIVER))
+        .unwrap();
+    let to = subscriber.network_subscription_address(STREAM).unwrap();
+    let publication = parsed(&format!("karyos:udp?endpoint={to}|{KEYS}"));
+    assert_eq!(publication.security, security);
+    let (mut publisher, _) = keyed(&borrowed(&publisher_files()));
+    let handle = publisher
+        .add_network_publication(aggregate(STREAM), &publication)
+        .unwrap();
+    let registration = handle.registration();
+    let up = pump(&mut [&mut publisher, &mut subscriber], |drivers| {
+        drivers[0]
+            .net
+            .as_ref()
+            .unwrap()
+            .publication_established(registration)
+            && !drivers[1].network_images(STREAM).is_empty()
+    });
+    assert!(up, "never established");
+}
+
 /// An authenticated publisher on port 0 whose port another socket takes
 /// while a reset has it closed does not move, unlike a trusted one: a
 /// receiver's challenge from a new source would rebind its boot id under a
