@@ -553,8 +553,8 @@ fn ingress_stream(driver: &mut IpcDriver, stream_id: i32, guard: GuardHandle) ->
 /// Two members each reach the leader over their own guarded publication,
 /// with two ingress sessions on the first; the Cluster's close of the
 /// first member's replicated guard reaches its driver through the agent's
-/// delivery loop, which gates that publication for every session on it,
-/// while the other member's traffic still flows.
+/// delivery loop, which gates that publication, the one both its
+/// sessions share, and keeps it gated, while the other member's traffic still flows.
 #[test]
 fn a_replicated_close_on_the_ingress_publication_cuts_the_members_traffic() {
     let _serial = serial();
@@ -649,6 +649,22 @@ fn a_replicated_close_on_the_ingress_publication_cuts_the_members_traffic() {
         !v.word.is_multiple_of(2)
     });
     assert!(!driver.guard_state(handle).unwrap().open);
+    // Each of A's sessions sends over the publication they share, so the
+    // gate cuts both: a request on either route is refused by the transport.
+    let sessions_a: Vec<u64> = ingress.sessions(pa).collect();
+    assert_eq!(sessions_a, [1, 2]);
+    for _session in &sessions_a {
+        assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
+    }
+    // The gate holds: further delivery rounds bring no stale reopen.
+    for _ in 0..50 {
+        let _ = driver.do_work().unwrap();
+        let _ = d.step(host_monotonic_ns());
+        cluster.serve(&mut d);
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    assert!(!driver.guard_state(handle).unwrap().open);
+    assert!(!view(&mut driver, handle).word.is_multiple_of(2));
     assert_eq!(member_a.offer(b"order").unwrap(), OfferOutcome::Gated);
     // Member B's traffic still flows, and its session still routes.
     assert!(matches!(

@@ -42,8 +42,8 @@
 //! - **Killing a member.** The guard on the ingress publication is the
 //!   application's. Made a managed guard paired with a replicated one
 //!   (karyos#683), a close the Cluster decides reaches the member's driver
-//!   through the agent's delivery loop and gates that publication, every
-//!   session on it, while other members' publications still carry their
+//!   through the agent's delivery loop and gates that publication, the one
+//!   every session on it shares, while other members' publications still carry their
 //!   traffic (karyos-agent's `replicated_guards` test
 //!   `a_replicated_close_on_the_ingress_publication_cuts_the_members_traffic`).
 
