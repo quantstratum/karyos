@@ -12,7 +12,9 @@
 //! registered admin command `promote` (SPEC §11; karyos#1316), tested by
 //! unauthorised and authorised operators, with the journal down, relayed,
 //! and to its outcome or unknown interval; a replicated close is imported
-//! by operation id and a stale one refused. The guard close and reopen
+//! by operation id and a stale one refused, and each driver's
+//! acknowledgement of it, or the senders and receivers it still waits on,
+//! is a separate entry after it. The guard close and reopen
 //! clauses are in `tests/operations.rs`.
 
 #![cfg(target_os = "linux")]
@@ -28,7 +30,10 @@ use std::time::{Duration, Instant};
 use karyos_agent::cluster_admin::{
     AdminCommand, Authority, ClusterGateway, ClusterReply, RefusalCode, Submission,
 };
-use karyos_agent::guard_import::{Action, GuardDecision, ImportAnswer, ImportRefusal};
+use karyos_agent::guard_import::{
+    AckAnswer, AckState, Action, DriverCloseAck, GuardDecision, ImportAnswer, ImportRefusal,
+    UnreachableReceivers,
+};
 use karyos_agent::journal::retention::{REFUSED, refusal_word};
 use karyos_agent::journal::{HISTORY_MAX, Journal, JournalRecord, Kind, UNKNOWN_OUTCOME};
 use karyos_agent::retention::{RangeOutcome, RetentionBackend, RetentionReply};
@@ -635,6 +640,123 @@ fn test_agent_audited_operations_a_replicated_close_is_imported_by_operation_id_
     assert_eq!(
         (refused[0].operation, refused[0].code),
         (301, ImportRefusal::Stale.code())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each driver's state after an imported replicated close is a separate
+/// entry after the close's own, its state derived from its fields:
+/// incomplete with its pending and overdue senders or its work in flight,
+/// unknown without an answer, then effective. An acknowledgement of any
+/// other operation or epoch is not recorded.
+#[test]
+fn test_agent_audited_operations_a_replicated_close_is_acknowledged_per_driver_or_its_pending_senders_recorded()
+ {
+    let dir = dir("acknowledged");
+    let mut agent = agent(&dir.join("journal"), &Archive::default());
+    let close = GuardDecision::new("orders", 9, Action::Close, 401, 77, 5, 1, 10, 4);
+    assert!(matches!(
+        agent.import_guard_decision(&close),
+        ImportAnswer::Imported { .. }
+    ));
+    let close_of = ("orders", 9, 401, 1);
+    let mut east = DriverCloseAck::new(1);
+    east.unanswered = false;
+    east.pending_senders = 2;
+    east.overdue_senders = 1;
+    east.unreachable = UnreachableReceivers::NotTracked;
+    let west = DriverCloseAck::new(2);
+    let mut east_done = east;
+    east_done.applied_epoch = Some(1);
+    (east_done.pending_senders, east_done.overdue_senders) = (0, 0);
+    let mut west_done = east_done;
+    west_done.driver = 2;
+    west_done.remaining_work = 3;
+    let mut west_settled = west_done;
+    west_settled.remaining_work = 0;
+    for (report, state) in [
+        (east, AckState::Incomplete),
+        (west, AckState::Unknown),
+        (east_done, AckState::Effective),
+        (west_done, AckState::Incomplete),
+        (west_settled, AckState::Effective),
+    ] {
+        assert!(
+            matches!(
+                agent.record_close_ack(close_of, &report),
+                AckAnswer::Recorded { state: got, .. } if got == state
+            ),
+            "{report:?}"
+        );
+    }
+    assert_eq!(
+        agent.record_close_ack(("orders", 9, 400, 1), &east_done),
+        AckAnswer::Unmatched,
+        "not the close imported"
+    );
+    assert_eq!(
+        agent.record_close_ack(("orders", 9, 401, 3), &east_done),
+        AckAnswer::Unmatched,
+        "another epoch"
+    );
+    let records = records(&mut agent);
+    let at = records
+        .iter()
+        .position(|record| record.kind == Kind::GuardDecisionImported)
+        .unwrap();
+    let acks: Vec<_> = records[at + 1..]
+        .iter()
+        .filter(|record| record.kind == Kind::GuardCloseAcknowledged)
+        .map(|record| {
+            (
+                record.operation,
+                record.expected,
+                record.parameters,
+                record.code,
+                record.word,
+                String::from_utf8(record.reason.clone()).unwrap(),
+            )
+        })
+        .collect();
+    let unknown = karyos_agent::journal::UNKNOWN_OUTCOME;
+    let text = |work, pending, overdue, unanswered: u8| {
+        let unreachable = if unanswered == 1 {
+            "unanswered"
+        } else {
+            "not_tracked"
+        };
+        format!(
+            "remaining_work={work} pending={pending} overdue={overdue} no_senders=0 unanswered={unanswered} stale=0 unreachable={unreachable}"
+        )
+    };
+    assert_eq!(
+        acks,
+        [
+            (
+                401,
+                1,
+                1,
+                AckState::Incomplete.code(),
+                unknown,
+                text(0, 2, 1, 0)
+            ),
+            (
+                401,
+                1,
+                2,
+                AckState::Unknown.code(),
+                unknown,
+                text(0, 0, 0, 1)
+            ),
+            (401, 1, 1, AckState::Effective.code(), 1, text(0, 0, 0, 0)),
+            (401, 1, 2, AckState::Incomplete.code(), 1, text(3, 0, 0, 0)),
+            (401, 1, 2, AckState::Effective.code(), 1, text(0, 0, 0, 0)),
+        ]
+    );
+    assert_eq!(
+        of(&records, Kind::GuardCloseAcknowledged).len(),
+        5,
+        "nothing else recorded"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
