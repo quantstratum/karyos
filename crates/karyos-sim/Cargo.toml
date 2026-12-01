@@ -39,5 +39,9 @@ karyos-sys = { workspace = true, features = ["test-hooks"] }
 name = "allocation"
 required-features = ["alloc-probe"]
 
+[[test]]
+name = "phase4_gate"
+required-features = ["test-hooks"]
+
 [lints]
 workspace = true
