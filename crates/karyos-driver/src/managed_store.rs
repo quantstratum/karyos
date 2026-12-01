@@ -34,7 +34,11 @@ pub trait ManagedStore: core::fmt::Debug {
 }
 
 /// The format's first line.
-const FORMAT: &str = "karyos-managed-guard-v1";
+const FORMAT: &str = "karyos-managed-guard-v2";
+
+/// The format's first line before the dropped pending senders were stored
+/// (a state written by an earlier build): it is read with none dropped.
+const FORMAT_V1: &str = "karyos-managed-guard-v1";
 
 /// The largest state file read: the format line, the flag, and the kept
 /// breaches and pending senders, with room.
@@ -79,9 +83,11 @@ fn file_name(guard: &str) -> Option<String> {
 /// Parses a state file; `None` when it is malformed.
 fn parse(text: &str) -> Option<Durable> {
     let mut lines = text.split('\n');
-    if lines.next() != Some(FORMAT) {
-        return None;
-    }
+    let v1 = match lines.next() {
+        Some(FORMAT) => false,
+        Some(FORMAT_V1) => true,
+        _ => return None,
+    };
     let disabled = match lines.next() {
         Some("disabled=0") => false,
         Some("disabled=1") => true,
@@ -94,7 +100,11 @@ fn parse(text: &str) -> Option<Durable> {
             .then(|| value.parse::<u64>().ok())
             .flatten()
     };
-    let pending_dropped = number(lines.next()?.strip_prefix("dropped=")?)?;
+    let pending_dropped = if v1 {
+        0
+    } else {
+        number(lines.next()?.strip_prefix("dropped=")?)?
+    };
     let mut durable = Durable {
         disabled,
         pending_dropped,

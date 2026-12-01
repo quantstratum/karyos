@@ -73,14 +73,15 @@ fn a_malformed_or_oversized_state_is_unreadable_never_empty() {
     for text in [
         "",
         "karyos-managed-guard-v0\ndisabled=0\n",
-        "karyos-managed-guard-v1\ndisabled=2\n",
-        "karyos-managed-guard-v1\ndisabled=0\n",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=x\n",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=0",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\nbreach=1:2\n",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\npending=1:2\n",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\n\nextra",
-        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\nother=1\n",
+        "karyos-managed-guard-v2\ndisabled=2\n",
+        "karyos-managed-guard-v2\ndisabled=0\n",
+        "karyos-managed-guard-v1\ndisabled=0\ndropped=0\n",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=x\n",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=0",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=0\nbreach=1:2\n",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=0\npending=1:2\n",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=0\n\nextra",
+        "karyos-managed-guard-v2\ndisabled=0\ndropped=0\nother=1\n",
     ] {
         mem.files
             .lock()
@@ -598,4 +599,60 @@ fn every_cause_of_a_disable_latches_and_counts() {
             assert!(stored.disabled, "{cause}: the flag is durable");
         }
     }
+}
+
+/// karyos#683 (#1326 review): a state written before the dropped pending
+/// senders were stored (format v1, no `dropped=` line) still loads, with
+/// none dropped, rather than disabling the route as unreadable.
+#[test]
+fn a_state_from_an_earlier_build_loads_with_none_dropped() {
+    let mem = Mem::default();
+    let store = ManagedFiles::new(mem.clone());
+    let name = file_name("g").unwrap();
+    let boot = format!("{:032x}", 7_u128);
+    let text = format!("karyos-managed-guard-v1\ndisabled=1\nbreach={boot}:100\npending=3:5:9\n");
+    mem.files.lock().unwrap().insert(name, text.into_bytes());
+    assert_eq!(
+        store.load("g").unwrap(),
+        Some(Durable {
+            disabled: true,
+            breaches: vec![(7, 100)],
+            pending: vec![(3, 5, 9)],
+            pending_dropped: 0,
+        })
+    );
+}
+
+/// karyos#683 (#1326 review): a route disabled once stores the flag on
+/// every managed guard; restoring them after a restart counts one
+/// restored disable, not one per guard.
+#[test]
+fn restoring_a_disabled_route_counts_one_disable() {
+    let mem = Mem::default();
+    let mut files = ManagedFiles::new(mem.clone());
+    for name in ["g", "h", "i"] {
+        files
+            .store(
+                name,
+                &Durable {
+                    disabled: true,
+                    ..Durable::default()
+                },
+            )
+            .unwrap();
+    }
+    REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mut driver = new_driver();
+    driver.set_host_clock(review_host);
+    let _ = driver.add_managed_guard("g").unwrap();
+    let _ = driver.add_managed_guard("h").unwrap();
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let _ = driver.add_managed_guard("i").unwrap();
+    assert_eq!(
+        driver.managed_route_disables(),
+        crate::managed::RouteDisables {
+            restored: 1,
+            ..crate::managed::RouteDisables::default()
+        }
+    );
 }

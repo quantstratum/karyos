@@ -2610,7 +2610,11 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             Ok(None) => None,
             Err(_) => Some(crate::managed::DisableCause::Unreadable),
         };
-        if let Some(cause) = cause {
+        // One disable of the route counts once: every guard of a disabled
+        // route stores the flag, so restoring each must not count again.
+        if let Some(cause) = cause
+            && !self.guards.managed_route_disabled()
+        {
             self.disable_managed_route(cause, now);
         }
     }
