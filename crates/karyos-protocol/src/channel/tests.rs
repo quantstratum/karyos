@@ -268,19 +268,18 @@ fn interfaces_and_paths_are_checked() {
     ));
 }
 
-/// `trusted` and `encrypted` parse; `authenticated` is still refused.
+/// `trusted` parses as before; `authenticated` parses with its keys
+/// (owner decision D56, karyos#648) and is refused without them.
 #[test]
-fn trusted_and_encrypted_parse_and_authenticated_is_refused() {
+fn trusted_and_authenticated_parse() {
     assert_eq!(
         udp("karyos:udp?endpoint=10.0.0.5:1|security=trusted").security,
         Security::Trusted
     );
-    assert_eq!(
+    assert!(matches!(
         refused("karyos:udp?endpoint=10.0.0.5:1|security=authenticated"),
-        ChannelError::SecurityUnsupported {
-            class: "authenticated"
-        }
-    );
+        ChannelError::InvalidValue { .. }
+    ));
     assert!(matches!(
         refused("karyos:udp?endpoint=10.0.0.5:1|security=plain"),
         ChannelError::InvalidValue {
@@ -473,6 +472,24 @@ fn published_keys_keep_their_meaning() {
                 ChannelError::SecurityUnsupported {
                     class: "authenticated"
                 }
+            ),
+            Key::AuthorityKeyId
+            | Key::AuthorityId
+            | Key::GuardId
+            | Key::GuardControl
+            | Key::FollowerId => assert_eq!(
+                udp(&format!("{AUTH}|{AUTHORITY}|follower-id=12")).security,
+                Security::Authenticated(AuthenticatedChannel {
+                    authority: Some(ChannelAuthority {
+                        key_id: 10,
+                        authority_id: 11,
+                        guard_id: 42,
+                        control: addr("10.0.0.9:7"),
+                        follower_id: 12,
+                        require_abort_ack: false,
+                    }),
+                    ..authenticated(None)
+                })
             ),
             Key::NakControl => assert_eq!(
                 udp("karyos:udp?group=239.1.1.1:4000|nak-control=239.1.1.2:4001").nak_control,
@@ -783,10 +800,168 @@ fn the_retransmit_window_key_is_validated() {
     );
 }
 
-/// `require-abort-ack` is defined and refused while the authenticated
-/// capability is unsupported, never downgraded (owner decision item 8, #648).
+/// An authenticated channel's URI keys (karyos#648).
+const AUTH: &str = "karyos:udp?endpoint=10.0.0.5:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77";
+/// Its guard authority.
+const AUTHORITY: &str = "authority-key=10|authority-id=11|guard-id=42|guard-control=10.0.0.9:7";
+
+fn authenticated(authority: Option<ChannelAuthority>) -> AuthenticatedChannel {
+    AuthenticatedChannel {
+        channel_key_id: 3,
+        channel_id: 7,
+        publisher_id: 5,
+        pairwise_key_id: 9,
+        receiver_id: 77,
+        authority,
+    }
+}
+
+/// `security=authenticated` parses its keys and its optional authority,
+/// serves one unicast `endpoint` only, and refuses a partial authority, a
+/// missing key and the authority keys on another class (karyos#648).
 #[test]
-fn require_abort_ack_is_refused_until_authenticated_is_supported() {
+fn an_authenticated_channel_parses_its_keys_and_authority() {
+    assert_eq!(
+        udp(AUTH).security,
+        Security::Authenticated(authenticated(None))
+    );
+    let with = udp(&format!("{AUTH}|{AUTHORITY}")).security;
+    assert_eq!(
+        with,
+        Security::Authenticated(authenticated(Some(ChannelAuthority {
+            key_id: 10,
+            authority_id: 11,
+            guard_id: 42,
+            control: addr("10.0.0.9:7"),
+            follower_id: 0,
+            require_abort_ack: false,
+        })))
+    );
+    for missing in [
+        "channel-key=3|",
+        "channel-id=7|",
+        "publisher-id=5|",
+        "pairwise-key=9|",
+        "|receiver-id=77",
+    ] {
+        let uri = AUTH.replace(missing, "");
+        let key = missing.trim_matches('|').split('=').next().unwrap();
+        assert!(
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
+            "{uri}"
+        );
+    }
+    // `follower-id=0` is refused like any zero id.
+    assert!(matches!(
+        refused(&format!("{AUTH}|{AUTHORITY}|follower-id=0")),
+        ChannelError::InvalidValue {
+            key: "follower-id",
+            ..
+        }
+    ));
+    for (partial, key) in [
+        (
+            "authority-key=10|authority-id=11|guard-id=42",
+            "guard-control",
+        ),
+        (
+            "authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-key",
+        ),
+        ("follower-id=12", "follower-id"),
+    ] {
+        let uri = format!("{AUTH}|{partial}");
+        assert!(
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
+            "{uri}"
+        );
+    }
+    for (zero, key) in [
+        (
+            "authority-key=0|authority-id=11|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-key",
+        ),
+        (
+            "authority-key=10|authority-id=0|guard-id=42|guard-control=10.0.0.9:7",
+            "authority-id",
+        ),
+        (
+            "authority-key=10|authority-id=11|guard-id=0|guard-control=10.0.0.9:7",
+            "guard-id",
+        ),
+    ] {
+        let uri = format!("{AUTH}|{zero}");
+        assert!(
+            matches!(refused(&uri), ChannelError::InvalidValue { key: k, .. } if k == key),
+            "{uri}"
+        );
+    }
+    assert!(matches!(
+        refused(&format!(
+            "{AUTH}|authority-key=10|authority-id=11|guard-id=42|guard-control=239.1.1.1:7"
+        )),
+        ChannelError::InvalidValue {
+            key: "guard-control",
+            ..
+        }
+    ));
+    // One unicast endpoint only: multicast and the multi-receiver forms
+    // are refused at parse (ADM-15).
+    for other in [
+        "karyos:udp?group=239.1.1.1:4000|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+        "karyos:udp?destinations=10.0.0.5:1;10.0.0.6:1|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+        "karyos:udp?endpoint=10.0.0.5:1|paths=eth1;eth2|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+        "karyos:udp?control=10.0.0.1:2|control-mode=dynamic|security=authenticated|channel-key=3|channel-id=7|publisher-id=5|pairwise-key=9|receiver-id=77",
+    ] {
+        assert!(
+            matches!(
+                refused(other),
+                ChannelError::InvalidValue {
+                    key: "security",
+                    ..
+                }
+            ),
+            "{other}"
+        );
+    }
+    // The authority keys belong to the authenticated class only.
+    assert_eq!(
+        refused(&format!("karyos:udp?endpoint=10.0.0.5:1|{AUTHORITY}")),
+        ChannelError::NotApplicable {
+            key: "authority-key"
+        }
+    );
+}
+
+/// `require-abort-ack=true` holds on an authenticated channel with a guard
+/// authority, which acknowledges every applied `SESSION_ABORT`; anywhere
+/// else it is refused, typed, never downgraded (owner decision item 8,
+/// karyos#648).
+#[test]
+fn require_abort_ack_holds_only_where_an_abort_is_acknowledged() {
+    // `true` is carried to the driver in the authority; `false` and the
+    // default are the same channel.
+    let required = udp(&format!("{AUTH}|{AUTHORITY}|require-abort-ack=true"));
+    let Security::Authenticated(AuthenticatedChannel {
+        authority: Some(carried),
+        ..
+    }) = &required.security
+    else {
+        panic!("{required:?}")
+    };
+    assert!(carried.require_abort_ack);
+    assert_eq!(
+        udp(&format!("{AUTH}|{AUTHORITY}|require-abort-ack=false")),
+        udp(&format!("{AUTH}|{AUTHORITY}"))
+    );
+    assert_ne!(required, udp(&format!("{AUTH}|{AUTHORITY}")));
+    assert!(matches!(
+        refused(&format!("{AUTH}|require-abort-ack=true")),
+        ChannelError::InvalidValue {
+            key: "require-abort-ack",
+            ..
+        }
+    ));
     assert_eq!(
         refused("karyos:udp?endpoint=10.0.0.5:1|require-abort-ack=true"),
         ChannelError::SecurityUnsupported {
@@ -795,6 +970,14 @@ fn require_abort_ack_is_refused_until_authenticated_is_supported() {
     );
     assert_eq!(
         refused("karyos:udp?endpoint=10.0.0.5:1|security=trusted|require-abort-ack=true"),
+        ChannelError::SecurityUnsupported {
+            class: "authenticated"
+        }
+    );
+    assert_eq!(
+        refused(
+            "karyos:udp?endpoint=10.0.0.5:1|security=encrypted|channel-key=3|pairwise-key=9|receiver-id=77|channel-id=7|publisher-id=5|require-abort-ack=true"
+        ),
         ChannelError::SecurityUnsupported {
             class: "authenticated"
         }
