@@ -772,6 +772,12 @@ pub struct Core {
     epoch: u64,
     /// The latest snapshot's base: its last index and that entry's term.
     base: (u64, u64),
+    /// A mutant (the `test-hooks` feature, karyos#684): as leader, it
+    /// commits the majority-held index whatever its entry's term, so the
+    /// harness's current-term check is shown to catch a core that commits
+    /// an older term's entry directly.
+    #[cfg(feature = "test-hooks")]
+    commits_old_terms: bool,
 }
 
 impl Core {
@@ -804,6 +810,8 @@ impl Core {
             quorum_elapsed: 0,
             epoch: 0,
             base: (0, 0),
+            #[cfg(feature = "test-hooks")]
+            commits_old_terms: false,
         };
         // A restarted node starts its rounds at a fresh random point, so
         // a reply to a round before the restart is not counted.
@@ -1908,6 +1916,13 @@ impl Core {
         true
     }
 
+    /// Makes this core the old-term commit mutant (the `test-hooks`
+    /// feature): see `commits_old_terms`. Tests only.
+    #[cfg(feature = "test-hooks")]
+    pub fn commit_old_terms(&mut self) {
+        self.commits_old_terms = true;
+    }
+
     /// The highest index a majority holds durably, committed when its
     /// entry is of this term.
     fn advance_commit(&mut self, log: &impl LogTerms, out: &mut impl Effects) {
@@ -1930,7 +1945,11 @@ impl Core {
         let Some(&index) = live.get(self.members.quorum().saturating_sub(1)) else {
             return;
         };
-        if index > self.commit && log.term(index) == Some(self.term_vote.term) {
+        #[cfg(feature = "test-hooks")]
+        let any_term = self.commits_old_terms;
+        #[cfg(not(feature = "test-hooks"))]
+        let any_term = false;
+        if index > self.commit && (any_term || log.term(index) == Some(self.term_vote.term)) {
             self.commit = index;
             out.commit(index);
             self.settle_removal();
