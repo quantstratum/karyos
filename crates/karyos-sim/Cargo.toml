@@ -34,6 +34,8 @@ karyos-io = { workspace = true, features = ["test-hooks"] }
 # The read pause points of the stall test with an asynchronous Archive
 # (tests/stall_isolation_archive.rs).
 karyos-sys = { workspace = true, features = ["test-hooks"] }
+# The driver's host clock on the simulated one (tests/guard_kill.rs).
+karyos-driver = { workspace = true, features = ["test-hooks"] }
 
 [[test]]
 name = "allocation"
