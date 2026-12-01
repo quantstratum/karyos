@@ -8,6 +8,9 @@
 //! - hook 1, a leader crash between an entry's commit and its reply's
 //!   release ([`LeaderAction::CrashBeforeReply`]): the client's retry is
 //!   answered from deduplication by a later leader (C-DEDUP);
+//! - hook 2, a delayed apply ([`Action::HoldApply`],
+//!   [`Action::ReleaseApply`]): a server's application held from a chosen
+//!   entry while its core keeps committing, then released;
 //! - hook 3, a clock offset applied at a step ([`Action::ClockStep`],
 //!   [`LeaderAction::ClockStep`]).
 //!
@@ -121,19 +124,19 @@ fn crashed_before_reply(observations: &[Observation]) -> Option<u32> {
             _ => None,
         })
         .expect("R's retry was not answered from deduplication by another server");
-    // That server led a later term when it answered.
+    // That server led a later term when it answered: its last commit
+    // before the answer was as leader, in a term above the armed one.
     let led = observations[..dedup]
         .iter()
         .rev()
         .find_map(|observation| match observation {
             Observation::Commit {
-                node,
-                term,
-                leader: true,
-                ..
-            } if *node == server => Some(*term),
+                node, term, leader, ..
+            } if *node == server => Some(leader.then_some(*term)),
+            Observation::Crashed { node } if *node == server => Some(None),
             _ => None,
-        });
+        })
+        .flatten();
     assert!(
         led.is_some_and(|led| led > armed_term),
         "server {server} answered R's retry without leading a term above {armed_term}"
@@ -363,4 +366,69 @@ fn a_clock_step_moves_only_that_node_s_clock() {
         "node 1's clock moved with node 0's: {one_after}"
     );
     assert!(one_after > one_before);
+}
+
+/// The first entry hook 2 holds.
+const HELD_FROM: u64 = 6;
+
+#[test]
+fn a_held_application_waits_while_commits_continue_then_applies_in_order() {
+    // On each server in turn, so the leader is held on some seeds.
+    for node in 0..3 {
+        let mut case = Case::healthy("R-CORE-4 hook 2: delayed apply", 3, 2, 8);
+        case.schedule = vec![
+            (
+                5,
+                Action::HoldApply {
+                    node,
+                    from: HELD_FROM,
+                },
+            ),
+            (150, Action::ReleaseApply(node)),
+        ];
+        for seed in SEEDS {
+            let outcome = workloads::run::<Custom>(&case, seed).unwrap();
+            assert_eq!(
+                workloads::pass(&case, &outcome),
+                Ok(None),
+                "node {node} seed {seed}"
+            );
+            let observations = &outcome.observations;
+            // What the held server applied, in order: each index once,
+            // ascending.
+            let applied: Vec<(usize, u64)> = observations
+                .iter()
+                .enumerate()
+                .filter_map(|(at, observation)| match observation {
+                    Observation::Applied { node: n, entry, .. } if *n == node => {
+                        Some((at, entry.index))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                applied.windows(2).all(|pair| pair[0].1 < pair[1].1),
+                "node {node} seed {seed}: applied out of order"
+            );
+            // The first held entry was applied only after the server's
+            // core had committed it, in an earlier drive: unheld, a drive
+            // applies an entry before it records the commit.
+            let (first, _) = *applied
+                .iter()
+                .find(|(_, index)| *index >= HELD_FROM)
+                .expect("the held entries were never applied");
+            assert!(
+                observations[..first].iter().any(|observation| {
+                    matches!(observation, Observation::Commit { node: n, index, .. }
+                        if *n == node && *index >= HELD_FROM)
+                }),
+                "node {node} seed {seed}: the held entry was applied without waiting"
+            );
+            let again = workloads::run::<Custom>(&case, seed).unwrap();
+            assert_eq!(
+                outcome.digest, again.digest,
+                "node {node} seed {seed} not reproduced"
+            );
+        }
+    }
 }

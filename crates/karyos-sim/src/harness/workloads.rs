@@ -548,6 +548,19 @@ pub enum Action {
         /// How far ahead.
         by: u64,
     },
+    /// Holds `node`'s application from the committed entry `from` on
+    /// (R-CORE-4's delayed apply, quantstratum/karyos#748;
+    /// [`ServerNode::hold_apply`]): appends, replication, commits and
+    /// admission continue; the application waits until
+    /// [`Action::ReleaseApply`].
+    HoldApply {
+        /// The server.
+        node: NodeId,
+        /// The first entry held.
+        from: u64,
+    },
+    /// Releases `node`'s held application ([`ServerNode::release_apply`]).
+    ReleaseApply(NodeId),
     /// Starts a spare server ([`Case::spares`]) with an empty log, the
     /// initial servers as its bootstrap peers: a member only once a
     /// configuration entry makes it one.
@@ -1335,14 +1348,22 @@ fn crash_due<C: ConsensusCore>(
     joined: &[NodeId],
     step: u64,
 ) -> Result<Vec<NodeId>, RunError> {
-    let mut crashed = Vec::new();
+    let mut due = Vec::new();
     for &id in joined {
-        let due = sim
+        if let Some(found) = sim
             .node_mut(id)
             .and_then(Member::server_mut)
-            .and_then(ServerNode::take_crash_due);
-        if let Some((client, index, sequence, seen)) = due {
-            let mut recorder = stepping.recorder.borrow_mut();
+            .and_then(ServerNode::take_crash_due)
+        {
+            due.push((id, found));
+        }
+    }
+    // Inserted from the latest offset down, so an insert never shifts an
+    // offset still to be used.
+    due.sort_by_key(|(_, (_, _, _, seen))| std::cmp::Reverse(*seen));
+    {
+        let mut recorder = stepping.recorder.borrow_mut();
+        for &(id, (client, index, sequence, seen)) in &due {
             let at = seen.min(recorder.observations.len());
             recorder.observations.insert(
                 at,
@@ -1354,11 +1375,13 @@ fn crash_due<C: ConsensusCore>(
                     request: Some((index, 0, sequence)),
                 },
             );
-            drop(recorder);
-            sim.crash(id).map_err(RunError::Node)?;
-            stepping.crashed = Some(id);
-            crashed.push(id);
         }
+    }
+    let mut crashed = Vec::new();
+    for (id, _) in due {
+        sim.crash(id).map_err(RunError::Node)?;
+        stepping.crashed = Some(id);
+        crashed.push(id);
     }
     Ok(crashed)
 }
@@ -1716,6 +1739,18 @@ pub fn run<C: ConsensusCore>(case: &Case, seed: u64) -> Result<Outcome, RunError
             }
             Action::Crash(id) => sim.crash(id).map_err(RunError::Node)?,
             Action::ClockStep { node, by } => sim.step_clock(node, by).map_err(RunError::Node)?,
+            Action::HoldApply { node, from } => {
+                sim.node_mut(node)
+                    .and_then(Member::server_mut)
+                    .ok_or(RunError::Count)?
+                    .hold_apply(from);
+            }
+            Action::ReleaseApply(node) => {
+                sim.node_mut(node)
+                    .and_then(Member::server_mut)
+                    .ok_or(RunError::Count)?
+                    .release_apply();
+            }
             Action::Restart(id) => sim.restart(id).map_err(RunError::Node)?,
             Action::Isolate(id) => sim.net_mut().isolate(id, &everyone),
             Action::Cut { from, to } => sim.net_mut().cut(from, to),
