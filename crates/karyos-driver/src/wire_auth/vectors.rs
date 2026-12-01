@@ -22,8 +22,8 @@ use karyos_protocol::network::authenticated::{
     AbortAck, AckLane, AuthControl, GuardState, GuardStatus, GuardWord, SessionAbort,
 };
 use karyos_protocol::network::{
-    ChallengeBlock, Control, LaneStatus, Lanes, Nak, NakRange, Receiver, RspChallenge, RspSolicit,
-    SetupAnnounce, SetupAnswer, StatusMessage, TermParams,
+    ChallengeBlock, Control, LaneStatus, Lanes, Nak, NakRange, Receiver, RspChallenge, RspRegister,
+    RspSolicit, SetupAnnounce, SetupAnswer, StatusMessage, TermParams,
 };
 use karyos_protocol::protection::hmac_sha256::{LABEL, TAG_LEN};
 use karyos_protocol::protection::signed::{
@@ -200,6 +200,13 @@ fn frames() -> Vec<(&'static str, Vec<u8>)> {
                 alias: ALIAS,
                 identity: IDENTITY,
                 challenge: CHALLENGE,
+            })),
+        ),
+        (
+            "register",
+            control(Control::Register(RspRegister {
+                stream_id: ALIAS.stream_id,
+                receiver: RECEIVER,
             })),
         ),
         (
@@ -415,6 +422,17 @@ fn the_kdf_contexts_match_the_independent_vectors() {
             },
             pairwise_secret,
         ),
+        (
+            "kdf-reg",
+            Context::Register {
+                file_epoch: 3,
+                receiver_id: 0x42,
+                stream_id: 1001,
+                key_id: 16_909_060,
+                profile_id: PROFILE_ID,
+            },
+            pairwise_secret,
+        ),
     ];
     for (name, context, secret) in contexts {
         let (info, len) = context.info_bytes();
@@ -466,6 +484,51 @@ fn the_mac_envelopes_and_the_setup_transcript_match_the_independent_vectors() {
         );
         every_change_is_refused(name, expected, |bytes| check.verify(bytes).is_err());
     }
+    // REGISTER in domain 7 (ADR-0130 decision 2): session 0, the stream,
+    // the registrant's pairwise key. The RSP_SETUP proof of the same pair
+    // does not open it, nor it an RSP_SETUP: the purposes differ.
+    let register_alias = Alias {
+        session_id: 0,
+        stream_id: ALIAS.stream_id,
+    };
+    let reg_kind = ProofKind::Register { receiver_id: 0x42 };
+    let reg = Proof::new(reg_kind, register_alias, Some(&pairwise), [&pairwise], 3).unwrap();
+    let reg_check = Proof::new(reg_kind, register_alias, None, [&pairwise], 3).unwrap();
+    let datagram = sealed(
+        |buf, n| reg.seal(buf, n).unwrap(),
+        frame(&inner, "register"),
+    );
+    let expected = get(&all, "env-register", "datagram");
+    assert_eq!(datagram, expected, "env-register");
+    let proved = reg_check.verify(expected).unwrap();
+    assert!(proved.current);
+    assert_eq!(
+        &expected[proved.opened.start..proved.opened.start + proved.opened.frames],
+        frame(&inner, "register")
+    );
+    every_change_is_refused("register", expected, |bytes| {
+        reg_check.verify(bytes).is_err()
+    });
+    let rsp_register = Proof::new(rsp_kind, register_alias, None, [&pairwise], 3).unwrap();
+    assert!(rsp_register.verify(expected).is_err());
+    assert!(
+        reg_check
+            .verify(get(&all, "env-rsp-challenge", "datagram"))
+            .is_err()
+    );
+    // A REGISTER proof under a pairwise file of another receiver is
+    // refused at construction.
+    assert!(
+        Proof::new(
+            ProofKind::Register { receiver_id: 0x43 },
+            register_alias,
+            None,
+            [&pairwise],
+            3
+        )
+        .is_err()
+    );
+
     // The ANSWER echoes the CHALLENGE's boot id and nonce, which salt the
     // sender's DATA key below.
     assert_eq!(

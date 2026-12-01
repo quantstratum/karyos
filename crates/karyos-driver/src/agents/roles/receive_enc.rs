@@ -120,6 +120,7 @@ impl ControlSeal for EncSealer {
             Domain::Receiver => ControlDomain::ReceiverToPublisher,
             Domain::Setup => ControlDomain::SetupProof,
             Domain::RspSetup => ControlDomain::RspSetup,
+            Domain::Register => ControlDomain::Register,
         }
     }
 

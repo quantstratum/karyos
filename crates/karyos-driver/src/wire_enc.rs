@@ -1208,7 +1208,9 @@ pub fn check_matrix(domain: Domain, frames: &[u8]) -> Result<(), EncRejection> {
                 FrameType::Sm | FrameType::Nak | FrameType::Err | FrameType::Rttm
             ),
             Domain::Setup => frame_type == FrameType::Setup,
-            Domain::RspSetup => frame_type == FrameType::RspSetup,
+            // REGISTER only (ADR-0130 decision 2); its variant is checked
+            // when the frame decodes.
+            Domain::RspSetup | Domain::Register => frame_type == FrameType::RspSetup,
         };
         if !allowed {
             return Err(EncRejection::InnerRejected);

@@ -442,7 +442,9 @@ impl PublicationEnc {
             Domain::Receiver => self
                 .receiver(datagram, out, head.receiver)
                 .map(|(control, pending)| (EncOpened::Receiver(control), None, Some(pending))),
-            Domain::Sender | Domain::Setup => Err(EncRejection::Domain),
+            // A REGISTER reaches a dynamic publication's control endpoint,
+            // never an established publication (ADR-0130 decision 3).
+            Domain::Sender | Domain::Setup | Domain::Register => Err(EncRejection::Domain),
         }
     }
 

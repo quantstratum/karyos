@@ -1438,6 +1438,12 @@ pub enum ProofKind {
         /// The receiver of the pair.
         receiver_id: u64,
     },
+    /// REGISTER under the pairwise key of `receiver_id`, domain 7
+    /// (ADR-0130 decision 2): its alias is `session_id` 0 and the stream.
+    Register {
+        /// The receiver of the pair.
+        receiver_id: u64,
+    },
 }
 
 /// A proof that verified, and under which file epoch.
@@ -1458,7 +1464,7 @@ impl ProofKind {
         match (self, &file.scope, file.purpose) {
             (Self::Setup, Scope::Channel { .. }, Purpose::Channel) => Ok(()),
             (
-                Self::RspSetup { receiver_id },
+                Self::RspSetup { receiver_id } | Self::Register { receiver_id },
                 Scope::Pairwise {
                     receiver_id: named, ..
                 },
@@ -1478,6 +1484,7 @@ impl ProofKind {
         match self {
             Self::Setup => Domain::SetupProof,
             Self::RspSetup { .. } => Domain::RspSetup,
+            Self::Register { .. } => Domain::Register,
         }
     }
 
@@ -1496,6 +1503,13 @@ impl ProofKind {
             Self::RspSetup { receiver_id } => Context::RspSetup {
                 file_epoch: file.file_epoch,
                 receiver_id,
+                key_id: file.key_id,
+                profile_id: PROFILE_ID,
+            },
+            Self::Register { receiver_id } => Context::Register {
+                file_epoch: file.file_epoch,
+                receiver_id,
+                stream_id: alias.stream_id,
                 key_id: file.key_id,
                 profile_id: PROFILE_ID,
             },

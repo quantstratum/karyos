@@ -30,7 +30,7 @@
 //! The key is held as an [`HmacKey`], whose padded copies are erased.
 //!
 //! This module implements the MAC domains only (DATA, receiver to
-//! publisher, SETUP proof and RSP_SETUP). The signed authority domains, key
+//! publisher, SETUP proof, RSP_SETUP and REGISTER proof). The signed authority domains, key
 //! files, derivation and the channel gate are separate parts of
 //! quantstratum/karyos#648. Nothing here enables an authenticated channel.
 
@@ -64,6 +64,9 @@ pub enum Domain {
     SetupProof = 5,
     /// RSP_SETUP.
     RspSetup = 6,
+    /// REGISTER proof: RSP_SETUP variant 3 REGISTER on a protected
+    /// channel, under the registrant's pairwise key (ADR-0130 decision 2).
+    Register = 7,
 }
 
 /// The fields a channel binds at establishment, which every datagram must
