@@ -575,6 +575,23 @@ impl<T: StreamTerms> Outbound<T> {
         }
     }
 
+    /// Whether a verified control of `receiver_id` arriving from `source`
+    /// may act on this publication (karyos#649): always on a publication
+    /// that is not protected per destination; on one that is, only when
+    /// `source` is the destination bound to that receiver, so no
+    /// receiver's SM, NAK or RTTM, sealed under its own key, drives
+    /// another destination's flow control or repairs.
+    pub(crate) fn admits_control_from(
+        &self,
+        source: std::net::SocketAddr,
+        receiver_id: u64,
+    ) -> bool {
+        match self.fanout.as_deref().filter(|fanout| fanout.protected()) {
+            None => true,
+            Some(fanout) => fanout.receiver_at(source) == Some(receiver_id),
+        }
+    }
+
     /// Whether its sends go to several destinations, each with its own
     /// sealer.
     pub(crate) fn seals_per_destination(&self) -> bool {

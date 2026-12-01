@@ -2441,6 +2441,16 @@ impl Fanout {
         })
     }
 
+    /// The receiver the destination at `address` is bound to: its keyed
+    /// receiver, or a dynamic registrant's own id; `None` for an address
+    /// that is no destination.
+    pub(super) fn receiver_at(&self, address: SocketAddr) -> Option<u64> {
+        self.targets
+            .iter()
+            .find(|target| target.address == address && target.removed.is_none())
+            .and_then(|target| target.keyed.or(target.receiver_id))
+    }
+
     /// The target at `address`, not removed.
     pub(super) fn target_to(&mut self, address: SocketAddr) -> Option<&mut Target> {
         self.targets
@@ -3078,6 +3088,49 @@ mod tests {
             .set_destinations(max, &[first], &[], Some(true))
             .unwrap();
         outbound
+    }
+
+    /// A protected target's gate lets a staged head reach the backend only
+    /// under the target's current sealer epoch (H8 R5-03; karyos#649): a
+    /// head sealed before a re-key or withdrawal is denied at the lane
+    /// gate and at exposure; one of the current epoch passes.
+    #[test]
+    fn a_targets_gate_denies_a_head_sealed_under_an_obsolete_sealer() {
+        let ticket = ticket();
+        let stamp = |sealer| super::super::SealStamp {
+            vm: crate::wire_enc::vm_generation::generation(),
+            sealer,
+        };
+        for (sealed, admitted) in [(1, false), (2, true)] {
+            let mut lanes = [lane_at(1_000)];
+            lanes[0].staged.push_back((ticket, 2_000, stamp(sealed)));
+            let mut gate = TargetGate {
+                lanes: &mut lanes,
+                held: false,
+                edges: [u64::MAX; 4],
+                seal: Some(super::super::SealGate {
+                    sealer: 2,
+                    fence: None,
+                }),
+                flushing: None,
+            };
+            assert_eq!(LaneGate::admits(&mut gate, 0), admitted, "sealed {sealed}");
+            LaneGate::flushing(&mut gate, 0);
+            let tokens = [SenderToken::new(1)];
+            let lengths = [64_u16];
+            let exposure = Exposure {
+                authority: Authority::FIRST,
+                route: RouteId::new(BackendEpoch::FIRST, 0, NonZeroU32::MIN),
+                epoch: BackendEpoch::FIRST,
+                tokens: &tokens,
+                lengths: &lengths,
+            };
+            assert_eq!(
+                matches!(gate.check(&exposure), GateDecision::Permit { .. }),
+                admitted,
+                "sealed {sealed}"
+            );
+        }
     }
 
     /// karyos#889: a publication takes up to `max_destinations`
