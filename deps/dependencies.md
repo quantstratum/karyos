@@ -51,6 +51,16 @@ reviewed by hand, because `cargo deny` does not establish their absence.
 | `polyval` | 0.7.3 (pinned `=0.7.3`) | crates.io | default features off; `zeroize` (erases the POLYVAL key on drop) | runtime, a direct dependency of `karyos-protocol` declared to enable `zeroize` on the instance `aes-gcm-siv` uses; no direct use | all | MIT OR Apache-2.0 | owner decision D53 (2026-11-25) on quantstratum-docs `karyos/reviews/dependency-admission-aead-gcm-siv.md` |
 | `hkdf` | 0.13.0 (pinned `=0.13.0`) | crates.io | default features off | dev only: `karyos-protocol` tests cross-check `protection::hkdf` against it (RFC 5869 cases and a property test); never at runtime, since it leaves its PRK and output blocks unerased | all | MIT OR Apache-2.0 | owner decision D51 (2026-11-23) on quantstratum-docs `karyos/reviews/dependency-admission-wire-auth-hmac.md`, ADR-0079 row `hmac`, `sha2`, `hkdf` |
 
+The management agent depends on `karyos-cluster` only behind its opt-in
+`replicated-guards` feature, off by default and turned on by no crate
+(karyos#683: the guard follower the agent hosts per driver, C9 part b).
+Owner decision, 2026-11-30, karyos#683, on owner item 52: the agent's
+default graph stays sys, protocol, client, trace and archive, and
+`cargo tree -p karyos-agent -e normal` without features contains no
+`karyos-cluster`; `crate_graph.rs`
+(`the_agent_brings_in_the_cluster_only_behind_replicated_guards`) checks
+both builds.
+
 The control-plane component `karyos-control` (karyos#708) holds the agent
 HTTP stack admitted by its record (quantstratum-docs:
 karyos/reviews/dependency-admission-agent-http-stack.md; owner decision

@@ -99,6 +99,60 @@ fn the_agent_stays_outside_the_driver_and_the_client() {
     }
 }
 
+/// The normal dependencies of `package` in its **default** build: no
+/// feature turned on.
+fn default_dependencies(package: &str) -> String {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let output = Command::new(cargo)
+        .args([
+            "tree",
+            "-p",
+            package,
+            "-e",
+            "normal",
+            "--prefix",
+            "none",
+            "--offline",
+            "--locked",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo tree -p {package}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The agent hosts replicated guards' follower only behind its opt-in
+/// `replicated-guards` feature (owner decision, 2026-11-30, karyos#683, on
+/// owner item 52): its default build never brings in karyos-cluster, and
+/// the feature does.
+#[test]
+fn the_agent_brings_in_the_cluster_only_behind_replicated_guards() {
+    let default = default_dependencies("karyos-agent");
+    assert!(
+        default
+            .lines()
+            .any(|line| line.starts_with("karyos-agent ")),
+        "{default}"
+    );
+    assert!(
+        !default
+            .lines()
+            .any(|line| line.starts_with("karyos-cluster ")),
+        "the agent's default build depends on karyos-cluster:\n{default}"
+    );
+    assert!(
+        dependencies("karyos-agent")
+            .lines()
+            .any(|line| line.starts_with("karyos-cluster ")),
+        "the check sees karyos-cluster when the feature is on"
+    );
+}
+
 /// The C ABI (#549): karyos-ffi's tests use the production Archive host
 /// (karyos-tools' `DriverHost`) as a dev-dependency only. The published
 /// crate never depends on karyos-tools, which sits above it.
