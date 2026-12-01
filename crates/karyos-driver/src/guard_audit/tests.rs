@@ -313,6 +313,7 @@ fn captured_transitions_replay_to_the_same_history() {
         [Replayed {
             authority_id: AUTHORITY,
             guard_id: GUARD,
+            claimed_start: 0,
             floor: live.floor(),
             phase: live.phase(4 * MS),
         }]
@@ -435,4 +436,115 @@ fn a_forged_audit_record_is_rejected() {
         GuardAuditLog::import(&version, PASSED, &trusted()),
         Err(ImportError::Malformed { at: 0 })
     );
+}
+
+const OTHER: u64 = 20;
+const OTHER_KEY: u32 = 8;
+
+/// Review finding 1: two authorities following the same guard id keep
+/// their own floors through export, import and replay.
+#[test]
+fn two_authorities_on_one_guard_id_replay_apart() {
+    let mut trusted = trusted();
+    trusted.push(TrustedAuthority {
+        authority_id: OTHER,
+        key_id: OTHER_KEY,
+        party_epoch: 1,
+        verifier: signer(2).verifier(),
+    });
+    let mut guards = AuthenticatedGuards::new(PASSED, trusted.clone());
+    let (mut marks_a, mut marks_b) = (Marks::default(), Marks::default());
+    guards.follow(AUTHORITY, GUARD, 0, &marks_a).unwrap();
+    guards.follow(OTHER, GUARD, 0, &marks_b).unwrap();
+    let mut a = authority(PASSED);
+    let mut b = ReplicatedAuthority::new(PASSED, OTHER, OTHER_KEY, 1, signer(2));
+    let mut nonces = Counter(0);
+    for (id, auth, marks, epoch) in [
+        (AUTHORITY, &mut a, &mut marks_a, 8),
+        (OTHER, &mut b, &mut marks_b, 2),
+    ] {
+        let challenge = guards
+            .challenge(id, GUARD, RECEIVER, MS, &mut nonces)
+            .unwrap()
+            .unwrap();
+        let mut out = [0; MAX_DATAGRAM_LEN];
+        let len = auth.answer(&challenge, epoch, &mut out).unwrap();
+        guards.confirm(&out[..len], RECEIVER, MS, marks).unwrap();
+    }
+    let mut out = [0; MAX_DATAGRAM_LEN];
+    let len = b.sign(GUARD, 3, 1_000, &mut out).unwrap();
+    guards.apply(&out[..len], 2 * MS, &mut marks_b).unwrap();
+
+    let imported = GuardAuditLog::import(&guards.audit().export(), PASSED, &trusted).unwrap();
+    let replayed = imported.replay().unwrap();
+    let floors: Vec<_> = replayed.iter().map(|r| (r.authority_id, r.floor)).collect();
+    let live: Vec<_> = guards
+        .guards()
+        .iter()
+        .map(|g| (g.authority_id(), g.floor()))
+        .collect();
+    assert_eq!(floors.len(), 2);
+    for pair in &floors {
+        assert!(live.contains(pair), "{pair:?} not in {live:?}");
+    }
+    assert_ne!(floors[0].1, floors[1].1);
+}
+
+/// Review finding 2: a transition recorded with no change is refused, and
+/// the unsigned starting floor is exposed as the exporter's claim.
+#[test]
+fn an_import_believes_no_unsigned_outcome_and_names_the_claimed_start() {
+    let mut marks = Marks::default();
+    let (mut guards, mut authority, _) = recovered(4, &mut marks);
+    guards
+        .apply(&state(&mut authority, 5), 2 * MS, &mut marks)
+        .unwrap();
+    let import = |log: &GuardAuditLog| GuardAuditLog::import(&log.export(), PASSED, &trusted());
+
+    let mut forged = guards.audit().clone();
+    forged.records[2].change = None;
+    assert_eq!(import(&forged), Err(ImportError::Mismatch { index: 2 }));
+
+    // Raising the claimed start above a signed transition cannot make it
+    // read as refused: its recorded change no longer replays.
+    let mut forged = guards.audit().clone();
+    forged.records[0].epoch = 9;
+    assert!(matches!(import(&forged), Err(ImportError::Mismatch { .. })));
+
+    let replayed = import(guards.audit()).unwrap().replay().unwrap();
+    assert_eq!(replayed[0].claimed_start, 0);
+}
+
+/// Review findings 3, 4 and 5: typed errors for a second follow and an
+/// unsealable message; a clock stepping back is held, never refused.
+#[test]
+fn a_second_follow_and_a_seal_failure_are_named_and_a_clock_step_back_still_closes() {
+    let mut marks = Marks::default();
+    let (mut guards, mut authority, _) = recovered(4, &mut marks);
+    assert_eq!(
+        guards.follow(AUTHORITY, GUARD, 2 * MS, &marks),
+        Err(AuthError::AlreadyFollowed {
+            authority_id: AUTHORITY,
+            guard_id: GUARD
+        })
+    );
+
+    let mut out = [0; MAX_DATAGRAM_LEN];
+    for lifetime in [0, u32::MAX] {
+        assert_eq!(
+            authority.sign(GUARD, 5, lifetime, &mut out),
+            Err(AuthError::Seal)
+        );
+    }
+
+    // The clock steps back from 1 ms to 0: the close still applies, at
+    // the held time, and the export still imports and replays.
+    let change = guards
+        .apply(&state(&mut authority, 5), 0, &mut marks)
+        .unwrap();
+    assert_eq!(change, GuardChange::Applied(Phase::Closed));
+    assert_eq!(guards.audit().records().last().unwrap().at, MS);
+    assert!(!guards.guards()[0].is_open(MS));
+    let imported = GuardAuditLog::import(&guards.audit().export(), PASSED, &trusted()).unwrap();
+    assert_eq!(imported.replay(), guards.audit().replay());
 }

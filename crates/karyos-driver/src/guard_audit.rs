@@ -28,8 +28,12 @@
 //!   versioned format; [`GuardAuditLog::import`] reads one written
 //!   elsewhere and believes nothing in it: each datagram is verified under
 //!   the importer's own authority keys, its fields are compared with the
-//!   record's, and each guard's epochs must rise strictly. A forged,
-//!   altered, reordered or truncated record refuses the whole import.
+//!   record's, each guard's epochs must rise strictly, and every
+//!   transition must replay to the change it records. A forged, altered,
+//!   reordered or truncated record refuses the whole import. The one
+//!   unsigned claim is a guard's starting floor (its
+//!   [`RecordKind::Follow`] record), exposed as
+//!   [`Replayed::claimed_start`].
 //! - **The profile gate.** Every path above is refused with
 //!   [`AuthError::GateClosed`] until the authenticated profile gate has
 //!   passed ([`ProfileGate`]; ADR-0076 clause 5: the security gate alone
@@ -190,6 +194,18 @@ pub enum AuthError {
     /// The audit log is full.
     #[error("the audit log holds {MAX_RECORDS} records")]
     Full,
+    /// The guard is already followed.
+    #[error("guard {guard_id} of authority {authority_id} is already followed")]
+    AlreadyFollowed {
+        /// The authority.
+        authority_id: u64,
+        /// The guard.
+        guard_id: u64,
+    },
+    /// The GUARD message could not be encoded or sealed: a lifetime of 0
+    /// or above `MAX_LIFETIME_MS`, or an output too short.
+    #[error("the GUARD message could not be sealed")]
+    Seal,
 }
 
 /// The authenticated authority of a replicated guard table: signs the
@@ -236,9 +252,9 @@ impl ReplicatedAuthority {
     /// # Errors
     ///
     /// [`AuthError::GateClosed`] before the gate passes;
-    /// [`AuthError::Epoch`] for an epoch no word can carry, or a lifetime
-    /// out of range or an `out` too short (as [`AuthError::Epoch`] of the
-    /// epoch, since nothing is signed).
+    /// [`AuthError::Epoch`] for an epoch no word can carry;
+    /// [`AuthError::Seal`] for a lifetime out of range or an `out` too
+    /// short.
     pub fn sign(
         &mut self,
         guard_id: u64,
@@ -248,6 +264,13 @@ impl ReplicatedAuthority {
     ) -> Result<usize, AuthError> {
         self.gate.check()?;
         let word = GuardWord::from_epoch(epoch).map_err(|_| AuthError::Epoch(epoch))?;
+        // The encoder does not check the lifetime; a receiver's decoder
+        // would refuse the STATE, so it is never signed.
+        if lifetime_ms == 0
+            || lifetime_ms > karyos_protocol::network::authenticated::MAX_LIFETIME_MS
+        {
+            return Err(AuthError::Seal);
+        }
         let body = AuthControl::State(GuardState {
             authority_id: self.authority_id,
             guard_id,
@@ -255,7 +278,7 @@ impl ReplicatedAuthority {
             lifetime_ms,
         })
         .encode(out)
-        .map_err(|_| AuthError::Epoch(epoch))?;
+        .map_err(|_| AuthError::Seal)?;
         self.seq = self.seq.wrapping_add(1);
         seal_signed(
             out,
@@ -264,7 +287,7 @@ impl ReplicatedAuthority {
             self.seq,
             &self.signer as &dyn AuthoritySigner,
         )
-        .map_err(|_| AuthError::Epoch(epoch))
+        .map_err(|_| AuthError::Seal)
     }
 
     /// Signs a GUARD STATUS answering `challenge` with the committed
@@ -290,7 +313,7 @@ impl ReplicatedAuthority {
             word,
         })
         .encode(out)
-        .map_err(|_| AuthError::Epoch(epoch))?;
+        .map_err(|_| AuthError::Seal)?;
         self.seq = self.seq.wrapping_add(1);
         seal_signed(
             out,
@@ -299,7 +322,7 @@ impl ReplicatedAuthority {
             self.seq,
             &self.signer as &dyn AuthoritySigner,
         )
-        .map_err(|_| AuthError::Epoch(epoch))
+        .map_err(|_| AuthError::Seal)
     }
 }
 
@@ -350,7 +373,8 @@ pub struct AuditRecord {
     /// The epoch the datagram carries; the durable mark for
     /// [`RecordKind::Follow`].
     pub epoch: u64,
-    /// What the guard did with it; `None` for [`RecordKind::Follow`].
+    /// What the guard did with it; `None` for [`RecordKind::Follow`] and
+    /// only for it: a refused datagram is never recorded.
     pub change: Option<GuardChange>,
     /// The signed datagram, the evidence; empty for
     /// [`RecordKind::Follow`].
@@ -407,6 +431,12 @@ pub struct Replayed {
     pub authority_id: u64,
     /// The guard.
     pub guard_id: u64,
+    /// The floor the guard was followed from: the exporter's claim, since
+    /// a [`RecordKind::Follow`] record carries no signature. Every
+    /// transition after it is verified and must replay to its recorded
+    /// change, so a false claim can only make an import fail, never make
+    /// a signed transition read as refused.
+    pub claimed_start: u64,
     /// The floor after the last record.
     pub floor: u64,
     /// The phase after the last record, at its time.
@@ -479,7 +509,10 @@ impl GuardAuditLog {
     /// what it records; [`ImportError::OutOfOrder`] for a transition of a
     /// guard not followed yet, or one followed twice.
     pub fn replay(&self) -> Result<Vec<Replayed>, ImportError> {
-        let mut marks = ReplayMarks::default();
+        // One mark store per authority: a guard id is unique only within
+        // its authority, so two authorities' guards never share a floor.
+        let mut marks: BTreeMap<u64, ReplayMarks> = BTreeMap::new();
+        let mut starts: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let mut guards: BTreeMap<(u64, u64), RemoteGuard> = BTreeMap::new();
         for (index, record) in self.records.iter().enumerate() {
             let key = (record.authority_id, record.guard_id);
@@ -487,7 +520,12 @@ impl GuardAuditLog {
                 if guards.contains_key(&key) {
                     return Err(ImportError::OutOfOrder { index });
                 }
-                marks.0.insert(record.guard_id, record.epoch);
+                marks
+                    .entry(key.0)
+                    .or_default()
+                    .0
+                    .insert(record.guard_id, record.epoch);
+                starts.insert(key, record.epoch);
                 guards.insert(key, RemoteGuard::new(key.0, key.1, record.epoch));
                 continue;
             }
@@ -495,16 +533,17 @@ impl GuardAuditLog {
                 .get_mut(&key)
                 .ok_or(ImportError::OutOfOrder { index })?;
             let mismatch = ImportError::Mismatch { index };
+            let marks = marks.entry(key.0).or_default();
             let control = body_of(&record.datagram).ok_or(mismatch)?;
             let change = match (record.kind, control) {
                 (RecordKind::State, AuthControl::State(state)) => {
-                    guard.on_state(&state, record.at, &mut marks)
+                    guard.on_state(&state, record.at, marks)
                 }
                 (RecordKind::Status, AuthControl::Status(status)) => {
                     guard
                         .challenge(status.receiver, record.at, &mut Echo(Some(status.nonce)))
                         .ok_or(mismatch)?;
-                    guard.on_status(&status, status.receiver, record.at, &mut marks)
+                    guard.on_status(&status, status.receiver, record.at, marks)
                 }
                 _ => return Err(mismatch),
             };
@@ -518,6 +557,7 @@ impl GuardAuditLog {
             .map(|(&(authority_id, guard_id), guard)| Replayed {
                 authority_id,
                 guard_id,
+                claimed_start: starts.get(&(authority_id, guard_id)).copied().unwrap_or(0),
                 floor: guard.floor(),
                 phase: guard.phase(now),
             })
@@ -608,6 +648,9 @@ impl GuardAuditLog {
                 }
                 log.records.push(record);
                 continue;
+            }
+            if record.change.is_none() {
+                return Err(ImportError::Mismatch { index });
             }
             let control = verify(&record.datagram, trusted)
                 .map_err(|error| ImportError::Forged { index, error })?;
@@ -798,7 +841,7 @@ impl AuthenticatedGuards {
     /// # Errors
     ///
     /// [`AuthError::GateClosed`], [`AuthError::Full`], or
-    /// [`AuthError::NotFollowed`] for a guard already followed.
+    /// [`AuthError::AlreadyFollowed`].
     pub fn follow(
         &mut self,
         authority_id: u64,
@@ -807,8 +850,9 @@ impl AuthenticatedGuards {
         marks: &dyn MarkStore,
     ) -> Result<(), AuthError> {
         self.gate.check()?;
+        let now = self.monotonic(now);
         if self.find(authority_id, guard_id).is_some() {
-            return Err(AuthError::NotFollowed {
+            return Err(AuthError::AlreadyFollowed {
                 authority_id,
                 guard_id,
             });
@@ -837,6 +881,14 @@ impl AuthenticatedGuards {
     #[must_use]
     pub const fn audit(&self) -> &GuardAuditLog {
         &self.log
+    }
+
+    /// `now`, held at the last captured transition's time if the clock
+    /// stepped back. A clock step never refuses a guard change (a close
+    /// must always apply); the guard sees, and the log records, this
+    /// monotonic time, so the export imports and replays the same.
+    fn monotonic(&self, now: u64) -> u64 {
+        self.log.records.last().map_or(now, |last| now.max(last.at))
     }
 
     fn find(&self, authority_id: u64, guard_id: u64) -> Option<usize> {
@@ -885,7 +937,9 @@ impl AuthenticatedGuards {
     /// # Errors
     ///
     /// The [`AuthError`]; a refusal captures nothing, and only the
-    /// guard's own refusal can have moved it.
+    /// guard's own refusal can have moved it. A `now` before the last
+    /// captured transition is held at that transition's time, for the
+    /// guard and the record alike.
     pub fn apply(
         &mut self,
         datagram: &[u8],
@@ -923,6 +977,7 @@ impl AuthenticatedGuards {
         if self.log.records.len() >= MAX_RECORDS {
             return Err(AuthError::Full);
         }
+        let now = self.monotonic(now);
         let control = verify(datagram, &self.trusted)?;
         let (kind, authority_id, guard_id, epoch) = match (&control, receiver) {
             (AuthControl::State(s), None) => (
