@@ -569,6 +569,28 @@ pub struct FlushRequest {
 pub trait SenderGate {
     /// Decides how much of the candidate prefix may be exposed now.
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision;
+
+    /// The prefix the last [`SenderGate::check`] permitted was handed to
+    /// the kernel between host monotonic times `t0` and `t1`, read
+    /// immediately before the send and after it returned (karyos#683;
+    /// `quantstratum-docs: karyos/design/replicated-guards-delivery.md`
+    /// §4). Called by the sockets backend after every send that exposes,
+    /// whatever its result. The default does nothing.
+    fn handed_over(&mut self, handoff: Handoff) {
+        let _ = handoff;
+    }
+}
+
+/// A handoff to the kernel, as [`SenderGate::handed_over`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handoff {
+    /// Host monotonic time immediately before the send; `None` when the
+    /// clock could not be read.
+    pub t0: Option<u64>,
+    /// Host monotonic time after the send returned; `None` likewise.
+    pub t1: Option<u64>,
+    /// The datagrams permitted.
+    pub count: u16,
 }
 
 /// The candidates one flush offers its gate.

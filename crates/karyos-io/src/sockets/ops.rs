@@ -358,6 +358,15 @@ pub trait SocketOps: Sized {
     fn tai_now_ns(&mut self) -> Option<u64> {
         None
     }
+
+    /// Now, in nanoseconds of the host's monotonic clock, read immediately
+    /// before and after each send that exposes datagrams, for the gate's
+    /// [`SenderGate::handed_over`](crate::backend::SenderGate::handed_over)
+    /// (karyos#683); `None` where the clock cannot be read, which a
+    /// managed guard's gate takes as a handoff it cannot bound.
+    fn monotonic_now_ns(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// What [`SocketOps::open`] established about the new socket: the platform

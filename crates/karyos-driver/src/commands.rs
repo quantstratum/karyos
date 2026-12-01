@@ -1578,7 +1578,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             } => self.managed_command(client, request, guard, id, asked),
             Command::ManagedAttach { .. } => {
                 self.attach_managed();
-                Response::OperationSucceeded { request }
+                Response::ManagedConfig {
+                    request,
+                    handoff_bound: self.config.managed_handoff_bound,
+                }
             }
             // A rate policy change (R-CORE-21, karyos#740): local control,
             // on the same G1 trust as the guard commands.
@@ -6470,8 +6473,9 @@ mod tests {
                 code: ErrorCode::NotManaged,
                 detail: local.id(),
             },
-            Response::OperationSucceeded {
+            Response::ManagedConfig {
                 request: request(3),
+                handoff_bound: crate::DriverConfig::default().managed_handoff_bound,
             },
             Response::ManagedState {
                 request: request(4),
@@ -6589,6 +6593,109 @@ mod tests {
             .map(|record| (record.requester, record.operation))
             .collect();
         assert_eq!(closes, [(crate::guards::Requester::InProcess, 0)]);
+    }
+
+    static BREACH_HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    fn breach_host() -> u64 {
+        BREACH_HOST.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// karyos#683 (design §4, when the bound breaks): a late exposure a
+    /// sender reports on one managed guard latches every managed guard on
+    /// the next duty, closing the open ones, and is kept with its times;
+    /// `managed_breach_limit` of them within the window disable the guard,
+    /// whose recovery reopen is then refused.
+    #[test]
+    fn a_late_exposure_latches_every_managed_guard_and_too_many_disable() {
+        use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+        use karyos_sys::guard_lease::Breach;
+        BREACH_HOST.store(10, std::sync::atomic::Ordering::Relaxed);
+        let (mut driver, _stream) = driver_with_stream();
+        driver.config.managed_breach_limit = 2;
+        driver.config.managed_breach_window = 1_000;
+        driver.set_host_clock(breach_host);
+        let first = driver.add_managed_guard("first").unwrap();
+        let second = driver.add_managed_guard("second").unwrap();
+        let mut sequence = 0;
+        // Opens `guard` under `token` with a cutoff far ahead.
+        let mut open = |driver: &mut EmbeddedDriver, guard, token| {
+            let read = |driver: &mut EmbeddedDriver, sequence| {
+                driver
+                    .managed_guard(
+                        guard,
+                        ManagedId {
+                            session: 1,
+                            sequence,
+                        },
+                        ManagedRequest::Read,
+                    )
+                    .unwrap()
+                    .1
+            };
+            sequence += 1;
+            let view = read(driver, sequence);
+            let mut run = |command| {
+                sequence += 1;
+                driver
+                    .managed_guard(
+                        guard,
+                        ManagedId {
+                            session: 1,
+                            sequence,
+                        },
+                        ManagedRequest::Command(command),
+                    )
+                    .unwrap()
+                    .0
+            };
+            let cutoff = run(ManagedCommand::RecoveryCutoff {
+                generation: view.generation,
+                token,
+                until: 1_000_000,
+                grant: 1,
+            });
+            let reopen = run(ManagedCommand::RecoveryReopen {
+                word: view.word,
+                generation: view.generation,
+                token,
+            });
+            (cutoff, reopen)
+        };
+        let applied = (ManagedOutcome::Applied, ManagedOutcome::Applied);
+        assert_eq!(open(&mut driver, first, 1 << 63 | 1), applied);
+        assert_eq!(open(&mut driver, second, 1 << 63 | 2), applied);
+        let breach = Breach {
+            t0: 20,
+            t1: 90,
+            cutoff: 1_000_000,
+        };
+        driver.guards.lease(first).unwrap().report_breach(breach);
+        BREACH_HOST.store(30, std::sync::atomic::Ordering::Relaxed);
+        let _ = driver.do_work().unwrap();
+        for guard in [first, second] {
+            assert!(
+                !driver.guard_state(guard).unwrap().open,
+                "every one latched"
+            );
+        }
+        assert_eq!(
+            driver.managed_late_exposures(first).unwrap(),
+            (vec![breach], 1, false)
+        );
+        // Recovered, the first breaches again within the window: disabled,
+        // and its next recovery reopen is refused.
+        assert_eq!(open(&mut driver, first, 1 << 63 | 3), applied);
+        driver.guards.lease(first).unwrap().report_breach(breach);
+        BREACH_HOST.store(40, std::sync::atomic::Ordering::Relaxed);
+        let _ = driver.do_work().unwrap();
+        let (_, count, disabled) = driver.managed_late_exposures(first).unwrap();
+        assert_eq!((count, disabled), (2, true));
+        assert_eq!(
+            open(&mut driver, first, 1 << 63 | 4),
+            (ManagedOutcome::Applied, ManagedOutcome::Condition)
+        );
+        // The other guard was latched, never disabled.
+        assert_eq!(open(&mut driver, second, 1 << 63 | 5), applied);
     }
 
     /// karyos#683 (design §3, "Driver-owned expiry"): with no agent at all,

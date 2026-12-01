@@ -39,6 +39,20 @@ fn recovered(word: &AtomicU64, managed: &mut ManagedGuard, token: u64, until: u6
     }
 }
 
+/// karyos#683 (design §4): a managed guard is refused, typed, on a route
+/// whose kernel takes the batch after the measured call.
+#[test]
+fn only_routes_that_bound_the_handoff_carry_a_managed_guard() {
+    assert!(HandoffRoute::Sockets.carries_managed().is_ok());
+    assert!(HandoffRoute::Uring.carries_managed().is_ok());
+    for route in [HandoffRoute::UringSqpoll, HandoffRoute::Xdp] {
+        assert!(matches!(
+            route.carries_managed(),
+            Err(crate::error::DriverError::ManagedRouteUnsupported)
+        ));
+    }
+}
+
 #[test]
 fn a_managed_guard_starts_closed_and_latched_without_a_cutoff() {
     let (word, managed) = fresh();

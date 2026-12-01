@@ -88,6 +88,9 @@ struct Script {
     etf_live: u64,
     etf_send_calls: u64,
     tai_now_ns: Option<u64>,
+    /// The monotonic readings `monotonic_now_ns` returns, in order; 0 once
+    /// they run out.
+    monotonic: std::collections::VecDeque<u64>,
 }
 
 /// A [`SocketOps`] that returns scripted results and counts its calls.
@@ -233,6 +236,13 @@ impl ScriptedSocket {
     /// Installs a hook run at the start of every `send_etf` call.
     pub fn set_etf_send_hook(&self, hook: EtfSendHook) -> &Self {
         self.lock().etf_send_hook = Some(hook);
+        self
+    }
+
+    /// Queues the readings `monotonic_now_ns` returns next, in order;
+    /// once they run out it reads 0.
+    pub fn push_monotonic_ns(&self, readings: &[u64]) -> &Self {
+        self.lock().monotonic.extend(readings.iter().copied());
         self
     }
 
@@ -571,6 +581,10 @@ impl SocketOps for ScriptedSocket {
 
     fn tai_now_ns(&mut self) -> Option<u64> {
         self.lock().tai_now_ns
+    }
+
+    fn monotonic_now_ns(&mut self) -> Option<u64> {
+        Some(self.lock().monotonic.pop_front().unwrap_or(0))
     }
 }
 

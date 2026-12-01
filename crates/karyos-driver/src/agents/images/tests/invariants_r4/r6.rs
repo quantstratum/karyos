@@ -89,6 +89,7 @@ fn guarded_on(
     let (mut rig, b) = Rig::new(Setup {
         remote_guard: Some(crate::agents::data::GuardSpec {
             lease: None,
+            handoff_bound: 0,
             word: Arc::clone(&mirror) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::new(AppliedEpoch::new()),
             epoch: 0,

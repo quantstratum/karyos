@@ -38,6 +38,38 @@ use karyos_sys::sync::AtomicU64;
 
 pub use karyos_protocol::cnc::{ManagedCommand, ManagedView};
 
+/// A route's kind of handoff to the kernel (design §4, "Which routes can
+/// carry a managed guard").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffRoute {
+    /// UDP sockets (`sendmmsg`): the kernel takes the batch in the call.
+    Sockets,
+    /// io_uring without SQPOLL, `t1` read after `io_uring_enter`.
+    Uring,
+    /// io_uring with SQPOLL: the kernel consumes the ring after the call.
+    UringSqpoll,
+    /// AF_XDP: the kernel consumes the ring after the call.
+    Xdp,
+}
+
+impl HandoffRoute {
+    /// Whether a managed guard may select it: only where the measured call
+    /// completes the handoff.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::DriverError::ManagedRouteUnsupported`] for io_uring
+    /// with SQPOLL and AF_XDP.
+    pub const fn carries_managed(self) -> Result<(), crate::error::DriverError> {
+        match self {
+            Self::Sockets | Self::Uring => Ok(()),
+            Self::UringSqpoll | Self::Xdp => {
+                Err(crate::error::DriverError::ManagedRouteUnsupported)
+            }
+        }
+    }
+}
+
 /// Why a managed command was not applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -83,7 +115,20 @@ pub struct ManagedGuard {
     recovery: Option<(u64, u64)>,
     /// The host time of the last latch, for the loss report.
     latched_at: Option<u64>,
+    /// The late exposures its senders reported that the driver has read.
+    breaches_seen: u64,
+    /// The host times the driver read late exposures at, within the
+    /// window, at most the limit.
+    breach_times: std::collections::VecDeque<u64>,
+    /// The late exposures read, newest last, at most [`LATE_KEPT`].
+    late: std::collections::VecDeque<karyos_sys::guard_lease::Breach>,
+    /// Disabled after too many late exposures in the window (design §4):
+    /// its reopens are refused until the driver is reconfigured.
+    disabled: bool,
 }
+
+/// The late exposures a managed guard keeps for its report.
+pub const LATE_KEPT: usize = 16;
 
 impl Default for ManagedGuard {
     fn default() -> Self {
@@ -108,6 +153,10 @@ impl ManagedGuard {
             loss: 0,
             recovery: None,
             latched_at: None,
+            breaches_seen: 0,
+            breach_times: std::collections::VecDeque::new(),
+            late: std::collections::VecDeque::with_capacity(LATE_KEPT),
+            disabled: false,
         }
     }
 
@@ -121,6 +170,46 @@ impl ManagedGuard {
     #[must_use]
     pub const fn latched_at(&self) -> Option<u64> {
         self.latched_at
+    }
+
+    /// Reads the late exposures its senders reported since the last read
+    /// (design §4), at host time `now`: `true` when there is one, for the
+    /// driver to latch. Each counts toward `limit` within `window`; at
+    /// the limit the guard is disabled for good.
+    pub fn take_breaches(&mut self, now: u64, (limit, window): (u32, u64)) -> bool {
+        let (count, last) = self.cell.breaches();
+        let new = count.saturating_sub(self.breaches_seen);
+        if new == 0 {
+            return false;
+        }
+        self.breaches_seen = count;
+        if self.late.len() >= LATE_KEPT {
+            let _ = self.late.pop_front();
+        }
+        self.late.push_back(last);
+        let since = now.saturating_sub(window);
+        self.breach_times.retain(|at| *at > since);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        for _ in 0..new.min(u64::try_from(limit).unwrap_or(u64::MAX)) {
+            self.breach_times.push_back(now);
+        }
+        if self.breach_times.len() >= limit {
+            self.disabled = true;
+        }
+        true
+    }
+
+    /// Whether too many late exposures disabled it.
+    #[must_use]
+    pub const fn disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// The late exposures read, oldest first, at most [`LATE_KEPT`], and
+    /// how many its senders reported.
+    #[must_use]
+    pub fn late(&self) -> (Vec<karyos_sys::guard_lease::Breach>, u64) {
+        (self.late.iter().copied().collect(), self.breaches_seen)
     }
 
     /// Its view at host time `now`, with `word`.
@@ -266,7 +355,7 @@ impl ManagedGuard {
             } => {
                 closed_at(epoch)?;
                 generation_is(generation)?;
-                if state.latched || !live {
+                if state.latched || !live || self.disabled {
                     return Err(Refusal::Condition);
                 }
                 self.cell.write(word, |word, state| {
@@ -284,7 +373,7 @@ impl ManagedGuard {
                 let bound = self
                     .recovery
                     .is_some_and(|(installed, _)| installed == token);
-                if !state.latched || !bound || !live {
+                if !state.latched || !bound || !live || self.disabled {
                     return Err(Refusal::Condition);
                 }
                 let opened =

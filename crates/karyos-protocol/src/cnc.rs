@@ -51,6 +51,7 @@
 //! | `0x89` | `GuardState` | client | sequence | guard | guard word (`karyos_sys::guard`) |
 //! | `0x8A` | `NetworkSubscriptionReady` | client | sequence | registration | bound family, port and scope (see below) |
 //! | `0x8B` | `RateState` | client | sequence | stream and session as `AddPublication` | the policy version after the change |
+//! | `0x8D` | `ManagedConfig` | client | sequence | the driver's handoff bound `σ`, host nanoseconds | |
 //! | `0x8C` | `ManagedState` | client | sequence | outcome, flags and loss count (see below) | the guard's epoch, then its generation, cutoff and recovery token |
 //!
 //! `NetworkSubscriptionReady` is exactly six words: client, sequence,
@@ -144,8 +145,10 @@
 //! record: it sent it.
 //! `ManagedAttach` (one word, the sequence) latches every managed guard,
 //! closing every open one, and raises each generation, so a command a
-//! previous agent left in flight is refused; it answers
-//! `OperationSucceeded`.
+//! previous agent left in flight is refused; it answers `ManagedConfig`
+//! with the driver's handoff bound `σ`, which the agent's cutoff margin
+//! must use (design §§2, 4): an agent whose own `σ` differs refuses to
+//! start.
 //!
 //! `RateChange` and `RateState` (R-CORE-21, karyos#740; admission
 //! [`VERSION`](crate::admission::VERSION) 4; `quantstratum-docs:
@@ -449,6 +452,7 @@ const GUARD_STATE: u32 = 0x89;
 const NETWORK_SUBSCRIPTION_READY: u32 = 0x8A;
 const RATE_STATE: u32 = 0x8B;
 const MANAGED_STATE: u32 = 0x8C;
+const MANAGED_CONFIG: u32 = 0x8D;
 /// Words of an encoded `ManagedGuard`.
 const MANAGED_GUARD_WORDS: usize = 9;
 /// Words of an encoded `ManagedState`.
@@ -1678,6 +1682,10 @@ pub enum ErrorCode {
     ManagedGuard,
     /// A managed command named a guard that is not managed (karyos#683).
     NotManaged,
+    /// A managed guard's publication selected a route whose handoff the
+    /// driver cannot bound (io_uring with SQPOLL, AF_XDP; karyos#683,
+    /// design §4).
+    ManagedRouteUnsupported,
     /// The calling process is not authorized for this guard (G1).
     NotAuthorized,
     /// The channel URI does not parse; the detail is the parse error's
@@ -1826,6 +1834,7 @@ error_code_table! {
     GuardNotOpenAt = 29,
     ManagedGuard = 30,
     NotManaged = 31,
+    ManagedRouteUnsupported = 32,
 }
 
 impl ErrorCode {
@@ -1935,6 +1944,14 @@ pub enum Response {
         stream: StreamKey,
         /// The policy version after the change.
         version: u64,
+    },
+    /// The driver's managed guard configuration, answering `ManagedAttach`
+    /// (karyos#683): its handoff bound `σ`, host nanoseconds.
+    ManagedConfig {
+        /// The request.
+        request: RequestId,
+        /// `σ`.
+        handoff_bound: u64,
     },
     /// A managed guard after a `ManagedGuard` (karyos#683): the request's
     /// sequence names the command.
@@ -3133,6 +3150,7 @@ impl Response {
             Self::GuardState { .. } => GUARD_STATE,
             Self::RateState { .. } => RATE_STATE,
             Self::ManagedState { .. } => MANAGED_STATE,
+            Self::ManagedConfig { .. } => MANAGED_CONFIG,
             Self::NetworkSubscriptionReady { .. } => NETWORK_SUBSCRIPTION_READY,
         }
     }
@@ -3152,6 +3170,7 @@ impl Response {
             | Self::GuardState { request, .. }
             | Self::RateState { request, .. }
             | Self::ManagedState { request, .. }
+            | Self::ManagedConfig { request, .. }
             | Self::NetworkSubscriptionReady { request, .. } => request,
         }
     }
@@ -3254,6 +3273,10 @@ impl Response {
                 ],
                 out,
             ),
+            Self::ManagedConfig {
+                request,
+                handoff_bound,
+            } => write_words(&[request.client, request.sequence, handoff_bound], out),
             Self::ManagedState {
                 request,
                 outcome,
@@ -3392,6 +3415,13 @@ impl Response {
                     request: RequestId { client, sequence },
                     guard,
                     state,
+                })
+            }
+            MANAGED_CONFIG => {
+                let [client, sequence, handoff_bound] = read_words::<3>(type_id, bytes)?;
+                Ok(Self::ManagedConfig {
+                    request: RequestId { client, sequence },
+                    handoff_bound,
                 })
             }
             MANAGED_STATE => {
@@ -3933,7 +3963,7 @@ mod tests {
     #[test]
     fn an_unknown_response_or_event_type_is_a_typed_decode_error() {
         let bytes = [0u8; 16];
-        for type_id in [MANAGED_STATE + 1, ADD_IMAGE_SUBSCRIPTION] {
+        for type_id in [MANAGED_CONFIG + 1, ADD_IMAGE_SUBSCRIPTION] {
             assert_eq!(
                 Response::decode(type_id, &bytes),
                 Err(CncError::UnknownType { type_id })
@@ -7392,6 +7422,17 @@ mod managed_tests {
         }
         let attach = Command::ManagedAttach { sequence: 10 };
         assert_eq!(command_round_trip(&attach), attach);
+        let config = Response::ManagedConfig {
+            request: RequestId {
+                client: 2,
+                sequence: 10,
+            },
+            handoff_bound: 1_000_000,
+        };
+        let mut out = [0u8; MAX_RESPONSE_LENGTH];
+        let length = config.encode(&mut out).unwrap();
+        assert_eq!(length, 24);
+        assert_eq!(Response::decode(MANAGED_CONFIG, &out[..length]), Ok(config));
     }
 
     /// An unknown kind, or a nonzero unused argument, is refused.
@@ -7515,5 +7556,6 @@ mod managed_tests {
         assert_eq!(ErrorCode::NotManaged.code(), 31);
         assert_eq!(ErrorCode::from_wire(30), Some(ErrorCode::ManagedGuard));
         assert_eq!(ErrorCode::from_wire(31), Some(ErrorCode::NotManaged));
+        assert_eq!(ErrorCode::ManagedRouteUnsupported.code(), 32);
     }
 }

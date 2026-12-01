@@ -957,6 +957,11 @@ impl TxCore {
             None => None,
         };
         let batched = self.batched;
+        let mut handoff = crate::backend::Handoff {
+            t0: None,
+            t1: None,
+            count: permitted,
+        };
         let exposed = items
             .get(..permitted_at)
             .and_then(|prefix| {
@@ -977,6 +982,7 @@ impl TxCore {
                     }
                 }
                 let prefix = datagrams.get(..permitted_at)?;
+                handoff.t0 = ops.monotonic_now_ns();
                 let sent = match etf {
                     Some(index) => {
                         let timed = items.get(..permitted_at)?;
@@ -984,6 +990,7 @@ impl TxCore {
                     }
                     None => (ops.send(address, prefix), None),
                 };
+                handoff.t1 = ops.monotonic_now_ns();
                 Some((bytes, sent))
             });
         let Some(Some((exposed_bytes, (result, run_calls)))) = exposed else {
@@ -999,6 +1006,9 @@ impl TxCore {
             );
             return stopped(FlushStop::Failed(failure));
         };
+        // The gate learns when the permitted prefix was handed over, the
+        // send's result whatever it is (karyos#683).
+        gate.handed_over(handoff);
         #[cfg(test)]
         self.inject_after_send(queue);
         // A single send count outside `1..=permitted` comes only with a

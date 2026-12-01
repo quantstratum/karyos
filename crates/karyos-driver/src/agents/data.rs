@@ -220,6 +220,14 @@ impl SenderGate for DataGate<'_> {
             None => GateDecision::Deny,
         }
     }
+
+    // The handoff reaches the guard's gate, which judges it (karyos#683,
+    // design §4); a gate without a guard has nothing to judge.
+    fn handed_over(&mut self, handoff: karyos_io::backend::Handoff) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.handed_over(handoff);
+        }
+    }
 }
 
 impl LaneGate for DataGate<'_> {
@@ -626,6 +634,9 @@ pub struct GuardSpec {
     /// the latch clear and the clock before the cutoff, read with the word
     /// in one sequenced read; `None` for a guard that is not managed.
     pub lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
+    /// With a lease, the declared bound `σ` on a handoff to the kernel,
+    /// nanoseconds (`DriverConfig::managed_handoff_bound`, karyos#683).
+    pub handoff_bound: u64,
 }
 
 impl std::fmt::Debug for GuardSpec {
@@ -1057,7 +1068,7 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
-        gate.set_lease(spec.lease);
+        gate.set_lease(spec.lease, spec.handoff_bound);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
         }
@@ -1070,6 +1081,14 @@ impl<T: StreamTerms> Outbound<T> {
         }
         self.guard = Some(Box::new(gate));
         Ok(())
+    }
+
+    /// Tests: the clock its managed guard's gate reads on each check.
+    #[cfg(test)]
+    pub(crate) fn set_guard_lease_clock(&mut self, clock: fn() -> u64) {
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.set_lease_clock(clock);
+        }
     }
 
     /// Its removal is final for its guard's gate (drained or given up):
