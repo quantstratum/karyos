@@ -224,6 +224,9 @@ enum Flaw {
     /// A reopen's barrier ends on its timeout, the command still in flight,
     /// without an `Invalidate`.
     TimeoutEndsBarrier,
+    /// An install completes from the latest table, not the snapshot at
+    /// `S`, and discards every queued effect.
+    InstallLatest,
 }
 
 fn token(session: u64, seq: u64, flaw: Flaw) -> u64 {
@@ -1018,6 +1021,11 @@ impl World {
         let Some((index, table, grant)) = self.snapshot.take() else {
             return;
         };
+        let (index, table) = if flaw == Flaw::InstallLatest {
+            (self.log.index, self.log.guards.clone())
+        } else {
+            (index, table)
+        };
         let through = self
             .effects
             .iter()
@@ -1039,11 +1047,14 @@ impl World {
             f.recovery = None;
         }
         self.applied_close_fence = self.applied_close_fence.max(g.fence);
-        if let TableLease::Active { .. } = table.lease()
-            && let Some(last) = grant
-        {
-            f.grants = vec![(last.index, last.until, last.after_lapse)];
-        }
+        // The install replaces the lease (design §6): an inactive one
+        // leaves no grant.
+        f.grants = match (table.lease(), grant) {
+            (TableLease::Active { .. }, Some(last)) => {
+                vec![(last.index, last.until, last.after_lapse)]
+            }
+            _ => Vec::new(),
+        };
         if self.driver.latched && !(flaw == Flaw::OldSessionToken && self.follower.restarted) {
             self.mint(flaw);
         }
@@ -1910,7 +1921,7 @@ fn an_old_reply_does_not_end_a_newer_barrier() {
         "deliver",
         "follower sends Close",
         "driver applies #0",
-        "reply delivered #0",
+        "reply delivered #1",
         "reopen fence4",
         "deliver",
         "follower sends Reopen",
@@ -2112,8 +2123,17 @@ fn a_previous_agents_reply_ends_no_barrier_of_the_new_agent() {
         "renew issued now-0",
         "deliver",
         "deliver",
+        "follower sends RecoveryCutoff",
+        "driver applies #1",
+        "reopen fence4",
+        "deliver",
+        "follower sends RecoveryReopen",
     ]);
     let world = replay(Flaw::None, &steps).unwrap();
+    assert!(
+        world.follower.outstanding.is_some(),
+        "the new agent's recovery reopen holds its barrier"
+    );
     // The old agent's reopen arrives and is refused; its reply arrives.
     let at = world.queue.iter().position(|&(id, _)| id == old).unwrap();
     let mut late = world.clone();
@@ -2126,10 +2146,14 @@ fn a_previous_agents_reply_ends_no_barrier_of_the_new_agent() {
         barrier,
         "the previous agent's reply ends nothing"
     );
+    assert!(barrier.is_some());
     let mut any = world;
     any.drive(Flaw::AcceptAnyReply, at).unwrap();
     any.receive(old, Flaw::AcceptAnyReply);
-    assert!(any.follower.outstanding.is_none());
+    assert!(
+        any.follower.outstanding.is_none(),
+        "the mutant ends the new barrier on the old reply"
+    );
 }
 
 /// An install begun at `S` while a close applies at `S + 1`: the image is
@@ -2158,4 +2182,13 @@ fn an_install_keeps_the_effects_after_its_snapshot() {
     )
     .unwrap();
     assert!(!delivered.follower.open, "then the close applies");
+    // The latest-table mutant folds the close into the image and drops its
+    // effect: nothing is left to deliver.
+    let latest = replay(
+        Flaw::InstallLatest,
+        &[&steps[..], &["install completes"]].concat(),
+    )
+    .unwrap();
+    assert!(!latest.follower.open);
+    assert_eq!(latest.follower.delivered, latest.effects.len());
 }
