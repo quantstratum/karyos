@@ -372,7 +372,12 @@ fn the_retention_kinds_keep_the_existing_codes() {
         assert_eq!(kind.code(), code);
         assert_eq!(Kind::from_code(code), Some(kind));
     }
-    assert_eq!(Kind::from_code(31), None);
+    // karyos#703: a replicated guard decision imported or refused.
+    for (code, kind) in (31u64..).zip([Kind::GuardDecisionImported, Kind::GuardDecisionRefused]) {
+        assert_eq!(kind.code(), code);
+        assert_eq!(Kind::from_code(code), Some(kind));
+    }
+    assert_eq!(Kind::from_code(33), None);
 }
 
 /// karyos#739: an approval record round-trips with its target, command,
