@@ -685,6 +685,12 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         with_receiver(done, receive, || {
             while end.is_none() {
                 let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
+                // The publisher's end message is due when its run ends; a
+                // lost one fails the run instead of hanging it.
+                assert!(
+                    elapsed < (SECONDS + WAIT.as_secs()) * 1_000_000_000,
+                    "no end message from the publisher within {WAIT:?} of the run's end"
+                );
                 rig.now = base + elapsed;
                 let now = rig.now;
                 VIRTUAL_NOW.with(|cell| cell.set(now));
@@ -728,7 +734,10 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         let now_read = rig.agents.receiver.role.watched_in();
         quiet = if now_read == read { quiet + 1 } else { 0 };
         read = now_read;
-        if delivered == appended && quiet >= 10 {
+        // Done once every datagram is delivered, the socket is quiet and
+        // no verifier job is still in flight, so the counters read below
+        // include each forged datagram's verdict.
+        if delivered == appended && quiet >= 10 && rig.agents.receiver.role.enc_in_flight() == 0 {
             break;
         }
         rig.round(true);
