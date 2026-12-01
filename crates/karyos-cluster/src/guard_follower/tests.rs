@@ -791,3 +791,61 @@ fn an_expired_recovery_cutoff_is_refreshed_only_from_a_later_grant() {
     assert!(second > first);
     assert!(rig.driver(G).live());
 }
+
+/// A reopen's reply ends its wait, but the view still predates it: a close
+/// and a reopen queued meanwhile are not delivered until the guard is read
+/// again, so the open word is then closed by the replicated close (§1, a
+/// re-read after every reply; #1315 review).
+#[test]
+fn a_reply_holds_every_effect_until_the_guard_is_read_again() {
+    let mut rig = open_rig();
+    rig.close(G, 50);
+    rig.settle();
+    let closed = rig.driver(G).word;
+    assert!(!rig.driver(G).open());
+    rig.reopen(G);
+    let actions = rig.f.step();
+    let [Action::Send(reopen)] = actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert!(matches!(reopen.command, ManagedCommand::Reopen { .. }));
+    let answer = rig.driver(G).apply(reopen.command);
+    assert_eq!(answer, Answer::Applied);
+    // The reply, with no read after it: the follower's view is the closed
+    // word.
+    rig.f.reply(reopen.id, answer);
+    rig.close(G, 51);
+    rig.reopen(G);
+    assert_eq!(rig.f.step(), vec![]);
+    // Read again: the word is open, and the close applied after the reopen
+    // is owed to it.
+    rig.observe();
+    let actions = rig.f.step();
+    assert_eq!(
+        Rig::sends(&actions),
+        vec![ManagedCommand::Close { word: closed + 1 }]
+    );
+}
+
+/// A guard an install disabled, because the snapshot predates it, is
+/// served again once an effect establishes it in the replicated table
+/// (§6; #1315 review).
+#[test]
+fn a_guard_an_install_disabled_is_served_again_after_its_effect() {
+    let mut rig = Rig::new(&[G, H]);
+    rig.settle();
+    let mut other = Log::new(&[G]);
+    other.apply(GuardEntry::Renew { issued: 0 }, None);
+    rig.f.install(rig.log.index, other.table.clone());
+    rig.settle();
+    assert_eq!(rig.f.reports(), vec![Report::Disabled { guard: H }]);
+    let before = rig.proposed.len();
+    // H closes in the replicated table: its effect establishes it, and its
+    // latched word gets a fresh token's recovery close.
+    rig.close(H, 60);
+    rig.settle();
+    assert!(rig.proposed[before..].iter().any(|e| matches!(
+        e,
+        GuardEntry::Close { guard: H, reason, .. } if *reason == DRIVER_LOSS_REASON
+    )));
+}
