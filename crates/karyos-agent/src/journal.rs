@@ -224,6 +224,15 @@ pub enum Kind {
     ProductRequestImported,
     /// A product's outcome imported the same way.
     ProductOutcomeImported,
+    /// A Cluster's replicated guard close or reopen, imported by its
+    /// operation id (karyos#703; [`crate::guard_import`] states the
+    /// fields): `operator` the requester and `relay` the relaying
+    /// identity, apart.
+    GuardDecisionImported,
+    /// A replicated guard decision the agent refused to import, stale or
+    /// inconsistent, recorded as refused: its
+    /// [`crate::guard_import::ImportRefusal`] code in `code`.
+    GuardDecisionRefused,
 }
 
 impl Kind {
@@ -259,6 +268,8 @@ impl Kind {
             Self::ProductOutcome => 28,
             Self::ProductRequestImported => 29,
             Self::ProductOutcomeImported => 30,
+            Self::GuardDecisionImported => 31,
+            Self::GuardDecisionRefused => 32,
         }
     }
 
@@ -296,6 +307,8 @@ impl Kind {
             Self::ProductOutcome => "product_outcome",
             Self::ProductRequestImported => "product_request_imported",
             Self::ProductOutcomeImported => "product_outcome_imported",
+            Self::GuardDecisionImported => "guard_decision_imported",
+            Self::GuardDecisionRefused => "guard_decision_refused",
         }
     }
 
@@ -331,6 +344,8 @@ impl Kind {
             28 => Self::ProductOutcome,
             29 => Self::ProductRequestImported,
             30 => Self::ProductOutcomeImported,
+            31 => Self::GuardDecisionImported,
+            32 => Self::GuardDecisionRefused,
             _ => return None,
         })
     }
@@ -368,7 +383,11 @@ impl Kind {
     pub(crate) const fn is_cluster(self) -> bool {
         matches!(
             self,
-            Self::ClusterRequest | Self::ClusterOutcome | Self::ClusterRefused
+            Self::ClusterRequest
+                | Self::ClusterOutcome
+                | Self::ClusterRefused
+                | Self::GuardDecisionImported
+                | Self::GuardDecisionRefused
         )
     }
 
@@ -812,7 +831,8 @@ impl Journal {
     /// agent rebuilds its retained outcomes and caller ids from them. With
     /// them, the two-person flow's records and the dispatch records it
     /// follows (karyos#739): [`Kind::ReopenRequest`],
-    /// [`Kind::ClusterOutcome`] and the four approval kinds.
+    /// [`Kind::ClusterOutcome`] and the four approval kinds. And the
+    /// imported replicated guard decisions (karyos#703).
     pub fn take_operations(&mut self) -> Vec<JournalRecord> {
         std::mem::take(&mut self.operations)
     }
@@ -1553,6 +1573,7 @@ fn scan(store: &mut SegmentStore<StdDisk>) -> Result<Scan, JournalError> {
                         | Kind::ClusterRequest
                         | Kind::ClusterOutcome
                         | Kind::ReopenRequest
+                        | Kind::GuardDecisionImported
                 ) || record.kind.is_approval()
                 {
                     found.operations.push(record.clone());
