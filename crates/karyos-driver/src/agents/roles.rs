@@ -3592,7 +3592,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.debug_trace.reserve(160);
         // A sharded receive reorders across shards (ADR-0127), and more
         // NAKs are posted.
-        self.posted_naks.reserve(1 << 16);
+        self.posted_naks.reserve(POSTED_NAKS_CAP);
         self.posted_challenges.reserve(256);
         self.largest_in.reserve(8);
         self.enc.reserve_commit_log();
@@ -4649,7 +4649,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 // due (#312 review).
                 if posted > 0 {
                     #[cfg(test)]
-                    posted_naks.push(nak);
+                    log_nak(posted_naks, nak);
                     tally(counters, |c| &mut c.naks);
                     sent = sent
                         .checked_add(1)
@@ -4674,7 +4674,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 Ok(()) => {
                     report.pending = Some(nak);
                     #[cfg(test)]
-                    posted_naks.push(nak);
+                    log_nak(posted_naks, nak);
                     #[cfg(test)]
                     {
                         *founding_naks += 1;
@@ -12323,3 +12323,18 @@ fn prepared_hook() {
         }
     });
 }
+
+/// Tests: records a posted NAK. Once the log was reserved to its cap
+/// ([`ReceiverRole::reserve_test_logs`]), it stays within it, so a run
+/// counting the duty's allocations counts the production path alone; a
+/// log never reserved grows as before.
+#[cfg(test)]
+fn log_nak(log: &mut Vec<Nak>, nak: Nak) {
+    if log.capacity() < POSTED_NAKS_CAP || log.len() < log.capacity() {
+        log.push(nak);
+    }
+}
+
+/// The cap [`ReceiverRole::reserve_test_logs`] reserves the NAK log to.
+#[cfg(test)]
+const POSTED_NAKS_CAP: usize = 1 << 16;
