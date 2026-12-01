@@ -176,7 +176,13 @@
 
 use thiserror::Error;
 
-/// The protocol version a client announces in `Hello`: 6 since
+/// The protocol version a client announces in `Hello`: 7 since
+/// karyos#683 added the managed guard commands (`ManagedGuard`,
+/// `ManagedAttach`, `ManagedState`, and the `ManagedGuard` and
+/// `NotManaged` refusals; `cnc`). `Hello` needs the exact version, so
+/// clients and the driver are upgraded together: a version 6 client and a
+/// version 7 driver, either way round, never pass `Hello`, and no
+/// command either side does not know is ever sent. Version 6 since
 /// karyos#738 added `GuardCloseAt` and `GuardNotOpenAt` (`cnc`), so that a
 /// client sending a close at an epoch and an alpha.4 driver, which speaks
 /// version 5 and would retire it on the unknown command, never pass
@@ -185,7 +191,7 @@ use thiserror::Error;
 /// (karyos#740's `RateChange` and `RateState`) was never released; alpha.3
 /// published version 3 (karyos#637's `AddNetworkPublicationWithRoles` and
 /// `AddNetworkSubscriptionAs`).
-pub const VERSION: u64 = 6;
+pub const VERSION: u64 = 7;
 /// Most records in one manifest.
 pub const MAX_RECORDS: usize = 16;
 /// The bit of a record's word 6 that says its stream allows offers with
@@ -1529,19 +1535,20 @@ mod tests {
         assert_eq!(RegionKind::from_code(15), None);
     }
 
-    /// The protocol version is 6 (karyos#738: the close at an epoch); 5
+    /// The protocol version is 7 (karyos#683: the managed guard commands);
+    /// 6 was the close at an epoch's (karyos#738); 5
     /// was the parent-aware image attach's (karyos#844, ADR-0100),
     /// published by alpha.4; 4 the rate change command's (karyos#740), never
     /// released; 3 the roles and identity commands' (karyos#637), published
     /// by alpha.3, and 2 the trace journal kinds' (ACS 13677), published by
     /// alpha.2.
     #[test]
-    fn the_version_is_six() {
+    fn the_version_is_seven() {
         let mut out = [0u8; MAX_MESSAGE_LENGTH];
         let length = Message::Hello { version: VERSION }
             .encode(&mut out)
             .unwrap();
-        assert_eq!(words_of(&out[..length]), [HELLO, 6, PROFILE_FLAGS]);
+        assert_eq!(words_of(&out[..length]), [HELLO, 7, PROFILE_FLAGS]);
     }
 
     /// The manifest's words, literally: the stream registration, the

@@ -28,7 +28,7 @@ capture_contract = 1
 [[column]]
 name = "main"
 [column.versions]
-admission = 6
+admission = 7
 frame = 1
 c_abi = "0.1.9"
 archive_control = 1
@@ -52,14 +52,14 @@ surface = "admission"
 from = "main"
 to = "0.1.0-alpha.2"
 outcome = "refuse"
-reason = "IncompatibleVersion: the 0.1.0-alpha.2 driver refuses main's protocol (observed at protocol 3; protocol 4 since karyos#740 and 5 since karyos#844 pending observation; observed: AttachError::IncompatibleVersion { driver: None }; a 0.1.0-alpha.2 driver's refusal states no version, karyos#879)"
+reason = "IncompatibleVersion: the 0.1.0-alpha.2 driver refuses main's protocol (observed at protocol 3; protocol 4 since karyos#740, 5 since karyos#844, 6 since karyos#738 and 7 since karyos#683 pending observation; observed: AttachError::IncompatibleVersion { driver: None }; a 0.1.0-alpha.2 driver's refusal states no version, karyos#879)"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.2"
 to = "main"
 outcome = "refuse"
-reason = "IncompatibleVersion: the main driver refuses protocol 2 and states its own protocol (observed at 3; 4 since karyos#740 and 5 since karyos#844 pending observation) in its refusal (karyos#879), which a 0.1.0-alpha.2 client does not read (observed: AttachError::IncompatibleVersion { driver: None })"
+reason = "IncompatibleVersion: the main driver refuses protocol 2 and states its own protocol (observed at 3; 4 since karyos#740, 5 since karyos#844, 6 since karyos#738 and 7 since karyos#683 pending observation) in its refusal (karyos#879), which a 0.1.0-alpha.2 client does not read (observed: AttachError::IncompatibleVersion { driver: None })"
 
 # Frame: the same frame version, 1, on both sides, which is not enough by
 # itself (R-CORE-36). Observed by scripts/compat-test.sh (its run, head

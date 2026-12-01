@@ -47,6 +47,7 @@ pub mod freshness;
 #[cfg(target_os = "linux")]
 pub mod fs;
 pub mod guard;
+pub mod guard_lease;
 pub mod host_clock;
 pub mod load_words;
 pub mod loan;

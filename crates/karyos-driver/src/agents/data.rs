@@ -622,6 +622,10 @@ pub struct GuardSpec {
     /// The submission frontier its gate publishes for the walker, which
     /// records each lane's outcomes by it.
     pub frontier: Arc<karyos_sys::submission_frontier::SubmissionFrontier>,
+    /// A managed guard's lease cell (karyos#683): its gate then also needs
+    /// the latch clear and the clock before the cutoff, read with the word
+    /// in one sequenced read; `None` for a guard that is not managed.
+    pub lease: Option<Arc<karyos_sys::guard_lease::LeaseCell>>,
 }
 
 impl std::fmt::Debug for GuardSpec {
@@ -1053,6 +1057,7 @@ impl<T: StreamTerms> Outbound<T> {
             )?,
         };
         let mut gate = gate;
+        gate.set_lease(spec.lease);
         if let Some(since) = spec.empty_since {
             gate.empty_bucket_since(since, now);
         }
@@ -1453,7 +1458,9 @@ impl<T: StreamTerms> Outbound<T> {
             guard.set_now(now);
             guard.between_gates();
             for (lane, closed) in closed.iter_mut().enumerate() {
-                *closed = LaneGate::aborting(&*guard, lane);
+                // A managed guard's lease holds repairs back as it holds
+                // first sends (karyos#683).
+                *closed = LaneGate::aborting(&*guard, lane) || guard.lease_holds(lane);
             }
         }
         // An authenticated publication repairs only under its sealer, and

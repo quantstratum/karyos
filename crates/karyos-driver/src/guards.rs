@@ -145,6 +145,22 @@ struct Entry {
     /// The epoch and driver clock time of the guard's latest closes,
     /// oldest first, at most [`CLOSE_HISTORY`].
     closes: VecDeque<(u64, u64)>,
+    /// Its managed state, when it is paired with a replicated guard
+    /// (karyos#683): its word then moves only through the managed commands
+    /// and its latch.
+    managed: Option<crate::managed::ManagedGuard>,
+}
+
+/// What a managed command or latch did to a guard's word, for the driver
+/// to seal its streams on a close (karyos#683).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ManagedAnswer {
+    /// How the command was answered.
+    pub(crate) outcome: karyos_protocol::cnc::ManagedOutcome,
+    /// The guard after it.
+    pub(crate) view: karyos_protocol::cnc::ManagedView,
+    /// Whether the word closed.
+    pub(crate) closed: bool,
 }
 
 /// Closes whose time a guard keeps for the effective-close
@@ -374,6 +390,7 @@ impl Guards {
             id,
             index,
             closes: VecDeque::with_capacity(CLOSE_HISTORY),
+            managed: None,
         });
         self.next = next;
         Ok(GuardHandle {
@@ -428,6 +445,206 @@ impl Guards {
             return Err(DriverError::UnknownGuard);
         }
         self.entry(handle.guard).ok_or(DriverError::UnknownGuard)
+    }
+
+    /// [`Self::check`] for a local transition: a managed guard is refused
+    /// [`DriverError::ManagedGuard`] (karyos#683).
+    fn check_local(&self, handle: GuardHandle) -> Result<&Entry, DriverError> {
+        let entry = self.check(handle)?;
+        if entry.managed.is_some() {
+            return Err(DriverError::ManagedGuard);
+        }
+        Ok(entry)
+    }
+
+    /// Adds a managed guard (karyos#683): created closed at epoch 1 and
+    /// latched, with no cutoff.
+    pub(crate) fn add_managed(&mut self, name: &str) -> Result<GuardHandle, DriverError> {
+        let handle = self.add(name)?;
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)
+        {
+            entry.managed = Some(crate::managed::ManagedGuard::new());
+        }
+        Ok(handle)
+    }
+
+    /// The lease cell of a managed guard, which its senders read; `None`
+    /// for a guard that is not managed.
+    pub(crate) fn lease(
+        &self,
+        handle: GuardHandle,
+    ) -> Option<Arc<karyos_sys::guard_lease::LeaseCell>> {
+        let entry = self.check(handle).ok()?;
+        entry
+            .managed
+            .as_ref()
+            .map(|managed| Arc::clone(managed.cell()))
+    }
+
+    /// Serves a managed command (or a read) on `handle` for `client`,
+    /// under its `id`, at driver clock `time` and host time `now`
+    /// (karyos#683). A transition of the word is audited as a close or a
+    /// reopen, with the command id's sequence as operation and its session
+    /// as parameters; a cell-only change and a refusal are not audited.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::UnknownGuard`] and [`DriverError::NotManaged`].
+    pub(crate) fn managed(
+        &mut self,
+        handle: GuardHandle,
+        (client, id): (u64, karyos_protocol::cnc::ManagedId),
+        request: karyos_protocol::cnc::ManagedRequest,
+        (time, now): (u64, u64),
+    ) -> Result<ManagedAnswer, DriverError> {
+        use karyos_protocol::cnc::{ManagedOutcome, ManagedRequest};
+        let entry = self.check(handle)?;
+        let index = entry.index;
+        if entry.managed.is_none() {
+            return Err(DriverError::NotManaged);
+        }
+        let words = Arc::clone(&self.words);
+        let word = words.words().get(index).ok_or(DriverError::UnknownGuard)?;
+        let before = word.load(karyos_sys::sync::Ordering::Relaxed);
+        let Some(managed) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)
+            .and_then(|entry| entry.managed.as_mut())
+        else {
+            return Err(DriverError::NotManaged);
+        };
+        // The cutoff is checked first, and an expiry found here is the
+        // driver's own latch, audited as its own close, never under the
+        // command that came with it.
+        let expired = managed.expire(word, now).and_then(|latched| latched.closed);
+        let before = if expired.is_some() {
+            let latched = word.load(karyos_sys::sync::Ordering::Relaxed);
+            self.record(
+                time,
+                handle.guard,
+                before,
+                latched,
+                (0, Requester::InProcess, 0),
+                AuditOutcome::Closed,
+            );
+            self.note_close(handle, latched >> 1, time);
+            latched
+        } else {
+            before
+        };
+        let Some(managed) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)
+            .and_then(|entry| entry.managed.as_mut())
+        else {
+            return Err(DriverError::NotManaged);
+        };
+        let outcome = match request {
+            ManagedRequest::Command(command) => match managed.apply(word, command, now) {
+                Ok(_) => ManagedOutcome::Applied,
+                Err(crate::managed::Refusal::Stale) => ManagedOutcome::Stale,
+                Err(crate::managed::Refusal::Condition) => ManagedOutcome::Condition,
+                Err(crate::managed::Refusal::Word) => ManagedOutcome::Word,
+            },
+            // A read checks the cutoff first, as every command does.
+            _ => {
+                let _ = managed.expire(word, now);
+                ManagedOutcome::Read
+            }
+        };
+        let view = managed.view(word, now);
+        let after = word.load(karyos_sys::sync::Ordering::Relaxed);
+        let asked = (id.sequence, Requester::Client(client), id.session);
+        let closed = guard::decode(before).is_ok_and(|state| state.open)
+            && guard::decode(after).is_ok_and(|state| !state.open);
+        if before != after {
+            let audited = if closed {
+                AuditOutcome::Closed
+            } else {
+                AuditOutcome::Reopened
+            };
+            self.record(time, handle.guard, before, after, asked, audited);
+        }
+        if closed {
+            self.note_close(handle, after >> 1, time);
+        }
+        Ok(ManagedAnswer {
+            outcome,
+            view,
+            closed: closed || expired.is_some(),
+        })
+    }
+
+    /// Latches every managed guard whose cutoff is reached at host time
+    /// `now`, or every one when `all` (an agent's attach or a clock fault),
+    /// at driver clock `time` (karyos#683, design §§3, 6). Returns the
+    /// guards whose word closed, for the driver to seal their streams. A
+    /// latch is audited as a close by the driver itself (operation 0) when
+    /// it closes the word.
+    pub(crate) fn latch_managed(&mut self, all: bool, (time, now): (u64, u64)) -> Vec<GuardHandle> {
+        let words = Arc::clone(&self.words);
+        let mut closed = Vec::new();
+        let mut records = Vec::new();
+        for entry in &mut self.entries {
+            let Some(managed) = entry.managed.as_mut() else {
+                continue;
+            };
+            let Some(word) = words.words().get(entry.index) else {
+                continue;
+            };
+            let before = word.load(karyos_sys::sync::Ordering::Relaxed);
+            let latched = if all {
+                Some(managed.latch(word, now))
+            } else {
+                managed.expire(word, now)
+            };
+            if let Some(epoch) = latched.and_then(|latched| latched.closed) {
+                let after = word.load(karyos_sys::sync::Ordering::Relaxed);
+                records.push((entry.id, before, after, epoch));
+            }
+        }
+        for (id, before, after, epoch) in records {
+            let handle = GuardHandle {
+                driver: self.driver,
+                guard: id,
+            };
+            self.record(
+                time,
+                id,
+                before,
+                after,
+                (0, Requester::InProcess, 0),
+                AuditOutcome::Closed,
+            );
+            self.note_close(handle, epoch, time);
+            closed.push(handle);
+        }
+        closed
+    }
+
+    /// Whether any guard is managed.
+    pub(crate) fn any_managed(&self) -> bool {
+        self.entries.iter().any(|entry| entry.managed.is_some())
+    }
+
+    /// Keeps a close's epoch and time for the acknowledgement's overdue
+    /// check.
+    fn note_close(&mut self, handle: GuardHandle, epoch: u64, time: u64) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == handle.guard)
+        {
+            if entry.closes.len() >= CLOSE_HISTORY {
+                let _ = entry.closes.pop_front();
+            }
+            entry.closes.push_back((epoch, time));
+        }
     }
 
     /// Records a rate policy change of a stream guarded by `handle`
@@ -523,7 +740,7 @@ impl Guards {
         time: u64,
     ) -> Result<Closed, DriverError> {
         let (operation, requester, parameters) = asked;
-        let checked = self.check(handle).map(|entry| {
+        let checked = self.check_local(handle).map(|entry| {
             let before = self.raw(entry);
             let result = self
                 .cell(entry)
@@ -582,7 +799,7 @@ impl Guards {
         parameters: u64,
         time: u64,
     ) -> Result<u64, DriverError> {
-        let checked = self.check(handle).map(|entry| {
+        let checked = self.check_local(handle).map(|entry| {
             let before = self.raw(entry);
             let result = self
                 .cell(entry)
@@ -810,6 +1027,8 @@ pub(crate) fn refused(error: &DriverError) -> AuditOutcome {
 pub(crate) fn error_code(error: &DriverError) -> ErrorCode {
     match error {
         DriverError::Guard(GuardError::NotClosedAt { .. }) => ErrorCode::GuardNotClosedAt,
+        DriverError::ManagedGuard => ErrorCode::ManagedGuard,
+        DriverError::NotManaged => ErrorCode::NotManaged,
         DriverError::Guard(GuardError::Exhausted) => ErrorCode::GuardExhausted,
         DriverError::Guard(GuardError::NotOpenAt { .. }) => ErrorCode::GuardNotOpenAt,
         DriverError::RateChange(RateChangeError::VersionMismatch { .. }) => {

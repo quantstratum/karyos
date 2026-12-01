@@ -455,6 +455,7 @@ fn a_reincarnations_spec_builds_an_empty_gate() {
         rig.path
             .guard(
                 super::super::data::GuardSpec {
+                    lease: None,
                     word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                     cell: Arc::new(AppliedEpoch::new()),
                     epoch: 2,
@@ -501,6 +502,7 @@ fn a_specs_reserve_becomes_its_gates_control_bucket() {
         rig.path
             .guard(
                 super::super::data::GuardSpec {
+                    lease: None,
                     word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                     cell: Arc::new(AppliedEpoch::new()),
                     epoch: 2,
@@ -543,6 +545,7 @@ fn a_guard_close_stops_every_submission() {
     rig.path
         .guard(
             super::super::data::GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -665,6 +668,7 @@ fn guarded(
     rig.path
         .guard(
             super::super::data::GuardSpec {
+                lease: None,
                 word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
                 cell: Arc::clone(&cell),
                 epoch: 2,
@@ -767,6 +771,7 @@ fn guard_spec(
     let cell = Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new());
     (
         super::super::data::GuardSpec {
+            lease: None,
             word: Arc::clone(word) as Arc<dyn karyos_client::SharedWords>,
             cell: Arc::clone(&cell),
             epoch: 2,
@@ -994,4 +999,55 @@ fn an_authenticated_repair_is_sealed_within_the_mtu() {
     // The repairs repeat frames already sent, under sequences of their
     // own: the window never refuses them as replays.
     assert!(seqs.windows(2).all(|pair| pair[1] > pair[0]), "{seqs:?}");
+}
+
+/// karyos#683 review (design §4, "the first send and every retry"): a
+/// managed guard's lease holds repairs back as it holds first sends. Before
+/// the cutoff a NAK is repaired; at the cutoff, the word still open and
+/// unlatched, nothing is repaired; once latched, nothing either.
+#[test]
+fn a_managed_guards_lease_holds_repairs_at_the_cutoff_and_when_latched() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+    let mut rig = Rig::new(&RepairConfig::default());
+    let word = open_guard();
+    let lease = Arc::new(LeaseCell::new());
+    lease.write(&word.words()[0], |_, state| {
+        (
+            LeaseState {
+                cutoff: Some(100),
+                latched: false,
+                ..state
+            },
+            (),
+        )
+    });
+    let (mut spec, _cell) = guard_spec(&word, None);
+    spec.lease = Some(Arc::clone(&lease));
+    rig.path.guard(spec, 0).unwrap();
+    rig.publish(2);
+    let sent = rig.datagrams().len();
+    // Before the cutoff, repaired.
+    assert_eq!(rig.nak(0, 1056, 10), NakOutcome::Queued);
+    rig.scripted(1);
+    assert_eq!(rig.repair(&mut RepairBudget::default(), 50), 1);
+    assert_eq!(rig.datagrams().len(), sent + 1);
+    // At the cutoff, the word still open: the second datagram's repair is
+    // held back.
+    assert_eq!(rig.nak(1056, 1056, 100), NakOutcome::Queued);
+    assert_eq!(rig.repair(&mut RepairBudget::default(), 100), 0);
+    assert_eq!(rig.datagrams().len(), sent + 1, "no repair at the cutoff");
+    // Latched under a later cutoff: held back too.
+    lease.write(&word.words()[0], |_, state| {
+        (
+            LeaseState {
+                cutoff: Some(1_000),
+                latched: true,
+                generation: state.generation + 1,
+            },
+            (),
+        )
+    });
+    assert_eq!(rig.repair(&mut RepairBudget::default(), 200), 0);
+    assert_eq!(rig.datagrams().len(), sent + 1, "no repair while latched");
+    rig.finish();
 }
