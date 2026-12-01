@@ -84,6 +84,8 @@ pub mod json;
 )]
 mod model;
 pub mod registry;
+#[cfg(feature = "replicated-guards")]
+pub mod replicated_guards;
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "the attach that uses it is Linux only")

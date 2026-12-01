@@ -1,0 +1,444 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::panic,
+    reason = "tests, as ADR-0007 allows"
+)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use super::*;
+use crate::embedded::EmbeddedDriver;
+use crate::managed::Durable;
+
+/// An in-memory state directory, shared between handles, as a restart
+/// finds it.
+#[derive(Debug, Clone, Default)]
+struct Mem {
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    fail_writes: Arc<Mutex<bool>>,
+}
+
+impl Files for Mem {
+    fn names(&self) -> Result<Vec<String>, FileError> {
+        Ok(self.files.lock().unwrap().keys().cloned().collect())
+    }
+
+    fn read(&self, name: &str, buf: &mut [u8]) -> Result<usize, FileError> {
+        let files = self.files.lock().unwrap();
+        let bytes = files.get(name).ok_or(FileError::NotFound)?;
+        if bytes.len() >= buf.len() {
+            return Err(FileError::Refused);
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn write_atomic(&self, name: &str, bytes: &[u8]) -> Result<(), FileError> {
+        if *self.fail_writes.lock().unwrap() {
+            return Err(FileError::Refused);
+        }
+        self.files
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn lock(&self) -> Result<(), FileError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_state_reads_back_as_stored_and_a_missing_one_is_none() {
+    let mem = Mem::default();
+    let mut store = ManagedFiles::new(mem.clone());
+    assert_eq!(store.load("g").unwrap(), None);
+    let durable = Durable {
+        disabled: true,
+        breaches: vec![(7, 100), (u128::MAX, 0)],
+        pending: vec![(3, 5, 9)],
+    };
+    store.store("g", &durable).unwrap();
+    assert_eq!(ManagedFiles::new(mem).load("g").unwrap(), Some(durable));
+}
+
+#[test]
+fn a_malformed_or_oversized_state_is_unreadable_never_empty() {
+    let mem = Mem::default();
+    let store = ManagedFiles::new(mem.clone());
+    let name = file_name("g").unwrap();
+    for text in [
+        "",
+        "karyos-managed-guard-v0\ndisabled=0\n",
+        "karyos-managed-guard-v1\ndisabled=2\n",
+        "karyos-managed-guard-v1\ndisabled=0",
+        "karyos-managed-guard-v1\ndisabled=0\nbreach=1:2\n",
+        "karyos-managed-guard-v1\ndisabled=0\npending=1:2\n",
+        "karyos-managed-guard-v1\ndisabled=0\n\nextra",
+        "karyos-managed-guard-v1\ndisabled=0\nother=1\n",
+    ] {
+        mem.files
+            .lock()
+            .unwrap()
+            .insert(name.clone(), text.as_bytes().to_vec());
+        assert_eq!(store.load("g"), Err(MarkError::Unreadable), "{text:?}");
+    }
+    mem.files
+        .lock()
+        .unwrap()
+        .insert(name, vec![b'x'; MAX_BYTES]);
+    assert_eq!(store.load("g"), Err(MarkError::Unreadable));
+    assert_eq!(
+        store.load(&"n".repeat(MAX_NAME + 1)),
+        Err(MarkError::Unreadable)
+    );
+}
+
+static HOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn host() -> u64 {
+    HOST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn new_driver() -> EmbeddedDriver {
+    let mut driver = EmbeddedDriver::new().unwrap();
+    driver.set_host_clock(host);
+    driver
+}
+
+/// karyos#683 (design §§4, 7): a restarted driver restores each managed
+/// guard's disabled flag, places a breach read on another boot at its
+/// start time, and reports the senders pending on an earlier run's close
+/// unresolved; the state survives because it is stored as it changes.
+#[test]
+fn a_restarted_driver_keeps_the_disabled_flag_the_breaches_and_the_pending_senders() {
+    HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mem = Mem::default();
+    ManagedFiles::new(mem.clone())
+        .store(
+            "g",
+            &Durable {
+                disabled: true,
+                breaches: vec![(0xfeed, 10)],
+                pending: vec![(4, 3, 77)],
+            },
+        )
+        .unwrap();
+    let mut driver = new_driver();
+    driver.boot = 0xbeef;
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let guard = driver.add_managed_guard("g").unwrap();
+    let report = driver.managed_loss_report(guard).unwrap();
+    assert!(report.disabled);
+    assert_eq!(
+        report.retained,
+        [1_000],
+        "another boot's t1 is placed at now"
+    );
+    assert_eq!(report.pending.len(), 1);
+    assert!(report.pending[0].pending.restored);
+    assert_eq!(
+        (
+            report.pending[0].pending.sender,
+            report.pending[0].pending.epoch
+        ),
+        (4, 3)
+    );
+    // Stored again under this boot: a second restart on it keeps the t1.
+    let stored = ManagedFiles::new(mem).load("g").unwrap().unwrap();
+    assert_eq!(stored.breaches, [(0xbeef, 1_000)]);
+    assert!(stored.disabled);
+}
+
+/// karyos#683 (design §4): a state it cannot read disables every managed
+/// guard, as does a store that fails; neither is taken as empty.
+#[test]
+fn an_unreadable_or_unwritable_state_disables_every_managed_guard() {
+    HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mem = Mem::default();
+    mem.files
+        .lock()
+        .unwrap()
+        .insert(file_name("bad").unwrap(), b"not a state".to_vec());
+    let mut driver = new_driver();
+    let other = driver.add_managed_guard("other").unwrap();
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    assert!(!driver.managed_loss_report(other).unwrap().disabled);
+    let bad = driver.add_managed_guard("bad").unwrap();
+    for guard in [other, bad] {
+        assert!(driver.managed_loss_report(guard).unwrap().disabled);
+    }
+
+    let mem = Mem::default();
+    *mem.fail_writes.lock().unwrap() = true;
+    let mut driver = new_driver();
+    let guard = driver.add_managed_guard("g").unwrap();
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem)));
+    assert!(!driver.managed_loss_report(guard).unwrap().disabled);
+    // A breach within every bound: only its store fails.
+    driver
+        .guards
+        .lease(guard)
+        .unwrap()
+        .report_breach(karyos_sys::guard_lease::Breach {
+            t0: 990,
+            t1: 995,
+            cutoff: 2_000,
+        });
+    let _ = driver.do_work().unwrap();
+    assert!(driver.managed_loss_report(guard).unwrap().disabled);
+}
+
+static OVERRUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn overrun_host() -> u64 {
+    OVERRUN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// karyos#683 (design §§3, 7): a duty pass later than `θ` after the
+/// previous one is a `cutoff_overrun`, counted with by how much; a latch
+/// that closes the word keeps its registered sender pending until the
+/// sender applies the close with nothing in flight; the loss report
+/// carries the latch, the pending interval and the overruns.
+#[test]
+fn the_duty_counts_overruns_and_resolves_an_outstanding_close() {
+    use karyos_sys::applied_epoch::Applied;
+    use karyos_sys::frame::Lane;
+    let set = |at: u64| OVERRUN.store(at, std::sync::atomic::Ordering::Relaxed);
+    set(1_000);
+    let mut driver = new_driver();
+    driver.set_host_clock(overrun_host);
+    driver.config.guard_cutoff_slack = 100;
+    let guard = driver.add_managed_guard("g").unwrap();
+    let (_, cell) = driver.register_guard_sender(guard).unwrap();
+    let _ = driver.do_work().unwrap();
+    set(1_050);
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.managed_overruns().count, 0);
+    set(1_400);
+    let _ = driver.do_work().unwrap();
+    let overruns = driver.managed_overruns();
+    assert_eq!((overruns.count, overruns.last, overruns.max), (1, 250, 250));
+
+    // Open it, then an attach latches it: the close is outstanding.
+    let open = |driver: &mut EmbeddedDriver| {
+        use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedRequest};
+        let id = |sequence| ManagedId {
+            session: 1,
+            sequence,
+        };
+        let view = driver
+            .managed_guard(guard, id(1), ManagedRequest::Read)
+            .unwrap()
+            .1;
+        for (sequence, command) in [
+            ManagedCommand::RecoveryCutoff {
+                generation: view.generation,
+                token: 1 << 63 | 1,
+                until: u64::MAX >> 1,
+                grant: 1,
+            },
+            ManagedCommand::RecoveryReopen {
+                word: view.word,
+                generation: view.generation,
+                token: 1 << 63 | 1,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = driver
+                .managed_guard(
+                    guard,
+                    id(2 + sequence as u64),
+                    ManagedRequest::Command(command),
+                )
+                .unwrap();
+        }
+    };
+    open(&mut driver);
+    assert!(driver.guard_state(guard).unwrap().open);
+    driver.attach_managed();
+    let closed = driver.guard_state(guard).unwrap().epoch;
+    let report = driver.managed_loss_report(guard).unwrap();
+    assert!(report.latched);
+    assert_eq!(report.latched_at, Some(1_400));
+    assert_eq!(report.pending.len(), 1);
+    assert_eq!(report.pending[0].pending.epoch, closed);
+    assert_eq!(report.overruns, overruns);
+    assert_eq!(
+        report.resolution.map(|resolution| resolution.token),
+        Some(1 << 63 | 1)
+    );
+    // Applied with work in flight: still pending.
+    cell.publish(Applied {
+        epoch: closed,
+        positions: [0; Lane::COUNT as usize],
+        in_flight: 1,
+    });
+    set(1_410);
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.managed_loss_report(guard).unwrap().pending.len(), 1);
+    // Applied, nothing in flight: resolved.
+    cell.publish(Applied {
+        epoch: closed,
+        positions: [0; Lane::COUNT as usize],
+        in_flight: 0,
+    });
+    set(1_420);
+    let _ = driver.do_work().unwrap();
+    assert!(
+        driver
+            .managed_loss_report(guard)
+            .unwrap()
+            .pending
+            .is_empty()
+    );
+}
+
+static REVIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn review_host() -> u64 {
+    REVIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Opens `guard` through a recovery under `token`, a cutoff far ahead.
+fn open_managed(driver: &mut EmbeddedDriver, guard: crate::guards::GuardHandle, token: u64) {
+    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
+    let id = |sequence| ManagedId {
+        session: 9,
+        sequence,
+    };
+    let view = driver
+        .managed_guard(guard, id(token), ManagedRequest::Read)
+        .unwrap()
+        .1;
+    for command in [
+        ManagedCommand::RecoveryCutoff {
+            generation: view.generation,
+            token,
+            until: u64::MAX >> 1,
+            grant: token,
+        },
+        ManagedCommand::RecoveryReopen {
+            word: view.word,
+            generation: view.generation,
+            token,
+        },
+    ] {
+        let (outcome, _) = driver
+            .managed_guard(guard, id(token), ManagedRequest::Command(command))
+            .unwrap();
+        assert_eq!(outcome, ManagedOutcome::Applied);
+    }
+    assert!(driver.guard_state(guard).unwrap().open);
+}
+
+/// A driver on the review clock with a store over `mem`, and one managed
+/// guard `g`, open.
+fn open_driver(mem: &Mem) -> (EmbeddedDriver, crate::guards::GuardHandle) {
+    REVIEW.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mut driver = new_driver();
+    driver.set_host_clock(review_host);
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let guard = driver.add_managed_guard("g").unwrap();
+    open_managed(&mut driver, guard, 1 << 63 | 1);
+    (driver, guard)
+}
+
+/// Closes `guard` over the control path, as a remote agent's `Close`.
+fn remote_close(driver: &mut EmbeddedDriver, guard: crate::guards::GuardHandle) -> u64 {
+    use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedRequest, RequestId};
+    let word = driver.guard_state(guard).unwrap().epoch;
+    let _ = driver.managed_command(
+        1,
+        RequestId {
+            client: 1,
+            sequence: 1,
+        },
+        guard.id(),
+        ManagedId {
+            session: 9,
+            sequence: 50,
+        },
+        ManagedRequest::Command(ManagedCommand::Close { word }),
+    );
+    driver.guard_state(guard).unwrap().epoch
+}
+
+/// The pending senders stored for `g`, by sender and epoch.
+fn stored_pending(mem: &Mem) -> Vec<(u64, u64)> {
+    ManagedFiles::new(mem.clone())
+        .load("g")
+        .unwrap()
+        .unwrap()
+        .pending
+        .iter()
+        .map(|(sender, epoch, _)| (*sender, *epoch))
+        .collect()
+}
+
+/// #1322 review, point 4: a close over the control path is durable
+/// before its answer, not only at the next duty pass.
+#[test]
+fn a_remote_close_is_durable_before_its_answer() {
+    let mem = Mem::default();
+    let (mut driver, guard) = open_driver(&mem);
+    let (sender, _cell) = driver.register_guard_sender(guard).unwrap();
+    let closed = remote_close(&mut driver, guard);
+    assert_eq!(stored_pending(&mem), [(sender.get(), closed)]);
+}
+
+/// #1322 review, point 6: a sender that applied the close with nothing in
+/// flight and then deregisters is resolved, not left pending.
+#[test]
+fn a_sender_that_applied_the_close_and_deregisters_is_resolved() {
+    use karyos_sys::applied_epoch::Applied;
+    use karyos_sys::frame::Lane;
+    let mem = Mem::default();
+    let (mut driver, guard) = open_driver(&mem);
+    let (sender, cell) = driver.register_guard_sender(guard).unwrap();
+    let closed = remote_close(&mut driver, guard);
+    cell.publish(Applied {
+        epoch: closed,
+        positions: [0; Lane::COUNT as usize],
+        in_flight: 0,
+    });
+    driver.deregister_guard_sender(sender).unwrap();
+    assert!(
+        driver
+            .managed_loss_report(guard)
+            .unwrap()
+            .pending
+            .is_empty()
+    );
+    assert!(stored_pending(&mem).is_empty());
+}
+
+/// #1322 review, point 1: a store that fails latches every managed guard
+/// as well as disabling it, so no open word keeps exposing: here the only
+/// trigger is a close of another guard whose outstanding close cannot be
+/// stored.
+#[test]
+fn a_failed_store_latches_every_managed_guard() {
+    let mem = Mem::default();
+    let (mut driver, guard) = open_driver(&mem);
+    let other = driver.add_managed_guard("other").unwrap();
+    open_managed(&mut driver, other, 1 << 63 | 2);
+    let _ = driver.register_guard_sender(guard).unwrap();
+    *mem.fail_writes.lock().unwrap() = true;
+    let _ = remote_close(&mut driver, guard);
+    let report = driver.managed_loss_report(other).unwrap();
+    assert!(report.disabled && report.latched);
+    assert!(!driver.guard_state(other).unwrap().open);
+}
+
+/// #1322 review, point 2: the disable holds for a managed guard added
+/// after it.
+#[test]
+fn a_disable_holds_for_a_managed_guard_added_later() {
+    let mem = Mem::default();
+    let (mut driver, _guard) = open_driver(&mem);
+    driver.guards.disable_managed();
+    let later = driver.add_managed_guard("later").unwrap();
+    assert!(driver.managed_loss_report(later).unwrap().disabled);
+}

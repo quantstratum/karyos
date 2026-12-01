@@ -849,3 +849,37 @@ fn a_guard_an_install_disabled_is_served_again_after_its_effect() {
         GuardEntry::Close { guard: H, reason, .. } if *reason == DRIVER_LOSS_REASON
     )));
 }
+
+/// A reply that names a previous session's command, with the same
+/// sequence number as the reopen in flight, leaves the barrier in place:
+/// a close applied meanwhile is not delivered ahead of that reopen, and
+/// once the reopen's own reply arrives and the guard is read again the
+/// close is sent (the I9 race; design §1; #1315 review).
+#[test]
+fn a_previous_sessions_reply_leaves_the_barrier_in_place() {
+    let mut rig = open_rig();
+    rig.close(G, 50);
+    rig.settle();
+    let closed = rig.driver(G).word;
+    rig.reopen(G);
+    let actions = rig.f.step();
+    let [Action::Send(reopen)] = actions[..] else {
+        panic!("{actions:?}");
+    };
+    assert!(matches!(reopen.command, ManagedCommand::Reopen { .. }));
+    // The previous session's reply, same sequence: it ends nothing.
+    let old = CommandId::new(reopen.id.session - 1, reopen.id.seq);
+    rig.f.reply(old, Answer::Applied);
+    rig.observe();
+    rig.close(G, 51);
+    assert_eq!(rig.f.step(), vec![], "the barrier holds the close");
+    // The reopen applies and its own reply arrives: the close follows it.
+    let answer = rig.driver(G).apply(reopen.command);
+    rig.f.reply(reopen.id, answer);
+    rig.observe();
+    let actions = rig.f.step();
+    assert_eq!(
+        Rig::sends(&actions),
+        vec![ManagedCommand::Close { word: closed + 1 }]
+    );
+}
