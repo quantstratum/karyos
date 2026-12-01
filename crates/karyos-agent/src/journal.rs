@@ -235,7 +235,7 @@ pub enum Kind {
     GuardDecisionRefused,
     /// A driver's effective-close acknowledgement of an imported
     /// replicated close, or what it still waits on (karyos#719; SPEC §13's
-    /// Audited operations row; [`crate::guard_import::CloseAck`] states the
+    /// Audited operations row; [`crate::guard_import::DriverCloseAck`] states the
     /// fields): a separate entry per driver, after the close's own.
     GuardCloseAcknowledged,
 }
