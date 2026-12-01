@@ -85,7 +85,7 @@ fn driver(dir: &Path) -> IpcDriver {
 
 /// A port for an agent that pays the driver's `σ`.
 fn connect(driver: &mut IpcDriver, dir: &Path) -> DriverPort {
-    DriverPort::new(client(driver, dir), HANDOFF)
+    DriverPort::new(client(driver, dir), HANDOFF, SLACK)
 }
 
 /// Attaches a client on another thread while serving `driver` here.
@@ -447,7 +447,7 @@ fn an_agent_with_another_handoff_bound_sends_no_command() {
     let mut driver = driver(&dir);
     let handle = driver.add_managed_guard("replicated").unwrap();
     // An agent that pays twice the driver's σ.
-    let mut port = DriverPort::new(client(&mut driver, &dir), 2 * HANDOFF);
+    let mut port = DriverPort::new(client(&mut driver, &dir), 2 * HANDOFF, SLACK);
     port.attach().unwrap();
     let start = Instant::now();
     while port.attach_state() == AttachState::Pending {
@@ -461,6 +461,43 @@ fn an_agent_with_another_handoff_bound_sends_no_command() {
     assert_eq!(
         port.attach_state(),
         AttachState::HandoffMismatch { driver: HANDOFF }
+    );
+    let refused = port.send(
+        handle.id(),
+        CommandId::new(5, 1),
+        Some(ManagedCommand::Invalidate { generation: 1 }),
+    );
+    assert!(
+        matches!(refused, Err(PortError::NotAttached)),
+        "{refused:?}"
+    );
+    assert!(view(&mut driver, handle).latched);
+}
+
+/// An agent whose `θ` is below the driver's sends no command: its cutoff
+/// margin would not pay for the driver's latch delay (design §2, the agent
+/// reads the driver's `θ` at attach, karyos#683 stage 2c).
+#[test]
+fn an_agent_with_a_smaller_cutoff_slack_sends_no_command() {
+    let _serial = serial();
+    let dir = dir("theta");
+    let mut driver = driver(&dir);
+    let handle = driver.add_managed_guard("replicated").unwrap();
+    let theta = DriverConfig::default().guard_cutoff_slack;
+    let mut port = DriverPort::new(client(&mut driver, &dir), HANDOFF, theta - 1);
+    port.attach().unwrap();
+    let start = Instant::now();
+    while port.attach_state() == AttachState::Pending {
+        let _ = driver.do_work().unwrap();
+        let _ = port.poll();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "attach unanswered"
+        );
+    }
+    assert_eq!(
+        port.attach_state(),
+        AttachState::SlackMismatch { driver: theta }
     );
     let refused = port.send(
         handle.id(),

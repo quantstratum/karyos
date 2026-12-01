@@ -165,6 +165,27 @@ impl GuardSenders {
     }
 }
 
+impl GuardSenders {
+    /// The ids of `guard`'s senders registered before its close at `epoch`.
+    pub(crate) fn registered_before(&self, guard: GuardHandle, epoch: u64) -> Vec<u64> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.guard == guard && entry.registered < epoch)
+            .map(|entry| entry.id.id)
+            .collect()
+    }
+
+    /// Whether `sender` applied the close at `epoch` with nothing in
+    /// flight; false for a sender no longer registered.
+    pub(crate) fn effective(&self, sender: u64, epoch: u64) -> bool {
+        self.entries
+            .iter()
+            .find(|entry| entry.id.id == sender)
+            .and_then(|entry| read(&entry.cell))
+            .is_some_and(|applied| applied.epoch >= epoch && applied.in_flight == 0)
+    }
+}
+
 /// A close's senders by acknowledgement state (M4b): the gauges tools read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct AckCounts {
@@ -226,7 +247,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     }
 
     /// Deregisters a sender gate whose gate retired or whose sender session
-    /// ended: later acknowledgements no longer list it.
+    /// ended: later acknowledgements no longer list it. A managed guard's
+    /// outstanding close keeps it pending, marked deregistered (karyos#683,
+    /// design §7).
     ///
     /// # Errors
     ///
@@ -238,7 +261,19 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .iter()
             .position(|entry| entry.id == sender)
             .ok_or(DriverError::UnknownGuardSender { sender: sender.id })?;
-        let _ = entries.remove(index);
+        let entry = entries.remove(index);
+        if let Some(managed) = self.guards.managed_of(entry.guard) {
+            // Its last acknowledgement resolves what it applied; only what
+            // it had not stays pending, marked deregistered.
+            let last = read(&entry.cell);
+            let sender = entry.id.id;
+            managed.resolve_outstanding(|pending, epoch| {
+                pending == sender
+                    && last.is_some_and(|applied| applied.epoch >= epoch && applied.in_flight == 0)
+            });
+            managed.deregistered(sender);
+        }
+        self.store_managed();
         Ok(())
     }
 

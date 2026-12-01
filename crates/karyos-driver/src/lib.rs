@@ -35,6 +35,7 @@ mod guard_streams;
 pub mod guards;
 mod ledger;
 pub mod managed;
+pub mod managed_store;
 pub mod membership;
 pub mod net;
 mod network_journals;

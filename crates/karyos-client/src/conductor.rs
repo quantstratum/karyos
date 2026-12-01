@@ -224,10 +224,13 @@ pub enum Outcome<T: TermBytes = HeapTerms> {
         view: karyos_protocol::cnc::ManagedView,
     },
     /// The driver's managed guard configuration after an attach
-    /// (karyos#683): its handoff bound `σ`, host nanoseconds.
+    /// (karyos#683): its handoff bound `σ` and cutoff slack `θ`, host
+    /// nanoseconds.
     ManagedConfig {
         /// `σ`.
         handoff_bound: u64,
+        /// `θ` (`guard_cutoff_slack`).
+        cutoff_slack: u64,
     },
     /// A guarded stream's rate policy version after a rate change
     /// (R-CORE-21, karyos#740): the new version, or the current one when
@@ -1582,7 +1585,8 @@ impl<T: TermBytes> ClientConductor<T> {
     /// every open one, and raises each generation, so a command a previous
     /// agent left in flight is refused. Returns the request sequence. It
     /// completes as [`Outcome::ManagedConfig`] with the driver's handoff
-    /// bound `σ`, which the agent's cutoff margin must use, or is refused
+    /// bound `σ` and cutoff slack `θ`, which the agent's cutoff margin must
+    /// pay for, or is refused
     /// with `NotAuthorized`.
     ///
     /// # Errors
@@ -2205,9 +2209,17 @@ impl<T: TermBytes> ClientConductor<T> {
             (Kind::Managed, Response::ManagedState { outcome, view, .. }) => {
                 Outcome::ManagedState { outcome, view }
             }
-            (Kind::ManagedAttach, Response::ManagedConfig { handoff_bound, .. }) => {
-                Outcome::ManagedConfig { handoff_bound }
-            }
+            (
+                Kind::ManagedAttach,
+                Response::ManagedConfig {
+                    handoff_bound,
+                    cutoff_slack,
+                    ..
+                },
+            ) => Outcome::ManagedConfig {
+                handoff_bound,
+                cutoff_slack,
+            },
             (
                 Kind::RateChange,
                 Response::RateState {

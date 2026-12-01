@@ -155,6 +155,13 @@ mod linux {
             /// The driver's `σ`.
             driver: u64,
         },
+        /// The driver's `θ` is above the agent's: the agent's cutoff margin
+        /// would not pay for the driver's latch delay, so no command is
+        /// sent and every managed guard stays latched (design §2).
+        SlackMismatch {
+            /// The driver's `θ`.
+            driver: u64,
+        },
         /// The driver refused it, or its answer was lost: attach again.
         Failed,
     }
@@ -166,6 +173,7 @@ mod linux {
     pub struct DriverPort {
         client: RemoteClient,
         handoff: u64,
+        slack: u64,
         attach: Option<u64>,
         state: AttachState,
         /// The guard each request in flight names.
@@ -174,13 +182,15 @@ mod linux {
 
     impl DriverPort {
         /// A port over `client`, attached to the driver as a client, for an
-        /// agent whose cutoffs pay the handoff bound `handoff` (`σ`, host
-        /// nanoseconds, the follower's).
+        /// agent whose cutoffs pay the handoff bound `handoff` (`σ`) and the
+        /// cutoff slack `slack` (`θ`), host nanoseconds, the follower's. It
+        /// attaches only to a driver with the same `σ` and a `θ` no larger.
         #[must_use]
-        pub const fn new(client: RemoteClient, handoff: u64) -> Self {
+        pub const fn new(client: RemoteClient, handoff: u64, slack: u64) -> Self {
             Self {
                 client,
                 handoff,
+                slack,
                 attach: None,
                 state: AttachState::Detached,
                 guards: BTreeMap::new(),
@@ -211,7 +221,8 @@ mod linux {
         }
 
         /// A command is sent only once attached with the driver's `σ`
-        /// equal to the agent's; before that, or after a mismatch, it is
+        /// equal to the agent's and its `θ` no larger; before that, or after
+        /// a mismatch, it is
         /// not sent ([`PortError::NotAttached`]) and the loop times it out. A read is
         /// always sent.
         fn send(
@@ -238,7 +249,10 @@ mod linux {
             self.client.poll(POLL_LIMIT, |completion| {
                 if Some(completion.sequence) == attach {
                     attached = Some(match completion.outcome {
-                        Completed::ManagedConfig { handoff_bound } => Some(handoff_bound),
+                        Completed::ManagedConfig {
+                            handoff_bound,
+                            cutoff_slack,
+                        } => Some((handoff_bound, cutoff_slack)),
                         _ => None,
                     });
                     return;
@@ -264,8 +278,13 @@ mod linux {
             if let Some(answer) = attached {
                 self.attach = None;
                 self.state = match answer {
-                    Some(driver) if driver == self.handoff => AttachState::Attached,
-                    Some(driver) => AttachState::HandoffMismatch { driver },
+                    Some((driver, _)) if driver != self.handoff => {
+                        AttachState::HandoffMismatch { driver }
+                    }
+                    Some((_, driver)) if driver > self.slack => {
+                        AttachState::SlackMismatch { driver }
+                    }
+                    Some(_) => AttachState::Attached,
                     None => AttachState::Failed,
                 };
             }

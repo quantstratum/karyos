@@ -1581,6 +1581,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 Response::ManagedConfig {
                     request,
                     handoff_bound: self.config.managed_handoff_bound,
+                    cutoff_slack: self.config.guard_cutoff_slack,
                 }
             }
             // A rate policy change (R-CORE-21, karyos#740): local control,
@@ -1815,7 +1816,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// Serves `ManagedGuard` (karyos#683): the command on the managed
     /// guard, or a read, answered with the guard after it; a close seals
     /// the guard's streams as a local close does.
-    fn managed_command(
+    pub(crate) fn managed_command(
         &mut self,
         client: u64,
         request: RequestId,
@@ -1835,8 +1836,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         {
             Ok(answer) => {
                 if answer.closed {
-                    self.seal_guarded_reporting(handle);
+                    self.managed_closed(handle);
                 }
+                // Its outstanding close is durable before the answer.
+                self.store_managed();
                 Response::ManagedState {
                     request,
                     outcome: answer.outcome,
@@ -6476,6 +6479,7 @@ mod tests {
             Response::ManagedConfig {
                 request: request(3),
                 handoff_bound: crate::DriverConfig::default().managed_handoff_bound,
+                cutoff_slack: crate::DriverConfig::default().guard_cutoff_slack,
             },
             Response::ManagedState {
                 request: request(4),
@@ -6603,8 +6607,8 @@ mod tests {
     /// karyos#683 (design §4, when the bound breaks): a late exposure a
     /// sender reports on one managed guard latches every managed guard on
     /// the next duty, closing the open ones, and is kept with its times;
-    /// `managed_breach_limit` of them within the window disable the guard,
-    /// whose recovery reopen is then refused.
+    /// `managed_breach_limit` of them within the window disable every
+    /// managed guard, whose recovery reopen is then refused.
     #[test]
     fn a_late_exposure_latches_every_managed_guard_and_too_many_disable() {
         use karyos_protocol::cnc::{ManagedCommand, ManagedId, ManagedOutcome, ManagedRequest};
@@ -6694,8 +6698,13 @@ mod tests {
             open(&mut driver, first, 1 << 63 | 4),
             (ManagedOutcome::Applied, ManagedOutcome::Condition)
         );
-        // The other guard was latched, never disabled.
-        assert_eq!(open(&mut driver, second, 1 << 63 | 5), applied);
+        // The driver treats its managed guards as one route (design §4):
+        // the other is disabled with it.
+        assert_eq!(
+            open(&mut driver, second, 1 << 63 | 5),
+            (ManagedOutcome::Applied, ManagedOutcome::Condition)
+        );
+        assert!(driver.managed_late_exposures(second).unwrap().2);
     }
 
     /// karyos#683 (design §3, "Driver-owned expiry"): with no agent at all,
