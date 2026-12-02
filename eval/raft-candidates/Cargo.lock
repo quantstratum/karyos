@@ -620,6 +620,8 @@ name = "karyos-cluster-sim"
 version = "0.1.0-alpha.4"
 dependencies = [
  "karyos-archive",
+ "karyos-cluster",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
