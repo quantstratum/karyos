@@ -17,10 +17,11 @@ categories = ["development-tools::testing", "simulation"]
 karyos-archive.workspace = true
 
 [features]
-# A disk that lies about file syncs (SimDisk::lying_about_syncs, karyos#976):
-# tests only, never a fault the public surface offers. karyos-sim's
-# test-hooks enables it.
-test-hooks = []
+# Unstable, not part of the public API and outside semver: a disk that
+# lies about file syncs (SimDisk::lying_about_syncs, karyos#976), for the
+# workspace's own tests; never a fault the public surface offers. Only
+# karyos-sim's test-hooks enables it.
+unstable-test-hooks = []
 
 [lints]
 workspace = true

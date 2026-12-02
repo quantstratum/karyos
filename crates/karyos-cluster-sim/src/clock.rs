@@ -6,6 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A clock whose time only the simulator advances. Clones share it.
+///
+/// The base clock of a [`crate::cluster::ClusterSim`] run. The unpublished
+/// `karyos-sim` has its own `SimClock` for its single-driver simulator,
+/// which also implements the driver's `MonotonicClock`: this crate cannot,
+/// since `karyos-driver` is not published.
 #[derive(Debug, Clone, Default)]
 pub struct SimClock {
     now: Arc<AtomicU64>,

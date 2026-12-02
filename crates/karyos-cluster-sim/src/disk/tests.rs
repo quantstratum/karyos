@@ -305,7 +305,7 @@ fn a_write_within_one_sector_is_never_torn_in_part() {
 /// karyos#976: a disk that lies about syncs acknowledges them, and a crash
 /// loses what they acknowledged; a sync of a file it does not have fails as
 /// an honest disk's does; the disk the crash leaves is honest.
-#[cfg(feature = "test-hooks")]
+#[cfg(feature = "unstable-test-hooks")]
 #[test]
 fn a_disk_that_lies_about_syncs_loses_them_at_a_crash() {
     let mut disk = SimDisk::new().lying_about_syncs();

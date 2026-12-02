@@ -203,6 +203,7 @@ cluster-backup-graph-check:
 # published crates.
 cluster-sim-graph-check:
 	scripts/check-cluster-sim-graph.sh
+	scripts/check-published-graph-selftest.sh
 
 # The codec derive's crates stay compiler-side and add no `syn` major
 # (karyos#661; owner decision 2026-10-21 item 15).
