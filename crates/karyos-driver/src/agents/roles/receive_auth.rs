@@ -175,9 +175,8 @@ pub(crate) struct SubscriptionAuth {
     /// Signing, domain 7: the REGISTERs of a registering subscription
     /// (ADR-0130 decision 2).
     register: crate::wire_auth::Proof,
-    /// The next REGISTER `envelope_seq`: one counter for this boot, kept
-    /// across key reloads (ADR-0130 decision 4).
-    register_seq: u64,
+    /// The receiver id its pairwise key names.
+    receiver_id: u64,
 }
 
 impl SubscriptionAuth {
@@ -251,7 +250,7 @@ impl SubscriptionAuth {
             receiver,
             rejections: AuthRejections::default(),
             register,
-            register_seq: 0,
+            receiver_id,
         })
     }
 
@@ -289,18 +288,28 @@ impl SubscriptionAuth {
         self.setup.for_alias(alias).verify(datagram)
     }
 
+    /// What its domain 7 key derives from beyond the boot: the stream,
+    /// the receiver and the pairwise key. The role keeps one REGISTER
+    /// sequence per such key and boot, whatever subscription seals under
+    /// it (ADR-0130 decision 4; #1338 review M2).
+    pub(crate) fn register_key(&self) -> (i32, u64, u32) {
+        (self.stream_id, self.receiver_id, self.register.key_id())
+    }
+
     /// Seals `register`, a REGISTER of this subscription's stream, into
-    /// `out` in domain 7 under the pairwise key with the next sequence of
-    /// this boot, and returns its length; `None` when it does not encode
-    /// or no key signs (ADR-0130 decision 2).
+    /// `out` in domain 7 under the pairwise key with sequence `*seq`, the
+    /// role's next one for [`Self::register_key`] in this boot, and moves
+    /// it on; returns the length, `None` when it does not encode or no key
+    /// signs (ADR-0130 decision 2).
     pub(crate) fn seal_register(
-        &mut self,
+        &self,
         register: &karyos_protocol::network::Control,
         out: &mut [u8],
+        seq: &mut u64,
     ) -> Option<usize> {
         let frames = register.encode(out).ok()?;
-        let length = self.register.seal_at(out, frames, self.register_seq).ok()?;
-        self.register_seq = self.register_seq.checked_add(1)?;
+        let length = self.register.seal_at(out, frames, *seq).ok()?;
+        *seq = seq.checked_add(1)?;
         Some(length)
     }
 

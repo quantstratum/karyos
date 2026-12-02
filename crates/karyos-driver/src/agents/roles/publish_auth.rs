@@ -535,6 +535,27 @@ impl PublicationAuth {
         })
     }
 
+    /// Whether [`Self::accept_register`] would accept `verified`: its boot
+    /// id is the recorded one, or the recorded one can be retired. Checked
+    /// before the REGISTER takes a pending entry, so one that cannot be
+    /// accepted takes none (ADR-0130 decision 3; #1338 review). Changes
+    /// nothing.
+    pub(crate) fn can_accept_register(&self, verified: &VerifiedRegister) -> bool {
+        let Some(entry) = self
+            .registration
+            .as_ref()
+            .and_then(|roster| roster.entries.get(verified.entry))
+        else {
+            return false;
+        };
+        match entry.slot {
+            Some((recorded, _)) if recorded != verified.register.receiver.receiver_boot_id => {
+                self.boots.can_retire(entry.receiver_id, recorded)
+            }
+            _ => true,
+        }
+    }
+
     /// Accepts `verified`, whose REGISTER took or retried a pending entry
     /// (ADR-0130 decision 4): under a new boot id the recorded one is
     /// retired at once, before any CHALLENGE binds the new one, so a
@@ -573,14 +594,19 @@ impl PublicationAuth {
         Ok(())
     }
 
-    /// Forgets every receiver binding and boot id (a VM generation
-    /// change; karyos#648): each receiver binds again only through a fresh
-    /// RSP_SETUP, its bound domain 4 verifier erased with it.
+    /// Forgets every receiver binding (a VM generation change;
+    /// karyos#648): each receiver binds again only through a fresh
+    /// RSP_SETUP, its bound domain 4 verifier erased with it. Retired boot
+    /// ids stay retired.
     pub(crate) fn unbind_all(&mut self) {
         for receiver in &mut self.receivers {
             receiver.bound = None;
         }
-        self.boots = BootTable::new(self.receivers.len());
+        // The retired boot ids and each registrant's freshness slot are kept
+        // together: emptying only the table would let a captured REGISTER
+        // of a retired boot pass and retire the live one (ADR-0130 decision
+        // 4; #1338 review M1).
+        self.boots.unbind();
     }
 
     /// Uses `clock` as the monotonic clock in nanoseconds (tests).

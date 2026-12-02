@@ -232,10 +232,6 @@ pub(crate) struct SubscriptionEnc {
     /// (ADR-0127 decision 2, step 4): withdrawn with the subscription, so
     /// a queued SETUP of a dropped subscription is cancelled, not opened.
     setup_share: Arc<OpenerShare>,
-    /// Its domain 7 sealer for this boot (ADR-0130 decision 2), with the
-    /// file epoch it was keyed under: made at the first REGISTER, made
-    /// again under a new signing epoch, whose key and sequence are new.
-    register: Option<(u32, EncSealer)>,
 }
 
 impl Drop for SubscriptionEnc {
@@ -293,46 +289,7 @@ impl SubscriptionEnc {
             shard_counts: Arc::new(SharedRejections::default()),
             bootstrap: Some(bootstrap),
             setup_share: Arc::new(OpenerShare::default()),
-            register: None,
         })
-    }
-
-    /// Seals `register`, a REGISTER of this subscription's stream from
-    /// boot `boot`, into `out` in domain 7 under its pairwise trailer
-    /// (ADR-0130 decision 2), and returns its length; `None` when no key
-    /// signs or it does not fit. One sealer and one sequence per boot and
-    /// signing epoch: the publisher orders its freshness by both.
-    pub(crate) fn seal_register(
-        &mut self,
-        boot: [u8; 16],
-        register: &Control,
-        out: &mut [u8],
-    ) -> Option<usize> {
-        let epoch = self.keys.signing_epoch()?;
-        if self
-            .register
-            .as_ref()
-            .is_none_or(|(held, _)| *held != epoch)
-        {
-            let context = KeyContext {
-                domain: Domain::Register,
-                key_epoch: epoch,
-                party_epoch: 0,
-                session_id: 0,
-                stream_id: self.stream_id,
-                publication: PublicationIdentity::NONE,
-                receiver: Some(ReceiverIdentity {
-                    receiver_boot_id: boot,
-                    receiver_id: self.receiver_id,
-                }),
-                salt: Salt::Empty,
-            };
-            let sealer =
-                EncSealer::new(&self.keys, Some(&self.pairwise), context, monotonic_ns).ok()?;
-            self.register = Some((epoch, sealer));
-        }
-        let frames = register.encode(out).ok()?;
-        self.register.as_mut()?.1.seal(out, frames).ok()
     }
 }
 
@@ -352,6 +309,21 @@ struct RspEntry {
     high_epoch: u32,
     sealer: SharedSealer,
 }
+
+/// One domain 7 sealer of the role's receiver boot: its key's inputs but
+/// the boot, the signing epoch it was keyed under, and the sealer.
+#[derive(Debug)]
+struct RegisterEntry {
+    channel_key_id: u32,
+    receiver_id: u64,
+    stream_id: i32,
+    epoch: u32,
+    sealer: EncSealer,
+}
+
+/// At most this many domain 7 sealers of one boot: one per registering
+/// subscription key, as the domain 6 table bounds its own.
+const REGISTER_SEALERS: usize = RSP_SEALERS;
 
 /// The committed domain 1 keys of one encrypted image.
 #[derive(Debug)]
@@ -521,6 +493,13 @@ pub(crate) struct ReceiverEnc {
     /// independently of the subscriptions for as long as their keys can
     /// be derived (H8-01, H8-11).
     rsp: Vec<RspEntry>,
+    /// The domain 7 sealers of the current `receiver_boot_id`, one per
+    /// `(channel key, receiver, stream)` and signing epoch, kept apart from
+    /// the subscriptions: a resubscribe, or a second subscription
+    /// registering under the same key, continues the one sequence, so no
+    /// key and nonce pair repeats (ADR-0114 section 4; ADR-0130 decision 2;
+    /// #1338 review M2).
+    register: Vec<RegisterEntry>,
     /// Per channel key id, the highest file epoch a reclaimed domain 6
     /// entry of this boot sealed under (H8-11).
     floors: Vec<(u32, u32)>,
@@ -565,6 +544,83 @@ impl ReceiverEnc {
             test_shards: TEST_SHARDS.with(core::cell::Cell::get),
             ..Self::default()
         }
+    }
+
+    /// Seals `register`, a REGISTER of the subscription at `index` from
+    /// boot `boot`, into `out` in domain 7 under its pairwise trailer
+    /// (ADR-0130 decision 2), and returns its length; `None` when no key
+    /// signs, the sealer table is full or it does not fit. One sealer and
+    /// one sequence per boot, key and signing epoch, whatever subscription
+    /// seals under it: the publisher orders freshness by epoch and
+    /// sequence.
+    pub(crate) fn seal_register(
+        &mut self,
+        index: usize,
+        boot: [u8; 16],
+        register: &Control,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let subscription = self.subscriptions.get(index)?;
+        let epoch = subscription.keys.signing_epoch()?;
+        let key = (
+            subscription.channel_key_id,
+            subscription.receiver_id,
+            subscription.stream_id,
+        );
+        let at = self
+            .register
+            .iter()
+            .position(|entry| (entry.channel_key_id, entry.receiver_id, entry.stream_id) == key);
+        if at.is_none_or(|at| {
+            self.register
+                .get(at)
+                .is_some_and(|entry| entry.epoch != epoch)
+        }) {
+            let context = KeyContext {
+                domain: Domain::Register,
+                key_epoch: epoch,
+                party_epoch: 0,
+                session_id: 0,
+                stream_id: subscription.stream_id,
+                publication: PublicationIdentity::NONE,
+                receiver: Some(ReceiverIdentity {
+                    receiver_boot_id: boot,
+                    receiver_id: subscription.receiver_id,
+                }),
+                salt: Salt::Empty,
+            };
+            let sealer = EncSealer::new(
+                &subscription.keys,
+                Some(&subscription.pairwise),
+                context,
+                monotonic_ns,
+            )
+            .ok()?;
+            let entry = RegisterEntry {
+                channel_key_id: key.0,
+                receiver_id: key.1,
+                stream_id: key.2,
+                epoch,
+                sealer,
+            };
+            if let Some(held) = at.and_then(|at| self.register.get_mut(at)) {
+                *held = entry;
+            } else if self.register.len() < REGISTER_SEALERS {
+                if self.register.capacity() < REGISTER_SEALERS {
+                    self.register
+                        .reserve_exact(REGISTER_SEALERS.saturating_sub(self.register.len()));
+                }
+                self.register.push(entry);
+            } else {
+                return None;
+            }
+        }
+        let frames = register.encode(out).ok()?;
+        let entry = self
+            .register
+            .iter_mut()
+            .find(|entry| (entry.channel_key_id, entry.receiver_id, entry.stream_id) == key)?;
+        entry.sealer.seal(out, frames).ok()
     }
 
     /// ADR-0127 decision 7: takes every shard snapshot back. Once this

@@ -1900,6 +1900,20 @@ impl BootTable {
         BootDecision::Bind
     }
 
+    /// Unbinds every receiver's bound boot id and keeps every retired one
+    /// (a VM generation change; karyos#648): each receiver binds again
+    /// only through a fresh RSP_SETUP, and a retired boot id stays retired,
+    /// so a replayed REGISTER or RSP_SETUP of one never comes back
+    /// (ADR-0130 decision 4; #1338 review M1).
+    pub fn unbind(&mut self) {
+        for entry in &mut self.entries {
+            entry.current.bound = None;
+            if let Some(previous) = entry.previous.as_mut() {
+                previous.bound = None;
+            }
+        }
+    }
+
     /// Whether `boot` is retired for `receiver_id`, under either file
     /// epoch (ADR-0086 section 7; shared with domain 7, ADR-0130
     /// decision 4).
@@ -1914,6 +1928,23 @@ impl BootTable {
                         .previous
                         .is_some_and(|previous| previous.is_retired(boot))
             })
+    }
+
+    /// Whether [`Self::retire`] would retire `boot` for `receiver_id`:
+    /// already retired, or room for it. Changes nothing.
+    #[must_use]
+    pub fn can_retire(&self, receiver_id: u64, boot: [u64; 2]) -> bool {
+        if self.is_retired(receiver_id, boot) {
+            return true;
+        }
+        match self
+            .entries
+            .iter()
+            .find(|entry| entry.receiver_id == receiver_id)
+        {
+            Some(entry) => entry.current.retired_len < MAX_RETIRED_BOOTS,
+            None => self.entries.len() < self.capacity,
+        }
     }
 
     /// Retires `boot` for `receiver_id` under `file_epoch` without binding
