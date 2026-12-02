@@ -29,18 +29,16 @@
 //! under its own `0.y.z` rule.
 
 pub mod clock;
-pub mod cluster;
-pub mod disk;
 pub mod harness;
 pub mod lin;
-pub mod net;
 pub mod oracle;
 pub mod payload;
 pub mod publisher;
-pub mod rng;
 pub mod scenarios;
 pub mod sim;
 
 pub use clock::SimClock;
-pub use rng::Rng;
+/// The cluster scheduler, network, disk and generator, from the published
+/// [`karyos_cluster_sim`] (karyos#748).
+pub use karyos_cluster_sim::{Rng, cluster, disk, net, rng};
 pub use sim::{Failure, Faults, Report, Scenario, StreamPlan, run};

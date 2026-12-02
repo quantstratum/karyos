@@ -198,7 +198,9 @@ tiering-graph-check:
 cluster-backup-graph-check:
 	scripts/check-cluster-backup-graph.sh
 
-# karyos-cluster never reaches karyos-sim, which drives it (karyos#713).
+# karyos-cluster never reaches karyos-sim or karyos-cluster-sim, which
+# drive it (karyos#713, karyos#748), and karyos-cluster-sim reaches only
+# published crates.
 cluster-sim-graph-check:
 	scripts/check-cluster-sim-graph.sh
 

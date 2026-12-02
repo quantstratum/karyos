@@ -12,3 +12,20 @@ if printf "%s\n" "$tree" | grep -E "^karyos-sim "; then
   echo "karyos-cluster reaches karyos-sim" >&2
   exit 1
 fi
+# The published simulation surface (karyos-cluster-sim, karyos#748): the core
+# never reaches it either, and it reaches only published crates, or it could
+# not be published (karyos-sim, karyos-driver and the other workspace
+# crates with publish = false).
+if printf "%s\n" "$tree" | grep -E "^karyos-cluster-sim "; then
+  echo "karyos-cluster reaches karyos-cluster-sim" >&2
+  exit 1
+fi
+surface=$(cargo tree --locked -p karyos-cluster-sim --all-features -e normal,build --prefix none) || exit 1
+for crate in $(printf "%s\n" "$surface" | awk "/^karyos/ {print \$1}" | sort -u); do
+  manifest="crates/$crate/Cargo.toml"
+  [ -f "$manifest" ] || continue
+  if ! grep -qE "^publish = true" "$manifest"; then
+    echo "karyos-cluster-sim reaches $crate, which is not published" >&2
+    exit 1
+  fi
+done

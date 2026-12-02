@@ -31,10 +31,10 @@
 
 use std::fmt::{self, Debug};
 
+use crate::Failure;
 use crate::clock::SimClock;
 use crate::net::{Delivery, LinkConfig, LinkConfigError, Net, NetOverflow, NodeId};
 use crate::rng::Rng;
-use crate::sim::Failure;
 
 /// Parts per million of a clock's rate.
 const PPM: i128 = 1_000_000;
