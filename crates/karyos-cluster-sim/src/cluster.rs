@@ -3,7 +3,7 @@
 //! The multi-node host (quantstratum-docs:
 //! karyos/design/cluster-gap-analysis.md §6, C1): several [`Node`]s in
 //! one seeded scheduler, each on its own [`NodeClock`], exchanging
-//! messages over a [`Net`]. It stands beside the single-driver [`crate::sim`],
+//! messages over a [`Net`]. It stands beside `karyos-sim`'s single-driver simulator,
 //! which it leaves unchanged.
 //!
 //! **Generators.** The run's seed drives the scheduler's SplitMix64
