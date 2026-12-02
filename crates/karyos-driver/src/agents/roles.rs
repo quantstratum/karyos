@@ -547,6 +547,10 @@ pub struct SenderCounters {
     /// RSP_SETUPs of another receiver than an authenticated publication's
     /// single one: refused, nothing bound or replaced.
     pub auth_other_receiver: u64,
+    /// Domain 4 and 6 datagrams of an authenticated multicast publication
+    /// over its per-source or per-publication rate: dropped before their
+    /// MAC (ADR-0129 decision 7).
+    pub auth_rate_limited: u64,
     /// SESSION_ABORTs signed and sent (one per bound receiver).
     pub aborts_sent: u64,
     /// SESSION_ABORT_ACKs verified in domain 4.
@@ -1132,7 +1136,7 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// an unverified DATA's (ADR-0129 decision 3: an unverified selector
     /// takes at most one challenge entry). Its CHALLENGEs and SOLICITs go
     /// under this receiver's pairwise key for that sender.
-    group_sources: Vec<(i32, SocketAddr, u32)>,
+    group_sources: receive_auth::GroupSources,
     /// The floor of the AUTH MC ANSWER being handled verified, for the
     /// chain it creates (ADR-0129 decision 4); taken by that chain.
     pending_floor: Option<crate::wire_auth::SeqFloor>,
@@ -2596,7 +2600,7 @@ pub(super) fn roles<T: StreamTerms>(
             auth_unattributed: AuthRejections::default(),
             published_auth: Vec::new(),
             subscription_auth: Vec::new(),
-            group_sources: Vec::new(),
+            group_sources: receive_auth::GroupSources::default(),
             pending_floor: None,
             enc: receive_enc::ReceiverEnc::new(config.enc_verify, config.enc_shards),
             verified_setup: false,
@@ -3568,6 +3572,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// Makes a subscription authenticated with `auth` (tests).
     #[cfg(test)]
     pub(super) fn authenticate_subscription(&mut self, auth: SubscriptionAuth) {
+        if auth.group_key().is_some() {
+            self.group_sources.reserve(1);
+        }
         self.subscription_auth.push(auth);
     }
 
@@ -6301,13 +6308,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         // On authenticated multicast, under this receiver's pairwise key
         // for the sender `source` was last seen under (ADR-0129 decision
         // 3); a source of no known sender gets nothing.
-        let group = alias.and_then(|alias| {
-            self.role
-                .group_sources
-                .iter()
-                .find(|(stream, held, _)| (*stream, *held) == (alias.stream_id, source))
-                .map(|(.., key_id)| *key_id)
-        });
+        let group = alias.and_then(|alias| self.role.group_sources.key_of(alias.stream_id, source));
         let seal = alias.and_then(|alias| {
             self.role
                 .subscription_auth
@@ -6321,6 +6322,14 @@ impl<T: StreamTerms> Intake<'_, T> {
                 // seals nothing once the keys change (H8 finding 4).
                 .map(|auth| auth.rsp_sealer(alias).bound_to(&self.role.key_generation))
         });
+        // Which sender this challenge is for: only its ANSWER is accepted
+        // (ADR-0129 decision 3; review of #1339).
+        if let (Some(alias), Some(key_id), Some(_)) = (alias, group, seal.as_ref()) {
+            let bound = self.group_bound(alias.stream_id);
+            self.role
+                .group_sources
+                .challenged(alias.stream_id, source, key_id, bound);
+        }
         let seal = match seal {
             Some(seal) => Some(seal),
             None => self.enc_rsp_seal(endpoint, &control),
@@ -7415,7 +7424,10 @@ impl<T: StreamTerms> Intake<'_, T> {
                         && auth.group_key() == Some(key_id)
                 });
                 if served {
-                    self.note_group_source(alias.stream_id, source, key_id);
+                    let bound = self.group_bound(alias.stream_id);
+                    self.role
+                        .group_sources
+                        .hint(alias.stream_id, source, key_id, bound);
                 }
             }
             self.role.auth_unattributed.bump(AuthReason::Unbound);
@@ -7869,11 +7881,41 @@ impl<T: StreamTerms> Intake<'_, T> {
         // ANSWER, never a variant 2 ANSWER (ADR-0129 decision 4).
         if let Some(group) = group {
             use karyos_protocol::network::auth_multicast::{AuthMcSetup, decode_setup};
+            let bound = self.group_bound(alias.stream_id);
+            // A source pinned to another sender, or an ANSWER under another
+            // key than the one this receiver challenged that source for, is
+            // refused before it changes anything (review of #1339).
+            let wrong_sender = |intake: &mut Self| {
+                if let Some(auth) = intake.role.subscription_auth.get_mut(index) {
+                    auth.rejections.bump(AuthReason::Key);
+                }
+                intake.role.count(|c| &mut c.auth_wrong_sender);
+            };
             let control = match inner.map(decode_setup) {
                 Some(Ok(AuthMcSetup::Announce(announce))) if announce.alias == alias => {
+                    if !self
+                        .role
+                        .group_sources
+                        .pin(alias.stream_id, source, group, bound)
+                    {
+                        wrong_sender(self);
+                        return;
+                    }
                     Control::SetupAnnounce(announce)
                 }
                 Some(Ok(AuthMcSetup::Answer(answer))) if answer.answer.alias == alias => {
+                    if !self
+                        .role
+                        .group_sources
+                        .answers(alias.stream_id, source, group)
+                        || !self
+                            .role
+                            .group_sources
+                            .pin(alias.stream_id, source, group, bound)
+                    {
+                        wrong_sender(self);
+                        return;
+                    }
                     self.role.pending_floor = Some(crate::wire_auth::SeqFloor {
                         key_id: group,
                         file_epoch: answer.file_epoch,
@@ -7888,7 +7930,6 @@ impl<T: StreamTerms> Intake<'_, T> {
                     return;
                 }
             };
-            self.note_group_source(alias.stream_id, source, group);
             self.drain_own_queue();
             self.role.verified_setup = true;
             self.control(source, control);
@@ -7919,36 +7960,14 @@ impl<T: StreamTerms> Intake<'_, T> {
         self.role.verified_setup = false;
     }
 
-    /// Records that the publisher at `source` sends stream `stream_id`
-    /// under the `group` key `key_id` (ADR-0129 decision 3): its CHALLENGEs
-    /// and SOLICITs then go under this receiver's pairwise key for that
-    /// sender. One entry per stream and source, at most one per
-    /// subscription key of the stream.
-    fn note_group_source(&mut self, stream_id: i32, source: SocketAddr, key_id: u32) {
-        let sources = &mut self.role.group_sources;
-        if let Some(entry) = sources
-            .iter_mut()
-            .find(|(stream, held, _)| (*stream, *held) == (stream_id, source))
-        {
-            entry.2 = key_id;
-            return;
-        }
-        let bound = self
-            .role
+    /// How many multicast senders the subscriptions of `stream_id` on this
+    /// receiver name: the bound of its source tables.
+    fn group_bound(&self, stream_id: i32) -> usize {
+        self.role
             .subscription_auth
             .iter()
             .filter(|auth| auth.stream_id == stream_id && auth.group_key().is_some())
-            .count();
-        let held = sources
-            .iter()
-            .filter(|(stream, ..)| *stream == stream_id)
-            .count();
-        if held >= bound.max(1)
-            && let Some(oldest) = sources.iter().position(|(stream, ..)| *stream == stream_id)
-        {
-            sources.remove(oldest);
-        }
-        sources.push((stream_id, source, key_id));
+            .count()
     }
 
     /// Whether a bare SETUP ANNOUNCE or ANSWER names an authenticated
@@ -9951,6 +9970,19 @@ impl<T: StreamTerms> SenderRole<T> {
             && self.establishment_blocked(endpoint, alias)
         {
             self.count(|c| &mut c.establishment_refused);
+            return None;
+        }
+        // On multicast every receiver control is charged to the source and
+        // publication buckets before its MAC (ADR-0129 decision 7).
+        if self
+            .publication_auth
+            .get_mut(index)
+            // A datagram with no source shares one bucket: it is charged too.
+            .is_some_and(|auth| {
+                !auth.admit_unverified(source.unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0))), now)
+            })
+        {
+            self.count(|c| &mut c.auth_rate_limited);
             return None;
         }
         let opened = self

@@ -96,6 +96,10 @@ pub(crate) struct PublicationAuth {
     /// domain 1 key for the whole group under its own `group` key, and an
     /// AUTH MC ANSWER with the sequence floor.
     group: bool,
+    /// On multicast, the per-source and per-publication buckets every
+    /// domain 4 and 6 datagram is charged to before its MAC (ADR-0129
+    /// decision 7), preallocated here.
+    rates: Option<GroupRates>,
     receivers: Vec<ReceiverKeys>,
     boots: BootTable,
     /// Refusals by reason: per publication, whose receivers each have
@@ -362,6 +366,7 @@ impl PublicationAuth {
             setup,
             prototype,
             group,
+            rates: group.then(|| GroupRates::new(receivers.len())).flatten(),
             boots: BootTable::new(receivers.len()),
             receivers,
             rejections: AuthRejections::default(),
@@ -667,6 +672,16 @@ impl PublicationAuth {
     /// Whether it is an authenticated multicast publication (ADR-0129).
     pub(crate) fn is_group(&self) -> bool {
         self.group
+    }
+
+    /// Charges a domain 4 or 6 datagram from `source` at `now` (ns) to the
+    /// publication's buckets before its MAC (ADR-0129 decision 7); `false`
+    /// drops it: nothing is derived, verified or bound. Always `true` off
+    /// multicast.
+    pub(crate) fn admit_unverified(&mut self, source: std::net::SocketAddr, now: u64) -> bool {
+        self.rates
+            .as_mut()
+            .is_none_or(|rates| rates.admit(source, now))
     }
 
     pub(crate) fn sealer(&self, party: Party) -> Result<Sealer, KeyError> {
@@ -1555,5 +1570,50 @@ impl super::super::control::ControlSeal for McAnswerSeal<'_> {
 
     fn apply_keys(&mut self, keys: &dyn crate::wire_auth::KeySet) {
         super::super::control::ControlSeal::apply_keys(&mut *self.setup, keys);
+    }
+}
+
+/// The default per-source rate of domain 4 and 6 datagrams an
+/// authenticated multicast publication verifies, per second and burst
+/// (ADR-0129 decision 7, open point 1): about eight times a receiver's SM
+/// cadence at 1 ms, with room for NAKs and RTTM.
+pub(crate) const GROUP_SOURCE_RATE: u64 = 8_192;
+
+/// The default per-publication rate, per roster receiver (ADR-0129
+/// decision 7, open point 1): one receiver alone is held by its source's
+/// rate, a roster by the sum.
+pub(crate) const GROUP_RATE_PER_RECEIVER: u64 = GROUP_SOURCE_RATE;
+
+/// The buckets of ADR-0129 decision 7 on the publisher: one per source, in
+/// a table of twice the roster, and one for the publication.
+#[derive(Debug)]
+pub(crate) struct GroupRates {
+    sources: crate::sessions::rate::EndpointRates,
+    publication: crate::sessions::rate::TotalRate,
+}
+
+impl GroupRates {
+    /// The buckets of a publication of `roster` receivers.
+    pub(crate) fn new(roster: usize) -> Option<Self> {
+        let roster_u64 = u64::try_from(roster.max(1)).ok()?;
+        Some(Self {
+            sources: crate::sessions::rate::EndpointRates::new(
+                GROUP_SOURCE_RATE,
+                roster.max(1).saturating_mul(2),
+            )?,
+            publication: crate::sessions::rate::TotalRate::new(
+                GROUP_RATE_PER_RECEIVER.saturating_mul(roster_u64),
+                0,
+            )?,
+        })
+    }
+
+    /// Charges one datagram from `source` at `now`: its source's bucket,
+    /// then the publication's; `false` charges nothing more and drops it.
+    pub(crate) fn admit(&mut self, source: std::net::SocketAddr, now: u64) -> bool {
+        self.sources.would_admit(source, now).is_ok()
+            && self.publication.would_admit(now)
+            && self.sources.admit(source, now).is_ok()
+            && self.publication.admit(now)
     }
 }

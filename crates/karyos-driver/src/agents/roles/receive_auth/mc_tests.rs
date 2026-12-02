@@ -236,3 +236,51 @@ fn unverified_load_changes_no_state() {
     }
     open(&mut image, &run(&file, 0, 10, 11)[0]).unwrap();
 }
+
+/// Review of #1339 (impl-b6 Low 1, impl-b5 Low): an unverified DATA
+/// header is only a hint for an unpinned source; a verified SETUP pins a
+/// source to its key, and nothing replaces or evicts a pin; an ANSWER is
+/// accepted only under the key the receiver challenged that source for.
+#[test]
+fn a_pinned_source_holds_and_only_the_challenged_key_answers() {
+    use super::GroupSources;
+    let (a, b, c) = (
+        "10.0.0.1:1".parse().unwrap(),
+        "10.0.0.2:1".parse().unwrap(),
+        "10.0.0.3:1".parse().unwrap(),
+    );
+    let mut sources = GroupSources::default();
+    sources.reserve(2);
+    // A hint fills an unknown source; a verified SETUP pins it.
+    sources.hint(6, a, 22, 2);
+    assert_eq!(sources.key_of(6, a), Some(22));
+    assert!(sources.pin(6, a, 21, 2));
+    assert_eq!(sources.key_of(6, a), Some(21));
+    // Neither a hint nor another sender's verified SETUP moves a pin.
+    sources.hint(6, a, 22, 2);
+    assert!(!sources.pin(6, a, 22, 2));
+    assert_eq!(sources.key_of(6, a), Some(21));
+    // A full stream: a hint never evicts a pin.
+    assert!(sources.pin(6, b, 22, 2));
+    sources.hint(6, c, 23, 2);
+    assert_eq!(sources.key_of(6, c), None);
+    // An ANSWER answers only the key its source was challenged for.
+    sources.challenged(6, a, 21, 2);
+    assert!(sources.answers(6, a, 21));
+    assert!(!sources.answers(6, a, 22));
+    assert!(!sources.answers(6, b, 22), "never challenged");
+    // A challenge sealed for a key the source is not pinned to answers
+    // nothing either.
+    sources.challenged(6, a, 22, 2);
+    assert!(!sources.answers(6, a, 22));
+}
+
+/// Review of #1339, finding 2: the floor reads the header through the one
+/// layout the encoder writes: a sealed datagram's key, epoch and sequence.
+#[test]
+fn the_floor_reads_the_selectors_the_sealer_wrote() {
+    let file = group(21, 5, 1);
+    let datagram = run(&file, 3, 4_242, 4_243).remove(0);
+    assert_eq!(super::envelope_selectors(&datagram), Some((21, 3, 4_242)));
+    assert_eq!(super::envelope_key_id(&datagram), Some(21));
+}

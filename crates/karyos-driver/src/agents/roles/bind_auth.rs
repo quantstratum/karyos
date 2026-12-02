@@ -420,6 +420,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         },
                     ));
                 }
+                // Each multicast sender's source and challenge entries are
+                // reserved now: nothing is allocated on input (ADR-0129
+                // decision 7).
+                let senders = usize::from(auth.group_key().is_some()) + others.len();
+                self.group_sources.reserve(senders);
                 self.subscription_auth.push(auth);
                 self.subscription_auth.extend(others);
                 self.auth_installs.push((endpoint, stream_id, installation));

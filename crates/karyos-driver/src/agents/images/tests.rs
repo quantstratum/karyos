@@ -11629,6 +11629,10 @@ fn an_install_whose_high_water_cannot_be_committed_is_refused() {
 }
 /// H8 round 4: insufficient evidence raised and missing properties (karyos#648).
 mod invariants_r4;
+/// Authenticated multicast on the production paths (ADR-0129; review of
+/// #1339).
+#[cfg(test)]
+mod multicast_auth;
 /// H10 R4 evidence for the encrypted class: timed, ignored (manifest 7).
 mod r4_flood;
 #[cfg(test)]

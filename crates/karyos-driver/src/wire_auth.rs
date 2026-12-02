@@ -298,10 +298,8 @@ fn binding(domain: Domain, party_epoch: u8, alias: Alias, key_id: u32) -> Bindin
 /// The `party_epoch` and `key_id` of a datagram, read before its tag only
 /// to pick the key that checks it.
 fn header_selectors(datagram: &[u8]) -> Option<(u8, u32)> {
-    let header = datagram.get(..HEADER_LEN)?;
-    let party_epoch = *header.get(11)?;
-    let key_id = u32::from_le_bytes(header.get(20..24)?.try_into().ok()?);
-    Some((party_epoch, key_id))
+    let selectors = karyos_protocol::protection::hmac_sha256::selectors(datagram)?;
+    Some((selectors.party_epoch, selectors.key_id))
 }
 
 /// Tags one party's datagrams in domain 1 or 4.

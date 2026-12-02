@@ -217,3 +217,30 @@ proptest! {
         prop_assert!(profile().open_envelope(&flipped).is_err());
     }
 }
+
+/// The selectors read back what the encoder wrote, at its offsets, for
+/// every field: one header layout for the sealer and the pre-tag readers.
+#[test]
+fn the_selectors_read_back_every_field_the_encoder_wrote() {
+    let binding = Binding {
+        domain: Domain::Data,
+        party_epoch: 0xA5,
+        session_id: -0x1234_5678,
+        stream_id: 0x7654_3210,
+        key_id: 0xDEAD_BEEF,
+    };
+    let profile = HmacSha256::new(&KEY, binding, 0x0102_0304_0506_0708).unwrap();
+    let mut datagram = vec![0_u8; 8 + HEADER_LEN + TAG_LEN];
+    let length = profile.seal(&mut datagram, 8).unwrap();
+    assert_eq!(
+        selectors(&datagram[..length]),
+        Some(Selectors {
+            party_epoch: 0xA5,
+            session_id: -0x1234_5678,
+            stream_id: 0x7654_3210,
+            key_id: 0xDEAD_BEEF,
+            seq: 0x0102_0304_0506_0708,
+        })
+    );
+    assert_eq!(selectors(&datagram[..HEADER_LEN - 1]), None);
+}

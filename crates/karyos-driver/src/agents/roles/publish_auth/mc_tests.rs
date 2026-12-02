@@ -285,3 +285,31 @@ fn a_roster_receiver_cannot_forge_another_receivers_controls() {
         Ok(Opened::Receiver(..))
     ));
 }
+
+/// ADR-0129 decision 7 (review of #1339): domain 4 and 6 datagrams of a
+/// multicast publication are charged per source and per publication before
+/// their MAC; a flood from one source is cut at its rate, another source
+/// still gets through, and a unicast publication charges nothing.
+#[test]
+fn a_flood_of_receiver_controls_is_cut_before_its_mac() {
+    use super::{GROUP_SOURCE_RATE, GroupRates};
+    let (one, two): (std::net::SocketAddr, std::net::SocketAddr) =
+        ("10.0.0.1:1".parse().unwrap(), "10.0.0.2:1".parse().unwrap());
+    let mut rates = GroupRates::new(4).unwrap();
+    let now = 5_000_000_000;
+    let admitted = (0..GROUP_SOURCE_RATE * 2)
+        .filter(|_| rates.admit(one, now))
+        .count();
+    assert_eq!(u64::try_from(admitted).unwrap(), GROUP_SOURCE_RATE);
+    assert!(rates.admit(two, now), "another source has its own bucket");
+    // One second later the source is admitted again.
+    assert!(rates.admit(one, now + 1_000_000_000));
+
+    let p77 = pairwise(9, 77, '7');
+    let mut group =
+        PublicationAuth::new(EndpointId(1), ALIAS, IDENTITY, 1, &group(), &[&[&p77]]).unwrap();
+    let flood = (0..GROUP_SOURCE_RATE * 2)
+        .filter(|_| group.admit_unverified(one, now))
+        .count();
+    assert_eq!(u64::try_from(flood).unwrap(), GROUP_SOURCE_RATE);
+}

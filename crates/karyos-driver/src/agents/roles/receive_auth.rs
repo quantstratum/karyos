@@ -153,7 +153,12 @@ pub(crate) struct ImageAuth {
     clock: fn() -> u64,
     /// On authenticated multicast, the sender key and sequence floor of
     /// the AUTH MC ANSWER that established the image (ADR-0129 decision
-    /// 4); `None` elsewhere.
+    /// 4); `None` elsewhere. The floor protects against replays by anyone
+    /// without the sender's `group` key; a receiver holds that key and so
+    /// could seal the sender's DATA and ANSWERs, floors included, which
+    /// ADR-0129's trust model accepts (owner decision Q-3: group key
+    /// holders do not forge), so it is no protection against a dishonest
+    /// receiver.
     floor: Option<SeqFloor>,
 }
 
@@ -561,15 +566,174 @@ impl ImageAuth {
 /// `envelope_seq` (offset 24) of an envelope, read before its tag only to
 /// apply a multicast image's floor (ADR-0129 decision 4).
 pub(crate) fn envelope_selectors(bytes: &[u8]) -> Option<(u32, u8, u64)> {
-    let key_id = u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?);
-    let party_epoch = *bytes.get(11)?;
-    let seq = u64::from_le_bytes(bytes.get(24..32)?.try_into().ok()?);
-    Some((key_id, party_epoch, seq))
+    let selectors = karyos_protocol::protection::hmac_sha256::selectors(bytes)?;
+    Some((selectors.key_id, selectors.party_epoch, selectors.seq))
 }
 
-/// The `key_id` an envelope names (offset 20).
+/// The `key_id` an envelope names, read before its tag.
 pub(crate) fn envelope_key_id(bytes: &[u8]) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(20..24)?.try_into().ok()?))
+    karyos_protocol::protection::hmac_sha256::selectors(bytes).map(|s| s.key_id)
+}
+
+/// On authenticated multicast, which `group` key each publisher source of
+/// a stream sends under (ADR-0129 decision 3), and which key the
+/// receiver's last CHALLENGE or SOLICIT to that source was sealed for.
+///
+/// - A verified SETUP **pins** a source to its key: a later SETUP from the
+///   same source under another key is refused, so a second authorised
+///   sender cannot take over a source another sender already holds.
+/// - An unverified DATA header is only a **hint** for an unpinned source
+///   (an unverified selector takes at most one challenge entry): it never
+///   replaces or evicts a pin.
+/// - An ANSWER is accepted only under the key the receiver **challenged**
+///   that source for, so a sender cannot answer a challenge meant for
+///   another.
+///
+/// At most `bound` entries of each kind per stream, in a table reserved
+/// when the subscription is bound: nothing is allocated on input.
+#[derive(Debug, Default)]
+pub(crate) struct GroupSources {
+    /// `(stream_id, source, key_id, pinned)`.
+    entries: Vec<(i32, std::net::SocketAddr, u32, bool)>,
+    /// `(stream_id, source, key_id)`: the key of the last challenge.
+    challenged: Vec<(i32, std::net::SocketAddr, u32)>,
+}
+
+impl GroupSources {
+    /// Reserves room for `senders` more sources of each kind.
+    pub(crate) fn reserve(&mut self, senders: usize) {
+        self.entries.reserve(senders);
+        self.challenged.reserve(senders);
+    }
+
+    /// Pins `source` to `key_id` for `stream_id` from a verified SETUP.
+    /// `false`, changing nothing, when it is pinned to another key.
+    pub(crate) fn pin(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) -> bool {
+        self.note(stream_id, source, key_id, true, bound)
+    }
+
+    /// Records an unverified hint that `source` sends under `key_id`:
+    /// only for a source not pinned.
+    pub(crate) fn hint(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) {
+        let _ = self.note(stream_id, source, key_id, false, bound);
+    }
+
+    fn note(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        pinned: bool,
+        bound: usize,
+    ) -> bool {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(stream, held, ..)| (*stream, *held) == (stream_id, source))
+        {
+            return match (entry.3, pinned) {
+                // A pin holds: the same key only.
+                (true, _) => entry.2 == key_id,
+                // A hint yields to a pin or a newer hint.
+                (false, _) => {
+                    entry.2 = key_id;
+                    entry.3 = pinned;
+                    true
+                }
+            };
+        }
+        let held = self
+            .entries
+            .iter()
+            .filter(|(stream, ..)| *stream == stream_id)
+            .count();
+        if held >= bound.max(1) {
+            // Room comes only from a hint: a pin is never evicted.
+            let Some(at) = self
+                .entries
+                .iter()
+                .position(|(stream, .., pin)| *stream == stream_id && !pin)
+            else {
+                return false;
+            };
+            self.entries.remove(at);
+        }
+        if self.entries.len() < self.entries.capacity() {
+            self.entries.push((stream_id, source, key_id, pinned));
+        }
+        true
+    }
+
+    /// The key `source` sends `stream_id` under: pinned, or hinted.
+    pub(crate) fn key_of(&self, stream_id: i32, source: std::net::SocketAddr) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(stream, held, ..)| (*stream, *held) == (stream_id, source))
+            .map(|(_, _, key_id, _)| *key_id)
+    }
+
+    /// Records that this receiver's CHALLENGE or SOLICIT to `source` for
+    /// `stream_id` was sealed for the sender of `key_id`.
+    pub(crate) fn challenged(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) {
+        if let Some(entry) = self
+            .challenged
+            .iter_mut()
+            .find(|(stream, held, _)| (*stream, *held) == (stream_id, source))
+        {
+            entry.2 = key_id;
+            return;
+        }
+        let held = self
+            .challenged
+            .iter()
+            .filter(|(stream, ..)| *stream == stream_id)
+            .count();
+        if held >= bound.max(1)
+            && let Some(at) = self
+                .challenged
+                .iter()
+                .position(|(stream, ..)| *stream == stream_id)
+        {
+            self.challenged.remove(at);
+        }
+        if self.challenged.len() < self.challenged.capacity() {
+            self.challenged.push((stream_id, source, key_id));
+        }
+    }
+
+    /// Whether an ANSWER from `source` for `stream_id` under `key_id`
+    /// answers this receiver's challenge: it must be the key that
+    /// challenge was sealed for, and not contradict a pin.
+    pub(crate) fn answers(
+        &self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+    ) -> bool {
+        let challenged = self.challenged.contains(&(stream_id, source, key_id));
+        let pinned_elsewhere = self.entries.iter().any(|(stream, held, key, pin)| {
+            (*stream, *held) == (stream_id, source) && *pin && *key != key_id
+        });
+        challenged && !pinned_elsewhere
+    }
 }
 
 /// Whether `bytes` starts like a wire authentication envelope: its frame

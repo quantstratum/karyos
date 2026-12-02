@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Authenticated multicast on the production receive and publish paths
+//! (ADR-0129; review of #1339): datagrams are injected at the agents'
+//! intake from a chosen source, so the order of the checks in `sealed`,
+//! `sealed_setup` and the publisher's envelope path is what is tested.
+//! The rig runs the group keys over loopback unicast: what makes an
+//! establishment multicast is its `group` key.
+
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+use super::*;
+use crate::agents::roles::publish_auth::PublicationAuth;
+use crate::agents::roles::receive_auth::SubscriptionAuth;
+use crate::wire_auth::{ENVELOPE_LEN, Party, Proof, ProofKind, Sealer};
+use crate::wire_keys::KeyFile;
+use karyos_protocol::network::auth_multicast::{AuthMcAnswer, MAX_AUTH_MC_ANSWER_LENGTH};
+use karyos_protocol::network::{ChallengeBlock, Control, SetupAnnounce, SetupAnswer};
+
+fn key(name: &str, text: &str) -> KeyFile {
+    crate::wire_keys::parse(name, text.as_bytes()).unwrap()
+}
+
+/// The `group` file of `publisher_id` under `key_id`, stream 6.
+fn group(key_id: u32, publisher_id: u64) -> KeyFile {
+    key(
+        &format!("{key_id}-1.key"),
+        &format!(
+            "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=group\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={:02x}{}\nchannel_id=7\nstream_id=6\npublisher_id={publisher_id}\n",
+            key_id % 256,
+            "77".repeat(31)
+        ),
+    )
+}
+
+/// Receiver 77's pairwise file `key_id` toward `publisher_id`.
+fn pairwise(key_id: u32, publisher_id: u64) -> KeyFile {
+    key(
+        &format!("{key_id}-1.key"),
+        &format!(
+            "format=karyos-wire-key-v1\nkey_id={key_id}\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret={:02x}{}\nreceiver_id=77\npublisher_id={publisher_id}\n",
+            key_id % 256,
+            "88".repeat(31)
+        ),
+    )
+}
+
+/// A rig whose publication on A sends under `group` key 21 (publisher 5)
+/// to receiver 77, and whose subscription on B follows two senders: 21
+/// (publisher 5) and 22 (publisher 6), each with its own pairwise key.
+fn group_rig() -> (Rig, EndpointId) {
+    let (mut rig, b) = Rig::new(Setup {
+        auth: true,
+        reliable: true,
+        identity: Some(identity_77(0)),
+        ..Setup::default()
+    });
+    let a = rig.publisher;
+    let receiver = &mut rig.agents.receiver.role;
+    receiver.authenticate_published(a, alias());
+    receiver.authenticate_subscription(
+        SubscriptionAuth::new(b, alias(), &group(21, 5), &pairwise(9, 5), 77).unwrap(),
+    );
+    receiver.authenticate_subscription(
+        SubscriptionAuth::new(b, alias(), &group(22, 6), &pairwise(10, 6), 77).unwrap(),
+    );
+    rig.agents.sender.role.authenticate_publication(
+        PublicationAuth::new(
+            a,
+            alias(),
+            identity(),
+            2,
+            &group(21, 5),
+            &[&[&pairwise(9, 5)]],
+        )
+        .unwrap(),
+    );
+    (rig, b)
+}
+
+/// `control` sealed under the SETUP proof of `file` (domain 5).
+fn setup_sealed(file: &KeyFile, frames: &[u8]) -> Vec<u8> {
+    let proof = Proof::new(ProofKind::GroupSetup, alias(), Some(file), [file], 1).unwrap();
+    let mut bytes = vec![0u8; frames.len() + ENVELOPE_LEN];
+    bytes[..frames.len()].copy_from_slice(frames);
+    let length = proof.seal(&mut bytes, frames.len()).unwrap();
+    bytes.truncate(length);
+    bytes
+}
+
+fn announce() -> Vec<u8> {
+    let mut out = [0u8; 128];
+    let length = Control::SetupAnnounce(SetupAnnounce {
+        alias: alias(),
+        identity: identity(),
+        term: term(65_536),
+        lane_count: 2,
+    })
+    .encode(&mut out)
+    .unwrap();
+    out[..length].to_vec()
+}
+
+fn auth_mc_answer(challenge: ChallengeBlock, seq_floor: u64) -> Vec<u8> {
+    let mut out = [0u8; MAX_AUTH_MC_ANSWER_LENGTH];
+    let length = AuthMcAnswer {
+        answer: SetupAnswer {
+            alias: alias(),
+            identity: identity(),
+            term: term(65_536),
+            challenge,
+            joins: Lanes::new(&[0, 0]).unwrap(),
+        },
+        file_epoch: 1,
+        party_epoch: 0,
+        seq_floor,
+    }
+    .encode(&mut out)
+    .unwrap();
+    out[..length].to_vec()
+}
+
+fn inject(rig: &mut Rig, endpoint: EndpointId, source: SocketAddr, datagram: &[u8]) {
+    let now = rig.now;
+    let receiver = &mut rig.agents.receiver;
+    receiver
+        .role
+        .inject_datagram(&receiver.sessions, endpoint, source, datagram, now);
+}
+
+/// The last CHALLENGE the receiver sent.
+fn last_challenge(rig: &Rig) -> Option<ChallengeBlock> {
+    rig.agents
+        .receiver
+        .role
+        .posted_challenges()
+        .iter()
+        .rev()
+        .find_map(|(_, control)| match control {
+            Control::Challenge(challenge) => Some(challenge.challenge),
+            _ => None,
+        })
+}
+
+/// Review of #1339, impl-b5's High: sender B (key 22) cannot answer the
+/// CHALLENGE the receiver sent toward A's source for A's key 21. Its AUTH
+/// MC ANSWER, valid under B's own key and echoing the live challenge, is
+/// refused before it binds anything (`auth_wrong_sender`), and the image
+/// stays unbound; A's own answer to the same challenge binds it.
+#[test]
+fn another_sender_cannot_answer_a_challenge_meant_for_the_first() {
+    let (mut rig, b) = group_rig();
+    rig.sender_stopped = true;
+    // The subscription is in place, the publisher silent.
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(
+        &mut rig,
+        b,
+        source,
+        &setup_sealed(&group(21, 5), &announce()),
+    );
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let challenge = last_challenge(&rig).unwrap_or_else(|| {
+        panic!(
+            "A's ANNOUNCE is not challenged: {:?}; posted {:?}; auth {:?}",
+            rig.agents.receiver.counters(),
+            rig.agents.receiver.role.posted_challenges(),
+            rig.agents.receiver.role.auth_state()
+        )
+    });
+    let before = rig.agents.receiver.counters();
+
+    // B answers A's challenge under its own key, from A's source.
+    let forged = setup_sealed(&group(22, 6), &auth_mc_answer(challenge, 0));
+    inject(&mut rig, b, source, &forged);
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let after = rig.agents.receiver.counters();
+    assert_eq!(
+        rig.agents.receiver.role.auth_state().1,
+        0,
+        "no image bound to B's key"
+    );
+    assert_eq!(
+        after.auth_wrong_sender,
+        before.auth_wrong_sender + 1,
+        "{after:?}"
+    );
+    assert_eq!(after.create_image, before.create_image);
+
+    // A's own answer to the same challenge binds the image to key 21.
+    inject(
+        &mut rig,
+        b,
+        source,
+        &setup_sealed(&group(21, 5), &auth_mc_answer(challenge, 0)),
+    );
+    for _ in 0..50 {
+        rig.round(true);
+    }
+    assert_eq!(rig.agents.receiver.role.auth_state().1, 1);
+    let floors = rig.agents.receiver.role.image_floors();
+    assert_eq!(floors.len(), 1);
+    assert_eq!(floors[0].key_id, 21);
+}
+
+/// Review of #1339, impl-b5's first Medium, on the production path: after
+/// traffic, a receiver-side restart re-establishes the image with a floor
+/// above the sender's earlier sequences. A DATA and a heartbeat sealed
+/// before that floor, each with a valid MAC, and a DATA under the other
+/// sender's key, are dropped at intake before their MAC
+/// (`auth_before_floor`, `auth_wrong_sender`): nothing is committed and
+/// nothing is rejected by the MAC.
+#[test]
+fn the_production_path_drops_below_the_floor_and_another_senders_key_first() {
+    use karyos_sys::log_buffer::AppendOptions;
+    let (mut rig, b) = group_rig();
+    let _slot = established(&mut rig);
+    for i in 0..8u8 {
+        let _ = rig.log.as_mut().unwrap().publications[0]
+            .append(&[i; 200], AppendOptions::default())
+            .unwrap();
+        for _ in 0..20 {
+            rig.round(true);
+        }
+    }
+    let now = rig.now;
+    let receiver = &mut rig.agents.receiver;
+    receiver.role.restart_receive_side(&receiver.sessions, now);
+    let mut floor = None;
+    // The publisher re-announces once it loses the receiver's liveness.
+    for _ in 0..20_000 {
+        rig.round(true);
+        floor = rig.agents.receiver.role.image_floors().first().copied();
+        if floor.is_some() {
+            break;
+        }
+    }
+    let floor = floor.unwrap_or_else(|| {
+        panic!(
+            "not re-established after the restart: {:?}; sender {:?}; posted {:?}; auth {:?}",
+            rig.agents.receiver.counters(),
+            rig.agents.sender.counters(),
+            rig.agents.receiver.role.posted_challenges().len(),
+            rig.agents.receiver.role.auth_state()
+        )
+    });
+    assert!(
+        floor.seq_floor > 1,
+        "the floor follows the sender's traffic: {floor:?}"
+    );
+    rig.sender_stopped = true;
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    let party = Party::GroupSender {
+        identity: identity(),
+        lane_count: 2,
+    };
+    let mut old = Sealer::new(&group(21, 5), party, alias()).unwrap();
+    old.jump_to(floor.party_epoch, 1);
+    let stale_data = sealed(&mut old, &stale_frame(9, 64, 32));
+    let stale_heartbeat = sealed(&mut old, &stale_frame(9, 0, 0));
+    let mut other = Sealer::new(&group(22, 6), party, alias()).unwrap();
+    other.jump_to(0, floor.seq_floor + 100);
+    let other_data = sealed(&mut other, &stale_frame(9, 128, 32));
+
+    let before = rig.agents.receiver.counters();
+    for datagram in [&stale_data, &stale_heartbeat, &other_data] {
+        inject(&mut rig, b, source, datagram);
+    }
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let after = rig.agents.receiver.counters();
+    assert_eq!(
+        after.auth_before_floor,
+        before.auth_before_floor + 2,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.auth_wrong_sender,
+        before.auth_wrong_sender + 1,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.auth_rejected, before.auth_rejected,
+        "no MAC was the judge"
+    );
+    assert_eq!(after.data_committed, before.data_committed);
+}
+
+/// Review of #1339, impl-b5's first Medium (decision 7) on the production
+/// path: a flood of sealed controls under the roster receiver's key, from
+/// one source, is cut at the source's rate before any MAC.
+#[test]
+fn a_flood_of_receiver_controls_is_rate_limited_before_its_mac() {
+    use crate::agents::roles::publish_auth::GROUP_SOURCE_RATE;
+    let (mut rig, _b) = group_rig();
+    let _slot = established(&mut rig);
+    let a = rig.publisher;
+    let flooder: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let mut forged = Sealer::new(
+        &pairwise(9, 5),
+        Party::Receiver {
+            identity: identity(),
+            receiver_boot_id: [9, 9],
+            receiver_id: 77,
+        },
+        alias(),
+    )
+    .unwrap();
+    let before = rig.agents.sender.counters();
+    // In batches within one round each: the rig's clock does not move
+    // between the datagrams of a batch, so the bucket is not refilled.
+    for _ in 0..40 {
+        for _ in 0..GROUP_SOURCE_RATE / 8 {
+            let datagram = sealed(&mut forged, &[0u8; 32]);
+            inject(&mut rig, a, flooder, &datagram);
+        }
+        rig.round(true);
+    }
+    let after = rig.agents.sender.counters();
+    assert!(
+        after.auth_rate_limited >= before.auth_rate_limited + GROUP_SOURCE_RATE / 2,
+        "{after:?}"
+    );
+}
