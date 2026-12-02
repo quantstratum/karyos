@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Signs the release artifacts of scripts/release-libkaryos.sh with OpenPGP
-# (karyos-deploy ADR-0022, Proposed, after owner decision D62 of
+# (karyos-deploy ADR-0022, Proposed, after owner decision D63 of
 # 2026-12-02, which replaces ADR-0003's cosign and PKCS #11 token): one
 # detached, ASCII-armored signature per archive and for SHA256SUMS,
 # `<file>.asc`, then verifies every one with scripts/verify-release.sh.
