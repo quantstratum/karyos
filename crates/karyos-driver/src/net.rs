@@ -828,6 +828,9 @@ pub(crate) struct ImageSource {
     pub(crate) source: std::net::SocketAddr,
     /// The publication incarnation.
     pub(crate) identity: karyos_protocol::network::Identity,
+    /// On authenticated multicast, the publisher its `group` key names
+    /// (ADR-0129 decision 2); `None` elsewhere.
+    pub(crate) sender: Option<u64>,
 }
 
 /// An installed image and the aggregate that exposes it, if any.

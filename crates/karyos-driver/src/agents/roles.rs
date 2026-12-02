@@ -5061,6 +5061,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         {
             intake.release(image.key.source);
         }
+        // Its source's multicast pin goes with it (ADR-0129; review of
+        // #1339): a pin lives no longer than the image it bound.
+        self.group_sources
+            .release(image.key.alias.stream_id, image.key.source);
         let Installed {
             slot,
             owner,
@@ -6858,6 +6862,16 @@ impl<T: StreamTerms> Intake<'_, T> {
                         mtu: self.image_mtu(answer.alias.stream_id, term.mtu),
                         ..term
                     };
+                    // On multicast, the sender its verified ANSWER's key
+                    // names: the image is credited to it, never to the
+                    // source or session it claims (review of #1339).
+                    let sender = self.role.pending_floor.and_then(|floor| {
+                        self.role
+                            .subscription_auth
+                            .iter()
+                            .find(|auth| auth.group_key() == Some(floor.key_id))
+                            .and_then(SubscriptionAuth::group_publisher)
+                    });
                     let event = SessionEvent::CreateImage {
                         endpoint,
                         source,
@@ -6866,6 +6880,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                         identity,
                         term,
                         joins,
+                        sender,
                         chain,
                     };
                     // Only the accepted ENC ANSWER is kept, with its

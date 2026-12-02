@@ -89,6 +89,10 @@ pub enum SessionEvent {
         term: TermParams,
         /// Each lane's join point.
         joins: Lanes<u64>,
+        /// On authenticated multicast, the publisher its sender's `group`
+        /// key names: the image's sender, whatever source or session it
+        /// claims (ADR-0129 decision 2; review of #1339). `None` elsewhere.
+        sender: Option<u64>,
         /// The conductor's units of the chain.
         chain: ImageChain,
     },

@@ -448,6 +448,20 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         self.exposed_network_image(stream_id, session_id)
     }
 
+    /// The sender of the network image `aggregate` exposes on an
+    /// authenticated multicast channel: the `publisher_id` its `group` key
+    /// names (ADR-0129 decision 2). This, not the source address or the
+    /// session id the image claims, is who sent its data: a session or
+    /// address is the sender's claim, its key is verified. `None` for any
+    /// other image, and for an aggregate that exposes no image.
+    #[must_use]
+    pub fn network_image_sender(&self, aggregate: &AggregateHandle) -> Option<u64> {
+        self.streams
+            .iter()
+            .find(|stream| stream.aggregate.registration == aggregate.registration())
+            .and_then(|stream| stream.source.as_ref()?.sender)
+    }
+
     /// The newest exposed image of `subscription`'s stream, arrived on
     /// its endpoint, whose datagrams come from `source`'s address, any
     /// port: its session and the aggregate exposing it (karyos#1113). A

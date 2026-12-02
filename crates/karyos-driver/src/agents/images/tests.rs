@@ -861,6 +861,7 @@ fn an_accepted_answer_installs_an_image() {
             source,
             identity: installed,
             alias: arrived,
+            sender: None,
         },
     ] = rig.events.as_slice()
     else {
@@ -6093,6 +6094,7 @@ impl<T: StreamTerms> Chain<T> {
             identity: identity(),
             term: term(65_536),
             joins: Lanes::new(&vec![0u64; lanes]).unwrap(),
+            sender: None,
             chain,
         };
         assert!(self.end.events.post(create, event).is_ok());

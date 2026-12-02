@@ -192,6 +192,9 @@ pub(crate) struct SubscriptionAuth {
     /// serve (ADR-0129 decisions 2 and 3): a subscription to several
     /// senders holds one of these per sender. `None` elsewhere.
     group_key: Option<u32>,
+    /// The publisher that `group` key names: the sender of every image
+    /// these keys establish.
+    group_publisher: Option<u64>,
 }
 
 impl SubscriptionAuth {
@@ -284,6 +287,10 @@ impl SubscriptionAuth {
             register,
             receiver_id,
             group_key: group.then_some(channel.key_id),
+            group_publisher: match channel.scope {
+                crate::wire_keys::Scope::Group { publisher_id, .. } => Some(publisher_id),
+                _ => None,
+            },
         })
     }
 
@@ -291,6 +298,11 @@ impl SubscriptionAuth {
     /// (ADR-0129); `None` on every other channel.
     pub(crate) fn group_key(&self) -> Option<u32> {
         self.group_key
+    }
+
+    /// The publisher the one multicast sender's `group` key names.
+    pub(crate) fn group_publisher(&self) -> Option<u64> {
+        self.group_publisher
     }
 
     /// Whether these keys open a SETUP or RSP_SETUP envelope under
@@ -590,7 +602,11 @@ pub(crate) fn envelope_key_id(bytes: &[u8]) -> Option<u32> {
 ///
 /// - A verified SETUP **pins** a source to its key: a later SETUP from the
 ///   same source under another key is refused, so a second authorised
-///   sender cannot take over a source another sender already holds.
+///   sender cannot take over a source another sender already holds. A key
+///   pins at most one source per stream (a later verified SETUP of the key
+///   from another source moves its pin there), and a pin is released when
+///   the image of its source retires: a hostile sender cannot hold more
+///   than its own one source, nor hold any beyond its image's life.
 /// - An unverified DATA header is only a **hint** for an unpinned source
 ///   (an unverified selector takes at most one challenge entry): it never
 ///   replaces or evicts a pin.
@@ -647,6 +663,19 @@ impl GroupSources {
         pinned: bool,
         bound: usize,
     ) -> bool {
+        // A key pins one source per stream: its pin elsewhere moves here,
+        // unless this source is pinned to another key.
+        if pinned {
+            let taken = self.entries.iter().any(|(stream, held, key, pin)| {
+                (*stream, *held) == (stream_id, source) && *pin && *key != key_id
+            });
+            if taken {
+                return false;
+            }
+            self.entries.retain(|(stream, held, key, pin)| {
+                !(*stream == stream_id && *key == key_id && *pin && *held != source)
+            });
+        }
         if let Some(entry) = self
             .entries
             .iter_mut()
@@ -683,6 +712,15 @@ impl GroupSources {
             self.entries.push((stream_id, source, key_id, pinned));
         }
         true
+    }
+
+    /// Releases what `source` holds for `stream_id`, its pin, hint and
+    /// challenge, when its image retires.
+    pub(crate) fn release(&mut self, stream_id: i32, source: std::net::SocketAddr) {
+        self.entries
+            .retain(|(stream, held, ..)| (*stream, *held) != (stream_id, source));
+        self.challenged
+            .retain(|(stream, held, _)| (*stream, *held) != (stream_id, source));
     }
 
     /// The key `source` sends `stream_id` under: pinned, or hinted.

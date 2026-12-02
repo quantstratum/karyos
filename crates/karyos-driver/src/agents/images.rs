@@ -127,6 +127,9 @@ pub enum ImageEvent {
         identity: Identity,
         /// The alias it arrived under.
         alias: Alias,
+        /// On authenticated multicast, the publisher its `group` key names
+        /// (ADR-0129 decision 2): the image's sender; `None` elsewhere.
+        sender: Option<u64>,
     },
     /// The image was not installed; its storage is freed.
     Released {
@@ -247,6 +250,8 @@ struct Image<T: StreamTerms> {
     source: std::net::SocketAddr,
     identity: Identity,
     alias: Alias,
+    /// On authenticated multicast, the publisher its `group` key names.
+    sender: Option<u64>,
     lanes: Vec<Arc<LogBuffer<T>>>,
     /// Term bytes charged to the budget.
     charge: u64,
@@ -545,12 +550,13 @@ impl<T: StreamTerms> ImageTable<T> {
                 identity,
                 term,
                 joins,
+                sender,
                 chain,
             } => {
                 if let Some(event) = self.create(
                     link,
                     lanes,
-                    (endpoint, source),
+                    (endpoint, source, sender),
                     alias,
                     slot,
                     identity,
@@ -576,6 +582,7 @@ impl<T: StreamTerms> ImageTable<T> {
                         source: image.source,
                         identity: image.identity,
                         alias: image.alias,
+                        sender: image.sender,
                     });
                 }
                 _ => self.counters.bump(|c| &mut c.stale_replies),
@@ -634,7 +641,7 @@ impl<T: StreamTerms> ImageTable<T> {
         &mut self,
         link: &SessionLink<T>,
         lanes_source: &mut LaneSource<'_>,
-        (endpoint, source): (EndpointId, std::net::SocketAddr),
+        (endpoint, source, sender): (EndpointId, std::net::SocketAddr, Option<u64>),
         alias: Alias,
         slot: SlotRef,
         identity: Identity,
@@ -669,6 +676,7 @@ impl<T: StreamTerms> ImageTable<T> {
             source,
             identity,
             alias,
+            sender,
             lanes,
             charge,
             reclaimed,

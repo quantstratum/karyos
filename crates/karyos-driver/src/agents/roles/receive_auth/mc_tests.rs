@@ -284,3 +284,42 @@ fn the_floor_reads_the_selectors_the_sealer_wrote() {
     assert_eq!(super::envelope_selectors(&datagram), Some((21, 3, 4_242)));
     assert_eq!(super::envelope_key_id(&datagram), Some(21));
 }
+
+/// Review of #1339 (impl-b5, re-review): a key pins at most one source per
+/// stream, so a hostile sender cannot pin a set of spoofed addresses; its
+/// pin moves with its latest verified SETUP, and a released pin (its image
+/// retired) frees the source for another sender.
+#[test]
+fn a_key_pins_one_source_and_a_retired_image_releases_it() {
+    use super::GroupSources;
+    let (a, b, c) = (
+        "10.0.0.1:1".parse().unwrap(),
+        "10.0.0.2:1".parse().unwrap(),
+        "10.0.0.3:1".parse().unwrap(),
+    );
+    let mut sources = GroupSources::default();
+    sources.reserve(2);
+    // B's key 22 tries to pin two addresses: only its latest holds.
+    assert!(sources.pin(6, a, 22, 2));
+    assert!(sources.pin(6, b, 22, 2));
+    assert_eq!(
+        (sources.key_of(6, a), sources.key_of(6, b)),
+        (None, Some(22))
+    );
+    // The first address is free for its real sender, key 21.
+    assert!(sources.pin(6, a, 21, 2));
+    assert!(!sources.pin(6, a, 22, 2), "a pinned source holds");
+    // A table full of pins still admits a pin that moves.
+    assert!(sources.pin(6, c, 22, 2));
+    assert_eq!(
+        (sources.key_of(6, b), sources.key_of(6, c)),
+        (None, Some(22))
+    );
+    // The image of `a` retires: its pin and challenge go, and another key
+    // may pin it.
+    sources.challenged(6, a, 21, 2);
+    sources.release(6, a);
+    assert_eq!(sources.key_of(6, a), None);
+    assert!(!sources.answers(6, a, 21));
+    assert!(sources.pin(6, a, 23, 2));
+}

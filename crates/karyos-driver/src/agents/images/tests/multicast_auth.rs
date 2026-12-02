@@ -89,10 +89,15 @@ fn setup_sealed(file: &KeyFile, frames: &[u8]) -> Vec<u8> {
 }
 
 fn announce() -> Vec<u8> {
+    announce_as(identity())
+}
+
+/// An ANNOUNCE of `who` on the test alias.
+fn announce_as(who: Identity) -> Vec<u8> {
     let mut out = [0u8; 128];
     let length = Control::SetupAnnounce(SetupAnnounce {
         alias: alias(),
-        identity: identity(),
+        identity: who,
         term: term(65_536),
         lane_count: 2,
     })
@@ -328,5 +333,140 @@ fn a_flood_of_receiver_controls_is_rate_limited_before_its_mac() {
     assert!(
         after.auth_rate_limited >= before.auth_rate_limited + GROUP_SOURCE_RATE / 2,
         "{after:?}"
+    );
+}
+
+/// Review of #1339 (impl-b5, re-review), production path: a hostile sender
+/// B cannot lock real senders out by pinning spoofed addresses. Its key
+/// pins one source at a time, so after B's verified ANNOUNCEs from two
+/// spoofed addresses, sender A's ANNOUNCE from its own address is still
+/// pinned and challenged. At fc2bcdee B's two pins fill the stream's table
+/// and A is refused.
+#[test]
+fn a_sender_pinning_spoofed_addresses_cannot_lock_out_another() {
+    let (mut rig, b) = group_rig();
+    rig.sender_stopped = true;
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let spoofed: [SocketAddr; 2] = [
+        "127.0.0.1:41001".parse().unwrap(),
+        "127.0.0.1:41002".parse().unwrap(),
+    ];
+    // B's own publication, a distinct incarnation from A's.
+    let b_identity = Identity {
+        driver_id: [0xB, 0xB],
+        ..identity()
+    };
+    for source in spoofed {
+        inject(
+            &mut rig,
+            b,
+            source,
+            &setup_sealed(&group(22, 6), &announce_as(b_identity)),
+        );
+        for _ in 0..5 {
+            rig.round(true);
+        }
+    }
+    let challenges = rig.agents.receiver.role.posted_challenges().len();
+    let before = rig.agents.receiver.counters();
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(
+        &mut rig,
+        b,
+        source,
+        &setup_sealed(&group(21, 5), &announce()),
+    );
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let after = rig.agents.receiver.counters();
+    assert_eq!(
+        after.auth_wrong_sender, before.auth_wrong_sender,
+        "A is not locked out: {after:?}"
+    );
+    assert!(
+        rig.agents.receiver.role.posted_challenges().len() > challenges,
+        "A's ANNOUNCE is not challenged: before {before:?} after {after:?} posted {:?}",
+        rig.agents.receiver.role.posted_challenges()
+    );
+}
+
+/// Review of #1339 (impl-b5 and impl-b6, joint), production path: sender B
+/// announces A's session first, from A's own address, and binds an image
+/// under its key 22. That image is credited to B's publisher 6, the one its
+/// key names, never to A; A's own DATA from that address, under A's key 21,
+/// is refused for it and credited to nobody.
+#[test]
+fn a_session_claimed_first_by_another_sender_is_credited_to_that_sender() {
+    let (mut rig, b) = group_rig();
+    rig.sender_stopped = true;
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let source = rig.endpoints.local_address(rig.publisher).unwrap();
+    inject(
+        &mut rig,
+        b,
+        source,
+        &setup_sealed(&group(22, 6), &announce()),
+    );
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let challenge = last_challenge(&rig).expect("B's ANNOUNCE is challenged");
+    inject(
+        &mut rig,
+        b,
+        source,
+        &setup_sealed(&group(22, 6), &auth_mc_answer(challenge, 0)),
+    );
+    for _ in 0..50 {
+        rig.round(true);
+    }
+    let installed: Vec<_> = rig
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            ImageEvent::Installed {
+                alias: arrived,
+                sender,
+                ..
+            } => Some((*arrived, *sender)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        installed,
+        [(alias(), Some(6))],
+        "A's session, credited to B's publisher"
+    );
+    let before = rig.agents.receiver.counters();
+    let mut a = Sealer::new(
+        &group(21, 5),
+        Party::GroupSender {
+            identity: identity(),
+            lane_count: 2,
+        },
+        alias(),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let datagram = sealed(&mut a, &stale_frame(9, 64, 32));
+        inject(&mut rig, b, source, &datagram);
+    }
+    for _ in 0..20 {
+        rig.round(true);
+    }
+    let after = rig.agents.receiver.counters();
+    assert_eq!(
+        after.auth_wrong_sender,
+        before.auth_wrong_sender + 3,
+        "{after:?}"
+    );
+    assert_eq!(
+        after.data_committed, before.data_committed,
+        "nothing of A's credited to B"
     );
 }

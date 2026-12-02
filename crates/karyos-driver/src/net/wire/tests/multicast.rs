@@ -498,6 +498,21 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         .collect();
     floors.sort_unstable();
     assert_eq!(floors, [21, 22], "each image bound to its own sender's key");
+    // Each image is credited to the publisher its key names (ADR-0129
+    // decision 2), whatever session or address it claims.
+    let mut senders: Vec<(i32, Option<u64>)> = receiver
+        .network_images(STREAM)
+        .iter()
+        .map(|(handle, _)| {
+            let session = [1, 2]
+                .into_iter()
+                .find(|session| receiver.network_image(STREAM, *session).as_ref() == Some(handle))
+                .unwrap();
+            (session, receiver.network_image_sender(handle))
+        })
+        .collect();
+    senders.sort_unstable();
+    assert_eq!(senders, [(1, Some(5)), (2, Some(6))]);
 
     let images = [
         receiver.network_image(STREAM, 1).unwrap(),
