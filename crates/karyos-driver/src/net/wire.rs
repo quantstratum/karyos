@@ -149,7 +149,26 @@ pub(crate) fn unsupported(
     use karyos_protocol::channel::{ControlMode, Destination};
 
     match &channel.destination {
-        Destination::Multicast { .. } => return Some(Op::Multicast),
+        // Authenticated single-path multicast (ADR-0129): one `group` key
+        // per sender. Not with a guard authority: an abort names one bound
+        // receiver. Encrypted multicast stays refused (ADR-0129 section 8).
+        Destination::Multicast { .. } => {
+            use karyos_protocol::channel::Security;
+            // A multicast channel names its senders (ADR-0129 decision 2);
+            // one built without them is not authenticated multicast.
+            if !matches!(&channel.security, Security::Authenticated(auth)
+                if auth.authority.is_none() && !auth.senders.as_slice().is_empty())
+            {
+                return Some(Op::Multicast);
+            }
+        }
+        // A sender list belongs to multicast only.
+        _ if matches!(&channel.security,
+            karyos_protocol::channel::Security::Authenticated(auth)
+                if !auth.senders.as_slice().is_empty()) =>
+        {
+            return Some(Op::Multicast);
+        }
         // A dynamic publication or registering subscription is protected
         // by its roster (ADR-0130); an authenticated one without a guard
         // authority, as a manual list.
@@ -605,6 +624,10 @@ pub(crate) struct SubscriptionKeys {
     pub(crate) channel: KeyFile,
     /// The pairwise signing key.
     pub(crate) pairwise: KeyFile,
+    /// On a multicast subscription to several senders (ADR-0129 decision
+    /// 3), each further sender's `group` file and this receiver's pairwise
+    /// signing file for it, in configuration order; empty otherwise.
+    pub(crate) others: Vec<(KeyFile, KeyFile)>,
     /// The view the binding applies at once.
     pub(crate) view: Arc<KeyView>,
     /// The binding's installation id, which its cleanup names.
@@ -900,9 +923,15 @@ impl WireKeys {
         if self.store.is_disabled() {
             return Err(refused(AuthRefusal::KeyStoreDisabled));
         }
+        // A multicast publication sends under its own `group` key only
+        // (ADR-0129 decision 2): it names exactly one sender, itself; a
+        // `channel` file is refused there and a `group` file elsewhere.
+        if channel.senders.as_slice().len() > 1 {
+            return Err(refused(AuthRefusal::ChannelScope));
+        }
         let signing = view
             .signing(channel.channel_key_id)
-            .filter(|file| file.purpose == Purpose::Channel)
+            .filter(|file| file.purpose == key_purpose(channel))
             .ok_or_else(|| refused(AuthRefusal::ChannelKey))?;
         // The complete scope (wire-key-files.md section 2.2): the
         // channel's id and the publication's stream, and the pair's
@@ -1129,7 +1158,8 @@ impl WireKeys {
                                 } => {
                                     receiver_id == receiver && publisher_id == channel.publisher_id
                                 }
-                                Scope::Authority { .. } => false,
+                                // A `group` file is `authenticated` only (ADR-0129).
+                                Scope::Group { .. } | Scope::Authority { .. } => false,
                             }
                     })
                     .collect();
@@ -1485,7 +1515,7 @@ impl WireKeys {
             .verifying(channel.channel_key_id)
             .into_iter()
             .flatten()
-            .filter(|file| file.purpose == Purpose::Channel)
+            .filter(|file| file.purpose == key_purpose(channel))
             .collect();
         // The complete scope (ADM-2): every file of the key is the
         // channel's and the stream's.
@@ -1509,6 +1539,55 @@ impl WireKeys {
         {
             return Err(refused(AuthRefusal::PairwiseScope));
         }
+        // Every further authorised sender of a multicast subscription
+        // (ADR-0129 decision 3): its `group` file, verifying, and this
+        // receiver's pairwise file for it, signing; aligned in the
+        // configuration.
+        let mut others = Vec::new();
+        let senders = channel.senders.as_slice();
+        if senders.len() > 1 {
+            let pairs = channel.receivers.as_slice();
+            if pairs.len() != senders.len() || !channel.receivers.one_receiver() {
+                return Err(refused(AuthRefusal::PairwiseKey));
+            }
+            for (sender, pair) in senders.iter().zip(pairs).skip(1) {
+                let scope = group_scope(channel, stream_id, sender.publisher_id);
+                let files: Vec<&KeyFile> = view
+                    .verifying(sender.group_key_id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|file| file.purpose == Purpose::Group)
+                    .collect();
+                if files.iter().any(|file| file.scope != scope)
+                    || self.bound_elsewhere(sender.group_key_id, &scope)
+                {
+                    return Err(refused(AuthRefusal::ChannelScope));
+                }
+                let group = files
+                    .into_iter()
+                    .max_by_key(|file| file.file_epoch)
+                    .ok_or_else(|| refused(AuthRefusal::ChannelKey))?;
+                let own = Scope::Pairwise {
+                    receiver_id: pair.receiver_id,
+                    publisher_id: sender.publisher_id,
+                };
+                let pairwise = view
+                    .signing(pair.pairwise_key_id)
+                    .filter(|file| file.purpose == Purpose::Pairwise)
+                    .ok_or_else(|| refused(AuthRefusal::PairwiseKey))?;
+                if pairwise.scope != own || self.bound_elsewhere(pair.pairwise_key_id, &own) {
+                    return Err(refused(AuthRefusal::PairwiseScope));
+                }
+                others.push((
+                    sender.group_key_id,
+                    scope,
+                    pair.pairwise_key_id,
+                    own,
+                    group,
+                    pairwise,
+                ));
+            }
+        }
         let aborted = channel.authority.map(|_| self.aborted.clone());
         if let Some(authority) = channel.authority {
             let valid = view
@@ -1530,9 +1609,20 @@ impl WireKeys {
         }
         self.bind_scope(channel.channel_key_id, channel_scope);
         self.bind_scope(channel.pairwise_key_id, pair_scope);
+        let others = others
+            .into_iter()
+            .map(
+                |(group_key, group_scope, pair_key, pair_scope, group, pairwise)| {
+                    self.bind_scope(group_key, group_scope);
+                    self.bind_scope(pair_key, pair_scope);
+                    (duplicate(group), duplicate(pairwise))
+                },
+            )
+            .collect();
         Ok(SubscriptionKeys {
             channel: duplicate(verifying),
             pairwise: duplicate(pairwise),
+            others,
             view,
             installation: self.next_installation(),
             aborted,
@@ -1567,11 +1657,39 @@ impl WireKeys {
     }
 }
 
-/// The scope a channel key file of `channel` on `stream_id` names.
+/// The scope a channel key file of `channel` on `stream_id` names: on
+/// multicast, the `group` file of its first sender (ADR-0129 decision 2).
 fn channel_scope(channel: &AuthenticatedChannel, stream_id: i32) -> Scope {
-    Scope::Channel {
+    if channel.senders.as_slice().is_empty() {
+        Scope::Channel {
+            channel_id: channel.channel_id,
+            stream_id,
+        }
+    } else {
+        Scope::Group {
+            channel_id: channel.channel_id,
+            stream_id,
+            publisher_id: channel.publisher_id,
+        }
+    }
+}
+
+/// The scope the `group` file of `channel`'s sender `publisher_id` names.
+fn group_scope(channel: &AuthenticatedChannel, stream_id: i32, publisher_id: u64) -> Scope {
+    Scope::Group {
         channel_id: channel.channel_id,
         stream_id,
+        publisher_id,
+    }
+}
+
+/// The purpose of `channel`'s channel key: `group` on multicast, where a
+/// `channel` file is refused (ADR-0129 decision 2), `channel` elsewhere.
+fn key_purpose(channel: &AuthenticatedChannel) -> Purpose {
+    if channel.senders.as_slice().is_empty() {
+        Purpose::Channel
+    } else {
+        Purpose::Group
     }
 }
 
@@ -1609,7 +1727,7 @@ fn serves(file: &KeyFile, authority_id: u64, guard_id: u64) -> bool {
                     .get(..*guard_count)
                     .is_some_and(|guards| guards.contains(&guard_id))
         }
-        Scope::Channel { .. } | Scope::Pairwise { .. } => false,
+        Scope::Channel { .. } | Scope::Group { .. } | Scope::Pairwise { .. } => false,
     }
 }
 

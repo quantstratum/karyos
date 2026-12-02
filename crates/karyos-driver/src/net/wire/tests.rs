@@ -212,6 +212,7 @@ fn auth(authority: Option<ChannelAuthority>) -> AuthenticatedChannel {
         pairwise_key_id: 9,
         receiver_id: RECEIVER,
         receivers: karyos_protocol::channel::ChannelReceivers::one(9, RECEIVER),
+        senders: karyos_protocol::channel::ChannelSenders::NONE,
         authority,
     }
 }
@@ -1698,6 +1699,10 @@ mod dynamic_registration;
 /// The authenticated profile challenge-table ceilings at admission
 /// (ADR-0086 section 6; H8 R5-04).
 mod challenge_ceilings;
+
+/// Authenticated multicast admission: one `group` key per sender, the
+/// receiver roster (ADR-0129; karyos#649).
+mod multicast;
 
 /// H8 RLD-4: freshness is granted only once a reload has completed and
 /// both roles have applied its view, and it runs the revocation bound

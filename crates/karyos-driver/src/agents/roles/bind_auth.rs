@@ -67,6 +67,10 @@ pub(crate) enum Binding {
     /// guard it admits, and the view to apply at once.
     Subscription {
         auth: SubscriptionAuth,
+        /// On authenticated multicast, the keys of each further authorised
+        /// sender, one [`SubscriptionAuth`] per `group` key (ADR-0129
+        /// decision 3); empty elsewhere.
+        others: Vec<SubscriptionAuth>,
         authority: Option<BoundAuthority>,
         view: Arc<KeyView>,
         /// Its installation id, which its cleanup names.
@@ -376,6 +380,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
             }
             Binding::Subscription {
                 auth,
+                others,
                 authority,
                 view,
                 installation,
@@ -415,7 +420,13 @@ impl<T: StreamTerms> ReceiverRole<T> {
                         },
                     ));
                 }
+                // Each multicast sender's source and challenge entries are
+                // reserved now: nothing is allocated on input (ADR-0129
+                // decision 7).
+                let senders = usize::from(auth.group_key().is_some()) + others.len();
+                self.group_sources.reserve(senders);
                 self.subscription_auth.push(auth);
+                self.subscription_auth.extend(others);
                 self.auth_installs.push((endpoint, stream_id, installation));
                 // The trusted authorities and every key of the receive side
                 // follow the view the binding was checked against.

@@ -1706,6 +1706,7 @@ impl Writer {
     }
 }
 
+pub mod auth_multicast;
 pub mod authenticated;
 pub mod encrypted;
 

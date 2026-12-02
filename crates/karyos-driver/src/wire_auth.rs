@@ -21,8 +21,11 @@
 //!
 //! Nothing here is wired into the data path yet, and no channel can be
 //! `authenticated`: `karyos_protocol::channel` still refuses the class.
-//! Multicast with several authorised senders is out (ADR-0086 open point
-//! 6), so [`Party::Sender`] always salts with the unicast establishment.
+//! [`Party::Sender`] always salts with the unicast establishment. On an
+//! authenticated multicast channel each authorised sender has its own
+//! `group` key (ADR-0129 decision 2, closing ADR-0086 open point 6):
+//! [`Party::GroupSender`] derives domain 1 from it with an empty salt, and
+//! [`ProofKind::GroupSetup`] the SETUP proof of domain 5.
 
 use karyos_protocol::network::{Alias, Identity};
 use karyos_protocol::protection::hmac_sha256::{
@@ -118,6 +121,16 @@ impl Checked {
     pub fn opened(&self) -> Opened {
         self.opened
     }
+
+    /// The file epoch of the key that verified it.
+    pub fn file_epoch(&self) -> u32 {
+        self.file_epoch
+    }
+
+    /// The in-band `party_epoch` it was sealed under.
+    pub fn party_epoch(&self) -> u8 {
+        self.party_epoch
+    }
 }
 
 /// The party a domain 1 or 4 key is derived for (ADR-0086 section 4).
@@ -136,6 +149,14 @@ pub enum Party {
         /// The establishment's challenge nonce.
         nonce: [u64; 2],
     },
+    /// The sender of an authenticated multicast publication, domain 1
+    /// (ADR-0129 decision 3): its own `group` key, an empty salt.
+    GroupSender {
+        /// The full publication identity.
+        identity: Identity,
+        /// Lanes 0 to `lane_count - 1`.
+        lane_count: u8,
+    },
     /// A receiver of a publication, domain 4.
     Receiver {
         /// The full publication identity.
@@ -153,7 +174,8 @@ impl Party {
     /// a key already checked against its file.
     fn same_scope(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Sender { .. }, Self::Sender { .. }) => true,
+            (Self::Sender { .. }, Self::Sender { .. })
+            | (Self::GroupSender { .. }, Self::GroupSender { .. }) => true,
             (
                 Self::Receiver {
                     receiver_id: mine, ..
@@ -169,7 +191,7 @@ impl Party {
 
     fn domain(&self) -> Domain {
         match self {
-            Self::Sender { .. } => Domain::Data,
+            Self::Sender { .. } | Self::GroupSender { .. } => Domain::Data,
             Self::Receiver { .. } => Domain::ReceiverToPublisher,
         }
     }
@@ -189,6 +211,18 @@ impl Party {
                 key_id,
                 profile_id: PROFILE_ID,
                 unicast: Some((receiver_boot_id, nonce)),
+            },
+            Self::GroupSender {
+                identity,
+                lane_count,
+            } => Context::Data {
+                file_epoch,
+                party_epoch,
+                identity,
+                lane_count,
+                key_id,
+                profile_id: PROFILE_ID,
+                unicast: None,
             },
             Self::Receiver {
                 identity,
@@ -213,6 +247,11 @@ impl Party {
     fn check(&self, file: &KeyFile) -> Result<(), KeyError> {
         match (self, &file.scope) {
             (Self::Sender { .. }, Scope::Channel { .. }) if file.purpose == Purpose::Channel => {
+                Ok(())
+            }
+            // A multicast sender's key names its one publisher; that it is
+            // this publication's is checked where channels map to key ids.
+            (Self::GroupSender { .. }, Scope::Group { .. }) if file.purpose == Purpose::Group => {
                 Ok(())
             }
             (
@@ -259,10 +298,8 @@ fn binding(domain: Domain, party_epoch: u8, alias: Alias, key_id: u32) -> Bindin
 /// The `party_epoch` and `key_id` of a datagram, read before its tag only
 /// to pick the key that checks it.
 fn header_selectors(datagram: &[u8]) -> Option<(u8, u32)> {
-    let header = datagram.get(..HEADER_LEN)?;
-    let party_epoch = *header.get(11)?;
-    let key_id = u32::from_le_bytes(header.get(20..24)?.try_into().ok()?);
-    Some((party_epoch, key_id))
+    let selectors = karyos_protocol::protection::hmac_sha256::selectors(datagram)?;
+    Some((selectors.party_epoch, selectors.key_id))
 }
 
 /// Tags one party's datagrams in domain 1 or 4.
@@ -436,6 +473,21 @@ impl Sealer {
     #[must_use]
     pub fn party_epoch(&self) -> u8 {
         self.party_epoch
+    }
+
+    /// Where its next datagram will be sealed: the file epoch, the in-band
+    /// `party_epoch` and the `envelope_seq`, after the move to the next
+    /// in-band epoch that [`Sealer::seal`] makes at [`ROTATE_AT`]. An
+    /// authenticated multicast ANSWER states it as its floor (ADR-0129
+    /// decision 4).
+    #[must_use]
+    pub fn position(&self) -> (u32, u8, u64) {
+        let seq = self.profile.next_seq();
+        if seq >= ROTATE_AT && self.party_epoch < u8::MAX {
+            (self.file_epoch, self.party_epoch.saturating_add(1), 0)
+        } else {
+            (self.file_epoch, self.party_epoch, seq)
+        }
     }
 
     /// Whether [`Sealer::seal`] can seal one more datagram: false once the
@@ -703,6 +755,11 @@ impl Verifier {
     #[must_use]
     pub fn key_id(&self) -> u32 {
         self.key_id
+    }
+
+    /// The file epochs this verifier holds keys of, at most two.
+    pub fn file_epochs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.epochs.iter().flatten().map(|keys| keys.file_epoch)
     }
 
     /// Applies the store's current key set (H8 finding 4): the files that
@@ -1433,6 +1490,10 @@ impl core::fmt::Debug for Proof {
 pub enum ProofKind {
     /// The SETUP proof under a channel key, domain 5.
     Setup,
+    /// The SETUP proof of one authorised sender of an authenticated
+    /// multicast channel, under its `group` key, domain 5 (ADR-0129
+    /// decision 3).
+    GroupSetup,
     /// RSP_SETUP under the pairwise key of `receiver_id`, domain 6.
     RspSetup {
         /// The receiver of the pair.
@@ -1462,7 +1523,8 @@ pub struct Proved {
 impl ProofKind {
     fn check(self, file: &KeyFile) -> Result<(), KeyError> {
         match (self, &file.scope, file.purpose) {
-            (Self::Setup, Scope::Channel { .. }, Purpose::Channel) => Ok(()),
+            (Self::Setup, Scope::Channel { .. }, Purpose::Channel)
+            | (Self::GroupSetup, Scope::Group { .. }, Purpose::Group) => Ok(()),
             (
                 Self::RspSetup { receiver_id } | Self::Register { receiver_id },
                 Scope::Pairwise {
@@ -1482,7 +1544,7 @@ impl ProofKind {
 
     fn domain(self) -> Domain {
         match self {
-            Self::Setup => Domain::SetupProof,
+            Self::Setup | Self::GroupSetup => Domain::SetupProof,
             Self::RspSetup { .. } => Domain::RspSetup,
             Self::Register { .. } => Domain::Register,
         }
@@ -1495,7 +1557,7 @@ impl ProofKind {
     ) -> Result<(Zeroizing<[u8; KEY_LEN]>, HmacSha256), KeyError> {
         self.check(file)?;
         let context = match self {
-            Self::Setup => Context::Setup {
+            Self::Setup | Self::GroupSetup => Context::Setup {
                 file_epoch: file.file_epoch,
                 key_id: file.key_id,
                 profile_id: PROFILE_ID,
@@ -2010,3 +2072,68 @@ impl BootTable {
 mod tests;
 #[cfg(test)]
 mod vectors;
+
+/// The sequence floor an authenticated multicast receiver installs for an
+/// image from the AUTH MC ANSWER it accepted (ADR-0129 decision 4): the
+/// epoch pair of the sender's domain 1 key and the first `envelope_seq` it
+/// will use under that pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeqFloor {
+    /// The `group` key the image is bound to: the ANSWER's `key_id`.
+    pub key_id: u32,
+    /// The file epoch of the sender's domain 1 key.
+    pub file_epoch: u32,
+    /// The sender's domain 1 `party_epoch`.
+    pub party_epoch: u8,
+    /// The first sequence processed under that pair.
+    pub seq_floor: u64,
+}
+
+/// Why a domain 1 datagram is dropped by [`SeqFloor::admits`], before its
+/// MAC is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorDrop {
+    /// Under another `key_id` than the image's (`auth_wrong_sender`).
+    WrongSender,
+    /// Under an earlier epoch pair, or below the floor of its pair
+    /// (`auth_before_floor`).
+    BeforeFloor,
+}
+
+impl SeqFloor {
+    /// Whether a domain 1 datagram whose envelope names `key_id`,
+    /// `file_epoch`, `party_epoch` and `seq` may go on to its MAC check:
+    /// under the floor's pair at or above `seq_floor`, or under a later
+    /// pair of the same key (a later file epoch, or a later party epoch of
+    /// the same file epoch). Reads only the envelope's fixed fields; the
+    /// MAC and the replay window decide afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The [`FloorDrop`]: the datagram moves no window, refreshes no
+    /// liveness and is not delivered.
+    pub fn admits(
+        &self,
+        key_id: u32,
+        file_epoch: u32,
+        party_epoch: u8,
+        seq: u64,
+    ) -> Result<(), FloorDrop> {
+        if key_id != self.key_id {
+            return Err(FloorDrop::WrongSender);
+        }
+        let later = file_epoch > self.file_epoch
+            || (file_epoch == self.file_epoch && party_epoch > self.party_epoch);
+        let at_or_above = file_epoch == self.file_epoch
+            && party_epoch == self.party_epoch
+            && seq >= self.seq_floor;
+        if later || at_or_above {
+            Ok(())
+        } else {
+            Err(FloorDrop::BeforeFloor)
+        }
+    }
+}
+
+#[cfg(test)]
+mod mc_vectors;

@@ -861,6 +861,7 @@ fn an_accepted_answer_installs_an_image() {
             source,
             identity: installed,
             alias: arrived,
+            sender: None,
         },
     ] = rig.events.as_slice()
     else {
@@ -6093,6 +6094,7 @@ impl<T: StreamTerms> Chain<T> {
             identity: identity(),
             term: term(65_536),
             joins: Lanes::new(&vec![0u64; lanes]).unwrap(),
+            sender: None,
             chain,
         };
         assert!(self.end.events.post(create, event).is_ok());
@@ -11629,6 +11631,10 @@ fn an_install_whose_high_water_cannot_be_committed_is_refused() {
 }
 /// H8 round 4: insufficient evidence raised and missing properties (karyos#648).
 mod invariants_r4;
+/// Authenticated multicast on the production paths (ADR-0129; review of
+/// #1339).
+#[cfg(test)]
+mod multicast_auth;
 /// H10 R4 evidence for the encrypted class: timed, ignored (manifest 7).
 mod r4_flood;
 #[cfg(test)]

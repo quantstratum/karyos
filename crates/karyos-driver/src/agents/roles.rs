@@ -286,6 +286,14 @@ pub struct ReceiverCounters {
     /// Images of an authenticated subscription whose keys could not be
     /// made: not installed (fail closed).
     pub auth_install_refused: u64,
+    /// Authenticated multicast DATA, heartbeats and sender controls below
+    /// their image's sequence floor, or under an earlier epoch pair:
+    /// dropped before the MAC; no window, liveness or delivery (ADR-0129
+    /// decision 4).
+    pub auth_before_floor: u64,
+    /// Authenticated multicast datagrams for an image under another
+    /// sender's `group` key: dropped before the MAC (ADR-0129 decision 3).
+    pub auth_wrong_sender: u64,
     /// Sealed controls of a receiver for an authenticated publication on
     /// this driver that a full control ring dropped.
     pub ring_full_sealed: u64,
@@ -539,6 +547,10 @@ pub struct SenderCounters {
     /// RSP_SETUPs of another receiver than an authenticated publication's
     /// single one: refused, nothing bound or replaced.
     pub auth_other_receiver: u64,
+    /// Domain 4 and 6 datagrams of an authenticated multicast publication
+    /// over its per-source or per-publication rate: dropped before their
+    /// MAC (ADR-0129 decision 7).
+    pub auth_rate_limited: u64,
     /// SESSION_ABORTs signed and sent (one per bound receiver).
     pub aborts_sent: u64,
     /// SESSION_ABORT_ACKs verified in domain 4.
@@ -1121,8 +1133,18 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// receivers' envelopes go to the sender agent undecoded, their bare
     /// controls are dropped.
     published_auth: Vec<(EndpointId, Alias)>,
-    /// The authenticated subscriptions.
+    /// The authenticated subscriptions: one entry per subscription, or on
+    /// authenticated multicast one per authorised sender (ADR-0129).
     subscription_auth: Vec<SubscriptionAuth>,
+    /// On authenticated multicast, the `group` key each publisher source of
+    /// a stream was last seen under: a verified SETUP's, or for a SOLICIT
+    /// an unverified DATA's (ADR-0129 decision 3: an unverified selector
+    /// takes at most one challenge entry). Its CHALLENGEs and SOLICITs go
+    /// under this receiver's pairwise key for that sender.
+    group_sources: receive_auth::GroupSources,
+    /// The floor of the AUTH MC ANSWER being handled verified, for the
+    /// chain it creates (ADR-0129 decision 4); taken by that chain.
+    pending_floor: Option<crate::wire_auth::SeqFloor>,
     /// The encrypted subscriptions, images and publications (ADR-0114).
     enc: receive_enc::ReceiverEnc,
     /// A SETUP ANNOUNCE or ANSWER being handled verified under its
@@ -1760,6 +1782,10 @@ struct Chain {
     /// its keys at the stated epochs. Held with the chain, so it lives
     /// exactly as long as the installation it serves (H8-27).
     enc: Option<karyos_protocol::network::encrypted::EncAnswer>,
+    /// An authenticated multicast establishment's AUTH MC ANSWER floor: its
+    /// image verifies under that sender's `group` key only, from the floor
+    /// (ADR-0129 decision 4).
+    floor: Option<crate::wire_auth::SeqFloor>,
 }
 
 /// An installed image: its receive owner, binding, SM cadence and
@@ -2580,6 +2606,8 @@ pub(super) fn roles<T: StreamTerms>(
             auth_unattributed: AuthRejections::default(),
             published_auth: Vec::new(),
             subscription_auth: Vec::new(),
+            group_sources: receive_auth::GroupSources::default(),
+            pending_floor: None,
             enc: receive_enc::ReceiverEnc::new(config.enc_verify, config.enc_shards),
             verified_setup: false,
             signed: None,
@@ -3550,6 +3578,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// Makes a subscription authenticated with `auth` (tests).
     #[cfg(test)]
     pub(super) fn authenticate_subscription(&mut self, auth: SubscriptionAuth) {
+        if auth.group_key().is_some() {
+            self.group_sources.reserve(1);
+        }
         self.subscription_auth.push(auth);
     }
 
@@ -4260,19 +4291,38 @@ impl<T: StreamTerms> ReceiverRole<T> {
         });
         // An authenticated subscription's image derives its keys for this
         // establishment, or is not installed (fail closed).
-        let auth = match self
+        // On authenticated multicast, the keys of the sender whose AUTH MC
+        // ANSWER established it; a stream with authenticated keys never
+        // installs an image none of them serves (fail closed).
+        let group = chain.floor.map(|floor| floor.key_id);
+        let authenticated = self
             .subscription_auth
             .iter()
-            .find(|auth| auth.endpoint == key.endpoint && auth.stream_id == key.alias.stream_id)
-        {
+            .any(|auth| auth.endpoint == key.endpoint && auth.stream_id == key.alias.stream_id);
+        let serving = self.subscription_auth.iter().find(|auth| {
+            auth.endpoint == key.endpoint
+                && auth.stream_id == key.alias.stream_id
+                && auth.group_key() == group
+        });
+        if authenticated && serving.is_none() {
+            self.count(|c| &mut c.auth_install_refused);
+            return Err(Some(chain.retire));
+        }
+        let auth = match serving {
             None => None,
             Some(subscription) => {
                 let boot = self.sessions.boot_id();
-                let sender = crate::wire_auth::Party::Sender {
-                    identity,
-                    lane_count: chain.lane_count,
-                    receiver_boot_id: boot,
-                    nonce: chain.nonce,
+                let sender = match chain.floor {
+                    Some(_) => crate::wire_auth::Party::GroupSender {
+                        identity,
+                        lane_count: chain.lane_count,
+                    },
+                    None => crate::wire_auth::Party::Sender {
+                        identity,
+                        lane_count: chain.lane_count,
+                        receiver_boot_id: boot,
+                        nonce: chain.nonce,
+                    },
                 };
                 let receiver = crate::wire_auth::Party::Receiver {
                     identity,
@@ -4286,7 +4336,12 @@ impl<T: StreamTerms> ReceiverRole<T> {
                     return Err(Some(chain.retire));
                 }
                 match subscription.image(key.alias, sender, receiver) {
-                    Ok(auth) => Some(Box::new(auth)),
+                    Ok(mut auth) => {
+                        if let Some(floor) = chain.floor {
+                            auth.set_floor(floor);
+                        }
+                        Some(Box::new(auth))
+                    }
                     Err(_) => {
                         self.count(|c| &mut c.auth_install_refused);
                         return Err(Some(chain.retire));
@@ -5006,6 +5061,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
         {
             intake.release(image.key.source);
         }
+        // Its source's multicast pin goes with it (ADR-0129; review of
+        // #1339): a pin lives no longer than the image it bound.
+        self.group_sources
+            .release(image.key.alias.stream_id, image.key.source);
         let Installed {
             slot,
             owner,
@@ -5153,6 +5212,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
             image.schedule.sent(due, now);
         }
         self.count(|c| &mut c.sm_sent);
+    }
+
+    /// The sequence floors of its authenticated multicast images (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn image_floors(&self) -> Vec<crate::wire_auth::SeqFloor> {
+        self.images
+            .iter()
+            .filter_map(|image| image.auth.as_deref()?.floor())
+            .collect()
     }
 
     /// The counters.
@@ -6243,6 +6315,10 @@ impl<T: StreamTerms> Intake<'_, T> {
             Control::Solicit(solicit) => Some(solicit.alias),
             _ => None,
         };
+        // On authenticated multicast, under this receiver's pairwise key
+        // for the sender `source` was last seen under (ADR-0129 decision
+        // 3); a source of no known sender gets nothing.
+        let group = alias.and_then(|alias| self.role.group_sources.key_of(alias.stream_id, source));
         let seal = alias.and_then(|alias| {
             self.role
                 .subscription_auth
@@ -6250,11 +6326,20 @@ impl<T: StreamTerms> Intake<'_, T> {
                 .find(|auth| {
                     auth.stream_id == alias.stream_id
                         && (auth.endpoint == self.endpoint || auth.endpoint == endpoint)
+                        && auth.serves_key(group)
                 })
                 // Bound to the key generation: a queued copy of the proof
                 // seals nothing once the keys change (H8 finding 4).
                 .map(|auth| auth.rsp_sealer(alias).bound_to(&self.role.key_generation))
         });
+        // Which sender this challenge is for: only its ANSWER is accepted
+        // (ADR-0129 decision 3; review of #1339).
+        if let (Some(alias), Some(key_id), Some(_)) = (alias, group, seal.as_ref()) {
+            let bound = self.group_bound(alias.stream_id);
+            self.role
+                .group_sources
+                .challenged(alias.stream_id, source, key_id, bound);
+        }
         let seal = match seal {
             Some(seal) => Some(seal),
             None => self.enc_rsp_seal(endpoint, &control),
@@ -6777,6 +6862,16 @@ impl<T: StreamTerms> Intake<'_, T> {
                         mtu: self.image_mtu(answer.alias.stream_id, term.mtu),
                         ..term
                     };
+                    // On multicast, the sender its verified ANSWER's key
+                    // names: the image is credited to it, never to the
+                    // source or session it claims (review of #1339).
+                    let sender = self.role.pending_floor.and_then(|floor| {
+                        self.role
+                            .subscription_auth
+                            .iter()
+                            .find(|auth| auth.group_key() == Some(floor.key_id))
+                            .and_then(SubscriptionAuth::group_publisher)
+                    });
                     let event = SessionEvent::CreateImage {
                         endpoint,
                         source,
@@ -6785,6 +6880,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                         identity,
                         term,
                         joins,
+                        sender,
                         chain,
                     };
                     // Only the accepted ENC ANSWER is kept, with its
@@ -6801,6 +6897,7 @@ impl<T: StreamTerms> Intake<'_, T> {
                         joins,
                         nonce,
                         enc,
+                        floor: self.role.pending_floor.take(),
                     });
                     // The conductor gone: the driver is stopping.
                     let _ = sessions.events.post(create, event);
@@ -7327,12 +7424,42 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.role.count(|c| &mut c.auth_unbound);
             return;
         };
+        // A multicast image's floor drops, before any MAC, a datagram under
+        // another sender's key or below its floor (ADR-0129 decision 4).
+        let floor = self.bound_image(source, alias).and_then(|index| {
+            self.role
+                .images
+                .get(index)?
+                .auth
+                .as_deref()?
+                .floor_before(bytes)
+        });
+        if let Some(drop) = floor {
+            self.floor_drop(drop);
+            return;
+        }
         let found = self.bound_image(source, alias).and_then(|index| {
             let auth = self.role.images.get(index)?.auth.as_deref()?;
             let now = auth.now();
             Some((index, now, auth.check(bytes, now)))
         });
         let Some((index, now, checked)) = found else {
+            // An unverified DATA's key may name the multicast sender a
+            // SOLICIT goes to (ADR-0129 decision 3).
+            if let Some(key_id) = receive_auth::envelope_key_id(bytes) {
+                let endpoint = self.endpoint;
+                let served = self.role.subscription_auth.iter().any(|auth| {
+                    auth.endpoint == endpoint
+                        && auth.stream_id == alias.stream_id
+                        && auth.group_key() == Some(key_id)
+                });
+                if served {
+                    let bound = self.group_bound(alias.stream_id);
+                    self.role
+                        .group_sources
+                        .hint(alias.stream_id, source, key_id, bound);
+                }
+            }
             self.role.auth_unattributed.bump(AuthReason::Unbound);
             self.role.count(|c| &mut c.auth_unbound);
             return;
@@ -7356,6 +7483,18 @@ impl<T: StreamTerms> Intake<'_, T> {
                 return;
             }
         };
+        // The floor again under the file epoch whose key verified it: the
+        // header names none, so only now is its epoch pair known.
+        let after = self
+            .role
+            .images
+            .get(index)
+            .and_then(|image| image.auth.as_deref())
+            .and_then(|auth| auth.floor_after(&checked));
+        if let Some(drop) = after {
+            self.floor_drop(drop);
+            return;
+        }
         let opened = checked.opened();
         let inner = bytes
             .get(opened.start..)
@@ -7403,6 +7542,19 @@ impl<T: StreamTerms> Intake<'_, T> {
             Err(control) => {
                 self.drain_own_queue();
                 self.control(source, control);
+            }
+        }
+    }
+
+    /// Counts a multicast datagram its image's floor dropped (ADR-0129
+    /// decision 4): nothing else changed.
+    fn floor_drop(&mut self, drop: crate::wire_auth::FloorDrop) {
+        match drop {
+            crate::wire_auth::FloorDrop::BeforeFloor => {
+                self.role.count(|c| &mut c.auth_before_floor);
+            }
+            crate::wire_auth::FloorDrop::WrongSender => {
+                self.role.count(|c| &mut c.auth_wrong_sender);
             }
         }
     }
@@ -7715,16 +7867,21 @@ impl<T: StreamTerms> Intake<'_, T> {
             return;
         };
         let endpoint = self.endpoint;
-        let Some(index) = self
-            .role
-            .subscription_auth
-            .iter()
-            .position(|auth| auth.endpoint == endpoint && auth.stream_id == alias.stream_id)
-        else {
+        let key_id = receive_auth::envelope_key_id(bytes);
+        let Some(index) = self.role.subscription_auth.iter().position(|auth| {
+            auth.endpoint == endpoint
+                && auth.stream_id == alias.stream_id
+                && auth.serves_key(key_id)
+        }) else {
             self.role.auth_unattributed.bump(AuthReason::Unbound);
             self.role.count(|c| &mut c.auth_unbound);
             return;
         };
+        let group = self
+            .role
+            .subscription_auth
+            .get(index)
+            .and_then(SubscriptionAuth::group_key);
         let verified = self
             .role
             .subscription_auth
@@ -7750,6 +7907,66 @@ impl<T: StreamTerms> Intake<'_, T> {
         let inner = bytes
             .get(proved.opened.start..)
             .and_then(|rest| rest.get(..proved.opened.frames));
+        // On authenticated multicast the SETUP is an ANNOUNCE or an AUTH MC
+        // ANSWER, never a variant 2 ANSWER (ADR-0129 decision 4).
+        if let Some(group) = group {
+            use karyos_protocol::network::auth_multicast::{AuthMcSetup, decode_setup};
+            let bound = self.group_bound(alias.stream_id);
+            // A source pinned to another sender, or an ANSWER under another
+            // key than the one this receiver challenged that source for, is
+            // refused before it changes anything (review of #1339).
+            let wrong_sender = |intake: &mut Self| {
+                if let Some(auth) = intake.role.subscription_auth.get_mut(index) {
+                    auth.rejections.bump(AuthReason::Key);
+                }
+                intake.role.count(|c| &mut c.auth_wrong_sender);
+            };
+            let control = match inner.map(decode_setup) {
+                Some(Ok(AuthMcSetup::Announce(announce))) if announce.alias == alias => {
+                    if !self
+                        .role
+                        .group_sources
+                        .pin(alias.stream_id, source, group, bound)
+                    {
+                        wrong_sender(self);
+                        return;
+                    }
+                    Control::SetupAnnounce(announce)
+                }
+                Some(Ok(AuthMcSetup::Answer(answer))) if answer.answer.alias == alias => {
+                    if !self
+                        .role
+                        .group_sources
+                        .answers(alias.stream_id, source, group)
+                        || !self
+                            .role
+                            .group_sources
+                            .pin(alias.stream_id, source, group, bound)
+                    {
+                        wrong_sender(self);
+                        return;
+                    }
+                    self.role.pending_floor = Some(crate::wire_auth::SeqFloor {
+                        key_id: group,
+                        file_epoch: answer.file_epoch,
+                        party_epoch: answer.party_epoch,
+                        seq_floor: answer.seq_floor,
+                    });
+                    Control::SetupAnswer(answer.answer)
+                }
+                _ => {
+                    reject(self, AuthReason::Inner);
+                    self.role.count(|c| &mut c.auth_inner_invalid);
+                    return;
+                }
+            };
+            self.drain_own_queue();
+            self.role.verified_setup = true;
+            self.control(source, control);
+            self.role.verified_setup = false;
+            self.role.pending_floor = None;
+            return;
+        }
         let control = match inner.map(classify) {
             Some(Ok(Datagram::Control(control @ Control::SetupAnnounce(announce))))
                 if announce.alias == alias =>
@@ -7771,6 +7988,16 @@ impl<T: StreamTerms> Intake<'_, T> {
         self.role.verified_setup = true;
         self.control(source, control);
         self.role.verified_setup = false;
+    }
+
+    /// How many multicast senders the subscriptions of `stream_id` on this
+    /// receiver name: the bound of its source tables.
+    fn group_bound(&self, stream_id: i32) -> usize {
+        self.role
+            .subscription_auth
+            .iter()
+            .filter(|auth| auth.stream_id == stream_id && auth.group_key().is_some())
+            .count()
     }
 
     /// Whether a bare SETUP ANNOUNCE or ANSWER names an authenticated
@@ -9775,6 +10002,19 @@ impl<T: StreamTerms> SenderRole<T> {
             self.count(|c| &mut c.establishment_refused);
             return None;
         }
+        // On multicast every receiver control is charged to the source and
+        // publication buckets before its MAC (ADR-0129 decision 7).
+        if self
+            .publication_auth
+            .get_mut(index)
+            // A datagram with no source shares one bucket: it is charged too.
+            .is_some_and(|auth| {
+                !auth.admit_unverified(source.unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0))), now)
+            })
+        {
+            self.count(|c| &mut c.auth_rate_limited);
+            return None;
+        }
         let opened = self
             .publication_auth
             .get_mut(index)
@@ -9893,9 +10133,21 @@ impl<T: StreamTerms> SenderRole<T> {
                 // On a multi-destination publication, into the answered
                 // destination's own slot, and only when that destination
                 // is the proving receiver's (karyos#649).
-                let installed = outbound
-                    .install_sealer_to(destination, establishing.receiver_id, sealer)
-                    .is_ok();
+                // On multicast one group sealer serves every receiver
+                // (ADR-0129 decision 3): a later receiver's establishment
+                // keeps it and its sequence.
+                let installed =
+                    match outbound.install_sealer_to(destination, establishing.receiver_id, sealer)
+                    {
+                        Ok(()) => true,
+                        Err(crate::agents::data::AuthUnsupported::SameEstablishment) => {
+                            matches!(
+                                establishing.party,
+                                crate::wire_auth::Party::GroupSender { .. }
+                            )
+                        }
+                        Err(_) => false,
+                    };
                 outbound.set_key_fence(Arc::clone(&self.key_generation));
                 installed
             });
@@ -9966,10 +10218,28 @@ impl<T: StreamTerms> SenderRole<T> {
             self.count(|c| &mut c.setup_blocked);
             return Sent::NotSubmitted;
         }
+        // On authenticated multicast an ANSWER goes as AUTH MC ANSWER,
+        // stating where the group sealer seals next as its floor (ADR-0129
+        // decision 4); none goes before that sealer exists.
+        let floor = match (control, self.publication_auth.get(index)) {
+            (Control::SetupAnswer(answer), Some(auth)) if auth.is_group() => {
+                let position = self
+                    .publications
+                    .iter()
+                    .find(|outbound| outbound.serves(endpoint) && outbound.alias() == answer.alias)
+                    .and_then(|outbound| outbound.sealer_position());
+                let Some(position) = position else {
+                    self.count(|c| &mut c.setup_blocked);
+                    return Sent::NotSubmitted;
+                };
+                Some(position)
+            }
+            _ => None,
+        };
         // Moved out and back: allocates nothing.
         let mut auths = std::mem::take(&mut self.publication_auth);
-        let sent = match auths.get_mut(index) {
-            Some(auth) => self.send_with(
+        let sent = match (auths.get_mut(index), floor) {
+            (Some(auth), None) => self.send_with(
                 halves,
                 endpoint,
                 destination,
@@ -9977,7 +10247,23 @@ impl<T: StreamTerms> SenderRole<T> {
                 Mode::Now,
                 Some(&mut auth.setup),
             ),
-            None => Sent::NotSubmitted,
+            (Some(auth), Some((file_epoch, party_epoch, seq_floor))) => {
+                let mut seal = publish_auth::McAnswerSeal {
+                    setup: &mut auth.setup,
+                    file_epoch,
+                    party_epoch,
+                    seq_floor,
+                };
+                self.send_with(
+                    halves,
+                    endpoint,
+                    destination,
+                    control,
+                    Mode::Now,
+                    Some(&mut seal),
+                )
+            }
+            (None, _) => Sent::NotSubmitted,
         };
         self.publication_auth = auths;
         sent

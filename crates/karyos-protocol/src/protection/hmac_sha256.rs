@@ -51,6 +51,48 @@ pub const FRAME_TYPE: u16 = 0x20;
 pub const VERSION: u8 = 1;
 /// The `profile_id` of HMAC-SHA-256 with a 16-byte tag.
 pub const PROFILE_ID: u8 = 1;
+/// Offset of the header's `party_epoch` byte.
+pub const PARTY_EPOCH_OFFSET: usize = 11;
+/// Offset of the header's `session_id` (i32 LE).
+pub const SESSION_ID_OFFSET: usize = 12;
+/// Offset of the header's `stream_id` (i32 LE).
+pub const STREAM_ID_OFFSET: usize = 16;
+/// Offset of the header's `key_id` (u32 LE).
+pub const KEY_ID_OFFSET: usize = 20;
+/// Offset of the header's `envelope_seq` (u64 LE).
+pub const SEQ_OFFSET: usize = 24;
+
+/// The selectors of an envelope's header, read before its tag only to
+/// pick the key and state that check it: never trusted until the tag
+/// verifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selectors {
+    /// The sender's in-band key epoch.
+    pub party_epoch: u8,
+    /// The session id.
+    pub session_id: i32,
+    /// The stream id.
+    pub stream_id: i32,
+    /// The key file named.
+    pub key_id: u32,
+    /// The envelope sequence.
+    pub seq: u64,
+}
+
+/// The [`Selectors`] of `datagram`'s header, at the offsets the encoder
+/// writes them; `None` for a datagram shorter than the header.
+#[must_use]
+pub fn selectors(datagram: &[u8]) -> Option<Selectors> {
+    let header = datagram.get(..HEADER_LEN)?;
+    let field = |at: usize, len: usize| header.get(at..at.checked_add(len)?);
+    Some(Selectors {
+        party_epoch: *header.get(PARTY_EPOCH_OFFSET)?,
+        session_id: i32::from_le_bytes(field(SESSION_ID_OFFSET, 4)?.try_into().ok()?),
+        stream_id: i32::from_le_bytes(field(STREAM_ID_OFFSET, 4)?.try_into().ok()?),
+        key_id: u32::from_le_bytes(field(KEY_ID_OFFSET, 4)?.try_into().ok()?),
+        seq: u64::from_le_bytes(field(SEQ_OFFSET, 8)?.try_into().ok()?),
+    })
+}
 
 /// The MAC key purposes of ADR-0086 section 2 (`domain`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,14 +339,12 @@ fn encode_header(length: i32, binding: &Binding, seq: u64) -> [u8; HEADER_LEN] {
     put(0, &length.to_le_bytes());
     put(4, &[VERSION, 0]);
     put(6, &FRAME_TYPE.to_le_bytes());
-    put(
-        8,
-        &[PROFILE_ID, 16, binding.domain as u8, binding.party_epoch],
-    );
-    put(12, &binding.session_id.to_le_bytes());
-    put(16, &binding.stream_id.to_le_bytes());
-    put(20, &binding.key_id.to_le_bytes());
-    put(24, &seq.to_le_bytes());
+    put(8, &[PROFILE_ID, 16, binding.domain as u8]);
+    put(PARTY_EPOCH_OFFSET, &[binding.party_epoch]);
+    put(SESSION_ID_OFFSET, &binding.session_id.to_le_bytes());
+    put(STREAM_ID_OFFSET, &binding.stream_id.to_le_bytes());
+    put(KEY_ID_OFFSET, &binding.key_id.to_le_bytes());
+    put(SEQ_OFFSET, &seq.to_le_bytes());
     header
 }
 

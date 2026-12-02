@@ -533,6 +533,7 @@ fn rendered(file: &KeyFile) -> String {
     let purpose = match file.purpose {
         Purpose::Channel => "channel",
         Purpose::Pairwise => "pairwise",
+        Purpose::Group => "group",
         Purpose::AuthoritySigning => "authority-signing",
         Purpose::AuthorityPublic => "authority-public",
     };
@@ -550,6 +551,14 @@ fn rendered(file: &KeyFile) -> String {
             channel_id,
             stream_id,
         } => write!(out, " channel_id={channel_id} stream_id={stream_id}"),
+        Scope::Group {
+            channel_id,
+            stream_id,
+            publisher_id,
+        } => write!(
+            out,
+            " channel_id={channel_id} stream_id={stream_id} publisher_id={publisher_id}"
+        ),
         Scope::Pairwise {
             receiver_id,
             publisher_id,
@@ -678,4 +687,96 @@ fn h5_the_revoked_list_vectors_match_the_independent_script() {
     let count = |prefix: &str| lines.iter().filter(|line| line.starts_with(prefix)).count();
     assert_eq!(count("revoked valid "), PY_REVOKED_VALID.len());
     assert_eq!(count("revoked refused "), PY_REVOKED_REFUSED.len());
+}
+
+/// A `group` file (ADR-0129 decision 2): a `channel` file that also names
+/// its one publisher, in the field order of wire-key-files.md 2.2.
+const GROUP: &str = "format=karyos-wire-key-v1\nkey_id=21\nfile_epoch=2\npurpose=group\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f\nchannel_id=7\nstream_id=1001\npublisher_id=5\n";
+
+#[test]
+fn a_group_file_parses_and_names_its_one_sender() {
+    let group = parse("21-2.key", GROUP.as_bytes()).unwrap();
+    assert_eq!(
+        (
+            group.key_id,
+            group.file_epoch,
+            group.purpose,
+            group.profile_id
+        ),
+        (21, 2, Purpose::Group, 1)
+    );
+    assert_eq!(
+        group.scope,
+        Scope::Group {
+            channel_id: 7,
+            stream_id: 1001,
+            publisher_id: 5
+        }
+    );
+    assert_eq!(group.class(), Some(Class::Authenticated));
+    assert_eq!(group.serves(Class::Authenticated, Purpose::Group), Ok(()));
+    // Not a channel key, and never encrypted.
+    assert_eq!(
+        group.serves(Class::Authenticated, Purpose::Channel),
+        Err(KeyFileError::ProfileMismatch)
+    );
+    assert_eq!(
+        group.serves(Class::Encrypted, Purpose::Group),
+        Err(KeyFileError::ProfileMismatch)
+    );
+    // A channel file is not a group file.
+    let channel = parse("3-3.key", CHANNEL.as_bytes()).unwrap();
+    assert_eq!(
+        channel.serves(Class::Authenticated, Purpose::Group),
+        Err(KeyFileError::ProfileMismatch)
+    );
+}
+
+#[test]
+fn a_group_file_is_refused_without_its_sender_or_outside_its_class() {
+    for profile in ["16", "4"] {
+        assert_eq!(
+            parse(
+                "21-2.key",
+                GROUP
+                    .replace("profile_id=1", &format!("profile_id={profile}"))
+                    .as_bytes()
+            )
+            .map(|_| ()),
+            Err(KeyFileError::ProfileMismatch),
+            "profile {profile}"
+        );
+    }
+    let cases: Vec<(&str, String)> = vec![
+        // No publisher, or a channel file with one.
+        ("21-2.key", GROUP.replace("publisher_id=5\n", "")),
+        (
+            "3-3.key",
+            CHANNEL.replace("stream_id=1001\n", "stream_id=1001\npublisher_id=5\n"),
+        ),
+        // Publisher 0, out of order, or a pairwise field.
+        (
+            "21-2.key",
+            GROUP.replace("publisher_id=5", "publisher_id=0"),
+        ),
+        (
+            "21-2.key",
+            GROUP.replace(
+                "channel_id=7\nstream_id=1001\npublisher_id=5\n",
+                "channel_id=7\npublisher_id=5\nstream_id=1001\n",
+            ),
+        ),
+        (
+            "21-2.key",
+            GROUP.replace("publisher_id=5", "receiver_id=66\npublisher_id=5"),
+        ),
+        // Past the 90-day bound.
+        (
+            "21-2.key",
+            GROUP.replace("2027-01-30T00:00:00Z", "2027-01-30T00:00:01Z"),
+        ),
+    ];
+    for (index, (name, text)) in cases.iter().enumerate() {
+        assert!(parse(name, text.as_bytes()).is_err(), "case {index}");
+    }
 }

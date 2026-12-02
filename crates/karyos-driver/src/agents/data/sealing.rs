@@ -227,6 +227,16 @@ impl<T: StreamTerms> Outbound<T> {
         Ok(())
     }
 
+    /// Where its authenticated session sealer seals next (file epoch,
+    /// `party_epoch`, `envelope_seq`); `None` without one. An authenticated
+    /// multicast ANSWER states it as its floor (ADR-0129 decision 4).
+    pub(crate) fn sealer_position(&self) -> Option<(u32, u8, u64)> {
+        match &self.auth {
+            SenderAuth::Sealing(sealer) => Some(sealer.position()),
+            _ => None,
+        }
+    }
+
     /// Binds the publication to its role's key `fence` (H8 R3-1).
     pub(crate) fn set_key_fence(&mut self, fence: std::sync::Arc<crate::wire_auth::KeyGeneration>) {
         self.key_fence = Some(fence);

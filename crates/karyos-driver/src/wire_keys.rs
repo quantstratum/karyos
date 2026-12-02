@@ -28,7 +28,8 @@ use crate::authority::{AuthorityKeyError, Ed25519Verifier};
 pub const MAX_FILE_LEN: usize = 4096;
 /// Bytes of a secret, an Ed25519 seed or public key, and a derived key.
 pub const KEY_LEN: usize = 32;
-/// The largest validity of a `channel` or `pairwise` key: 90 days.
+/// The largest validity of a `channel`, `group` or `pairwise` key: 90
+/// days.
 pub const MAX_SYMMETRIC_VALIDITY_S: i64 = 7_776_000;
 /// The largest validity of an authority key: 180 days.
 pub const MAX_AUTHORITY_VALIDITY_S: i64 = 15_552_000;
@@ -42,6 +43,10 @@ pub enum Purpose {
     Channel,
     /// Receiver to publisher controls and RSP_SETUP of one pair.
     Pairwise,
+    /// DATA and the SETUP proof of one authorised sender on an
+    /// authenticated multicast channel (ADR-0129 decision 2): a `channel`
+    /// key that also names its one publisher.
+    Group,
     /// The authority's own Ed25519 signing seed.
     AuthoritySigning,
     /// An authority's Ed25519 public key, on receivers.
@@ -57,6 +62,16 @@ pub enum Scope {
         channel_id: u64,
         /// Its stream.
         stream_id: i32,
+    },
+    /// A group key: one authorised sender of a multicast channel
+    /// (ADR-0129 decision 2).
+    Group {
+        /// The channel's operator-assigned identity.
+        channel_id: u64,
+        /// Its stream.
+        stream_id: i32,
+        /// The one publishing driver authorised to send under it.
+        publisher_id: u64,
     },
     /// A pairwise key.
     Pairwise {
@@ -188,7 +203,9 @@ impl KeyFile {
     #[must_use]
     pub fn class(&self) -> Option<Class> {
         match (self.purpose, self.profile_id) {
-            (Purpose::Channel | Purpose::Pairwise, 1) => Some(Class::Authenticated),
+            (Purpose::Channel | Purpose::Pairwise | Purpose::Group, 1) => {
+                Some(Class::Authenticated)
+            }
             (Purpose::Channel | Purpose::Pairwise, 16) => Some(Class::Encrypted),
             _ => None,
         }
@@ -255,6 +272,7 @@ fn fields_of(purpose: Purpose) -> &'static [usize] {
     match purpose {
         Purpose::Channel => &[0, 1, 2, 3, 4, 5, 6, 7, 9, 10],
         Purpose::Pairwise => &[0, 1, 2, 3, 4, 5, 6, 7, 11, 12],
+        Purpose::Group => &[0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 12],
         Purpose::AuthoritySigning => &[0, 1, 2, 3, 4, 5, 6, 7, 13, 14, 15],
         Purpose::AuthorityPublic => &[0, 1, 2, 3, 4, 5, 6, 8, 13, 14, 15],
     }
@@ -293,6 +311,7 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<KeyFile, KeyFileError> {
     let purpose = match values[3] {
         b"channel" => Purpose::Channel,
         b"pairwise" => Purpose::Pairwise,
+        b"group" => Purpose::Group,
         b"authority-signing" => Purpose::AuthoritySigning,
         b"authority-public" => Purpose::AuthorityPublic,
         _ => return Err(KeyFileError::Value { line: 4 }),
@@ -330,13 +349,15 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<KeyFile, KeyFileError> {
     let profile_id = match (purpose, profile) {
         (Purpose::Channel | Purpose::Pairwise, 1) => Class::Authenticated.profile_id(),
         (Purpose::Channel | Purpose::Pairwise, 16) => Class::Encrypted.profile_id(),
+        // A `group` file is `authenticated` only (ADR-0129 decision 2).
+        (Purpose::Group, 1) => Class::Authenticated.profile_id(),
         (Purpose::AuthoritySigning | Purpose::AuthorityPublic, 4) => 4,
         _ => return Err(KeyFileError::ProfileMismatch),
     };
     let not_before = timestamp(value(5)).ok_or(KeyFileError::Value { line: 6 })?;
     let not_after = timestamp(value(6)).ok_or(KeyFileError::Value { line: 7 })?;
     let bound = match purpose {
-        Purpose::Channel | Purpose::Pairwise => MAX_SYMMETRIC_VALIDITY_S,
+        Purpose::Channel | Purpose::Pairwise | Purpose::Group => MAX_SYMMETRIC_VALIDITY_S,
         Purpose::AuthoritySigning | Purpose::AuthorityPublic => MAX_AUTHORITY_VALIDITY_S,
     };
     match not_after.checked_sub(not_before) {
@@ -363,6 +384,11 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<KeyFile, KeyFileError> {
         Purpose::Channel => Scope::Channel {
             channel_id: id(9)?,
             stream_id: decimal_i32(value(10)).ok_or(KeyFileError::Value { line: line_of(10) })?,
+        },
+        Purpose::Group => Scope::Group {
+            channel_id: id(9)?,
+            stream_id: decimal_i32(value(10)).ok_or(KeyFileError::Value { line: line_of(10) })?,
+            publisher_id: id(12)?,
         },
         Purpose::Pairwise => Scope::Pairwise {
             receiver_id: id(11)?,

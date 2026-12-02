@@ -828,6 +828,9 @@ pub(crate) struct ImageSource {
     pub(crate) source: std::net::SocketAddr,
     /// The publication incarnation.
     pub(crate) identity: karyos_protocol::network::Identity,
+    /// On authenticated multicast, the publisher its `group` key names
+    /// (ADR-0129 decision 2); `None` elsewhere.
+    pub(crate) sender: Option<u64>,
 }
 
 /// An installed image and the aggregate that exposes it, if any.
@@ -1981,6 +1984,23 @@ impl<T: StreamTerms> Network<T> {
         .map_err(|_| DriverError::AuthenticatedRefused {
             reason: crate::error::AuthRefusal::PairwiseKey,
         })?;
+        // Each further multicast sender's keys (ADR-0129 decision 3).
+        let others = keys
+            .others
+            .iter()
+            .map(|(group, pairwise)| {
+                crate::agents::roles::receive_auth::SubscriptionAuth::new(
+                    endpoint,
+                    alias,
+                    group,
+                    pairwise,
+                    channel.receiver_id,
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| DriverError::AuthenticatedRefused {
+                reason: crate::error::AuthRefusal::PairwiseKey,
+            })?;
         let authority = channel.authority.map(|authority| BoundAuthority {
             key_id: authority.key_id,
             authority_id: authority.authority_id,
@@ -1989,6 +2009,7 @@ impl<T: StreamTerms> Network<T> {
         });
         Ok(Box::new(AuthBinding(Binding::Subscription {
             auth,
+            others,
             authority,
             view: keys.view,
             installation: keys.installation,
@@ -4161,6 +4182,20 @@ impl<T: StreamTerms> Network<T> {
         match &self.agents {
             Agents::Shared(agents) => Some(agents.receiver.boot_id()),
             _ => None,
+        }
+    }
+
+    /// The Shared receiver's authenticated multicast image floors, for
+    /// tests.
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn image_floors(&self) -> Vec<crate::wire_auth::SeqFloor> {
+        match &self.agents {
+            Agents::Shared(agents) => agents.receiver.image_floors(),
+            _ => Vec::new(),
         }
     }
 

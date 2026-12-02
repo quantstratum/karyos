@@ -92,6 +92,14 @@ pub(crate) struct PublicationAuth {
     /// while a key reload leaves no channel signing key: nothing is
     /// established until a later reload names one again.
     prototype: Sealer,
+    /// An authenticated multicast publication (ADR-0129): one unsalted
+    /// domain 1 key for the whole group under its own `group` key, and an
+    /// AUTH MC ANSWER with the sequence floor.
+    group: bool,
+    /// On multicast, the per-source and per-publication buckets every
+    /// domain 4 and 6 datagram is charged to before its MAC (ADR-0129
+    /// decision 7), preallocated here.
+    rates: Option<GroupRates>,
     receivers: Vec<ReceiverKeys>,
     boots: BootTable,
     /// Refusals by reason: per publication, whose receivers each have
@@ -292,23 +300,35 @@ impl PublicationAuth {
         receivers: &[&[&KeyFile]],
     ) -> Result<Self, KeyError> {
         let pairwise = receivers;
+        // On authenticated multicast the channel key is the publication's
+        // own `group` key (ADR-0129 decisions 2 and 3): its SETUP proof and
+        // one unsalted domain 1 key for the whole group.
+        let group = channel.purpose == crate::wire_keys::Purpose::Group;
         let setup = Proof::new(
-            ProofKind::Setup,
+            if group {
+                ProofKind::GroupSetup
+            } else {
+                ProofKind::Setup
+            },
             alias,
             Some(channel),
             [channel],
             channel.file_epoch,
         )?;
-        let prototype = Sealer::new(
-            channel,
+        let party = if group {
+            Party::GroupSender {
+                identity,
+                lane_count,
+            }
+        } else {
             Party::Sender {
                 identity,
                 lane_count,
                 receiver_boot_id: NO_BOOT,
                 nonce: NO_BOOT,
-            },
-            alias,
-        )?;
+            }
+        };
+        let prototype = Sealer::new(channel, party, alias)?;
         let mut receivers = Vec::with_capacity(pairwise.len());
         for files in pairwise {
             let Some(file) = files.iter().max_by_key(|file| file.file_epoch) else {
@@ -345,6 +365,8 @@ impl PublicationAuth {
             alias,
             setup,
             prototype,
+            group,
+            rates: group.then(|| GroupRates::new(receivers.len())).flatten(),
             boots: BootTable::new(receivers.len()),
             receivers,
             rejections: AuthRejections::default(),
@@ -673,6 +695,21 @@ impl PublicationAuth {
     /// # Errors
     ///
     /// [`KeyError::Scope`] for a party of another kind.
+    /// Whether it is an authenticated multicast publication (ADR-0129).
+    pub(crate) fn is_group(&self) -> bool {
+        self.group
+    }
+
+    /// Charges a domain 4 or 6 datagram from `source` at `now` (ns) to the
+    /// publication's buckets before its MAC (ADR-0129 decision 7); `false`
+    /// drops it: nothing is derived, verified or bound. Always `true` off
+    /// multicast.
+    pub(crate) fn admit_unverified(&mut self, source: std::net::SocketAddr, now: u64) -> bool {
+        self.rates
+            .as_mut()
+            .is_none_or(|rates| rates.admit(source, now))
+    }
+
     pub(crate) fn sealer(&self, party: Party) -> Result<Sealer, KeyError> {
         if !self.prototype.can_seal() {
             return Err(KeyError::NoKey);
@@ -769,12 +806,22 @@ impl PublicationAuth {
         let receiver_id = receiver.receiver_id;
         let boot = challenge.receiver_boot_id;
         let nonce = challenge.nonce;
+        // On multicast the domain 1 key is the group's, unsalted (ADR-0129
+        // decision 3): every receiver's establishment is the same party.
+        let group = self.group;
         let establishing = |bind| Establishing {
-            party: Party::Sender {
-                identity,
-                lane_count,
-                receiver_boot_id: boot,
-                nonce,
+            party: if group {
+                Party::GroupSender {
+                    identity,
+                    lane_count,
+                }
+            } else {
+                Party::Sender {
+                    identity,
+                    lane_count,
+                    receiver_boot_id: boot,
+                    nonce,
+                }
             },
             bind,
             receiver_id,
@@ -787,7 +834,9 @@ impl PublicationAuth {
         if let Some(bound) = receiver.bound.as_ref()
             && bound.boot == boot
         {
-            return if bound.nonce == nonce {
+            // On multicast no domain 1 key depends on the nonce: a new
+            // challenge of the bound boot id is answered, binding nothing.
+            return if bound.nonce == nonce || group {
                 Ok(Opened::RspSetup(control, establishing(false)))
             } else {
                 Err(AuthReason::Rebind)
@@ -1497,5 +1546,100 @@ mod tests {
 /// The H8 invariants of the publication key holders (karyos#648).
 #[cfg(test)]
 mod invariants_tests;
+/// Authenticated multicast publications (ADR-0129).
+#[cfg(test)]
+mod mc_tests;
 #[cfg(test)]
 mod registration_tests;
+
+/// The domain 5 seal of an authenticated multicast ANSWER (ADR-0129
+/// decision 4): the encoded variant 2 ANSWER it is handed becomes the AUTH
+/// MC ANSWER of the same fields with the floor block, sealed under the
+/// publication's SETUP proof. Anything else seals nothing.
+pub(crate) struct McAnswerSeal<'a> {
+    /// The publication's SETUP proof.
+    pub(crate) setup: &'a mut Proof,
+    /// The file epoch of the group sealer's key.
+    pub(crate) file_epoch: u32,
+    /// The group sealer's next `party_epoch`.
+    pub(crate) party_epoch: u8,
+    /// The group sealer's next `envelope_seq` under that pair.
+    pub(crate) seq_floor: u64,
+}
+
+impl super::super::control::ControlSeal for McAnswerSeal<'_> {
+    fn domain(&self) -> karyos_protocol::protection::hmac_sha256::Domain {
+        super::super::control::ControlSeal::domain(&*self.setup)
+    }
+
+    fn seal_control(&mut self, buffer: &mut [u8], frames: usize) -> Option<usize> {
+        use karyos_protocol::network::auth_multicast::{AuthMcAnswer, MAX_AUTH_MC_ANSWER_LENGTH};
+        let answer = karyos_protocol::network::SetupAnswer::decode(buffer.get(..frames)?).ok()?;
+        let mut encoded = [0_u8; MAX_AUTH_MC_ANSWER_LENGTH];
+        let length = AuthMcAnswer {
+            answer,
+            file_epoch: self.file_epoch,
+            party_epoch: self.party_epoch,
+            seq_floor: self.seq_floor,
+        }
+        .encode(&mut encoded)
+        .ok()?;
+        buffer
+            .get_mut(..length)?
+            .copy_from_slice(encoded.get(..length)?);
+        super::super::control::ControlSeal::seal_control(&mut *self.setup, buffer, length)
+    }
+
+    fn withdraw(&mut self) {
+        super::super::control::ControlSeal::withdraw(&mut *self.setup);
+    }
+
+    fn apply_keys(&mut self, keys: &dyn crate::wire_auth::KeySet) {
+        super::super::control::ControlSeal::apply_keys(&mut *self.setup, keys);
+    }
+}
+
+/// The default per-source rate of domain 4 and 6 datagrams an
+/// authenticated multicast publication verifies, per second and burst
+/// (ADR-0129 decision 7, open point 1): about eight times a receiver's SM
+/// cadence at 1 ms, with room for NAKs and RTTM.
+pub(crate) const GROUP_SOURCE_RATE: u64 = 8_192;
+
+/// The default per-publication rate, per roster receiver (ADR-0129
+/// decision 7, open point 1): one receiver alone is held by its source's
+/// rate, a roster by the sum.
+pub(crate) const GROUP_RATE_PER_RECEIVER: u64 = GROUP_SOURCE_RATE;
+
+/// The buckets of ADR-0129 decision 7 on the publisher: one per source, in
+/// a table of twice the roster, and one for the publication.
+#[derive(Debug)]
+pub(crate) struct GroupRates {
+    sources: crate::sessions::rate::EndpointRates,
+    publication: crate::sessions::rate::TotalRate,
+}
+
+impl GroupRates {
+    /// The buckets of a publication of `roster` receivers.
+    pub(crate) fn new(roster: usize) -> Option<Self> {
+        let roster_u64 = u64::try_from(roster.max(1)).ok()?;
+        Some(Self {
+            sources: crate::sessions::rate::EndpointRates::new(
+                GROUP_SOURCE_RATE,
+                roster.max(1).saturating_mul(2),
+            )?,
+            publication: crate::sessions::rate::TotalRate::new(
+                GROUP_RATE_PER_RECEIVER.saturating_mul(roster_u64),
+                0,
+            )?,
+        })
+    }
+
+    /// Charges one datagram from `source` at `now`: its source's bucket,
+    /// then the publication's; `false` charges nothing more and drops it.
+    pub(crate) fn admit(&mut self, source: std::net::SocketAddr, now: u64) -> bool {
+        self.sources.would_admit(source, now).is_ok()
+            && self.publication.would_admit(now)
+            && self.sources.admit(source, now).is_ok()
+            && self.publication.admit(now)
+    }
+}

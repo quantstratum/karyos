@@ -6195,6 +6195,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     source,
                     identity,
                     alias,
+                    sender,
                 } => {
                     let Some(lanes) = self.net.as_ref().and_then(|net| net.image_lanes(slot))
                     else {
@@ -6204,6 +6205,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                         endpoint,
                         source,
                         identity,
+                        sender,
                     };
                     let exposed = self.add_image_aggregate(&lanes, Some(source));
                     let awaiting = self

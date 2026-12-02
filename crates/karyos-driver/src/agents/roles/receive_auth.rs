@@ -22,7 +22,9 @@ use karyos_protocol::protection::hmac_sha256::Opened;
 use karyos_protocol::protection::replay::Replay;
 
 use super::super::control::{ControlSeal, SharedSealer};
-use crate::wire_auth::{Checked, KeyError, KeySet, Party, Refusal, Sealer, Verifier};
+use crate::wire_auth::{
+    Checked, FloorDrop, KeyError, KeySet, Party, Refusal, Sealer, SeqFloor, Verifier,
+};
 use crate::wire_keys::KeyFile;
 
 /// Why a received datagram was refused, one counter each (ADR-0086
@@ -149,6 +151,15 @@ pub(crate) struct ImageAuth {
     /// The monotonic clock in nanoseconds, for the in-band epoch overlap
     /// (H8 finding 7: never the wall clock).
     clock: fn() -> u64,
+    /// On authenticated multicast, the sender key and sequence floor of
+    /// the AUTH MC ANSWER that established the image (ADR-0129 decision
+    /// 4); `None` elsewhere. The floor protects against replays by anyone
+    /// without the sender's `group` key; a receiver holds that key and so
+    /// could seal the sender's DATA and ANSWERs, floors included, which
+    /// ADR-0129's trust model accepts (owner decision Q-3: group key
+    /// holders do not forge), so it is no protection against a dishonest
+    /// receiver.
+    floor: Option<SeqFloor>,
 }
 
 /// An authenticated subscription's keys (ADR-0086 sections 4 and 7a):
@@ -177,6 +188,13 @@ pub(crate) struct SubscriptionAuth {
     register: crate::wire_auth::Proof,
     /// The receiver id its pairwise key names.
     receiver_id: u64,
+    /// On authenticated multicast, the one sender's `group` key these keys
+    /// serve (ADR-0129 decisions 2 and 3): a subscription to several
+    /// senders holds one of these per sender. `None` elsewhere.
+    group_key: Option<u32>,
+    /// The publisher that `group` key names: the sender of every image
+    /// these keys establish.
+    group_publisher: Option<u64>,
 }
 
 impl SubscriptionAuth {
@@ -204,7 +222,20 @@ impl SubscriptionAuth {
             registration_id: 0,
             incarnation: 0,
         };
-        let setup = Proof::new(ProofKind::Setup, alias, None, [channel], channel.file_epoch)?;
+        // On authenticated multicast `channel` is one sender's `group` key
+        // (ADR-0129 decision 3): its SETUP proof and unsalted domain 1 key.
+        let group = channel.purpose == crate::wire_keys::Purpose::Group;
+        let setup = Proof::new(
+            if group {
+                ProofKind::GroupSetup
+            } else {
+                ProofKind::Setup
+            },
+            alias,
+            None,
+            [channel],
+            channel.file_epoch,
+        )?;
         let rsp = Proof::new(
             ProofKind::RspSetup { receiver_id },
             alias,
@@ -212,16 +243,20 @@ impl SubscriptionAuth {
             [pairwise],
             pairwise.file_epoch,
         )?;
-        let sender = Verifier::new(
-            [channel],
+        let party = if group {
+            Party::GroupSender {
+                identity,
+                lane_count: 1,
+            }
+        } else {
             Party::Sender {
                 identity,
                 lane_count: 1,
                 receiver_boot_id: none,
                 nonce: none,
-            },
-            alias,
-        )?;
+            }
+        };
+        let sender = Verifier::new([channel], party, alias)?;
         let receiver = Sealer::new(
             pairwise,
             Party::Receiver {
@@ -251,7 +286,34 @@ impl SubscriptionAuth {
             rejections: AuthRejections::default(),
             register,
             receiver_id,
+            group_key: group.then_some(channel.key_id),
+            group_publisher: match channel.scope {
+                crate::wire_keys::Scope::Group { publisher_id, .. } => Some(publisher_id),
+                _ => None,
+            },
         })
+    }
+
+    /// The `group` key of the one multicast sender these keys serve
+    /// (ADR-0129); `None` on every other channel.
+    pub(crate) fn group_key(&self) -> Option<u32> {
+        self.group_key
+    }
+
+    /// The publisher the one multicast sender's `group` key names.
+    pub(crate) fn group_publisher(&self) -> Option<u64> {
+        self.group_publisher
+    }
+
+    /// Whether these keys open a SETUP or RSP_SETUP envelope under
+    /// `key_id`: any on a unicast or multi-destination channel (one key);
+    /// on multicast only their own sender's `group` key.
+    pub(crate) fn serves_key(&self, key_id: Option<u32>) -> bool {
+        match (self.group_key, key_id) {
+            (None, _) => true,
+            (Some(own), Some(named)) => own == named,
+            (Some(_), None) => false,
+        }
     }
 
     /// Applies the store's current key set (H8 finding 4): the SETUP and
@@ -344,6 +406,7 @@ impl SubscriptionAuth {
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
+            floor: None,
         })
     }
 }
@@ -385,7 +448,58 @@ impl ImageAuth {
             withdrawn: false,
             rejections: AuthRejections::default(),
             clock: monotonic_ns,
+            floor: None,
         })
+    }
+
+    /// Installs the sender key and sequence floor of the AUTH MC ANSWER
+    /// that established this multicast image (ADR-0129 decision 4).
+    pub(crate) fn set_floor(&mut self, floor: SeqFloor) {
+        self.floor = Some(floor);
+    }
+
+    /// The floor of a multicast image, if it has one (tests).
+    #[cfg(test)]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "used by the Linux multicast end-to-end tests")
+    )]
+    pub(crate) fn floor(&self) -> Option<SeqFloor> {
+        self.floor
+    }
+
+    /// The floor's verdict on `datagram` before its MAC (ADR-0129 decision
+    /// 4): its envelope's `key_id`, `party_epoch` and sequence against the
+    /// floor, under any file epoch this image's verifier holds (the header
+    /// does not name one). `None` lets it go on to its MAC; an image
+    /// without a floor drops nothing here.
+    pub(crate) fn floor_before(&self, datagram: &[u8]) -> Option<FloorDrop> {
+        let floor = self.floor?;
+        let Some((key_id, party_epoch, seq)) = envelope_selectors(datagram) else {
+            return Some(FloorDrop::BeforeFloor);
+        };
+        if key_id != floor.key_id {
+            return Some(FloorDrop::WrongSender);
+        }
+        let admitted = self
+            .verifier
+            .file_epochs()
+            .any(|file_epoch| floor.admits(key_id, file_epoch, party_epoch, seq).is_ok());
+        (!admitted).then_some(FloorDrop::BeforeFloor)
+    }
+
+    /// The floor's verdict on a datagram whose MAC verified, under the file
+    /// epoch that verified it: `None` when it passes.
+    pub(crate) fn floor_after(&self, checked: &Checked) -> Option<FloorDrop> {
+        let floor = self.floor?;
+        floor
+            .admits(
+                floor.key_id,
+                checked.file_epoch(),
+                checked.party_epoch(),
+                checked.opened().seq,
+            )
+            .err()
     }
 
     /// Uses `clock` as the monotonic clock in nanoseconds (tests).
@@ -469,6 +583,206 @@ impl ImageAuth {
     }
 }
 
+/// The `key_id` (offset 20), `party_epoch` (offset 11) and
+/// `envelope_seq` (offset 24) of an envelope, read before its tag only to
+/// apply a multicast image's floor (ADR-0129 decision 4).
+pub(crate) fn envelope_selectors(bytes: &[u8]) -> Option<(u32, u8, u64)> {
+    let selectors = karyos_protocol::protection::hmac_sha256::selectors(bytes)?;
+    Some((selectors.key_id, selectors.party_epoch, selectors.seq))
+}
+
+/// The `key_id` an envelope names, read before its tag.
+pub(crate) fn envelope_key_id(bytes: &[u8]) -> Option<u32> {
+    karyos_protocol::protection::hmac_sha256::selectors(bytes).map(|s| s.key_id)
+}
+
+/// On authenticated multicast, which `group` key each publisher source of
+/// a stream sends under (ADR-0129 decision 3), and which key the
+/// receiver's last CHALLENGE or SOLICIT to that source was sealed for.
+///
+/// - A verified SETUP **pins** a source to its key: a later SETUP from the
+///   same source under another key is refused, so a second authorised
+///   sender cannot take over a source another sender already holds. A key
+///   pins at most one source per stream (a later verified SETUP of the key
+///   from another source moves its pin there), and a pin is released when
+///   the image of its source retires: a hostile sender cannot hold more
+///   than its own one source, nor hold any beyond its image's life.
+/// - An unverified DATA header is only a **hint** for an unpinned source
+///   (an unverified selector takes at most one challenge entry): it never
+///   replaces or evicts a pin.
+/// - An ANSWER is accepted only under the key the receiver **challenged**
+///   that source for, so a sender cannot answer a challenge meant for
+///   another.
+///
+/// At most `bound` entries of each kind per stream, in a table reserved
+/// when the subscription is bound: nothing is allocated on input.
+#[derive(Debug, Default)]
+pub(crate) struct GroupSources {
+    /// `(stream_id, source, key_id, pinned)`.
+    entries: Vec<(i32, std::net::SocketAddr, u32, bool)>,
+    /// `(stream_id, source, key_id)`: the key of the last challenge.
+    challenged: Vec<(i32, std::net::SocketAddr, u32)>,
+}
+
+impl GroupSources {
+    /// Reserves room for `senders` more sources of each kind.
+    pub(crate) fn reserve(&mut self, senders: usize) {
+        self.entries.reserve(senders);
+        self.challenged.reserve(senders);
+    }
+
+    /// Pins `source` to `key_id` for `stream_id` from a verified SETUP.
+    /// `false`, changing nothing, when it is pinned to another key.
+    pub(crate) fn pin(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) -> bool {
+        self.note(stream_id, source, key_id, true, bound)
+    }
+
+    /// Records an unverified hint that `source` sends under `key_id`:
+    /// only for a source not pinned.
+    pub(crate) fn hint(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) {
+        let _ = self.note(stream_id, source, key_id, false, bound);
+    }
+
+    fn note(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        pinned: bool,
+        bound: usize,
+    ) -> bool {
+        // A key pins one source per stream: its pin elsewhere moves here,
+        // unless this source is pinned to another key.
+        if pinned {
+            let taken = self.entries.iter().any(|(stream, held, key, pin)| {
+                (*stream, *held) == (stream_id, source) && *pin && *key != key_id
+            });
+            if taken {
+                return false;
+            }
+            self.entries.retain(|(stream, held, key, pin)| {
+                !(*stream == stream_id && *key == key_id && *pin && *held != source)
+            });
+        }
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|(stream, held, ..)| (*stream, *held) == (stream_id, source))
+        {
+            return match (entry.3, pinned) {
+                // A pin holds: the same key only.
+                (true, _) => entry.2 == key_id,
+                // A hint yields to a pin or a newer hint.
+                (false, _) => {
+                    entry.2 = key_id;
+                    entry.3 = pinned;
+                    true
+                }
+            };
+        }
+        let held = self
+            .entries
+            .iter()
+            .filter(|(stream, ..)| *stream == stream_id)
+            .count();
+        if held >= bound.max(1) {
+            // Room comes only from a hint: a pin is never evicted.
+            let Some(at) = self
+                .entries
+                .iter()
+                .position(|(stream, .., pin)| *stream == stream_id && !pin)
+            else {
+                return false;
+            };
+            self.entries.remove(at);
+        }
+        if self.entries.len() < self.entries.capacity() {
+            self.entries.push((stream_id, source, key_id, pinned));
+        }
+        true
+    }
+
+    /// Releases what `source` holds for `stream_id`, its pin, hint and
+    /// challenge, when its image retires.
+    pub(crate) fn release(&mut self, stream_id: i32, source: std::net::SocketAddr) {
+        self.entries
+            .retain(|(stream, held, ..)| (*stream, *held) != (stream_id, source));
+        self.challenged
+            .retain(|(stream, held, _)| (*stream, *held) != (stream_id, source));
+    }
+
+    /// The key `source` sends `stream_id` under: pinned, or hinted.
+    pub(crate) fn key_of(&self, stream_id: i32, source: std::net::SocketAddr) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|(stream, held, ..)| (*stream, *held) == (stream_id, source))
+            .map(|(_, _, key_id, _)| *key_id)
+    }
+
+    /// Records that this receiver's CHALLENGE or SOLICIT to `source` for
+    /// `stream_id` was sealed for the sender of `key_id`.
+    pub(crate) fn challenged(
+        &mut self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+        bound: usize,
+    ) {
+        if let Some(entry) = self
+            .challenged
+            .iter_mut()
+            .find(|(stream, held, _)| (*stream, *held) == (stream_id, source))
+        {
+            entry.2 = key_id;
+            return;
+        }
+        let held = self
+            .challenged
+            .iter()
+            .filter(|(stream, ..)| *stream == stream_id)
+            .count();
+        if held >= bound.max(1)
+            && let Some(at) = self
+                .challenged
+                .iter()
+                .position(|(stream, ..)| *stream == stream_id)
+        {
+            self.challenged.remove(at);
+        }
+        if self.challenged.len() < self.challenged.capacity() {
+            self.challenged.push((stream_id, source, key_id));
+        }
+    }
+
+    /// Whether an ANSWER from `source` for `stream_id` under `key_id`
+    /// answers this receiver's challenge: it must be the key that
+    /// challenge was sealed for, and not contradict a pin.
+    pub(crate) fn answers(
+        &self,
+        stream_id: i32,
+        source: std::net::SocketAddr,
+        key_id: u32,
+    ) -> bool {
+        let challenged = self.challenged.contains(&(stream_id, source, key_id));
+        let pinned_elsewhere = self.entries.iter().any(|(stream, held, key, pin)| {
+            (*stream, *held) == (stream_id, source) && *pin && *key != key_id
+        });
+        challenged && !pinned_elsewhere
+    }
+}
+
 /// Whether `bytes` starts like a wire authentication envelope: its frame
 /// type field (bytes 6 to 8, little-endian) names the envelope.
 pub(crate) fn is_envelope(bytes: &[u8]) -> bool {
@@ -530,6 +844,10 @@ pub(crate) fn authorities_for(
     }
     changed.then_some(authorities)
 }
+
+/// Authenticated multicast with real group keys (ADR-0129).
+#[cfg(test)]
+mod mc_tests;
 
 #[cfg(test)]
 mod tests {
