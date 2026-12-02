@@ -1438,6 +1438,12 @@ pub enum ProofKind {
         /// The receiver of the pair.
         receiver_id: u64,
     },
+    /// REGISTER under the pairwise key of `receiver_id`, domain 7
+    /// (ADR-0130 decision 2): its alias is `session_id` 0 and the stream.
+    Register {
+        /// The receiver of the pair.
+        receiver_id: u64,
+    },
 }
 
 /// A proof that verified, and under which file epoch.
@@ -1458,7 +1464,7 @@ impl ProofKind {
         match (self, &file.scope, file.purpose) {
             (Self::Setup, Scope::Channel { .. }, Purpose::Channel) => Ok(()),
             (
-                Self::RspSetup { receiver_id },
+                Self::RspSetup { receiver_id } | Self::Register { receiver_id },
                 Scope::Pairwise {
                     receiver_id: named, ..
                 },
@@ -1478,6 +1484,7 @@ impl ProofKind {
         match self {
             Self::Setup => Domain::SetupProof,
             Self::RspSetup { .. } => Domain::RspSetup,
+            Self::Register { .. } => Domain::Register,
         }
     }
 
@@ -1496,6 +1503,13 @@ impl ProofKind {
             Self::RspSetup { receiver_id } => Context::RspSetup {
                 file_epoch: file.file_epoch,
                 receiver_id,
+                key_id: file.key_id,
+                profile_id: PROFILE_ID,
+            },
+            Self::Register { receiver_id } => Context::Register {
+                file_epoch: file.file_epoch,
+                receiver_id,
+                stream_id: alias.stream_id,
                 key_id: file.key_id,
                 profile_id: PROFILE_ID,
             },
@@ -1691,6 +1705,27 @@ impl Proof {
         Ok(sealed)
     }
 
+    /// Seals the first `frames` bytes of `datagram` under the signing key
+    /// with `envelope_seq` `seq`: a REGISTER's, whose sequence the
+    /// registrant keeps for its boot across key reloads (ADR-0130
+    /// decision 4), which rebuild the proof.
+    ///
+    /// # Errors
+    ///
+    /// As [`Proof::seal`].
+    pub fn seal_at(
+        &self,
+        datagram: &mut [u8],
+        frames: usize,
+        seq: u64,
+    ) -> Result<usize, SealFailure> {
+        let (_, profile) = self.signing.as_ref().ok_or(SealFailure::Exhausted)?;
+        if seq >= TAG_CAP {
+            return Err(SealFailure::Exhausted);
+        }
+        Ok(profile.seal_with(datagram, frames, seq)?)
+    }
+
     /// Checks a received proof under each verifying file epoch.
     ///
     /// # Errors
@@ -1850,7 +1885,11 @@ impl BootTable {
             }
             entry.previous = Some(entry.current);
             entry.current = fresh;
-        } else if let Some(bound) = entry.current.bound {
+        } else if let Some(bound) = entry
+            .current
+            .bound
+            .filter(|bound| !entry.current.is_retired(*bound))
+        {
             let Some(slot) = entry.current.retired.get_mut(entry.current.retired_len) else {
                 return BootDecision::Full;
             };
@@ -1859,6 +1898,96 @@ impl BootTable {
         }
         entry.current.bound = Some(boot);
         BootDecision::Bind
+    }
+
+    /// Unbinds every receiver's bound boot id and keeps every retired one
+    /// (a VM generation change; karyos#648): each receiver binds again
+    /// only through a fresh RSP_SETUP, and a retired boot id stays retired,
+    /// so a replayed REGISTER or RSP_SETUP of one never comes back
+    /// (ADR-0130 decision 4; #1338 review M1).
+    pub fn unbind(&mut self) {
+        for entry in &mut self.entries {
+            entry.current.bound = None;
+            if let Some(previous) = entry.previous.as_mut() {
+                previous.bound = None;
+            }
+        }
+    }
+
+    /// Whether `boot` is retired for `receiver_id`, under either file
+    /// epoch (ADR-0086 section 7; shared with domain 7, ADR-0130
+    /// decision 4).
+    #[must_use]
+    pub fn is_retired(&self, receiver_id: u64, boot: [u64; 2]) -> bool {
+        self.entries
+            .iter()
+            .filter(|entry| entry.receiver_id == receiver_id)
+            .any(|entry| {
+                entry.current.is_retired(boot)
+                    || entry
+                        .previous
+                        .is_some_and(|previous| previous.is_retired(boot))
+            })
+    }
+
+    /// Whether [`Self::retire`] would retire `boot` for `receiver_id`:
+    /// already retired, or room for it. Changes nothing.
+    #[must_use]
+    pub fn can_retire(&self, receiver_id: u64, boot: [u64; 2]) -> bool {
+        if self.is_retired(receiver_id, boot) {
+            return true;
+        }
+        match self
+            .entries
+            .iter()
+            .find(|entry| entry.receiver_id == receiver_id)
+        {
+            Some(entry) => entry.current.retired_len < MAX_RETIRED_BOOTS,
+            None => self.entries.len() < self.capacity,
+        }
+    }
+
+    /// Retires `boot` for `receiver_id` under `file_epoch` without binding
+    /// another: an accepted REGISTER under a new boot id retires the one
+    /// its receiver registered with before, before any CHALLENGE binds
+    /// the new one (ADR-0130 decision 4). A bound `boot` is unbound with
+    /// it, so the new boot id's CHALLENGE binds. Idempotent. Returns
+    /// whether `boot` is retired; `false` when the table has no room for
+    /// it (fail closed: the REGISTER is not accepted). Allocates nothing.
+    pub fn retire(&mut self, receiver_id: u64, boot: [u64; 2], file_epoch: u32) -> bool {
+        if self.is_retired(receiver_id, boot) {
+            return true;
+        }
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.receiver_id == receiver_id);
+        let index = match index {
+            Some(index) => index,
+            None => {
+                if self.entries.len() >= self.capacity {
+                    return false;
+                }
+                self.entries.push(BootEntry {
+                    receiver_id,
+                    current: Boots::new(file_epoch),
+                    previous: None,
+                });
+                self.entries.len().saturating_sub(1)
+            }
+        };
+        let Some(entry) = self.entries.get_mut(index) else {
+            return false;
+        };
+        let Some(slot) = entry.current.retired.get_mut(entry.current.retired_len) else {
+            return false;
+        };
+        *slot = boot;
+        entry.current.retired_len += 1;
+        if entry.current.bound == Some(boot) {
+            entry.current.bound = None;
+        }
+        true
     }
 
     /// Drops `receiver_id`'s boot ids of file epochs below `file_epoch`

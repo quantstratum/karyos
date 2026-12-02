@@ -1057,11 +1057,7 @@ fn protected_form(destination: &Destination, paths: &[Interface]) -> bool {
     paths.is_empty()
         && matches!(
             destination,
-            Destination::Unicast(_)
-                | Destination::MultiDestination {
-                    mode: ControlMode::Manual,
-                    ..
-                }
+            Destination::Unicast(_) | Destination::MultiDestination { .. }
         )
 }
 
@@ -1079,12 +1075,19 @@ fn parse_receivers<'a>(
     const WIDE: &str = "an integer from 1 to 18446744073709551615";
     let keys = get(Key::PairwiseKeyId).ok_or(invalid(Key::PairwiseKeyId, class))?;
     let ids = get(Key::ReceiverId).ok_or(invalid(Key::ReceiverId, class))?;
+    let keys: Vec<&str> = keys.split(';').collect();
+    let ids: Vec<&str> = ids.split(';').collect();
+    // A dynamic channel's lists are its registration roster (ADR-0130
+    // decision 1): a publication's every registrant, a registering
+    // subscription's own one; any length up to the bound, aligned.
     let count = match destination {
+        Destination::MultiDestination {
+            mode: ControlMode::Dynamic,
+            ..
+        } => keys.len(),
         Destination::MultiDestination { destinations, .. } => destinations.len(),
         _ => 1,
     };
-    let keys: Vec<&str> = keys.split(';').collect();
-    let ids: Vec<&str> = ids.split(';').collect();
     if keys.len() != count {
         return Err(invalid(Key::PairwiseKeyId, "one per destination"));
     }

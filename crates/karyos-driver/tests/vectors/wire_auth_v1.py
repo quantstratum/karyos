@@ -249,6 +249,7 @@ AUTHORITY_PUBLIC = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9
 
 HMAC_PROFILE, SIGNED_PROFILE = 1, 4
 DOMAIN_DATA, DOMAIN_GUARD, DOMAIN_ABORT, DOMAIN_RCV, DOMAIN_SETUP, DOMAIN_RSP = 1, 2, 3, 4, 5, 6
+DOMAIN_REG = 7
 LANES = 2
 
 
@@ -372,6 +373,10 @@ FRAMES["data-multicast"] = data_header(
     64, BEGIN | END | EOS, 0x01, TERM_LENGTH - 128, INITIAL_TERM_ID, 0
 ) + payload3 + data_header(32, 0, 0x00, TERM_LENGTH - 64, INITIAL_TERM_ID, 64)
 
+# RSP_SETUP REGISTER (4.2, ADR-0130): `session_id` reserved 0, the receiver
+# block, 8 reserved bytes.
+FRAMES["register"] = control(7, 3, 0, 0, STREAM_ID, receiver_block() + u64(0))
+
 
 # --- KDF (ADR-0086 section 4) -----------------------------------------------
 
@@ -397,6 +402,16 @@ def kdf_setup():
     return info, None, hkdf_sha256(None, CHANNEL_SECRET, info, 32)
 
 
+def kdf_reg():
+    # ADR-0130 decision 2: no publication identity and no boot id; the
+    # stream scopes it.
+    info = (
+        LABEL + b"reg" + u32(PAIRWISE_EPOCH) + u64(RECEIVER_ID) + i32(STREAM_ID)
+        + u32(PAIRWISE_KEY_ID) + u8(HMAC_PROFILE)
+    )
+    return info, None, hkdf_sha256(None, PAIRWISE_SECRET, info, 32)
+
+
 def kdf_rsp():
     info = LABEL + b"rsp" + u32(PAIRWISE_EPOCH) + u64(RECEIVER_ID) + u32(PAIRWISE_KEY_ID) + u8(HMAC_PROFILE)
     return info, None, hkdf_sha256(None, PAIRWISE_SECRET, info, 32)
@@ -411,8 +426,8 @@ def header(length, profile, tag_len, domain, party_epoch, session, stream, key_i
     )
 
 
-def mac_envelope(key, domain, party_epoch, key_id, seq, frames):
-    head = header(32 + len(frames) + 16, HMAC_PROFILE, 16, domain, party_epoch, SESSION_ID, STREAM_ID, key_id, seq)
+def mac_envelope(key, domain, party_epoch, key_id, seq, frames, session=SESSION_ID):
+    head = header(32 + len(frames) + 16, HMAC_PROFILE, 16, domain, party_epoch, session, STREAM_ID, key_id, seq)
     tag = hmac.new(key, LABEL + head + frames, hashlib.sha256).digest()[:16]
     return head + frames + tag
 
@@ -464,6 +479,7 @@ def main():
         assert FRAMES[name].hex() == hexed, name
     assert len(FRAMES["setup-announce"]) == 72 and len(FRAMES["setup-answer"]) == 120
     assert len(FRAMES["rsp-challenge"]) == 88 and len(FRAMES["rsp-solicit"]) == 56
+    assert len(FRAMES["register"]) == 56
     assert len(FRAMES["sm"]) == 120 and len(FRAMES["nak"]) == 96
 
     out.append("# SPDX-License-Identifier: Apache-2.0")
@@ -477,6 +493,7 @@ def main():
         "rcv": kdf_rcv(0),
         "setup": kdf_setup(),
         "rsp": kdf_rsp(),
+        "reg": kdf_reg(),
     }
     for name, (info, salt, okm) in keys.items():
         emit(f"kdf-{name}", "info", info)
@@ -502,6 +519,9 @@ def main():
     ]
     for frames, key, domain, party_epoch, key_id, seq in mac:
         emit(f"env-{frames}", "datagram", mac_envelope(keys[key][2], domain, party_epoch, key_id, seq, FRAMES[frames]))
+    # REGISTER in domain 7 (ADR-0130 decision 2): session 0, party epoch 0,
+    # the registrant's pairwise key, its own sequence.
+    emit("env-register", "datagram", mac_envelope(keys["reg"][2], DOMAIN_REG, 0, PAIRWISE_KEY_ID, 0, FRAMES["register"], session=0))
 
     signed = [
         ("guard-state", DOMAIN_GUARD, 0, 0, 0),

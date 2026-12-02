@@ -456,6 +456,10 @@ fn profile_of(domain: Domain) -> AesGcmSiv {
     match domain {
         Domain::Sender | Domain::Receiver => profile(domain, 2, true),
         Domain::Setup | Domain::RspSetup => profile(domain, 0, false),
+        Domain::Register => register_profile(
+            PairwiseKey::derive_register(&PAIRWISE_SECRET, PAIRWISE_EPOCH, &receiver(), 1001)
+                .unwrap(),
+        ),
     }
 }
 
@@ -1626,4 +1630,148 @@ fn h5_every_embedded_vector_is_the_tracked_output() {
     tracked(PY2, "epoch pairwise 10: ", PAIRWISE_10_INFO);
     tracked(PY2, "epoch pairwise 10: ", PAIRWISE_10_KEY);
     assert_eq!(lines_of(PY2, "epoch "), 2 * EPOCH_VECTORS.len() + 1);
+}
+
+/// The tracked output of part 3, domain 7 (ADR-0130).
+const PY3: &str = include_str!("../../../tests/vectors/enc_vectors3-output.txt");
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The word of the tracked line starting with `prefix` that follows
+/// `field`.
+fn py3(prefix: &str, field: &str) -> Vec<u8> {
+    let line = PY3.lines().find(|line| line.starts_with(prefix)).unwrap();
+    let mut words = line[prefix.len()..].split_whitespace();
+    while let Some(word) = words.next() {
+        if word == field {
+            return hex(words.next().unwrap());
+        }
+    }
+    panic!("{prefix} {field}")
+}
+
+fn register_context() -> KeyContext {
+    KeyContext {
+        domain: Domain::Register,
+        key_epoch: KEY_EPOCH,
+        party_epoch: 0,
+        session_id: 0,
+        stream_id: 1001,
+        publication: PublicationIdentity::NONE,
+        receiver: Some(receiver()),
+        salt: Salt::Empty,
+    }
+}
+
+fn register_profile(pairwise: PairwiseKey) -> AesGcmSiv {
+    AesGcmSiv::new(&IKM, register_context(), &[pairwise]).unwrap()
+}
+
+/// Gate H5, ADR-0130 decision 2: the domain 7 key, its `preg` trailer key
+/// and a sealed REGISTER match the independent script byte for byte, and
+/// the REGISTER opens with its pairwise epoch.
+#[test]
+fn h5_the_register_domain_matches_the_tracked_output() {
+    assert_eq!(Domain::from_byte(7), Some(Domain::Register));
+    assert!(Domain::Register.is_receiver() && Domain::Register.is_bootstrap());
+    let context = register_context();
+    context.validate().unwrap();
+    let (info, len) = context.info();
+    assert_eq!(info[..len], py3("kdf reg: ", "info")[..]);
+    assert_eq!(context.derive(&IKM)[..], py3("kdf reg: ", "key")[..]);
+    let preg = register_pairwise_info(PAIRWISE_EPOCH, &receiver(), 1001);
+    assert_eq!(preg[..], py3("pairwise reg: ", "info")[..]);
+    assert_eq!(
+        hkdf_sha256(&[0; 32], &PAIRWISE_SECRET, &preg)[..],
+        py3("pairwise reg: ", "key")[..]
+    );
+    let frame = hex(PY3
+        .lines()
+        .find_map(|line| line.strip_prefix("frame register: "))
+        .unwrap());
+    let expected = hex(PY3
+        .lines()
+        .find_map(|line| line.strip_prefix("envelope register: "))
+        .unwrap());
+    let profile = register_profile(
+        PairwiseKey::derive_register(&PAIRWISE_SECRET, PAIRWISE_EPOCH, &receiver(), 1001).unwrap(),
+    );
+    assert_eq!(to_hex(&sealed(&profile, &frame, 3)), to_hex(&expected));
+    let mut datagram = expected.clone();
+    let opened = profile.open_in_place(&mut datagram).unwrap();
+    assert_eq!((opened.seq, opened.frames), (3, frame.len()));
+    assert_eq!(opened.pairwise_epoch, Some(PAIRWISE_EPOCH));
+    assert_eq!(
+        &datagram[opened.start..opened.start + opened.frames],
+        &frame[..]
+    );
+}
+
+/// ADR-0130 decision 2: a holder of the channel key, which seals a valid
+/// outer tag, cannot register as another receiver: a trailer under any
+/// key other than that receiver's `preg` key is `enc_pairwise`, and a
+/// domain 7 context naming a publication is refused.
+#[test]
+fn a_register_without_its_preg_trailer_is_refused() {
+    let honest = register_profile(
+        PairwiseKey::derive_register(&PAIRWISE_SECRET, PAIRWISE_EPOCH, &receiver(), 1001).unwrap(),
+    );
+    let frame = hex(PY3
+        .lines()
+        .find_map(|line| line.strip_prefix("frame register: "))
+        .unwrap());
+    for forger in [
+        // The `pauth` key of the same pair.
+        pairwise(PAIRWISE_EPOCH, &PAIRWISE_SECRET),
+        // Another secret.
+        PairwiseKey::derive_register(&[0x55; 32], PAIRWISE_EPOCH, &receiver(), 1001).unwrap(),
+        // Another stream.
+        PairwiseKey::derive_register(&PAIRWISE_SECRET, PAIRWISE_EPOCH, &receiver(), 1002).unwrap(),
+    ] {
+        let forged = sealed(&register_profile(forger), &frame, 4);
+        let mut datagram = forged.clone();
+        assert_eq!(
+            honest.open_in_place(&mut datagram).map(drop),
+            Err(EncRejection::Pairwise)
+        );
+    }
+    let named = KeyContext {
+        publication: publication(),
+        ..register_context()
+    };
+    assert_eq!(named.validate(), Err(ContextError::Identity));
+    // Domain 6 keeps its publication: NONE is refused there.
+    let anonymous = KeyContext {
+        publication: PublicationIdentity::NONE,
+        ..context(Domain::RspSetup, 0, false)
+    };
+    assert_eq!(anonymous.validate(), Err(ContextError::Identity));
+}
+
+/// "Encrypted nonce uniqueness", the dynamic registration case (ADR-0130
+/// decision 2; ADR-0114 section 5): the domain 7 key is one encrypting
+/// party's, its receiver boot id in its `info`, so two boots of one
+/// receiver (or two receivers registering at once) never share a key, and
+/// so never a nonce.
+#[test]
+fn domain_7_keys_are_distinct_per_boot_id() {
+    let mut other = receiver();
+    other.receiver_boot_id = words(0x6162_6364_6566_6768, 0x7172_7374_7576_7778);
+    let restarted = KeyContext {
+        receiver: Some(other),
+        ..register_context()
+    };
+    let second = KeyContext {
+        receiver: Some(ReceiverIdentity {
+            receiver_id: 43,
+            ..receiver()
+        }),
+        ..register_context()
+    };
+    let key = register_context().derive(&IKM);
+    assert_ne!(key[..], restarted.derive(&IKM)[..]);
+    assert_ne!(key[..], second.derive(&IKM)[..]);
+    assert_ne!(restarted.derive(&IKM)[..], second.derive(&IKM)[..]);
 }

@@ -167,7 +167,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// [`AuthUnsupported::NotUnicast`] for a multi-destination, dynamic or
     /// routed publication; nothing changes.
     pub fn require_auth(&mut self) -> Result<(), AuthUnsupported> {
-        if self.routed.is_some() || self.registration.is_some() {
+        // A dynamic publication is authenticated per registrant, through
+        // its fan-out targets (ADR-0130).
+        if self.routed.is_some() || (self.registration.is_some() && self.fanout.is_none()) {
             return Err(AuthUnsupported::NotUnicast);
         }
         match self.auth {
@@ -372,7 +374,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// was staged or sent bare, or the publication is already of another
     /// class; nothing changes.
     pub fn require_enc(&mut self) -> Result<(), AuthUnsupported> {
-        if self.routed.is_some() || self.registration.is_some() {
+        // A dynamic publication is encrypted per registrant, through its
+        // fan-out targets (ADR-0130).
+        if self.routed.is_some() || (self.registration.is_some() && self.fanout.is_none()) {
             return Err(AuthUnsupported::NotUnicast);
         }
         match self.auth {

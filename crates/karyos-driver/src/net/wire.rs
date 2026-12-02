@@ -150,10 +150,20 @@ pub(crate) fn unsupported(
 
     match &channel.destination {
         Destination::Multicast { .. } => return Some(Op::Multicast),
+        // A dynamic publication or registering subscription is protected
+        // by its roster (ADR-0130); an authenticated one without a guard
+        // authority, as a manual list.
         Destination::MultiDestination {
             mode: ControlMode::Dynamic,
             ..
-        } => return Some(Op::Dynamic),
+        } => {
+            use karyos_protocol::channel::Security;
+            return match &channel.security {
+                Security::Authenticated(auth) if auth.authority.is_none() => extra,
+                Security::Encrypted(_) => extra,
+                _ => Some(Op::Dynamic),
+            };
+        }
         // A manual list is protected per destination (karyos#649): one
         // receiver per destination, and no guard authority (an abort names
         // one bound receiver).
@@ -979,6 +989,7 @@ impl WireKeys {
         &mut self,
         channel: &AuthenticatedChannel,
         publication: &crate::sessions::send::Publication,
+        dynamic: bool,
     ) -> Result<PublicationBinding, DriverError> {
         use crate::agents::roles::publish_auth::{AbortAuthority, PublicationAuth};
 
@@ -1003,7 +1014,7 @@ impl WireKeys {
             .map(|files| files.iter().collect())
             .collect();
         let receivers: Vec<&[&KeyFile]> = files.iter().map(Vec::as_slice).collect();
-        let auth = PublicationAuth::new(
+        let mut auth = PublicationAuth::new(
             publication.endpoint,
             publication.alias,
             publication.identity,
@@ -1012,6 +1023,12 @@ impl WireKeys {
             &receivers,
         )
         .map_err(|_| refused(AuthRefusal::ChannelKey))?;
+        // A dynamic publication's receivers are its registration roster
+        // (ADR-0130 decision 1): each may register in domain 7.
+        if dynamic {
+            auth.enable_registration(&receivers)
+                .map_err(|_| refused(AuthRefusal::PairwiseKey))?;
+        }
         let abort = match keys.abort {
             None => None,
             Some((file, authority_id)) => {
@@ -1226,6 +1243,7 @@ impl WireKeys {
         &mut self,
         channel: &EncryptedChannel,
         publication: &crate::sessions::send::Publication,
+        dynamic: bool,
     ) -> Result<PublicationBinding, DriverError> {
         // The channel file's stream restriction holds on the publisher too
         // (H8-03): the publication's own stream.
@@ -1243,6 +1261,17 @@ impl WireKeys {
         .map_err(|error| enc_refused(error, AuthRefusal::ChannelKey))?;
         enc.sign_with(files.signing)
             .map_err(|error| enc_refused(error, AuthRefusal::ChannelKey))?;
+        // A dynamic publication's receivers are its registration roster
+        // (ADR-0130 decision 1): each may register in domain 7.
+        if dynamic {
+            let roster: Vec<u64> = channel
+                .receivers
+                .as_slice()
+                .iter()
+                .map(|receiver| receiver.receiver_id)
+                .collect();
+            enc.enable_registration(&roster);
+        }
         self.bind_enc_scopes(channel, publication.alias.stream_id)?;
         Ok(PublicationBinding {
             sender: crate::agents::roles::Binding::EncPublication { enc: Box::new(enc) },

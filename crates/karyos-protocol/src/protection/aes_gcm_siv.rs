@@ -115,6 +115,11 @@ pub enum Domain {
     Setup = 5,
     /// RSP_SETUP, with the pairwise trailer.
     RspSetup = 6,
+    /// REGISTER (RSP_SETUP variant 3) on a dynamic publication, with the
+    /// pairwise trailer: keyed by the receiver block and the stream, not by
+    /// a publication, which the registrant does not know (ADR-0130
+    /// decision 2).
+    Register = 7,
 }
 
 impl Domain {
@@ -126,6 +131,7 @@ impl Domain {
             4 => Some(Self::Receiver),
             5 => Some(Self::Setup),
             6 => Some(Self::RspSetup),
+            7 => Some(Self::Register),
             _ => None,
         }
     }
@@ -138,20 +144,28 @@ impl Domain {
             Self::Receiver => *b"rcv\0\0\0\0\0",
             Self::Setup => *b"setup\0\0\0",
             Self::RspSetup => *b"rsp\0\0\0\0\0",
+            Self::Register => *b"reg\0\0\0\0\0",
         }
     }
 
-    /// Whether the encrypting party is a receiver (domains 4 and 6), whose
-    /// datagrams carry the pairwise trailer.
+    /// Whether the encrypting party is a receiver (domains 4, 6 and 7),
+    /// whose datagrams carry the pairwise trailer.
     #[must_use]
     pub const fn is_receiver(self) -> bool {
-        matches!(self, Self::Receiver | Self::RspSetup)
+        matches!(self, Self::Receiver | Self::RspSetup | Self::Register)
     }
 
-    /// Whether this is a bootstrap key (domains 5 and 6).
+    /// Whether this is a bootstrap key (domains 5, 6 and 7).
     #[must_use]
     pub const fn is_bootstrap(self) -> bool {
-        matches!(self, Self::Setup | Self::RspSetup)
+        matches!(self, Self::Setup | Self::RspSetup | Self::Register)
+    }
+
+    /// Whether the key is scoped by the stream instead of a publication
+    /// (domain 7, ADR-0130 decision 2).
+    #[must_use]
+    pub const fn is_stream_scoped(self) -> bool {
+        matches!(self, Self::Register)
     }
 
     /// The `envelope_seq` cap of the domain.
@@ -178,6 +192,14 @@ pub struct PublicationIdentity {
 }
 
 impl PublicationIdentity {
+    /// No publication: the identity of a domain 7 context, which is scoped
+    /// by the stream (ADR-0130 decision 2).
+    pub const NONE: Self = Self {
+        driver_id: [0; 16],
+        registration_id: 0,
+        incarnation: 0,
+    };
+
     /// The 32 bytes of the block.
     #[must_use]
     pub fn encode(&self) -> [u8; 32] {
@@ -264,7 +286,8 @@ pub struct KeyContext {
     /// The stream id of the DATA header.
     pub stream_id: i32,
     /// The publication: the encrypting party in domains 1 and 5, the target
-    /// publication in domains 4 and 6.
+    /// publication in domains 4 and 6, and [`PublicationIdentity::NONE`] in
+    /// domain 7, whose key the stream scopes instead.
     pub publication: PublicationIdentity,
     /// The encrypting receiver of domains 4 and 6; `None` in 1 and 5.
     pub receiver: Option<ReceiverIdentity>,
@@ -322,7 +345,12 @@ impl KeyContext {
         if self.domain.is_receiver() != self.receiver.is_some() {
             return Err(ContextError::Receiver);
         }
-        if !self.publication.is_valid() || self.receiver.is_some_and(|r| !r.is_valid()) {
+        let publication = if self.domain.is_stream_scoped() {
+            self.publication == PublicationIdentity::NONE
+        } else {
+            self.publication.is_valid()
+        };
+        if !publication || self.receiver.is_some_and(|r| !r.is_valid()) {
             return Err(ContextError::Identity);
         }
         if let Salt::Challenge {
@@ -350,8 +378,9 @@ impl KeyContext {
     }
 
     /// The HKDF `info` of this key and its length: `label || purpose ||
-    /// key_epoch || party_epoch`, then the receiver block in domains 4 and
-    /// 6, then the identity block, then `profile_id`.
+    /// key_epoch || party_epoch`, then the receiver block in domains 4, 6
+    /// and 7, then the identity block (in domain 7 the `stream_id`, ADR-0130
+    /// decision 2), then `profile_id`.
     #[must_use]
     pub fn info(&self) -> ([u8; MAX_INFO_LEN], usize) {
         let mut out = [0_u8; MAX_INFO_LEN];
@@ -367,7 +396,11 @@ impl KeyContext {
         if let Some(receiver) = self.receiver {
             push(&receiver.encode());
         }
-        push(&self.publication.encode());
+        if self.domain.is_stream_scoped() {
+            push(&self.stream_id.to_le_bytes());
+        } else {
+            push(&self.publication.encode());
+        }
         push(&[PROFILE_ID]);
         (out, at)
     }
@@ -403,6 +436,28 @@ pub fn pairwise_info(
     put(&mut out, 32, &receiver.encode());
     put(&mut out, 56, &publication.encode());
     put(&mut out, 88, &[PROFILE_ID]);
+    out
+}
+
+/// The registration pairwise key `info` (ADR-0130 decision 2): `label ||
+/// "preg" || pairwise_epoch || receiver block || stream_id || profile_id`,
+/// the `pauth` context with the publication replaced by the stream.
+pub const REGISTER_PAIRWISE_INFO_LEN: usize = 20 + 8 + 4 + 24 + 4 + 1;
+
+/// The registration pairwise key `info`; see [`REGISTER_PAIRWISE_INFO_LEN`].
+#[must_use]
+pub fn register_pairwise_info(
+    pairwise_epoch: u32,
+    receiver: &ReceiverIdentity,
+    stream_id: i32,
+) -> [u8; REGISTER_PAIRWISE_INFO_LEN] {
+    let mut out = [0_u8; REGISTER_PAIRWISE_INFO_LEN];
+    put(&mut out, 0, LABEL);
+    put(&mut out, 20, b"preg\0\0\0\0");
+    put(&mut out, 28, &pairwise_epoch.to_le_bytes());
+    put(&mut out, 32, &receiver.encode());
+    put(&mut out, 56, &stream_id.to_le_bytes());
+    put(&mut out, 60, &[PROFILE_ID]);
     out
 }
 
@@ -459,6 +514,37 @@ impl PairwiseKey {
             return Err(ContextError::Identity);
         }
         let kp = derive_pairwise(secret, pairwise_epoch, receiver, publication);
+        Ok(Self {
+            epoch: pairwise_epoch,
+            mac: HmacKey::new(kp.as_slice()),
+        })
+    }
+
+    /// The registration pairwise key of `secret` at `pairwise_epoch` for
+    /// `receiver` registering to `stream_id`: the trailer key of domain 7
+    /// (ADR-0130 decision 2).
+    ///
+    /// # Errors
+    ///
+    /// [`ContextError::EmptyKey`] when `secret` is empty, and
+    /// [`ContextError::Identity`] when a receiver field is zero.
+    pub fn derive_register(
+        secret: &[u8],
+        pairwise_epoch: u32,
+        receiver: &ReceiverIdentity,
+        stream_id: i32,
+    ) -> Result<Self, ContextError> {
+        if secret.is_empty() {
+            return Err(ContextError::EmptyKey);
+        }
+        if !receiver.is_valid() {
+            return Err(ContextError::Identity);
+        }
+        let kp = hkdf_sha256(
+            &[0; 32],
+            secret,
+            &register_pairwise_info(pairwise_epoch, receiver, stream_id),
+        );
         Ok(Self {
             epoch: pairwise_epoch,
             mac: HmacKey::new(kp.as_slice()),

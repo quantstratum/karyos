@@ -595,6 +595,21 @@ pub enum Context {
         /// The profile.
         profile_id: u8,
     },
+    /// REGISTER proof, domain 7 (ADR-0130 decision 2): `"reg"`, under a
+    /// pairwise key, scoped by the stream and not by a publication, which
+    /// the registrant does not know.
+    Register {
+        /// The file epoch.
+        file_epoch: u32,
+        /// The receiver the key names.
+        receiver_id: u64,
+        /// The stream it registers to.
+        stream_id: i32,
+        /// The key file.
+        key_id: u32,
+        /// The profile.
+        profile_id: u8,
+    },
 }
 
 /// The largest `info`: the `rcv` context, 89 bytes.
@@ -715,6 +730,21 @@ impl Context {
                 let mut info = Info::new(b"rsp");
                 info.put(&file_epoch.to_le_bytes());
                 info.put(&receiver_id.to_le_bytes());
+                info.put(&key_id.to_le_bytes());
+                info.put(&[*profile_id]);
+                info
+            }
+            Self::Register {
+                file_epoch,
+                receiver_id,
+                stream_id,
+                key_id,
+                profile_id,
+            } => {
+                let mut info = Info::new(b"reg");
+                info.put(&file_epoch.to_le_bytes());
+                info.put(&receiver_id.to_le_bytes());
+                info.put(&stream_id.to_le_bytes());
                 info.put(&key_id.to_le_bytes());
                 info.put(&[*profile_id]);
                 info

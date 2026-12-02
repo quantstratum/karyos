@@ -120,6 +120,7 @@ impl ControlSeal for EncSealer {
             Domain::Receiver => ControlDomain::ReceiverToPublisher,
             Domain::Setup => ControlDomain::SetupProof,
             Domain::RspSetup => ControlDomain::RspSetup,
+            Domain::Register => ControlDomain::Register,
         }
     }
 
@@ -309,6 +310,21 @@ struct RspEntry {
     sealer: SharedSealer,
 }
 
+/// One domain 7 sealer of the role's receiver boot: its key's inputs but
+/// the boot, the signing epoch it was keyed under, and the sealer.
+#[derive(Debug)]
+struct RegisterEntry {
+    channel_key_id: u32,
+    receiver_id: u64,
+    stream_id: i32,
+    epoch: u32,
+    sealer: EncSealer,
+}
+
+/// At most this many domain 7 sealers of one boot: one per registering
+/// subscription key, as the domain 6 table bounds its own.
+const REGISTER_SEALERS: usize = RSP_SEALERS;
+
 /// The committed domain 1 keys of one encrypted image.
 #[derive(Debug)]
 struct ImageEnc {
@@ -452,7 +468,7 @@ pub(crate) struct ReceiverEnc {
     /// Results are not consumed while set (tests: jobs held in flight).
     #[cfg(test)]
     pub(super) hold: bool,
-    subscriptions: Vec<SubscriptionEnc>,
+    pub(crate) subscriptions: Vec<SubscriptionEnc>,
     images: Vec<ImageEnc>,
     /// The local encrypted publications, by endpoint and alias: their
     /// receivers' envelopes go to the sender undecoded.
@@ -477,6 +493,13 @@ pub(crate) struct ReceiverEnc {
     /// independently of the subscriptions for as long as their keys can
     /// be derived (H8-01, H8-11).
     rsp: Vec<RspEntry>,
+    /// The domain 7 sealers of the current `receiver_boot_id`, one per
+    /// `(channel key, receiver, stream)` and signing epoch, kept apart from
+    /// the subscriptions: a resubscribe, or a second subscription
+    /// registering under the same key, continues the one sequence, so no
+    /// key and nonce pair repeats (ADR-0114 section 4; ADR-0130 decision 2;
+    /// #1338 review M2).
+    register: Vec<RegisterEntry>,
     /// Per channel key id, the highest file epoch a reclaimed domain 6
     /// entry of this boot sealed under (H8-11).
     floors: Vec<(u32, u32)>,
@@ -521,6 +544,83 @@ impl ReceiverEnc {
             test_shards: TEST_SHARDS.with(core::cell::Cell::get),
             ..Self::default()
         }
+    }
+
+    /// Seals `register`, a REGISTER of the subscription at `index` from
+    /// boot `boot`, into `out` in domain 7 under its pairwise trailer
+    /// (ADR-0130 decision 2), and returns its length; `None` when no key
+    /// signs, the sealer table is full or it does not fit. One sealer and
+    /// one sequence per boot, key and signing epoch, whatever subscription
+    /// seals under it: the publisher orders freshness by epoch and
+    /// sequence.
+    pub(crate) fn seal_register(
+        &mut self,
+        index: usize,
+        boot: [u8; 16],
+        register: &Control,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let subscription = self.subscriptions.get(index)?;
+        let epoch = subscription.keys.signing_epoch()?;
+        let key = (
+            subscription.channel_key_id,
+            subscription.receiver_id,
+            subscription.stream_id,
+        );
+        let at = self
+            .register
+            .iter()
+            .position(|entry| (entry.channel_key_id, entry.receiver_id, entry.stream_id) == key);
+        if at.is_none_or(|at| {
+            self.register
+                .get(at)
+                .is_some_and(|entry| entry.epoch != epoch)
+        }) {
+            let context = KeyContext {
+                domain: Domain::Register,
+                key_epoch: epoch,
+                party_epoch: 0,
+                session_id: 0,
+                stream_id: subscription.stream_id,
+                publication: PublicationIdentity::NONE,
+                receiver: Some(ReceiverIdentity {
+                    receiver_boot_id: boot,
+                    receiver_id: subscription.receiver_id,
+                }),
+                salt: Salt::Empty,
+            };
+            let sealer = EncSealer::new(
+                &subscription.keys,
+                Some(&subscription.pairwise),
+                context,
+                monotonic_ns,
+            )
+            .ok()?;
+            let entry = RegisterEntry {
+                channel_key_id: key.0,
+                receiver_id: key.1,
+                stream_id: key.2,
+                epoch,
+                sealer,
+            };
+            if let Some(held) = at.and_then(|at| self.register.get_mut(at)) {
+                *held = entry;
+            } else if self.register.len() < REGISTER_SEALERS {
+                if self.register.capacity() < REGISTER_SEALERS {
+                    self.register
+                        .reserve_exact(REGISTER_SEALERS.saturating_sub(self.register.len()));
+                }
+                self.register.push(entry);
+            } else {
+                return None;
+            }
+        }
+        let frames = register.encode(out).ok()?;
+        let entry = self
+            .register
+            .iter_mut()
+            .find(|entry| (entry.channel_key_id, entry.receiver_id, entry.stream_id) == key)?;
+        entry.sealer.seal(out, frames).ok()
     }
 
     /// ADR-0127 decision 7: takes every shard snapshot back. Once this
@@ -1041,7 +1141,7 @@ impl ReceiverEnc {
             .map(|sub| sub.shard_counts.merged(sub.channel.rejections))
     }
 
-    fn subscription(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
+    pub(super) fn subscription(&self, endpoint: EndpointId, stream_id: i32) -> Option<usize> {
         self.subscriptions
             .iter()
             .position(|sub| sub.endpoint == endpoint && sub.stream_id == stream_id)
@@ -1049,6 +1149,13 @@ impl ReceiverEnc {
 
     fn published(&self, endpoint: EndpointId, alias: Alias) -> bool {
         self.published.contains(&(endpoint, alias))
+    }
+
+    /// Whether an encrypted publication of `stream_id` is on `endpoint`.
+    fn published_stream(&self, endpoint: EndpointId, stream_id: i32) -> bool {
+        self.published
+            .iter()
+            .any(|(held, alias)| *held == endpoint && alias.stream_id == stream_id)
     }
 
     /// Reads the signal with `watch`, the platform's or a test's, and
@@ -1324,7 +1431,15 @@ impl<T: StreamTerms> Intake<'_, T> {
             self.enc_reject(index, EncRejection::VmGeneration);
             return;
         }
-        if self.role.enc.published(endpoint, alias) {
+        // A REGISTER (domain 7) names its stream only (ADR-0130 decision
+        // 2): handed to the sender when an encrypted publication of that
+        // stream is on this endpoint.
+        let register = bytes.get(10).copied() == Some(Domain::Register as u8);
+        if register && !self.role.enc.published_stream(endpoint, alias.stream_id) {
+            self.role.enc.unattributed.bump(EncRejection::Unexpected);
+            return;
+        }
+        if register || self.role.enc.published(endpoint, alias) {
             match SealedBytes::copy(bytes) {
                 Some(sealed) => {
                     let _ = self.forward(ControlItem::Sealed {
