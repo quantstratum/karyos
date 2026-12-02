@@ -15,13 +15,18 @@ categories = ["development-tools::testing", "simulation"]
 
 [dependencies]
 karyos-archive.workspace = true
+# The shipped node, and its simulation fault hooks (the delayed apply,
+# R-CORE-4 hook 2): never a shipped build's feature.
+karyos-cluster = { workspace = true, features = ["sim-hooks"] }
+thiserror.workspace = true
 
 [features]
 # Unstable, not part of the public API and outside semver: a disk that
-# lies about file syncs (SimDisk::lying_about_syncs, karyos#976), for the
+# lies about file syncs (SimDisk::lying_about_syncs, karyos#976) and the
+# delivery path's injected driver faults and stop after publish, for the
 # workspace's own tests; never a fault the public surface offers. Only
 # karyos-sim's test-hooks enables it.
-unstable-test-hooks = []
+unstable-test-hooks = ["karyos-cluster/test-hooks"]
 
 [lints]
 workspace = true

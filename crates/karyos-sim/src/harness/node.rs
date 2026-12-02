@@ -85,13 +85,7 @@ use crate::net::NodeId;
 /// not decode as commands.
 pub const COMMAND_MAGIC: [u8; 4] = *b"KC5\x01";
 
-/// The directory of a server's log on its disk.
-pub const LOG_DIR: &str = "/raft";
-/// Harness ticks a committed log tail may wait unsealed before the log's
-/// seal duty seals it ([`karyos_cluster::RaftLog::tick`]; karyos#1050).
-pub const SEAL_TICKS: u64 = 10;
-/// The directory of a server's snapshot store, beside its log (W5).
-pub const SNAPSHOT_DIR: &str = "/snap";
+pub use karyos_cluster_sim::delivery::{LOG_DIR, SEAL_TICKS, SNAPSHOT_DIR};
 /// The version of the service section a snapshot holds.
 pub const SERVICE_SECTION_VERSION: u64 = 2;
 /// A snapshot transfer's window: the pieces a leader has sent a follower
