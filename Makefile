@@ -4,7 +4,7 @@ CARGO ?= cargo
 # Pinned nightly for Miri: rustc 1.101.0-nightly (6f5da406b 2026-10-10).
 MIRI_TOOLCHAIN ?= nightly-2026-10-11
 
-.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch unsafe-report bench measure timing-build-check miri miri-sys-log-buffer miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check abi-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check raft-eval lint-sync changelog-check lint-linux pre-push
+.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch unsafe-report bench measure timing-build-check miri miri-sys-log-buffer miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check abi-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check raft-eval lint-sync changelog-check lint-linux pre-push
 
 fmt:
 	$(CARGO) fmt --all
@@ -124,6 +124,14 @@ abi-manifest-check:
 header-check:
 	scripts/check-header.sh
 
+# The release signing and verify scripts against throwaway keys in a
+# throwaway keyring (karyos-deploy ADR-0022): a signed directory verifies,
+# and each tampering and refusal fails. Signs nothing real. Part of
+# pre-push, so every gate host needs gpg (GnuPG 2.2 or later; studiom4,
+# xaskar, flumix and swarmer03 have it).
+sign-release-check:
+	scripts/sign-release-selftest.sh
+
 header:
 	scripts/check-header.sh --write
 
@@ -148,8 +156,8 @@ libkaryos-testkit: libkaryos
 # against their SHA256SUMS, and the conformance suite run against the
 # libkaryos archive itself, not a build tree (scripts/conformance-package.sh;
 # owner item 44, karyos#700). Signs and publishes nothing: signing
-# (scripts/sign-release.sh) and publication are the release key
-# custodian's steps. Into RELEASE_ARTIFACTS_DIR, by default
+# (scripts/sign-release.sh, OpenPGP; karyos-deploy ADR-0022) and
+# publication are the release key holder's steps. Into RELEASE_ARTIFACTS_DIR, by default
 # target/release-artifacts. Needs a clean git tree; not part of pre-push.
 RELEASE_ARTIFACTS_DIR ?= $(CURDIR)/target/release-artifacts
 libkaryos-release-check:
@@ -236,4 +244,4 @@ netem:
 privileged:
 	scripts/privileged-test.sh
 
-pre-push: fmt-check changelog-check lint-sync deps-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check abi-manifest-check lint lint-linux doc test raft-eval loom build-release test-hooks-absent-check timing-build-check
+pre-push: fmt-check changelog-check sign-release-check lint-sync deps-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check abi-manifest-check lint lint-linux doc test raft-eval loom build-release test-hooks-absent-check timing-build-check
