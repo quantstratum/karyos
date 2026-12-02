@@ -46,9 +46,9 @@ else
 fi
 listed="$(awk '{print $2}' "$dir/SHA256SUMS" | sed 's/^\*//' | LC_ALL=C sort)"
 [ -n "$listed" ] || fail "$dir/SHA256SUMS lists nothing"
-[ "$(wc -l <"$dir/SHA256SUMS" | tr -d ' ')" = "$(printf '%s\n' "$listed" | wc -l | tr -d ' ')" ] &&
-    ! grep -qvE '^[0-9a-f]{64} [ *][A-Za-z0-9._+-]+$' "$dir/SHA256SUMS" ||
+if grep -qvE '^[0-9a-f]{64} [ *][A-Za-z0-9._+-]+$' "$dir/SHA256SUMS"; then
     fail "$dir/SHA256SUMS holds a line that is not a digest and a plain file name"
+fi
 archives="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name '*.tar.gz' | sed 's|^\./||' | LC_ALL=C sort)"
 [ "$archives" = "$listed" ] ||
     fail "$dir holds archives SHA256SUMS does not list, or lacks one it lists"
