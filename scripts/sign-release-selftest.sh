@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Controls of sign-release.sh and verify-release.sh (karyos-deploy
-# ADR-0022, Proposed): in a throwaway keyring with two throwaway keys made
+# ADR-0022): in a throwaway keyring with two throwaway keys made
 # here (never a real key, never the caller's keyring), a release directory
 # is signed and verified, and each tampering or refusal ADR-0022's
 # validation names is shown to fail: a modified archive, a missing or

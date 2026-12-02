@@ -129,7 +129,7 @@ item 44; karyos#700). At the release head, on each host:
 3. `scripts/sign-release.sh` signs exactly the archives `SHA256SUMS`
    lists, and `SHA256SUMS` itself, with OpenPGP: one detached, armored
    signature per file, `<file>.asc` (owner decision D63, karyos-deploy
-   ADR-0022, Proposed; it replaces ADR-0003's `cosign` and PKCS #11 token).
+   ADR-0022, accepted by owner decision D64; it replaces ADR-0003's `cosign` and PKCS #11 token).
    It refuses a directory holding an archive `SHA256SUMS` does not list.
    The owner runs it on the host that holds the release key, named by its
    full fingerprint in `KARYOS_RELEASE_KEY`. A user id, a short id or a
@@ -151,7 +151,7 @@ item 44; karyos#700). At the release head, on each host:
    sign-release-check`, part of `make pre-push` (so every gate host needs
    `gpg`), runs both scripts against throwaway keys, with every tampering
    case.
-   Until ADR-0022 is accepted, no signed artifact is published.
+   ADR-0022 was accepted on 2026-12-02 (owner decision D64).
 
 `make libkaryos-release-check` runs steps 1 and 2 into
 `target/release-artifacts`; CI's "libkaryos release artifact" job runs it

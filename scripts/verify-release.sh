@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Verifies a release directory signed by scripts/sign-release.sh
-# (karyos-deploy ADR-0022, Proposed): SHA256SUMS matches the archives and
+# (karyos-deploy ADR-0022): SHA256SUMS matches the archives and
 # lists every archive the directory holds, and SHA256SUMS and every archive
 # carry a detached OpenPGP signature, `<file>.asc`, by the pinned key.
 #
