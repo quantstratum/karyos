@@ -436,6 +436,9 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     configurations: fn(&[u8]) -> bool,
     /// Every entry applied since the last start: its index and kind.
     kinds: Vec<(u64, &'static str)>,
+    /// Every entry applied since the last start: its index, term and the
+    /// FNV-1a digest of its payload (with the records).
+    identities: Vec<(u64, u64, u64)>,
     /// Every entry applied since the last start: its index and outcome.
     outcomes: Vec<(u64, Option<Answer>)>,
     /// Why the container stopped, if it did.
@@ -589,6 +592,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             guard_changes: Vec::new(),
             configurations: |_| false,
             kinds: Vec::new(),
+            identities: Vec::new(),
             outcomes: Vec::new(),
             halted: None,
             ready: ReadyBuf::default(),
@@ -886,6 +890,15 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     #[must_use]
     pub fn kinds(&self) -> &[(u64, &'static str)] {
         &self.kinds
+    }
+
+    /// Every entry applied since the last start, with its index, its term
+    /// and the 64-bit FNV-1a digest of the payload it applied: what two
+    /// replicas compare to tell they applied the same entry (with
+    /// [`ClusterNode::with_records`]).
+    #[must_use]
+    pub fn identities(&self) -> &[(u64, u64, u64)] {
+        &self.identities
     }
 
     /// The timer firings it proposed in its leadership and has not seen
@@ -1519,6 +1532,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.records {
             self.outcomes.push((entry.index, outcome));
             self.kinds.push((entry.index, kind));
+            self.identities
+                .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
         if let (Some(at), Some(answer)) = (waiting, answer) {
             let (_, taker) = self.pending.swap_remove(at);
@@ -1614,6 +1629,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.container = container;
         self.outcomes.clear();
         self.kinds.clear();
+        self.identities.clear();
         self.fired.clear();
         self.bounds_proposed = false;
         self.guard_bounds_proposed = false;
@@ -1683,6 +1699,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         self.duty(out);
     }
+}
+
+/// The 64-bit FNV-1a digest of `bytes`: an applied entry's identity in the
+/// records, not a cryptographic one.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Whether what an `after_persist` message waits for was durable when it

@@ -354,13 +354,27 @@ pub struct History<S> {
     pub events: Vec<Event>,
     /// Each server's service at the end, if it was up.
     pub services: Vec<Option<S>>,
-    /// Each server's applied entries since its last start: index and kind.
-    pub applied: Vec<Vec<(u64, &'static str)>>,
+    /// Each server's applied entries since its last start.
+    pub applied: Vec<Vec<Applied>>,
     /// Whether every client got an outcome for every command.
     pub done: bool,
     /// The scheduler's digest of the run: the same scenario and seed give
     /// the same digest.
     pub digest: u64,
+}
+
+/// An entry a server applied, as [`check`] compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Applied {
+    /// Its index.
+    pub index: u64,
+    /// Its term.
+    pub term: u64,
+    /// The 64-bit FNV-1a digest of the payload it applied.
+    pub digest: u64,
+    /// Its kind: `register`, `close`, `request`, `timer`,
+    /// `configuration`, `bounds` or `core`.
+    pub kind: &'static str,
 }
 
 /// A violation of the core's checks.
@@ -398,9 +412,17 @@ pub enum Violation {
 }
 
 /// The core's checks over a history: at most one leader per term, every
-/// pair of servers applied the same entry at every index both applied,
-/// and each client took one outcome per command it sent, after sending
-/// it.
+/// pair of servers applied the same entry (term and payload) at every
+/// index both applied, and each client took one outcome per command it
+/// sent, after sending it.
+///
+/// They are the core's safety checks, not a linearizability check, and
+/// two are narrower than their names:
+/// - leaderships are those the runner saw at the end of a step, so one
+///   that began and ended within a step is not seen;
+/// - an outcome is checked to be the only one for its command, not for
+///   its value: what a command should have returned is the consumer's
+///   (a linearizability checker over the history, as the Sequencer's).
 ///
 /// # Errors
 ///
@@ -442,18 +464,19 @@ pub fn check<S>(history: &History<S>) -> Result<(), Violation> {
     let mut first_at = std::collections::BTreeMap::new();
     for (server, applied) in history.applied.iter().enumerate() {
         let server = NodeId::try_from(server).unwrap_or(NodeId::MAX);
-        for &(index, kind) in applied {
-            match first_at.get(&index) {
-                Some(&(other, seen)) if seen != kind => {
+        for entry in applied {
+            let identity = (entry.term, entry.digest, entry.kind);
+            match first_at.get(&entry.index) {
+                Some(&(other, seen)) if seen != identity => {
                     return Err(Violation::Diverged {
-                        index,
+                        index: entry.index,
                         first: other,
                         second: server,
                     });
                 }
                 Some(_) => {}
                 None => {
-                    let _ = first_at.insert(index, (server, kind));
+                    let _ = first_at.insert(entry.index, (server, identity));
                 }
             }
         }
@@ -1037,7 +1060,20 @@ where
         );
         applied.push(
             server
-                .map(|server| server.node.kinds().to_vec())
+                .map(|server| {
+                    server
+                        .node
+                        .kinds()
+                        .iter()
+                        .zip(server.node.identities())
+                        .map(|(&(index, kind), &(_, term, digest))| Applied {
+                            index,
+                            term,
+                            digest,
+                            kind,
+                        })
+                        .collect()
+                })
                 .unwrap_or_default(),
         );
     }

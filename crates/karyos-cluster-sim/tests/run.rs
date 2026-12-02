@@ -31,7 +31,8 @@ use karyos_cluster::service::ContainerConfig;
 use karyos_cluster_sim::delivery::{Answer, AppendService};
 use karyos_cluster_sim::net::NodeId;
 use karyos_cluster_sim::run::{
-    self, Event, Fault, History, LeaderFault, Place, Scenario, Sidecar, SidecarContext,
+    self, Applied, Event, Fault, History, LeaderFault, Place, Scenario, Sidecar, SidecarContext,
+    Violation,
 };
 
 const SEEDS: [u64; 4] = [1, 2, 3, 4];
@@ -366,4 +367,50 @@ fn sidecars_exchange_messages_over_the_simulated_network() {
         .filter(|(at, _)| *at == 2)
         .count();
     assert_eq!(total, total2, "server 2 kept receiving while isolated");
+}
+
+/// `check` compares what each server applied at an index by its term and
+/// payload, not only its kind: two servers that applied different commands
+/// at one index diverge, the same command does not.
+#[test]
+fn check_finds_two_servers_that_applied_different_commands_at_one_index() {
+    let history = |digests: [u64; 2]| History::<AppendService> {
+        events: Vec::new(),
+        services: vec![None, None],
+        applied: digests
+            .iter()
+            .map(|&digest| {
+                vec![Applied {
+                    index: 7,
+                    term: 2,
+                    digest,
+                    kind: "request",
+                }]
+            })
+            .collect(),
+        done: true,
+        digest: 0,
+    };
+    assert_eq!(run::check(&history([11, 11])), Ok(()));
+    assert_eq!(
+        run::check(&history([11, 12])),
+        Err(Violation::Diverged {
+            index: 7,
+            first: 0,
+            second: 1
+        })
+    );
+    // A real run records the identities, and they agree.
+    let real = run::run(&scenario("identities"), 1).unwrap();
+    assert!(real.applied.iter().all(|entries| !entries.is_empty()));
+    let a: Vec<_> = real.applied[0]
+        .iter()
+        .map(|e| (e.index, e.term, e.digest))
+        .collect();
+    assert!(real.applied[1..].iter().all(|entries| {
+        entries.iter().all(|e| {
+            a.iter()
+                .all(|&(i, t, d)| i != e.index || (t, d) == (e.term, e.digest))
+        })
+    }));
 }
