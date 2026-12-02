@@ -11,8 +11,13 @@
 # key's or the signing subkey's. The export is imported into a throwaway
 # keyring, never the caller's; an export that carries a secret key, or does
 # not hold the pinned key, is refused. Nothing is fetched: no keyserver, no
-# network. A signature counts only when gpg reports it good and made by the
-# pinned key (`VALIDSIG`, its signing key or its primary key).
+# network. A signature counts only when gpg reports it good (`GOODSIG`) and
+# made by the pinned key (`VALIDSIG`, its signing key or its primary key),
+# and never when the key is revoked or expired, or the signature expired
+# (`REVKEYSIG`, `EXPKEYSIG`, `EXPSIG`): gpg still exits 0 and reports
+# `VALIDSIG` for those. A file name SHA256SUMS lists must be plain
+# (letters, digits, `.`, `_`, `+`, `-`): the names come from
+# release-libkaryos.sh, and anything else is refused, not parsed.
 #
 # With --check-only it checks SHA256SUMS against the directory and nothing
 # else (sign-release.sh's check before it signs; it needs no key).
@@ -41,6 +46,9 @@ else
 fi
 listed="$(awk '{print $2}' "$dir/SHA256SUMS" | sed 's/^\*//' | LC_ALL=C sort)"
 [ -n "$listed" ] || fail "$dir/SHA256SUMS lists nothing"
+[ "$(wc -l <"$dir/SHA256SUMS" | tr -d ' ')" = "$(printf '%s\n' "$listed" | wc -l | tr -d ' ')" ] &&
+    ! grep -qvE '^[0-9a-f]{64} [ *][A-Za-z0-9._+-]+$' "$dir/SHA256SUMS" ||
+    fail "$dir/SHA256SUMS holds a line that is not a digest and a plain file name"
 archives="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name '*.tar.gz' | sed 's|^\./||' | LC_ALL=C sort)"
 [ "$archives" = "$listed" ] ||
     fail "$dir holds archives SHA256SUMS does not list, or lacks one it lists"
@@ -81,6 +89,10 @@ while read -r name; do
     [ -f "$dir/$name.asc" ] || fail "$name has no signature ($name.asc)"
     status="$(g --status-fd 1 --verify "$dir/$name.asc" "$dir/$name" 2>/dev/null)" ||
         fail "$name: the signature does not verify"
+    if grep -qE '^\[GNUPG:\] (REVKEYSIG|EXPKEYSIG|EXPSIG) ' <<<"$status"; then
+        fail "$name: signed by a revoked or expired key, or the signature expired"
+    fi
+    grep -qE '^\[GNUPG:\] GOODSIG ' <<<"$status" || fail "$name: no good signature"
     # VALIDSIG <signing key fpr> ... <primary key fpr>
     valid="$(awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $3, $NF}' <<<"$status")"
     [ -n "$valid" ] || fail "$name: no valid signature"

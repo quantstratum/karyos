@@ -126,7 +126,9 @@ header-check:
 
 # The release signing and verify scripts against throwaway keys in a
 # throwaway keyring (karyos-deploy ADR-0022): a signed directory verifies,
-# and each tampering and refusal fails. Needs gpg; signs nothing real.
+# and each tampering and refusal fails. Signs nothing real. Part of
+# pre-push, so every gate host needs gpg (GnuPG 2.2 or later; studiom4,
+# xaskar, flumix and swarmer03 have it).
 sign-release-check:
 	scripts/sign-release-selftest.sh
 

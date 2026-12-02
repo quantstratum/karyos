@@ -5,7 +5,8 @@
 # here (never a real key, never the caller's keyring), a release directory
 # is signed and verified, and each tampering or refusal ADR-0022's
 # validation names is shown to fail: a modified archive, a missing or
-# modified signature, a signature by another key, a public export that
+# modified signature, a signature by another key, a signature by a revoked
+# key, a SHA256SUMS line with a name that is not plain, a public export that
 # carries a secret key or not the pinned key, and the signing step's
 # refusals (no key, a key that is not a full fingerprint, an archive
 # SHA256SUMS does not list, archives that do not match it). Nothing is
@@ -123,6 +124,32 @@ signed
 expect fail "a pin the export does not hold" "does not hold the pinned key" verify "$b" "$work/a.pub.asc"
 expect fail "an export with a secret key" "carries a secret key" verify "$a" "$work/a.secret.asc"
 expect fail "no pin" "not a full fingerprint" verify "" "$work/a.pub.asc"
+
+# A name SHA256SUMS lists that is not plain (a space), with its archive
+# present and matching.
+release
+printf 'spaced\n' | gzip -n >"$work/rel/a b.tar.gz"
+(cd "$work/rel" && if command -v sha256sum >/dev/null 2>&1; then sha256sum "a b.tar.gz"; else shasum -a 256 "a b.tar.gz"; fi) >>"$work/rel/SHA256SUMS"
+expect fail "a name that is not plain" "not a digest and a plain file name" "$here/verify-release.sh" --check-only "$work/rel"
+
+# A signature by a key revoked in the pinned export: gpg still reports
+# VALIDSIG, and the verify must refuse it. gpg keeps each new key's
+# revocation certificate, guarded by a leading `:`, in openpgp-revocs.d.
+c="$(key 'karyos selftest C')"
+signed_by() {
+    release
+    for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+        gpg --batch --yes --armor --local-user "$1!" --output "$work/rel/$file.asc" \
+            --detach-sign "$work/rel/$file"
+    done
+}
+signed_by "$c"
+gpg --batch --armor --export "$c" >"$work/c.pub.asc"
+expect ok "a live key's signatures" "" verify "$c" "$work/c.pub.asc"
+sed 's/^:-----BEGIN/-----BEGIN/' "$GNUPGHOME/openpgp-revocs.d/$c.rev" >"$work/c.rev"
+gpg --batch --quiet --import "$work/c.rev" 2>/dev/null
+gpg --batch --armor --export "$c" >"$work/c.revoked.asc"
+expect fail "a signature by a revoked key" "revoked or expired" verify "$c" "$work/c.revoked.asc"
 
 if [ "$failures" -ne 0 ]; then
     echo "sign-release-selftest: $failures failed" >&2
