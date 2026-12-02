@@ -443,6 +443,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// sources are each exposed (`quantstratum-docs:
     /// karyos/design/per-source-images.md`, D2-2); this returns the oldest
     /// that is not retiring.
+    ///
+    /// On an authenticated multicast channel a session id is its sender's
+    /// claim, not its identity: attribute an image's data by
+    /// [`EmbeddedDriver::network_image_sender`], the publisher its key
+    /// names. Before a sender's first verified SETUP reaches this receiver,
+    /// another authorised sender can hold that session here; its data is
+    /// still attributed to itself (ADR-0129; owner decision D65).
     #[must_use]
     pub fn network_image(&self, stream_id: i32, session_id: i32) -> Option<AggregateHandle> {
         self.exposed_network_image(stream_id, session_id)
