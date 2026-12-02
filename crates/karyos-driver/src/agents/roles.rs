@@ -1073,6 +1073,11 @@ pub struct ReceiverRole<T: StreamTerms = HeapTerms> {
     /// karyos#644). Allocated at creation: at most one per subscription
     /// key.
     registering: Vec<Registering>,
+    /// The next domain 7 sequence of this boot per authenticated
+    /// registering key `(stream_id, receiver_id, key_id)`, kept apart from
+    /// the subscriptions so a resubscribe continues it (ADR-0130 decision
+    /// 4; #1338 review M2). Allocated with the subscription table.
+    register_seqs: Vec<((i32, u64, u32), u64)>,
     /// `setup_interval`: the first spacing of a dynamic subscription's
     /// REGISTERs, which backs off from there (karyos#941 item 1).
     setup_interval: u64,
@@ -2578,6 +2583,7 @@ pub(super) fn roles<T: StreamTerms>(
             solicit_from: Vec::with_capacity(config.subscriptions),
             skews: Vec::with_capacity(config.subscriptions),
             registering: Vec::with_capacity(config.subscriptions),
+            register_seqs: Vec::with_capacity(config.subscriptions),
             register_rates,
             setup_interval: config.setup_interval,
             conflated: Vec::with_capacity(config.subscriptions),
@@ -6447,12 +6453,23 @@ impl<T: StreamTerms> Intake<'_, T> {
         let generation = self.role.keys_applied;
         let mut bytes =
             [0u8; karyos_protocol::network::MAX_CONTROL_LENGTH + crate::wire_auth::ENVELOPE_LEN];
-        let Some(length) = self
-            .role
-            .subscription_auth
-            .get_mut(index)
-            .and_then(|auth| auth.seal_register(register, &mut bytes))
-        else {
+        // The boot's one sequence for this key, whatever subscription
+        // seals under it (#1338 review M2).
+        let role = &mut *self.role;
+        let sealed = role.subscription_auth.get(index).and_then(|auth| {
+            let key = auth.register_key();
+            let at = match role.register_seqs.iter().position(|(held, _)| *held == key) {
+                Some(at) => at,
+                None if role.register_seqs.len() < role.register_seqs.capacity() => {
+                    role.register_seqs.push((key, 0));
+                    role.register_seqs.len().saturating_sub(1)
+                }
+                None => return None,
+            };
+            let seq = &mut role.register_seqs.get_mut(at)?.1;
+            auth.seal_register(register, &mut bytes, seq)
+        });
+        let Some(length) = sealed else {
             self.role.count(|c| &mut c.registers_unsealed);
             return false;
         };
@@ -6494,9 +6511,7 @@ impl<T: StreamTerms> Intake<'_, T> {
         let Some(length) = self
             .role
             .enc
-            .subscriptions
-            .get_mut(index)
-            .and_then(|subscription| subscription.seal_register(boot, register, &mut bytes))
+            .seal_register(index, boot, register, &mut bytes)
         else {
             self.role.count(|c| &mut c.registers_unsealed);
             return false;
@@ -12468,6 +12483,24 @@ impl<T: StreamTerms> SenderRole<T> {
             Ok(auth) => auth.register,
             Err(enc) => enc.register,
         };
+        // A REGISTER that could not be accepted takes no entry: its old
+        // boot's retirement is checked first (ADR-0130 decision 3).
+        let acceptable = match (&verified, auth, enc) {
+            (Ok(verified), Some(index), _) => self
+                .publication_auth
+                .get(index)
+                .is_some_and(|auth| auth.can_accept_register(verified)),
+            (Err(verified), _, Some(index)) => self
+                .enc
+                .publications
+                .get(index)
+                .is_some_and(|publication| publication.can_accept_register(verified)),
+            _ => false,
+        };
+        if !acceptable {
+            self.count(|c| &mut c.reg_full);
+            return;
+        }
         let Some(state) = self.registrant_state(at, endpoint, source, register.receiver, now)
         else {
             return;

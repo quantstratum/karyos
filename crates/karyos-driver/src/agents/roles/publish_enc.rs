@@ -969,6 +969,32 @@ impl PublicationEnc {
         })
     }
 
+    /// Whether [`Self::accept_register`] would accept `verified`: its boot
+    /// id is the recorded one, or the receiver's retired table has room.
+    /// Checked before the REGISTER takes a pending entry. Changes nothing.
+    pub(crate) fn can_accept_register(&self, verified: &EncVerifiedRegister) -> bool {
+        let receiver_id = verified.receiver.receiver_id;
+        let recorded = self
+            .registration
+            .as_ref()
+            .and_then(|roster| roster.slots.iter().find(|(id, _)| *id == receiver_id))
+            .and_then(|(_, slot)| *slot);
+        match recorded {
+            Some((old, _)) if old != verified.receiver.receiver_boot_id => self
+                .retired
+                .iter()
+                .find(|(id, _)| *id == receiver_id)
+                .is_none_or(|(_, retired)| {
+                    retired.has_room()
+                        || retired.contains(&ReceiverIdentity {
+                            receiver_boot_id: old,
+                            receiver_id,
+                        })
+                }),
+            _ => true,
+        }
+    }
+
     /// Accepts `verified`, whose REGISTER took or retried a pending entry
     /// (ADR-0130 decision 4): under a new boot id the recorded one is
     /// retired at once, in the receiver's own retired table.

@@ -999,3 +999,271 @@ fn a_forged_register_flood_from_another_address_does_not_keep_a_registrant_out()
     );
     assert_eq!(counters.registrants_joined, 1);
 }
+
+/// #1338 review M2 (ADR-0130 decisions 2 and 4; ADR-0114 section 4): a
+/// registrant's domain 7 sequence, and on `encrypted` its sealer, belong
+/// to its boot, not to its subscription. A receiver registering to a
+/// control endpoint that never answers drops its subscription and
+/// subscribes again in the same boot: its REGISTERs, under the one key of
+/// its boot, stream and receiver, never repeat a sequence, so the
+/// publisher never sees its own replays and, encrypted, no key and nonce
+/// pair repeats.
+fn a_resubscribe_in_the_same_boot_never_repeats_a_sequence(class: &str) {
+    let silent = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    silent.set_nonblocking(true).unwrap();
+    let control = silent.local_addr().unwrap();
+    let (key_id, name, file, channel_file, channel_key_id) = if class == "encrypted" {
+        (
+            19,
+            "19-1.key",
+            enc_pairwise(19, RECEIVER, "44"),
+            ("13-1.key", enc_channel_key(13, STREAM)),
+            13,
+        )
+    } else {
+        (
+            9,
+            "9-1.key",
+            PAIRWISE.to_owned(),
+            ("3-1.key", channel_key(3, STREAM)),
+            3,
+        )
+    };
+    let files = [channel_file, (name, file)];
+    let (mut registrant, _sub_keys) = keyed(&borrowed(&files));
+    let channel = parsed(&format!(
+        "karyos:udp?control={control}|control-mode=dynamic|interface=127.0.0.1|security={class}|channel-key={channel_key_id}|channel-id=7|publisher-id=5|pairwise-key={key_id}|receiver-id={RECEIVER}"
+    ));
+    // The envelope sequence of each REGISTER the silent endpoint takes.
+    let offset = if class == "encrypted" { 28 } else { 24 };
+    let mut seqs: Vec<u64> = Vec::new();
+    let mut buf = [0_u8; 2048];
+    let mut take = |seqs: &mut Vec<u64>| {
+        while let Ok((length, _)) = silent.recv_from(&mut buf) {
+            assert_eq!(buf.get(10), Some(&7), "{class}: a REGISTER in domain 7");
+            seqs.push(u64::from_le_bytes(
+                buf[offset..offset + 8].try_into().unwrap(),
+            ));
+            assert!(length > offset + 8);
+        }
+    };
+    let subscription = registrant
+        .add_dynamic_network_subscription(STREAM, &channel, identity(RECEIVER))
+        .unwrap();
+    assert!(pump(&mut [&mut registrant], |_| {
+        take(&mut seqs);
+        seqs.len() >= 2
+    }));
+    let first = seqs.len();
+    assert!(
+        registrant
+            .remove_network_subscription(subscription)
+            .unwrap()
+    );
+    let _again = registrant
+        .add_dynamic_network_subscription(STREAM, &channel, identity(RECEIVER))
+        .unwrap();
+    assert!(pump(&mut [&mut registrant], |_| {
+        take(&mut seqs);
+        seqs.len() >= first + 2
+    }));
+    let mut sorted = seqs.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        seqs.len(),
+        "{class}: a sequence repeated: {seqs:?}"
+    );
+    assert!(
+        seqs.windows(2).all(|pair| pair[0] < pair[1]),
+        "{class}: the sequence went back: {seqs:?}"
+    );
+}
+
+#[test]
+fn an_authenticated_resubscribe_in_the_same_boot_never_repeats_a_sequence() {
+    a_resubscribe_in_the_same_boot_never_repeats_a_sequence("authenticated");
+}
+
+#[test]
+fn an_encrypted_resubscribe_in_the_same_boot_never_repeats_a_sequence() {
+    a_resubscribe_in_the_same_boot_never_repeats_a_sequence("encrypted");
+}
+
+/// #1338 review Low (ADR-0130 decision 3): a verified REGISTER whose old
+/// boot cannot be retired (the receiver's retired table full for this file
+/// epoch) is refused before it takes a pending entry, never after. A
+/// receiver restarting through ten boots in one file epoch: each new boot
+/// is accepted and retires the one before until eight are retired; the
+/// next is refused as `reg_full` and registers nothing.
+#[test]
+fn a_register_that_cannot_retire_its_old_boot_takes_no_entry() {
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let files = publisher_roster();
+    let (mut publisher, _keys) = keyed(&borrowed(&files));
+    let _handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            loopback(),
+            None,
+        )
+        .unwrap();
+    let socket = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    let own = parse("9-1.key", PAIRWISE.as_bytes()).unwrap();
+    let retired = crate::wire_auth::MAX_RETIRED_BOOTS as u64;
+    for boot in 1..=retired + 2 {
+        let datagram = sealed_register(
+            &own,
+            Receiver {
+                receiver_boot_id: [boot, boot],
+                receiver_id: RECEIVER,
+            },
+            0,
+        );
+        let (registered, full) = (
+            registrations(&publisher).registered,
+            sender(&publisher).reg_full,
+        );
+        let mut polls = 0_u32;
+        assert!(pump(&mut [&mut publisher], |drivers| {
+            if polls.is_multiple_of(2000) {
+                socket.send_to(&datagram, control).unwrap();
+            }
+            polls += 1;
+            registrations(drivers[0]).registered > registered || sender(drivers[0]).reg_full > full
+        }));
+    }
+    // Boots 1 to 9 registered, retiring 1 to 8; boot 10 could not retire
+    // boot 9 and took nothing.
+    assert_eq!(registrations(&publisher).registered, retired + 1);
+    assert_eq!(sender(&publisher).reg_full, 1);
+}
+
+/// A dynamic publisher whose driver's registration rate is `rate` a second.
+fn rated_publisher(
+    control: SocketAddr,
+    rate: u64,
+    allowlist: RegistrationAllowlist,
+) -> EmbeddedDriver {
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Shared,
+        ..NetworkConfig::default()
+    };
+    network.agents.subscriptions = 64;
+    network.agents.registration.rate = rate;
+    // The sizing rule: `pending` at most `rate * join_timeout` (5 s).
+    network.agents.registration.pending = network
+        .agents
+        .registration
+        .pending
+        .min(usize::try_from(rate * 5).unwrap());
+    let mut publisher = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    let files = publisher_roster();
+    let (keys, state) = dirs(&borrowed(&files));
+    let report = publisher
+        .start_wire_keys_at(Box::new(keys) as Dir, Box::new(state) as Dir, wall)
+        .unwrap();
+    assert!(!report.alarm(), "{report:?}");
+    let _handle = publisher
+        .add_dynamic_network_publication(
+            aggregate(STREAM),
+            &parsed(&publication_uri(control)),
+            allowlist,
+            None,
+        )
+        .unwrap();
+    publisher
+}
+
+/// A REGISTER of receiver 77 under its own key with its tag forged.
+fn forged() -> Vec<u8> {
+    let own = parse("9-1.key", PAIRWISE.as_bytes()).unwrap();
+    let mut datagram = sealed_register(
+        &own,
+        Receiver {
+            receiver_boot_id: [3, 3],
+            receiver_id: RECEIVER,
+        },
+        0,
+    );
+    *datagram.last_mut().unwrap() ^= 1;
+    datagram
+}
+
+/// Sends `count` copies of `datagram` to `control` at once, then pumps
+/// `publisher` until `settled` reads all of them.
+fn burst(
+    publisher: &mut EmbeddedDriver,
+    control: SocketAddr,
+    datagram: &[u8],
+    count: u64,
+    settled: impl Fn(&EmbeddedDriver) -> u64,
+) {
+    let socket = UdpSocket::bind(SocketAddr::new(LOOPBACK, 0)).unwrap();
+    for _ in 0..count {
+        socket.send_to(datagram, control).unwrap();
+    }
+    assert!(pump(&mut [publisher], |drivers| settled(drivers[0]) >= count));
+}
+
+/// #1338 review Low (ADR-0130 decision 3, steps 1 to 4 before step 6):
+/// the allowlist, the per-source rate and the per-driver rate each refuse a
+/// forged REGISTER before its MAC is computed. Outside the allowlist it is
+/// `dropped_not_allowed`, never `reg_rejected`; a burst above the source's
+/// rate (20) or the driver's (here 4) verifies only what the rate admitted.
+#[test]
+fn the_allowlist_and_both_rates_refuse_before_any_mac() {
+    // Outside the allowlist: loopback is not 10/8.
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let elsewhere = RegistrationAllowlist::new(&[AddressRange::new(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 0)),
+        8,
+    )
+    .unwrap()])
+    .unwrap();
+    let mut publisher = rated_publisher(control, 256, elsewhere);
+    burst(&mut publisher, control, &forged(), 3, |d| {
+        registrations(d).dropped_not_allowed
+    });
+    assert_eq!(sender(&publisher).reg_rejected, 0);
+
+    // Above the source's rate: 40 at once from one address.
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let mut publisher = rated_publisher(control, 256, loopback());
+    burst(&mut publisher, control, &forged(), 40, |d| {
+        sender(d).reg_rejected
+            + registrations(d).dropped_source_rate
+            + registrations(d).dropped_rate
+    });
+    let (rejected, limited) = (
+        sender(&publisher).reg_rejected,
+        registrations(&publisher).dropped_source_rate,
+    );
+    assert!(
+        rejected <= 20 && limited >= 20,
+        "{rejected} verified, {limited} rate limited"
+    );
+
+    // Above the driver's rate: 4 a second, 10 at once.
+    let control = SocketAddr::new(LOOPBACK, crate::test_ports::test_port());
+    let mut publisher = rated_publisher(control, 4, loopback());
+    burst(&mut publisher, control, &forged(), 10, |d| {
+        sender(d).reg_rejected
+            + registrations(d).dropped_source_rate
+            + registrations(d).dropped_rate
+    });
+    let (rejected, limited) = (
+        sender(&publisher).reg_rejected,
+        registrations(&publisher).dropped_rate,
+    );
+    assert!(
+        rejected <= 4 && limited >= 6,
+        "{rejected} verified, {limited} rate limited"
+    );
+}
