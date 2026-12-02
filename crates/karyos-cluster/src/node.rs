@@ -469,6 +469,13 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// Stops right after an installed snapshot is published (tests).
     #[cfg(feature = "test-hooks")]
     stop_after_publish: bool,
+    /// The delayed apply (R-CORE-4 hook 2, the `sim-hooks` feature): the
+    /// first committed index held, while held.
+    #[cfg(feature = "sim-hooks")]
+    apply_held_from: Option<u64>,
+    /// The committed entries held, in order.
+    #[cfg(feature = "sim-hooks")]
+    held: std::collections::VecDeque<Entry>,
 }
 
 impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode<C, S, D> {
@@ -600,6 +607,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             configuration: None,
             #[cfg(feature = "test-hooks")]
             stop_after_publish: false,
+            #[cfg(feature = "sim-hooks")]
+            apply_held_from: None,
+            #[cfg(feature = "sim-hooks")]
+            held: std::collections::VecDeque::new(),
         }
     }
 
@@ -838,6 +849,35 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         Proposer::new(core, &mut LogView::new(log).with_base(base))
             .propose(payload)
             .map_err(GuardProposal::NotLeader)
+    }
+
+    /// Holds the application of committed entries from index `from` on
+    /// (R-CORE-4 hook 2, a delayed apply; the `sim-hooks` feature, for the
+    /// simulation surface only): the core keeps appending, replicating
+    /// and committing, and the node keeps admitting requests, but each
+    /// committed entry from `from` on waits, unapplied and unanswered, in
+    /// order, until [`ClusterNode::release_apply`]. A crash drops what
+    /// waits, as a process's memory; the restart replays it from the log.
+    /// Compaction follows the applied index, so it never covers a held
+    /// entry.
+    #[cfg(feature = "sim-hooks")]
+    pub fn hold_apply(&mut self, from: u64) {
+        self.apply_held_from = Some(from);
+    }
+
+    /// Releases a held application: what waits applies, in order, at the
+    /// node's next duty (the `sim-hooks` feature).
+    #[cfg(feature = "sim-hooks")]
+    pub fn release_apply(&mut self) {
+        self.apply_held_from = None;
+    }
+
+    /// The committed entries waiting for a held application (the
+    /// `sim-hooks` feature).
+    #[cfg(feature = "sim-hooks")]
+    #[must_use]
+    pub fn held_entries(&self) -> usize {
+        self.held.len()
     }
 
     /// Every entry applied since the last start, with its index and its
@@ -1171,7 +1211,22 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // A failed persistence stops the node until a restart, as for
         // `ServerNode`; what it committed before still applies.
         let failed = driven.is_err();
+        // A released hold (R-CORE-4 hook 2): what waited applies first, in
+        // order, before what this duty committed.
+        #[cfg(feature = "sim-hooks")]
+        if self.apply_held_from.is_none() {
+            while let Some(entry) = self.held.pop_front() {
+                self.apply(&entry, out);
+            }
+        }
         for entry in &committed {
+            // Held: it waits, behind anything already waiting.
+            #[cfg(feature = "sim-hooks")]
+            if self.apply_held_from.is_some_and(|from| entry.index >= from) || !self.held.is_empty()
+            {
+                self.held.push_back(entry.clone());
+                continue;
+            }
             self.apply(entry, out);
         }
         spare.append(&mut committed);
@@ -1475,6 +1530,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// dropped and nothing this server took is answered. [`Self::restart`]
     /// brings it back.
     pub fn crash(&mut self) {
+        // What a held apply kept waits in memory only: the restart replays
+        // it from the log.
+        #[cfg(feature = "sim-hooks")]
+        {
+            self.held.clear();
+            self.apply_held_from = None;
+        }
         self.running = None;
         self.pending.clear();
         self.deferred.clear();
