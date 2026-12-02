@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use karyos_driver::MonotonicClock;
 
 /// A clock whose time only the simulator advances. Clones share it.
+///
+/// The driver's clock in the single-driver simulator ([`crate::sim`]). The
+/// multi-node scheduler ([`crate::cluster`]) runs on the published
+/// [`karyos_cluster_sim::SimClock`] instead, which cannot implement the
+/// unpublished driver's `MonotonicClock`.
 #[derive(Debug, Clone, Default)]
 pub struct SimClock {
     now: Arc<AtomicU64>,

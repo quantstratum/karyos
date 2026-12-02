@@ -13,6 +13,7 @@ members = [
     "crates/karyos-trace",
     "crates/karyos-archive",
     "crates/karyos-cluster",
+    "crates/karyos-cluster-sim",
     "crates/karyos-feed",
     "crates/karyos-sbe",
     "crates/karyos-sim",
@@ -42,6 +43,7 @@ default-members = [
     "crates/karyos-trace",
     "crates/karyos-archive",
     "crates/karyos-cluster",
+    "crates/karyos-cluster-sim",
     "crates/karyos-feed",
     "crates/karyos-sbe",
     "crates/karyos-sim",
@@ -71,6 +73,7 @@ karyos-driver = { path = "crates/karyos-driver", version = "0.1.0-alpha.4" }
 karyos-trace = { path = "crates/karyos-trace", version = "0.1.0-alpha.4" }
 karyos-archive = { path = "crates/karyos-archive", version = "0.1.0-alpha.4" }
 karyos-cluster = { path = "crates/karyos-cluster", version = "0.1.0-alpha.4" }
+karyos-cluster-sim = { path = "crates/karyos-cluster-sim", version = "0.1.0-alpha.4" }
 karyos-sim = { path = "crates/karyos-sim", version = "0.1.0-alpha.4" }
 karyos = { path = "crates/karyos", version = "0.1.0-alpha.4" }
 karyos-tools = { path = "crates/karyos-tools", version = "0.1.0-alpha.4" }

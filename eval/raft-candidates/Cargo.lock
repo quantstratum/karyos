@@ -616,6 +616,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "karyos-cluster-sim"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "karyos-archive",
+]
+
+[[package]]
 name = "karyos-codec"
 version = "0.1.0-alpha.4"
 
@@ -691,6 +698,7 @@ dependencies = [
  "karyos-archive",
  "karyos-client",
  "karyos-cluster",
+ "karyos-cluster-sim",
  "karyos-driver",
  "karyos-protocol",
  "karyos-sys",

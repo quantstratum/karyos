@@ -4,7 +4,6 @@
 //! seeded generator, virtual time (`quantstratum-docs: karyos/design/simulator-and-bench.md`).
 
 use std::collections::VecDeque;
-use std::fmt;
 use std::time::Duration;
 
 use karyos_client::{ClientConductor, ClientSubscription, MessageLimit, Outcome, PollSummary};
@@ -107,35 +106,7 @@ pub struct Scenario {
     pub steps: u64,
 }
 
-/// A failed run: enough to reproduce it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Failure {
-    /// The scenario.
-    pub scenario: &'static str,
-    /// The seed.
-    pub seed: u64,
-    /// The step of the failure.
-    pub step: u64,
-    /// What went wrong.
-    pub reason: String,
-    /// The last steps.
-    pub trace: Vec<String>,
-}
-
-impl fmt::Display for Failure {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "scenario {} seed {} failed at step {}: {}",
-            self.scenario, self.seed, self.step, self.reason
-        )?;
-        writeln!(f, "replay with KARYOS_SIM_SEED={}", self.seed)?;
-        for line in &self.trace {
-            writeln!(f, "  {line}")?;
-        }
-        Ok(())
-    }
-}
+pub use karyos_cluster_sim::Failure;
 
 /// A completed run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

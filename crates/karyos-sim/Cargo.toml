@@ -17,6 +17,7 @@ karyos-protocol.workspace = true
 karyos-driver.workspace = true
 karyos-archive.workspace = true
 karyos-cluster.workspace = true
+karyos-cluster-sim.workspace = true
 
 [features]
 # The C5 allocation probe (harness::probe, tests/allocation.rs; karyos#691):
@@ -26,7 +27,7 @@ alloc-probe = ["karyos-sys/test-hooks"]
 # Fault injection around a real core: a faulty driver, service or client
 # (harness::workloads::Faults; karyos#1038). Tests only: enabled by the
 # Raft evaluation crate's dev-dependency, never in a shipped build.
-test-hooks = ["karyos-cluster/test-hooks"]
+test-hooks = ["karyos-cluster/test-hooks", "karyos-cluster-sim/unstable-test-hooks"]
 
 [dev-dependencies]
 # The scripted sockets of the timed scenarios (tests/timed.rs).

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "karyos-cluster-sim"
+description = "Deterministic simulation of a Karyos Cluster: scheduler, network, disk and clocks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = true
+readme = "README.md"
+keywords = ["simulation", "testing", "consensus", "deterministic", "fault-injection"]
+categories = ["development-tools::testing", "simulation"]
+
+[dependencies]
+karyos-archive.workspace = true
+
+[features]
+# Unstable, not part of the public API and outside semver: a disk that
+# lies about file syncs (SimDisk::lying_about_syncs, karyos#976), for the
+# workspace's own tests; never a fault the public surface offers. Only
+# karyos-sim's test-hooks enables it.
+unstable-test-hooks = []
+
+[lints]
+workspace = true

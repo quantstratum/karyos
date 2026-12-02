@@ -204,9 +204,9 @@ struct State {
     /// a later one; by default it drops them, as Linux does ("fsyncgate").
     optimistic: bool,
     /// File syncs succeed but make nothing durable: a disk that lies about
-    /// `fsync` (karyos#976, the `test-hooks` feature). The disk a crash
+    /// `fsync` (karyos#976, the `unstable-test-hooks` feature). The disk a crash
     /// leaves is honest again.
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "unstable-test-hooks")]
     lies: bool,
     trace: Vec<Decision>,
 }
@@ -224,7 +224,7 @@ impl Default for State {
             failing: BTreeSet::new(),
             sector: SECTOR,
             optimistic: false,
-            #[cfg(feature = "test-hooks")]
+            #[cfg(feature = "unstable-test-hooks")]
             lies: false,
             trace: Vec::new(),
         }
@@ -464,7 +464,9 @@ impl SimDisk {
     /// A disk whose file syncs succeed without making anything durable,
     /// so a crash loses what they acknowledged (karyos#976, tests only).
     /// Directory syncs stay honest, so the files themselves survive.
-    #[cfg(feature = "test-hooks")]
+    /// Unstable and hidden: not part of the public API.
+    #[cfg(feature = "unstable-test-hooks")]
+    #[doc(hidden)]
     #[must_use]
     pub fn lying_about_syncs(self) -> Self {
         self.0.borrow_mut().lies = true;
@@ -774,11 +776,11 @@ impl Disk for SimDisk {
             return Err(failure);
         }
         let lies = {
-            #[cfg(feature = "test-hooks")]
+            #[cfg(feature = "unstable-test-hooks")]
             {
                 state.lies
             }
-            #[cfg(not(feature = "test-hooks"))]
+            #[cfg(not(feature = "unstable-test-hooks"))]
             {
                 false
             }

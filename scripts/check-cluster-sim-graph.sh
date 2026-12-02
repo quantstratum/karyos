@@ -12,3 +12,13 @@ if printf "%s\n" "$tree" | grep -E "^karyos-sim "; then
   echo "karyos-cluster reaches karyos-sim" >&2
   exit 1
 fi
+# The published simulation surface (karyos-cluster-sim, karyos#748): the core
+# never reaches it either, and it reaches only published crates, or it could
+# not be published (karyos-sim, karyos-driver and the other workspace
+# crates with publish = false): check-published-graph.py, by package
+# name in cargo metadata, failing closed.
+if printf "%s\n" "$tree" | grep -E "^karyos-cluster-sim "; then
+  echo "karyos-cluster reaches karyos-cluster-sim" >&2
+  exit 1
+fi
+python3 -I "$(dirname "$0")/check-published-graph.py" karyos-cluster-sim || exit 1
