@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Controls of sign-release.sh and verify-release.sh (karyos-deploy
+# ADR-0022, Proposed): in a throwaway keyring with two throwaway keys made
+# here (never a real key, never the caller's keyring), a release directory
+# is signed and verified, and each tampering or refusal ADR-0022's
+# validation names is shown to fail: a modified archive, a missing or
+# modified signature, a signature by another key, a public export that
+# carries a secret key or not the pinned key, and the signing step's
+# refusals (no key, a key that is not a full fingerprint, an archive
+# SHA256SUMS does not list, archives that do not match it). Nothing is
+# fetched.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+work="$(mktemp -d)"
+export GNUPGHOME="$work/keys"
+cleanup() {
+    gpgconf --homedir "$GNUPGHOME" --kill all >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+mkdir -m 700 "$GNUPGHOME"
+command -v gpg >/dev/null 2>&1 || { echo "sign-release-selftest: gpg is not installed" >&2; exit 1; }
+
+key() {
+    gpg --batch --quiet --passphrase '' --pinentry-mode loopback \
+        --quick-gen-key "$1 <selftest@invalid>" ed25519 sign never 2>/dev/null
+    gpg --batch --with-colons --list-keys "$1" | awk -F: '$1 == "fpr" {print $10; exit}'
+}
+a="$(key 'karyos selftest A')"
+b="$(key 'karyos selftest B')"
+gpg --batch --armor --export "$a" >"$work/a.pub.asc"
+gpg --batch --armor --passphrase '' --pinentry-mode loopback \
+    --export-secret-keys "$a" >"$work/a.secret.asc"
+
+release() {
+    rm -rf "$work/rel"
+    mkdir "$work/rel"
+    printf 'libkaryos\n' | gzip -n >"$work/rel/libkaryos-0.0.0-x86_64.tar.gz"
+    printf 'karyosd\n' | gzip -n >"$work/rel/karyosd-0.0.0-x86_64.tar.gz"
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$work/rel" && sha256sum ./*.tar.gz | sed 's| \./| |') >"$work/SUMS"
+    else
+        (cd "$work/rel" && shasum -a 256 ./*.tar.gz | sed 's| \./| |') >"$work/SUMS"
+    fi
+    mv "$work/SUMS" "$work/rel/SHA256SUMS"
+}
+
+failures=0
+# `expect ok|fail <what> <message> <command...>`: fail cases must print
+# <message> on stderr.
+expect() {
+    local want="$1" what="$2" message="$3"
+    shift 3
+    local out status=0
+    out="$("$@" 2>&1)" || status=$?
+    if [ "$want" = ok ] && [ "$status" -ne 0 ]; then
+        echo "FAIL: $what: exit $status: $out" >&2
+        failures=$((failures + 1))
+    elif [ "$want" = fail ] && { [ "$status" -eq 0 ] || ! grep -qF -- "$message" <<<"$out"; }; then
+        echo "FAIL: $what: exit $status, wanted a refusal with \"$message\": $out" >&2
+        failures=$((failures + 1))
+    else
+        echo "ok: $what"
+    fi
+}
+sign() {
+    KARYOS_RELEASE_KEY="$1" KARYOS_RELEASE_PUBKEY="$2" "$here/sign-release.sh" "$work/rel"
+}
+verify() {
+    KARYOS_RELEASE_FINGERPRINT="$1" KARYOS_RELEASE_PUBKEY="$2" "$here/verify-release.sh" "$work/rel"
+}
+
+# The signing step's refusals, on an unsigned directory.
+release
+expect fail "no key" "no KARYOS_RELEASE_KEY" sign "" "$work/a.pub.asc"
+expect fail "a short key id" "not a full fingerprint" sign "${a: -16}" "$work/a.pub.asc"
+expect fail "a key file" "not a full fingerprint" sign "$work/a.secret.asc" "$work/a.pub.asc"
+expect fail "no public export" "no KARYOS_RELEASE_PUBKEY" sign "$a" ""
+printf 'extra\n' | gzip -n >"$work/rel/extra.tar.gz"
+expect fail "an archive SHA256SUMS does not list" "does not list" sign "$a" "$work/a.pub.asc"
+release
+printf 'changed\n' | gzip -n >"$work/rel/karyosd-0.0.0-x86_64.tar.gz"
+expect fail "archives that do not match SHA256SUMS" "do not match SHA256SUMS" sign "$a" "$work/a.pub.asc"
+release
+[ -z "$(find "$work/rel" -name '*.asc')" ] || { echo "FAIL: a refusal left a signature" >&2; failures=$((failures + 1)); }
+
+# Signed and verified.
+expect ok "sign and verify" "" sign "$a" "$work/a.pub.asc"
+for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+    head -1 "$work/rel/$file.asc" | grep -q -- '-----BEGIN PGP SIGNATURE-----' ||
+        { echo "FAIL: $file.asc is not an armored detached signature" >&2; failures=$((failures + 1)); }
+done
+expect ok "verify alone" "" verify "$a" "$work/a.pub.asc"
+expect ok "verify with a lowercase pin" "" verify "$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')" "$work/a.pub.asc"
+
+# Tampering, each on a fresh signed copy.
+signed() {
+    release
+    sign "$a" "$work/a.pub.asc" >/dev/null 2>&1
+}
+signed
+printf 'changed\n' | gzip -n >"$work/rel/libkaryos-0.0.0-x86_64.tar.gz"
+expect fail "a modified archive" "do not match SHA256SUMS" verify "$a" "$work/a.pub.asc"
+signed
+# The same sums in another order: every archive still matches, but the
+# signed bytes changed.
+(cd "$work/rel" && awk '{ line[NR] = $0 } END { for (i = NR; i > 0; i--) print line[i] }' SHA256SUMS >SUMS &&
+    ! cmp -s SUMS SHA256SUMS && mv SUMS SHA256SUMS)
+expect fail "a modified SHA256SUMS" "SHA256SUMS: the signature does not verify" verify "$a" "$work/a.pub.asc"
+signed
+rm "$work/rel/karyosd-0.0.0-x86_64.tar.gz.asc"
+expect fail "a missing signature" "has no signature" verify "$a" "$work/a.pub.asc"
+signed
+cp "$work/rel/libkaryos-0.0.0-x86_64.tar.gz.asc" "$work/rel/karyosd-0.0.0-x86_64.tar.gz.asc"
+expect fail "another file's signature" "does not verify" verify "$a" "$work/a.pub.asc"
+signed
+gpg --batch --yes --armor --local-user "$b!" --output "$work/rel/karyosd-0.0.0-x86_64.tar.gz.asc" \
+    --detach-sign "$work/rel/karyosd-0.0.0-x86_64.tar.gz"
+gpg --batch --armor --export "$a" "$b" >"$work/ab.pub.asc"
+expect fail "a signature by another key" "not the pinned key" verify "$a" "$work/ab.pub.asc"
+signed
+expect fail "a pin the export does not hold" "does not hold the pinned key" verify "$b" "$work/a.pub.asc"
+expect fail "an export with a secret key" "carries a secret key" verify "$a" "$work/a.secret.asc"
+expect fail "no pin" "not a full fingerprint" verify "" "$work/a.pub.asc"
+
+if [ "$failures" -ne 0 ]; then
+    echo "sign-release-selftest: $failures failed" >&2
+    exit 1
+fi
+echo "sign-release-selftest: ok"

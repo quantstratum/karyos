@@ -13,8 +13,9 @@
 # The tree must be clean (KARYOS_PACKAGE_REQUIRE_CLEAN=1): an artifact is
 # built from a commit, never from local changes. The conformance test kit
 # (scripts/package-testkit.sh) is never put here: it is not a release
-# package. Signing is a separate step, scripts/sign-release.sh, run by the
-# release key's custodian; this script signs nothing.
+# package. Signing is a separate step, scripts/sign-release.sh (OpenPGP,
+# karyos-deploy ADR-0022), run by the release key's holder; this script
+# signs nothing.
 # Both MANIFESTs say `signed=no`: a signature is a detached file beside
 # the archive, never inside it, so an archive states that it carries none
 # and its release notes say whether one was published (RELEASING.md).

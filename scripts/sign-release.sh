@@ -1,20 +1,23 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Signs the release artifacts of scripts/release-libkaryos.sh, each on its
-# own, with key-based cosign (karyos-deploy ADR-0003, decision DEP-Q2;
-# karyos#700), and verifies each signature back with the public key.
+# Signs the release artifacts of scripts/release-libkaryos.sh with OpenPGP
+# (karyos-deploy ADR-0022, Proposed, after owner decision D62 of
+# 2026-12-02, which replaces ADR-0003's cosign and PKCS #11 token): one
+# detached, ASCII-armored signature per archive and for SHA256SUMS,
+# `<file>.asc`, then verifies every one with scripts/verify-release.sh.
 #
-# Run by the release key's custodian. The key lives on a hardware token
-# and is named by its PKCS #11 URI in KARYOS_RELEASE_KEY (`pkcs11:...`);
-# anything else, a key file's path included, is refused (ADR-0003's
-# custody: a hardware token only; another KMS needs its own decision and
-# a change here). The public key is KARYOS_RELEASE_PUBKEY. There is no
-# fallback: without both, or without cosign, it refuses, and it never
-# creates, imports or reads a key from a file. It signs exactly the
-# archives SHA256SUMS lists, after checking them, and refuses a directory
-# holding an archive it does not list. Until
-# karyos-deploy's D1 gates (the R8 record for cosign, the custody
-# procedure) are met, no key exists and this step does not run.
+# Run by the owner on the host that holds the release key. The key is
+# named by its full fingerprint in KARYOS_RELEASE_KEY (40 or 64 hex
+# digits; a user id, a short id or a file path is refused) and is used
+# from the caller's own keyring as it is: this script never creates,
+# imports, exports or reads a secret key, and has no fallback key. The
+# verification uses only KARYOS_RELEASE_PUBKEY, the release key's armored
+# public export, in a throwaway keyring, pinned to the same fingerprint
+# (or to KARYOS_RELEASE_FINGERPRINT, the primary key's, when
+# KARYOS_RELEASE_KEY names a signing subkey).
+#
+# It signs exactly the archives SHA256SUMS lists, after checking them, and
+# refuses a directory holding an archive it does not list.
 #
 # Usage: scripts/sign-release.sh [DIR] (default target/release-artifacts).
 set -euo pipefail
@@ -26,33 +29,27 @@ fail() {
     exit 1
 }
 
+fingerprint() {
+    [[ "$1" =~ ^([0-9A-Fa-f]{40}|[0-9A-Fa-f]{64})$ ]]
+}
+
 [ -n "${KARYOS_RELEASE_KEY:-}" ] ||
-    fail "no KARYOS_RELEASE_KEY: the release key's URI is required, and there is no fallback"
-case "$KARYOS_RELEASE_KEY" in
-pkcs11:?*) ;;
-*) fail "KARYOS_RELEASE_KEY is not a pkcs11: URI: the release key is on a hardware token, never in a file" ;;
-esac
+    fail "no KARYOS_RELEASE_KEY: the release key's full fingerprint is required, and there is no fallback"
+fingerprint "$KARYOS_RELEASE_KEY" ||
+    fail "KARYOS_RELEASE_KEY is not a full fingerprint (40 or 64 hex digits): a user id, a short id or a file is refused"
 [ -n "${KARYOS_RELEASE_PUBKEY:-}" ] ||
-    fail "no KARYOS_RELEASE_PUBKEY: each signature is verified with the public key"
-command -v cosign >/dev/null 2>&1 || fail "cosign is not installed"
-[ -f "$dir/SHA256SUMS" ] || fail "$dir is not a release directory (no SHA256SUMS)"
-if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$dir" && sha256sum -c SHA256SUMS) || fail "the artifacts do not match SHA256SUMS"
-else
-    (cd "$dir" && shasum -a 256 -c SHA256SUMS) || fail "the artifacts do not match SHA256SUMS"
-fi
+    fail "no KARYOS_RELEASE_PUBKEY: each signature is verified with the release key's public export"
+command -v gpg >/dev/null 2>&1 || fail "gpg is not installed"
+"$root/scripts/verify-release.sh" --check-only "$dir" ||
+    fail "$dir is not a release directory to sign"
 
 listed="$(awk '{print $2}' "$dir/SHA256SUMS" | sed 's/^\*//' | LC_ALL=C sort)"
-[ -n "$listed" ] || fail "$dir/SHA256SUMS lists nothing"
-archives="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name '*.tar.gz' | sed 's|^\./||' | LC_ALL=C sort)"
-[ "$archives" = "$listed" ] ||
-    fail "$dir holds archives SHA256SUMS does not list, or lacks one it lists"
-
 while read -r name; do
-    artifact="$dir/$name"
-    cosign sign-blob --yes --tlog-upload=false --key "$KARYOS_RELEASE_KEY" \
-        --output-signature "$artifact.sig" "$artifact"
-    cosign verify-blob --insecure-ignore-tlog --key "$KARYOS_RELEASE_PUBKEY" \
-        --signature "$artifact.sig" "$artifact"
-    echo "signed and verified: $name"
-done <<<"$listed"
+    # `!`: exactly this key, never another subkey gpg would prefer.
+    gpg --batch --yes --armor --local-user "${KARYOS_RELEASE_KEY}!" \
+        --output "$dir/$name.asc" --detach-sign "$dir/$name"
+    echo "signed: $name"
+done <<<"$listed"$'\n'SHA256SUMS
+
+KARYOS_RELEASE_FINGERPRINT="${KARYOS_RELEASE_FINGERPRINT:-$KARYOS_RELEASE_KEY}" \
+    "$root/scripts/verify-release.sh" "$dir"

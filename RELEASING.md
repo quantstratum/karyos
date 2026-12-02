@@ -126,14 +126,29 @@ item 44; karyos#700). At the release head, on each host:
    (the suite is the tree's); its last line, with the artifact's SHA-256,
    is the Evidence row, pass or fail. The cross-process scenarios run on
    Linux only.
-3. `scripts/sign-release.sh` signs exactly the artifacts `SHA256SUMS`
-   lists with key-based `cosign` and verifies each (karyos-deploy
-   ADR-0003); it refuses a directory holding an archive it does not list.
-   The release key's custodian runs it; it refuses without the key's
-   `pkcs11:` URI (a key file's path included) and has no fallback. Until
-   karyos-deploy's D1 gates (the R8 record for `cosign`, the custody
-   procedure) are met, there is no key, and no signed artifact is
-   published.
+3. `scripts/sign-release.sh` signs exactly the archives `SHA256SUMS`
+   lists, and `SHA256SUMS` itself, with OpenPGP: one detached, armored
+   signature per file, `<file>.asc` (owner decision D62, karyos-deploy
+   ADR-0022, Proposed; it replaces ADR-0003's `cosign` and PKCS #11 token).
+   It refuses a directory holding an archive `SHA256SUMS` does not list.
+   The owner runs it on the host that holds the release key, named by its
+   full fingerprint in `KARYOS_RELEASE_KEY`. A user id, a short id or a
+   file is refused, and there is no fallback key. The script uses the key
+   from the caller's keyring and never creates, imports or exports one.
+   It then verifies every signature with `scripts/verify-release.sh`.
+4. `scripts/verify-release.sh [DIR]` is the verify path, for the release
+   check and for anyone holding a release:
+   - it checks `SHA256SUMS` against the archives;
+   - it checks each signature against the release key's armored public
+     export, `KARYOS_RELEASE_PUBKEY`, pinned by its full fingerprint in
+     `KARYOS_RELEASE_FINGERPRINT`, which is published apart from the
+     artifacts;
+   - it uses a throwaway keyring, with no keyserver and no network.
+
+   It refuses an export that carries a secret key, or that does not hold
+   the pinned key. `make sign-release-check`, part of `make pre-push`,
+   runs both scripts against throwaway keys, with every tampering case.
+   Until ADR-0022 is accepted, no signed artifact is published.
 
 `make libkaryos-release-check` runs steps 1 and 2 into
 `target/release-artifacts`; CI's "libkaryos release artifact" job runs it
