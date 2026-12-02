@@ -146,7 +146,7 @@ item 44; karyos#700). At the release head, on each host:
    - it uses a throwaway keyring, with no keyserver and no network.
 
    It refuses an export that carries a secret key, or that does not hold
-   the pinned key, a signature by a revoked or expired key, and a
+   the pinned key, a signature by a revoked or expired key (both in the selftest), and a
    `SHA256SUMS` line whose file name is not plain. `make
    sign-release-check`, part of `make pre-push` (so every gate host needs
    `gpg`), runs both scripts against throwaway keys, with every tampering

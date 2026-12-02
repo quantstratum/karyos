@@ -6,7 +6,7 @@
 # is signed and verified, and each tampering or refusal ADR-0022's
 # validation names is shown to fail: a modified archive, a missing or
 # modified signature, a signature by another key, a signature by a revoked
-# key, a SHA256SUMS line with a name that is not plain, a public export that
+# key or by an expired one, a SHA256SUMS line with a name that is not plain, a public export that
 # carries a secret key or not the pinned key, and the signing step's
 # refusals (no key, a key that is not a full fingerprint, an archive
 # SHA256SUMS does not list, archives that do not match it). Nothing is
@@ -150,6 +150,21 @@ sed 's/^:-----BEGIN/-----BEGIN/' "$GNUPGHOME/openpgp-revocs.d/$c.rev" >"$work/c.
 gpg --batch --quiet --import "$work/c.rev" 2>/dev/null
 gpg --batch --armor --export "$c" >"$work/c.revoked.asc"
 expect fail "a signature by a revoked key" "revoked or expired" verify "$c" "$work/c.revoked.asc"
+
+# A signature by an expired key: made in 2020, under gpg's faked clock,
+# by a key that expired a day later. gpg still reports VALIDSIG and exits
+# 0 (with EXPKEYSIG), and the verify must refuse it.
+then="20200101T000000!"
+gpg --batch --quiet --faked-system-time "$then" --passphrase '' --pinentry-mode loopback \
+    --quick-gen-key "karyos selftest D <selftest@invalid>" ed25519 sign 1d 2>/dev/null
+d="$(gpg --batch --with-colons --list-keys "karyos selftest D" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')"
+release
+for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+    gpg --batch --quiet --yes --faked-system-time "$then" --armor --local-user "$d!" \
+        --output "$work/rel/$file.asc" --detach-sign "$work/rel/$file" 2>/dev/null
+done
+gpg --batch --armor --export "$d" >"$work/d.pub.asc"
+expect fail "a signature by an expired key" "revoked or expired" verify "$d" "$work/d.pub.asc"
 
 if [ "$failures" -ne 0 ]; then
     echo "sign-release-selftest: $failures failed" >&2
