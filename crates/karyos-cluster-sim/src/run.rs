@@ -40,6 +40,7 @@
 //! sidecar and the ports must not read wall time or spawn threads; one
 //! that does is outside that guarantee.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use karyos_archive::segment::Geometry;
@@ -129,7 +130,12 @@ pub enum Fault {
     /// server leads, and stops keeping it open. It waits up to
     /// [`LEADER_WAIT`] steps for a leader whose table has the guard, and
     /// proposes the close again every [`OPERATOR_RETRY`] steps until a
-    /// server applies it. Skipped without [`Guards`] in the scenario, for
+    /// server applies it. A repeated close can apply too: the table
+    /// takes it as a retry that changes nothing, unless another close of
+    /// the guard (a recovery close) landed between the copies, and then
+    /// as a later close of the closed guard, one fence on. The kill
+    /// holds from its first application. Skipped without [`Guards`] in
+    /// the scenario, for
     /// a guard that is not managed or was killed already, for an
     /// operation that is 0 or at or past [`REOPEN_OPERATIONS`], and for a
     /// reason an operator's close cannot carry (0, or one reserved for a
@@ -514,8 +520,15 @@ pub enum Violation {
         /// The sequence.
         sequence: u64,
     },
-    /// Two servers applied a guard kill's close at different fences or
-    /// log indexes.
+    /// A guard kill that acted was applied by no server: the run ended
+    /// with its close in no server's table.
+    #[error("the kill of guard {guard} was applied by no server")]
+    KillUnapplied {
+        /// The guard.
+        guard: u64,
+    },
+    /// Two servers applied a guard kill's close at one log index and at
+    /// different fences.
     #[error("servers {first} and {second} applied the kill of guard {guard} at different fences")]
     KillDiverged {
         /// The guard.
@@ -560,13 +573,17 @@ pub enum Violation {
 ///   its value: what a command should have returned is the consumer's
 ///   (a linearizability checker over the history, as the Sequencer's);
 /// - a guard kill is checked **up to its delivery to the port, and no
-///   further** (owner decision D67): every server that applied its close
-///   did so at one fence and log index; no server's table showed the
-///   guard open after it; and on each server that applied it and was up
-///   at the end, the port last reported the guard's word closed. A
-///   server the close never reached (cut off to the end) is not judged,
-///   and a run that ends before a port reports the word closed fails
-///   this check, so a kill needs steps after it. That a driver behind
+///   further** (owner decision D67): some server applied its close by
+///   the end of the run; the servers that applied it at one log index
+///   did so at one fence; no server's table showed the guard open after
+///   its first application; and on each server that had applied it and
+///   was up at the end, the port last reported the guard's word closed.
+///   So a kill needs steps after it: one no server applied by the end
+///   fails this check, and so does one a server applied whose port had
+///   not yet reported the word closed. A server that had not applied it
+///   by the end, cut off or only behind, is not judged: a run that
+///   wants every server reached gives the kill the steps to get there
+///   and reads [`History::guards`]. That a driver behind
 ///   the port stops sending once its word closed is **not** checked: the
 ///   run has no driver. It is the consumer's to prove with its own
 ///   driver behind its port (the core does so for its driver in
@@ -609,7 +626,7 @@ pub fn check<S>(history: &History<S>) -> Result<(), Violation> {
             _ => {}
         }
     }
-    let mut first_at = std::collections::BTreeMap::new();
+    let mut first_at = BTreeMap::new();
     for (server, applied) in history.applied.iter().enumerate() {
         let server = NodeId::try_from(server).unwrap_or(NodeId::MAX);
         for entry in applied {
@@ -646,10 +663,13 @@ fn check_kills<S>(history: &History<S>) -> Result<(), Violation> {
             continue;
         };
         let (guard, operation) = (*guard, *operation);
-        // The kill's close as the first server recorded it: that server,
-        // the fence and the log index. Only the kill carries its
-        // operation, so a guard that shows it is the guard it closed.
-        let mut close: Option<(NodeId, u64, u64)> = None;
+        // The kill's close wherever a server recorded it: by log index,
+        // the first server to show it there and the fence. Only the kill
+        // carries its operation, so a guard that shows it is the guard it
+        // closed. Its close can apply at more than one index (the
+        // operator's repeated close, taken as a later one behind a
+        // recovery close), so servers are compared index by index.
+        let mut closes: BTreeMap<u64, (NodeId, u64)> = BTreeMap::new();
         for event in &history.events {
             let Event::Guard {
                 node, guard: seen, ..
@@ -663,8 +683,8 @@ fn check_kills<S>(history: &History<S>) -> Result<(), Violation> {
             if seen.open() {
                 return Err(Violation::Reopened { guard, node: *node });
             }
-            match close {
-                Some((first, fence, index)) if (fence, index) != (seen.fence, seen.last.index) => {
+            match closes.get(&seen.last.index) {
+                Some(&(first, fence)) if fence != seen.fence => {
                     return Err(Violation::KillDiverged {
                         guard,
                         first,
@@ -672,12 +692,16 @@ fn check_kills<S>(history: &History<S>) -> Result<(), Violation> {
                     });
                 }
                 Some(_) => {}
-                None => close = Some((*node, seen.fence, seen.last.index)),
+                None => {
+                    let _ = closes.insert(seen.last.index, (*node, seen.fence));
+                }
             }
         }
-        // No server applied it: nothing to judge.
-        let Some((_, fence, index)) = close else {
-            continue;
+        // The kill holds from its first application: the lowest index.
+        // It acted, so one no server applied did not happen by the end
+        // of the run.
+        let Some((&index, &(_, fence))) = closes.first_key_value() else {
+            return Err(Violation::KillUnapplied { guard });
         };
         // Nothing reopens: no table shows the guard open past the kill.
         for event in &history.events {

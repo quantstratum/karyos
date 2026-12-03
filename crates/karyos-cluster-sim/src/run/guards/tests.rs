@@ -208,6 +208,10 @@ fn guards_the_bounds_cannot_host_are_refused() {
             .is_err()
     );
     assert!(Guards::new(vec![0], NoGuards).validate(bounds).is_err());
+    // A guard listed twice: the operator would keep the second open
+    // after the first's kill.
+    let twice = Guards::new(vec![7, 7], NoGuards).validate(bounds);
+    assert!(twice.is_err_and(|reason| reason.contains("guard 7 is listed twice")));
     let mut nobody = Guards::new(vec![1], NoGuards);
     nobody.operator = 0;
     assert!(nobody.validate(bounds).is_err());

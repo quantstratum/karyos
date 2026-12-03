@@ -149,8 +149,8 @@ impl GuardPorts for NoGuards {
 /// times are in the run's ticks.
 #[derive(Debug, Clone)]
 pub struct Guards<G> {
-    /// The managed guards: the run's operator defines each and keeps it
-    /// open until its kill.
+    /// The managed guards, each listed once: the run's operator defines
+    /// each and keeps it open until its kill.
     pub guards: Vec<u64>,
     /// The consumer's ports, cloned on every server.
     pub ports: G,
@@ -189,8 +189,8 @@ impl<G> Guards<G> {
     /// # Errors
     ///
     /// What cannot run, in words: more guards than the table holds, a
-    /// guard id or an operator id an entry cannot carry, or a lease that
-    /// cannot pay the agents' margin.
+    /// guard listed twice, a guard id or an operator id an entry cannot
+    /// carry, or a lease that cannot pay the agents' margin.
     pub(super) fn validate(&self, bounds: GuardBounds) -> Result<(), String> {
         let fits = u32::try_from(self.guards.len()).is_ok_and(|count| count <= bounds.guards);
         if !fits {
@@ -200,7 +200,12 @@ impl<G> Guards<G> {
                 bounds.guards
             ));
         }
-        for &guard in &self.guards {
+        for (at, &guard) in self.guards.iter().enumerate() {
+            // One operator entry per guard: a second one would keep the
+            // guard open after the first's kill.
+            if self.guards.iter().skip(at + 1).any(|&other| other == guard) {
+                return Err(format!("guard {guard} is listed twice"));
+            }
             // The operator's entries for this guard, as it will propose
             // them: its define, and a close under its requester id.
             let define = GuardEntry::Define {

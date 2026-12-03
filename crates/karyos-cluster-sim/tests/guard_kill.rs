@@ -17,9 +17,11 @@
 //! - a follower isolated at the kill is reached once the partition heals;
 //! - nothing reopens, a server restarted after the kill included;
 //! - the same seed gives the same run;
+//! - a kill whose close applies twice, around a recovery close, is one
+//!   kill and no divergence;
 //! - a kill that cannot act is skipped, guards the container cannot host
-//!   fail the run, and `check` reports a kill that diverged, reopened or
-//!   was not delivered.
+//!   fail the run, and `check` reports a kill that no server applied,
+//!   that diverged, reopened or was not delivered.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,8 +42,8 @@ use karyos_cluster::service::ContainerConfig;
 use karyos_cluster_sim::delivery::AppendService;
 use karyos_cluster_sim::net::NodeId;
 use karyos_cluster_sim::run::{
-    self, Event, Fault, GuardPorts, Guards, History, HostClock, LEADER_WAIT, NoGuards, NoPort,
-    REOPEN_OPERATIONS, Scenario, Violation,
+    self, Event, Fault, GuardPorts, Guards, History, HostClock, LEADER_WAIT, LeaderFault, NoGuards,
+    NoPort, REOPEN_OPERATIONS, Scenario, Violation,
 };
 
 const SEEDS: [u64; 4] = [1, 2, 3, 4];
@@ -323,9 +325,19 @@ fn scenario(
     ports: Ports,
     schedule: Vec<(u64, Fault)>,
 ) -> Scenario<AppendService, run::NoSidecar, Ports> {
+    scenario_of(name, SERVERS, ports, schedule)
+}
+
+/// [`scenario`] with `servers` servers.
+fn scenario_of(
+    name: &'static str,
+    servers: u32,
+    ports: Ports,
+    schedule: Vec<(u64, Fault)>,
+) -> Scenario<AppendService, run::NoSidecar, Ports> {
     let mut scenario = Scenario::new(
         name,
-        SERVERS,
+        servers,
         vec![values(100, 6), values(200, 6)],
         AppendService::default(),
     );
@@ -528,7 +540,13 @@ fn a_guard_kill_closes_every_replica_at_one_fence_and_reaches_every_port() {
 /// function of its seed, so a schedule that first acts at `at` meets the
 /// same leader.
 fn leader_at(seed: u64, at: u64) -> NodeId {
-    let history = run::run(&scenario("probe", Ports::default(), Vec::new()), seed).unwrap();
+    leader_of(SERVERS, seed, at)
+}
+
+/// [`leader_at`] among `servers` servers.
+fn leader_of(servers: u32, seed: u64, at: u64) -> NodeId {
+    let probe = scenario_of("probe", servers, Ports::default(), Vec::new());
+    let history = run::run(&probe, seed).unwrap();
     history
         .events
         .iter()
@@ -649,6 +667,134 @@ fn a_server_restarted_after_the_kill_reopens_nothing() {
     }
 }
 
+/// The kill's close applied twice. The operator proposes it again after
+/// `OPERATOR_RETRY` steps while the first copy waits for a quorum, and
+/// a recovery close lands between the two copies, so the table takes the
+/// second as a later close of the closed guard, one fence on. Every
+/// replica applies both at the same indexes and fences: one kill, held
+/// from its first application, and no divergence.
+#[test]
+fn a_kill_whose_close_applies_twice_around_a_recovery_close_is_one_kill() {
+    const FIVE: u32 = 5;
+    let mut twice = 0;
+    for seed in SEEDS {
+        let what = format!("seed {seed}");
+        let leader = leader_of(FIVE, seed, KILL_AT - 5);
+        // The server that stays with the leader, and is restarted.
+        let stays = (leader + 1) % FIVE;
+        let others: Vec<NodeId> = (0..FIVE)
+            .filter(|&server| server != leader && server != stays)
+            .collect();
+        // The leader and one follower are left, with no quorum: the kill
+        // waits in the leader's log, the restarted follower's recovery
+        // close behind it, and the operator's repeated close behind that.
+        let mut schedule: Vec<_> = others
+            .iter()
+            .map(|&server| (KILL_AT - 5, Fault::Crash(server)))
+            .collect();
+        schedule.push((KILL_AT, kill()));
+        schedule.push((KILL_AT + 5, Fault::Crash(stays)));
+        schedule.push((KILL_AT + 20, Fault::Restart(stays)));
+        schedule.extend(
+            others
+                .iter()
+                .map(|&server| (KILL_AT + 900, Fault::Restart(server))),
+        );
+        let ports = Ports::default();
+        let history = run::run(
+            &scenario_of("twice", FIVE, ports.clone(), schedule.clone()),
+            seed,
+        )
+        .unwrap();
+        run::check(&history).unwrap_or_else(|violation| panic!("{what}: {violation}"));
+        assert_eq!(
+            killed(&history),
+            Some((KILL_AT, leader)),
+            "{what}: the leader took the kill"
+        );
+        // Every server applied the kill at the same indexes and fences,
+        // and ended closed, at its table and at its port.
+        let applications = |server: NodeId| {
+            let mut at: Vec<(u64, u64)> = closes(&history, server)
+                .iter()
+                .map(|(_, guard)| (guard.last.index, guard.fence))
+                .collect();
+            at.sort_unstable();
+            at.dedup();
+            at
+        };
+        let first = applications(0);
+        assert!(!first.is_empty(), "{what}: the kill never applied");
+        for server in 0..FIVE {
+            assert_eq!(applications(server), first, "{what}: server {server}");
+            let table = history.guards[server as usize].as_ref().unwrap();
+            let last = table.iter().find(|guard| guard.guard == GUARD).unwrap();
+            assert!(!last.open(), "{what}: server {server} ended open: {last:?}");
+            assert!(!ports.open(server), "{what}: server {server}'s port");
+            let words = words(&history, server);
+            assert_eq!(words.last().map(|&(_, open)| open), Some(false), "{what}");
+        }
+        if first.len() > 1 {
+            twice += 1;
+            // The second copy is a later close: a higher index and fence.
+            assert!(
+                first[0].0 < first[1].0 && first[0].1 < first[1].1,
+                "{first:?}"
+            );
+        }
+        let again = run::run(
+            &scenario_of("twice", FIVE, Ports::default(), schedule),
+            seed,
+        )
+        .unwrap();
+        assert_eq!(history, again, "{what}: the run did not reproduce");
+    }
+    assert!(twice > 0, "no seed applied the kill's close twice");
+}
+
+/// A kill that acted and that no server applied fails the check: the
+/// leader took its close and the run ended with the guard open in every
+/// table and at every port. So with the kill at the run's last step, and
+/// with the kill taken by a leader cut off one step earlier, in a run
+/// that ends before the operator proposes it again.
+#[test]
+fn a_kill_no_server_applied_fails_the_check() {
+    let last_step = {
+        let mut scenario = scenario("last step", Ports::default(), vec![(KILL_AT, kill())]);
+        scenario.steps = KILL_AT;
+        scenario.quiet = 0;
+        scenario
+    };
+    let cut_off = {
+        let schedule = vec![
+            (KILL_AT - 1, Fault::Leader(LeaderFault::Isolate)),
+            (KILL_AT, kill()),
+        ];
+        let mut scenario = scenario("cut off", Ports::default(), schedule);
+        scenario.steps = KILL_AT + 300;
+        scenario.quiet = 0;
+        scenario
+    };
+    for scenario in [last_step, cut_off] {
+        let what = scenario.name;
+        let history = run::run(&scenario, 1).unwrap();
+        assert!(killed(&history).is_some(), "{what}: the kill never acted");
+        for server in 0..SERVERS {
+            assert!(closes(&history, server).is_empty(), "{what}: {server}");
+            let table = history.guards[server as usize].as_ref().unwrap();
+            let last = table.iter().find(|guard| guard.guard == GUARD).unwrap();
+            assert!(last.open(), "{what}: server {server}: {last:?}");
+            let words = words(&history, server);
+            assert_eq!(words.last().map(|&(_, open)| open), Some(true), "{what}");
+        }
+        assert_eq!(
+            run::check(&history),
+            Err(Violation::KillUnapplied { guard: GUARD }),
+            "{what}"
+        );
+    }
+}
+
 /// An attach that fails is tried again on the next step: the guard still
 /// opens at that port, and the kill still reaches it.
 #[test]
@@ -760,8 +906,9 @@ fn a_kill_with_no_leader_in_time_is_skipped() {
 }
 
 /// Replicated guards the container's bounds cannot host fail the run
-/// before its first step: more guards than the table holds, an id an
-/// entry cannot carry, a lease too short for the agents' margin.
+/// before its first step: more guards than the table holds, a guard
+/// listed twice, an id an entry cannot carry, a lease too short for the
+/// agents' margin.
 #[test]
 fn guards_the_container_cannot_host_fail_the_run() {
     let reason = |scenario: &Scenario<AppendService, run::NoSidecar, Ports>| {
@@ -775,6 +922,14 @@ fn guards_the_container_cannot_host_fail_the_run() {
         reason(&many).contains("5 managed guards"),
         "{}",
         reason(&many)
+    );
+
+    let mut twice = scenario("listed twice", Ports::default(), vec![(KILL_AT, kill())]);
+    twice.guards.as_mut().unwrap().guards = vec![GUARD, GUARD];
+    assert!(
+        reason(&twice).contains("guard 7 is listed twice"),
+        "{}",
+        reason(&twice)
     );
 
     let mut zero = scenario("guard 0", Ports::default(), Vec::new());
@@ -861,11 +1016,12 @@ fn states(entries: &[GuardEntry]) -> Vec<Guard> {
         .collect()
 }
 
-/// `check` on built histories: a kill two servers applied at different
-/// fences, a guard open past its kill (in an event, or in a table at the
-/// end), and a kill whose port last reported the word open, or nothing.
+/// `check` on built histories: a kill no server applied, a kill two
+/// servers applied at one index and different fences, a guard open past
+/// its kill (in an event, or in a table at the end), and a kill whose
+/// port last reported the word open, or nothing.
 #[test]
-fn check_reports_a_kill_that_diverged_reopened_or_was_not_delivered() {
+fn check_reports_a_kill_that_no_server_applied_diverged_reopened_or_was_not_delivered() {
     let reopen = |fence: u64, operation: u64| GuardEntry::Reopen {
         guard: GUARD,
         fence,
@@ -883,12 +1039,26 @@ fn check_reports_a_kill_that_diverged_reopened_or_was_not_delivered() {
     let [_, killed, reopened] = states(&[reopen(1, 9), close(KILL), reopen(2, 10)])[..] else {
         panic!("three states");
     };
-    // The same kill behind another close: one fence later.
-    let [_, _, late] = states(&[reopen(1, 9), close(8), close(KILL)])[..] else {
+    // The same kill behind another close: one index and one fence later.
+    let [opened, _, late] = states(&[reopen(1, 9), close(8), close(KILL)])[..] else {
         panic!("three states");
     };
-    assert!(!killed.open() && reopened.open());
+    // The kill at the first one's index, in a log that differs before it:
+    // another fence.
+    let [_, forked] = states(&[close(8), close(KILL)])[..] else {
+        panic!("two states");
+    };
+    // The kill, another close, and the kill's close again: the table
+    // takes the repeated one as a later close.
+    let [_, _, _, again] = states(&[reopen(1, 9), close(KILL), close(8), close(KILL)])[..] else {
+        panic!("four states");
+    };
+    assert!(opened.open() && !killed.open() && reopened.open());
     assert_eq!((killed.fence, late.fence), (2, 3));
+    assert_eq!(killed.last.index, forked.last.index);
+    assert_ne!(killed.fence, forked.fence);
+    assert_eq!((again.last.operation, again.fence), (KILL, 4));
+    assert!(again.last.index > killed.last.index);
     let fault = Event::Fault {
         step: 10,
         fault: kill(),
@@ -935,6 +1105,40 @@ fn check_reports_a_kill_that_diverged_reopened_or_was_not_delivered() {
         )),
         Ok(())
     );
+    // A kill that acted and that no server applied.
+    assert_eq!(
+        run::check(&history(
+            vec![fault.clone(), word(0, true), word(1, true)],
+            [Some(opened), Some(opened)]
+        )),
+        Err(Violation::KillUnapplied { guard: GUARD })
+    );
+    // Its close applied twice on both servers, at the same indexes: one
+    // kill, and no divergence.
+    assert_eq!(
+        run::check(&history(
+            vec![
+                fault.clone(),
+                guard(0, killed),
+                guard(0, again),
+                guard(1, killed),
+                guard(1, again),
+                word(0, false),
+                word(1, false),
+            ],
+            [Some(again), Some(again)]
+        )),
+        Ok(())
+    );
+    // A server whose first application is the later one (the other's
+    // first is behind its snapshot): no divergence either.
+    assert_eq!(
+        run::check(&history(
+            vec![fault.clone(), guard(0, killed), guard(1, late)],
+            [None, None]
+        )),
+        Ok(())
+    );
     // A server the close never reached, or down at the end, is not judged.
     assert_eq!(
         run::check(&history(
@@ -950,7 +1154,7 @@ fn check_reports_a_kill_that_diverged_reopened_or_was_not_delivered() {
     );
     assert_eq!(
         run::check(&history(
-            vec![fault.clone(), guard(0, killed), guard(1, late)],
+            vec![fault.clone(), guard(0, killed), guard(1, forked)],
             [None, None]
         )),
         Err(Violation::KillDiverged {
