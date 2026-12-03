@@ -19,6 +19,12 @@
 //! server, as an agent's Cluster client would try each; an operator's
 //! entry goes to the leader.
 //!
+//! The published surface runs the same kill with no driver
+//! (`karyos_cluster_sim::run`, `Fault::GuardKill`; owner decision D67):
+//! `karyos-driver` is not published, so that check ends at the port a
+//! consumer supplies. This test is where the core proves, with its own
+//! driver, that sends stop once the kill is delivered.
+//!
 //! [`ClusterNode::with_guards`]: karyos_cluster::node::ClusterNode::with_guards
 
 #![allow(
