@@ -377,6 +377,7 @@ fn check_finds_two_servers_that_applied_different_commands_at_one_index() {
     let history = |digests: [u64; 2]| History::<AppendService> {
         events: Vec::new(),
         services: vec![None, None],
+        guards: vec![None, None],
         applied: digests
             .iter()
             .map(|&digest| {

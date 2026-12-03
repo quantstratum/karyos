@@ -17,12 +17,20 @@
 //! - [`disk`]: the simulated disk;
 //! - [`clock`] and [`rng`]: virtual time and the run's seeded generator;
 //! - [`run`]: a run of the shipped Cluster under core faults, with the
-//!   consumer's service and sidecar, its history and the core's checks.
+//!   consumer's service and sidecar, its history and the core's checks;
+//!   with replicated guards, the guard kill through a port the consumer
+//!   supplies.
 //!
 //! A run is a function of its seed: one generator per run, each link's
 //! fault draws a function of the seed and the link, and no wall time or
 //! thread. A failing run reports its seed and its last steps
 //! ([`Failure`]).
+//!
+//! The guard kill is checked up to its delivery to the consumer's port
+//! and no further (design §3.6, owner decision D67): this crate has no
+//! driver, since `karyos-driver` is not published, so proving that sends
+//! stop after a kill is the consumer's, with its own driver behind its
+//! port ([`run::check`] states what is and is not checked).
 //!
 //! It is the published part of the simulator (design §3.5); the Raft
 //! evaluation harness, its candidates, corpus and probe stay in the

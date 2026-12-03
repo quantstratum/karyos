@@ -25,16 +25,29 @@
 //! the next response to a client. Storage faults are not exposed (design
 //! §4).
 //!
+//! With [`Guards`] in the scenario, every server also runs the replicated
+//! guards (karyos#683) and an agent's delivery loop over the consumer's
+//! [`GuardPorts`] port, and the schedule may carry the guard kill
+//! ([`Fault::GuardKill`]; design §3.6, owner decision D67): the operator's
+//! close through the replicated guards on the leader, delivered through
+//! each server's port. The run has no driver, so the history and
+//! [`check`] follow a kill up to its delivery to the port and no further:
+//! that a driver behind the port stops sending is the consumer's to prove
+//! with its own driver.
+//!
 //! A run is a function of its scenario and seed: the same ones give the
-//! same history and digest ([`History::digest`]). The service and the
-//! sidecar must not read wall time or spawn threads; one that does is
-//! outside that guarantee.
+//! same history and digest ([`History::digest`]). The service, the
+//! sidecar and the ports must not read wall time or spawn threads; one
+//! that does is outside that guarantee.
 
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 
 use karyos_archive::segment::Geometry;
 use karyos_cluster::custom::Custom;
 use karyos_cluster::driver::ConsensusCore;
+use karyos_cluster::guard_follower::ManagedCommand;
+use karyos_cluster::guards::{Guard, GuardEntry};
 use karyos_cluster::service::{ClusteredService, ContainerConfig};
 
 use crate::Failure;
@@ -42,6 +55,14 @@ use crate::cluster::{ClusterSim, Node, Outbox};
 use crate::delivery::{Answer, Delivery, DeliveryClient, DeliveryServer};
 use crate::disk::{SimDisk, Survives};
 use crate::net::{LinkConfig, NodeId};
+
+mod guards;
+
+pub use guards::{
+    AGENT_REQUESTERS, DEFINE_POLICY, GuardPorts, Guards, HostClock, NoDriver, NoGuards, NoPort,
+    OPERATOR_RETRY, REOPEN_OPERATIONS, REOPEN_REASON,
+};
+use guards::{Acted, GuardHost, Noted, Operator, Table};
 
 /// The shipped core's messages.
 pub type CoreMessage = <Custom as ConsensusCore>::Message;
@@ -103,6 +124,30 @@ pub enum Fault {
     /// A fault on whichever server leads when it acts, waiting up to
     /// [`LEADER_WAIT`] steps for one.
     Leader(LeaderFault),
+    /// The guard kill (design §3.6, owner decision D67): the operator
+    /// closes the managed guard `guard` for good, with a
+    /// [`GuardEntry::Close`] through the replicated guards on whichever
+    /// server leads, and stops keeping it open. It waits up to
+    /// [`LEADER_WAIT`] steps for a leader whose table has the guard, and
+    /// proposes the close again every [`OPERATOR_RETRY`] steps until a
+    /// server applies it. A repeated close can apply too: the table
+    /// takes it as a retry that changes nothing, unless another close of
+    /// the guard (a recovery close) landed between the copies, and then
+    /// as a later close of the closed guard, one fence on. The kill
+    /// holds from its first application. Skipped without [`Guards`] in
+    /// the scenario, for
+    /// a guard that is not managed or was killed already, for an
+    /// operation that is 0 or at or past [`REOPEN_OPERATIONS`], and for a
+    /// reason an operator's close cannot carry (0, or one reserved for a
+    /// lapse or a recovery close).
+    GuardKill {
+        /// The managed guard.
+        guard: u64,
+        /// The close's operation id, in its audit record.
+        operation: u64,
+        /// The close's reason, in its audit record.
+        reason: u32,
+    },
 }
 
 /// What a [`Fault::Leader`] does to the leader.
@@ -208,7 +253,7 @@ impl<S, M> SidecarContext<'_, S, M> {
 
 /// A run's description.
 #[derive(Debug, Clone)]
-pub struct Scenario<S, X = NoSidecar> {
+pub struct Scenario<S, X = NoSidecar, G = NoGuards> {
     /// Its name, in a failure's report.
     pub name: &'static str,
     /// The servers, ids `0..servers`.
@@ -233,6 +278,11 @@ pub struct Scenario<S, X = NoSidecar> {
     pub config: ContainerConfig,
     /// The sidecar, cloned on every node.
     pub sidecar: X,
+    /// The replicated guards: with them every server runs the guard
+    /// table and an agent over the consumer's port, and the run's
+    /// operator defines each managed guard and keeps it open until a
+    /// [`Fault::GuardKill`]. `None`: no replicated guards.
+    pub guards: Option<Guards<G>>,
 }
 
 impl<S: ClusteredService + Clone> Scenario<S> {
@@ -252,14 +302,15 @@ impl<S: ClusteredService + Clone> Scenario<S> {
             service,
             config: ContainerConfig::default(),
             sidecar: NoSidecar,
+            guards: None,
         }
     }
 }
 
-impl<S, X> Scenario<S, X> {
+impl<S, X, G> Scenario<S, X, G> {
     /// The same scenario with `sidecar` on every node.
     #[must_use]
-    pub fn with_sidecar<Y>(self, sidecar: Y) -> Scenario<S, Y> {
+    pub fn with_sidecar<Y>(self, sidecar: Y) -> Scenario<S, Y, G> {
         Scenario {
             name: self.name,
             servers: self.servers,
@@ -272,6 +323,26 @@ impl<S, X> Scenario<S, X> {
             service: self.service,
             config: self.config,
             sidecar,
+            guards: self.guards,
+        }
+    }
+
+    /// The same scenario with the replicated guards `guards`.
+    #[must_use]
+    pub fn with_guards<H>(self, guards: Guards<H>) -> Scenario<S, X, H> {
+        Scenario {
+            name: self.name,
+            servers: self.servers,
+            clients: self.clients,
+            link: self.link,
+            drift_ppm: self.drift_ppm,
+            steps: self.steps,
+            quiet: self.quiet,
+            schedule: self.schedule,
+            service: self.service,
+            config: self.config,
+            sidecar: self.sidecar,
+            guards: Some(guards),
         }
     }
 }
@@ -345,6 +416,43 @@ pub enum Event {
         /// The outcome.
         answer: Answer,
     },
+    /// A server's guard table applied a transition of a guard: it was
+    /// defined, closed (by the operator, a recovery close or a lapse) or
+    /// reopened. `guard` is the guard after it, with its fence and the
+    /// transition's audit record. A restart replays the log, so a
+    /// restarted server records its transitions again.
+    Guard {
+        /// The step.
+        step: u64,
+        /// The server.
+        node: NodeId,
+        /// The guard as the transition left it.
+        guard: Guard,
+    },
+    /// A server's agent sent its port a managed command: what the
+    /// replicated guards delivered to that server's driver.
+    GuardCommand {
+        /// The step.
+        step: u64,
+        /// The server.
+        node: NodeId,
+        /// The guard.
+        guard: u64,
+        /// The command.
+        command: ManagedCommand,
+    },
+    /// A server's port reported a guard's word open or closed, when that
+    /// changed: what the driver behind the port says, not what it sends.
+    GuardWord {
+        /// The step.
+        step: u64,
+        /// The server.
+        node: NodeId,
+        /// The guard.
+        guard: u64,
+        /// Whether the word is open.
+        open: bool,
+    },
 }
 
 /// What a run recorded, in order.
@@ -354,6 +462,9 @@ pub struct History<S> {
     pub events: Vec<Event>,
     /// Each server's service at the end, if it was up.
     pub services: Vec<Option<S>>,
+    /// Each server's guard table at the end, if it was up: its guards, in
+    /// id order (empty without [`Guards`]).
+    pub guards: Vec<Option<Vec<Guard>>>,
     /// Each server's applied entries since its last start.
     pub applied: Vec<Vec<Applied>>,
     /// Whether every client got an outcome for every command.
@@ -373,7 +484,7 @@ pub struct Applied {
     /// The 64-bit FNV-1a digest of the payload it applied.
     pub digest: u64,
     /// Its kind: `register`, `close`, `request`, `timer`,
-    /// `configuration`, `bounds` or `core`.
+    /// `configuration`, `bounds`, `guard` or `core`.
     pub kind: &'static str,
 }
 
@@ -409,20 +520,74 @@ pub enum Violation {
         /// The sequence.
         sequence: u64,
     },
+    /// A guard kill that acted was applied by no server: the run ended
+    /// with its close in no server's table.
+    #[error("the kill of guard {guard} was applied by no server")]
+    KillUnapplied {
+        /// The guard.
+        guard: u64,
+    },
+    /// Two servers applied a guard kill's close at one log index and at
+    /// different fences.
+    #[error("servers {first} and {second} applied the kill of guard {guard} at different fences")]
+    KillDiverged {
+        /// The guard.
+        guard: u64,
+        /// One server.
+        first: NodeId,
+        /// The other.
+        second: NodeId,
+    },
+    /// A killed guard reopened: a server's table showed it open after
+    /// the kill's close.
+    #[error("guard {guard} reopened on server {node} after its kill")]
+    Reopened {
+        /// The guard.
+        guard: u64,
+        /// The server.
+        node: NodeId,
+    },
+    /// A server that applied a kill's close and was up at the end did not
+    /// deliver it: its port last reported the guard's word open, or
+    /// never reported it.
+    #[error("the kill of guard {guard} was not delivered to server {node}'s port")]
+    KillUndelivered {
+        /// The guard.
+        guard: u64,
+        /// The server.
+        node: NodeId,
+    },
 }
 
 /// The core's checks over a history: at most one leader per term, every
 /// pair of servers applied the same entry (term and payload) at every
-/// index both applied, and each client took one outcome per command it
-/// sent, after sending it.
+/// index both applied, each client took one outcome per command it
+/// sent, after sending it, and each guard kill that acted
+/// ([`Fault::GuardKill`]) held up to its delivery to the ports.
 ///
 /// They are the core's safety checks, not a linearizability check, and
-/// two are narrower than their names:
+/// some are narrower than their names:
 /// - leaderships are those the runner saw at the end of a step, so one
 ///   that began and ended within a step is not seen;
 /// - an outcome is checked to be the only one for its command, not for
 ///   its value: what a command should have returned is the consumer's
-///   (a linearizability checker over the history, as the Sequencer's).
+///   (a linearizability checker over the history, as the Sequencer's);
+/// - a guard kill is checked **up to its delivery to the port, and no
+///   further** (owner decision D67): some server applied its close by
+///   the end of the run; the servers that applied it at one log index
+///   did so at one fence; no server's table showed the guard open after
+///   its first application; and on each server that had applied it and
+///   was up at the end, the port last reported the guard's word closed.
+///   So a kill needs steps after it: one no server applied by the end
+///   fails this check, and so does one a server applied whose port had
+///   not yet reported the word closed. A server that had not applied it
+///   by the end, cut off or only behind, is not judged: a run that
+///   wants every server reached gives the kill the steps to get there
+///   and reads [`History::guards`]. That a driver behind
+///   the port stops sending once its word closed is **not** checked: the
+///   run has no driver. It is the consumer's to prove with its own
+///   driver behind its port (the core does so for its driver in
+///   `crates/karyos-sim/tests/guard_kill.rs`).
 ///
 /// # Errors
 ///
@@ -461,7 +626,7 @@ pub fn check<S>(history: &History<S>) -> Result<(), Violation> {
             _ => {}
         }
     }
-    let mut first_at = std::collections::BTreeMap::new();
+    let mut first_at = BTreeMap::new();
     for (server, applied) in history.applied.iter().enumerate() {
         let server = NodeId::try_from(server).unwrap_or(NodeId::MAX);
         for entry in applied {
@@ -481,22 +646,133 @@ pub fn check<S>(history: &History<S>) -> Result<(), Violation> {
             }
         }
     }
+    check_kills(history)
+}
+
+/// [`check`]'s guard kills: each one that acted, up to its delivery to
+/// the ports.
+fn check_kills<S>(history: &History<S>) -> Result<(), Violation> {
+    for event in &history.events {
+        let Event::Fault {
+            fault: Fault::GuardKill {
+                guard, operation, ..
+            },
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let (guard, operation) = (*guard, *operation);
+        // The kill's close wherever a server recorded it: by log index,
+        // the first server to show it there and the fence. Only the kill
+        // carries its operation, so a guard that shows it is the guard it
+        // closed. Its close can apply at more than one index (the
+        // operator's repeated close, taken as a later one behind a
+        // recovery close), so servers are compared index by index.
+        let mut closes: BTreeMap<u64, (NodeId, u64)> = BTreeMap::new();
+        for event in &history.events {
+            let Event::Guard {
+                node, guard: seen, ..
+            } = event
+            else {
+                continue;
+            };
+            if seen.guard != guard || seen.last.operation != operation {
+                continue;
+            }
+            if seen.open() {
+                return Err(Violation::Reopened { guard, node: *node });
+            }
+            match closes.get(&seen.last.index) {
+                Some(&(first, fence)) if fence != seen.fence => {
+                    return Err(Violation::KillDiverged {
+                        guard,
+                        first,
+                        second: *node,
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    let _ = closes.insert(seen.last.index, (*node, seen.fence));
+                }
+            }
+        }
+        // The kill holds from its first application: the lowest index.
+        // It acted, so one no server applied did not happen by the end
+        // of the run.
+        let Some((&index, &(_, fence))) = closes.first_key_value() else {
+            return Err(Violation::KillUnapplied { guard });
+        };
+        // Nothing reopens: no table shows the guard open past the kill.
+        for event in &history.events {
+            if let Event::Guard {
+                node, guard: seen, ..
+            } = event
+                && seen.guard == guard
+                && seen.open()
+                && seen.last.index > index
+            {
+                return Err(Violation::Reopened { guard, node: *node });
+            }
+        }
+        for (server, table) in history.guards.iter().enumerate() {
+            let server = NodeId::try_from(server).unwrap_or(NodeId::MAX);
+            // A fence at or past the kill's: this server applied it.
+            let Some(seen) = table
+                .iter()
+                .flatten()
+                .find(|seen| seen.guard == guard && seen.fence >= fence)
+            else {
+                continue;
+            };
+            if seen.open() {
+                return Err(Violation::Reopened {
+                    guard,
+                    node: server,
+                });
+            }
+            // Delivered: the port last reported the word closed.
+            let word = history.events.iter().rev().find_map(|event| match event {
+                Event::GuardWord {
+                    node,
+                    guard: reported,
+                    open,
+                    ..
+                } if *node == server && *reported == guard => Some(*open),
+                _ => None,
+            });
+            if word != Some(false) {
+                return Err(Violation::KillUndelivered {
+                    guard,
+                    node: server,
+                });
+            }
+        }
+    }
     Ok(())
 }
 
-/// The run's messages: the node's, and the sidecars'.
+/// The run's messages: the node's, the sidecars', and the agents'.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wire<M> {
     /// Between cores, and between clients and servers.
     Node(Delivery<CoreMessage>),
     /// Between sidecars.
     Sidecar(M),
+    /// An agent's recovery close, on its way to another server: an
+    /// agent's Cluster client tries every server, and the leader takes it.
+    Guard(GuardEntry),
 }
 
-/// A server: the shipped node, its sidecar, and its armed faults.
-struct Server<S, X> {
+/// A server: the shipped node, its sidecar, its agent of the replicated
+/// guards, and its armed faults.
+struct Server<S, X, G: GuardPorts> {
     node: DeliveryServer<Custom, S>,
     sidecar: X,
+    /// Its side of the replicated guards, with [`Guards`] in the scenario.
+    guards: Option<GuardHost<G>>,
+    /// The servers, for its agent's recovery closes.
+    servers: u32,
     crash_before_reply: bool,
     crash_due: bool,
     led: Option<u64>,
@@ -513,8 +789,8 @@ struct Client<X> {
     lost: Vec<u64>,
 }
 
-enum Member<S, X> {
-    Server(Box<Server<S, X>>),
+enum Member<S, X, G: GuardPorts> {
+    Server(Box<Server<S, X, G>>),
     Client(Box<Client<X>>),
 }
 
@@ -531,7 +807,22 @@ fn is_response(message: &Delivery<CoreMessage>) -> bool {
     }
 }
 
-impl<S: ClusteredService + Clone, X: Sidecar<S>> Server<S, X> {
+impl<S: ClusteredService + Clone, X: Sidecar<S>, G: GuardPorts> Server<S, X, G> {
+    /// Its agent's step after the node's: what became of the guard table
+    /// goes to the port, and its recovery closes to every server.
+    fn guard_step(&mut self, id: NodeId, now: u64, out: &mut Outbox<Wire<X::Message>>) {
+        let Some(host) = self.guards.as_mut() else {
+            return;
+        };
+        let mut proposed = Vec::new();
+        host.step(id, now, &mut self.node, &mut proposed);
+        for entry in proposed {
+            for to in (0..self.servers).filter(|&to| to != id) {
+                out.push((to, Wire::Guard(entry)));
+            }
+        }
+    }
+
     fn sidecar_step(
         &mut self,
         id: NodeId,
@@ -620,21 +911,27 @@ impl<X> Client<X> {
 }
 
 /// A member's id, which [`Node`] does not pass: kept beside it.
-struct Slot<S, X> {
+struct Slot<S, X, G: GuardPorts> {
     id: NodeId,
-    member: Member<S, X>,
+    member: Member<S, X, G>,
 }
 
-impl<S: ClusteredService + Clone, X: Sidecar<S>> Node<Wire<X::Message>> for Slot<S, X> {
+impl<S: ClusteredService + Clone, X: Sidecar<S>, G: GuardPorts> Node<Wire<X::Message>>
+    for Slot<S, X, G>
+{
     fn tick(&mut self, now: u64, out: &mut Outbox<Wire<X::Message>>) {
         let id = self.id;
         match &mut self.member {
             Member::Server(server) => {
+                if let Some(host) = &server.guards {
+                    host.at(now);
+                }
                 let mut inner = Vec::new();
                 server.node.tick(now, &mut inner);
                 server.release(inner, out);
                 server.observe();
                 if !server.crash_due {
+                    server.guard_step(id, now, out);
                     server.sidecar_step(id, now, None, out);
                 }
             }
@@ -655,6 +952,11 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Node<Wire<X::Message>> for Slot
         out: &mut Outbox<Wire<X::Message>>,
     ) {
         let id = self.id;
+        if let Member::Server(server) = &self.member
+            && let Some(host) = &server.guards
+        {
+            host.at(now);
+        }
         match (&mut self.member, message) {
             (Member::Server(server), Wire::Node(message)) => {
                 let mut inner = Vec::new();
@@ -665,6 +967,12 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Node<Wire<X::Message>> for Slot
             (Member::Server(server), Wire::Sidecar(message)) => {
                 server.sidecar_step(id, now, Some((from, message)), out);
             }
+            // Another server's agent's recovery close: the leader takes
+            // it, any other server refuses it.
+            (Member::Server(server), Wire::Guard(entry)) => {
+                let _ = server.node.propose_guard(entry);
+            }
+            (Member::Client(_), Wire::Guard(_)) => {}
             (Member::Client(client), Wire::Node(message)) => {
                 if client.lose_next && matches!(message, Delivery::Answer { .. }) {
                     client.lose_next = false;
@@ -686,6 +994,11 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Node<Wire<X::Message>> for Slot
         if let Member::Server(server) = &mut self.member {
             Node::<Delivery<CoreMessage>>::crash(&mut server.node);
             server.sidecar.crash();
+            // The agent goes down with its node; the driver behind its
+            // port does not.
+            if let Some(host) = server.guards.as_mut() {
+                host.crash();
+            }
             server.crash_before_reply = false;
             server.crash_due = false;
             server.led = None;
@@ -700,8 +1013,8 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Node<Wire<X::Message>> for Slot
 }
 
 /// The run's state between steps.
-struct Runner<S, X: Sidecar<S>> {
-    sim: ClusterSim<Slot<S, X>, Wire<X::Message>>,
+struct Runner<S, X: Sidecar<S>, G: GuardPorts> {
+    sim: ClusterSim<Slot<S, X, G>, Wire<X::Message>>,
     servers: u32,
     clients: u32,
     up: Vec<bool>,
@@ -711,17 +1024,20 @@ struct Runner<S, X: Sidecar<S>> {
     answered: Vec<usize>,
     /// A leader-relative fault waiting for a leader, and since when.
     waiting: Vec<(LeaderFault, u64)>,
+    /// The operator of the replicated guards, with [`Guards`] in the
+    /// scenario.
+    operator: Option<Operator>,
 }
 
-impl<S: ClusteredService + Clone, X: Sidecar<S>> Runner<S, X> {
-    fn server(&self, id: NodeId) -> Option<&Server<S, X>> {
+impl<S: ClusteredService + Clone, X: Sidecar<S>, G: GuardPorts> Runner<S, X, G> {
+    fn server(&self, id: NodeId) -> Option<&Server<S, X, G>> {
         match &self.sim.node(id)?.member {
             Member::Server(server) => Some(server),
             Member::Client(_) => None,
         }
     }
 
-    fn server_mut(&mut self, id: NodeId) -> Option<&mut Server<S, X>> {
+    fn server_mut(&mut self, id: NodeId) -> Option<&mut Server<S, X, G>> {
         match &mut self.sim.node_mut(id)?.member {
             Member::Server(server) => Some(server),
             Member::Client(_) => None,
@@ -823,6 +1139,22 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Runner<S, X> {
                 self.waiting.push((leader_fault.clone(), step));
                 return self.leader_faults(step);
             }
+            Fault::GuardKill {
+                guard,
+                operation,
+                reason,
+            } => {
+                // Taken by the operator, which records it when its close
+                // is first proposed on a leader.
+                let taken = self
+                    .operator
+                    .as_mut()
+                    .is_some_and(|operator| operator.kill(step, *guard, *operation, *reason));
+                if !taken {
+                    skipped(&mut self.events);
+                }
+                return Ok(());
+            }
         }
         self.events.push(Event::Fault {
             step,
@@ -878,6 +1210,54 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Runner<S, X> {
         Ok(())
     }
 
+    /// The operator of the replicated guards, before a step: reading the
+    /// leader's table, it defines each managed guard, keeps it open, and
+    /// proposes a kill's close, all on the leader.
+    fn operate(&mut self, step: u64) {
+        let Some(mut operator) = self.operator.take() else {
+            return;
+        };
+        let leader = self.leader();
+        let table = leader
+            .and_then(|id| self.server(id))
+            .map(|server| Table::of(server.node.container().guards()));
+        let acted = operator.step(step, table.as_ref(), |entry| {
+            leader
+                .and_then(|id| self.server_mut(id))
+                .is_some_and(|server| server.node.propose_guard(entry).is_ok())
+        });
+        for acted in acted {
+            match acted {
+                Acted::Killed {
+                    guard,
+                    operation,
+                    reason,
+                } => self.events.push(Event::Fault {
+                    step,
+                    fault: Fault::GuardKill {
+                        guard,
+                        operation,
+                        reason,
+                    },
+                    node: leader,
+                }),
+                Acted::Skipped {
+                    guard,
+                    operation,
+                    reason,
+                } => self.events.push(Event::Skipped {
+                    step,
+                    fault: Fault::GuardKill {
+                        guard,
+                        operation,
+                        reason,
+                    },
+                }),
+            }
+        }
+        self.operator = Some(operator);
+    }
+
     /// After a step: the servers due to crash crash, and what the nodes
     /// did is recorded.
     fn after(&mut self, step: u64) -> Result<(), Failure> {
@@ -887,11 +1267,42 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Runner<S, X> {
             };
             let due = std::mem::take(&mut server.crash_due);
             let terms = std::mem::take(&mut server.led_terms);
+            let noted = server
+                .guards
+                .as_mut()
+                .map(GuardHost::take_noted)
+                .unwrap_or_default();
             for term in terms {
                 self.events.push(Event::Leading {
                     step,
                     node: id,
                     term,
+                });
+            }
+            for noted in noted {
+                self.events.push(match noted {
+                    Noted::Applied(guard) => {
+                        if let Some(operator) = self.operator.as_mut() {
+                            operator.applied(&guard);
+                        }
+                        Event::Guard {
+                            step,
+                            node: id,
+                            guard,
+                        }
+                    }
+                    Noted::Sent { guard, command } => Event::GuardCommand {
+                        step,
+                        node: id,
+                        guard,
+                        command,
+                    },
+                    Noted::Word { guard, open } => Event::GuardWord {
+                        step,
+                        node: id,
+                        guard,
+                        open,
+                    },
                 });
             }
             if due && self.sim.crash(id).is_ok() {
@@ -964,11 +1375,13 @@ impl<S: ClusteredService + Clone, X: Sidecar<S>> Runner<S, X> {
 /// # Errors
 ///
 /// A [`Failure`] when the scenario cannot be built (a link configuration,
-/// a server's log) or a clock or the network overflows.
-pub fn run<S, X>(scenario: &Scenario<S, X>, seed: u64) -> Result<History<S>, Failure>
+/// a server's log, replicated guards the container's bounds cannot host)
+/// or a clock or the network overflows.
+pub fn run<S, X, G>(scenario: &Scenario<S, X, G>, seed: u64) -> Result<History<S>, Failure>
 where
     S: ClusteredService + Clone,
     X: Sidecar<S>,
+    G: GuardPorts,
 {
     let failure = |reason: String| Failure {
         scenario: scenario.name,
@@ -977,6 +1390,11 @@ where
         reason,
         trace: Vec::new(),
     };
+    if let Some(guards) = &scenario.guards {
+        guards
+            .validate(scenario.config.guards)
+            .map_err(|reason| failure(format!("replicated guards: {reason}")))?;
+    }
     let mut sim = ClusterSim::new(scenario.name, seed, scenario.link)
         .map_err(|error| failure(format!("link configuration: {error:?}")))?;
     let peers: Vec<NodeId> = (0..scenario.servers).collect();
@@ -991,12 +1409,22 @@ where
             scenario.config,
         )
         .map_err(|error| failure(format!("server {id}'s log: {error}")))?;
+        let node = if scenario.guards.is_some() {
+            node.with_guards()
+        } else {
+            node
+        };
         let drift = scenario.drift_ppm.get(id as usize).copied().unwrap_or(0);
         let slot = Slot {
             id,
             member: Member::Server(Box::new(Server {
                 node,
                 sidecar: scenario.sidecar.clone(),
+                guards: scenario
+                    .guards
+                    .clone()
+                    .map(|guards| GuardHost::new(guards, scenario.servers)),
+                servers: scenario.servers,
                 crash_before_reply: false,
                 crash_due: false,
                 led: None,
@@ -1029,6 +1457,10 @@ where
         submitted: vec![0; clients as usize],
         answered: vec![0; clients as usize],
         waiting: Vec::new(),
+        operator: scenario
+            .guards
+            .as_ref()
+            .map(|guards| Operator::new(guards.operator, &guards.guards)),
     };
     let mut schedule = scenario.schedule.clone();
     schedule.sort_by_key(|(step, _)| *step);
@@ -1040,6 +1472,7 @@ where
             runner.act(step, &fault)?;
         }
         runner.leader_faults(step)?;
+        runner.operate(step);
         runner.sim.step()?;
         runner.after(step)?;
         if step >= scenario.steps
@@ -1050,6 +1483,7 @@ where
     }
     let done = runner.done();
     let mut services = Vec::new();
+    let mut guards = Vec::new();
     let mut applied = Vec::new();
     for id in 0..scenario.servers {
         let server = runner.server(id);
@@ -1057,6 +1491,11 @@ where
             server
                 .filter(|server| server.node.is_up())
                 .map(|server| server.node.container().service().clone()),
+        );
+        guards.push(
+            server
+                .filter(|server| server.node.is_up())
+                .map(|server| server.node.container().guards().guards().to_vec()),
         );
         applied.push(
             server
@@ -1080,6 +1519,7 @@ where
     Ok(History {
         events: runner.events,
         services,
+        guards,
         applied,
         done,
         digest: runner.sim.digest(),

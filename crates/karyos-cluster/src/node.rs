@@ -886,7 +886,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
 
     /// Every entry applied since the last start, with its index and its
     /// kind: `register`, `close`, `request`, `timer`, `configuration`,
-    /// `bounds` or `core`.
+    /// `bounds`, `guard` (a guard entry, karyos#683) or `core`.
     #[must_use]
     pub fn kinds(&self) -> &[(u64, &'static str)] {
         &self.kinds
@@ -1483,6 +1483,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         let kind = match Envelope::decode(&entry.payload) {
             _ if entry.payload.is_empty() => "core",
             _ if SessionBounds::decode(&entry.payload).is_ok() => "bounds",
+            _ if GuardEntry::decode(&entry.payload).is_ok() => "guard",
             Ok(Envelope::Register { .. }) => "register",
             Ok(Envelope::Close { .. }) => "close",
             Ok(Envelope::Request { .. }) => "request",
