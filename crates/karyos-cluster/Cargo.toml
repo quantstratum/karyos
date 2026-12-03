@@ -31,6 +31,11 @@ backup = ["dep:sha2"]
 # (karyos#1038). Tests only: karyos-sim's test-hooks enables it, never a
 # shipped build.
 test-hooks = []
+# Simulation fault hooks of the shipped node (ClusterNode::hold_apply, the
+# delayed apply of R-CORE-4, karyos#748): only the published simulation
+# surface, karyos-cluster-sim, enables it, and
+# scripts/check-cluster-sim-graph.sh keeps it out of every shipped graph.
+sim-hooks = []
 
 [[test]]
 name = "backup"

@@ -32,7 +32,8 @@ pub mod check;
 pub mod core;
 pub mod corpus;
 pub mod custom;
-pub mod delivery;
+/// The delivery path, from the published [`karyos_cluster_sim`].
+pub use karyos_cluster_sim::delivery;
 pub mod failover;
 pub mod membership;
 pub mod node;

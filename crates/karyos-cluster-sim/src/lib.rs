@@ -12,8 +12,12 @@
 //!   crash, restart and a clock step at a step;
 //! - [`net`]: the simulated network, with per-link delay, loss, reorder and
 //!   duplication, and cuts, isolation, splits and heals;
+//! - [`delivery`]: the shipped Cluster node on a simulated disk, and a
+//!   client with a session, over the consumer's `ClusteredService`;
 //! - [`disk`]: the simulated disk;
-//! - [`clock`] and [`rng`]: virtual time and the run's seeded generator.
+//! - [`clock`] and [`rng`]: virtual time and the run's seeded generator;
+//! - [`run`]: a run of the shipped Cluster under core faults, with the
+//!   consumer's service and sidecar, its history and the core's checks.
 //!
 //! A run is a function of its seed: one generator per run, each link's
 //! fault draws a function of the seed and the link, and no wall time or
@@ -26,10 +30,12 @@
 
 pub mod clock;
 pub mod cluster;
+pub mod delivery;
 pub mod disk;
 mod failure;
 pub mod net;
 pub mod rng;
+pub mod run;
 
 pub use clock::SimClock;
 pub use failure::Failure;

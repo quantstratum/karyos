@@ -22,3 +22,11 @@ if printf "%s\n" "$tree" | grep -E "^karyos-cluster-sim "; then
   exit 1
 fi
 python3 -I "$(dirname "$0")/check-published-graph.py" karyos-cluster-sim || exit 1
+# The shipped node's simulation fault hooks (karyos-cluster's `sim-hooks`
+# feature, the delayed apply; karyos#748) stay out of every shipped crate's
+# graph: only karyos-cluster-sim enables them.
+shipped=$(cargo tree --locked -p karyos -p karyos-tools -p karyos-agent -p karyos-ffi --all-features -e normal,build,features --prefix none) || exit 1
+if printf "%s\n" "$shipped" | grep -F "karyos-cluster feature \"sim-hooks\""; then
+  echo "a shipped crate enables karyos-cluster/sim-hooks" >&2
+  exit 1
+fi

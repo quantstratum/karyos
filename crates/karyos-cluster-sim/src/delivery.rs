@@ -24,13 +24,21 @@ use karyos_cluster::service::{
 };
 use karyos_cluster::snapshot::SnapshotConfig;
 
-use super::core::ConsensusCore;
-use super::node::{LOG_DIR, SEAL_TICKS, SNAPSHOT_DIR};
+use karyos_cluster::driver::ConsensusCore;
+
 use crate::cluster::{Node, Outbox};
 use crate::disk::{SimDisk, Survives};
 use crate::net::NodeId;
 
 pub use karyos_cluster::node::{Answer, Delivery, Proposer};
+
+/// The directory of a server's log on its disk.
+pub const LOG_DIR: &str = "/raft";
+/// Ticks a committed log tail may wait unsealed before the log's seal duty
+/// seals it ([`karyos_cluster::RaftLog::tick`]; karyos#1050).
+pub const SEAL_TICKS: u64 = 10;
+/// The directory of a server's snapshot store, beside its log (W5).
+pub const SNAPSHOT_DIR: &str = "/snap";
 
 /// A server of the delivery path: the shipped node on a simulated disk,
 /// whose crash keeps what `survives`.
@@ -120,7 +128,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
     }
 
     /// As [`ClusterNode::with_drive_fault`].
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "unstable-test-hooks")]
+    #[doc(hidden)]
     #[must_use]
     pub fn with_drive_fault(mut self, fault: karyos_cluster::driver::DriveFault) -> Self {
         self.node = self.node.with_drive_fault(fault);
@@ -152,7 +161,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone> DeliveryServer<C, S> {
     }
 
     /// As [`ClusterNode::with_stop_after_publish`].
-    #[cfg(feature = "test-hooks")]
+    #[cfg(feature = "unstable-test-hooks")]
+    #[doc(hidden)]
     #[must_use]
     pub fn with_stop_after_publish(mut self) -> Self {
         self.node = self.node.with_stop_after_publish();
@@ -244,6 +254,11 @@ pub struct DeliveryClient {
     /// Each command is sent twice at once, as a client retry that races
     /// its first attempt.
     twice: bool,
+    /// With `n` above 1, a retry that heard nothing since the last send
+    /// goes to the next of servers `0..n` ([`DeliveryClient::with_failover`]).
+    failover: u32,
+    /// Whether a message arrived since the last send.
+    heard: bool,
     answers: Vec<(u64, Answer)>,
 }
 
@@ -264,8 +279,19 @@ impl DeliveryClient {
             retries: 0,
             unknowns: 0,
             twice: false,
+            failover: 0,
+            heard: false,
             answers: Vec::new(),
         }
+    }
+
+    /// Retries that heard nothing since the last send go to the next of
+    /// servers `0..servers`, round the ring, as a client that knows the
+    /// cluster's members does when its server is down or cut off.
+    #[must_use]
+    pub fn with_failover(mut self, servers: u32) -> Self {
+        self.failover = servers;
+        self
     }
 
     /// Sends every command twice at once.
@@ -323,6 +349,19 @@ impl DeliveryClient {
         &self.answers
     }
 
+    /// Queues `command` after its others.
+    pub fn push(&mut self, command: Vec<u8>) {
+        self.commands.push(command);
+    }
+
+    /// The command it is sending, with its sequence, until it is answered.
+    #[must_use]
+    pub fn pending(&self) -> Option<(u64, &[u8])> {
+        self.commands
+            .get(self.next)
+            .map(|command| (self.sequence(), command.as_slice()))
+    }
+
     /// Every command answered.
     #[must_use]
     pub fn done(&self) -> bool {
@@ -342,6 +381,12 @@ impl<M> Node<Delivery<M>> for DeliveryClient {
         {
             return;
         }
+        // A retry that heard nothing tries the next server: the one it
+        // sends to may be down, or cut off.
+        if self.failover > 1 && self.sent_at.is_some() && !self.heard {
+            self.server = (self.server + 1) % self.failover;
+        }
+        self.heard = false;
         let Some(epoch) = self.epoch else {
             out.push((self.server, Delivery::Register));
             self.sent_at = Some(now);
@@ -382,6 +427,7 @@ impl<M> Node<Delivery<M>> for DeliveryClient {
         _now: u64,
         _out: &mut Outbox<Delivery<M>>,
     ) {
+        self.heard = true;
         match message {
             Delivery::Registered { epoch } if self.epoch.is_none() => {
                 self.epoch = Some(epoch);

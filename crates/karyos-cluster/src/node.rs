@@ -436,6 +436,9 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     configurations: fn(&[u8]) -> bool,
     /// Every entry applied since the last start: its index and kind.
     kinds: Vec<(u64, &'static str)>,
+    /// Every entry applied since the last start: its index, term and the
+    /// FNV-1a digest of its payload (with the records).
+    identities: Vec<(u64, u64, u64)>,
     /// Every entry applied since the last start: its index and outcome.
     outcomes: Vec<(u64, Option<Answer>)>,
     /// Why the container stopped, if it did.
@@ -469,6 +472,13 @@ pub struct ClusterNode<C: ConsensusCore, S, D: Disk + Clone> {
     /// Stops right after an installed snapshot is published (tests).
     #[cfg(feature = "test-hooks")]
     stop_after_publish: bool,
+    /// The delayed apply (R-CORE-4 hook 2, the `sim-hooks` feature): the
+    /// first committed index held, while held.
+    #[cfg(feature = "sim-hooks")]
+    apply_held_from: Option<u64>,
+    /// The committed entries held, in order.
+    #[cfg(feature = "sim-hooks")]
+    held: std::collections::VecDeque<Entry>,
 }
 
 impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode<C, S, D> {
@@ -582,6 +592,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             guard_changes: Vec::new(),
             configurations: |_| false,
             kinds: Vec::new(),
+            identities: Vec::new(),
             outcomes: Vec::new(),
             halted: None,
             ready: ReadyBuf::default(),
@@ -600,6 +611,10 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             configuration: None,
             #[cfg(feature = "test-hooks")]
             stop_after_publish: false,
+            #[cfg(feature = "sim-hooks")]
+            apply_held_from: None,
+            #[cfg(feature = "sim-hooks")]
+            held: std::collections::VecDeque::new(),
         }
     }
 
@@ -840,12 +855,50 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
             .map_err(GuardProposal::NotLeader)
     }
 
+    /// Holds the application of committed entries from index `from` on
+    /// (R-CORE-4 hook 2, a delayed apply; the `sim-hooks` feature, for the
+    /// simulation surface only): the core keeps appending, replicating
+    /// and committing, and the node keeps admitting requests, but each
+    /// committed entry from `from` on waits, unapplied and unanswered, in
+    /// order, until [`ClusterNode::release_apply`]. A crash drops what
+    /// waits, as a process's memory; the restart replays it from the log.
+    /// Compaction follows the applied index, so it never covers a held
+    /// entry.
+    #[cfg(feature = "sim-hooks")]
+    pub fn hold_apply(&mut self, from: u64) {
+        self.apply_held_from = Some(from);
+    }
+
+    /// Releases a held application: what waits applies, in order, at the
+    /// node's next duty (the `sim-hooks` feature).
+    #[cfg(feature = "sim-hooks")]
+    pub fn release_apply(&mut self) {
+        self.apply_held_from = None;
+    }
+
+    /// The committed entries waiting for a held application (the
+    /// `sim-hooks` feature).
+    #[cfg(feature = "sim-hooks")]
+    #[must_use]
+    pub fn held_entries(&self) -> usize {
+        self.held.len()
+    }
+
     /// Every entry applied since the last start, with its index and its
     /// kind: `register`, `close`, `request`, `timer`, `configuration`,
     /// `bounds` or `core`.
     #[must_use]
     pub fn kinds(&self) -> &[(u64, &'static str)] {
         &self.kinds
+    }
+
+    /// Every entry applied since the last start, with its index, its term
+    /// and the 64-bit FNV-1a digest of the payload it applied: what two
+    /// replicas compare to tell they applied the same entry (with
+    /// [`ClusterNode::with_records`]).
+    #[must_use]
+    pub fn identities(&self) -> &[(u64, u64, u64)] {
+        &self.identities
     }
 
     /// The timer firings it proposed in its leadership and has not seen
@@ -1171,7 +1224,22 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         // A failed persistence stops the node until a restart, as for
         // `ServerNode`; what it committed before still applies.
         let failed = driven.is_err();
+        // A released hold (R-CORE-4 hook 2): what waited applies first, in
+        // order, before what this duty committed.
+        #[cfg(feature = "sim-hooks")]
+        if self.apply_held_from.is_none() {
+            while let Some(entry) = self.held.pop_front() {
+                self.apply(&entry, out);
+            }
+        }
         for entry in &committed {
+            // Held: it waits, behind anything already waiting.
+            #[cfg(feature = "sim-hooks")]
+            if self.apply_held_from.is_some_and(|from| entry.index >= from) || !self.held.is_empty()
+            {
+                self.held.push_back(entry.clone());
+                continue;
+            }
             self.apply(entry, out);
         }
         spare.append(&mut committed);
@@ -1464,6 +1532,8 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         if self.records {
             self.outcomes.push((entry.index, outcome));
             self.kinds.push((entry.index, kind));
+            self.identities
+                .push((entry.index, entry.term, fnv1a(&entry.payload)));
         }
         if let (Some(at), Some(answer)) = (waiting, answer) {
             let (_, taker) = self.pending.swap_remove(at);
@@ -1475,6 +1545,13 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
     /// dropped and nothing this server took is answered. [`Self::restart`]
     /// brings it back.
     pub fn crash(&mut self) {
+        // What a held apply kept waits in memory only: the restart replays
+        // it from the log.
+        #[cfg(feature = "sim-hooks")]
+        {
+            self.held.clear();
+            self.apply_held_from = None;
+        }
         self.running = None;
         self.pending.clear();
         self.deferred.clear();
@@ -1552,6 +1629,7 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         self.container = container;
         self.outcomes.clear();
         self.kinds.clear();
+        self.identities.clear();
         self.fired.clear();
         self.bounds_proposed = false;
         self.guard_bounds_proposed = false;
@@ -1621,6 +1699,14 @@ impl<C: ConsensusCore, S: ClusteredService + Clone, D: Disk + Clone> ClusterNode
         }
         self.duty(out);
     }
+}
+
+/// The 64-bit FNV-1a digest of `bytes`: an applied entry's identity in the
+/// records, not a cryptographic one.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// Whether what an `after_persist` message waits for was durable when it
