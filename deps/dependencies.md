@@ -193,6 +193,18 @@ lockfile. Of these only `libc` has a build script, already admitted with
 `libc` itself: it emits `cfg` flags from `rustc --version` and the target,
 and compiles no C. None of the crates added with `sha2` has one.
 
+`aes-gcm-siv` is a dependency of `karyos-protocol` for the encrypted
+protection profile (owner decision D53, ADR-0114), with `aes` and `polyval`
+declared beside it only to enable `zeroize` on the instances it uses. Its
+transitive runtime crates, admitted with it by the same record
+(quantstratum-docs `karyos/reviews/dependency-admission-aead-gcm-siv.md`,
+"Families"), are `aead` 0.6.1, `cipher` 0.5.2, `inout` 0.2.6, `cpubits`
+0.1.1, `ctr` 0.10.1 and `universal-hash` 0.6.1 (all MIT OR Apache-2.0).
+`zeroize`, `ctutils`, `cmov`, `cpufeatures`, `crypto-common`,
+`block-buffer`, `hybrid-array` and `typenum` were already in the lockfile
+through `sha2` and `hmac`. None of the crates added with `aes-gcm-siv` has
+a build script.
+
 `ed25519-dalek` is a dependency of `karyos-archive`, for the archival
 purpose its admission record scopes, and of `karyos-driver` for the guard
 and abort authority that owner decision D51 admits (the wire
