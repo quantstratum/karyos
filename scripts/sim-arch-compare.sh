@@ -91,7 +91,7 @@ else
 fi
 # The same name linux-test.sh gives the emulated leg's volume, honoring a
 # KARYOS_LINUX_TARGET override.
-tree="$(basename "$root" | tr -c 'A-Za-z0-9_.-\n' '-')"
+tree="$(basename "$root" | tr -c 'A-Za-z0-9_.\n-' '-')"
 sum="$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
 volume="${KARYOS_LINUX_TARGET:-karyos-linux-target-$tree-$sum}-linux-amd64"
 printf 'emulated target volume: %s\n' "$volume"

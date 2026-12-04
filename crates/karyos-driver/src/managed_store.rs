@@ -185,19 +185,36 @@ impl<F: Files> ManagedStore for ManagedFiles<F> {
     }
 }
 
+/// The file Linux states its boot id in.
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
+
 /// This host's boot id (Linux's `boot_id`) as a number; 0 when it cannot
 /// be read, which never compares with a stored one.
+///
+/// Under Miri it is 0 without a read: the interpreter's isolation ends
+/// the process at the `open` instead of failing it, so the fallback would
+/// never run and no test could build a driver (karyos#1346). An unknown
+/// boot is the fail-closed reading: a restored breach is placed at the
+/// current time.
 #[must_use]
 pub fn boot_id() -> u128 {
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+    if cfg!(miri) {
+        return 0;
+    }
+    std::fs::read_to_string(BOOT_ID_PATH)
         .ok()
-        .and_then(|text| {
-            let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
-            (hex.len() == 32)
-                .then(|| u128::from_str_radix(&hex, 16).ok())
-                .flatten()
-        })
+        .and_then(|text| parse_boot_id(&text))
         .unwrap_or(0)
+}
+
+/// The number a boot id's text states: 32 hexadecimal digits, in the
+/// file's UUID form (hyphens, a trailing newline) or bare; a hyphen is
+/// skipped wherever it is. `None` for any other text.
+fn parse_boot_id(text: &str) -> Option<u128> {
+    let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
+    (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| u128::from_str_radix(&hex, 16).ok())
+        .flatten()
 }
 
 #[cfg(test)]
