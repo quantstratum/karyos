@@ -178,12 +178,13 @@ fn lane(number: u8) -> Result<Lane, LayoutError> {
     Lane::try_new(number)
 }
 
-/// Exact network membership (NT-4) from `karyos_trace` paths alone: a
-/// sender and a receiver journal registered by side. With both holding the
-/// message's frame its trace is `Complete`; a receiver journal registered
-/// as expected that never committed it makes the trace `Incomplete`.
+/// Network journals from `karyos_trace` paths alone: one registered with
+/// each [`NetSide`]. With both holding the message's frame its trace is
+/// `Complete`; an expected network journal that never committed it makes
+/// the trace `Incomplete`. The report records the side and its verdicts do
+/// not depend on it today, so this holds the registration, not the side.
 #[test]
-fn an_external_crate_registers_both_network_sides_from_karyos_trace_alone() {
+fn an_external_crate_registers_a_network_journal_of_each_side() {
     let poll = observation(Point::SubscriberPoll, 64, 90);
     for (committed, verdict) in [(true, Verdict::Complete), (false, Verdict::Incomplete)] {
         let mut report = report(Lane::ZERO, &[poll]);
