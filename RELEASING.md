@@ -72,7 +72,10 @@ failed on the crate graph test of `karyos-tools`, which still admitted
 `curve25519-dalek` at 5.0.0. Owner decision D78 admitted 5.1.0, the test
 names it, and every gate was run a fourth time on that tree, `6aa707f3`:
 that run is the release evidence, and the notes keep the failed rows of
-the earlier trees as history.
+the earlier trees as history. On that tree the binding conformance suite
+failed once, on one test under host load (karyos#1351), and passed on two
+full reruns, one on each Linux host; the notes record the failed run as a
+dated line.
 
 Its `libkaryos` and `karyosd` artifacts are the first signed ones: one
 detached OpenPGP signature per archive and for `SHA256SUMS`, made by
