@@ -208,11 +208,11 @@ pub fn boot_id() -> u128 {
 }
 
 /// The number a boot id's text states: 32 hexadecimal digits, in the
-/// file's UUID form (hyphens, a trailing newline) or bare. `None` for
-/// any other text.
+/// file's UUID form (hyphens, a trailing newline) or bare; a hyphen is
+/// skipped wherever it is. `None` for any other text.
 fn parse_boot_id(text: &str) -> Option<u128> {
     let hex: String = text.trim().chars().filter(|c| *c != '-').collect();
-    (hex.len() == 32)
+    (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u128::from_str_radix(&hex, 16).ok())
         .flatten()
 }

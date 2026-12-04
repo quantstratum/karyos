@@ -158,6 +158,39 @@ fn a_restarted_driver_keeps_the_disabled_flag_the_breaches_and_the_pending_sende
     assert_eq!(report.pending_dropped, 6);
 }
 
+/// karyos#1346 (#1348 review): a host that cannot state its boot (0,
+/// which is also every run under Miri) compares no stored breach, not
+/// even one an earlier run stored under 0: its `t1` is placed at the
+/// start time, the fail-closed reading, and never read as a time of this
+/// boot's clock.
+#[test]
+fn an_unknown_boot_compares_no_breach_not_even_one_stored_under_it() {
+    HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mem = Mem::default();
+    ManagedFiles::new(mem.clone())
+        .store(
+            "g",
+            &Durable {
+                breaches: vec![(0, 10)],
+                ..Durable::default()
+            },
+        )
+        .unwrap();
+    let mut driver = new_driver();
+    driver.boot = 0;
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let guard = driver.add_managed_guard("g").unwrap();
+    let report = driver.managed_loss_report(guard).unwrap();
+    assert!(!report.disabled);
+    assert_eq!(
+        report.retained,
+        [1_000],
+        "an unknown boot's t1 is placed at now"
+    );
+    let stored = ManagedFiles::new(mem).load("g").unwrap().unwrap();
+    assert_eq!(stored.breaches, [(0, 1_000)]);
+}
+
 /// karyos#683 (design §4): a state it cannot read disables every managed
 /// guard, as does a store that fails; neither is taken as empty.
 #[test]
@@ -679,6 +712,11 @@ fn a_boot_ids_text_is_its_32_hex_digits_as_a_number() {
         parse_boot_id("ffffffff-ffff-ffff-ffff-ffffffffffff\n"),
         Some(u128::MAX)
     );
+    // A hyphen is skipped wherever it is, not only where a UUID has one.
+    assert_eq!(
+        parse_boot_id("6-b-1-d3f2e8c4a4f0b9d7e1a2b3c4d5e6f----"),
+        Some(number)
+    );
 }
 
 /// karyos#1346: text that is not a boot id states none, so the host's
@@ -692,6 +730,9 @@ fn text_that_is_not_a_boot_id_states_none() {
         "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6f0",
         "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6g",
         "6b1d3f2e 8c4a 4f0b 9d7e 1a2b3c4d5e6f",
+        // A sign is not a digit, though `from_str_radix` would take it.
+        "+b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f",
+        "+6b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f",
     ] {
         assert_eq!(parse_boot_id(text), None, "{text:?}");
     }
