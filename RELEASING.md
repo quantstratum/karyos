@@ -63,8 +63,16 @@ eleven published crates. Its release notes record each one as an Evidence
 row; no gate is excepted. Two gates failed on the first gated tree,
 `9bfae167`: Miri on `karyos-ffi` (karyos#1346) and the netem tests
 (karyos#1347). karyos#1348 fixed both on main, the release branch merged
-main `844fb48d`, and every gate was run again on that tree, `df61a956`;
-the notes keep the two failed rows as history.
+main `844fb48d`, and every gate was run again on that tree, `df61a956`,
+where all passed. The review of that tree then found an open advisory in
+the lockfile, which no gate checked (RUSTSEC-2026-0620, `curve25519-dalek`
+5.0.0), and a yanked crate (`pin-project-lite` 0.2.17). The branch moved
+both, and on that tree, `65d50d0d`, the local gate and the Linux tests
+failed on the crate graph test of `karyos-tools`, which still admitted
+`curve25519-dalek` at 5.0.0. Owner decision D78 admitted 5.1.0, the test
+names it, and every gate was run a fourth time on that tree, `6aa707f3`:
+that run is the release evidence, and the notes keep the failed rows of
+the earlier trees as history.
 
 Its `libkaryos` and `karyosd` artifacts are the first signed ones: one
 detached OpenPGP signature per archive and for `SHA256SUMS`, made by
