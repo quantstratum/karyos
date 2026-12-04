@@ -26,6 +26,22 @@ group_record = 1
 capture_contract = 1
 
 [[column]]
+name = "0.1.0-alpha.4"
+[column.versions]
+admission = 5
+frame = 1
+c_abi = "0.1.7"
+archive_control = 1
+cluster_log = 1
+group_record = 2
+capture_contract = 1
+archive_durable = 1
+config = 1
+
+# At the 0.1.0-alpha.5 release head `main` is that release: a tuple has one
+# column (`Matrix::read` refuses a second), so 0.1.0-alpha.5 gets a column
+# of its own name when main's tuple first differs from it.
+[[column]]
 name = "main"
 [column.versions]
 admission = 7
@@ -147,9 +163,144 @@ to = "0.1.0-alpha.2"
 outcome = "not_covered"
 reason = "group journals captured by main and read by 0.1.0-alpha.2 are not tested"
 
+# 0.1.0-alpha.4 and main (0.1.0-alpha.5 at its release head), observed by
+# `scripts/compat-test.sh <worktree of v0.1.0-alpha.4> 0.1.0-alpha.4` (its
+# run, head and command: RELEASE-NOTES-0.1.0-alpha.5.md, Evidence). It is
+# the first release pair with karyos#879 on both sides: each refusal names
+# the driver's version.
+[[entry]]
+surface = "admission"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "refuse"
+reason = "IncompatibleVersion: the 0.1.0-alpha.4 driver (protocol 5) refuses main's protocol 7 and states its own in its refusal, which a main client reads (observed by scripts/compat-test.sh: AttachError::IncompatibleVersion { driver: Some(5) })"
+
+[[entry]]
+surface = "admission"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "refuse"
+reason = "IncompatibleVersion: the main driver (protocol 7) refuses protocol 5 and states its own in its refusal, which a 0.1.0-alpha.4 client reads (observed by scripts/compat-test.sh: AttachError::IncompatibleVersion { driver: Some(7) })"
+
+[[entry]]
+surface = "frame"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a main sender and a 0.1.0-alpha.4 receiver, 200 of 200 in order"
+
+[[entry]]
+surface = "frame"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a 0.1.0-alpha.4 sender and a main receiver, 200 of 200 in order"
+
+[[entry]]
+surface = "c_abi"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a 0.1.7 header's client on the 0.1.9 library accepts it (same 0.1 line, a higher patch) and runs a driver"
+
+[[entry]]
+surface = "c_abi"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "refuse"
+reason = "observed by scripts/compat-test.sh: a 0.1.9 header's client on the 0.1.7 library refuses it at karyos_abi_version (patch 7 below the header's)"
+
+[[entry]]
+surface = "archive_control"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "reached only through admission, which refuses this pair"
+
+[[entry]]
+surface = "archive_control"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "reached only through admission, which refuses this pair"
+
+[[entry]]
+surface = "archive_durable"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "reached only through admission, which refuses this pair"
+
+[[entry]]
+surface = "archive_durable"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "reached only through admission, which refuses this pair"
+
+[[entry]]
+surface = "cluster_log"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "a Cluster log written by one build and read by the other is not tested across builds"
+
+[[entry]]
+surface = "cluster_log"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "a Cluster log written by one build and read by the other is not tested across builds"
+
+[[entry]]
+surface = "group_record"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "group records (version 2 on both) written by one build and read by the other are not tested across builds"
+
+[[entry]]
+surface = "group_record"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "group records (version 2 on both) written by one build and read by the other are not tested across builds"
+
+[[entry]]
+surface = "capture_contract"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "group journals captured by one build and read by the other are not tested across builds"
+
+[[entry]]
+surface = "capture_contract"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "group journals captured by one build and read by the other are not tested across builds"
+
+[[entry]]
+surface = "config"
+from = "main"
+to = "0.1.0-alpha.4"
+outcome = "not_covered"
+reason = "a configuration file of one build read by the other's karyosd is not tested across builds"
+
+[[entry]]
+surface = "config"
+from = "0.1.0-alpha.4"
+to = "main"
+outcome = "not_covered"
+reason = "a configuration file of one build read by the other's karyosd is not tested across builds"
+
 [[not_covered]]
 case = "0.1.0-alpha.1"
 reason = "no column: admission protocol 1 was withdrawn by 0.1.0-alpha.2, and the release had no versions output to key a column on"
+
+[[not_covered]]
+case = "0.1.0-alpha.3"
+reason = "no column: released under a written exception without the two-build gate (RELEASING.md), so no pair with it was observed"
 
 [[not_covered]]
 case = "a main snapshot other than the one this file was written at"
