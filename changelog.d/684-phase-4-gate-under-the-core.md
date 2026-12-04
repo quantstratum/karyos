@@ -1,3 +1,0 @@
-### Added
-
-- The phase 4 gate runs under the chosen core (karyos#684): `karyos-sim`'s `tests/phase4_gate.rs` (feature `test-hooks`) runs the custom core of ADR-0105 through current-term commitment, durable vote and log recovery at each crash point and `SimDisk` crash mode, C1's partitions, cuts, lossy links and skewed clocks on 3 and 5 servers, linearizable histories under those faults, and snapshot install with a lost piece retried, with each check shown to catch its violation and each failing seed reproduced. The ignored `test_gate_corpus_of_the_custom_core_passes` runs W1 to W6 and the fault cases over the CI or nightly corpus as `Evidence::Phase4Gate` lines.
