@@ -151,7 +151,7 @@ binary registers a flag; nothing depends on `karyos-agent`. Their transitive run
 crates, all admitted under the same decision and ADR-0033, are:
 `signal-hook-registry` 1.4.8 (MIT OR Apache-2.0), `libc` 0.2.190 (MIT OR
 Apache-2.0) and `errno` 0.3.14 (MIT OR Apache-2.0) under `signal-hook`;
-`tracing-core` 0.1.36 (MIT), `pin-project-lite` 0.2.17 (Apache-2.0 OR MIT)
+`tracing-core` 0.1.36 (MIT), `pin-project-lite` 0.2.19 (Apache-2.0 OR MIT)
 and `once_cell` 1.21.4 (MIT OR Apache-2.0) under `tracing`; and
 `sharded-slab` 0.1.7 (MIT), `lazy_static` 1.5.1 (MIT OR Apache-2.0),
 `thread_local` 1.1.10 (MIT OR Apache-2.0) and `cfg-if` 1.0.5 (MIT OR
@@ -229,7 +229,7 @@ neither its `build_script` flag nor the table under "Build scripts" lists
 purpose its admission record scopes, and of `karyos-driver` for the guard
 and abort authority that owner decision D51 admits (the wire
 authentication record); the two purposes share no key. Its transitive crates, admitted with it,
-are `curve25519-dalek` 5.0.0 and `subtle` 2.6.1 (BSD-3-Clause), `ed25519`
+are `curve25519-dalek` 5.1.0 and `subtle` 2.6.1 (BSD-3-Clause), `ed25519`
 3.0.0, `signature` 3.0.0 and `zeroize` 1.9.2 (Apache-2.0 OR MIT), and the
 build dependencies `rustc_version` 0.4.1 and `semver` 1.0.28 (MIT OR
 Apache-2.0) of `curve25519-dalek`'s build script, which only emits `cfg`
@@ -238,6 +238,13 @@ flags (word size and backend) and compiles no C. On x86_64 only,
 0.1.1 (MIT OR Apache-2.0), which generates its SIMD backend's target
 feature variants at compile time and is absent from the aarch64 graph. It
 reuses `sha2` for SHA-512 inside its own implementation.
+`curve25519-dalek` was locked at 5.0.0 until 0.1.0-alpha.5, which moves it
+to 5.1.0 for RUSTSEC-2026-0620 (published 2026-11-29): the AVX-512 IFMA
+backend of 5.0.0, chosen at compile time on x86_64 with `avx512ifma` and
+`avx512vl`, can return a wrong point from a scalar multiplication. 5.1.0
+has the same licence, the same dependencies and the same build script.
+The same release replaces `pin-project-lite` 0.2.17, yanked on
+2026-12-02, with 0.2.19 (karyos#1345).
 
 `loom` is declared as a `cfg(loom)` target dependency of `karyos-sys`, so it is
 absent from every normal and release build and from the graph shipped to
@@ -411,7 +418,7 @@ supported target (x86_64 and aarch64 Linux, aarch64 macOS):
 | `rustix` 1.1.6 | runtime (Linux) | Runs `rustc` probes to select the backend and set cfgs; no build dependencies |
 | `quote` 1.0.47 | build | Runs `rustc --version` to set cfgs |
 | `signal-hook` 0.4.5 | runtime, `karyos-tools` only | Empty `main` unless the `extended-siginfo-raw` feature is on, which would compile `extract.c` with the optional `cc` build dependency; Karyos leaves it off, so `cc` is not requested |
-| `curve25519-dalek` 5.0.0 | runtime, `karyos-archive` and `karyos-driver` (under `ed25519-dalek`) | Reads the target's pointer width and features through `rustc_version` to emit `curve25519_dalek_bits` and `curve25519_dalek_backend` cfgs; compiles nothing |
+| `curve25519-dalek` 5.1.0 | runtime, `karyos-archive` and `karyos-driver` (under `ed25519-dalek`) | Reads the target's pointer width and features through `rustc_version` to emit `curve25519_dalek_bits` and `curve25519_dalek_backend` cfgs; compiles nothing |
 | `rustversion` 1.0.23 | loom | Runs `rustc --version` to generate version constants |
 | `libc` 0.2.190 | runtime, `karyos-io` directly on Linux (`src/linux_sys.rs`, karyos#624); runtime, `karyos-archive` under `sha2`'s `cpufeatures` on aarch64 Linux and macOS (CPU feature detection); runtime, `karyos-tools`, under `signal-hook` and `signal-hook-registry` on every supported target; loom; dev, under `getrandom` on macOS and Linux `gnu`/`musl` (tests only); also behind `rustix`'s libc backend (`rustix_use_libc` or Miri), never in library builds on supported targets | Runs `rustc --version`; queries `freebsd-version` or `emcc` only on FreeBSD or Emscripten targets; compiles nothing |
 | `generator` 0.8.10 | loom | Invokes `cc` to assemble `asm_ppc64le_elf.S` only when the target architecture is `powerpc64`, which Karyos does not support |

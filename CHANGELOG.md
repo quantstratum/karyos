@@ -370,6 +370,10 @@ release may break APIs, wire formats and shared-memory layouts.
   exited, so `scripts/netem-test.sh` failed on every Linux host before
   Docker started (karyos#1347).
 
+### Security
+
+- `curve25519-dalek` is locked at 5.1.0 instead of 5.0.0, for RUSTSEC-2026-0620 (published 2026-11-29): the AVX-512 IFMA backend of 5.0.0 can return a wrong point from a scalar multiplication. That backend is chosen at compile time, on x86_64 with `avx512ifma` and `avx512vl` (for example `-C target-cpu=native` on such a host); the repository sets no such flag, so the default build and the released x86_64 archives did not use it. A `--locked` build with those target features did, and there the Archive's signature verification (`karyos-archive`) and the driver's guard and abort authority (`karyos-driver`) checked Ed25519 signatures with it. `pin-project-lite` 0.2.17, yanked on 2026-12-02, is replaced by 0.2.19; it is outside the published crates' graph. Both lockfiles move exactly these two packages, and `cargo deny check` passes on them (karyos#1345).
+
 ## [0.1.0-alpha.4]: 2026-11-23
 
 ### Added

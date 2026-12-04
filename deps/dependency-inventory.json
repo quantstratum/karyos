@@ -19,7 +19,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "digest v0.11.3",
       "displaydoc v0.2.7",
       "ed25519 v3.0.0",
@@ -74,7 +74,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -165,7 +165,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "digest v0.11.3",
       "displaydoc v0.2.7",
       "ed25519 v3.0.0",
@@ -221,7 +221,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -313,7 +313,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "curve25519-dalek-derive v0.1.1",
       "digest v0.11.3",
       "displaydoc v0.2.7",
@@ -370,7 +370,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -997,7 +997,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": true
@@ -1387,7 +1387,7 @@
         },
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(target_arch = \"x86_64\")",
           "uses_default_features": true
@@ -1699,7 +1699,7 @@
         "digest",
         "zeroize"
       ],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
       "license": "BSD-3-Clause",
       "name": "curve25519-dalek",
       "paths": {
@@ -1709,14 +1709,14 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "5.0.0"
+      "version": "5.1.0"
     },
     {
       "build_script": false,
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(all(not(curve25519_dalek_backend = \"fiat\"), not(curve25519_dalek_backend = \"serial\"), target_arch = \"x86_64\"))",
           "uses_default_features": true
@@ -1744,7 +1744,7 @@
           "features": [
             "block-api"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2028,7 +2028,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(curve25519_dalek_backend = \"fiat\")",
           "uses_default_features": false
@@ -4820,7 +4820,7 @@
         }
       ],
       "features": [],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.17",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.19",
       "license": "Apache-2.0 OR MIT",
       "name": "pin-project-lite",
       "paths": {
@@ -4836,7 +4836,7 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.2.17"
+      "version": "0.2.19"
     },
     {
       "build_script": false,
@@ -5930,7 +5930,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "build",
           "target": null,
           "uses_default_features": true
@@ -6987,7 +6987,7 @@
           "features": [
             "const-generics"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -9510,7 +9510,7 @@
         },
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
