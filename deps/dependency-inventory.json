@@ -19,7 +19,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "digest v0.11.3",
       "displaydoc v0.2.7",
       "ed25519 v3.0.0",
@@ -74,7 +74,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -165,7 +165,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "digest v0.11.3",
       "displaydoc v0.2.7",
       "ed25519 v3.0.0",
@@ -221,7 +221,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -313,7 +313,7 @@
       "crypto-common v0.2.2",
       "ctr v0.10.1",
       "ctutils v0.4.8",
-      "curve25519-dalek v5.0.0",
+      "curve25519-dalek v5.1.0",
       "curve25519-dalek-derive v0.1.1",
       "digest v0.11.3",
       "displaydoc v0.2.7",
@@ -370,7 +370,7 @@
       "opentelemetry-proto v0.33.1",
       "opentelemetry_sdk v0.33.1",
       "percent-encoding v2.3.2",
-      "pin-project-lite v0.2.17",
+      "pin-project-lite v0.2.19",
       "polyval v0.7.3",
       "potential_utf v0.1.6",
       "ppv-lite86 v0.2.21",
@@ -476,7 +476,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -512,7 +512,7 @@
             "aes",
             "zeroize"
           ],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -668,7 +668,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": true
@@ -899,7 +899,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -997,7 +997,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": true
@@ -1387,7 +1387,7 @@
         },
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(target_arch = \"x86_64\")",
           "uses_default_features": true
@@ -1435,7 +1435,7 @@
           "features": [
             "cargo_bench_support"
           ],
-          "from": "workspace:karyos-bench@0.1.0-alpha.4",
+          "from": "workspace:karyos-bench@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -1699,7 +1699,7 @@
         "digest",
         "zeroize"
       ],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
       "license": "BSD-3-Clause",
       "name": "curve25519-dalek",
       "paths": {
@@ -1709,14 +1709,14 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "5.0.0"
+      "version": "5.1.0"
     },
     {
       "build_script": false,
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(all(not(curve25519_dalek_backend = \"fiat\"), not(curve25519_dalek_backend = \"serial\"), target_arch = \"x86_64\"))",
           "uses_default_features": true
@@ -1744,7 +1744,7 @@
           "features": [
             "block-api"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -1877,7 +1877,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-archive@0.1.0-alpha.4",
+          "from": "workspace:karyos-archive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -1886,7 +1886,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2028,7 +2028,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": "cfg(curve25519_dalek_backend = \"fiat\")",
           "uses_default_features": false
@@ -2517,21 +2517,21 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2608,7 +2608,7 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -2634,7 +2634,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -2777,7 +2777,7 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2910,7 +2910,7 @@
             "http1",
             "server"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -2921,7 +2921,7 @@
             "http1",
             "server"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2931,7 +2931,7 @@
             "client",
             "http1"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2941,7 +2941,7 @@
             "client",
             "http1"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -2982,7 +2982,7 @@
           "features": [
             "tokio"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -2991,7 +2991,7 @@
           "features": [
             "tokio"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -3000,7 +3000,7 @@
           "features": [
             "tokio"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -3009,7 +3009,7 @@
           "features": [
             "tokio"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -3358,7 +3358,7 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-sbe@0.1.0-alpha.4",
+          "from": "workspace:karyos-sbe@0.1.0-alpha.5",
           "kind": "build",
           "target": null,
           "uses_default_features": true
@@ -3396,7 +3396,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-sbe@0.1.0-alpha.4",
+          "from": "workspace:karyos-sbe@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": true
@@ -3945,7 +3945,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-io@0.1.0-alpha.4",
+          "from": "workspace:karyos-io@0.1.0-alpha.5",
           "kind": "normal",
           "target": "cfg(target_os = \"linux\")",
           "uses_default_features": false
@@ -4189,7 +4189,7 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-sys@0.1.0-alpha.4",
+          "from": "workspace:karyos-sys@0.1.0-alpha.5",
           "kind": "normal",
           "target": "cfg(loom)",
           "uses_default_features": false
@@ -4496,7 +4496,7 @@
           "features": [
             "metrics"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -4568,7 +4568,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -4595,7 +4595,7 @@
             "http-proto",
             "metrics"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -4630,7 +4630,7 @@
             "gen-tonic-messages",
             "metrics"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -4671,7 +4671,7 @@
           "features": [
             "metrics"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -4820,7 +4820,7 @@
         }
       ],
       "features": [],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.17",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#pin-project-lite@0.2.19",
       "license": "Apache-2.0 OR MIT",
       "name": "pin-project-lite",
       "paths": {
@@ -4836,7 +4836,7 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "0.2.17"
+      "version": "0.2.19"
     },
     {
       "build_script": false,
@@ -4845,7 +4845,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -5032,7 +5032,7 @@
           "features": [
             "proc-macro"
           ],
-          "from": "workspace:karyos-codec-derive@0.1.0-alpha.4",
+          "from": "workspace:karyos-codec-derive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -5186,7 +5186,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-agent@0.1.0-alpha.4",
+          "from": "workspace:karyos-agent@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5195,7 +5195,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-archive@0.1.0-alpha.4",
+          "from": "workspace:karyos-archive@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5204,7 +5204,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5213,7 +5213,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-io@0.1.0-alpha.4",
+          "from": "workspace:karyos-io@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5222,7 +5222,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5231,7 +5231,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-sbe@0.1.0-alpha.4",
+          "from": "workspace:karyos-sbe@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5240,7 +5240,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-sys@0.1.0-alpha.4",
+          "from": "workspace:karyos-sys@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5249,7 +5249,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5278,7 +5278,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -5387,7 +5387,7 @@
           "features": [
             "proc-macro"
           ],
-          "from": "workspace:karyos-codec-derive@0.1.0-alpha.4",
+          "from": "workspace:karyos-codec-derive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -5930,7 +5930,7 @@
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "build",
           "target": null,
           "uses_default_features": true
@@ -5965,7 +5965,7 @@
             "thread",
             "time"
           ],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "dev",
           "target": "cfg(target_os = \"linux\")",
           "uses_default_features": false
@@ -5982,7 +5982,7 @@
             "std",
             "time"
           ],
-          "from": "workspace:karyos-sys@0.1.0-alpha.4",
+          "from": "workspace:karyos-sys@0.1.0-alpha.5",
           "kind": "normal",
           "target": "cfg(target_os = \"linux\")",
           "uses_default_features": false
@@ -5994,7 +5994,7 @@
             "std",
             "time"
           ],
-          "from": "workspace:karyos-io@0.1.0-alpha.4",
+          "from": "workspace:karyos-io@0.1.0-alpha.5",
           "kind": "normal",
           "target": "cfg(target_os = \"linux\")",
           "uses_default_features": false
@@ -6059,7 +6059,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -6068,7 +6068,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6077,7 +6077,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6107,21 +6107,21 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6263,7 +6263,7 @@
           "features": [
             "graviola"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6377,7 +6377,7 @@
             "derive",
             "std"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6387,7 +6387,7 @@
             "derive",
             "std"
           ],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6558,7 +6558,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -6567,7 +6567,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6643,7 +6643,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6652,7 +6652,7 @@
           "features": [
             "zeroize"
           ],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6666,14 +6666,14 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-archive@0.1.0-alpha.4",
+          "from": "workspace:karyos-archive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-cluster@0.1.0-alpha.4",
+          "from": "workspace:karyos-cluster@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6759,14 +6759,14 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-agent@0.1.0-alpha.4",
+          "from": "workspace:karyos-agent@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6987,7 +6987,7 @@
           "features": [
             "const-generics"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7126,7 +7126,7 @@
             "printing",
             "proc-macro"
           ],
-          "from": "workspace:karyos-codec-derive@0.1.0-alpha.4",
+          "from": "workspace:karyos-codec-derive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7322,112 +7322,112 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-agent@0.1.0-alpha.4",
+          "from": "workspace:karyos-agent@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-archive@0.1.0-alpha.4",
+          "from": "workspace:karyos-archive@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-client@0.1.0-alpha.4",
+          "from": "workspace:karyos-client@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-cluster-sim@0.1.0-alpha.4",
+          "from": "workspace:karyos-cluster-sim@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-cluster@0.1.0-alpha.4",
+          "from": "workspace:karyos-cluster@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-io@0.1.0-alpha.4",
+          "from": "workspace:karyos-io@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-sbe@0.1.0-alpha.4",
+          "from": "workspace:karyos-sbe@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-sys@0.1.0-alpha.4",
+          "from": "workspace:karyos-sys@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-trace@0.1.0-alpha.4",
+          "from": "workspace:karyos-trace@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos@0.1.0-alpha.4",
+          "from": "workspace:karyos@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7568,7 +7568,7 @@
             "rt",
             "time"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
@@ -7579,7 +7579,7 @@
             "rt",
             "time"
           ],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7590,7 +7590,7 @@
             "rt",
             "time"
           ],
-          "from": "workspace:karyos-otlp@0.1.0-alpha.4",
+          "from": "workspace:karyos-otlp@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7601,7 +7601,7 @@
             "rt",
             "time"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7661,21 +7661,21 @@
       "edges": [
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "dev",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-control@0.1.0-alpha.4",
+          "from": "workspace:karyos-control@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7706,7 +7706,7 @@
             "serde",
             "std"
           ],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7838,7 +7838,7 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -7957,7 +7957,7 @@
             "fmt",
             "std"
           ],
-          "from": "workspace:karyos-tools@0.1.0-alpha.4",
+          "from": "workspace:karyos-tools@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -8193,7 +8193,7 @@
           "features": [
             "std"
           ],
-          "from": "workspace:karyos-tiering@0.1.0-alpha.4",
+          "from": "workspace:karyos-tiering@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -9510,7 +9510,7 @@
         },
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.0.0",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#curve25519-dalek@5.1.0",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -9559,14 +9559,14 @@
         },
         {
           "features": [],
-          "from": "workspace:karyos-driver@0.1.0-alpha.4",
+          "from": "workspace:karyos-driver@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
         },
         {
           "features": [],
-          "from": "workspace:karyos-protocol@0.1.0-alpha.4",
+          "from": "workspace:karyos-protocol@0.1.0-alpha.5",
           "kind": "normal",
           "target": null,
           "uses_default_features": false

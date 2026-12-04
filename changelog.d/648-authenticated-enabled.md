@@ -1,4 +1,0 @@
-### Added
-
-- The `authenticated` protection class is enabled (owner decision D56, karyos#648): `security=authenticated` parses on one unicast `endpoint` with `channel-key`, `pairwise-key`, `receiver-id`, `channel-id` and `publisher-id`, and an optional guard authority (`authority-key`, `authority-id`, `guard-id`, `guard-control`, `follower-id`). The driver admits it through the existing authenticated admission. Multicast and the multi-receiver forms stay refused. `require-abort-ack=true` now holds on an authenticated channel with a guard authority; elsewhere it is still refused, typed.
-- Breaking: `karyos_protocol::channel::ChannelAuthority` has a new public field, `require_abort_ack: bool` (karyos#648). It carries `require-abort-ack=true` to the driver instead of dropping it at parse. Code that builds a `ChannelAuthority` by hand must set it; `false` keeps the previous behaviour.

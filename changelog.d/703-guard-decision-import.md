@@ -1,3 +1,0 @@
-### Added
-
-- The management agent imports a Cluster's replicated guard closes and reopens into its operations journal by the Cluster's operation id: `Agent::import_guard_decision` records a durable `guard_decision_imported` with the guard, its epoch and log index, the Cluster's reason, the requester (`operator`) and the relaying identity (`relay`) as separate fields; `replicated_guards::decision` builds the decision from an applied guard effect (feature `replicated-guards`). A stale decision (at or below the last imported log index of its guard, or at an older epoch) or one whose epoch contradicts it is refused and recorded as `guard_decision_refused`, also after a restart; the same decision again records nothing. Closes karyos#703.

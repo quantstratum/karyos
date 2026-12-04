@@ -151,7 +151,7 @@ binary registers a flag; nothing depends on `karyos-agent`. Their transitive run
 crates, all admitted under the same decision and ADR-0033, are:
 `signal-hook-registry` 1.4.8 (MIT OR Apache-2.0), `libc` 0.2.190 (MIT OR
 Apache-2.0) and `errno` 0.3.14 (MIT OR Apache-2.0) under `signal-hook`;
-`tracing-core` 0.1.36 (MIT), `pin-project-lite` 0.2.17 (Apache-2.0 OR MIT)
+`tracing-core` 0.1.36 (MIT), `pin-project-lite` 0.2.19 (Apache-2.0 OR MIT)
 and `once_cell` 1.21.4 (MIT OR Apache-2.0) under `tracing`; and
 `sharded-slab` 0.1.7 (MIT), `lazy_static` 1.5.1 (MIT OR Apache-2.0),
 `thread_local` 1.1.10 (MIT OR Apache-2.0) and `cfg-if` 1.0.5 (MIT OR
@@ -193,11 +193,43 @@ lockfile. Of these only `libc` has a build script, already admitted with
 `libc` itself: it emits `cfg` flags from `rustc --version` and the target,
 and compiles no C. None of the crates added with `sha2` has one.
 
+`aes-gcm-siv` is a dependency of `karyos-protocol` for the encrypted
+protection profile (owner decision D53, ADR-0114), with `aes` and `polyval`
+declared beside it only to enable `zeroize` on the instances it uses. Its
+transitive runtime crates, admitted with it by the same record
+(quantstratum-docs `karyos/reviews/dependency-admission-aead-gcm-siv.md`,
+"Families"), are `aead` 0.6.1, `cipher` 0.5.2, `inout` 0.2.6, `cpubits`
+0.1.1, `ctr` 0.10.1 and `universal-hash` 0.6.1 (all MIT OR Apache-2.0).
+`zeroize`, `ctutils`, `cmov`, `cpufeatures`, `crypto-common`,
+`block-buffer`, `hybrid-array` and `typenum` were already in the lockfile
+through `sha2` and `hmac`. None of the crates added with `aes-gcm-siv` has
+a build script.
+
+`aya` is a dependency of `karyos-io` on Linux only, optional behind the
+`xdp` feature, which is off by default. With the feature on, its graph
+adds eight crates besides `hashbrown` 0.17.1 and `foldhash` 0.2.0 (the
+`aya` row above): `aya-obj` 0.6.0, `object` 0.40.0, `crc32fast` 1.5.5,
+`indexmap` 2.14.2, `equivalent` 1.0.3, `assert_matches` 1.5.0, `log`
+0.4.34 and `scopeguard` 1.2.0, each MIT OR Apache-2.0 or Apache-2.0 OR MIT
+(`assert_matches` declares it as `MIT/Apache-2.0`). The record that admits
+`aya` (quantstratum-docs `karyos/reviews/dependency-admission-aya-af-xdp.md`,
+the resolved graph under "Features"; owner decision ACS 71206) names all
+eight in the graph it reviewed, `log` at 0.4.35 there. `bytes`, `memchr`,
+`once_cell`, `thiserror`, `bitflags`, `libc` and `cfg-if`, which `aya` also
+reaches, were already in the lockfile. Of the eight only `crc32fast` has a
+build script: it runs `rustc --version` to set the cfgs of the stabilised
+CRC and carry-less multiplication intrinsics, and compiles nothing. The
+record states that `aya` and `aya-obj` have no build script and does not
+name this one. `dependency-inventory.json` is generated for default
+features, so it holds no package that only this feature reaches, and
+neither its `build_script` flag nor the table under "Build scripts" lists
+`crc32fast`.
+
 `ed25519-dalek` is a dependency of `karyos-archive`, for the archival
 purpose its admission record scopes, and of `karyos-driver` for the guard
 and abort authority that owner decision D51 admits (the wire
 authentication record); the two purposes share no key. Its transitive crates, admitted with it,
-are `curve25519-dalek` 5.0.0 and `subtle` 2.6.1 (BSD-3-Clause), `ed25519`
+are `curve25519-dalek` 5.1.0 and `subtle` 2.6.1 (BSD-3-Clause), `ed25519`
 3.0.0, `signature` 3.0.0 and `zeroize` 1.9.2 (Apache-2.0 OR MIT), and the
 build dependencies `rustc_version` 0.4.1 and `semver` 1.0.28 (MIT OR
 Apache-2.0) of `curve25519-dalek`'s build script, which only emits `cfg`
@@ -206,6 +238,17 @@ flags (word size and backend) and compiles no C. On x86_64 only,
 0.1.1 (MIT OR Apache-2.0), which generates its SIMD backend's target
 feature variants at compile time and is absent from the aarch64 graph. It
 reuses `sha2` for SHA-512 inside its own implementation.
+`curve25519-dalek` was locked at 5.0.0 until 0.1.0-alpha.5, which moves it
+to 5.1.0 for RUSTSEC-2026-0620 (published 2026-11-29): the AVX-512 IFMA
+backend of 5.0.0, chosen at compile time on x86_64 with `avx512ifma` and
+`avx512vl`, can return a wrong point from a scalar multiplication. 5.1.0
+has the same licence, the same dependencies and the same build script.
+Owner decision D78 (2026-12-04, quantstratum-docs
+`owner-decisions/2026-12-04/owner-decisions-2026-12-04.md`) admits 5.1.0
+in place of 5.0.0 for this graph, and the test of the admitted
+cryptographic versions (`crates/karyos-tools/tests/crate_graph.rs`) names
+it. The same release replaces `pin-project-lite` 0.2.17, yanked on
+2026-12-02, with 0.2.19 (karyos#1345).
 
 `loom` is declared as a `cfg(loom)` target dependency of `karyos-sys`, so it is
 absent from every normal and release build and from the graph shipped to
@@ -379,7 +422,7 @@ supported target (x86_64 and aarch64 Linux, aarch64 macOS):
 | `rustix` 1.1.6 | runtime (Linux) | Runs `rustc` probes to select the backend and set cfgs; no build dependencies |
 | `quote` 1.0.47 | build | Runs `rustc --version` to set cfgs |
 | `signal-hook` 0.4.5 | runtime, `karyos-tools` only | Empty `main` unless the `extended-siginfo-raw` feature is on, which would compile `extract.c` with the optional `cc` build dependency; Karyos leaves it off, so `cc` is not requested |
-| `curve25519-dalek` 5.0.0 | runtime, `karyos-archive` and `karyos-driver` (under `ed25519-dalek`) | Reads the target's pointer width and features through `rustc_version` to emit `curve25519_dalek_bits` and `curve25519_dalek_backend` cfgs; compiles nothing |
+| `curve25519-dalek` 5.1.0 | runtime, `karyos-archive` and `karyos-driver` (under `ed25519-dalek`) | Reads the target's pointer width and features through `rustc_version` to emit `curve25519_dalek_bits` and `curve25519_dalek_backend` cfgs; compiles nothing |
 | `rustversion` 1.0.23 | loom | Runs `rustc --version` to generate version constants |
 | `libc` 0.2.190 | runtime, `karyos-io` directly on Linux (`src/linux_sys.rs`, karyos#624); runtime, `karyos-archive` under `sha2`'s `cpufeatures` on aarch64 Linux and macOS (CPU feature detection); runtime, `karyos-tools`, under `signal-hook` and `signal-hook-registry` on every supported target; loom; dev, under `getrandom` on macOS and Linux `gnu`/`musl` (tests only); also behind `rustix`'s libc backend (`rustix_use_libc` or Miri), never in library builds on supported targets | Runs `rustc --version`; queries `freebsd-version` or `emcc` only on FreeBSD or Emscripten targets; compiles nothing |
 | `generator` 0.8.10 | loom | Invokes `cc` to assemble `asm_ppc64le_elf.S` only when the target architecture is `powerpc64`, which Karyos does not support |
