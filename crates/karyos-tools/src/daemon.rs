@@ -453,6 +453,14 @@ impl Daemon {
 
     /// Logs the start with the daemon's settings, once a subscriber is
     /// installed.
+    ///
+    /// The message text, `karyosd started`, is a readiness signal that
+    /// runners parse: the conformance suite's contract
+    /// (`crates/karyos-ffi/conformance/FORMAT.md`, Archive replays,
+    /// "Readiness") and its reference runner
+    /// (`crates/karyos-ffi/tests/conformance.rs`, `STARTED`) wait for this
+    /// line before they connect a client (karyos#1351). It changes only
+    /// together with them.
     pub fn log_started(&self, options: &Options) {
         #[cfg(target_os = "linux")]
         tracing::info!(
