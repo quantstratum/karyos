@@ -205,6 +205,26 @@ transitive runtime crates, admitted with it by the same record
 through `sha2` and `hmac`. None of the crates added with `aes-gcm-siv` has
 a build script.
 
+`aya` is a dependency of `karyos-io` on Linux only, optional behind the
+`xdp` feature, which is off by default. With the feature on, its graph
+adds eight crates besides `hashbrown` 0.17.1 and `foldhash` 0.2.0 (the
+`aya` row above): `aya-obj` 0.6.0, `object` 0.40.0, `crc32fast` 1.5.5,
+`indexmap` 2.14.2, `equivalent` 1.0.3, `assert_matches` 1.5.0, `log`
+0.4.34 and `scopeguard` 1.2.0, each MIT OR Apache-2.0 or Apache-2.0 OR MIT
+(`assert_matches` declares it as `MIT/Apache-2.0`). The record that admits
+`aya` (quantstratum-docs `karyos/reviews/dependency-admission-aya-af-xdp.md`,
+the resolved graph under "Features"; owner decision ACS 71206) names all
+eight in the graph it reviewed, `log` at 0.4.35 there. `bytes`, `memchr`,
+`once_cell`, `thiserror`, `bitflags`, `libc` and `cfg-if`, which `aya` also
+reaches, were already in the lockfile. Of the eight only `crc32fast` has a
+build script: it runs `rustc --version` to set the cfgs of the stabilised
+CRC and carry-less multiplication intrinsics, and compiles nothing. The
+record states that `aya` and `aya-obj` have no build script and does not
+name this one. `dependency-inventory.json` is generated for default
+features, so it holds no package that only this feature reaches, and
+neither its `build_script` flag nor the table under "Build scripts" lists
+`crc32fast`.
+
 `ed25519-dalek` is a dependency of `karyos-archive`, for the archival
 purpose its admission record scopes, and of `karyos-driver` for the guard
 and abort authority that owner decision D51 admits (the wire

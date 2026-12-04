@@ -10,11 +10,20 @@ writers is designed first and checked with model checking, Miri and a
 deterministic simulator. `unsafe` code is confined to the two lowest
 crates, and the default build compiles no C.
 
-## Status: 0.1.0-alpha.2
+## Status: 0.1.0-alpha.5
 
 This is an early alpha for evaluation, not for production. APIs, wire
 formats, shared-memory layouts and the C ABI will change without notice.
-Nothing is published to crates.io.
+
+Eleven crates are published to crates.io at this version, in dependency
+order: `karyos-sys`, `karyos-protocol`, `karyos-trace`, `karyos-codec`,
+`karyos-codec-derive`, `karyos-client`, `karyos-io`, `karyos-archive`,
+`karyos-cluster`, `karyos-cluster-sim` and `karyos`. Depend on them by the
+exact pre-release, for example `karyos = "=0.1.0-alpha.5"`: a Cargo
+pre-release does not match a plain `0.1` requirement. The `libkaryos` and
+`karyosd` archives for aarch64 and x86_64 Linux and aarch64 macOS are
+attached to the GitHub release of `v0.1.0-alpha.5`, each with a detached
+OpenPGP signature that `scripts/verify-release.sh` checks.
 
 What the alpha contains:
 
@@ -29,36 +38,45 @@ What the alpha contains:
   regions, run by the `karyosd` daemon.
 - **UDP transport.** Unicast and multicast channels, reliable and
   unreliable, with lanes, multicast flow control, guards and timed sends
-  on the software route. Redundant paths work only in the test rig.
+  on the software route and, on Linux, on the `etf` route. Multicast
+  redundant paths run on real sockets on Linux. The `authenticated`
+  protection class and the `encrypted` profile (AES-256-GCM-SIV) cover the
+  channels the release notes name. The `io_uring` and AF_XDP backends of
+  `karyos-io` are Linux only and behind its `uring` and `xdp` features,
+  off by default.
 - **Archive and replay.** Recordings, replay and the live merge,
   recording groups with deterministic replay and an output diff, and
-  the Archive in `karyosd` with `karyos-catalog` and `karyos-replay`.
-  No retention or integrity verification yet.
+  the Archive in `karyosd` with `karyos-catalog` and `karyos-replay`,
+  with integrity journals that `karyos-catalog verify` checks, and
+  retention.
+- **Cluster.** The Cluster node (`karyos_cluster::node::ClusterNode`) on
+  a custom Raft core, with its durable log, deduplication and snapshots,
+  and `karyos-cluster-sim`, the deterministic simulation of that node
+  under faults.
 - **Management.** The local management agent (`karyos-agent`), its
   Prometheus exporter and the operator tools.
-- **C ABI.** `libkaryos` at ABI 0.1.1 with a conformance suite. The
+- **C ABI.** `libkaryos` at ABI 0.1.9 with a conformance suite. The
   language bindings are not part of this release.
-- **Building blocks** for later releases: Cluster foundations (durable
-  log, deduplication, snapshots) without a consensus core, a
-  deterministic simulator and a benchmark harness.
+- **Building blocks:** a deterministic simulator and a benchmark harness.
 
-Supported API: the `karyos` facade, `karyos-client` and `karyos-archive`,
-and the C ABI under its own `0.y.z` rule. Every other crate is internal
-and unstable in alpha, with no compatibility promise.
+Supported API: the `karyos` facade, `karyos-client`, `karyos-archive` and
+the analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
+rule; `karyos-cluster-sim` is the public simulation surface of the Cluster.
+Every other crate is internal and unstable in alpha, with no compatibility
+promise.
 
-Not in this alpha: authenticated or encrypted traffic, `io_uring` and
-AF_XDP backends, the ETF route of timed sends, and a replicated Cluster.
-
-The release notes list what works, what does not, and the evidence behind
-each claim: [RELEASE-NOTES-0.1.0-alpha.2.md](RELEASE-NOTES-0.1.0-alpha.2.md).
+The release notes list what is new since 0.1.0-alpha.4, the compatibility
+with it, the known limits and the evidence behind each claim:
+[RELEASE-NOTES-0.1.0-alpha.5.md](RELEASE-NOTES-0.1.0-alpha.5.md). The
+limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Platforms
 
 | Platform | What runs | Evidence for this alpha |
 | --- | --- | --- |
-| Linux, aarch64 | All alpha features, including cross-process IPC, the UDP transport, the Archive in `karyosd` and the conformance suite's Linux scenarios | Docker (`rust:1.99`) on kernel 6.8.0-117-generic aarch64: the workspace tests, the netem tests and the conformance suite with the test kit pass (release notes, Evidence) |
-| Linux, x86_64 | All alpha features | Not run for this alpha |
-| macOS, arm64 | Embedded driver, the UDP transport and `libkaryos`; cross-process IPC and the Archive daemon are Linux only | Apple M5 Max: `make pre-push`, Loom models, and Miri on `karyos-sys` and `karyos-ffi` pass (release notes, Evidence) |
+| Linux, aarch64 | All alpha features, including cross-process IPC, the UDP transport, the Archive in `karyosd` and the conformance suite's Linux scenarios | Not run by this alpha's release gates; the conformance run on the released aarch64 Linux `libkaryos` archive is recorded after the tag (release notes, Evidence) |
+| Linux, x86_64 | All alpha features | Docker (`rust:1.99`) on kernel 7.0.0-44-generic x86_64: the workspace tests with every feature, Clippy, the netem tests, the conformance suite and the wire compatibility matrix against 0.1.0-alpha.4 pass (release notes, Evidence) |
+| macOS, arm64 | Embedded driver, the UDP transport and `libkaryos`; cross-process IPC and the Archive daemon are Linux only | macOS 27.2 on Apple silicon: `make pre-push`, the Loom models, Miri on `karyos-sys` and `karyos-ffi`, the simulator sweep and the `libkaryos` checks pass (release notes, Evidence) |
 
 Docker and virtual machines give functional evidence only. No latency or
 throughput figure is claimed for this alpha.
