@@ -158,6 +158,39 @@ fn a_restarted_driver_keeps_the_disabled_flag_the_breaches_and_the_pending_sende
     assert_eq!(report.pending_dropped, 6);
 }
 
+/// karyos#1346 (#1348 review): a host that cannot state its boot (0,
+/// which is also every run under Miri) compares no stored breach, not
+/// even one an earlier run stored under 0: its `t1` is placed at the
+/// start time, the fail-closed reading, and never read as a time of this
+/// boot's clock.
+#[test]
+fn an_unknown_boot_compares_no_breach_not_even_one_stored_under_it() {
+    HOST.store(1_000, std::sync::atomic::Ordering::Relaxed);
+    let mem = Mem::default();
+    ManagedFiles::new(mem.clone())
+        .store(
+            "g",
+            &Durable {
+                breaches: vec![(0, 10)],
+                ..Durable::default()
+            },
+        )
+        .unwrap();
+    let mut driver = new_driver();
+    driver.boot = 0;
+    driver.set_managed_store(Box::new(ManagedFiles::new(mem.clone())));
+    let guard = driver.add_managed_guard("g").unwrap();
+    let report = driver.managed_loss_report(guard).unwrap();
+    assert!(!report.disabled);
+    assert_eq!(
+        report.retained,
+        [1_000],
+        "an unknown boot's t1 is placed at now"
+    );
+    let stored = ManagedFiles::new(mem).load("g").unwrap().unwrap();
+    assert_eq!(stored.breaches, [(0, 1_000)]);
+}
+
 /// karyos#683 (design §4): a state it cannot read disables every managed
 /// guard, as does a store that fails; neither is taken as empty.
 #[test]
@@ -655,4 +688,73 @@ fn restoring_a_disabled_route_counts_one_disable() {
             ..crate::managed::RouteDisables::default()
         }
     );
+}
+
+/// karyos#1346: a boot id's text is its 32 hexadecimal digits as a
+/// number, in the form Linux's file has (the UUID's hyphens and a
+/// trailing newline) and bare, as a stored breach states it.
+#[test]
+fn a_boot_ids_text_is_its_32_hex_digits_as_a_number() {
+    let number = 0x6b1d_3f2e_8c4a_4f0b_9d7e_1a2b_3c4d_5e6f_u128;
+    assert_eq!(
+        parse_boot_id("6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6f\n"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("6b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("6B1D3F2E-8C4A-4F0B-9D7E-1A2B3C4D5E6F"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("ffffffff-ffff-ffff-ffff-ffffffffffff\n"),
+        Some(u128::MAX)
+    );
+    // A hyphen is skipped wherever it is, not only where a UUID has one.
+    assert_eq!(
+        parse_boot_id("6-b-1-d3f2e8c4a4f0b9d7e1a2b3c4d5e6f----"),
+        Some(number)
+    );
+}
+
+/// karyos#1346: text that is not a boot id states none, so the host's
+/// boot is unknown (0) and never compares with a stored one.
+#[test]
+fn text_that_is_not_a_boot_id_states_none() {
+    for text in [
+        "",
+        "\n",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6f0",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6g",
+        "6b1d3f2e 8c4a 4f0b 9d7e 1a2b3c4d5e6f",
+        // A sign is not a digit, though `from_str_radix` would take it.
+        "+b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f",
+        "+6b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f",
+    ] {
+        assert_eq!(parse_boot_id(text), None, "{text:?}");
+    }
+}
+
+/// karyos#1346: the host's boot id is its file's number where the file
+/// can be read, which on Linux it can, and 0 (unknown) where it cannot.
+/// Under Miri it is 0 without a read: isolation would end the process at
+/// the `open`, so reaching the assertion there is the check.
+#[test]
+fn the_hosts_boot_id_is_its_files_number_and_unknown_without_one() {
+    let boot = boot_id();
+    if cfg!(miri) {
+        assert_eq!(boot, 0);
+        return;
+    }
+    let stated = std::fs::read_to_string(BOOT_ID_PATH)
+        .ok()
+        .and_then(|text| parse_boot_id(&text));
+    assert_eq!(boot, stated.unwrap_or(0));
+    if cfg!(target_os = "linux") {
+        assert!(stated.is_some(), "Linux states a boot id");
+        assert_ne!(boot, 0);
+    }
 }

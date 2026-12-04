@@ -23,7 +23,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 base="${KARYOS_LINUX_IMAGE:-rust:1.99}"
 image="karyos-netem:$(printf '%s' "$base" | tr -c 'A-Za-z0-9_.-' '-')"
-tree="$(basename "$root" | tr -c 'A-Za-z0-9_.-\n' '-')"
+tree="$(basename "$root" | tr -c 'A-Za-z0-9_.\n-' '-')"
 sum="$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
 # Labels the target volume and prunes stale ones, as linux-test.sh does
 # (KARYOS_LINUX_KEEP_VOLUMES=1 skips the pruning).

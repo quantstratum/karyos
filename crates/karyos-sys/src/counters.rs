@@ -589,7 +589,6 @@ mod owned {
     };
     use crate::atomic_view::HeapWords;
     use crate::error::SysError;
-    use crate::sync::AtomicU64;
     #[cfg(target_os = "linux")]
     use crate::sync::Ordering;
 
@@ -617,33 +616,6 @@ mod owned {
     }
 
     impl Region {
-        /// The values and the metadata, `capacity` strides each.
-        fn sections(&self) -> (&[AtomicU64], &[AtomicU64]) {
-            match &self.store {
-                Store::Heap { values, metadata } => {
-                    (values.words().as_slice(), metadata.words().as_slice())
-                }
-                #[cfg(target_os = "linux")]
-                Store::Mapped(region) => {
-                    let words = region.structure().as_slice();
-                    let section = self.capacity.saturating_mul(STRIDE_WORDS);
-                    let values = words
-                        .get(STRIDE_WORDS..)
-                        .and_then(|rest| rest.get(..section))
-                        .unwrap_or(&[]);
-                    let metadata = words
-                        .get(STRIDE_WORDS.saturating_add(section)..)
-                        .and_then(|rest| rest.get(..section))
-                        .unwrap_or(&[]);
-                    (values, metadata)
-                }
-                // Only readers hold a read-only store; they read through
-                // `read_only_cell`.
-                #[cfg(target_os = "linux")]
-                Store::ReadOnly(_) => (&[], &[]),
-            }
-        }
-
         /// Reads cell `index` of a read-only store with loads only.
         #[cfg(target_os = "linux")]
         fn read_only_cell(
@@ -665,11 +637,37 @@ mod owned {
             super::read_cell(|word| meta.load(word), || values.load(start).unwrap_or(0))
         }
 
+        /// Cell `index` of a store that can be written: its metadata
+        /// words and its value word; `None` past the capacity.
         fn cell(&self, index: usize) -> Option<CellWords<'_>> {
-            let (values, metadata) = self.sections();
             let start = index.checked_mul(STRIDE_WORDS)?;
-            let meta = metadata.get(start..start.checked_add(META_WORDS)?)?;
-            CellWords::new(meta, values.get(start)?)
+            match &self.store {
+                // The cell's own words, never a view of the whole region:
+                // every counter read and write passes here, and under Miri
+                // a reference to the whole region is retagged word by word
+                // each time it is formed (karyos#1346).
+                Store::Heap { values, metadata } => CellWords::new(
+                    metadata.range(start, META_WORDS)?,
+                    values.range(start, 1)?.first()?,
+                ),
+                // The values and then the metadata, `capacity` strides
+                // each, after the configuration stride.
+                #[cfg(target_os = "linux")]
+                Store::Mapped(region) => {
+                    let words = region.structure().as_slice();
+                    let section = self.capacity.saturating_mul(STRIDE_WORDS);
+                    let values = words.get(STRIDE_WORDS..)?.get(..section)?;
+                    let metadata = words
+                        .get(STRIDE_WORDS.saturating_add(section)..)?
+                        .get(..section)?;
+                    let meta = metadata.get(start..start.checked_add(META_WORDS)?)?;
+                    CellWords::new(meta, values.get(start)?)
+                }
+                // Only readers hold a read-only store; they read through
+                // `read_only_cell`.
+                #[cfg(target_os = "linux")]
+                Store::ReadOnly(_) => None,
+            }
         }
     }
 
@@ -1399,6 +1397,45 @@ mod tests {
             drop(cells);
         }
         assert_eq!(seen.len(), 200);
+    }
+
+    /// karyos#1346: a heap region of the embedded driver's default size
+    /// (1024 counters and 256 trace point copies) takes a driver's fixed
+    /// counters one after another, each in the first free cell, and reads
+    /// each back from its own cell; nothing is read past the capacity. The
+    /// region is read cell by cell: through a view of the whole region
+    /// these allocations alone took minutes under Miri, which
+    /// kept every test that builds a driver out of `make miri`'s budget.
+    #[test]
+    fn a_region_of_the_drivers_size_takes_its_fixed_counters() {
+        const CELLS: usize = 1024 + 256;
+        const FIXED: usize = 82;
+        let (mut manager, reader) = counters(CELLS).unwrap();
+        let held: Vec<Counter> = (0..FIXED)
+            .map(|n| manager.allocate(7, &format!("fixed {n}")).unwrap())
+            .collect();
+        for (n, counter) in held.iter().enumerate() {
+            assert_eq!(counter.index(), n, "the first free cell");
+            counter.set(u64::try_from(n).unwrap() + 1);
+        }
+        for (n, counter) in held.iter().enumerate() {
+            let CellRead::Allocated {
+                metadata, value, ..
+            } = reader.read(n)
+            else {
+                panic!("expected an allocated cell at {n}");
+            };
+            assert_eq!(metadata.label(), format!("fixed {n}").as_bytes());
+            assert_eq!(metadata.registration_id, counter.registration_id());
+            assert_eq!(value, u64::try_from(n).unwrap() + 1);
+            assert_eq!(reader.load_value(n), Some(value));
+        }
+        // The last cell is a cell; the one after it is not.
+        assert_eq!(reader.read(CELLS - 1), CellRead::Free);
+        assert_eq!(reader.load_value(CELLS - 1), Some(0));
+        assert_eq!(reader.read(CELLS), CellRead::Free);
+        assert_eq!(reader.load_value(CELLS), None);
+        assert_eq!(reader.load_value(usize::MAX), None);
     }
 
     #[test]

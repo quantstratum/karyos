@@ -151,7 +151,7 @@ rule a third party can repeat without asking which tests went where:
    Each library shard runs
    `cargo +nightly-2026-10-11 miri test -p karyos-ffi --lib --locked -- --exact <its names>`.
 3. One more shard runs the integration tests:
-   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test conformance --test connect --test driver --test outcomes`.
+   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes`.
    `connect` and `outcomes` are Linux only and run nothing on macOS, as
    the cross-process client is outside Miri (above).
 4. Each shard may use a target directory of its own, so the shards do
