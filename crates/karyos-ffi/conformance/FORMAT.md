@@ -432,6 +432,21 @@ declares the feature absent.
   goes to a file the runner prints when the provisioning or a scenario
   fails; after the scenarios the runner sends it SIGTERM, waits at most
   10 s, then sends SIGKILL.
+- **Readiness.** karyosd binds its admission socket first and serves
+  it last, once its streams and its Archive exist, and the Archive makes
+  its files durable before that: the start lasts as long as the host's
+  disk takes to sync them, tens of seconds beside a heavy writer
+  (karyos#1351). A `karyos_client_connect` made in between finds the
+  socket and answers `KARYOS_E_TIMEOUT` once its own timeout has passed.
+  The runner therefore waits for karyosd's start before it connects: the
+  line `karyosd started` in karyosd's output, which karyosd logs at its
+  default level. It stops waiting at once when karyosd has exited. The
+  bound on this wait, and on each later wait of the seeding, is not an
+  expected duration: it only ends a run whose karyosd is running and
+  stuck (the core's runner: 120 s). A runner that gives up says which
+  step it waited for, whether karyosd was running, whether its socket
+  existed and whether it had logged its start, and prints karyosd's
+  output.
 - **Seeding.** The runner connects a client with
   `karyos_client_connect` to that directory, binds it to
   `$archive_client`, and opens an Archive connection through it (client
