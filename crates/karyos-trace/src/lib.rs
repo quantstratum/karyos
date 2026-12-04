@@ -44,6 +44,20 @@
 //!   struct literal that names every field, never from `Default` with
 //!   fields assigned afterwards: a field added in a later alpha then fails
 //!   to compile instead of reaching a report as a fabricated zero.
+//! - the registration types those signatures carry, re-exported from
+//!   `karyos-protocol` so a crate that depends only on `karyos-trace` can
+//!   register every journal exactly (decided for karyos#1349 on the
+//!   precedent of karyos#1305: they are part of the supported surface):
+//!   [`NetSide`], the side of a network journal in
+//!   [`TraceReport::add_network_source`] and [`TraceReport::add_network`],
+//!   built by naming its variant ([`NetSide::Sender`] or
+//!   [`NetSide::Receiver`]); [`Lane`], the lane of
+//!   [`TraceReport::add_subscriber`],
+//!   [`TraceReport::add_subscriber_source`] and
+//!   [`TraceReport::out_of_scope`], built with [`Lane::ZERO`] or
+//!   [`Lane::try_new`]; and [`LayoutError`], the refusal of
+//!   [`Lane::try_new`], which is always [`LayoutError::InvalidLane`]
+//!   there.
 //!
 //! Everything else is internal and unstable in alpha, with no
 //! compatibility promise: the writers, collectors and journals
@@ -81,7 +95,10 @@ pub use journal::{
     ApplicationContext, ApplicationPoint, Collected, ObserverId, TraceCollector, TraceWriter,
     trace_journal, trace_writer,
 };
+pub use karyos_protocol::LayoutError;
+pub use karyos_protocol::frame::Lane;
 pub use karyos_protocol::journal::{DropRange, JournalError, Stamp};
+pub use karyos_protocol::trace_hook::NetSide;
 pub use network_agent::{NetworkCounter, NetworkCounts, NetworkTraceAgent};
 pub use record::{
     MAX_LANE, MAX_METADATA, Metadata, NetworkPath, OBSERVATION_WORDS, ObservedTime, PacketId,
