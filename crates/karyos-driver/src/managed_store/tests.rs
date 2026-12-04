@@ -656,3 +656,64 @@ fn restoring_a_disabled_route_counts_one_disable() {
         }
     );
 }
+
+/// karyos#1346: a boot id's text is its 32 hexadecimal digits as a
+/// number, in the form Linux's file has (the UUID's hyphens and a
+/// trailing newline) and bare, as a stored breach states it.
+#[test]
+fn a_boot_ids_text_is_its_32_hex_digits_as_a_number() {
+    let number = 0x6b1d_3f2e_8c4a_4f0b_9d7e_1a2b_3c4d_5e6f_u128;
+    assert_eq!(
+        parse_boot_id("6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6f\n"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("6b1d3f2e8c4a4f0b9d7e1a2b3c4d5e6f"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("6B1D3F2E-8C4A-4F0B-9D7E-1A2B3C4D5E6F"),
+        Some(number)
+    );
+    assert_eq!(
+        parse_boot_id("ffffffff-ffff-ffff-ffff-ffffffffffff\n"),
+        Some(u128::MAX)
+    );
+}
+
+/// karyos#1346: text that is not a boot id states none, so the host's
+/// boot is unknown (0) and never compares with a stored one.
+#[test]
+fn text_that_is_not_a_boot_id_states_none() {
+    for text in [
+        "",
+        "\n",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6f0",
+        "6b1d3f2e-8c4a-4f0b-9d7e-1a2b3c4d5e6g",
+        "6b1d3f2e 8c4a 4f0b 9d7e 1a2b3c4d5e6f",
+    ] {
+        assert_eq!(parse_boot_id(text), None, "{text:?}");
+    }
+}
+
+/// karyos#1346: the host's boot id is its file's number where the file
+/// can be read, which on Linux it can, and 0 (unknown) where it cannot.
+/// Under Miri it is 0 without a read: isolation would end the process at
+/// the `open`, so reaching the assertion there is the check.
+#[test]
+fn the_hosts_boot_id_is_its_files_number_and_unknown_without_one() {
+    let boot = boot_id();
+    if cfg!(miri) {
+        assert_eq!(boot, 0);
+        return;
+    }
+    let stated = std::fs::read_to_string(BOOT_ID_PATH)
+        .ok()
+        .and_then(|text| parse_boot_id(&text));
+    assert_eq!(boot, stated.unwrap_or(0));
+    if cfg!(target_os = "linux") {
+        assert!(stated.is_some(), "Linux states a boot id");
+        assert_ne!(boot, 0);
+    }
+}
