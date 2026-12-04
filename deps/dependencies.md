@@ -243,7 +243,11 @@ to 5.1.0 for RUSTSEC-2026-0620 (published 2026-11-29): the AVX-512 IFMA
 backend of 5.0.0, chosen at compile time on x86_64 with `avx512ifma` and
 `avx512vl`, can return a wrong point from a scalar multiplication. 5.1.0
 has the same licence, the same dependencies and the same build script.
-The same release replaces `pin-project-lite` 0.2.17, yanked on
+Owner decision D78 (2026-12-04, quantstratum-docs
+`owner-decisions/2026-12-04/owner-decisions-2026-12-04.md`) admits 5.1.0
+in place of 5.0.0 for this graph, and the test of the admitted
+cryptographic versions (`crates/karyos-tools/tests/crate_graph.rs`) names
+it. The same release replaces `pin-project-lite` 0.2.17, yanked on
 2026-12-02, with 0.2.19 (karyos#1345).
 
 `loom` is declared as a `cfg(loom)` target dependency of `karyos-sys`, so it is

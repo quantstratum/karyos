@@ -367,11 +367,14 @@ fn the_encrypted_class_graph_has_no_c_build_and_only_admitted_crypto() {
 /// The signature crates admitted for the driver's signed authority
 /// (owner decision D51, owner-decisions/2026-11-23: `ed25519-dalek` 3.0.0
 /// with its graph; first reviewed in
-/// reviews/dependency-admission-ed25519-archival.md).
+/// reviews/dependency-admission-ed25519-archival.md). `curve25519-dalek`
+/// is admitted at 5.1.0 in place of the 5.0.0 of that review, by owner
+/// decision D78 (owner-decisions/2026-12-04): 5.0.0 has RUSTSEC-2026-0620
+/// (its AVX-512 IFMA backend can return a wrong point), which 5.1.0 fixes.
 const ADMITTED_SIGNATURES: [(&str, &str); 5] = [
     ("ed25519-dalek", "3.0.0"),
     ("ed25519", "3.0.0"),
     ("signature", "3.0.0"),
-    ("curve25519-dalek", "5.0.0"),
+    ("curve25519-dalek", "5.1.0"),
     ("curve25519-dalek-derive", "0.1.1"),
 ];
