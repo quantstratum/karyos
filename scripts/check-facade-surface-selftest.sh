@@ -296,6 +296,24 @@ refused "$(printf '%s\n' \
     'impl Leak {' \
     '    pub type Out = karyos_client::CycleError;' \
     '}')" "$unread"
+# The generic parameters of an impl are read at any depth of nesting. A
+# list whose brackets do not pair (a shift in a const expression closes
+# it early, or never) is refused: the type the impl is for is not known.
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<Option<Vec<u8>>>> Leak<T> {' \
+    '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<[u8; 8 >> 2]>> Leak<T> {' \
+    '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<[u8; 1 << 2]>> Leak<T> {' \
+    '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
 refused "$(printf '%s\n' \
     'pub struct Leak;' \
     'impl Leak {' \

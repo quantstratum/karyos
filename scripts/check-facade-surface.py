@@ -507,6 +507,35 @@ def closing(text, start):
     return len(text) - 1
 
 
+PAIRS = {">": "<", ")": "(", "]": "[", "}": "{"}
+
+
+def impl_target(place, header):
+    """What the header of an impl says after `impl` and its generic
+    parameters.
+
+    The parameters are read to the bracket that closes them, at any depth
+    of nesting: a bound nested three deep once hid the impl and its
+    methods (PR #1360 review). A list whose brackets do not pair, as with
+    a shift or a comparison in a const expression, is refused: where it
+    ends is not known, so neither is the type the impl is for."""
+    rest = re.sub(r"^\s*(?:unsafe )?impl\b\s*", "", header)
+    if not rest.startswith("<"):
+        return rest
+    opened = []
+    for index, char in enumerate(rest):
+        if char in "<([{":
+            opened.append(char)
+        elif char in PAIRS and not (char == ">" and rest[index - 1] == "-"):
+            if opened.pop() != PAIRS[char]:
+                # A bracket that closes another kind: not a list this reads.
+                unread(place, header)
+            if not opened:
+                return rest[index + 1 :].lstrip()
+    # The list never closes.
+    unread(place, header)
+
+
 def tuple_fields(header, name):
     """The header of a struct without the field list of a tuple struct,
     and the types of that list's `pub` fields. A field that is not public
@@ -615,7 +644,8 @@ def api(crate, module, original):
             if not re.match(r"\s*(?:unsafe )?impl\b", line):
                 continue
             header = signature(lines, index)
-            target = re.sub(r"^\s*(?:unsafe )?impl(?:<[^<>]*(?:<[^<>]*>[^<>]*)*>)?\s*", "", header)
+            where = f"{crate.name}/src/{relative}:{index + 1}"
+            target = impl_target(where, header)
             trait = None
             if " for " in target.split(" where ")[0]:
                 trait, target = target.split(" for ", 1)
@@ -627,7 +657,6 @@ def api(crate, module, original):
                 continue
             body, indent, first = block(lines, index)
             declared = generics(header) | {original}
-            where = f"{crate.name}/src/{relative}:{index + 1}"
             if trait is not None:
                 out.append((where, names_in(trait, declared)))
             else:
