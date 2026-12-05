@@ -1164,6 +1164,159 @@ fn the_in_flight_window_holds_across_lost_acknowledgements() {
     assert_eq!(node.in_flight(2), Some((4, 400)));
 }
 
+/// What `recorded` holds for node 2, stepped on `follower` as from node 1
+/// with the entries' terms from the leader's `log`. What the follower is
+/// asked to write goes into `held`, as a driver writes it; its answers are
+/// returned.
+fn follow(
+    follower: &mut Core,
+    held: &mut TestLog,
+    recorded: &Recorded,
+    log: &TestLog,
+) -> Vec<Message> {
+    let mut answers = Vec::new();
+    for effect in &recorded.trace {
+        let (Effect::Send(2, message) | Effect::SendAfter(2, message)) = *effect else {
+            continue;
+        };
+        let terms: Vec<u64> = match message {
+            Message::Append {
+                prev_index,
+                entries,
+                ..
+            } => log
+                .terms
+                .iter()
+                .skip(usize::try_from(prev_index).unwrap_or(usize::MAX))
+                .take(usize::try_from(entries).unwrap_or(usize::MAX))
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut asked = Recorded::default();
+        assert_eq!(follower.step(1, message, &terms, held, &mut asked), Ok(()));
+        for effect in asked.trace {
+            match effect {
+                Effect::Write(index, skip) => {
+                    let keep = usize::try_from(index - 1).unwrap_or(usize::MAX);
+                    held.terms.truncate(keep);
+                    held.ids.truncate(keep);
+                    let skip = usize::try_from(skip).unwrap_or(usize::MAX);
+                    for &term in terms.iter().skip(skip) {
+                        held.push(term, 5);
+                    }
+                }
+                Effect::Send(1, answer) | Effect::SendAfter(1, answer) => answers.push(answer),
+                _ => {}
+            }
+        }
+    }
+    answers
+}
+
+/// Node 2's `answers`, stepped on the leader `node`: what it asked for.
+fn answered(node: &mut Core, answers: &[Message], log: &TestLog) -> Recorded {
+    let mut recorded = Recorded::default();
+    for &answer in answers {
+        assert_eq!(node.step(2, answer, &[], log, &mut recorded), Ok(()));
+    }
+    recorded
+}
+
+/// Ticks the leader `node` until it sends node 2 an append or a
+/// heartbeat: what that tick asked for, and how many ticks it took. More
+/// than `core`'s heartbeat interval (3 ticks) fails.
+fn next_beat(node: &mut Core, log: &TestLog) -> (Recorded, u32) {
+    for ticks in 1..=3 {
+        let mut recorded = Recorded::default();
+        node.tick(log, &mut recorded);
+        if !appends_to(&recorded, 2).is_empty() {
+            return (recorded, ticks);
+        }
+    }
+    unreachable!("no heartbeat within the heartbeat interval");
+}
+
+/// karyos#1359: a live leader does not wait for ever on a lost append, nor
+/// on a lost acknowledgement. Its next heartbeat names the last entry it
+/// sent: a follower that does not hold it rejects, and the leader sends
+/// the entry again; a follower that holds it acknowledges it, and that
+/// answer commits it. Each loss costs one heartbeat interval, so the entry
+/// commits within two of them, with the third node silent throughout.
+#[test]
+fn a_lost_append_and_then_its_lost_acknowledgement_cost_a_heartbeat_each() {
+    let mut log = TestLog::default();
+    let mut node = leader(1, &log);
+    // Its no-op, which `Effect::Append(1, 2)` asked for.
+    log.push(2, 5);
+    let mut follower = core(2, 1);
+    let mut held = TestLog::default();
+
+    // The first commit, over a clean link: the no-op.
+    let mut recorded = Recorded::default();
+    node.persisted(1, &log, &mut recorded);
+    node.replicate(&log, &mut recorded);
+    assert_eq!(appends_to(&recorded, 2), vec![(0, 1)]);
+    let answers = follow(&mut follower, &mut held, &recorded, &log);
+    let _ = answered(&mut node, &answers, &log);
+    assert_eq!(node.commit(), 1);
+
+    // An entry whose append is lost on its way to the follower.
+    assert_eq!(node.propose(size_of(5), &log), Ok((2, 2)));
+    log.push(2, 5);
+    let mut lost = Recorded::default();
+    node.persisted(2, &log, &mut lost);
+    node.replicate(&log, &mut lost);
+    assert_eq!(appends_to(&lost, 2), vec![(1, 1)]);
+    assert_eq!(node.commit(), 1);
+
+    // The next heartbeat names index 2, which the follower does not hold.
+    // It rejects; the leader sends the entry again; the follower writes
+    // it, and its acknowledgement is lost.
+    let (beat, first) = next_beat(&mut node, &log);
+    assert_eq!(appends_to(&beat, 2), vec![(2, 0)]);
+    let rejected = follow(&mut follower, &mut held, &beat, &log);
+    assert!(
+        matches!(
+            rejected.as_slice(),
+            [Message::AppendReply {
+                outcome: AppendOutcome::Rejected { .. },
+                ..
+            }]
+        ),
+        "{rejected:?}"
+    );
+    let again = answered(&mut node, &rejected, &log);
+    assert_eq!(appends_to(&again, 2), vec![(1, 1)]);
+    let lost = follow(&mut follower, &mut held, &again, &log);
+    assert!(
+        matches!(
+            lost.as_slice(),
+            [Message::AppendReply {
+                outcome: AppendOutcome::Accepted { index: 2 },
+                ..
+            }]
+        ),
+        "{lost:?}"
+    );
+    assert_eq!(held.terms, log.terms);
+    assert_eq!(node.commit(), 1);
+
+    // The heartbeat after it is acknowledged, and the answer commits the
+    // entry.
+    let (beat, second) = next_beat(&mut node, &log);
+    assert_eq!(appends_to(&beat, 2), vec![(2, 0)]);
+    let accepted = follow(&mut follower, &mut held, &beat, &log);
+    let committed = answered(&mut node, &accepted, &log);
+    assert_eq!(node.commit(), 2);
+    assert!(
+        committed.trace.contains(&Effect::Commit(2)),
+        "{committed:?}"
+    );
+    assert_eq!(node.role(), Role::Leader);
+    assert!(first + second <= 6, "{first} and {second} ticks");
+}
+
 #[test]
 fn a_rejection_releases_what_is_past_the_retry_point() {
     let log = hundreds(8);

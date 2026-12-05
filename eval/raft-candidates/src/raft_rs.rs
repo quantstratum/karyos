@@ -858,6 +858,28 @@ impl<const PRE_VOTE: bool, const BATCH: u64> crate::process::Wire for RaftCore<P
     fn acknowledged(message: &eraftpb::Message) -> Option<(u64, u64)> {
         append_ack(message)
     }
+
+    /// raft-rs's heartbeat is its own message and names no index; its
+    /// answer proves no matching prefix, so it is no acknowledgement.
+    fn kind(message: &eraftpb::Message) -> crate::process::Kind {
+        use crate::process::Kind;
+        let entries = u64::try_from(message.entries.len()).unwrap_or(u64::MAX);
+        match message.get_msg_type() {
+            eraftpb::MessageType::MsgAppend => Kind::Append {
+                entries,
+                last: message.index.saturating_add(entries),
+            },
+            eraftpb::MessageType::MsgHeartbeat => Kind::Append {
+                entries: 0,
+                last: 0,
+            },
+            eraftpb::MessageType::MsgAppendResponse if message.reject => Kind::Rejected,
+            eraftpb::MessageType::MsgAppendResponse => Kind::Accepted {
+                index: message.index,
+            },
+            _ => Kind::Other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -918,6 +940,60 @@ mod tests {
         beat.term = 4;
         assert_eq!(append_ack(&beat), None);
         assert_eq!(append_entries(&beat), None);
+    }
+
+    /// A run's diagnosis reads each message's kind from the message
+    /// (karyos#1359): an append's last index is its previous index plus
+    /// its entries, a heartbeat is an empty append that names no index,
+    /// its answer acknowledges nothing, and a vote is neither.
+    #[test]
+    fn every_message_has_its_kind() {
+        use crate::process::{Kind, Wire as _};
+        let of = |kind: eraftpb::MessageType| {
+            let mut message = eraftpb::Message::default();
+            message.set_msg_type(kind);
+            message.index = 4;
+            message
+        };
+        let mut append = of(eraftpb::MessageType::MsgAppend);
+        for index in [5_u64, 6] {
+            append.entries.push(eraftpb::Entry {
+                index,
+                ..eraftpb::Entry::default()
+            });
+        }
+        assert_eq!(
+            RaftRs::kind(&append),
+            Kind::Append {
+                entries: 2,
+                last: 6,
+            }
+        );
+        assert_eq!(
+            RaftRs::kind(&of(eraftpb::MessageType::MsgAppend)),
+            Kind::Append {
+                entries: 0,
+                last: 4,
+            }
+        );
+        assert_eq!(
+            RaftRs::kind(&of(eraftpb::MessageType::MsgHeartbeat)),
+            Kind::Append {
+                entries: 0,
+                last: 0,
+            }
+        );
+        let mut reply = of(eraftpb::MessageType::MsgAppendResponse);
+        assert_eq!(RaftRs::kind(&reply), Kind::Accepted { index: 4 });
+        reply.reject = true;
+        assert_eq!(RaftRs::kind(&reply), Kind::Rejected);
+        for other in [
+            eraftpb::MessageType::MsgHeartbeatResponse,
+            eraftpb::MessageType::MsgRequestVote,
+            eraftpb::MessageType::MsgRequestPreVoteResponse,
+        ] {
+            assert_eq!(RaftRs::kind(&of(other)), Kind::Other, "{other:?}");
+        }
     }
 
     /// The batch cap of [`RaftRsBatch16`] keeps an append at 16 entries or
