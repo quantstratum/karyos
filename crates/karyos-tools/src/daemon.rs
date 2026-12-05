@@ -638,8 +638,10 @@ impl Daemon {
 
     fn serve(mut self, stop: &AtomicBool) -> Shutdown {
         // This loop drives the conductor with the idle strategy of the
-        // start, which holds the driver's spin meter.
-        let mut clients = self.driver().clients();
+        // start, which holds the driver's spin meter. A client admitted
+        // while the Archive started is logged here, now that a subscriber
+        // exists.
+        let mut clients = self.log_clients(0);
         while !stop.load(Ordering::Acquire) {
             let work = self.cycle();
             self.log_capabilities();

@@ -1559,8 +1559,8 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
 /// is answered `starting` within its timeout; a client's `Hello` is
 /// admitted, its handles on the control streams are granted and its
 /// request is accepted; and the start line is not logged. After it the
-/// start line is logged, the probe reads `ready`, the early grant is
-/// audited and the early request is answered.
+/// start line is logged, the probe reads `ready`, the early client is
+/// logged, its grant is audited and its request is answered.
 #[test]
 fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
     /// More probes than connections wait in the admission socket's
@@ -1696,7 +1696,20 @@ fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
         log(&log_path)
     );
 
-    // The grant taken during the start is audited once the Archive runs.
+    // The client admitted during the start is logged once karyosd logs,
+    // and the grant it took then is audited once the Archive runs.
+    until(
+        &mut daemon,
+        &log_path,
+        "the early client in the log",
+        || {
+            log(&log_path).lines().any(|line| {
+                ["clients changed", "clients=1", "before=0"]
+                    .iter()
+                    .all(|part| line.contains(part))
+            })
+        },
+    );
     let granted = [
         "archive control stream granted".to_owned(),
         format!("pid=Some({})", std::process::id()),
