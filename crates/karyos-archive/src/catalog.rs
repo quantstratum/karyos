@@ -14,6 +14,11 @@
 //!   call returns; the caller acts after it: a recording's `Started` is
 //!   durable before its segment store is created, and its store is closed
 //!   before its `Stopped` is appended.
+//! - **Chaining.** The integrity journal chains every record
+//!   (ADR-0093, decision 2), after it is durable here:
+//!   [`Catalog::take_changes`] gives the records appended, and
+//!   [`Catalog::logged`] every record of the log, so a start chains the
+//!   ones a crash left between the two (karyos#1365).
 //! - **Ids.** The next id is the highest started plus one, never below the
 //!   watermark a compaction writes (`NextId`), so an id is never reused,
 //!   even once its recording is forgotten and compacted away.
@@ -457,6 +462,15 @@ fn policy_of(code: u8, interval_ns: u64) -> Option<SyncPolicy> {
 }
 
 impl Record {
+    /// The recording the record is about; 0 for one about no recording.
+    const fn recording(&self) -> u64 {
+        match self {
+            Self::Started(recording) => recording.id,
+            Self::Stopped { id, .. } | Self::Forgotten(id) => *id,
+            Self::NextId(_) => 0,
+        }
+    }
+
     /// The record's bytes: kind, length, payload, CRC.
     fn encode(&self) -> Option<Vec<u8>> {
         let mut payload = Out::default();
@@ -813,13 +827,8 @@ impl<D: Disk> Catalog<D> {
             return Err(error.into());
         }
         if let Some(changes) = self.changes.as_mut() {
-            let recording = match record {
-                Record::Started(recording) => recording.id,
-                Record::Stopped { id, .. } | Record::Forgotten(id) => *id,
-                Record::NextId(_) => 0,
-            };
             changes.push(CatalogChange {
-                recording,
+                recording: record.recording(),
                 offset: self.end,
                 bytes,
             });
@@ -846,6 +855,40 @@ impl<D: Disk> Catalog<D> {
             .as_mut()
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    /// Calls `visit` with every record the log holds, oldest first: the
+    /// recording it is about (0 for one about no recording), its offset in
+    /// the log and its bytes as stored, which are the fields of the
+    /// [`CatalogChange`] its append gave. The records are read back from the
+    /// log one at a time and never held, so the integrity journal can chain
+    /// a record that a crash left without its chain record (karyos#1365).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Failed`] after an earlier failure;
+    /// [`CatalogError::Corrupt`] for a record that no longer reads as it
+    /// did when the catalog was opened; the operating system's errors; and
+    /// `visit`'s, which ends the walk.
+    pub fn logged<E: From<CatalogError>>(
+        &mut self,
+        mut visit: impl FnMut(u64, u64, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.failed {
+            return Err(CatalogError::Failed.into());
+        }
+        let mut buf = Vec::new();
+        let mut offset = HEADER_LEN;
+        while offset < self.end {
+            let Parsed::Record(record, end) =
+                parse(&mut self.disk, &self.file, offset, self.end, &mut buf)?
+            else {
+                return Err(CatalogError::Corrupt { offset }.into());
+            };
+            visit(record.recording(), offset, &buf)?;
+            offset = end;
+        }
+        Ok(())
     }
 
     /// Starts a recording: its `Started` record is durable on return, and

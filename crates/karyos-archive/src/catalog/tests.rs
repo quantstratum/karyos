@@ -1024,3 +1024,112 @@ fn test_adr_0093_close_times_never_go_backwards() {
         assert_eq!(closed(&catalog, id), Some(1_763_600_000_000_000_000));
     }
 }
+
+/// Every record of `catalog`'s log, as [`Catalog::logged`] gives them.
+fn logged(catalog: &mut Catalog<FaultDisk>) -> Vec<CatalogChange> {
+    let mut records = Vec::new();
+    catalog
+        .logged(|recording, offset, bytes| {
+            records.push(CatalogChange {
+                recording,
+                offset,
+                bytes: bytes.to_vec(),
+            });
+            Ok::<_, CatalogError>(())
+        })
+        .unwrap();
+    records
+}
+
+/// karyos#1365: the log reads back as the changes its appends gave, in
+/// order, in the catalog that appended them and in one opened after it;
+/// after a compaction it reads back what the compaction wrote: the id
+/// watermark, then the live records, their bytes unchanged at new offsets.
+#[test]
+fn the_log_reads_back_as_the_changes_its_appends_gave() {
+    let disk = FaultDisk::default();
+    let dir = Path::new(DIR);
+    let mut catalog = Catalog::open(disk.clone(), dir).unwrap().catalog;
+    assert!(logged(&mut catalog).is_empty());
+    catalog.collect_changes();
+    let channel = channel_of(1);
+    let first = catalog.start(new_recording(1, &channel)).unwrap();
+    let second = catalog.start(new_recording(2, &channel)).unwrap();
+    catalog
+        .stop(first, 64, 1, StopReason::Stopped, false)
+        .unwrap();
+    catalog
+        .stop(second, 0, 2, StopReason::Empty, false)
+        .unwrap();
+    catalog.forget(second).unwrap();
+    let changes = catalog.take_changes();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|change| change.recording)
+            .collect::<Vec<_>>(),
+        [first, second, first, second, second]
+    );
+    assert_eq!(logged(&mut catalog), changes);
+    drop(catalog);
+    let mut catalog = Catalog::open(disk, dir).unwrap().catalog;
+    assert_eq!(logged(&mut catalog), changes);
+
+    catalog.compact().unwrap();
+    let compacted = logged(&mut catalog);
+    let watermark = Record::NextId(3).encode().unwrap();
+    assert_eq!(
+        compacted
+            .iter()
+            .map(|record| (record.recording, record.bytes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (0, watermark.as_slice()),
+            (first, changes[0].bytes.as_slice()),
+            (first, changes[2].bytes.as_slice()),
+        ]
+    );
+    let mut at = HEADER_LEN;
+    for record in &compacted {
+        assert_eq!(record.offset, at);
+        at += u64::try_from(record.bytes.len()).unwrap();
+    }
+    assert_eq!(at, catalog.log_length());
+}
+
+/// karyos#1365: reading the log back ends at its visitor's error, names a
+/// record damaged since the catalog was opened, and refuses a catalog
+/// that failed.
+#[test]
+fn reading_the_log_back_refuses_a_damaged_or_failed_catalog() {
+    let (disk, offsets) = three_started();
+    let mut catalog = Catalog::open(disk.clone(), Path::new(DIR)).unwrap().catalog;
+    let mut seen = 0;
+    let ended = catalog.logged(|_, _, _| {
+        seen += 1;
+        Err(CatalogError::IdsExhausted)
+    });
+    assert!(matches!(ended, Err(CatalogError::IdsExhausted)));
+    assert_eq!(seen, 1, "the walk ends at the error");
+
+    // One byte of the second record's payload, changed under the catalog.
+    poke(&disk, offsets[1] + 6, &[0xFF]);
+    let mut seen = Vec::new();
+    let damaged = catalog.logged(|recording, _, _| {
+        seen.push(recording);
+        Ok::<_, CatalogError>(())
+    });
+    assert!(matches!(
+        damaged,
+        Err(CatalogError::Corrupt { offset }) if offset == offsets[1]
+    ));
+    assert_eq!(seen, [1]);
+
+    // A catalog whose append failed: the disk crashes inside the record.
+    let disk = FaultDisk::with_budget(25);
+    let mut catalog = Catalog::open(disk, Path::new(DIR)).unwrap().catalog;
+    let channel = channel_of(1);
+    assert!(catalog.start(new_recording(1, &channel)).is_err());
+    let failed = catalog.logged(|_, _, _| Ok::<_, CatalogError>(()));
+    assert!(matches!(failed, Err(CatalogError::Failed)));
+}

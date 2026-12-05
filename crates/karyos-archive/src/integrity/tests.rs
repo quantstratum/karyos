@@ -726,3 +726,42 @@ fn records_from_reads_only_the_new_records() {
     assert_eq!(new.len(), 1);
     assert_eq!(new[0].start, 40);
 }
+
+/// karyos#1365: a scan visits every record in chain order, across the
+/// runs it reads them in, as `records` returns them, and names a record
+/// damaged since the journal was opened.
+#[test]
+fn a_scan_visits_every_record_in_chain_order() {
+    let disk = FaultDisk::default();
+    let mut journal = open(disk.clone());
+    let mut seen = Vec::new();
+    journal.scan(|record| seen.push(*record)).unwrap();
+    assert!(seen.is_empty());
+    // Two whole runs and a part of a third.
+    const RECORDS: u64 = 1100;
+    for generation in 0..RECORDS {
+        journal
+            .record_catalog_change(RECORDING, generation, &generation.to_le_bytes())
+            .unwrap();
+    }
+    journal.scan(|record| seen.push(*record)).unwrap();
+    assert_eq!(seen.len(), usize::try_from(RECORDS).unwrap());
+    assert_eq!(seen, journal.records().unwrap());
+
+    // One byte of record 600, in the second run, changed under the journal.
+    let mut writer = disk;
+    let file = writer
+        .open(&IntegrityJournal::<FaultDisk>::path(Path::new(DIR)))
+        .unwrap();
+    let at = 600 * u64::try_from(SEAL_RECORD_LENGTH).unwrap() + 30;
+    let mut byte = [0u8; 1];
+    writer.read_at(&file, at, &mut byte).unwrap();
+    writer.write_at(&file, at, &[byte[0] ^ 1]).unwrap();
+    let mut visited = 0u64;
+    let error = journal.scan(|_| visited += 1).unwrap_err();
+    assert!(matches!(
+        error,
+        IntegrityError::Inconsistent(Inconsistency::Malformed { index: 600, .. })
+    ));
+    assert_eq!(visited, 600, "every record before the damaged one");
+}
