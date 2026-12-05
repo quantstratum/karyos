@@ -571,7 +571,9 @@ fn a_torn_chain_record_is_chained_again() {
 
 /// A compaction moves the live records in the log and keeps their bytes:
 /// a record chained before it is not chained again at its new offset, and
-/// the id watermark the compaction wrote is chained once.
+/// the id watermark the compaction wrote is chained once. A recording
+/// forgotten before it has no record left in the log, and is not named as
+/// contradicted by the chain records the journal keeps of it.
 #[test]
 fn a_compacted_catalog_chains_only_what_the_compaction_wrote() {
     let dir = unchained_catalog("unchained-compacted", false);
@@ -588,6 +590,10 @@ fn a_compacted_catalog_chains_only_what_the_compaction_wrote() {
 
     for _ in 0..2 {
         let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        // The journal still chains the two records of recording 1, which
+        // the log no longer holds at all: no conflict.
+        assert_eq!(agent.catalog_records_in_conflict_at_start(), 0);
+        assert!(agent.recordings_in_conflict_at_start().is_empty());
         agent.shutdown().unwrap();
         assert_eq!(
             chained(&dir),
