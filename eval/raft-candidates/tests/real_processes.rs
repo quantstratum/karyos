@@ -1146,9 +1146,10 @@ mod w1 {
     ///   together with the line above, a request that stalled is caught
     ///   whether or not its client's retry fell inside the run.
     /// - Without it (the OpenRaft adapter, which loses proposals it
-    ///   accepted: karyos#1363), lost proposals are allowed, and silent
-    ///   retries only as far as they explain them: each follows a mark,
-    ///   so there are no more of them than proposals marked lost.
+    ///   accepted: karyos#1363), lost proposals are allowed, and a silent
+    ///   retry only of a request that is marked lost, at most as many
+    ///   times as it is marked ([`unexplained_retry`]): a lost proposal
+    ///   of one request does not cover the stall of another.
     ///
     /// # Errors
     ///
@@ -1226,12 +1227,42 @@ mod w1 {
                     "clients sent a request again {retries} times having heard nothing since they sent it: each waited out its retry delay"
                 ));
             }
-        } else if retries > u64::try_from(lost).unwrap_or(u64::MAX) {
+        } else if let Some((client, sequence, sent, marked)) = unexplained_retry(extras, servers) {
             return Err(format!(
-                "clients sent a request again {retries} times having heard nothing since they sent it, and {lost} proposals are marked lost: the lost proposals do not explain them all"
+                "client {client} sent request {sequence} again {sent} times having heard nothing since it sent it, and that request is marked lost {marked} times ({retries} silent retries and {lost} lost proposals in all): the lost proposals do not explain them all"
             ));
         }
         Ok(())
+    }
+
+    /// The first request, as (client, sequence, silent retries, times
+    /// marked lost), that its client sent again in silence more often than
+    /// the `servers` server processes mark it lost ([`Step::Retried`]
+    /// against [`Mark::Lost`], by client and sequence): a stall that no
+    /// lost proposal of that request explains (karyos#1363; PR #1361
+    /// review).
+    pub fn unexplained_retry(extras: &[Extra], servers: usize) -> Option<(NodeId, u64, u64, u64)> {
+        let mut marked = std::collections::BTreeMap::<(NodeId, u64), u64>::new();
+        for (_, mark) in extras.iter().take(servers).flat_map(|extra| &extra.marks) {
+            if let Mark::Lost {
+                client, sequence, ..
+            } = *mark
+            {
+                let count = marked.entry((client, sequence)).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        let mut sent = std::collections::BTreeMap::<(NodeId, u64), u64>::new();
+        for leg in extras.iter().flat_map(|extra| &extra.trail) {
+            if let Step::Retried { sequence, .. } = leg.step {
+                let count = sent.entry((leg.session, sequence)).or_default();
+                *count = count.saturating_add(leg.count);
+            }
+        }
+        sent.into_iter().find_map(|((client, sequence), sent)| {
+            let marked = marked.get(&(client, sequence)).copied().unwrap_or(0);
+            (sent > marked).then_some((client, sequence, sent, marked))
+        })
     }
 
     /// What a client process did on the wire, from its trail (karyos#1359).
@@ -2515,8 +2546,8 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
 /// leads the term it took it in, a lost proposal and a silent retry each
 /// fail it, whether or not the clients finished; a request still with the
 /// server that leads its term does not. For the variant whose adapter
-/// loses proposals (karyos#1363), lost proposals pass, and silent retries
-/// pass only up to their number.
+/// loses proposals (karyos#1363), lost proposals pass, and a silent retry
+/// passes only for a request marked lost, as many times as it is marked.
 #[test]
 fn a_held_run_accounts_for_its_unfinished_clients() {
     use karyos_raft_eval::process::{Leg, Mark, Step, Window};
@@ -2560,16 +2591,17 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
         term: 3,
         taken: 5_000,
     };
-    let retried = |count: u64| Leg {
-        session: 9,
+    let retry_of = |session, sequence, count| Leg {
+        session,
         step: Step::Retried {
             server: 0,
-            sequence: 4,
+            sequence,
         },
         first: 4_000,
         last: 4_000,
         count,
     };
+    let retried = |count: u64| retry_of(9, 4, count);
     for strict in [true, false] {
         // Every client finished and the servers agree.
         assert_eq!(held_judged(2, 0, &agreed, &quiet(), strict), Ok(()));
@@ -2619,6 +2651,18 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
     explained[2].trail.push(retried(1));
     let mut unexplained = with_lost.clone();
     unexplained[2].trail.push(retried(2));
+    // One retry, and one proposal lost, of another request: of the same
+    // client, and of another client.
+    let mut another_request = with_lost.clone();
+    another_request[2].trail.push(retry_of(9, 5, 1));
+    let mut another_client = with_lost.clone();
+    another_client[3].trail.push(retry_of(8, 4, 1));
+    // The same request lost twice (by two servers) explains two retries,
+    // also when the client's trail holds them as two legs.
+    let mut twice = with_lost.clone();
+    twice[1].marks.push((2_000, lost));
+    twice[2].trail.push(retried(1));
+    twice[2].trail.push(retried(1));
     for waiting in [0, 3] {
         assert!(held_judged(2, waiting, &agreed, &with_lost, true).is_err());
         assert!(held_judged(2, waiting, &agreed, &with_retry, true).is_err());
@@ -2629,6 +2673,18 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
         assert_eq!(held_judged(2, waiting, &agreed, &explained, false), Ok(()));
         assert!(held_judged(2, waiting, &agreed, &with_retry, false).is_err());
         assert!(held_judged(2, waiting, &agreed, &unexplained, false).is_err());
+        // A lost proposal explains a silent retry of its own request only.
+        let why = held_judged(2, waiting, &agreed, &another_request, false).unwrap_err();
+        assert!(
+            why.contains("client 9 sent request 5 again 1 times"),
+            "{why}"
+        );
+        let why = held_judged(2, waiting, &agreed, &another_client, false).unwrap_err();
+        assert!(
+            why.contains("client 8 sent request 4 again 1 times"),
+            "{why}"
+        );
+        assert_eq!(held_judged(2, waiting, &agreed, &twice, false), Ok(()));
     }
 }
 
