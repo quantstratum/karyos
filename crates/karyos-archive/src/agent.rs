@@ -1113,6 +1113,15 @@ struct Counts {
     fenced_recordings: AtomicU64,
     rejoined_recordings: AtomicU64,
     shortened_indexes: AtomicU64,
+    /// Catalog records the start chained because an earlier run left
+    /// them without a chain record (karyos#1365).
+    chained_at_start: AtomicU64,
+    /// Catalog records the start left unchained because the journal
+    /// chains other bytes for their recording (karyos#1365).
+    conflicting_at_start: AtomicU64,
+    /// The recordings the journal contradicts, each once, in ascending
+    /// order, with or without such a record (karyos#1365).
+    contradicted_at_start: std::sync::Mutex<Vec<u64>>,
     /// Signing polls refused because the shared signer's lock is
     /// poisoned (karyos#1128).
     poisoned_signer: AtomicU64,
@@ -1763,6 +1772,62 @@ impl ArchiveHandle {
         self.counts.shortened_indexes.load(Ordering::Relaxed)
     }
 
+    /// Catalog records this start found in the catalog without a chain
+    /// record in the integrity journal, and chained before it changed the
+    /// catalog: records an earlier run made durable and then died, or
+    /// failed its integrity work, before it chained them. Their chain
+    /// records are later in the chain than the changes are in the catalog.
+    /// The count is of the whole repair, known once the start is reported:
+    /// a start that ends before its repair does reports no handle, and
+    /// what it chained shows as the journal's length. Always 0 without a
+    /// `seal_interval` (karyos#1365).
+    #[must_use]
+    pub fn catalog_records_chained_at_start(&self) -> u64 {
+        self.counts.chained_at_start.load(Ordering::Relaxed)
+    }
+
+    /// Catalog records this start found without a chain record and did
+    /// not chain, because the integrity journal chains, for their
+    /// recording, a catalog record over bytes the catalog no longer has:
+    /// the catalog was changed under its journal, which no death between a
+    /// record and its chain record does. The records stay unchained and
+    /// every start counts them again; nothing is chained over bytes that
+    /// contradict the chain, and the start goes on.
+    /// [`ArchiveHandle::recordings_in_conflict_at_start`] names the
+    /// recordings, and is the whole report: this count is 0 for a
+    /// recording that lost a record while the rest are chained. Always 0
+    /// without a `seal_interval` (karyos#1365).
+    ///
+    /// A catalog compacted by a caller of the crate
+    /// ([`crate::catalog::Catalog::compact`]) while it held a `Started` in
+    /// an older encoding counts here too: the compaction wrote that record
+    /// anew with other bytes. The Archive never compacts its catalog.
+    #[must_use]
+    pub fn catalog_records_in_conflict_at_start(&self) -> u64 {
+        self.counts.conflicting_at_start.load(Ordering::Relaxed)
+    }
+
+    /// The recordings this start found contradicted by the integrity
+    /// journal, each once, in ascending order: the journal chains a
+    /// catalog record of the recording over bytes none of the recording's
+    /// catalog records has, while the catalog still holds the recording.
+    /// Their records without a chain record, if any, are the ones
+    /// [`ArchiveHandle::catalog_records_in_conflict_at_start`] counts; a
+    /// recording is listed with none when a record of it is gone from the
+    /// catalog and the rest are chained. The journal is append only, so a
+    /// recording listed once is listed at every start for as long as the
+    /// directory lives; what this run writes for it afterwards, as the
+    /// stop its settle appends when it finds it open, is chained as any
+    /// other record (karyos#1365).
+    #[must_use]
+    pub fn recordings_in_conflict_at_start(&self) -> Vec<u64> {
+        self.counts
+            .contradicted_at_start
+            .lock()
+            .map(|contradicted| contradicted.clone())
+            .unwrap_or_default()
+    }
+
     /// Allocations and frees the replication duties made so far.
     #[cfg(test)]
     pub(crate) fn replication_allocations(&self) -> u64 {
@@ -2134,6 +2199,174 @@ fn run_replay<D: Disk>(
     (moved, spent, None)
 }
 
+/// What [`chain_unchained`] did with the catalog records its journal did
+/// not chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Repair {
+    /// Records chained now.
+    chained: u64,
+    /// Records left unchained: the journal chains other bytes for their
+    /// recording.
+    conflicting: u64,
+    /// The recordings the journal contradicts, each once, in ascending
+    /// order: those of the records left unchained, and those all of whose
+    /// remaining records are chained.
+    contradicted: Vec<u64>,
+}
+
+/// Chains every record of the catalog's log that the integrity journal
+/// does not chain yet, in log order, and returns how many (karyos#1365).
+///
+/// A catalog record is durable before its chain record is appended: at the
+/// settle of a start, and at every start and stop after it. A process that
+/// dies between the two leaves the record out of the chain, and so does an
+/// integrity journal that failed while the Archive kept recording. The
+/// chain covers every catalog change (SPEC.md §8.4, "Sealing and tamper
+/// evidence"; ADR-0093, decision 2), so each start chains what is missing
+/// before it changes the catalog again.
+///
+/// A record is chained when the journal holds a catalog record of its
+/// recording with the digest of its bytes, whatever its generation: a
+/// compaction moves a record in the log, and keeps the bytes of one in the
+/// current encoding. Records are matched one for one, so the repair is
+/// idempotent: a death during it leaves the first of them chained, and
+/// the next start chains the rest. Only a catalog record of the journal
+/// counts: a segment seal has the same subject, and its digest is of bytes
+/// a client chose.
+///
+/// # A catalog that contradicts its chain
+///
+/// A record with no chain record is a leftover only while the journal
+/// does not say otherwise. Records are only appended to the log, so after
+/// a death, at any age, every catalog record the journal chains for a
+/// recording is still one of that recording's log records. A recording
+/// with a chain record over bytes its log records do not have was changed
+/// under its journal: its unchained records are not chained, since that
+/// would chain, and sign, bytes that contradict what the chain holds.
+/// They are counted apart ([`Repair::conflicting`]), at every start, and
+/// stay as they are for whoever examines the directory; the start goes
+/// on, as it does for an index found shortened below its seals. The
+/// recording is named ([`Repair::contradicted`]) whether or not it has an
+/// unchained record: when a record was cut from the log, every remaining
+/// one is chained and only the journal's record tells. The journal is
+/// append only, so it is named at every start for as long as the
+/// directory lives. Only the records found unchained are withheld: what
+/// the Archive writes for the recording afterwards, as the stop its
+/// settle appends when it finds it open, is a true record of this run and
+/// is chained as any other. A recording with
+/// no record left in the log is not held to this: a forgotten recording
+/// leaves the log whole at a compaction. Nor is recording 0, the id
+/// watermark, which a compaction replaces.
+///
+/// One change that is no tampering reads as a conflict:
+/// [`Catalog::compact`] writes every record anew from what it decoded, so
+/// a `Started` in an older encoding (one without its mode, which no tagged
+/// release wrote) gets other bytes. The Archive never compacts its
+/// catalog; a caller of the crate that does, over such a record, is
+/// reported a conflict for that recording.
+///
+/// # Cost
+///
+/// One read of the log and of the journal at every start, and for each
+/// record chained one write and one sync, as any append to the journal:
+/// 1.1 to 1.8 ms a record measured on an XFS disk (karyos#1366), so a
+/// start chains 17,000 to 27,000 records in 30 s. A death leaves one or
+/// two.
+/// Thousands are missing only after a run that kept recording once its
+/// integrity work failed, or when a `seal_interval` is first set on a
+/// directory whose catalog was never chained: that start chains the whole
+/// log.
+///
+/// A start that ends before its repair does, as at a daemon's startup
+/// deadline, keeps every record it chained, and the next start chains the
+/// rest: such a directory needs a first start whose deadline is the
+/// records of its log times the slower rate, or several starts. A start
+/// that is reported says how many it chained
+/// ([`ArchiveHandle::catalog_records_chained_at_start`]); while one still
+/// repairs, the journal's length shows it, 112 bytes a record.
+///
+/// The syncs are not batched. The journal's recovery cuts one torn record,
+/// the last, and refuses a damaged record before it
+/// ([`IntegrityJournal::open`]), which is sound only while at most one
+/// record is unsynced: of several records written under one sync, a power
+/// loss may damage any and keep the ones after it, and the journal would
+/// not open again.
+fn chain_unchained<D: Disk>(
+    catalog: &mut Catalog<D>,
+    journal: &mut IntegrityJournal<D>,
+) -> Result<Repair, AgentError> {
+    use crate::integrity::{DIGEST_LENGTH, Digest, SealKind, digest};
+
+    // For each record the log holds, by recording and digest: how many the
+    // log holds, then how many of them the journal chains.
+    let mut held: std::collections::BTreeMap<(u64, Digest), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    catalog.logged(|recording, _, bytes| {
+        let (logged, _) = held.entry((recording, digest(bytes))).or_insert((0, 0));
+        *logged = logged.checked_add(1).ok_or(IntegrityError::Overflow)?;
+        Ok::<_, AgentError>(())
+    })?;
+    let mut repair = Repair::default();
+    if held.is_empty() {
+        return Ok(repair);
+    }
+    // The recordings the log holds for which the journal chains a catalog
+    // record over bytes that none of their log records has.
+    let mut contradicted = std::collections::BTreeSet::new();
+    journal.scan(|record| {
+        if record.kind != SealKind::Catalog {
+            return;
+        }
+        if let Some((logged, chained)) = held.get_mut(&(record.subject, record.content)) {
+            if let Some(more) = chained.checked_add(1).filter(|more| *more <= *logged) {
+                *chained = more;
+            }
+        } else if record.subject != 0
+            && held
+                .range(
+                    (record.subject, [u8::MIN; DIGEST_LENGTH])
+                        ..=(record.subject, [u8::MAX; DIGEST_LENGTH]),
+                )
+                .next()
+                .is_some()
+        {
+            let _ = contradicted.insert(record.subject);
+        }
+    })?;
+    // Reported whether or not any of their records lacks a chain record:
+    // a record cut from the log leaves every remaining one chained.
+    repair.contradicted = contradicted.iter().copied().collect();
+    if held.values().all(|(logged, chained)| chained == logged) {
+        return Ok(repair);
+    }
+    // The records the journal chains are the first of their bytes: the
+    // rest are chained, in log order, at their offsets, but for those of a
+    // recording the journal contradicts.
+    catalog.logged(|recording, offset, bytes| {
+        let Some((_, chained)) = held.get_mut(&(recording, digest(bytes))) else {
+            return Ok(());
+        };
+        if let Some(left) = chained.checked_sub(1) {
+            *chained = left;
+            return Ok(());
+        }
+        if contradicted.contains(&recording) {
+            repair.conflicting = repair
+                .conflicting
+                .checked_add(1)
+                .ok_or(IntegrityError::Overflow)?;
+            return Ok(());
+        }
+        journal.record_catalog_change(recording, offset, bytes)?;
+        repair.chained = repair
+            .chained
+            .checked_add(1)
+            .ok_or(IntegrityError::Overflow)?;
+        Ok::<_, AgentError>(())
+    })?;
+    Ok(repair)
+}
+
 /// The agent's thread.
 fn run<D>(
     disk: D,
@@ -2191,6 +2424,28 @@ fn run<D>(
             return;
         }
     };
+    // A catalog record an earlier run left without its chain record is
+    // chained before the catalog changes again (karyos#1365).
+    if let Some(integrity) = integrity.as_mut() {
+        match chain_unchained(&mut catalog, &mut integrity.journal) {
+            Ok(repair) => {
+                let counts = &outbox.counts;
+                counts
+                    .chained_at_start
+                    .store(repair.chained, Ordering::Relaxed);
+                counts
+                    .conflicting_at_start
+                    .store(repair.conflicting, Ordering::Relaxed);
+                if let Ok(mut contradicted) = counts.contradicted_at_start.lock() {
+                    *contradicted = repair.contradicted;
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    }
     // An offload a crash cut short is finished before any recording is
     // scanned (ADR-0104, decision 4): its local copy stops counting, its
     // files are released and removed, and its start raised, so its segment
@@ -3610,7 +3865,10 @@ where
     }
 
     /// Chains the catalog's changes and seals what is due (A10). A
-    /// failure stops the integrity work, never a recording.
+    /// failure stops the integrity work, never a recording: the catalog
+    /// changes it leaves out of the chain, like those of a process that
+    /// dies before this duty, are chained by the next start
+    /// ([`chain_unchained`]; karyos#1365).
     fn integrity_duty(&mut self, now: u64) -> bool {
         let changes = self.catalog.take_changes();
         let Some(integrity) = self

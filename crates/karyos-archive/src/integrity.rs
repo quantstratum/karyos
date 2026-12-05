@@ -16,9 +16,12 @@
 //! The chain covers more than payload bytes: catalog changes, policy
 //! versions, key registry appends and purges are records of their own
 //! kind ([`SealKind`]), so the catalog or a policy cannot be rewritten
-//! without breaking the chain. A Cluster log recording is sealed only up
-//! to the position of its commit index ([`journal::IntegrityJournal::seal_cluster_log`]),
-//! because Raft may still truncate an uncommitted suffix.
+//! without breaking the chain. A catalog record is durable before its
+//! chain record is appended, so a running Archive chains, at each start,
+//! the catalog records an earlier run left without one (karyos#1365). A
+//! Cluster log recording is sealed only up to the position of its commit
+//! index ([`journal::IntegrityJournal::seal_cluster_log`]), because Raft
+//! may still truncate an uncommitted suffix.
 //!
 //! # CRC-32C is corruption detection; the seal is integrity
 //!

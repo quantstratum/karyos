@@ -18,7 +18,7 @@ use karyos_cluster::Entry;
 use karyos_cluster::consensus::{AppendOutcome, Message as CoreMessage};
 use karyos_sim::harness::custom::{Custom, Message};
 
-use crate::process::Wire;
+use crate::process::{Kind, Wire};
 
 const PRE_VOTE: u8 = 0;
 const PRE_VOTE_REPLY: u8 = 1;
@@ -370,6 +370,28 @@ impl Wire for Custom {
             _ => None,
         }
     }
+
+    fn kind(message: &Message) -> Kind {
+        match message.core {
+            CoreMessage::Append {
+                prev_index,
+                entries,
+                ..
+            } => Kind::Append {
+                entries,
+                last: prev_index.saturating_add(entries),
+            },
+            CoreMessage::AppendReply {
+                outcome: AppendOutcome::Accepted { index },
+                ..
+            } => Kind::Accepted { index },
+            CoreMessage::AppendReply {
+                outcome: AppendOutcome::Rejected { .. },
+                ..
+            } => Kind::Rejected,
+            _ => Kind::Other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -430,6 +452,47 @@ mod tests {
                 epoch: 7,
             }),
         ]
+    }
+
+    /// A run's diagnosis reads each message's kind from the message
+    /// (karyos#1359): an append brings its follower to its last entry, an
+    /// empty one to its previous index, and a vote is neither.
+    #[test]
+    fn every_message_has_its_kind() {
+        let kinds: Vec<Kind> = every_message().iter().map(Custom::kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                Kind::Other,
+                Kind::Other,
+                Kind::Other,
+                Kind::Other,
+                Kind::Append {
+                    entries: 2,
+                    last: 11,
+                },
+                Kind::Accepted { index: 11 },
+                Kind::Rejected,
+            ]
+        );
+        let heartbeat = Message {
+            core: CoreMessage::Append {
+                term: 4,
+                prev_index: 9,
+                prev_term: 3,
+                entries: 0,
+                commit: 8,
+                epoch: 7,
+            },
+            entries: Vec::new(),
+        };
+        assert_eq!(
+            Custom::kind(&heartbeat),
+            Kind::Append {
+                entries: 0,
+                last: 9,
+            }
+        );
     }
 
     /// The reused buffers give what the owned forms give, message after

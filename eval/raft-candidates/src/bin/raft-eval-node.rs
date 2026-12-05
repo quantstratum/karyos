@@ -11,8 +11,17 @@
 //! `state <id> <applied> <digest> <deduplicated> <leads> <up>`, and the
 //! allocation probe's line for its own declared path (C5 v2,
 //! "Processes"), its `stalls` line (`process::Stalls`: its longest loop
-//! gap and disk sync, for a failed run's diagnosis), and exits 0; a malformed argument prints the usage and
-//! exits 2; any other failure prints the error to stderr and exits 1.
+//! gap and disk sync, for a failed run's diagnosis), then the rest of
+//! that diagnosis (karyos#1359): a `mark` line for each request it took,
+//! refused once deposed or never answered and for each leadership that
+//! ended (`process::Mark`), a `window` line for each 200 ms of its traffic
+//! (`process::Window`) and a `peer` line for each other server
+//! (`process::Peer`); and exits 0; a malformed argument prints the usage
+//! and exits 2; any other failure prints the error to stderr and exits 1.
+//!
+//! `RAFT_EVAL_HOLD=<ticks>` in its environment is a fault for the tests
+//! (`process::NodeConfig::hold`, karyos#1359): the first server of the run
+//! to take a client's request stops for that many ticks, once.
 //!
 //! The cores are the W1 variants at its primary batch limit of 16
 //! entries: `RaftRsBatch16`, `OpenRaftBatch16` and the custom core
@@ -75,6 +84,9 @@ fn config() -> Option<(String, NodeConfig)> {
             dir,
             case,
             deadline: DEADLINE,
+            hold: std::env::var("RAFT_EVAL_HOLD")
+                .ok()
+                .and_then(|ticks| ticks.parse().ok()),
         },
     ))
 }
@@ -142,6 +154,15 @@ fn report(
         writeln!(out, "pool {id} {pool:?}")?;
     }
     writeln!(out, "{}", served.stalls.line(id))?;
+    for (stamp, mark) in &served.marks {
+        writeln!(out, "{}", mark.line(*stamp))?;
+    }
+    for window in &served.traffic.windows {
+        writeln!(out, "{}", window.line(id))?;
+    }
+    for peer in &served.traffic.peers {
+        writeln!(out, "{}", peer.line(id))?;
+    }
     out.flush()
 }
 

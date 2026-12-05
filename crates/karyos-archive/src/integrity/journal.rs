@@ -28,6 +28,12 @@ pub const JOURNAL_FILE: &str = "integrity.journal";
 /// The length of a record, as a file offset.
 const RECORD_LENGTH: u64 = SEAL_RECORD_LENGTH as u64;
 
+/// The records [`IntegrityJournal::scan`] reads at once.
+const SCAN_RECORDS: usize = 512;
+
+/// The bytes of [`SCAN_RECORDS`] records.
+const SCAN_LENGTH: usize = SCAN_RECORDS * SEAL_RECORD_LENGTH;
+
 /// The records of the journal in `dir`, read only, for a verifier: every
 /// whole record up to the first that does not decode, and that record's
 /// inconsistency, if any. A missing journal reads as no records; a
@@ -378,6 +384,39 @@ impl<D: Disk> IntegrityJournal<D> {
             let record = SealRecord::decode(&buf)
                 .map_err(|error| Inconsistency::Malformed { index, error })?;
             records.push(record);
+        }
+        Ok(())
+    }
+
+    /// Calls `visit` with every record, in chain order, read back from
+    /// disk a run at a time and never held: a caller that looks for some
+    /// records reads a long journal in bounded memory (karyos#1365).
+    ///
+    /// # Errors
+    ///
+    /// As [`IntegrityJournal::records`].
+    pub fn scan(&mut self, mut visit: impl FnMut(&SealRecord)) -> Result<(), IntegrityError> {
+        let count = self.next_counter();
+        let mut buf = vec![0u8; SCAN_LENGTH];
+        let mut index = 0u64;
+        while index < count {
+            let left = count.checked_sub(index).ok_or(IntegrityError::Overflow)?;
+            let run = usize::try_from(left).map_or(SCAN_RECORDS, |left| left.min(SCAN_RECORDS));
+            let bytes = run
+                .checked_mul(SEAL_RECORD_LENGTH)
+                .and_then(|length| buf.get_mut(..length))
+                .ok_or(IntegrityError::Overflow)?;
+            let offset = index
+                .checked_mul(RECORD_LENGTH)
+                .ok_or(IntegrityError::Overflow)?;
+            self.disk.read_at(&self.file, offset, bytes)?;
+            let (run, _) = bytes.as_chunks::<SEAL_RECORD_LENGTH>();
+            for encoded in run {
+                let record = SealRecord::decode(encoded)
+                    .map_err(|error| Inconsistency::Malformed { index, error })?;
+                visit(&record);
+                index = index.checked_add(1).ok_or(IntegrityError::Overflow)?;
+            }
         }
         Ok(())
     }
