@@ -543,6 +543,9 @@ pub struct DaemonArchive {
     audits_dropped: u64,
     /// The signing alarm last logged: a change is logged once (karyos#1031).
     signing_alarm: bool,
+    /// The catalog records the agent's start chained, still to log; 0 once
+    /// logged, and when it chained none (karyos#1365).
+    chained_at_start: u64,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -698,6 +701,7 @@ impl DaemonArchive {
         let agent = serving_while(&mut driver, &mut serve, move || {
             start_agent(options, declared)
         })??;
+        let chained_at_start = agent.catalog_records_chained_at_start();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -711,6 +715,7 @@ impl DaemonArchive {
             replicas,
             audits_dropped: 0,
             signing_alarm: false,
+            chained_at_start,
             trace,
             trace_wait: options
                 .trace
@@ -773,6 +778,7 @@ impl DaemonArchive {
             self.audits_dropped = dropped;
         }
         self.report_signing();
+        self.report_chained_at_start();
         // A request served counts as work, so the idle strategy does not
         // back off while requests arrive.
         work.map(|work| {
@@ -782,6 +788,26 @@ impl DaemonArchive {
                 work
             }
         })
+    }
+
+    /// Logs, once and as a warning, that the agent's start chained catalog
+    /// records which its integrity journal lacked
+    /// ([`ArchiveHandle::catalog_records_chained_at_start`]; karyos#1365):
+    /// an earlier run made them durable and stopped uncleanly, or failed
+    /// its integrity work, before it chained them, so their chain records
+    /// are later than the changes. A start that chained none logs nothing.
+    ///
+    /// The start cannot log it: the daemon installs its log subscriber
+    /// after the start, so the first cycle does.
+    fn report_chained_at_start(&mut self) {
+        let chained = std::mem::take(&mut self.chained_at_start);
+        if chained > 0 {
+            tracing::warn!(
+                catalog_records = chained,
+                "archive start chained catalog records the integrity journal lacked: \
+                 an earlier run stopped uncleanly or its integrity work failed"
+            );
+        }
     }
 
     /// Logs the head signing's alarm when it changes: records uncovered

@@ -1855,3 +1855,95 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// karyos#1365: a `karyosd` whose Archive's start chained catalog records
+/// that its integrity journal lacked says so, once, as a warning with the
+/// count; a start that found none says nothing.
+///
+/// The directory is made, not left by a kill: its catalog holds two
+/// recordings started and stopped that no journal chains, as an earlier
+/// run that died between each record and its chain record leaves them.
+/// The first `karyosd` on it chains the four records and logs the line;
+/// the second, after a clean stop, finds none. The line is logged by the
+/// first duty cycle after the start line, so each run answers a probe,
+/// which a duty cycle does, before it is stopped.
+#[test]
+fn karyosd_logs_the_catalog_records_its_start_chained() {
+    use karyos_archive::catalog::{
+        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SyncPolicy};
+
+    const STARTED: &str = "karyosd started";
+    const CHAINED: &str = "archive start chained catalog records";
+
+    let dir = dir("chained");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    {
+        let mut catalog = Catalog::open(StdDisk, &archive).unwrap().catalog;
+        for _ in 0..2 {
+            catalog
+                .start(NewRecording {
+                    stream_id: STREAM,
+                    session_id: SESSION,
+                    channel: b"karyos:ipc",
+                    start: 0,
+                    start_time_ns: 0,
+                    geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
+                    policy: SyncPolicy::PerSegment,
+                    format: StreamFormat {
+                        lane: karyos_sys::frame::Lane::ZERO,
+                        initial_term_id: 0,
+                        mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                        source: SourceIncarnation {
+                            driver: [1, 2],
+                            registration: 3,
+                            incarnation: 1,
+                        },
+                    },
+                    required: false,
+                })
+                .unwrap();
+        }
+        for id in 1..=2 {
+            catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
+        }
+    }
+
+    for (run, chained) in [("first", Some(4)), ("second", None)] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(CHAINED))
+            .collect();
+        match chained {
+            Some(count) => {
+                assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+                assert!(lines[0].contains(" WARN "), "{run}: {}", lines[0]);
+                assert!(
+                    lines[0].contains(&format!("catalog_records={count}")),
+                    "{run}: {}",
+                    lines[0]
+                );
+            }
+            None => assert!(lines.is_empty(), "{run}:\n{logged}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
