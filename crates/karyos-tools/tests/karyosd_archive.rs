@@ -40,6 +40,12 @@ const RESPONSES: i32 = 101;
 const MESSAGES: u32 = 20;
 /// The stream a replay is written to.
 const TARGET: i32 = 300;
+/// The startup deadline of every `karyosd` these tests start, past the
+/// longest wait a test makes for a start ([`until`], 60 s): a start that a
+/// loaded host's disk slows is ended by the test's own wait, which names
+/// what it waited for, and not by a `karyosd` that exits at its default
+/// 30 s (karyos#1355). The two tests of the deadline set their own.
+const STARTUP_TIMEOUT: &str = "120s";
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("karyosd-archive-{}-{name}", std::process::id()));
@@ -60,12 +66,16 @@ impl Drop for Daemon {
 impl Daemon {
     /// Starts `karyosd` on `dir`, recording in `archive`, with `extra`
     /// arguments; its log goes to `log`.
+    ///
+    /// Its startup deadline is [`STARTUP_TIMEOUT`] unless `extra` sets
+    /// another: an option given twice takes its last value.
     fn start(dir: &Path, archive: &Path, extra: &[&str], log: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_karyosd"))
             .arg("--dir")
             .arg(dir)
             .arg("--archive")
             .arg(archive)
+            .args(["--startup-timeout", STARTUP_TIMEOUT])
             .args([
                 "--archive-control",
                 &format!("{REQUESTS},{RESPONSES}"),

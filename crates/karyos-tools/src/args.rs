@@ -2345,7 +2345,8 @@ mod tests {
 
     /// karyos#1355 (owner decision D82): the startup deadline is the
     /// driver's 30 s unless `--startup-timeout` sets it, in either
-    /// spelling and in any of the duration units.
+    /// spelling and in any of the duration units. Given twice, the last
+    /// value holds: a test helper's own deadline is overridden that way.
     #[test]
     fn the_startup_timeout_is_set_from_the_command_line() {
         let timeout = |args: &[&str]| options(args).driver.startup_timeout;
@@ -2361,6 +2362,17 @@ mod tests {
         assert_eq!(
             timeout(&["--dir", "/d", "--startup-timeout=250ms"]),
             250_000_000
+        );
+        assert_eq!(
+            timeout(&[
+                "--dir",
+                "/d",
+                "--startup-timeout",
+                "120s",
+                "--startup-timeout",
+                "500ms"
+            ]),
+            500_000_000
         );
         assert_eq!(
             run(&["--dir", "/d", "--startup-timeout"]),
