@@ -314,6 +314,8 @@ fn a_stop_settled_right_before_a_death_is_chained_by_the_next_start() {
     for repaired in [1, 0] {
         let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
         assert_eq!(agent.catalog_records_chained_at_start(), repaired);
+        assert_eq!(agent.catalog_records_in_conflict_at_start(), 0);
+        assert!(agent.recordings_in_conflict_at_start().is_empty());
         agent.shutdown().unwrap();
         assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 1)]);
     }
@@ -383,12 +385,29 @@ fn unchained_catalog(name: &str, open: bool) -> PathBuf {
 /// A directory whose catalog no journal chains: `started` recordings, the
 /// first `stopped` of them stopped empty, after all the starts.
 fn unchained_catalog_of(name: &str, started: u64, stopped: u64) -> PathBuf {
+    let streams = vec![10; usize::try_from(started).unwrap()];
+    unchained_catalog_on(name, &streams, stopped)
+}
+
+/// A repair that chained `chained` records and found none in conflict.
+fn chained_only(chained: u64) -> Repair {
+    Repair {
+        chained,
+        conflicting: 0,
+        contradicted: Vec::new(),
+    }
+}
+
+/// A directory whose catalog no journal chains: a recording of each of
+/// `streams`, the first `stopped` of them stopped empty, after all the
+/// starts.
+fn unchained_catalog_on(name: &str, streams: &[i32], stopped: u64) -> PathBuf {
     let dir = temp_dir(name);
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
-    for _ in 0..started {
+    for stream_id in streams.iter().copied() {
         catalog
             .start(NewRecording {
-                stream_id: 10,
+                stream_id,
                 session_id: 3,
                 channel: b"karyos:ipc",
                 start: 0,
@@ -593,11 +612,23 @@ fn the_repair_counts_what_it_chains() {
     let dir = unchained_catalog("unchained-count", false);
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 4);
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 0);
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(4)
+    );
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(0)
+    );
     catalog.forget(1).unwrap();
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 1);
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 0);
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(1)
+    );
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(0)
+    );
     drop((catalog, journal));
     assert!(chained(&dir).iter().all(|record| record.2 == 1));
     assert_eq!(catalog_seals(&dir).len(), 5);
@@ -631,8 +662,14 @@ fn records_of_the_same_bytes_are_each_chained_once() {
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
     journal.record_catalog_change(0, 16, &watermark).unwrap();
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 1);
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 0);
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(1)
+    );
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(0)
+    );
     drop((catalog, journal));
     assert_eq!(
         catalog_seals(&dir)
@@ -662,10 +699,192 @@ fn a_segment_seal_of_a_records_bytes_is_not_its_chain_record() {
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
     let seal = journal.seal_segment(1, 0, started, false).unwrap();
     assert_eq!((seal.subject, seal.content), (first.1, first.3));
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 4);
-    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 0);
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(4)
+    );
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(0)
+    );
     drop((catalog, journal));
     assert!(chained(&dir).iter().all(|record| record.2 == 1));
     assert_eq!(catalog_seals(&dir).len(), 4);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The byte range of each record of the catalog log in `dir`, in log
+/// order.
+fn record_ranges(dir: &Path) -> Vec<core::ops::Range<usize>> {
+    let length = std::fs::read(dir.join(CATALOG)).unwrap().len();
+    let starts: Vec<usize> = catalog_records(dir)
+        .iter()
+        .map(|record| usize::try_from(record.2).unwrap())
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(index, start)| *start..starts.get(index + 1).copied().unwrap_or(length))
+        .collect()
+}
+
+/// A catalog changed under its journal is no leftover of a death. The
+/// journal chains recording 1's `Started`; that record is then replaced
+/// in the log by the `Started` of a recording 1 on another stream, which
+/// has other bytes, and a recording 3 the journal knows nothing of is
+/// appended. The repair chains recording 3's start, which is a leftover,
+/// and leaves recording 1's unchained: the journal holds a catalog record
+/// of recording 1 that no log record matches. It counts that record
+/// apart, with its recording, at every start, and the journal keeps the
+/// record it had.
+#[test]
+fn a_record_the_journal_contradicts_is_left_unchained_and_counted() {
+    let dir = unchained_catalog("unchained-conflict", false);
+    {
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        assert_eq!(
+            chain_unchained(&mut catalog, &mut journal).unwrap(),
+            chained_only(4)
+        );
+    }
+    let before = catalog_seals(&dir);
+    // The log's own records but the first, which comes from another
+    // catalog, as does a third recording's start.
+    let other = unchained_catalog_on("unchained-conflict-other", &[11, 10, 10], 0);
+    let (mine, theirs) = (
+        std::fs::read(dir.join(CATALOG)).unwrap(),
+        std::fs::read(other.join(CATALOG)).unwrap(),
+    );
+    let (own, others) = (record_ranges(&dir), record_ranges(&other));
+    let mut changed = mine[..own[0].start].to_vec();
+    changed.extend_from_slice(&theirs[others[0].clone()]);
+    changed.extend_from_slice(&mine[own[1].start..]);
+    changed.extend_from_slice(&theirs[others[2].clone()]);
+    std::fs::write(dir.join(CATALOG), &changed).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+    assert_eq!(
+        chained(&dir),
+        [
+            (STARTED, 1, 0),
+            (STARTED, 2, 1),
+            (STOPPED, 1, 1),
+            (STOPPED, 2, 1),
+            (STARTED, 3, 0),
+        ]
+    );
+
+    for chained_now in [1, 0] {
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        assert_eq!(
+            chain_unchained(&mut catalog, &mut journal).unwrap(),
+            Repair {
+                chained: chained_now,
+                conflicting: 1,
+                contradicted: vec![1],
+            }
+        );
+        drop((catalog, journal));
+        assert_eq!(
+            chained(&dir),
+            [
+                (STARTED, 1, 0),
+                (STARTED, 2, 1),
+                (STOPPED, 1, 1),
+                (STOPPED, 2, 1),
+                (STARTED, 3, 1),
+            ]
+        );
+    }
+    let seals = catalog_seals(&dir);
+    assert_eq!(seals[..before.len()], before[..]);
+    assert_eq!(seals.len(), before.len() + 1);
+
+    // A start reports it, each time, and chains the stop it settles for
+    // recording 3.
+    for _ in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.catalog_records_chained_at_start(), 0);
+        assert_eq!(agent.catalog_records_in_conflict_at_start(), 1);
+        assert_eq!(agent.recordings_in_conflict_at_start(), [1]);
+        agent.shutdown().unwrap();
+        assert_eq!(
+            chained(&dir),
+            [
+                (STARTED, 1, 0),
+                (STARTED, 2, 1),
+                (STOPPED, 1, 1),
+                (STOPPED, 2, 1),
+                (STARTED, 3, 1),
+                (STOPPED, 3, 1),
+            ]
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The stated limit of the conflict report: a compaction writes every
+/// record anew from what it decoded, so a `Started` in the older encoding,
+/// without its mode, gets other bytes, and the journal then holds a chain
+/// record of its recording that no log record matches. The start after
+/// such a compaction reports that recording as a conflict and leaves its
+/// new `Started` unchained, while it chains the new id watermark. Nothing
+/// in the Archive compacts a catalog; whoever wires a compaction in meets
+/// this test.
+#[test]
+fn a_compaction_over_an_older_encoding_reads_as_a_conflict() {
+    let dir = unchained_catalog("unchained-older", false);
+    // Recording 1's `Started` as written before the mode: without its
+    // last payload byte, its length and CRC made anew.
+    let path = dir.join(CATALOG);
+    let log = std::fs::read(&path).unwrap();
+    let records = catalog_records(&dir);
+    let (at, end) = (
+        usize::try_from(records[0].2).unwrap(),
+        usize::try_from(records[1].2).unwrap(),
+    );
+    let mut older = log[at..end - 5].to_vec();
+    let length = u16::from_le_bytes([older[2], older[3]]) - 1;
+    older[2..4].copy_from_slice(&length.to_le_bytes());
+    let crc = crate::crc32c::crc32c(&older).to_le_bytes();
+    older.extend_from_slice(&crc);
+    let mut rewritten = log[..at].to_vec();
+    rewritten.extend_from_slice(&older);
+    rewritten.extend_from_slice(&log[end..]);
+    std::fs::write(&path, &rewritten).unwrap();
+    assert_eq!(catalog_records(&dir)[0].3, digest(&older));
+
+    // Chained as it is: nothing contradicts.
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    assert_eq!(
+        chain_unchained(&mut catalog, &mut journal).unwrap(),
+        chained_only(4)
+    );
+    // The compaction writes the watermark, and recording 1's `Started` in
+    // the current encoding.
+    catalog.compact().unwrap();
+    for chained_now in [1, 0] {
+        assert_eq!(
+            chain_unchained(&mut catalog, &mut journal).unwrap(),
+            Repair {
+                chained: chained_now,
+                conflicting: 1,
+                contradicted: vec![1],
+            }
+        );
+    }
+    drop((catalog, journal));
+    assert_eq!(
+        chained(&dir),
+        [
+            (NEXT_ID, 0, 1),
+            (STARTED, 1, 0),
+            (STOPPED, 1, 1),
+            (STARTED, 2, 1),
+            (STOPPED, 2, 1),
+        ]
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

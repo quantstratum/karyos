@@ -1856,38 +1856,64 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// karyos#1365: a `karyosd` whose Archive's start chained catalog records
-/// that its integrity journal lacked says so, once, as a warning with the
-/// count; a start that found none says nothing.
+/// karyos#1365: a `karyosd` says, once per start, what its Archive's
+/// start found between the catalog and the integrity journal.
 ///
-/// The directory is made, not left by a kill: its catalog holds two
-/// recordings started and stopped that no journal chains, as an earlier
-/// run that died between each record and its chain record leaves them.
-/// The first `karyosd` on it chains the four records and logs the line;
-/// the second, after a clean stop, finds none. The line is logged by the
-/// first duty cycle after the start line, so each run answers a probe,
-/// which a duty cycle does, before it is stopped.
+/// The directories are made, not left by a kill. The first catalog holds
+/// two recordings started and stopped that no journal chains, as an
+/// earlier run that died between each record and its chain record leaves
+/// them: the first `karyosd` chains the four records and logs one warning
+/// with the count; the second, after a clean stop, logs nothing.
+///
+/// Recording 1's `Started` is then replaced in the catalog by that of a
+/// recording 1 on another stream, so the journal chains a `Started` of
+/// recording 1 that the catalog does not hold, and the start of a
+/// recording 3 the journal knows nothing of is appended. The third
+/// `karyosd` chains recording 3's start, which is
+/// such a leftover (one warning, count 1), and logs one error that names
+/// recording 1 and does not chain its record; the fourth logs the error
+/// again and no warning.
+///
+/// Both lines come from the first duty cycle after the start line, so
+/// each run answers a probe, which a duty cycle does, before it is
+/// stopped.
 #[test]
-fn karyosd_logs_the_catalog_records_its_start_chained() {
+fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
     use karyos_archive::catalog::{
-        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+        CATALOG, Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
     };
     use karyos_archive::disk::StdDisk;
     use karyos_archive::segment::{Geometry, SyncPolicy};
 
     const STARTED: &str = "karyosd started";
     const CHAINED: &str = "archive start chained catalog records";
+    const CONFLICT: &str = "archive catalog and integrity journal disagree";
 
-    let dir = dir("chained");
-    let archive = dir.with_extension("archive");
-    let _ = std::fs::remove_dir_all(&archive);
-    std::fs::create_dir_all(&archive).unwrap();
-    {
-        let mut catalog = Catalog::open(StdDisk, &archive).unwrap().catalog;
-        for _ in 0..2 {
+    /// The byte range of each record of the catalog log `bytes`, by the
+    /// envelope of ADR-0093: a header of 16 bytes, then for each record
+    /// its kind and its payload's length, 2 bytes each, the payload and a
+    /// CRC of 4.
+    fn records(bytes: &[u8]) -> Vec<core::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut at = 16;
+        while at < bytes.len() {
+            let length = usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]));
+            ranges.push(at..at + 4 + length + 4);
+            at += 4 + length + 4;
+        }
+        ranges
+    }
+
+    /// A catalog in `archive` with a recording of each of `streams`, the
+    /// first `stopped` of them stopped empty.
+    fn catalog(archive: &Path, streams: &[i32], stopped: u64) {
+        let _ = std::fs::remove_dir_all(archive);
+        std::fs::create_dir_all(archive).unwrap();
+        let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+        for stream_id in streams.iter().copied() {
             catalog
                 .start(NewRecording {
-                    stream_id: STREAM,
+                    stream_id,
                     session_id: SESSION,
                     channel: b"karyos:ipc",
                     start: 0,
@@ -1908,12 +1934,39 @@ fn karyosd_logs_the_catalog_records_its_start_chained() {
                 })
                 .unwrap();
         }
-        for id in 1..=2 {
+        for id in 1..=stopped {
             catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
         }
     }
 
-    for (run, chained) in [("first", Some(4)), ("second", None)] {
+    let dir = dir("chained");
+    let archive = dir.with_extension("archive");
+    catalog(&archive, &[STREAM, STREAM], 2);
+
+    // Each run: the warning's count, and whether the conflict is logged.
+    let runs = [
+        ("first", Some(4), false),
+        ("second", None, false),
+        ("third", Some(1), true),
+        ("fourth", None, true),
+    ];
+    for (run, chained, conflict) in runs {
+        if run == "third" {
+            // The log's own records but the first, which comes from
+            // another catalog, as does a third recording's start.
+            let other = dir.with_extension("other");
+            catalog(&other, &[STREAM + 1, STREAM, STREAM], 0);
+            let mine = std::fs::read(archive.join(CATALOG)).unwrap();
+            let theirs = std::fs::read(other.join(CATALOG)).unwrap();
+            let (own, others) = (records(&mine), records(&theirs));
+            assert_eq!((own.len(), others.len()), (4, 3));
+            let mut changed = mine[..own[0].start].to_vec();
+            changed.extend_from_slice(&theirs[others[0].clone()]);
+            changed.extend_from_slice(&mine[own[1].start..]);
+            changed.extend_from_slice(&theirs[others[2].clone()]);
+            std::fs::write(archive.join(CATALOG), &changed).unwrap();
+            let _ = std::fs::remove_dir_all(&other);
+        }
         let log_path = dir.with_extension(format!("{run}.log"));
         let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
         until(&mut daemon, &log_path, "the start line", || {
@@ -1942,6 +1995,20 @@ fn karyosd_logs_the_catalog_records_its_start_chained() {
                 );
             }
             None => assert!(lines.is_empty(), "{run}:\n{logged}"),
+        }
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(CONFLICT))
+            .collect();
+        if conflict {
+            assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+            assert!(lines[0].contains("ERROR"), "{run}: {}", lines[0]);
+            for field in ["catalog_records=1", "recordings=1", "listed=[1]"] {
+                assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
+            }
+            assert!(!lines[0].contains("stopped"), "{run}: {}", lines[0]);
+        } else {
+            assert!(lines.is_empty(), "{run}:\n{logged}");
         }
     }
     let _ = std::fs::remove_dir_all(&archive);

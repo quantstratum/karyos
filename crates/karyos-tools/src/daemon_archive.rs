@@ -546,6 +546,10 @@ pub struct DaemonArchive {
     /// The catalog records the agent's start chained, still to log; 0 once
     /// logged, and when it chained none (karyos#1365).
     chained_at_start: u64,
+    /// The catalog records the agent's start left unchained because the
+    /// journal contradicts the catalog, and their recordings, still to
+    /// log; 0 and none once logged (karyos#1365).
+    conflict_at_start: (u64, Vec<u64>),
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -702,6 +706,10 @@ impl DaemonArchive {
             start_agent(options, declared)
         })??;
         let chained_at_start = agent.catalog_records_chained_at_start();
+        let conflict_at_start = (
+            agent.catalog_records_in_conflict_at_start(),
+            agent.recordings_in_conflict_at_start(),
+        );
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -716,6 +724,7 @@ impl DaemonArchive {
             audits_dropped: 0,
             signing_alarm: false,
             chained_at_start,
+            conflict_at_start,
             trace,
             trace_wait: options
                 .trace
@@ -790,22 +799,46 @@ impl DaemonArchive {
         })
     }
 
-    /// Logs, once and as a warning, that the agent's start chained catalog
-    /// records which its integrity journal lacked
-    /// ([`ArchiveHandle::catalog_records_chained_at_start`]; karyos#1365):
-    /// an earlier run made them durable and stopped uncleanly, or failed
-    /// its integrity work, before it chained them, so their chain records
-    /// are later than the changes. A start that chained none logs nothing.
+    /// Logs, once, what the agent's start found between the catalog and
+    /// the integrity journal (karyos#1365).
     ///
-    /// The start cannot log it: the daemon installs its log subscriber
-    /// after the start, so the first cycle does.
+    /// As a warning, the catalog records it chained because they had no
+    /// chain record ([`ArchiveHandle::catalog_records_chained_at_start`]):
+    /// their chain records are later than the changes. The line says what
+    /// was seen; the cause is one of three, which it names: an earlier run
+    /// stopped between a record and its chain record, an earlier run kept
+    /// recording after its integrity work failed, or the catalog is older
+    /// than its sealing.
+    ///
+    /// As an error, the catalog records it left unchained because the
+    /// journal chains other bytes for their recordings
+    /// ([`ArchiveHandle::catalog_records_in_conflict_at_start`]), with
+    /// those recordings, at most [`CONFLICTS_LOGGED`] of them: the catalog
+    /// and the journal disagree, which no unclean stop explains.
+    ///
+    /// A start that found neither logs nothing. The start cannot log:
+    /// the daemon installs its log subscriber after it, so the first
+    /// cycle does.
     fn report_chained_at_start(&mut self) {
         let chained = std::mem::take(&mut self.chained_at_start);
         if chained > 0 {
             tracing::warn!(
                 catalog_records = chained,
-                "archive start chained catalog records the integrity journal lacked: \
-                 an earlier run stopped uncleanly or its integrity work failed"
+                "archive start chained catalog records that had no chain record in the \
+                 integrity journal: an earlier run stopped before chaining them, its \
+                 integrity work failed, or the catalog is older than its sealing"
+            );
+        }
+        let (conflicting, recordings) = std::mem::take(&mut self.conflict_at_start);
+        if conflicting > 0 {
+            let listed = recordings.get(..CONFLICTS_LOGGED).unwrap_or(&recordings);
+            tracing::error!(
+                catalog_records = conflicting,
+                recordings = recordings.len(),
+                listed = ?listed,
+                "archive catalog and integrity journal disagree: the journal chains catalog \
+                 records of these recordings that the catalog does not hold, so their \
+                 catalog records without a chain record were left unchained"
             );
         }
     }
@@ -984,6 +1017,9 @@ fn start_agent(
     }
     Ok(agent)
 }
+
+/// The recordings one conflict line lists at most (karyos#1365).
+const CONFLICTS_LOGGED: usize = 32;
 
 /// Runs `start` on a thread of its own ([`START_THREAD`]) and `serve` on
 /// the calling thread, with `driver`, until `start` has returned; returns

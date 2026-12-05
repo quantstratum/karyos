@@ -1012,6 +1012,15 @@ impl<D: Disk> Catalog<D> {
     /// Rewrites the log with only the live records and the id watermark,
     /// through a temporary file renamed over the catalog.
     ///
+    /// Every record is written anew from what was decoded: one in the
+    /// current encoding keeps its bytes, and one in an older encoding (a
+    /// `Started` without its mode) gets other bytes. The integrity journal
+    /// chains a record by its bytes, so after a compaction over such a
+    /// record an Archive's start reports its recording as a catalog that
+    /// contradicts its chain
+    /// ([`crate::agent::ArchiveHandle::catalog_records_in_conflict_at_start`];
+    /// karyos#1365). The Archive itself never compacts its catalog.
+    ///
     /// # Errors
     ///
     /// [`CatalogError::Failed`], and the operating system's errors, after
