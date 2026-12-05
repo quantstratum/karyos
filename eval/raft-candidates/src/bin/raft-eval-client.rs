@@ -19,9 +19,12 @@
 //! arrived. One tick of it is `process::TICK_MS` of its process's clock,
 //! so it runs for at most the case's `steps` ticks.
 //!
-//! It prints every stamped line, then `client <id> <done>` for each
-//! session, `done` 1 when its script completed, and exits 0; a malformed argument prints the
-//! usage and exits 2.
+//! It prints every stamped line, then, for a failed run's diagnosis
+//! (karyos#1359), a `leg` line for each run of the same step of a session
+//! (`process::Leg`: a request sent or retried, a refusal, a busy or a redirect, with
+//! its first and last stamp and its count), then `client <id> <done>` for
+//! each session, `done` 1 when its script completed, and exits 0; a
+//! malformed argument prints the usage and exits 2.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -31,7 +34,7 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use karyos_raft_eval::process::{Connection, cases, client_id, frame, ticks_since};
+use karyos_raft_eval::process::{Connection, Leg, Step, cases, client_id, frame, ticks_since};
 use karyos_raft_eval::record::{self, Item};
 use karyos_sim::cluster::{Node as _, Outbox};
 use karyos_sim::harness::node::{ClientNode, Recorder, Shared, Wire};
@@ -53,8 +56,54 @@ struct Link {
 type Servers = Vec<(NodeId, SocketAddr)>;
 
 /// What a client reports: each session's id and whether its script
-/// completed, and its stamped lines.
-type Report = (Vec<(NodeId, bool)>, Vec<(u64, Item)>);
+/// completed, its stamped lines, and what its sessions did on the wire.
+type Report = (Vec<(NodeId, bool)>, Vec<(u64, Item)>, Vec<Leg>);
+
+/// Each session's latest request, by its sequence, and whether a server
+/// has said anything to the session since it was last sent.
+type Open = BTreeMap<NodeId, (u64, bool)>;
+
+/// Notes what `server` sent session `session` on its trail, when it is a
+/// refusal, a busy or a redirect: an answer is in the history already.
+/// Whatever it is, the session has heard a server since its last send.
+fn got(
+    (trail, open): (&mut Vec<Leg>, &mut Open),
+    session: NodeId,
+    server: NodeId,
+    message: &Wire<()>,
+) {
+    if let Some((_, heard)) = open.get_mut(&session) {
+        *heard = true;
+    }
+    let step = match message {
+        Wire::Refused { .. } => Step::Refused { server },
+        Wire::Busy { .. } => Step::Busy { server },
+        Wire::Redirect { server: to, .. } => Step::Redirected { server, to: *to },
+        _ => return,
+    };
+    Leg::push(trail, session, step, record::now());
+}
+
+/// Notes a request session `session` sends to `server` on its trail: a
+/// retry ([`Step::Retried`]) when it is the request the session sent last
+/// and no server has said anything to the session since. A session sends
+/// a request again at once when it is refused, told busy or redirected, so
+/// a send after a silence is its retry after the whole delay.
+fn sent(
+    (trail, open): (&mut Vec<Leg>, &mut Open),
+    session: NodeId,
+    server: NodeId,
+    message: &Wire<()>,
+) {
+    if let Wire::Request(_, command) = message {
+        let sequence = command.sequence;
+        let step = match open.insert(session, (sequence, false)) {
+            Some((last, false)) if last == sequence => Step::Retried { server, sequence },
+            _ => Step::Sent { server, sequence },
+        };
+        Leg::push(trail, session, step, record::now());
+    }
+}
 
 fn parsed() -> Option<(Case, usize, Servers)> {
     let mut args = std::env::args_os().skip(1);
@@ -128,6 +177,8 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
     // Frames for servers, as the sessions send them, before their links.
     let mut pending: Vec<(NodeId, Vec<u8>)> = Vec::new();
     let mut items = Vec::new();
+    let mut trail = Vec::new();
+    let mut open = Open::new();
     let mut scratch = vec![0u8; 1 << 16];
     let mut out: Outbox<Wire<()>> = Vec::new();
     let mut ticked: Option<u64> = None;
@@ -145,9 +196,11 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
             for (id, message) in connection.poll::<()>(&mut scratch) {
                 quiet = false;
                 if let Some(session) = sessions.get_mut(&id) {
+                    got((&mut trail, &mut open), id, *server, &message);
                     session.deliver(*server, message, now, &mut out);
                     stamp(&recorder, &mut items);
                     for (to, message) in out.drain(..) {
+                        sent((&mut trail, &mut open), id, to, &message);
                         if let Some(framed) = frame(id, &message) {
                             pending.push((to, framed));
                         }
@@ -164,6 +217,7 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
                 session.tick(now, &mut out);
                 stamp(&recorder, &mut items);
                 for (to, message) in out.drain(..) {
+                    sent((&mut trail, &mut open), *id, to, &message);
                     if let Some(framed) = frame(*id, &message) {
                         pending.push((to, framed));
                     }
@@ -207,7 +261,7 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
         .iter()
         .map(|(id, session)| (*id, session.done()))
         .collect();
-    Some((done, items))
+    Some((done, items, trail))
 }
 
 fn main() -> ExitCode {
@@ -218,7 +272,7 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    let Some((done, items)) = run(&case, client, &servers) else {
+    let Some((done, items, trail)) = run(&case, client, &servers) else {
         let _ = writeln!(std::io::stderr(), "raft-eval-client: no session id");
         return ExitCode::FAILURE;
     };
@@ -228,6 +282,11 @@ fn main() -> ExitCode {
         .iter()
         .filter_map(|(stamp, item)| record::encode(*stamp, item))
         .try_for_each(|line| writeln!(out, "{line}"))
+        .and_then(|()| {
+            trail
+                .iter()
+                .try_for_each(|leg| writeln!(out, "{}", leg.line()))
+        })
         .and_then(|()| {
             done.iter()
                 .try_for_each(|(id, done)| writeln!(out, "client {id} {}", u8::from(*done)))

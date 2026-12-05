@@ -1387,6 +1387,40 @@ impl<const PRE_VOTE: bool, const BATCH: u64> crate::process::Wire
     fn acknowledged(message: &Message) -> Option<(u64, u64)> {
         append_ack(message)
     }
+
+    /// An append's last index is its last entry's, or its previous
+    /// entry's when it is empty, as a harness index (OpenRaft's plus one);
+    /// an answer accepts what [`append_ack`] reads from it.
+    fn kind(message: &Message) -> crate::process::Kind {
+        use crate::process::Kind;
+        match message {
+            Message::Request {
+                request: Request::Append(rpc),
+                ..
+            } => Kind::Append {
+                entries: u64::try_from(rpc.entries.len()).unwrap_or(u64::MAX),
+                last: rpc
+                    .entries
+                    .last()
+                    .map(|entry| entry.log_id)
+                    .or(rpc.prev_log_id)
+                    .map_or(0, |id| id.index.saturating_add(1)),
+            },
+            Message::Response {
+                request: Request::Append(_),
+                response: Some(Response::Append(response)),
+                ..
+            } => match &**response {
+                AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_) => {
+                    Kind::Accepted {
+                        index: append_ack(message).map_or(0, |(_, index)| index),
+                    }
+                }
+                _ => Kind::Rejected,
+            },
+            _ => Kind::Other,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1491,6 +1525,73 @@ mod tests {
             None
         );
         assert_eq!(append_ack(&request), None);
+    }
+
+    /// A run's diagnosis reads each message's kind from the message
+    /// (karyos#1359), in harness indices: an append's last index is its
+    /// last entry's, an empty one's its previous entry's or 0; an answer
+    /// accepts what `append_ack` reads, or rejects; a vote is neither.
+    #[test]
+    fn every_message_has_its_kind() {
+        use crate::process::{Kind, Wire as _};
+        let sent = |request: Request| Message::Request {
+            id: 1,
+            incarnation: 1,
+            request,
+        };
+        let rpc = append_rpc(3, Some((2, 4)), &[(5, &[7; 10]), (6, &[])]);
+        assert_eq!(
+            OpenRaft::kind(&sent(rpc.clone())),
+            Kind::Append {
+                entries: 2,
+                last: 7,
+            }
+        );
+        let heartbeat = append_rpc(3, Some((2, 4)), &[]);
+        assert_eq!(
+            OpenRaft::kind(&sent(heartbeat)),
+            Kind::Append {
+                entries: 0,
+                last: 5,
+            }
+        );
+        let empty = append_rpc(3, None, &[]);
+        assert_eq!(
+            OpenRaft::kind(&sent(empty.clone())),
+            Kind::Append {
+                entries: 0,
+                last: 0,
+            }
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Success)),
+            Kind::Accepted { index: 7 }
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(
+                rpc.clone(),
+                AppendEntriesResponse::PartialSuccess(Some(log_id(3, 5)))
+            )),
+            Kind::Accepted { index: 6 }
+        );
+        // Accepted, with nothing matched to name.
+        assert_eq!(
+            OpenRaft::kind(&answer(empty, AppendEntriesResponse::Success)),
+            Kind::Accepted { index: 0 }
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Conflict)),
+            Kind::Rejected
+        );
+        assert_eq!(OpenRaft::kind(&sent(vote_request_of(3))), Kind::Other);
+        // An answer OpenRaft failed is no answer to an append.
+        let failed = Message::Response {
+            id: 1,
+            incarnation: 1,
+            request: rpc,
+            response: None,
+        };
+        assert_eq!(OpenRaft::kind(&failed), Kind::Other);
     }
 
     /// The regression of the karyos#959 review: after a restart the RPC
