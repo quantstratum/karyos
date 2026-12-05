@@ -309,10 +309,11 @@ fn a_stop_settled_right_before_a_death_is_chained_by_the_next_start() {
     assert!(!open_in_catalog(&dir, id));
     assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 0)]);
 
-    // The start after it chains the stop, once, and a later one adds
-    // nothing.
-    for _ in 0..2 {
+    // The start after it chains the stop, once, and says so; a later one
+    // adds nothing.
+    for repaired in [1, 0] {
         let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.catalog_records_chained_at_start(), repaired);
         agent.shutdown().unwrap();
         assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 1)]);
     }
@@ -333,8 +334,10 @@ fn a_start_right_before_a_death_is_chained_by_the_next_start() {
     assert!(open_in_catalog(&dir, id));
     assert_eq!(chained(&dir), [(STARTED, id, 0)]);
 
-    // The start after it chains the start, then the stop it settles.
+    // The start after it chains the start, then the stop it settles: the
+    // repair counts the first only, the second was never left unchained.
     let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.catalog_records_chained_at_start(), 1);
     agent.shutdown().unwrap();
     assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 1)]);
     let order: Vec<_> = catalog_seals(&dir)
@@ -364,6 +367,7 @@ fn a_stop_right_before_a_death_is_chained_by_the_next_start() {
     assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 0)]);
 
     let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.catalog_records_chained_at_start(), 1);
     agent.shutdown().unwrap();
     assert_eq!(chained(&dir), [(STARTED, id, 1), (STOPPED, id, 1)]);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -373,10 +377,15 @@ fn a_stop_right_before_a_death_is_chained_by_the_next_start() {
 /// without a `seal_interval`, or one whose journal failed, leaves it:
 /// recordings 1 and 2 stopped empty, and 3 still open when `open`.
 fn unchained_catalog(name: &str, open: bool) -> PathBuf {
+    unchained_catalog_of(name, if open { 3 } else { 2 }, 2)
+}
+
+/// A directory whose catalog no journal chains: `started` recordings, the
+/// first `stopped` of them stopped empty, after all the starts.
+fn unchained_catalog_of(name: &str, started: u64, stopped: u64) -> PathBuf {
     let dir = temp_dir(name);
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
-    let count = if open { 3 } else { 2 };
-    for _ in 0..count {
+    for _ in 0..started {
         catalog
             .start(NewRecording {
                 stream_id: 10,
@@ -391,10 +400,61 @@ fn unchained_catalog(name: &str, open: bool) -> PathBuf {
             })
             .unwrap();
     }
-    for id in 1..=2 {
+    for id in 1..=stopped {
         catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
     }
     dir
+}
+
+/// A long repair that every start is cut out of, as by a start deadline,
+/// converges: a start keeps each record it chained, so one cut after
+/// `SHARE` records leaves `SHARE` more of the log chained, and the start
+/// that is not cut chains the rest and counts them. Every record ends
+/// chained once, in log order, and a later start chains nothing.
+#[test]
+fn a_long_repair_cut_at_every_start_finishes_over_restarts() {
+    const RECORDINGS: u64 = 60;
+    const RECORDS: usize = 120;
+    const SHARE: usize = 37;
+    let dir = unchained_catalog_of("unchained-long", RECORDINGS, RECORDINGS);
+    assert_eq!(catalog_records(&dir).len(), RECORDS);
+
+    let mut done = 0;
+    let mut cut = 0;
+    while RECORDS - done > SHARE {
+        let disk = Dying::default();
+        disk.die_at_journal_write(SHARE as u64);
+        assert!(
+            ArchiveHandle::spawn(disk.clone(), &dir, sealing()).is_err(),
+            "{done}"
+        );
+        assert!(disk.is_dead(), "{done}");
+        done += SHARE;
+        cut += 1;
+        let times: Vec<usize> = chained(&dir).iter().map(|record| record.2).collect();
+        let mut expected = vec![0; RECORDS];
+        expected[..done].fill(1);
+        assert_eq!(times, expected, "{done}");
+    }
+    assert_eq!((cut, RECORDS - done), (3, 9));
+
+    for repaired in [9, 0] {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.catalog_records_chained_at_start(), repaired);
+        agent.shutdown().unwrap();
+        assert!(chained(&dir).iter().all(|record| record.2 == 1));
+        let order: Vec<_> = catalog_seals(&dir)
+            .iter()
+            .map(|seal| (seal.0, seal.1))
+            .collect();
+        let logged: Vec<_> = catalog_records(&dir)
+            .iter()
+            .map(|record| (record.1, record.2))
+            .collect();
+        assert_eq!(order.len(), RECORDS);
+        assert_eq!(order, logged);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A second death, during the repair, is recovered too: at every chain
@@ -520,6 +580,7 @@ fn a_compacted_catalog_chains_only_what_the_compaction_wrote() {
 fn without_a_seal_interval_no_catalog_record_is_chained() {
     let dir = unchained_catalog("unchained-unsealed", true);
     let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+    assert_eq!(agent.catalog_records_chained_at_start(), 0);
     agent.shutdown().unwrap();
     assert!(!dir.join(JOURNAL_FILE).exists());
     std::fs::remove_dir_all(&dir).unwrap();
@@ -580,5 +641,31 @@ fn records_of_the_same_bytes_are_each_chained_once() {
             .collect::<Vec<_>>(),
         [(0, 16), (0, second)]
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Only a catalog record of the journal counts as a record's chain record:
+/// a segment seal of the same recording over the very bytes of its
+/// `Started`, which has the subject and the digest of the chain record the
+/// catalog record lacks, does not, and the repair chains the record.
+#[test]
+fn a_segment_seal_of_a_records_bytes_is_not_its_chain_record() {
+    let dir = unchained_catalog("unchained-kind", false);
+    let records = catalog_records(&dir);
+    let (first, second) = (records[0], records[1]);
+    assert_eq!((first.0, first.1), (STARTED, 1));
+    let log = std::fs::read(dir.join(CATALOG)).unwrap();
+    let started = &log[usize::try_from(first.2).unwrap()..usize::try_from(second.2).unwrap()];
+    assert_eq!(digest(started), first.3);
+
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let seal = journal.seal_segment(1, 0, started, false).unwrap();
+    assert_eq!((seal.subject, seal.content), (first.1, first.3));
+    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 4);
+    assert_eq!(chain_unchained(&mut catalog, &mut journal).unwrap(), 0);
+    drop((catalog, journal));
+    assert!(chained(&dir).iter().all(|record| record.2 == 1));
+    assert_eq!(catalog_seals(&dir).len(), 4);
     std::fs::remove_dir_all(&dir).unwrap();
 }

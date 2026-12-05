@@ -1113,6 +1113,9 @@ struct Counts {
     fenced_recordings: AtomicU64,
     rejoined_recordings: AtomicU64,
     shortened_indexes: AtomicU64,
+    /// Catalog records the start chained because an earlier run left
+    /// them without a chain record (karyos#1365).
+    chained_at_start: AtomicU64,
     /// Signing polls refused because the shared signer's lock is
     /// poisoned (karyos#1128).
     poisoned_signer: AtomicU64,
@@ -1763,6 +1766,20 @@ impl ArchiveHandle {
         self.counts.shortened_indexes.load(Ordering::Relaxed)
     }
 
+    /// Catalog records this start found in the catalog without a chain
+    /// record in the integrity journal, and chained before it changed the
+    /// catalog: records an earlier run made durable and then died, or
+    /// failed its integrity work, before it chained them. Their chain
+    /// records are later in the chain than the changes are in the catalog.
+    /// The count is of the whole repair, known once the start is reported:
+    /// a start ended before its repair is has no handle, and what it
+    /// chained shows as the journal's length. Always 0 without a
+    /// `seal_interval` (karyos#1365).
+    #[must_use]
+    pub fn catalog_records_chained_at_start(&self) -> u64 {
+        self.counts.chained_at_start.load(Ordering::Relaxed)
+    }
+
     /// Allocations and frees the replication duties made so far.
     #[cfg(test)]
     pub(crate) fn replication_allocations(&self) -> u64 {
@@ -2150,6 +2167,34 @@ fn run_replay<D: Disk>(
 /// compaction moves a record in the log and keeps its bytes. Records are
 /// matched one for one, so the repair is idempotent: a death during it
 /// leaves the first of them chained, and the next start chains the rest.
+/// Only a catalog record of the journal counts: a segment seal has the
+/// same subject, and its digest is of bytes a client chose.
+///
+/// # Cost
+///
+/// One read of the log and of the journal at every start, and for each
+/// record chained one write and one sync, as any append to the journal:
+/// 1.1 to 1.8 ms a record measured on an XFS disk (karyos#1366), so a
+/// start chains some 17,000 records in 30 s. A death leaves one or two.
+/// Thousands are missing only after a run that kept recording once its
+/// integrity work failed, or when a `seal_interval` is first set on a
+/// directory whose catalog was never chained: that start chains the whole
+/// log.
+///
+/// A start that is ended before the repair is, as by a daemon's startup
+/// deadline, keeps every record it chained, and the next start chains the
+/// rest: such a directory needs a first start whose deadline is the
+/// records of its log times that rate, or several starts. A start that
+/// ends says how many it chained
+/// ([`ArchiveHandle::catalog_records_chained_at_start`]); while one still
+/// repairs, the journal's length shows it, 112 bytes a record.
+///
+/// The syncs are not batched. The journal's recovery cuts one torn record,
+/// the last, and refuses a damaged record before it
+/// ([`IntegrityJournal::open`]), which is sound only while at most one
+/// record is unsynced: of several records written under one sync, a power
+/// loss may damage any and keep the ones after it, and the journal would
+/// not open again.
 fn chain_unchained<D: Disk>(
     catalog: &mut Catalog<D>,
     journal: &mut IntegrityJournal<D>,
@@ -2256,11 +2301,17 @@ fn run<D>(
     };
     // A catalog record an earlier run left without its chain record is
     // chained before the catalog changes again (karyos#1365).
-    if let Some(integrity) = integrity.as_mut()
-        && let Err(error) = chain_unchained(&mut catalog, &mut integrity.journal)
-    {
-        let _ = ready.send(Err(error));
-        return;
+    if let Some(integrity) = integrity.as_mut() {
+        match chain_unchained(&mut catalog, &mut integrity.journal) {
+            Ok(chained) => outbox
+                .counts
+                .chained_at_start
+                .store(chained, Ordering::Relaxed),
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
     }
     // An offload a crash cut short is finished before any recording is
     // scanned (ADR-0104, decision 4): its local copy stops counting, its
