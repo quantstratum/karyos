@@ -18,6 +18,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use karyos::{
     Client, ClientCounterHandle, ClientError, ConflatedPollReport, ConflatedSubscription,
@@ -37,11 +39,12 @@ use karyos_archive::group::record::{self, Capture, Clock, JournalHeader, MAX_INL
 use karyos_archive::segment::SyncPolicy;
 
 /// A view of the test's own: one value per poll, then the view's close
-/// if it has one.
+/// if it has one. It counts the polls it answers.
 struct Scripted {
     config: ConflationConfig,
     values: VecDeque<(u32, Vec<u8>, u64, Freshness)>,
     close: Option<ViewTerminal>,
+    polls: Arc<AtomicU32>,
 }
 
 impl Scripted {
@@ -50,6 +53,7 @@ impl Scripted {
             config,
             values: VecDeque::new(),
             close: None,
+            polls: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -60,6 +64,7 @@ impl ConflatedSource for Scripted {
     }
 
     fn poll_one(&mut self, handler: &mut ValueHandler<'_>) -> Result<u32, ClientError> {
+        let _ = self.polls.fetch_add(1, Ordering::Relaxed);
         match (self.values.pop_front(), self.close) {
             (Some((key, value, version, freshness)), _) => {
                 handler(key, &value, version, freshness);
@@ -176,7 +181,9 @@ impl Handler for Collect {
 
 /// A source written against the two supported crates feeds a real
 /// Gateway: each value reaches the handler as an event of the group with
-/// its key, version and freshness, and the view's close ends it.
+/// its key, version and freshness. Once the source answers that its view
+/// closed, the Gateway does not poll it again: of six dispatches, three
+/// reach the source, the two values and the close.
 #[test]
 fn an_external_conflated_source_feeds_the_live_gateway() {
     let (mut gateway, mut job, dir) = gateway("feeds");
@@ -190,6 +197,7 @@ fn an_external_conflated_source_feeds_the_live_gateway() {
         end: 128,
         reason: 99,
     });
+    let polls = Arc::clone(&source.polls);
     let view = gateway.add_conflated(Box::new(source), 5, 1).unwrap();
 
     let mut handler = Collect(Vec::new());
@@ -204,6 +212,11 @@ fn an_external_conflated_source_feeds_the_live_gateway() {
     }
 
     assert_eq!(events, [1, 2], "one event of the group per value");
+    assert_eq!(
+        polls.load(Ordering::Relaxed),
+        3,
+        "a closed view was polled again"
+    );
     assert_eq!(
         handler.0,
         [
@@ -316,7 +329,10 @@ fn a_views_close_poll_report_and_counts_are_named_through_the_facade() {
 
 /// Uses a view and its counters by name; compiling is the test. A real
 /// view and a real counter come from a client of a running driver.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "compiled, never called: no supported path builds a real view here"
+)]
 fn a_view_and_its_counters_through_the_facade<C: Connection>(
     client: &mut Client<C>,
     view: ConflatedSubscription,
