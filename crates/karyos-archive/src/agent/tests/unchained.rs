@@ -405,24 +405,29 @@ fn unchained_catalog_on(name: &str, streams: &[i32], stopped: u64) -> PathBuf {
     let dir = temp_dir(name);
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     for stream_id in streams.iter().copied() {
-        catalog
-            .start(NewRecording {
-                stream_id,
-                session_id: 3,
-                channel: b"karyos:ipc",
-                start: 0,
-                start_time_ns: 0,
-                geometry: Geometry::new(4096, 8192).unwrap(),
-                policy: SyncPolicy::PerSegment,
-                format: format(),
-                required: false,
-            })
-            .unwrap();
+        start_on(&mut catalog, stream_id);
     }
     for id in 1..=stopped {
         catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
     }
     dir
+}
+
+/// Starts a recording of `stream_id` in `catalog`.
+fn start_on(catalog: &mut Catalog<StdDisk>, stream_id: i32) {
+    catalog
+        .start(NewRecording {
+            stream_id,
+            session_id: 3,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry: Geometry::new(4096, 8192).unwrap(),
+            policy: SyncPolicy::PerSegment,
+            format: format(),
+            required: false,
+        })
+        .unwrap();
 }
 
 /// A long repair that every start is cut out of, as by a start deadline,
@@ -820,6 +825,157 @@ fn a_record_the_journal_contradicts_is_left_unchained_and_counted() {
                 (STOPPED, 3, 1),
             ]
         );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A recording is named as contradicted whether or not any of its records
+/// lacks a chain record. The stop of recording 2 is cut from a log the
+/// journal chains whole: every record the log still holds is chained, so
+/// nothing is left unchained or counted, and only the journal's record of
+/// the stop tells. The repair names recording 2, with nothing to chain and
+/// when it chains another recording's leftover in the same call. A start
+/// reports it, settles the recording it finds open with a new stop, which
+/// it chains as any record it writes, and the next start reports it again:
+/// the journal still holds the stop that was cut.
+#[test]
+fn a_recording_with_a_record_gone_is_named_though_all_it_has_left_is_chained() {
+    let dir = unchained_catalog("unchained-cut", false);
+    {
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        assert_eq!(
+            chain_unchained(&mut catalog, &mut journal).unwrap(),
+            chained_only(4)
+        );
+    }
+    let before = catalog_seals(&dir);
+    let named = |chained: u64| Repair {
+        chained,
+        conflicting: 0,
+        contradicted: vec![2],
+    };
+    let repair = || {
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        chain_unchained(&mut catalog, &mut journal).unwrap()
+    };
+
+    // The log without its last record, the stop of recording 2.
+    let whole = std::fs::read(dir.join(CATALOG)).unwrap();
+    let own = record_ranges(&dir);
+    let cut = whole[..own[3].start].to_vec();
+    std::fs::write(dir.join(CATALOG), &cut).unwrap();
+    assert_eq!(
+        chained(&dir),
+        [(STARTED, 1, 1), (STARTED, 2, 1), (STOPPED, 1, 1)]
+    );
+    for _ in 0..2 {
+        assert_eq!(repair(), named(0));
+        assert_eq!(catalog_seals(&dir), before);
+    }
+
+    // With the start of a recording 3 the journal knows nothing of.
+    let other = unchained_catalog_on("unchained-cut-other", &[10, 10, 10], 0);
+    let theirs = std::fs::read(other.join(CATALOG)).unwrap();
+    let mut more = cut;
+    more.extend_from_slice(&theirs[record_ranges(&other)[2].clone()]);
+    std::fs::write(dir.join(CATALOG), &more).unwrap();
+    std::fs::remove_dir_all(&other).unwrap();
+    assert_eq!(repair(), named(1));
+    assert_eq!(repair(), named(0));
+    assert_eq!(
+        chained(&dir),
+        [
+            (STARTED, 1, 1),
+            (STARTED, 2, 1),
+            (STOPPED, 1, 1),
+            (STARTED, 3, 1),
+        ]
+    );
+
+    for _ in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.catalog_records_chained_at_start(), 0);
+        assert_eq!(agent.catalog_records_in_conflict_at_start(), 0);
+        assert_eq!(agent.recordings_in_conflict_at_start(), [2]);
+        agent.shutdown().unwrap();
+        let mut now = chained(&dir);
+        now.sort_unstable();
+        assert_eq!(
+            now,
+            [
+                (STARTED, 1, 1),
+                (STARTED, 2, 1),
+                (STARTED, 3, 1),
+                (STOPPED, 1, 1),
+                (STOPPED, 2, 1),
+                (STOPPED, 3, 1),
+            ]
+        );
+        // The four from before the cut, the start of recording 3, and
+        // the two stops the first of these starts settled.
+        let seals = catalog_seals(&dir);
+        assert_eq!(seals[..before.len()], before[..]);
+        assert_eq!(seals.len(), before.len() + 3);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Recording 0, the id watermark, is not held to its chain records: each
+/// compaction replaces it. After a second compaction, with another
+/// watermark, the journal chains a watermark the log no longer holds; the
+/// repair chains the new one and finds nothing in conflict.
+#[test]
+fn a_second_compaction_chains_its_new_watermark() {
+    let dir = unchained_catalog("unchained-watermarks", false);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog.compact().unwrap();
+    drop(catalog);
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.catalog_records_chained_at_start(), 5);
+    agent.shutdown().unwrap();
+    let first: Vec<Digest> = catalog_records(&dir)
+        .iter()
+        .filter(|record| record.0 == NEXT_ID)
+        .map(|record| record.3)
+        .collect();
+
+    // A third recording moves the watermark.
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    start_on(&mut catalog, 10);
+    catalog.stop(3, 0, 0, StopReason::Empty, false).unwrap();
+    catalog.compact().unwrap();
+    drop(catalog);
+    let second: Vec<Digest> = catalog_records(&dir)
+        .iter()
+        .filter(|record| record.0 == NEXT_ID)
+        .map(|record| record.3)
+        .collect();
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert_ne!(first, second);
+
+    for chained_now in [3, 0] {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.catalog_records_chained_at_start(), chained_now);
+        assert_eq!(agent.catalog_records_in_conflict_at_start(), 0);
+        assert!(agent.recordings_in_conflict_at_start().is_empty());
+        agent.shutdown().unwrap();
+        assert_eq!(
+            chained(&dir),
+            [
+                (NEXT_ID, 0, 1),
+                (STARTED, 1, 1),
+                (STOPPED, 1, 1),
+                (STARTED, 2, 1),
+                (STOPPED, 2, 1),
+                (STARTED, 3, 1),
+                (STOPPED, 3, 1),
+            ]
+        );
+        // The five of the first start, then the new watermark and the
+        // third recording's two.
+        assert_eq!(catalog_seals(&dir).len(), 8);
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

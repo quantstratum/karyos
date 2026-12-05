@@ -1874,6 +1874,12 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
 /// recording 1 and does not chain its record; the fourth logs the error
 /// again and no warning.
 ///
+/// Last, recording 1's own `Started` is put back and the stop the third
+/// run settled for recording 3, which that run chained, is cut from the
+/// catalog: every record the catalog holds is chained, and the fifth
+/// `karyosd` still logs the error, naming recording 3 with no record left
+/// unchained, and no warning.
+///
 /// Both lines come from the first duty cycle after the start line, so
 /// each run answers a probe, which a duty cycle does, before it is
 /// stopped.
@@ -1943,14 +1949,29 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
     let archive = dir.with_extension("archive");
     catalog(&archive, &[STREAM, STREAM], 2);
 
-    // Each run: the warning's count, and whether the conflict is logged.
+    // Each run: the warning's count, and the conflict line's fields.
+    let replaced = ["catalog_records=1", "recordings=1", "listed=[1]"];
+    let cut = ["catalog_records=0", "recordings=1", "listed=[3]"];
     let runs = [
-        ("first", Some(4), false),
-        ("second", None, false),
-        ("third", Some(1), true),
-        ("fourth", None, true),
+        ("first", Some(4), None),
+        ("second", None, None),
+        ("third", Some(1), Some(replaced)),
+        ("fourth", None, Some(replaced)),
+        ("fifth", None, Some(cut)),
     ];
+    let mut original = Vec::new();
     for (run, chained, conflict) in runs {
+        if run == "fifth" {
+            // Recording 1's own start again, and the log without its last
+            // record, the stop of recording 3.
+            let now = std::fs::read(archive.join(CATALOG)).unwrap();
+            let held = records(&now);
+            assert_eq!(held.len(), 6);
+            let mut changed = now[..held[0].start].to_vec();
+            changed.extend_from_slice(&original);
+            changed.extend_from_slice(&now[held[1].start..held[5].start]);
+            std::fs::write(archive.join(CATALOG), &changed).unwrap();
+        }
         if run == "third" {
             // The log's own records but the first, which comes from
             // another catalog, as does a third recording's start.
@@ -1960,6 +1981,7 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
             let theirs = std::fs::read(other.join(CATALOG)).unwrap();
             let (own, others) = (records(&mine), records(&theirs));
             assert_eq!((own.len(), others.len()), (4, 3));
+            original = mine[own[0].clone()].to_vec();
             let mut changed = mine[..own[0].start].to_vec();
             changed.extend_from_slice(&theirs[others[0].clone()]);
             changed.extend_from_slice(&mine[own[1].start..]);
@@ -2000,10 +2022,10 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
             .lines()
             .filter(|line| line.contains(CONFLICT))
             .collect();
-        if conflict {
+        if let Some(fields) = conflict {
             assert_eq!(lines.len(), 1, "{run}:\n{logged}");
             assert!(lines[0].contains("ERROR"), "{run}: {}", lines[0]);
-            for field in ["catalog_records=1", "recordings=1", "listed=[1]"] {
+            for field in fields {
                 assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
             }
             assert!(!lines[0].contains("stopped"), "{run}: {}", lines[0]);

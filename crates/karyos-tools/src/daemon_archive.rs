@@ -546,8 +546,8 @@ pub struct DaemonArchive {
     /// The catalog records the agent's start chained, still to log; 0 once
     /// logged, and when it chained none (karyos#1365).
     chained_at_start: u64,
-    /// The catalog records the agent's start left unchained because the
-    /// journal contradicts the catalog, and their recordings, still to
+    /// The recordings the agent's start found contradicted by the
+    /// journal, and their catalog records it left unchained, still to
     /// log; 0 and none once logged (karyos#1365).
     conflict_at_start: (u64, Vec<u64>),
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
@@ -810,11 +810,14 @@ impl DaemonArchive {
     /// recording after its integrity work failed, or the catalog is older
     /// than its sealing.
     ///
-    /// As an error, the catalog records it left unchained because the
-    /// journal chains other bytes for their recordings
-    /// ([`ArchiveHandle::catalog_records_in_conflict_at_start`]), with
-    /// those recordings, at most [`CONFLICTS_LOGGED`] of them: the catalog
-    /// and the journal disagree, which no unclean stop explains.
+    /// As an error, the recordings the journal contradicts
+    /// ([`ArchiveHandle::recordings_in_conflict_at_start`]), at most
+    /// [`CONFLICTS_LOGGED`] of them, with the count of their catalog
+    /// records it left unchained
+    /// ([`ArchiveHandle::catalog_records_in_conflict_at_start`], which is
+    /// 0 when a record is gone from the catalog and the rest are chained):
+    /// the catalog and the journal disagree, which no unclean stop
+    /// explains.
     ///
     /// A start that found neither logs nothing. The start cannot log:
     /// the daemon installs its log subscriber after it, so the first
@@ -830,15 +833,15 @@ impl DaemonArchive {
             );
         }
         let (conflicting, recordings) = std::mem::take(&mut self.conflict_at_start);
-        if conflicting > 0 {
-            let listed = recordings.get(..CONFLICTS_LOGGED).unwrap_or(&recordings);
+        if !recordings.is_empty() {
             tracing::error!(
-                catalog_records = conflicting,
                 recordings = recordings.len(),
-                listed = ?listed,
-                "archive catalog and integrity journal disagree: the journal chains catalog \
-                 records of these recordings that the catalog does not hold, so their \
-                 catalog records without a chain record were left unchained"
+                listed = ?conflicts_logged(&recordings),
+                catalog_records = conflicting,
+                "archive catalog and integrity journal disagree about these recordings: the \
+                 journal chains catalog records of them that the catalog does not hold; \
+                 their catalog records found without a chain record were left unchained, \
+                 and every start reports this"
             );
         }
     }
@@ -1020,6 +1023,11 @@ fn start_agent(
 
 /// The recordings one conflict line lists at most (karyos#1365).
 const CONFLICTS_LOGGED: usize = 32;
+
+/// The recordings a conflict line lists: the first [`CONFLICTS_LOGGED`].
+fn conflicts_logged(recordings: &[u64]) -> &[u64] {
+    recordings.get(..CONFLICTS_LOGGED).unwrap_or(recordings)
+}
 
 /// Runs `start` on a thread of its own ([`START_THREAD`]) and `serve` on
 /// the calling thread, with `driver`, until `start` has returned; returns
@@ -1344,6 +1352,19 @@ mod tests {
         );
         assert_ne!(clock(1).clock, clock(2).clock);
         assert_eq!(clock(1).granularity, 1000);
+    }
+
+    /// A conflict line lists the first recordings, [`CONFLICTS_LOGGED`]
+    /// at most, in the order given.
+    #[test]
+    fn a_conflict_line_lists_at_most_its_cap_of_recordings() {
+        let recordings: Vec<u64> = (1..=40).collect();
+        assert_eq!(CONFLICTS_LOGGED, 32);
+        assert_eq!(conflicts_logged(&recordings), &recordings[..32]);
+        assert_eq!(conflicts_logged(&recordings[..32]), &recordings[..32]);
+        assert_eq!(conflicts_logged(&recordings[..33]), &recordings[..32]);
+        assert_eq!(conflicts_logged(&recordings[..3]), [1, 2, 3]);
+        assert!(conflicts_logged(&[]).is_empty());
     }
 
     /// An unreadable archive directory refuses the recording, never

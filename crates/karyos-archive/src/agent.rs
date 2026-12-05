@@ -1119,7 +1119,8 @@ struct Counts {
     /// Catalog records the start left unchained because the journal
     /// chains other bytes for their recording (karyos#1365).
     conflicting_at_start: AtomicU64,
-    /// The recordings of those records, each once, in ascending order.
+    /// The recordings the journal contradicts, each once, in ascending
+    /// order, with or without such a record (karyos#1365).
     contradicted_at_start: std::sync::Mutex<Vec<u64>>,
     /// Signing polls refused because the shared signer's lock is
     /// poisoned (karyos#1128).
@@ -1792,8 +1793,10 @@ impl ArchiveHandle {
     /// record and its chain record does. The records stay unchained and
     /// every start counts them again; nothing is chained over bytes that
     /// contradict the chain, and the start goes on.
-    /// [`ArchiveHandle::recordings_in_conflict_at_start`] names their
-    /// recordings. Always 0 without a `seal_interval` (karyos#1365).
+    /// [`ArchiveHandle::recordings_in_conflict_at_start`] names the
+    /// recordings, and is the whole report: this count is 0 for a
+    /// recording that lost a record while the rest are chained. Always 0
+    /// without a `seal_interval` (karyos#1365).
     ///
     /// A catalog compacted by a caller of the crate
     /// ([`crate::catalog::Catalog::compact`]) while it held a `Started` in
@@ -1804,10 +1807,18 @@ impl ArchiveHandle {
         self.counts.conflicting_at_start.load(Ordering::Relaxed)
     }
 
-    /// The recordings of the records
-    /// [`ArchiveHandle::catalog_records_in_conflict_at_start`] counts, each
-    /// once, in ascending order: those whose catalog records and chain
-    /// records disagree (karyos#1365).
+    /// The recordings this start found contradicted by the integrity
+    /// journal, each once, in ascending order: the journal chains a
+    /// catalog record of the recording over bytes none of the recording's
+    /// catalog records has, while the catalog still holds the recording.
+    /// Their records without a chain record, if any, are the ones
+    /// [`ArchiveHandle::catalog_records_in_conflict_at_start`] counts; a
+    /// recording is listed with none when a record of it is gone from the
+    /// catalog and the rest are chained. The journal is append only, so a
+    /// recording listed once is listed at every start for as long as the
+    /// directory lives; what this run writes for it afterwards, as the
+    /// stop its settle appends when it finds it open, is chained as any
+    /// other record (karyos#1365).
     #[must_use]
     pub fn recordings_in_conflict_at_start(&self) -> Vec<u64> {
         self.counts
@@ -2197,7 +2208,9 @@ struct Repair {
     /// Records left unchained: the journal chains other bytes for their
     /// recording.
     conflicting: u64,
-    /// The recordings of those records, each once, in ascending order.
+    /// The recordings the journal contradicts, each once, in ascending
+    /// order: those of the records left unchained, and those all of whose
+    /// remaining records are chained.
     contradicted: Vec<u64>,
 }
 
@@ -2230,11 +2243,20 @@ struct Repair {
 /// with a chain record over bytes its log records do not have was changed
 /// under its journal: its unchained records are not chained, since that
 /// would chain, and sign, bytes that contradict what the chain holds.
-/// They are counted apart ([`Repair::conflicting`]) with their recordings,
-/// at every start, and stay as they are for whoever examines the
-/// directory; the start goes on, as it does for an index found shortened
-/// below its seals. Recording 0, the id watermark, is not held to this: a
-/// compaction replaces it.
+/// They are counted apart ([`Repair::conflicting`]), at every start, and
+/// stay as they are for whoever examines the directory; the start goes
+/// on, as it does for an index found shortened below its seals. The
+/// recording is named ([`Repair::contradicted`]) whether or not it has an
+/// unchained record: when a record was cut from the log, every remaining
+/// one is chained and only the journal's record tells. The journal is
+/// append only, so it is named at every start for as long as the
+/// directory lives. Only the records found unchained are withheld: what
+/// the Archive writes for the recording afterwards, as the stop its
+/// settle appends when it finds it open, is a true record of this run and
+/// is chained as any other. A recording with
+/// no record left in the log is not held to this: a forgotten recording
+/// leaves the log whole at a compaction. Nor is recording 0, the id
+/// watermark, which a compaction replaces.
 ///
 /// One change that is no tampering reads as a conflict:
 /// [`Catalog::compact`] writes every record anew from what it decoded, so
@@ -2311,13 +2333,15 @@ fn chain_unchained<D: Disk>(
             let _ = contradicted.insert(record.subject);
         }
     })?;
+    // Reported whether or not any of their records lacks a chain record:
+    // a record cut from the log leaves every remaining one chained.
+    repair.contradicted = contradicted.iter().copied().collect();
     if held.values().all(|(logged, chained)| chained == logged) {
         return Ok(repair);
     }
     // The records the journal chains are the first of their bytes: the
     // rest are chained, in log order, at their offsets, but for those of a
     // recording the journal contradicts.
-    let mut left_out = std::collections::BTreeSet::new();
     catalog.logged(|recording, offset, bytes| {
         let Some((_, chained)) = held.get_mut(&(recording, digest(bytes))) else {
             return Ok(());
@@ -2331,7 +2355,6 @@ fn chain_unchained<D: Disk>(
                 .conflicting
                 .checked_add(1)
                 .ok_or(IntegrityError::Overflow)?;
-            let _ = left_out.insert(recording);
             return Ok(());
         }
         journal.record_catalog_change(recording, offset, bytes)?;
@@ -2341,7 +2364,6 @@ fn chain_unchained<D: Disk>(
             .ok_or(IntegrityError::Overflow)?;
         Ok::<_, AgentError>(())
     })?;
-    repair.contradicted = left_out.into_iter().collect();
     Ok(repair)
 }
 
