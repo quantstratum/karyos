@@ -314,6 +314,12 @@ refused "$(printf '%s\n' \
     'impl<T: Into<[u8; 1 << 2]>> Leak<T> {' \
     '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
     '}')" "karyos/src/lib.rs:$after: $unread"
+# Read, not compiled: a list that never closes is refused too.
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<Option<u8>> Leak<T> {' \
+    '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
 refused "$(printf '%s\n' \
     'pub struct Leak;' \
     'impl Leak {' \
