@@ -24,6 +24,16 @@
 //!   `StartRecording`, with the correlation ids of [`DAEMON_REQUESTER`],
 //!   and are audited alike. A shutdown stops them through the control
 //!   path, then the agent, then hands the driver back.
+//! - **Start.** Two parts of the start wait for the disk or for the
+//!   agent: opening the replicas' stores, and starting the agent (the
+//!   trust file read, the catalog and journals the agent makes durable
+//!   before it reports, and its first two calls). Each runs on a thread of
+//!   its own ([`START_THREAD`]), which ends with it, while the caller's
+//!   thread, the driver's only owner, serves the driver (karyos#1356).
+//!   Those cycles answer probes and tools and admit no client: the daemon
+//!   asked its driver to hold each `Hello` until the start is declared. So
+//!   no client exists before the first cycle of the daemon's loop, which
+//!   is also the one that asks for the boot recordings, as before.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -68,6 +78,10 @@ pub const DAEMON_REQUESTER: u64 = 0xFFFF_FFFF << 32;
 /// How long a clean shutdown waits, at most, for the signer to sign the
 /// last heads (the integrity journal's and the time evidence entries').
 pub const SHUTDOWN_SIGNING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The name of the thread a part of the start that waits for the disk
+/// runs on, for as long as that part lasts.
+pub const START_THREAD: &str = "karyosd-start";
 
 /// Concurrent handles on the request stream at once.
 pub const REQUEST_PUBLISHERS: u8 = 8;
@@ -549,6 +563,12 @@ impl DaemonArchive {
     /// Returns the Archive and the control streams, which the daemon
     /// removes at shutdown.
     ///
+    /// The replicas' stores and the agent's start wait for the disk. While
+    /// they do, `serve` is called with the driver on the calling thread,
+    /// again and again and at least once: the caller runs a duty cycle and
+    /// idles there, so the driver's admission socket is served throughout
+    /// (karyos#1356). The driver never leaves the calling thread.
+    ///
     /// # Errors
     ///
     /// [`ArchiveStartError`]; the driver is dropped with what it holds.
@@ -556,6 +576,7 @@ impl DaemonArchive {
         mut driver: EmbeddedDriver<SharedTerms>,
         terms: &TermOptions,
         options: &ArchiveOptions,
+        mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>),
     ) -> Result<(Self, Vec<StreamHandle>), ArchiveStartError> {
         let mut configs = control_configs(terms, options)?.into_iter();
         let (Some(requests_config), Some(responses_config)) = (configs.next(), configs.next())
@@ -609,14 +630,31 @@ impl DaemonArchive {
             options.trusted_network,
         )
         .map_err(|error| ArchiveStartError::Agent(error.to_string()))?;
-        let replicas = crate::daemon_replica::Replicas::start(
+        // The replicas' stores are opened on a thread of their own while
+        // the driver is served here; their subscriptions are the driver's,
+        // taken here.
+        let replica_error = |error: crate::daemon_replica::ReplicaStartError| {
+            ArchiveStartError::Agent(error.to_string())
+        };
+        let open_replicas = || {
+            crate::daemon_replica::Replicas::open(
+                &options.dir,
+                &options.replicas,
+                options.trusted_network,
+            )
+        };
+        let opened = if options.replicas.is_empty() {
+            open_replicas()
+        } else {
+            serving_while(&mut driver, &mut serve, open_replicas)?
+        }
+        .map_err(replica_error)?;
+        let replicas = crate::daemon_replica::Replicas::subscribe(
             &mut driver,
-            &options.dir,
             options.copy_location.unwrap_or([0; 32]),
-            &options.replicas,
-            options.trusted_network,
+            opened,
         )
-        .map_err(|error| ArchiveStartError::Agent(error.to_string()))?;
+        .map_err(replica_error)?;
         let handle = ArchiveStartError::Handle;
         let reading = Requests(driver.subscribe(requests, Role::Required).map_err(handle)?);
         let writing = Responses(driver.publication(responses).map_err(handle)?);
@@ -655,49 +693,11 @@ impl DaemonArchive {
             }
             None => None,
         };
-        if options.time_evidence {
-            let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
-            std::fs::create_dir_all(&entries).map_err(|error| {
-                ArchiveStartError::Agent(format!("{}: {error}", entries.display()))
-            })?;
-        }
-        let config = AgentConfig::default()
-            .with_seal_interval(Some(options.seal_interval))
-            .with_copy_location(options.copy_location)
-            .with_retention_policy(options.retention)
-            // A clean shutdown waits for the last heads' signatures, so
-            // the final range gets its evidence.
-            .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT);
-        let agent = match &options.signer {
-            None => ArchiveHandle::spawn(StdDisk, &options.dir, config),
-            Some(signer) => ArchiveHandle::spawn_signing(
-                StdDisk,
-                &options.dir,
-                config,
-                signing(options, signer)?,
-            ),
-        }
-        .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
-        if let Some(source) = configured_calibration_source(options) {
-            agent
-                .set_calibration_source(source)
-                .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
-        }
-        // The trace recording the boot recordings start is declared
-        // before it is asked for (ADR-0117, point 9: one per run).
-        if let (Some(trace), Some(clock)) = (&options.trace, declared) {
-            agent
-                .declare_trace_recording(karyos_archive::agent::TraceRecording::new(
-                    trace.stream_id,
-                    trace.session_id,
-                    b"karyos:ipc".to_vec(),
-                    clock,
-                    trace.calibration_wait,
-                ))
-                .map_err(|error| {
-                    ArchiveStartError::Agent(format!("--archive-trace-clock: {error}"))
-                })?;
-        }
+        // The agent's start waits for the disk and for the agent, on its
+        // own thread; the driver stays here and is served meanwhile.
+        let agent = serving_while(&mut driver, &mut serve, move || {
+            start_agent(options, declared)
+        })??;
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -904,6 +904,92 @@ impl DaemonArchive {
     }
 }
 
+/// Starts the agent in `options.dir` as `options` configure it: the
+/// time evidence entries' directory, the trust file, the agent itself,
+/// which reports once its catalog and journals are durable, then its
+/// calibration source and the trace recording it starts next, `declared`
+/// its clock. Everything here waits for the disk or for the agent, and
+/// nothing needs the driver: [`DaemonArchive::start`] runs it on a thread
+/// of its own.
+///
+/// # Errors
+///
+/// [`ArchiveStartError::Agent`].
+fn start_agent(
+    options: &ArchiveOptions,
+    declared: Option<karyos_archive::integrity::time_producer::EventClock>,
+) -> Result<ArchiveHandle, ArchiveStartError> {
+    if options.time_evidence {
+        let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
+        std::fs::create_dir_all(&entries)
+            .map_err(|error| ArchiveStartError::Agent(format!("{}: {error}", entries.display())))?;
+    }
+    let config = AgentConfig::default()
+        .with_seal_interval(Some(options.seal_interval))
+        .with_copy_location(options.copy_location)
+        .with_retention_policy(options.retention)
+        // A clean shutdown waits for the last heads' signatures, so
+        // the final range gets its evidence.
+        .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT);
+    let agent = match &options.signer {
+        None => ArchiveHandle::spawn(StdDisk, &options.dir, config),
+        Some(signer) => {
+            ArchiveHandle::spawn_signing(StdDisk, &options.dir, config, signing(options, signer)?)
+        }
+    }
+    .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
+    if let Some(source) = configured_calibration_source(options) {
+        agent
+            .set_calibration_source(source)
+            .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
+    }
+    // The trace recording the boot recordings start is declared
+    // before it is asked for (ADR-0117, point 9: one per run).
+    if let (Some(trace), Some(clock)) = (&options.trace, declared) {
+        agent
+            .declare_trace_recording(karyos_archive::agent::TraceRecording::new(
+                trace.stream_id,
+                trace.session_id,
+                b"karyos:ipc".to_vec(),
+                clock,
+                trace.calibration_wait,
+            ))
+            .map_err(|error| ArchiveStartError::Agent(format!("--archive-trace-clock: {error}")))?;
+    }
+    Ok(agent)
+}
+
+/// Runs `start` on a thread of its own ([`START_THREAD`]) and `serve` on
+/// the calling thread, with `driver`, until `start` has returned; returns
+/// what it returned. `serve` runs at least once, and the driver is never
+/// shared: only the calling thread touches it.
+///
+/// # Errors
+///
+/// [`ArchiveStartError::Agent`] when the thread cannot be created, or when
+/// `start` panicked.
+fn serving_while<T: Send>(
+    driver: &mut EmbeddedDriver<SharedTerms>,
+    mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>),
+    start: impl FnOnce() -> T + Send,
+) -> Result<T, ArchiveStartError> {
+    std::thread::scope(|scope| {
+        let started = std::thread::Builder::new()
+            .name(START_THREAD.to_owned())
+            .spawn_scoped(scope, start)
+            .map_err(|error| ArchiveStartError::Agent(format!("start thread: {error}")))?;
+        loop {
+            serve(driver);
+            if started.is_finished() {
+                break;
+            }
+        }
+        started
+            .join()
+            .map_err(|_| ArchiveStartError::Agent("the start thread panicked".to_owned()))
+    })
+}
+
 /// The trace stream's self message (ADR-0117, point 1): the namespace word
 /// the driver writes for a journal in its own time namespace (T2's
 /// [`TimeNamespace::Same`]), the namespace's inode when readable, and the
@@ -1055,6 +1141,62 @@ mod tests {
             segment_length: 0,
             channel: "karyos:ipc",
         }
+    }
+
+    /// karyos#1356: while a start runs on its own thread, the driver is
+    /// served on the calling thread, which alone touches it, until the
+    /// start has returned, and at least once; a start that panicked is an
+    /// error of the Archive's start.
+    #[test]
+    fn the_driver_is_served_on_its_own_thread_while_the_start_runs() {
+        let base = std::env::temp_dir();
+        let dir = base.join(format!("karyosd-serving-while-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut host = host(&dir, &base, 0);
+        let owner = std::thread::current().id();
+
+        // The start waits until the driver was served three times. Nothing
+        // may panic while it waits: the scope would wait for the start,
+        // which waits for the third cycle, and the test would hang where
+        // it should fail. What each cycle saw is kept and asserted once
+        // the start has returned.
+        let (served, wait) = std::sync::mpsc::channel();
+        let mut cycles = Vec::new();
+        let name = serving_while(
+            host.driver_mut(),
+            |driver| {
+                cycles.push((std::thread::current().id(), driver.do_work().is_ok()));
+                if cycles.len() == 3 {
+                    let _ = served.send(());
+                }
+            },
+            move || {
+                let _ = wait.recv();
+                std::thread::current().name().map(str::to_owned)
+            },
+        )
+        .unwrap();
+        assert_eq!(name.as_deref(), Some(START_THREAD));
+        assert!(cycles.len() >= 3, "{cycles:?}");
+        assert!(
+            cycles.iter().all(|cycle| *cycle == (owner, true)),
+            "{owner:?}: {cycles:?}"
+        );
+
+        // A start that returns at once: the driver is still served once.
+        let mut cycles = 0_u32;
+        serving_while(host.driver_mut(), |_| cycles += 1, || ()).unwrap();
+        assert!(cycles >= 1);
+
+        // A start that panics.
+        let panicked = serving_while(host.driver_mut(), |_| {}, || -> u8 { panic!("the start") });
+        assert_eq!(
+            panicked,
+            Err(ArchiveStartError::Agent(
+                "the start thread panicked".to_owned()
+            ))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// H3: a recording is refused while the archive's file system is below

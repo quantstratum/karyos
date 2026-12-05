@@ -303,9 +303,21 @@ fn open_replica<D: Disk + Clone>(
     Ok((store, journal, copies))
 }
 
+/// The replicas' stores, opened ([`Replicas::open`]) and not yet
+/// subscribed ([`Replicas::subscribe`]).
+pub struct OpenedReplicas(Vec<(ReplicaOption, PathBuf, Opened<StdDisk>)>);
+
+impl std::fmt::Debug for OpenedReplicas {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("OpenedReplicas")
+            .field(&self.0.len())
+            .finish()
+    }
+}
+
 impl Replicas {
     /// Opens each replica's store and subscribes its stream at its bind
-    /// endpoint.
+    /// endpoint: [`Replicas::open`], then [`Replicas::subscribe`].
     ///
     /// # Errors
     ///
@@ -317,6 +329,24 @@ impl Replicas {
         options: &[ReplicaOption],
         trusted_network: bool,
     ) -> Result<Self, ReplicaStartError> {
+        let opened = Self::open(archive, options, trusted_network)?;
+        Self::subscribe(driver, location, opened)
+    }
+
+    /// Opens each replica's store under `archive`, in the order of
+    /// `options`: the part of a start that waits for the disk. It needs no
+    /// driver, so the daemon runs it apart from the thread that serves its
+    /// driver (karyos#1356).
+    ///
+    /// # Errors
+    ///
+    /// [`ReplicaStartError::Untrusted`], [`ReplicaStartError::Duplicate`]
+    /// and [`ReplicaStartError::Store`].
+    pub fn open(
+        archive: &Path,
+        options: &[ReplicaOption],
+        trusted_network: bool,
+    ) -> Result<OpenedReplicas, ReplicaStartError> {
         if !options.is_empty() && !trusted_network {
             return Err(ReplicaStartError::Untrusted);
         }
@@ -330,10 +360,28 @@ impl Replicas {
                 return Err(ReplicaStartError::Duplicate(option.recording_id));
             }
         }
-        let mut listeners = Vec::with_capacity(options.len());
+        let mut opened = Vec::with_capacity(options.len());
         for option in options {
             let dir = replica_dir(archive, option.recording_id);
-            let (store, journal, copies) = open_replica(&StdDisk, &dir, option.recording_id)?;
+            let stores = open_replica(&StdDisk, &dir, option.recording_id)?;
+            opened.push((*option, dir, stores));
+        }
+        Ok(OpenedReplicas(opened))
+    }
+
+    /// Subscribes the stream of each opened replica at its bind endpoint,
+    /// in their order; `location` is this copy's.
+    ///
+    /// # Errors
+    ///
+    /// [`ReplicaStartError::Subscribe`].
+    pub fn subscribe(
+        driver: &mut EmbeddedDriver<SharedTerms>,
+        location: [u8; 32],
+        opened: OpenedReplicas,
+    ) -> Result<Self, ReplicaStartError> {
+        let mut listeners = Vec::with_capacity(opened.0.len());
+        for (option, dir, (store, journal, copies)) in opened.0 {
             let subscription = driver
                 .add_network_subscription(option.stream_id, &listen_channel(option.bind))
                 .map_err(ReplicaStartError::Subscribe)?;
@@ -347,7 +395,7 @@ impl Replicas {
             let replica = Replica::new(location, 0, Enforcement::Unsupported)
                 .with_profile(ArrivalProfile::Trusted);
             listeners.push(ReplicaListener {
-                option: *option,
+                option,
                 subscription,
                 image: None,
                 newest: None,

@@ -1308,6 +1308,12 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     pub(crate) started_at: u64,
     /// Where the host's startup stands (R-CORE-35).
     pub(crate) startup: Startup,
+    /// Whether the host declared its startup
+    /// ([`EmbeddedDriver::startup_complete`]), in time or late.
+    pub(crate) startup_declared: bool,
+    /// Whether a client's `Hello` waits for the host to declare its
+    /// startup ([`EmbeddedDriver::hold_hellos_until_startup_complete`]).
+    pub(crate) holding_hellos: bool,
     pub(crate) counters: DriverCounters,
     /// The client counters region and the owner of each allocated cell.
     pub(crate) client_counters: ClientCounters,
@@ -1826,6 +1832,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             admitting: true,
             started_at,
             startup: Startup::Pending,
+            startup_declared: false,
+            holding_hellos: false,
             clock,
             next_export: 1,
             holding: Vec::new(),
@@ -2305,13 +2313,68 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// deadline passes**, and a probe then stops the pod. Returns whether
     /// startup is complete: false when the deadline had already passed,
     /// which this call does not undo. Calling it again has no effect.
+    ///
+    /// The call, in time or late, also ends
+    /// [`EmbeddedDriver::hold_hellos_until_startup_complete`]: the `Hello`s
+    /// held are answered by the next duty cycle.
     pub fn startup_complete(&mut self) -> bool {
+        self.startup_declared = true;
+        self.holding_hellos = false;
         let now = self.clock.now();
         self.startup_at(now);
         if self.startup == Startup::Pending {
             self.startup = Startup::Complete;
         }
         self.startup == Startup::Complete
+    }
+
+    /// Asks the driver to leave every client's `Hello` unanswered until
+    /// the host calls [`EmbeddedDriver::startup_complete`], in time or
+    /// late (R-CORE-35, karyos#1356). A host asks for it when it must not
+    /// take a client before its own services exist: `karyosd` does, so
+    /// that no client exchanges a message before the daemon's Archive
+    /// records. Without this call nothing changes: a `Hello` is admitted
+    /// while the driver is starting, as on any library or C host.
+    ///
+    /// While it holds:
+    ///
+    /// - a readiness probe and a tool are answered as ever, so a probe
+    ///   reads starting;
+    /// - a client's `Hello` is read and checked for what does not depend
+    ///   on the driver's state: its version, its pidfd and the peer it
+    ///   proves. One that fails is refused at once, as without the hold,
+    ///   and takes no place;
+    /// - one that passes is kept with its connection, and nothing is
+    ///   sent: the client waits within its own attach timeout. The answer
+    ///   is not a new one, it is the same answer given later: once the
+    ///   host has declared its startup, the next duty cycle admits each
+    ///   held `Hello`, or refuses it for the driver's state then, in the
+    ///   order they came;
+    /// - as many `Hello`s are held as the driver could admit: the held
+    ///   ones and the clients together never pass `max_clients`. One more
+    ///   is refused with `LIMIT` and its connection closed, the answer it
+    ///   would get from a driver that had admitted the held ones. So the
+    ///   hold refuses for the limit only a client that a driver which had
+    ///   admitted every earlier one would refuse, however many wait
+    ///   (`max_pending_hellos` bounds only the connections that have not
+    ///   sent their `Hello`);
+    /// - a held connection that closes, or sends anything else, is dropped
+    ///   and frees its place. The `Hello` timeout does not apply: it has
+    ///   sent its `Hello`.
+    ///
+    /// A call after [`EmbeddedDriver::startup_complete`] has no effect, and
+    /// so has one on a driver without IPC, which has no `Hello`.
+    pub fn hold_hellos_until_startup_complete(&mut self) {
+        if !self.startup_declared {
+            self.holding_hellos = true;
+        }
+    }
+
+    /// Whether a client's `Hello` waits for the host's startup
+    /// ([`EmbeddedDriver::hold_hellos_until_startup_complete`]).
+    #[must_use]
+    pub fn is_holding_hellos(&self) -> bool {
+        self.holding_hellos
     }
 
     /// Fails a pending startup whose deadline passed at `now`.
