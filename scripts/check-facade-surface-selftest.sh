@@ -11,14 +11,34 @@
 #
 # `karyos::embedded` is not part of the supported surface: the check fails
 # on a signature that names a type only that module exports, unless the
-# script lists the type with its reason.
+# script lists the type with its reason, and on a listed type that no
+# signature names (a stale entry).
 #
 # With a line added to the facade, the check fails on an export whose API
 # names a type the facade does not export, written flat and after a block
 # comment that touches its keywords; on an item of the facade's own that
-# names one (a struct, a function); and on what it cannot read (a nested
+# names one (a public field of a tuple struct, a function, a constant, a
+# static, a type alias, a method, an associated type and an associated
+# constant of a trait, the trait of a trait impl and its associated
+# constant, an associated constant of an inherent impl); on an export that
+# does not come from `karyos-client`; and on what it cannot read (a nested
 # group, a glob, a module it does not know). It passes when the same export
-# is inside a nested block comment.
+# is inside a nested block comment, and on a field of a tuple struct that
+# is not public.
+#
+# A block comment that leads a line hides nothing: the field, the variant
+# or the item after it is read, also when the comment began on an earlier
+# line. Code after a block comment that began behind other code on an
+# earlier line is refused as unreadable.
+#
+# What the check has no rule for it refuses, with the file and the line: an
+# attribute with an item after it on its line, a macro call in the body of
+# a struct, a trait or an impl, an associated type of an inherent impl, a
+# function of the facade with an ABI. A member that is not public passes.
+#
+# An item behind `cfg(test)` or `cfg(all(test, ...))`, or marked
+# `#[doc(hidden)]`, is not API and passes; one behind `cfg(not(test))` or
+# `cfg(any(test, ...))` is read.
 #
 # A type that rustfmt breaks over several lines is read to its last line:
 # the check fails on a type named only on a continuation line of a struct's
@@ -72,6 +92,17 @@ refused() {
     reported "with \"$1\"" "$2"
 }
 
+# accepted WHAT LINE: with LINE added to the facade, the check passes.
+accepted() {
+    added "$2"
+    if ! check --facade "$work/lib.rs"; then
+        echo "check-facade-surface-selftest: $1:" >&2
+        cat "$work/err" >&2
+        exit 1
+    fi
+    controls=$((controls + 1))
+}
+
 withdrawn JoinLoss JoinLoss
 withdrawn UnknownCode UnknownCode
 withdrawn ReplayStop ReplayStop
@@ -93,9 +124,50 @@ leak="\`CycleError\` is not nameable through karyos"
 refused 'pub use karyos_client::RefreshCycle;' "$leak"
 refused 'pub/* a comment */use karyos_client::RefreshCycle;' "$leak"
 refused 'pub struct Leak(pub karyos_client::CycleError);' "$leak"
+refused 'pub struct Leak<T: Fn(u8)>(pub T, pub Option<karyos_client::CycleError>) where T: Copy;' "$leak"
+accepted "read a field of a tuple struct that is not public" \
+    'pub struct Kept<T: Fn(u8)>(pub T, Option<karyos_client::CycleError>, pub(crate) karyos_client::CycleError);'
 refused 'pub fn leak(error: karyos_client::CycleError) {}' "$leak"
 refused 'pub fn through(outcome: embedded::OfferOutcome) {}' \
     "\`OfferOutcome\` is nameable only through karyos::embedded"
+refused 'pub const LEAK: Option<karyos_client::CycleError> = None;' "$leak"
+# The type ends at the `=` of the value, not at one inside its brackets.
+refused 'pub static LEAK: Option<Box<dyn Iterator<Item = karyos_client::CycleError>>> = None;' "$leak"
+refused 'pub type Leak = Option<karyos_client::CycleError>;' "$leak"
+refused 'pub use karyos_sys::frame::Flags;' "comes from \`karyos_sys::frame\`"
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    fn leak(&self) -> karyos_client::CycleError;' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    type Out: Into<karyos_client::CycleError>;' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    const LEAK: Option<karyos_client::CycleError>;' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Leak {' \
+    '    pub const LEAK: Option<karyos_client::CycleError> = None;' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl From<karyos_client::CycleError> for Leak {' \
+    '    fn from(_: karyos_client::CycleError) -> Self {' \
+    '        Self' \
+    '    }' \
+    '}')" "$leak"
+# The snippet is read, not compiled: the constant's type is the leak.
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'pub trait Holder<T> {' \
+    '    const HELD: Option<T>;' \
+    '}' \
+    'impl Holder<u8> for Leak {' \
+    '    const HELD: Option<karyos_client::CycleError> = None;' \
+    '}')" "$leak"
 refused 'pub use karyos_client::{refresh::{RefreshCycle}};' "cannot read"
 refused 'pub use karyos_client::{refresh::RefreshCycle, Lane as Other};' "cannot read"
 refused 'pub use karyos_client::*;' "cannot read"
@@ -147,12 +219,132 @@ refused "$(printf '%s\n' \
     '    }' \
     '}')" "$leak"
 
-added '/* outer /* inner */ pub use karyos_client::RefreshCycle; */'
-if ! check --facade "$work/lib.rs"; then
-    echo "check-facade-surface-selftest: read an export inside a nested block comment:" >&2
-    cat "$work/err" >&2
+accepted "read an export inside a nested block comment" \
+    '/* outer /* inner */ pub use karyos_client::RefreshCycle; */'
+
+# A block comment that leads its line, which rustfmt leaves where it is.
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    /* a comment */ pub one: karyos_client::CycleError,' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub enum Leak {' \
+    '    /* a comment */ One(karyos_client::CycleError),' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    /* a comment' \
+    '       of two lines */ pub one: karyos_client::CycleError,' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    '/* a comment */ pub fn leak(error: karyos_client::CycleError) {}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    pub zero: u8, /* a comment' \
+    '    of two lines */ pub one: karyos_client::CycleError,' \
+    '}')" "does not read it"
+
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    kept: u8,' \
+    '    /* a comment */ pub one: karyos_client::CycleError,' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    /* a comment */ fn leak(&self) -> karyos_client::CycleError;' \
+    '}')" "$leak"
+
+# The header of a method that rustfmt breaks before its return type, a
+# method with an ABI, and an impl for a reference to the type.
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    fn leak(&self, one: u64, two: u64, three: u64, four: u64, five: u64, six: u64, seven: u64)' \
+    '    -> karyos_client::CycleError;' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Leak {' \
+    '    pub extern "C" fn leak(error: karyos_client::CycleError) {}' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    "impl<'a> From<karyos_client::CycleError> for &'a Leak {" \
+    '    fn from(_: karyos_client::CycleError) -> Self {' \
+    '        &Leak' \
+    '    }' \
+    '}')" "$leak"
+
+# What the check has no rule for is refused, with its line: the struct
+# begins on the first line after the facade's own.
+unread="this check does not read"
+after="$(($(wc -l <"$root/crates/karyos/src/lib.rs") + 2))"
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    #[allow(dead_code)] pub one: karyos_client::CycleError,' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    leak!(karyos_client::CycleError);' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
+refused "$(printf '%s\n' \
+    'pub trait Leak {' \
+    '    leak!(karyos_client::CycleError);' \
+    '}')" "karyos/src/lib.rs:$after: $unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Leak {' \
+    '    pub type Out = karyos_client::CycleError;' \
+    '}')" "$unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Leak {' \
+    '    leak!(karyos_client::CycleError);' \
+    '}')" "$unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Default for Leak {' \
+    '    leak!(karyos_client::CycleError);' \
+    '}')" "$unread"
+refused '#[inline] pub fn leak(error: karyos_client::CycleError) {}' "$unread"
+refused 'pub extern "C" fn leak(error: karyos_client::CycleError) {}' "$unread"
+accepted "read a member that is not public" "$(printf '%s\n' \
+    'pub struct Kept {' \
+    '    kept: karyos_client::CycleError,' \
+    '    pub(crate) also: karyos_client::CycleError,' \
+    '}' \
+    'impl Kept {' \
+    '    const KEPT: Option<karyos_client::CycleError> = None;' \
+    '    fn kept(&self) -> karyos_client::CycleError {' \
+    '        self.kept' \
+    '    }' \
+    '    pub(crate) fn also(&self) -> karyos_client::CycleError' \
+    '    where' \
+    '        Self: Sized,' \
+    '    {' \
+    '        self.also' \
+    '    }' \
+    '}')"
+
+# A stale entry: `OfferOutcome` is exported only in `karyos::embedded` and no
+# top-level signature names it.
+if check --listed OfferOutcome; then
+    echo "check-facade-surface-selftest: passed with a listed type that no signature names" >&2
     exit 1
 fi
-controls=$((controls + 1))
+reported "a stale entry" "\`OfferOutcome\` is listed as nameable only through karyos::embedded, but no top-level"
+
+# What a `cfg` leaves out of every build that is not a test is not API; the
+# rest is.
+gated='pub fn leak(error: karyos_client::CycleError) {}'
+accepted "read an item behind cfg(test)" "$(printf '%s\n' '#[cfg(test)]' "$gated")"
+accepted "read an item behind cfg(all(test, unix))" "$(printf '%s\n' '#[cfg(all(test, unix))]' "$gated")"
+accepted "read a hidden item" "$(printf '%s\n' '#[doc(hidden)]' "$gated")"
+refused "$(printf '%s\n' '#[cfg(not(test))]' "$gated")" "$leak"
+refused "$(printf '%s\n' '#[cfg(any(test, feature = "test-hooks"))]' "$gated")" "$leak"
+refused "$(printf '%s\n' '#[cfg(unix)]' "$gated")" "$leak"
+refused "$(printf '%s\n' '#[cfg(not(unix))]' "$gated")" "$leak"
+refused "$(printf '%s\n' '#[cfg(all(unix, not(test)))]' "$gated")" "$leak"
+accepted "read an item behind cfg(any(test, all(test, unix)))" \
+    "$(printf '%s\n' '#[cfg(any(test, all(test, unix)))]' "$gated")"
 
 echo "check-facade-surface-selftest: $controls controls hold"

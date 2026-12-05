@@ -62,8 +62,10 @@ What the alpha contains:
 Supported API: the `karyos` facade, `karyos-client`, `karyos-archive` and
 the analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
 rule; `karyos-cluster-sim` is the public simulation surface of the Cluster.
-Every other crate is internal and unstable in alpha, with no compatibility
-promise.
+The facade's `karyos::embedded` module is excepted: it gives the driver's
+in-process handles and is not part of the supported surface (owner
+decision D83 of 2026-12-05). Every other crate is internal and unstable in
+alpha, with no compatibility promise.
 
 The release notes list what is new since 0.1.0-alpha.4, the compatibility
 with it, the known limits and the evidence behind each claim:

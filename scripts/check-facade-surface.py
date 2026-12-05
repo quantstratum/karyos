@@ -13,10 +13,11 @@ compiled crate:
 2. Each checked export is followed through `karyos-client`'s root to the
    module that defines it, in `karyos-client`, `karyos-sys` or
    `karyos-protocol`.
-3. Its public API is read there: the fields of a struct, the variants of
-   an enum, the methods and associated types of a trait, the target of a
-   type alias, the `pub fn` signatures of its inherent impls, and the trait
-   and associated types of each `impl Trait for` it in its crate. The
+3. Its public API is read there: the `pub` fields of a struct, the variants of
+   an enum, the methods, associated types and associated constants of a
+   trait, the target of a type alias, the `pub fn` signatures and the `pub
+   const` types of its inherent impls, and the trait, associated types and
+   associated constants of each `impl Trait for` it in its crate. The
    facade's own types, functions and constants are read the same way.
 4. Every capitalised identifier in that API must be nameable, a generic
    parameter, a name of the standard library listed below, or an exception
@@ -30,25 +31,40 @@ What it cannot read it refuses, so that nothing passes unread: a `pub use`
 of the facade or of `karyos-client`'s root that is not `path::Name`,
 `path::Name as Other` or `path::{Name, Name as Other}` (a glob, a nested
 group, a path inside a group); a module of the facade it does not know; a
-public item of the facade of another kind.
+public item of the facade of another kind; code that follows, on its last
+line, a block comment that began after other code on an earlier line; an
+attribute with an item after it on its line; and, in the body of a checked
+struct, trait or impl, a row that is none of the members it reads or knows
+as not public (a macro call, an associated type of an inherent impl). Each
+refusal names the file and the line.
 
 Limits, since this is not a compiler. Names are matched by their last path
 segment: a type that shares its name with a nameable one passes, and the
-impls of every type of that name in the defining crate are read. Items
-marked `#[doc(hidden)]` or behind a `cfg` that names `test` are not API and
-are skipped; any other `cfg` is ignored, so an item of one platform is
-checked on all. Macro-generated items are not seen, and neither is a glob
+impls of every type of that name in the defining crate are read, and the
+impls for a reference to it; an impl for a type that wraps it (`Box<T>`, a
+tuple) or for a type parameter (a blanket impl) is not. The methods of a
+trait impl are not read: their signatures are the trait's. Items
+marked `#[doc(hidden)]` are skipped by design: they are not API a caller
+is meant to write (the methods of the sealed `Connection` trait are the
+case, and `ReleaseOutcome`). So are items behind a `cfg` that is false
+whenever `test` is (`cfg(test)`, `cfg(all(test, ...))`); any
+other `cfg` is ignored (`cfg(not(test))` and `cfg(any(test, ...))` too), so
+an item of one platform or of one feature is checked on all.
+Macro-generated items are not seen, and neither is a glob
 re-export inside a module of `karyos-client`, `karyos-sys` or
 `karyos-protocol`. The sources are expected in rustfmt's layout; a type it
 breaks over several lines (a field, an element of a variant, an associated
-type) is read to its last line. The items
+type) is read to its last line, and an item after a block comment that
+leads its line is read as if the comment were not there. The items
 of the facade's modules are not checked: `karyos::embedded` because it is
 not part of the supported surface, and `karyos::alloc_count` because it is
 a test aid behind a feature.
 
 Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
-(for the selftest: `--without NAME` drops NAME from what the facade exports,
-and `--facade FILE` reads FILE as the facade's `lib.rs`.)
+[--listed NAME] (for the selftest: `--without NAME` drops NAME from what the
+facade exports, `--facade FILE` reads FILE as the facade's `lib.rs`, and
+`--listed NAME` adds NAME to the types listed as nameable only through
+`karyos::embedded`.)
 """
 
 import pathlib
@@ -105,8 +121,14 @@ IDENT = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
 USE = re.compile(r"pub use ([\w:]+?)(?:::\{([^{}]*)\}|::(\w+)(?: as (\w+))?);")
 OPENER = re.compile(r"""//|/\*|\bb?r#*"|b?"|b?'""")
 CHAR = re.compile(r"""b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'""")
-ITEM = r"(?:pub\s+)?(?:struct|enum|trait|type|union)"
+# The start of a fn, after its visibility. A string is `""` once stripped.
+FN = r"(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"\"\s+)?)?fn\s"
 CLOSERS = (")", "]", "}", ">")
+# Rows that end the header of a method, at the method's own indentation: its
+# return type when rustfmt breaks before it, and its `where` clause. The
+# header is read whole from the row that begins it.
+HEADER_ROWS = re.compile(r"->|where$|\{$")
+SPACES = re.compile(r"[ \t]*")
 
 
 def fail(message):
@@ -114,22 +136,38 @@ def fail(message):
     sys.exit(1)
 
 
-def strip_comments(text):
+def strip_comments(text, name):
     """Source without comments, string literals and character literals.
 
     One pass, so that a quote in a comment opens no string. Block comments
-    nest, as in Rust, and leave a space, so that the tokens around one stay
-    apart. Every line keeps its number.
+    nest, as in Rust. One that follows code on its line leaves a space, so
+    that the tokens around it stay apart. One that leads its line leaves
+    nothing, and what follows it is put at the comment's indentation: the
+    readers below go by indentation, and an item is not hidden by a comment
+    before it. Every line keeps its number. `name` is the file, for the one
+    layout this refuses.
     """
     out = []
     at = 0
+    # What the current line holds so far, while that is only whitespace.
+    lead = ""
+
+    def emit(piece):
+        nonlocal lead
+        out.append(piece)
+        if "\n" in piece:
+            last = piece.rsplit("\n", 1)[1]
+            lead = last if not last.strip() else None
+        elif lead is not None:
+            lead = lead + piece if not piece.strip() else None
+
     while True:
         found = OPENER.search(text, at)
         if not found:
             out.append(text[at:])
             return "".join(out)
         start, opener = found.start(), found.group(0)
-        out.append(text[at:start])
+        emit(text[at:start])
         if opener == "//":
             end = text.find("\n", start)
             at = len(text) if end < 0 else end
@@ -143,12 +181,23 @@ def strip_comments(text):
                     depth, end = depth - 1, end + 2
                 else:
                     end += 1
+            lines = text.count("\n", start, end)
+            after = SPACES.match(text, end).end()
+            if lead is not None:
+                emit("\n" * lines + (lead if lines else ""))
+                at = after
+                continue
+            if lines and after < len(text) and text[after] not in "\r\n" and not text.startswith("//", after):
+                fail(
+                    f"{name}:{text.count(chr(10), 0, end) + 1}: code follows a block comment that"
+                    " began after other code on an earlier line: this check does not read it"
+                )
             blank = " "
         elif opener.endswith("'"):
             literal = CHAR.match(text, start)
             if not literal:
                 # A lifetime or a loop label.
-                out.append(opener)
+                emit(opener)
                 at = found.end()
                 continue
             end, blank = literal.end(), "' '"
@@ -163,7 +212,7 @@ def strip_comments(text):
                 end += 2 if text[end] == "\\" else 1
             end += 1
             blank = '""'
-        out.append(blank + "\n" * text.count("\n", start, end))
+        emit(blank + "\n" * text.count("\n", start, end))
         at = end
 
 
@@ -219,9 +268,9 @@ def own_items(facade, rest):
     out = []
     lines = rest.split("\n")
     for index, line in enumerate(lines):
-        if not line.startswith("pub ") or hidden(lines, index):
-            continue
         where = f"karyos/src/lib.rs:{index + 1}"
+        if attribute(where, line) or not line.startswith("pub ") or hidden(lines, index):
+            continue
         kind = re.match(r"pub (struct|enum|trait|type|union) (\w+)", line)
         if kind:
             for place, names in api(facade, [], kind.group(2)) or []:
@@ -234,10 +283,9 @@ def own_items(facade, rest):
             continue
         value = re.match(r"pub (?:const|static) (\w+)\s*:", line)
         if value:
-            text = signature(lines, index).split(":", 1)[1].split("=", 1)[0]
-            out.append((value.group(1), where, names_in(text, set())))
+            out.append((value.group(1), where, names_in(typed(signature(lines, index)), set())))
             continue
-        fail(f"{where}: this check does not read `{' '.join(line.split())[:60]}`")
+        unread(where, line)
     return out
 
 
@@ -256,7 +304,9 @@ class Crate:
             relative = path.relative_to(self.src)
             if "tests" in relative.parts or relative.name == "tests.rs":
                 continue
-            self.files[relative] = strip_comments(path.read_text(encoding="utf-8")).split("\n")
+            self.files[relative] = strip_comments(
+                path.read_text(encoding="utf-8"), f"{name}/src/{relative}"
+            ).split("\n")
 
     def module_files(self, module):
         """The files of `module` (a list of segments) and of its submodules."""
@@ -273,18 +323,41 @@ class Crate:
 
 
 def block(lines, start):
-    """The lines of the item that starts at `start`, by its indentation."""
+    """The lines of the item that starts at `start`, by its indentation,
+    its indentation, and the index in them of the first row of its body:
+    the rows before it are the item's header, which `signature` reads."""
     indent = len(lines[start]) - len(lines[start].lstrip())
     header = start
     while header < len(lines) and not re.search(r"[{;}]\s*$", lines[header]):
         header += 1
     if header >= len(lines) or lines[header].rstrip().endswith((";", "{}")):
-        return lines[start : header + 1], indent
+        return lines[start : header + 1], indent, header + 1 - start
     end = header + 1
     closing = " " * indent + "}"
     while end < len(lines) and not lines[end].startswith(closing):
         end += 1
-    return lines[start : end + 1], indent
+    return lines[start : end + 1], indent, header + 1 - start
+
+
+def unread(place, row):
+    """Refuses a row this check has no rule for: nothing passes unread."""
+    fail(f"{place}: this check does not read `{' '.join(row.split())[:60]}`")
+
+
+def attribute(place, row):
+    """Whether `row` is an attribute. One with an item after it on its
+    line is refused: the readers below take an item at the start of a row.
+    """
+    if not row.startswith("#"):
+        return False
+    depth = 0
+    for index, char in enumerate(row):
+        depth += {"[": 1, "]": -1}.get(char, 0)
+        if char == "]" and depth == 0:
+            if row[index + 1 :].strip():
+                unread(place, row)
+            break
+    return True
 
 
 def hidden(lines, index):
@@ -302,10 +375,63 @@ def hidden(lines, index):
             while look > 0 and not lines[look].strip().startswith("#["):
                 row = lines[look - 1].strip() + " " + row
                 look -= 1
-        if "doc(hidden)" in row or re.search(r"cfg\(.*\btest\b", row):
+        if "doc(hidden)" in row or test_only(row):
             return True
         look -= 1
     return False
+
+
+def test_only(row):
+    """Whether an attribute row holds a `cfg` that is false whenever `test`
+    is, whatever its other predicates are: `cfg(test)`, `cfg(all(test,
+    unix))`. `cfg(not(test))` and `cfg(any(test, feature = ...))` are not:
+    their items are API of a build that is not a test.
+    """
+
+    def value(text):
+        # False, True, or None when it depends on a predicate other than `test`.
+        text = text.strip()
+        call = re.fullmatch(r"(not|all|any)\s*\((.*)\)", text, flags=re.S)
+        if not call:
+            return False if text == "test" else None
+        parts, depth, part = [], 0, ""
+        for char in call.group(2):
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if char == "," and depth == 0:
+                parts.append(part)
+                part = ""
+            else:
+                part += char
+        values = [value(part) for part in parts + [part] if part.strip()]
+        if call.group(1) == "not":
+            return None if not values or values[0] is None else not values[0]
+        if call.group(1) == "all":
+            return False if False in values else None if None in values else True
+        return True if True in values else None if None in values else False
+
+    for match in re.finditer(r"#\[cfg\(", row):
+        depth, end = 1, match.end()
+        while end < len(row) and depth:
+            depth += {"(": 1, ")": -1}.get(row[end], 0)
+            end += 1
+        if value(row[match.end() : end - 1]) is False:
+            return True
+    return False
+
+
+def typed(text):
+    """The type of `name: Type = value`: what stands between the first
+    colon and the `=` that is in no bracket."""
+    text = text.split(":", 1)[1]
+    depth = 0
+    for index, char in enumerate(text):
+        if char in "<([":
+            depth += 1
+        elif char in ")]" or (char == ">" and text[index - 1 : index] != "-"):
+            depth -= 1
+        elif char == "=" and depth == 0:
+            return text[:index]
+    return text
 
 
 def generics(header):
@@ -360,6 +486,48 @@ def continued(rows, start, depth):
     return text
 
 
+def closing(text, start):
+    """The index of the bracket that closes the one at `start`."""
+    depth = 0
+    for index in range(start, len(text)):
+        char = text[index]
+        if char in "<([":
+            depth += 1
+        elif char in ")]" or (char == ">" and text[index - 1 : index] != "-"):
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(text) - 1
+
+
+def tuple_fields(header, name):
+    """The header of a struct without the field list of a tuple struct,
+    and the types of that list's `pub` fields. A field that is not public
+    is not API, as in a struct with named fields."""
+    found = re.search(rf"\bstruct {name}\s*", header)
+    at = found.end()
+    if header[at : at + 1] == "<":
+        at = closing(header, at) + 1
+    if header[at:].lstrip()[:1] != "(":
+        return header, ""
+    start = header.index("(", at)
+    end = closing(header, start)
+    fields, depth, field = [], 0, ""
+    for index in range(start + 1, end):
+        char = header[index]
+        if char in "<([":
+            depth += 1
+        elif char in ")]" or (char == ">" and header[index - 1] != "-"):
+            depth -= 1
+        if char == "," and depth == 0:
+            fields.append(field)
+            field = ""
+        else:
+            field += char
+    public = [part for part in fields + [field] if re.match(r"\s*pub\s+(?!\()", part)]
+    return header[:start] + header[end + 1 :], " ".join(public)
+
+
 def names_in(text, declared):
     """The capitalised identifiers of `text` that are not its own."""
     # An associated type of `Self` or of a type parameter, and the private
@@ -384,27 +552,35 @@ def api(crate, module, original):
                 continue
             defined = True
             kind = match.group(1)
-            body, indent = block(lines, index)
+            body, indent, first = block(lines, index)
             where = f"{crate.name}/src/{relative}:{index + 1}"
             header = signature(lines, index)
             declared = generics(header) | {original}
             if kind == "type":
                 out.append((where, names_in(header.split("=", 1)[-1], declared)))
                 continue
+            if kind == "struct":
+                # Of a tuple struct, the fields that are public.
+                header, fields = tuple_fields(header, original)
+                out.append((where, names_in(fields, declared)))
             out.append((where, names_in(header, declared)))
             inner = " " * (indent + 4)
-            for offset, row in enumerate(body[1:-1], start=1):
+            for offset in range(first, len(body) - 1):
+                row = body[offset]
                 if not row.startswith(inner) or row.startswith(inner + " "):
                     if kind != "enum" or not row.startswith(inner + "    ") or row.startswith(inner + "     "):
                         continue
                 stripped = row.strip()
-                if stripped.startswith(("#",) + CLOSERS) or hidden(body, offset):
-                    continue
                 place = f"{crate.name}/src/{relative}:{index + 1 + offset}"
+                if not stripped or attribute(place, stripped) or stripped.startswith(CLOSERS) or hidden(body, offset):
+                    continue
                 if kind in ("struct", "union"):
-                    if stripped.startswith("pub ") and ":" in stripped:
+                    if re.match(r"pub\s+(?:r#)?\w+\s*:", stripped):
                         text = continued(body, offset, indent + 4)
                         out.append((place, names_in(text.split(":", 1)[1], declared)))
+                    elif not re.match(r"(?:pub\s*\([^)]*\)\s*)?(?:r#)?\w+\s*:", stripped):
+                        # Neither a public field nor one that is not public.
+                        unread(place, stripped)
                 elif kind == "enum":
                     if row.startswith(inner + "    "):
                         # A field of a variant or, when rustfmt broke the
@@ -414,17 +590,17 @@ def api(crate, module, original):
                     else:
                         out.append((place, names_in(re.sub(r"^\w+", "", stripped), declared)))
                 elif kind == "trait":
-                    if re.match(r"(?:unsafe )?(?:const )?(?:async )?fn ", stripped):
+                    if re.match(FN, stripped):
                         text = signature(body, offset)
                         out.append((place, names_in(text, declared | generics(text))))
                     elif stripped.startswith("type "):
                         # An associated type: its bounds, not its own name.
                         text = re.sub(r"^type \w+", "", signature(body, offset))
                         out.append((place, names_in(text, declared)))
-            if kind == "struct" and re.search(r"\);\s*$", header):
-                fields = header.split("(", 1)[1]
-                public = " ".join(part for part in fields.split(",") if part.strip().startswith("pub "))
-                out.append((where, names_in(public, declared)))
+                    elif re.match(r"const \w+\s*:", stripped):
+                        out.append((place, names_in(typed(signature(body, offset)), declared)))
+                    elif not HEADER_ROWS.match(stripped):
+                        unread(place, stripped)
     if not defined:
         return None
     for relative, lines in crate.files.items():
@@ -436,11 +612,13 @@ def api(crate, module, original):
             trait = None
             if " for " in target.split(" where ")[0]:
                 trait, target = target.split(" for ", 1)
-            if not re.match(rf"(?:[\w:]*::)?{original}\b", target.strip()):
+            # An impl for a reference to the type is API of the type too.
+            target = re.sub(r"^(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)+", "", target.strip())
+            if not re.match(rf"(?:[\w:]*::)?{original}\b", target):
                 continue
             if hidden(lines, index):
                 continue
-            body, indent = block(lines, index)
+            body, indent, first = block(lines, index)
             declared = generics(header) | {original}
             where = f"{crate.name}/src/{relative}:{index + 1}"
             if trait is not None:
@@ -448,17 +626,32 @@ def api(crate, module, original):
             else:
                 out.append((where, names_in(target.split(" where ")[0], declared)))
             inner = " " * (indent + 4)
-            for offset, row in enumerate(body[1:-1], start=1):
+            for offset in range(first, len(body) - 1):
+                row = body[offset]
                 if not row.startswith(inner) or row.startswith(inner + " "):
                     continue
                 stripped = row.strip()
                 place = f"{crate.name}/src/{relative}:{index + 1 + offset}"
+                if not stripped or attribute(place, stripped) or stripped.startswith(CLOSERS) or HEADER_ROWS.match(stripped):
+                    continue
                 if trait is None:
-                    if re.match(r"pub (?:const )?(?:unsafe )?(?:async )?fn ", stripped) and not hidden(body, offset):
+                    if hidden(body, offset):
+                        continue
+                    if re.match(r"pub\s+" + FN, stripped):
                         text = signature(body, offset)
                         out.append((place, names_in(text, declared | generics(text))))
+                    elif re.match(r"pub\s+const \w+\s*:", stripped):
+                        out.append((place, names_in(typed(signature(body, offset)), declared)))
+                    elif not re.match(rf"(?:pub\s*\([^)]*\)\s*)?(?:{FN}|const \w+\s*:)", stripped):
+                        # Neither public API nor an item that is not public.
+                        unread(place, stripped)
                 elif stripped.startswith("type "):
                     out.append((place, names_in(signature(body, offset).split("=", 1)[-1], declared)))
+                elif re.match(r"const \w+\s*:", stripped):
+                    out.append((place, names_in(typed(signature(body, offset)), declared)))
+                elif not re.match(FN, stripped):
+                    # A method's signature is its trait's, read there.
+                    unread(place, stripped)
     return out
 
 
@@ -500,7 +693,10 @@ def main():
     root = pathlib.Path(args[args.index("--root") + 1]) if "--root" in args else pathlib.Path(".")
     without = args[args.index("--without") + 1] if "--without" in args else None
     facade_file = pathlib.Path(args[args.index("--facade") + 1]) if "--facade" in args else None
-    facade_text = strip_comments((facade_file or root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"))
+    entries = set(THROUGH_EMBEDDED) | ({args[args.index("--listed") + 1]} if "--listed" in args else set())
+    facade_text = strip_comments(
+        (facade_file or root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"), "karyos/src/lib.rs"
+    )
     top, embedded, rest = facade_names(facade_text)
     facade = Crate(root, "karyos", lib=facade_text)
     own = own_items(facade, rest)
@@ -556,7 +752,7 @@ def main():
             continue
         if used not in through:
             missing.setdefault(used, []).append((name, where))
-        elif used in THROUGH_EMBEDDED:
+        elif used in entries:
             listed.add(used)
         else:
             unlisted.setdefault(used, []).append((name, where))
@@ -574,7 +770,7 @@ def main():
             f" and {len(unlisted)} it exports only in karyos::embedded without a listed reason"
         )
     if without is None:
-        for name in sorted(set(THROUGH_EMBEDDED) - listed):
+        for name in sorted(entries - listed):
             fail(
                 f"`{name}` is listed as nameable only through karyos::embedded, but no top-level"
                 " signature names it there any more: remove it from THROUGH_EMBEDDED"
