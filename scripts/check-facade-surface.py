@@ -46,7 +46,9 @@ tuple) or for a type parameter (a blanket impl) is not. The methods of a
 trait impl are not read: their signatures are the trait's. Items
 marked `#[doc(hidden)]` are skipped by design: they are not API a caller
 is meant to write (the methods of the sealed `Connection` trait are the
-case, and `ReleaseOutcome`). So are items behind a `cfg` that is false
+case, and `ReleaseOutcome`). Only the attribute alone hides: an item whose
+`doc(hidden)` is inside a `cfg_attr` is documented in some builds, and is
+read. So are items behind a `cfg` that is false
 whenever `test` is (`cfg(test)`, `cfg(all(test, ...))`); any
 other `cfg` is ignored (`cfg(not(test))` and `cfg(any(test, ...))` too), so
 an item of one platform or of one feature is checked on all.
@@ -360,6 +362,11 @@ def attribute(place, row):
     return True
 
 
+# The attribute alone: inside a `cfg_attr` the item is hidden in some builds
+# only, and is read.
+HIDDEN = re.compile(r"#\[\s*doc\s*\(\s*hidden\s*\)\s*\]$")
+
+
 def hidden(lines, index):
     """Whether the item at `index` is `#[doc(hidden)]` or test-only.
 
@@ -375,7 +382,7 @@ def hidden(lines, index):
             while look > 0 and not lines[look].strip().startswith("#["):
                 row = lines[look - 1].strip() + " " + row
                 look -= 1
-        if "doc(hidden)" in row or test_only(row):
+        if HIDDEN.match(row) or test_only(row):
             return True
         look -= 1
     return False

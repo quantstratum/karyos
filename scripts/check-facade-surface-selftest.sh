@@ -37,7 +37,8 @@
 # function of the facade with an ABI. A member that is not public passes.
 #
 # An item behind `cfg(test)` or `cfg(all(test, ...))`, or marked
-# `#[doc(hidden)]`, is not API and passes; one behind `cfg(not(test))` or
+# `#[doc(hidden)]` (the attribute alone, not inside a `cfg_attr`), is not
+# API and passes; one behind `cfg(not(test))` or
 # `cfg(any(test, ...))` is read.
 #
 # A type that rustfmt breaks over several lines is read to its last line:
@@ -339,6 +340,9 @@ gated='pub fn leak(error: karyos_client::CycleError) {}'
 accepted "read an item behind cfg(test)" "$(printf '%s\n' '#[cfg(test)]' "$gated")"
 accepted "read an item behind cfg(all(test, unix))" "$(printf '%s\n' '#[cfg(all(test, unix))]' "$gated")"
 accepted "read a hidden item" "$(printf '%s\n' '#[doc(hidden)]' "$gated")"
+# Hidden in some builds only: the item is read.
+refused "$(printf '%s\n' '#[cfg_attr(docsrs, doc(hidden))]' "$gated")" "$leak"
+refused "$(printf '%s\n' '#[cfg_attr(not(test), doc(hidden))]' "$gated")" "$leak"
 refused "$(printf '%s\n' '#[cfg(not(test))]' "$gated")" "$leak"
 refused "$(printf '%s\n' '#[cfg(any(test, feature = "test-hooks"))]' "$gated")" "$leak"
 refused "$(printf '%s\n' '#[cfg(unix)]' "$gated")" "$leak"
