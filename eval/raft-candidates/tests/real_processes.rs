@@ -455,6 +455,8 @@ mod w1 {
         pub states: Vec<(NodeId, Option<u64>, u64, bool)>,
         /// Client sessions whose script did not complete.
         pub waiting: usize,
+        /// Their ids, from each client process's `client <id> <done>` line.
+        pub unfinished: Vec<NodeId>,
         /// What a stall leaves to diagnose it (karyos#1359): each
         /// server's leadership and commit timeline, its requests, traffic
         /// and pauses, and every record of each client process with a
@@ -737,6 +739,7 @@ mod w1 {
         let mut pools = Vec::new();
         let mut states = Vec::new();
         let mut waiting = 0usize;
+        let mut unfinished: Vec<NodeId> = Vec::new();
         let mut stuck: Vec<String> = Vec::new();
         let mut stuck_processes: Vec<usize> = Vec::new();
         let mut traces = Vec::new();
@@ -757,9 +760,12 @@ mod w1 {
                 } else if extra.take(line) {
                     // A diagnosis line (karyos#1359): never a record.
                 } else if let Some(client) = line.strip_prefix("client ") {
-                    let (_, done) = client.split_once(' ').unwrap();
+                    let (id, done) = client.split_once(' ').unwrap();
                     if done != "1" {
                         waiting += 1;
+                        unfinished.push(id.parse().unwrap_or_else(|_| {
+                            panic!("a client line with no session id: {line}")
+                        }));
                         let lines: Vec<&str> = text.lines().collect();
                         let tail = lines.len().saturating_sub(6);
                         stuck.push(lines[tail..].join(" | "));
@@ -825,6 +831,7 @@ mod w1 {
             extras,
             states,
             waiting,
+            unfinished,
         })
     }
 
@@ -1126,8 +1133,8 @@ mod w1 {
 
     /// Judges the end of a held run
     /// (`a_deposed_leader_refuses_the_requests_it_took`, karyos#1359) on
-    /// what a slow host does not change, from its unfinished client
-    /// sessions (`waiting`), each server's state line (`states`, as
+    /// what a slow host does not change, from the ids of its unfinished
+    /// client sessions (`unfinished`), each server's state line (`states`, as
     /// [`judged`] takes them) and what the processes left (`extras`, the
     /// `servers` servers first). The servers' state is compared whether
     /// or not every client finished, and a client that did not finish is
@@ -1160,7 +1167,8 @@ mod w1 {
     /// end with clients unfinished and nothing said about their requests.
     /// Such a run passes, and says so: [`Held::Inconclusive`], which the
     /// held test prints, where [`Held::Accounted`] is a run whose every
-    /// unfinished client has its request with a server at the end.
+    /// unfinished client has the request it sent last with a server at
+    /// the end, matched by client and sequence.
     /// A leader that leads and commits nothing is not caught here either
     /// (its requests end unanswered in the term it leads, which passes);
     /// the smoke runs' completion bound ([`judged`]) and
@@ -1171,7 +1179,7 @@ mod w1 {
     /// What the run failed on.
     pub fn held_judged(
         servers: usize,
-        waiting: usize,
+        unfinished: &[NodeId],
         states: &[(NodeId, Option<u64>, u64, bool)],
         extras: &[Extra],
         answers_or_refuses: bool,
@@ -1196,7 +1204,7 @@ mod w1 {
                 "servers at the same applied index disagree: {states:?}"
             ));
         }
-        if waiting == 0 {
+        if unfinished.is_empty() {
             let (_, applied, digest, _) = states[0];
             if applied.is_none()
                 || states
@@ -1247,34 +1255,59 @@ mod w1 {
                 "client {client} sent request {sequence} again {sent} times having heard nothing since it sent it, and that request is marked lost {marked} times ({retries} silent retries and {lost} lost proposals in all): the lost proposals do not explain them all"
             ));
         }
-        // The clients whose request a server holds at the end
-        // ([`Mark::Unanswered`], which passed above: each is with the
-        // server that leads its term). A client counts once, whichever
-        // servers hold its request.
-        let with_a_server: std::collections::BTreeSet<NodeId> = extras
-            .iter()
-            .take(servers)
-            .flat_map(|extra| &extra.marks)
-            .filter_map(|(_, mark)| match *mark {
-                Mark::Unanswered { client, .. } => Some(client),
-                _ => None,
+        // The request each session sent last, from the clients' trails:
+        // its latest send or retry.
+        let mut last_sent = std::collections::BTreeMap::<NodeId, (u64, u64)>::new();
+        for leg in extras.iter().flat_map(|extra| &extra.trail) {
+            if let Step::Sent { sequence, .. } | Step::Retried { sequence, .. } = leg.step {
+                let latest = last_sent.entry(leg.session).or_insert((leg.last, sequence));
+                if leg.last >= latest.0 {
+                    *latest = (leg.last, sequence);
+                }
+            }
+        }
+        // An unfinished session is accounted for when a server holds, at
+        // the end, the request it sent last: a [`Mark::Unanswered`] of
+        // that client and that sequence (those passed above: each is with
+        // the server that leads its term). A mark of another client, or
+        // of an earlier request of the same one, accounts for nothing
+        // (PR #1361 review).
+        let with_a_server = |session: NodeId| {
+            last_sent.get(&session).is_some_and(|&(_, sent)| {
+                extras
+                    .iter()
+                    .take(servers)
+                    .flat_map(|extra| &extra.marks)
+                    .any(|(_, mark)| {
+                        matches!(
+                            *mark,
+                            Mark::Unanswered { client, sequence, .. }
+                                if client == session && sequence == sent
+                        )
+                    })
             })
-            .collect();
-        Ok(match waiting.saturating_sub(with_a_server.len()) {
+        };
+        let unaccounted = unfinished
+            .iter()
+            .filter(|session| !with_a_server(**session))
+            .count();
+        Ok(match unaccounted {
             0 => Held::Accounted,
-            unfinished => Held::Inconclusive(unfinished),
+            sessions => Held::Inconclusive(sessions),
         })
     }
 
     /// Which of its two passes a held run is ([`held_judged`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Held {
-        /// Every client finished, or each one that did not has its
-        /// request with a server at the end, the one that leads the term
-        /// it took it in.
+        /// Every client finished, or each one that did not has the request
+        /// it sent last with a server at the end, the one that leads the
+        /// term it took it in: matched by the session's id and the
+        /// request's sequence.
         Accounted,
-        /// This many clients did not finish with no server holding their
-        /// request at the end: nothing accounts for their requests. The
+        /// This many clients did not finish with no server holding, at the
+        /// end, the request they sent last: nothing accounts for their
+        /// requests. The
         /// run passes on what the servers left, and establishes nothing
         /// about the recovery of those clients: completion is not
         /// required of a held run, so it is said and not failed (PR #1361
@@ -1847,7 +1880,7 @@ fn a_deposed_leader_refuses_the_requests_it_took(core: &str, answers_or_refuses:
     );
     match w1::held_judged(
         case.servers,
-        ran.waiting,
+        &ran.unfinished,
         &ran.states,
         &ran.extras,
         answers_or_refuses,
@@ -2627,7 +2660,19 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
     let down = [(0, Some(130), 7, true), (1, Some(130), 7, false)];
     let idle = [(0, None, 0, true), (1, None, 0, true)];
     // Server 0 ends leading term 3 and server 1 following in it; two
-    // client processes follow.
+    // client processes follow. Session 9 sent request 4 last; the
+    // unfinished sessions are 9, then 8, then 7.
+    let sessions = |unfinished: usize| [9, 8, 7][..unfinished].to_vec();
+    let sent_of = |session, sequence, last| Leg {
+        session,
+        step: Step::Sent {
+            server: 0,
+            sequence,
+        },
+        first: last,
+        last,
+        count: 1,
+    };
     let ended = |leads: bool, term: u64| Window {
         leads,
         term,
@@ -2643,7 +2688,10 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
                 windows: vec![ended(false, 3)],
                 ..Extra::default()
             },
-            Extra::default(),
+            Extra {
+                trail: vec![sent_of(9, 4, 3_000)],
+                ..Extra::default()
+            },
             Extra::default(),
         ]
     };
@@ -2673,30 +2721,30 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
     for strict in [true, false] {
         // Every client finished and the servers agree.
         assert_eq!(
-            held_judged(2, 0, &agreed, &quiet(), strict),
+            held_judged(2, &sessions(0), &agreed, &quiet(), strict),
             Ok(Held::Accounted)
         );
         // Clients unfinished: the servers may be at different indices,
         // and never at one index with two states.
         assert_eq!(
-            held_judged(2, 3, &behind, &quiet(), strict),
+            held_judged(2, &sessions(3), &behind, &quiet(), strict),
             Ok(Held::Inconclusive(3))
         );
-        assert!(held_judged(2, 0, &behind, &quiet(), strict).is_err());
-        assert!(held_judged(2, 0, &idle, &quiet(), strict).is_err());
+        assert!(held_judged(2, &sessions(0), &behind, &quiet(), strict).is_err());
+        assert!(held_judged(2, &sessions(0), &idle, &quiet(), strict).is_err());
         // The stated limit, not an oversight: three clients unfinished,
         // nothing applied, no mark and no retry. No server took their
         // requests and their retry delay did not elapse within the run,
         // so nothing accounts for them, and completion is not required.
         assert_eq!(
-            held_judged(2, 3, &idle, &quiet(), strict),
+            held_judged(2, &sessions(3), &idle, &quiet(), strict),
             Ok(Held::Inconclusive(3))
         );
         for waiting in [0, 3] {
-            assert!(held_judged(2, waiting, &diverged, &quiet(), strict).is_err());
-            assert!(held_judged(2, waiting, &down, &quiet(), strict).is_err());
-            assert!(held_judged(3, waiting, &agreed, &quiet(), strict).is_err());
-            assert!(held_judged(2, waiting, &agreed, &quiet()[..1], strict).is_err());
+            assert!(held_judged(2, &sessions(waiting), &diverged, &quiet(), strict).is_err());
+            assert!(held_judged(2, &sessions(waiting), &down, &quiet(), strict).is_err());
+            assert!(held_judged(3, &sessions(waiting), &agreed, &quiet(), strict).is_err());
+            assert!(held_judged(2, &sessions(waiting), &agreed, &quiet()[..1], strict).is_err());
         }
         // A request unanswered at the end: with the server that leads the
         // term it took it in, it is on its way; taken in a term the server
@@ -2705,38 +2753,63 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
         let mut extras = quiet();
         extras[0].marks.push((6_000, unanswered(3)));
         assert_eq!(
-            held_judged(2, 1, &agreed, &extras, strict),
+            held_judged(2, &sessions(1), &agreed, &extras, strict),
             Ok(Held::Accounted)
         );
         // Of three unfinished clients, that request accounts for its own
         // client only, and once, however many marks name the client.
         assert_eq!(
-            held_judged(2, 3, &agreed, &extras, strict),
+            held_judged(2, &sessions(3), &agreed, &extras, strict),
             Ok(Held::Inconclusive(2))
         );
         extras[0].marks.push((6_100, unanswered(3)));
         assert_eq!(
-            held_judged(2, 3, &agreed, &extras, strict),
+            held_judged(2, &sessions(3), &agreed, &extras, strict),
             Ok(Held::Inconclusive(2))
         );
         let mut extras = quiet();
         extras[0].marks.push((6_000, unanswered(2)));
-        let why = held_judged(2, 1, &agreed, &extras, strict).unwrap_err();
+        let why = held_judged(2, &sessions(1), &agreed, &extras, strict).unwrap_err();
         assert!(why.contains("the refusal left it"), "{why}");
         let mut extras = quiet();
         extras[1].marks.push((6_000, unanswered(3)));
-        assert!(held_judged(2, 1, &agreed, &extras, strict).is_err());
+        assert!(held_judged(2, &sessions(1), &agreed, &extras, strict).is_err());
         // A server with no window at all leads nothing.
         let mut extras = quiet();
         extras[0].windows.clear();
         extras[0].marks.push((6_000, unanswered(3)));
-        assert!(held_judged(2, 1, &agreed, &extras, strict).is_err());
+        assert!(held_judged(2, &sessions(1), &agreed, &extras, strict).is_err());
+        // The counts match and the identities differ: one session
+        // unfinished and one request held, of another client (session 8
+        // sent a request of the same sequence last, and the held one is
+        // session 9's), or of the same client and not the request it sent
+        // last (it sent request 5 since, or its trail holds no send at
+        // all). Nothing accounts for the session.
+        let mut extras = quiet();
+        extras[0].marks.push((6_000, unanswered(3)));
+        extras[3].trail.push(sent_of(8, 4, 3_500));
+        assert_eq!(
+            held_judged(2, &[8], &agreed, &extras, strict),
+            Ok(Held::Inconclusive(1))
+        );
+        extras[2].trail.push(sent_of(9, 5, 5_000));
+        assert_eq!(
+            held_judged(2, &[9], &agreed, &extras, strict),
+            Ok(Held::Inconclusive(1))
+        );
+        let mut extras = quiet();
+        extras[2].trail.clear();
+        extras[0].marks.push((6_000, unanswered(3)));
+        assert_eq!(
+            held_judged(2, &[9], &agreed, &extras, strict),
+            Ok(Held::Inconclusive(1))
+        );
         // A client process's marks are not a server's: they fail nothing
         // and account for no client.
         let mut extras = quiet();
         extras[2].marks.push((6_000, unanswered(2)));
         assert_eq!(
-            held_judged(2, 1, &agreed, &extras, strict),
+            held_judged(2, &sessions(1), &agreed, &extras, strict),
             Ok(Held::Inconclusive(1))
         );
     }
@@ -2767,29 +2840,38 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
         // the end: the clients that did not finish are unaccounted for.
         let passes = Ok(match waiting {
             0 => Held::Accounted,
-            unfinished => Held::Inconclusive(unfinished),
+            sessions => Held::Inconclusive(sessions),
         });
-        assert!(held_judged(2, waiting, &agreed, &with_lost, true).is_err());
-        assert!(held_judged(2, waiting, &agreed, &with_retry, true).is_err());
-        assert!(held_judged(2, waiting, &agreed, &explained, true).is_err());
+        assert!(held_judged(2, &sessions(waiting), &agreed, &with_lost, true).is_err());
+        assert!(held_judged(2, &sessions(waiting), &agreed, &with_retry, true).is_err());
+        assert!(held_judged(2, &sessions(waiting), &agreed, &explained, true).is_err());
         // The adapter that loses proposals: lost ones pass, and a silent
         // retry passes only when a lost proposal explains it.
-        assert_eq!(held_judged(2, waiting, &agreed, &with_lost, false), passes);
-        assert_eq!(held_judged(2, waiting, &agreed, &explained, false), passes);
-        assert!(held_judged(2, waiting, &agreed, &with_retry, false).is_err());
-        assert!(held_judged(2, waiting, &agreed, &unexplained, false).is_err());
+        assert_eq!(
+            held_judged(2, &sessions(waiting), &agreed, &with_lost, false),
+            passes
+        );
+        assert_eq!(
+            held_judged(2, &sessions(waiting), &agreed, &explained, false),
+            passes
+        );
+        assert!(held_judged(2, &sessions(waiting), &agreed, &with_retry, false).is_err());
+        assert!(held_judged(2, &sessions(waiting), &agreed, &unexplained, false).is_err());
         // A lost proposal explains a silent retry of its own request only.
-        let why = held_judged(2, waiting, &agreed, &another_request, false).unwrap_err();
+        let why = held_judged(2, &sessions(waiting), &agreed, &another_request, false).unwrap_err();
         assert!(
             why.contains("client 9 sent request 5 again 1 times"),
             "{why}"
         );
-        let why = held_judged(2, waiting, &agreed, &another_client, false).unwrap_err();
+        let why = held_judged(2, &sessions(waiting), &agreed, &another_client, false).unwrap_err();
         assert!(
             why.contains("client 8 sent request 4 again 1 times"),
             "{why}"
         );
-        assert_eq!(held_judged(2, waiting, &agreed, &twice, false), passes);
+        assert_eq!(
+            held_judged(2, &sessions(waiting), &agreed, &twice, false),
+            passes
+        );
     }
 }
 
