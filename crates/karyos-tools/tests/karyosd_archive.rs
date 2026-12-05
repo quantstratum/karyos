@@ -1544,10 +1544,12 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
 /// is answered `starting` within its timeout; a client that connects is
 /// not admitted; and the start line is not logged. After it the start
 /// line is logged, the probe reads `ready`, and the client's one `Hello`,
-/// made during the start, is admitted. Whatever that client then
-/// publishes on the stream recorded at boot is in the recording from its
-/// first message: no client exchanges anything before the boot recording
-/// has joined.
+/// made during the start, is admitted. That client subscribes to the
+/// stream recorded at boot and then publishes on it: with a subscriber
+/// its offers are accepted whether or not the recording has joined, so
+/// the replay from the recording's start holds its first message only
+/// because no client exchanges anything before the boot recording has
+/// joined.
 #[test]
 fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     /// More probes than connections wait in the admission socket's
@@ -1617,9 +1619,11 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     }
 
     // A client connects during the start, once, with an attach timeout
-    // longer than the test holds the start. Once admitted it publishes on
-    // the stream recorded at boot, then replays the recording from its
-    // start.
+    // longer than the test holds the start. Once admitted it subscribes to
+    // the stream recorded at boot, publishes on it and reads what it
+    // published, then replays the recording from its start. Its
+    // subscription comes first: a publisher alone is not accepted until
+    // the recording has joined, and one with a subscriber is.
     let (admitted, was_admitted) = std::sync::mpsc::channel();
     let client_dir = dir.clone();
     let client = std::thread::spawn(move || {
@@ -1631,20 +1635,35 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         let mut client = Client::connect(context)
             .unwrap_or_else(|error| panic!("the Hello made while karyosd started: {error}"));
         let _ = admitted.send(());
+        let mut subscription = client
+            .add_subscription("karyos:ipc", StreamId::new(STREAM))
+            .unwrap();
         let mut publication = client
             .add_exclusive_publication("karyos:ipc", StreamId::new(STREAM))
             .unwrap();
+        let mut read = Vec::new();
         let (mut sent, start) = (0u32, Instant::now());
-        while sent < MESSAGES {
-            assert!(start.elapsed() < Duration::from_secs(60), "sent {sent}");
+        while sent < MESSAGES || read.len() < MESSAGES as usize {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "sent {sent}, read {read:?}"
+            );
             let _ = client.poll();
-            match publication.offer(&sent.to_le_bytes()) {
-                Ok(_) => sent += 1,
-                Err(
-                    OfferError::NotConnected | OfferError::BackPressured | OfferError::AdminAction,
-                ) => std::thread::sleep(Duration::from_millis(1)),
-                Err(error) => panic!("offer: {error}"),
+            if sent < MESSAGES {
+                match publication.offer(&sent.to_le_bytes()) {
+                    Ok(_) => sent += 1,
+                    Err(
+                        OfferError::NotConnected
+                        | OfferError::BackPressured
+                        | OfferError::AdminAction,
+                    ) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("offer: {error}"),
+                }
             }
+            let _ = subscription.poll(
+                |bytes, _| read.push(u32::from_le_bytes(bytes[..4].try_into().unwrap())),
+                MessageLimit::new(16),
+            );
         }
         // Listed until what it wrote is stable: the recorder has caught up
         // with every accepted message.
@@ -1672,11 +1691,16 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         assert_eq!(listing.recordings.len(), 1, "{listing:?}");
         let recorded = &listing.recordings[0];
         let length = written(&listing).unwrap() - recorded.start;
+        assert!(
+            length > 0,
+            "the boot recording holds nothing of what was published: {listing:?}"
+        );
         let replay_id = replay(&mut client, recorded.recording_id, recorded.start, length);
         let replayed = read_replay(&client_dir, replay_id, MESSAGES);
         client.remove_publication(publication);
+        drop(subscription);
         drop(client);
-        replayed
+        (read, replayed)
     });
 
     // For a second of probes the start is still held, and the client is
@@ -1747,15 +1771,17 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
                     .all(|part| line.contains(part))
             })
     });
-    // Every message it published is in the boot recording, from the
-    // first: the recording had joined before any client could publish.
-    let replayed = client
+    // Every message it published was delivered to its subscription, and
+    // every one is in the boot recording, from the first: the recording
+    // had joined before any client could publish.
+    let (read, replayed) = client
         .join()
         .unwrap_or_else(|_| panic!("the client failed:\n{}", log(&log_path)));
+    assert_eq!(read, (0..MESSAGES).collect::<Vec<_>>());
     assert_eq!(
         replayed,
         (0..MESSAGES).collect::<Vec<_>>(),
-        "{}",
+        "the boot recording, replayed from its start:\n{}",
         log(&log_path)
     );
 

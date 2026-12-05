@@ -3067,11 +3067,21 @@ fn held_hellos_are_bounded_and_leave_probes_answered() {
     );
     serve_until(&mut driver, |driver| driver.held_hellos() == 1);
     serve_until_closed(&mut driver, second.as_fd());
+    // A fourth takes the place: two are held, the third the older.
+    let fourth = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 2);
 
-    // The startup is declared: the Hello still held is admitted.
+    // The startup is declared: the Hellos still held are admitted, in the
+    // order they came, so the older one gets the lower client id.
     assert!(driver.startup_complete());
-    serve_until(&mut driver, |driver| driver.clients() == 1);
+    serve_until(&mut driver, |driver| driver.clients() == 2);
     assert_eq!(driver.held_hellos(), 0);
-    let (admitted, _) = next_message(&mut driver, third.as_fd());
-    assert!(matches!(admitted, Message::Admitted { .. }), "{admitted:?}");
+    let admitted =
+        |driver: &mut IpcDriver, socket: &OwnedFd| match next_message(driver, socket.as_fd()).0 {
+            Message::Admitted { client, .. } => client,
+            other => panic!("not admitted: {other:?}"),
+        };
+    let older = admitted(&mut driver, &third);
+    let newer = admitted(&mut driver, &fourth);
+    assert!(older < newer, "the third got {older}, the fourth {newer}");
 }
