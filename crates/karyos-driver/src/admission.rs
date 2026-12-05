@@ -63,13 +63,14 @@
 //!
 //! A host may ask that clients wait for its startup
 //! ([`EmbeddedDriver::hold_hellos_until_startup_complete`]; karyos#1356).
-//! Until it declares its startup, a client's `Hello` is read and held with
-//! its connection, unanswered; tools and probes are answered as ever. As
-//! many are held as the driver could admit: the held ones and the clients
-//! together never pass `max_clients`, and one more is refused with
-//! `LIMIT`, the answer it would get from a driver that had admitted the
-//! others. Once declared, each held `Hello` is handled as if it had just
-//! arrived.
+//! Until it declares its startup, a client's `Hello` is read and checked
+//! (its version, its pidfd, its peer): one that fails is refused at once,
+//! as ever, and one that passes is held with its connection, unanswered.
+//! Tools and probes are answered as ever. As many are held as the driver
+//! could admit: the held ones and the clients together never pass
+//! `max_clients`, and one more is refused with `LIMIT`, the answer it
+//! would get from a driver that had admitted the held ones. Once declared,
+//! each held `Hello` is admitted or refused by the driver's state then.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
@@ -178,14 +179,14 @@ struct Pending {
     since: u64,
 }
 
-/// A client's `Hello` kept unanswered until the host declares its startup
+/// A client's `Hello` that passed its own checks ([`checked_hello`]), kept
+/// unanswered until the host declares its startup
 /// ([`EmbeddedDriver::hold_hellos_until_startup_complete`]): its
-/// connection, its bytes and the descriptor that came with it.
+/// connection and the pidfd that came with it.
 #[derive(Debug)]
 struct Held {
     socket: OwnedFd,
-    bytes: Vec<u8>,
-    fd: Option<OwnedFd>,
+    pidfd: PidFd,
 }
 
 /// A message waiting for its client's socket, with its descriptor and,
@@ -410,12 +411,51 @@ fn encode(message: &Message) -> Option<Vec<u8>> {
     out.get(..length).map(<[u8]>::to_vec)
 }
 
-/// Whether a connection's first datagram is a client's `Hello`, of any
-/// version: not a tool's and not a probe's, which are never held.
-fn is_client_hello(bytes: &[u8]) -> bool {
-    tool_hello_version(bytes).is_none()
-        && probe_hello_version(bytes).is_none()
-        && hello_version(bytes).is_some()
+/// The version of a client's `Hello`, if a connection's first datagram is
+/// one: not a tool's and not a probe's, which are never held.
+fn client_hello_version(bytes: &[u8]) -> Option<u64> {
+    if tool_hello_version(bytes).is_some() || probe_hello_version(bytes).is_some() {
+        return None;
+    }
+    hello_version(bytes)
+}
+
+/// The checks of a client's `Hello` that depend on the `Hello` and its
+/// connection alone, in the order a refusal is given: its version, its
+/// pidfd, and the peer the pidfd must prove.
+///
+/// # Errors
+///
+/// The refusal code, and the reason for the error log.
+fn checked_hello(
+    socket: &OwnedFd,
+    bytes: &[u8],
+    version: u64,
+    fd: Option<OwnedFd>,
+) -> Result<PidFd, (u64, &'static str)> {
+    if version != VERSION {
+        return Err((refusal::INCOMPATIBLE_VERSION, "incompatible version"));
+    }
+    let pidfd = match (Message::decode(bytes), fd) {
+        (Ok(Message::Hello { .. }), Some(fd)) => {
+            PidFd::validate(fd).map_err(|_| (refusal::PROFILE, "invalid pidfd"))?
+        }
+        _ => return Err((refusal::PROFILE, "malformed hello")),
+    };
+    if proven(socket, &pidfd) {
+        Ok(pidfd)
+    } else {
+        Err((refusal::PROFILE, "peer not proven"))
+    }
+}
+
+/// Whether `pidfd` is the live process of this uid at the other end of
+/// `socket`.
+fn proven(socket: &OwnedFd, pidfd: &PidFd) -> bool {
+    let peer = ipc::peer_credentials(socket.as_fd()).is_ok_and(|peer| {
+        peer.uid.as_raw() == ipc::own_uid() && peer.pid.as_raw_nonzero().get() == pidfd.pid()
+    });
+    peer && !pidfd.exited().unwrap_or(true)
 }
 
 /// Refuses a hello, recording why in the error log (keyed by the refusal
@@ -642,13 +682,18 @@ impl<T: StreamTerms> Admission<T> {
             work.add(1);
         }
         // The `Hello`s held for the host's startup, before the connections
-        // that came after them. Once the host declared it, each is handled
-        // as if it had just arrived. Until then a held connection that
-        // closed, or sent anything after its `Hello`, is dropped.
+        // that came after them. Once the host declared it, each is admitted
+        // or refused by the driver's state now, its peer proven again.
+        // Until then a held connection that closed, or sent anything after
+        // its `Hello`, is dropped.
         if !driver.holding_hellos {
             while let Some(held) = self.held.pop_front() {
                 let now = *now.get_or_insert_with(|| driver.clock.now());
-                self.hello(driver, held.socket, &held.bytes, held.fd, now);
+                if proven(&held.socket, &held.pidfd) {
+                    self.admit(driver, held.socket, held.pidfd, now);
+                } else {
+                    reject(driver, &held.socket, refusal::PROFILE, "peer not proven");
+                }
                 work.add(1);
             }
         }
@@ -682,20 +727,13 @@ impl<T: StreamTerms> Admission<T> {
                 Ok(Recv::Message(received)) => {
                     let pending = self.pending.swap_remove(index);
                     let bytes = buffer.get(..received.len).unwrap_or(&[]);
-                    if driver.holding_hellos && is_client_hello(bytes) {
-                        // Held ones count as the clients they will be: the
-                        // one past `max_clients` gets now the answer it
-                        // would get once the others are admitted.
-                        let taken = self.held.len().saturating_add(driver.clients.len());
-                        if taken < driver.config.max_clients {
-                            self.held.push_back(Held {
-                                socket: pending.socket,
-                                bytes: bytes.to_vec(),
-                                fd: received.fd,
-                            });
-                        } else {
-                            reject(driver, &pending.socket, refusal::LIMIT, "held hello limit");
-                        }
+                    let held = if driver.holding_hellos {
+                        client_hello_version(bytes)
+                    } else {
+                        None
+                    };
+                    if let Some(version) = held {
+                        self.hold(driver, pending.socket, bytes, version, received.fd);
                     } else {
                         let now = *now.get_or_insert_with(|| driver.clock.now());
                         self.hello(driver, pending.socket, bytes, received.fd, now);
@@ -875,28 +913,43 @@ impl<T: StreamTerms> Admission<T> {
         let Some(version) = hello_version(bytes) else {
             return;
         };
-        if version != VERSION {
-            reject(
-                driver,
-                &socket,
-                refusal::INCOMPATIBLE_VERSION,
-                "incompatible version",
-            );
-            return;
+        match checked_hello(&socket, bytes, version, fd) {
+            Ok(pidfd) => self.admit(driver, socket, pidfd, now),
+            Err((code, why)) => reject(driver, &socket, code, why),
         }
-        let pidfd = match (Message::decode(bytes), fd) {
-            (Ok(Message::Hello { .. }), Some(fd)) => match PidFd::validate(fd) {
-                Ok(pidfd) => pidfd,
-                Err(_) => return reject(driver, &socket, refusal::PROFILE, "invalid pidfd"),
-            },
-            _ => return reject(driver, &socket, refusal::PROFILE, "malformed hello"),
+    }
+
+    /// Handles a client's `Hello` while the host asked that clients wait
+    /// for its startup: one that fails its own checks is refused as ever,
+    /// and one that passes is held, or refused once the held ones and the
+    /// clients fill the driver. Only a `Hello` that passed is held, so each
+    /// held one is a client the driver's state alone can still refuse.
+    fn hold(
+        &mut self,
+        driver: &mut EmbeddedDriver<T>,
+        socket: OwnedFd,
+        bytes: &[u8],
+        version: u64,
+        fd: Option<OwnedFd>,
+    ) {
+        let pidfd = match checked_hello(&socket, bytes, version, fd) {
+            Ok(pidfd) => pidfd,
+            Err((code, why)) => return reject(driver, &socket, code, why),
         };
-        let proven = ipc::peer_credentials(socket.as_fd()).is_ok_and(|peer| {
-            peer.uid.as_raw() == ipc::own_uid() && peer.pid.as_raw_nonzero().get() == pidfd.pid()
-        });
-        if !proven || pidfd.exited().unwrap_or(true) {
-            return reject(driver, &socket, refusal::PROFILE, "peer not proven");
+        // Held ones count as the clients they will be: the one past
+        // `max_clients` gets now the answer it would get once they are
+        // admitted.
+        let taken = self.held.len().saturating_add(driver.clients.len());
+        if taken < driver.config.max_clients {
+            self.held.push_back(Held { socket, pidfd });
+        } else {
+            reject(driver, &socket, refusal::LIMIT, "held hello limit");
         }
+    }
+
+    /// Admits the client of a `Hello` that passed its own checks
+    /// ([`checked_hello`]), or refuses it for the driver's state.
+    fn admit(&mut self, driver: &mut EmbeddedDriver<T>, socket: OwnedFd, pidfd: PidFd, now: u64) {
         if !driver.admitting {
             return reject(driver, &socket, refusal::SHUTTING_DOWN, "not admitting");
         }

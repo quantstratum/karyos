@@ -2340,19 +2340,24 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     ///
     /// - a readiness probe and a tool are answered as ever, so a probe
     ///   reads starting;
-    /// - a client's `Hello` is read and kept with its connection, and
-    ///   nothing is sent: the client waits within its own attach timeout.
-    ///   The answer is not a new one, it is the same answer given later:
-    ///   once the host has declared its startup, the next duty cycle
-    ///   treats each held `Hello` as if it had just arrived, in the order
-    ///   they came;
+    /// - a client's `Hello` is read and checked for what does not depend
+    ///   on the driver's state: its version, its pidfd and the peer it
+    ///   proves. One that fails is refused at once, as without the hold,
+    ///   and takes no place;
+    /// - one that passes is kept with its connection, and nothing is
+    ///   sent: the client waits within its own attach timeout. The answer
+    ///   is not a new one, it is the same answer given later: once the
+    ///   host has declared its startup, the next duty cycle admits each
+    ///   held `Hello`, or refuses it for the driver's state then, in the
+    ///   order they came;
     /// - as many `Hello`s are held as the driver could admit: the held
     ///   ones and the clients together never pass `max_clients`. One more
     ///   is refused with `LIMIT` and its connection closed, the answer it
-    ///   would get from a driver that had admitted the others. So a client
-    ///   that would be admitted without the hold is never refused for it,
-    ///   however many wait (`max_pending_hellos` bounds only the
-    ///   connections that have not sent their `Hello`);
+    ///   would get from a driver that had admitted the held ones. So the
+    ///   hold refuses for the limit only a client that a driver which had
+    ///   admitted every earlier one would refuse, however many wait
+    ///   (`max_pending_hellos` bounds only the connections that have not
+    ///   sent their `Hello`);
     /// - a held connection that closes, or sends anything else, is dropped
     ///   and frees its place. The `Hello` timeout does not apply: it has
     ///   sent its `Hello`.

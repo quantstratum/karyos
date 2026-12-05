@@ -3020,6 +3020,74 @@ fn a_held_hello_is_admitted_once_the_host_declares_its_startup() {
     }
 }
 
+/// karyos#1356: under the hold a `Hello` that fails its own checks (its
+/// version, its pidfd, its peer) is refused at once with the code it gets
+/// without the hold, and takes no place among the held ones: the driver
+/// still holds, then admits, as many clients as it has places.
+#[test]
+fn a_hello_refused_for_itself_takes_no_place_among_the_held_ones() {
+    let dir = dir("hold-refused");
+    let mut driver = EmbeddedDriver::with_ipc(
+        DriverConfig {
+            max_clients: 2,
+            ..DriverConfig::default()
+        },
+        ipc_config(&dir, 5_000_000_000),
+        Box::new(SystemClock::new()),
+    )
+    .unwrap();
+    driver.hold_hellos_until_startup_complete();
+    let hello = encode(&Message::Hello { version: VERSION });
+    let own = own_pidfd();
+    // Another version, no descriptor, a descriptor that is no pidfd, and
+    // the pidfd of another process: each answered now.
+    let future = encode(&Message::Hello {
+        version: VERSION + 1,
+    });
+    assert_eq!(
+        raw_hello(&mut driver, &dir, &future, Some(&own)),
+        Some(Message::incompatible_version(
+            core::num::NonZeroU64::new(VERSION).unwrap()
+        ))
+    );
+    let profile = Some(Message::Refused {
+        fetch: 0,
+        code: refusal::PROFILE,
+    });
+    assert_eq!(raw_hello(&mut driver, &dir, &hello, None), profile);
+    let socket = ipc::seqpacket_pair().unwrap().0;
+    assert_eq!(raw_hello(&mut driver, &dir, &hello, Some(&socket)), profile);
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let other = other_pidfd(child.id());
+    assert_eq!(raw_hello(&mut driver, &dir, &hello, Some(&other)), profile);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(driver.held_hellos(), 0);
+
+    // Both places are still there: two valid ones are held, a third is
+    // refused for the limit, and the two are admitted after the startup.
+    let first = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
+    let second = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    assert_eq!(
+        raw_hello(&mut driver, &dir, &hello, Some(&own)),
+        Some(Message::Refused {
+            fetch: 0,
+            code: refusal::LIMIT
+        })
+    );
+    assert!(driver.startup_complete());
+    serve_until(&mut driver, |driver| driver.clients() == 2);
+    for socket in [&first, &second] {
+        let (admitted, _) = next_message(&mut driver, socket.as_fd());
+        assert!(matches!(admitted, Message::Admitted { .. }), "{admitted:?}");
+    }
+}
+
 /// karyos#1356: as many `Hello`s are held as the driver could admit, more
 /// than `max_pending_hellos`: the held ones and the clients together stop
 /// at `max_clients`, and one more is refused with `LIMIT`; a probe is
