@@ -42,8 +42,9 @@ a header (of a struct, an enum, a trait, a type alias, a union, a fn or an
 impl) whose generic parameters have brackets that do not pair, as a shift
 or a comparison in a const expression makes them (`{ N > 1 }`,
 `[u8; 1 << 2]`): where the list ends is then not known, so neither are
-the parameters it declares nor, for an impl, the type it is for. Each
-refusal names the file and the line.
+the parameters it declares nor, for an impl, the type it is for. The
+field list of a tuple struct and the type of a constant or a static are
+refused for the same reason. Each refusal names the file and the line.
 
 Limits, since this is not a compiler. Names are matched by their last path
 segment: a type that shares its name with a nameable one passes, and the
@@ -292,7 +293,7 @@ def own_items(facade, rest):
             continue
         value = re.match(r"pub (?:const|static) (\w+)\s*:", line)
         if value:
-            out.append((value.group(1), where, names_in(typed(signature(lines, index)), set())))
+            out.append((value.group(1), where, names_in(typed(signature(lines, index), where), set())))
             continue
         unread(where, line)
     return out
@@ -433,40 +434,59 @@ def test_only(row):
     return False
 
 
-def typed(text):
-    """The type of `name: Type = value`: what stands between the first
-    colon and the `=` that is in no bracket."""
-    text = text.split(":", 1)[1]
-    depth = 0
-    for index, char in enumerate(text):
-        if char in "<([":
-            depth += 1
-        elif char in ")]" or (char == ">" and text[index - 1 : index] != "-"):
-            depth -= 1
-        elif char == "=" and depth == 0:
-            return text[:index]
-    return text
-
-
 PAIRS = {">": "<", ")": "(", "]": "[", "}": "{"}
+
+
+def bracket(text, index):
+    """What the character at `index` is to the brackets of `text`: 1 for
+    one that opens, -1 for one that closes, 0 for any other. This is the
+    one place that says it, for every reader below. The `>` of `->` is
+    not a bracket: a callable bound (`Fn() -> u8`) closes nothing."""
+    char = text[index]
+    if char in "<([{":
+        return 1
+    if char in PAIRS and text[index - 1 : index + 1] != "->":
+        return -1
+    return 0
 
 
 def pairing(text, start):
     """The index of the bracket that closes the one at `start`, or None
     when the brackets from there do not pair: one closes another kind, as
-    a shift or a comparison in a const expression reads, or the one at
-    `start` never closes. The `>` of `->` is not a bracket."""
+    a shift or a comparison in a const expression reads (`<<`, `>>`, `<`,
+    `>`, `<=`, `>=`), or the one at `start` never closes."""
     opened = []
     for index in range(start, len(text)):
-        char = text[index]
-        if char in "<([{":
-            opened.append(char)
-        elif char in PAIRS and not (char == ">" and text[index - 1] == "-"):
-            if opened.pop() != PAIRS[char]:
+        way = bracket(text, index)
+        if way > 0:
+            opened.append(text[index])
+        elif way < 0:
+            if opened.pop() != PAIRS[text[index]]:
                 return None
             if not opened:
                 return index
     return None
+
+
+def typed(text, place):
+    """The type of `name: Type = value`: what stands between the first
+    colon and the `=` that is in no bracket. A type whose brackets do not
+    pair is refused: the `=` of a `>=` in a const expression would end it
+    early, and what follows would not be read (PR #1360 review)."""
+    text = text.split(":", 1)[1]
+    opened = []
+    for index in range(len(text)):
+        way = bracket(text, index)
+        if way > 0:
+            opened.append(text[index])
+        elif way < 0:
+            if not opened or opened.pop() != PAIRS[text[index]]:
+                unread(place, text)
+        elif text[index] == "=" and not opened:
+            return text[:index]
+    if opened:
+        unread(place, text)
+    return text
 
 
 def generics(header, place):
@@ -481,9 +501,14 @@ def generics(header, place):
         end = pairing(header, start - 1)
         if end is None:
             unread(place, header)
-        flat, depth = "", 0
-        for char in header[start:end]:
-            depth += {"<": 1, "(": 1, ">": -1, ")": -1}.get(char, 0)
+        # The list at its own depth, split at its commas. Its brackets
+        # pair (above), so counting them is enough, by the one rule of
+        # `bracket`: with the `>` of `->` taken for one, the parameter
+        # after a callable bound (`T: Fn() -> u8, U`) was lost and then
+        # refused as a name the facade does not offer (PR #1360 review).
+        flat, depth, inner = "", 0, header[start:end]
+        for index, char in enumerate(inner):
+            depth += bracket(inner, index)
             flat += char if depth == 0 or char in "<(" else ""
         for part in flat.split(","):
             found = re.match(r"\s*(?:const\s+)?([A-Z]\w*)", part)
@@ -521,20 +546,6 @@ def continued(rows, start, depth):
     return text
 
 
-def closing(text, start):
-    """The index of the bracket that closes the one at `start`."""
-    depth = 0
-    for index in range(start, len(text)):
-        char = text[index]
-        if char in "<([":
-            depth += 1
-        elif char in ")]" or (char == ">" and text[index - 1 : index] != "-"):
-            depth -= 1
-            if depth == 0:
-                return index
-    return len(text) - 1
-
-
 def impl_target(place, header):
     """What the header of an impl says after `impl` and its generic
     parameters.
@@ -553,25 +564,26 @@ def impl_target(place, header):
     return rest[end + 1 :].lstrip()
 
 
-def tuple_fields(header, name):
+def tuple_fields(header, name, place):
     """The header of a struct without the field list of a tuple struct,
     and the types of that list's `pub` fields. A field that is not public
-    is not API, as in a struct with named fields."""
+    is not API, as in a struct with named fields. A list whose brackets
+    do not pair is refused: its fields cannot be told apart."""
     found = re.search(rf"\bstruct {name}\s*", header)
     at = found.end()
     if header[at : at + 1] == "<":
-        at = closing(header, at) + 1
+        # Its brackets pair: `generics` refused the header otherwise.
+        at = pairing(header, at) + 1
     if header[at:].lstrip()[:1] != "(":
         return header, ""
     start = header.index("(", at)
-    end = closing(header, start)
+    end = pairing(header, start)
+    if end is None:
+        unread(place, header)
     fields, depth, field = [], 0, ""
     for index in range(start + 1, end):
         char = header[index]
-        if char in "<([":
-            depth += 1
-        elif char in ")]" or (char == ">" and header[index - 1] != "-"):
-            depth -= 1
+        depth += bracket(header, index)
         if char == "," and depth == 0:
             fields.append(field)
             field = ""
@@ -582,14 +594,21 @@ def tuple_fields(header, name):
 
 
 def names_in(text, declared):
-    """The capitalised identifiers of `text` that are not its own."""
+    """The capitalised identifiers of `text` that are not its own.
+
+    A name of one letter is a name like any other: a type parameter is
+    not its own only because its header declares it (`declared`), not
+    because it is short, or a type named by one letter would never be
+    checked (PR #1360 review)."""
     # An associated type of `Self` or of a type parameter, and the private
-    # supertrait of a sealed trait, are not names a caller writes.
-    text = re.sub(r"\b(?:Self|[A-Z]|sealed)::[A-Z]\w*", "", text)
+    # supertrait of a sealed trait, are not names a caller writes. The
+    # parameter itself stays, to be found declared.
+    text = re.sub(r"\b(?:Self|sealed)::[A-Z]\w*", "", text)
+    text = re.sub(r"\b([A-Z])::[A-Z]\w*", r"\1", text)
     return {
         name
         for name in IDENT.findall(text)
-        if name not in declared and not (name.isupper() and len(name) > 1) and len(name) > 1
+        if name not in declared and not (name.isupper() and len(name) > 1)
     }
 
 
@@ -614,7 +633,7 @@ def api(crate, module, original):
                 continue
             if kind == "struct":
                 # Of a tuple struct, the fields that are public.
-                header, fields = tuple_fields(header, original)
+                header, fields = tuple_fields(header, original, where)
                 out.append((where, names_in(fields, declared)))
             out.append((where, names_in(header, declared)))
             inner = " " * (indent + 4)
@@ -651,7 +670,7 @@ def api(crate, module, original):
                         text = re.sub(r"^type \w+", "", signature(body, offset))
                         out.append((place, names_in(text, declared)))
                     elif re.match(r"const \w+\s*:", stripped):
-                        out.append((place, names_in(typed(signature(body, offset)), declared)))
+                        out.append((place, names_in(typed(signature(body, offset), place), declared)))
                     elif not HEADER_ROWS.match(stripped):
                         unread(place, stripped)
     if not defined:
@@ -694,14 +713,14 @@ def api(crate, module, original):
                         text = signature(body, offset)
                         out.append((place, names_in(text, declared | generics(text, place))))
                     elif re.match(r"pub\s+const \w+\s*:", stripped):
-                        out.append((place, names_in(typed(signature(body, offset)), declared)))
+                        out.append((place, names_in(typed(signature(body, offset), place), declared)))
                     elif not re.match(rf"(?:pub\s*\([^)]*\)\s*)?(?:{FN}|const \w+\s*:)", stripped):
                         # Neither public API nor an item that is not public.
                         unread(place, stripped)
                 elif stripped.startswith("type "):
                     out.append((place, names_in(signature(body, offset).split("=", 1)[-1], declared)))
                 elif re.match(r"const \w+\s*:", stripped):
-                    out.append((place, names_in(typed(signature(body, offset)), declared)))
+                    out.append((place, names_in(typed(signature(body, offset), place), declared)))
                 elif not re.match(FN, stripped):
                     # A method's signature is its trait's, read there.
                     unread(place, stripped)

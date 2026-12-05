@@ -334,6 +334,71 @@ refused "$(printf '%s\n' \
     'impl Leak {' \
     '    pub fn leak<T: Into<[u8; { 0 < 1 } as usize]>>(&self, _: T, _: CycleError) where T: Copy, CycleError: Copy {}' \
     '}')" "karyos/src/lib.rs:$((after + 1)): $unread"
+# A parameter declared after a callable bound is a parameter: the arrow
+# of the bound closes nothing, in the header of a fn, a struct, a trait,
+# an impl (the bound nested) and a method.
+accepted "read the parameter after a callable bound of a fn" \
+    'pub fn with_factory<T: Fn() -> u8, FactoryOutput: Copy>(_: T, _: FactoryOutput) {}'
+accepted "read the parameter after a callable bound of a struct" \
+    'pub struct Kept<T: Fn() -> u8, FactoryOutput: Copy>(pub T, pub FactoryOutput);'
+accepted "read the parameter after a callable bound of a trait" \
+    "$(printf '%s\n' \
+        'pub trait Kept<T: Fn() -> u8, FactoryOutput: Copy> {' \
+        '    fn made(&self, with: T) -> FactoryOutput;' \
+        '}')"
+accepted "read the parameter after a callable bound of an impl" \
+    "$(printf '%s\n' \
+        'pub struct Kept<T, U>(T, U);' \
+        'impl<T: Into<Box<dyn Fn() -> u8>>, FactoryOutput: Copy> Kept<T, FactoryOutput> {' \
+        '    pub fn made(&self) -> FactoryOutput {' \
+        '        todo!()' \
+        '    }' \
+        '}')"
+accepted "read the parameter after a callable bound of a method" \
+    "$(printf '%s\n' \
+        'pub struct Kept;' \
+        'impl Kept {' \
+        '    pub fn made<T: Fn() -> u8, FactoryOutput: Copy>(&self, _: T) -> FactoryOutput {' \
+        '        todo!()' \
+        '    }' \
+        '}')"
+# And what stands behind a callable bound is read: the arrow hides neither
+# the body of an impl nor the bounds after it (with the arrow closing a
+# bracket, the first of these passed).
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Fn() -> u8> Leak<T> {' \
+    '    pub fn leak(&self) -> karyos_client::CycleError {' \
+    '        todo!()' \
+    '    }' \
+    '}')" "$leak"
+refused 'pub fn leak<T: Fn() -> u8, U: Into<karyos_client::CycleError>>(_: T, _: U) {}' "$leak"
+refused 'pub struct Leak<T: Fn() -> u8, U: Into<karyos_client::CycleError>>(pub T, pub U);' "$leak"
+# The same brackets in the type of a constant and in the field list of a
+# tuple struct: a comparison ended the type at its `=`, before
+# `CycleError`, which was then not read; a shift leaves the fields of the
+# list untold.
+refused "$(printf '%s\n' \
+    'pub struct Flag<const B: bool, T>(pub Option<T>);' \
+    'pub const LEAK: Flag<{ 1 >= 0 }, CycleError> = Flag(None);')" \
+    "karyos/src/lib.rs:$after: $unread"
+refused 'pub struct Leak(pub [u8; 1 << 2], pub CycleError);' \
+    "karyos/src/lib.rs:$((after - 1)): $unread"
+# A field that is not public is not API, after a field whose type has an
+# arrow too: the arrow does not join the two fields into one.
+accepted "tell the fields of a tuple struct apart after a fn pointer" \
+    'pub struct Kept(pub fn(u8) -> u8, CycleError);'
+# Read, not compiled: a type whose brackets are left open is refused too.
+refused 'pub const LEAK: Option<CycleError = None;' \
+    "karyos/src/lib.rs:$((after - 1)): $unread"
+# A name of one letter is checked like any other: a type the facade does
+# not offer is refused, also where only an associated type of it is
+# named; the facade's own type and a declared parameter pass.
+letter="\`X\` is not nameable through karyos"
+refused 'pub fn leak(_: X) {}' "$letter"
+refused 'pub fn leak(_: X::Item) {}' "$letter"
+accepted "read a type of one letter the facade declares" \
+    "$(printf '%s\n' 'pub struct X;' 'pub fn kept<T: Iterator>(_: X, _: T::Item) {}')"
 # The bounds of an impl's header are API: in its generic parameters and
 # in its where clause, of an inherent impl and of a trait impl.
 refused "$(printf '%s\n' \
