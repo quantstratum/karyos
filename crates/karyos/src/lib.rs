@@ -53,6 +53,24 @@
 //! the simulator use: the client conductor and the per-lane handles with
 //! their outcome enums. The Archive and Cluster APIs do not exist yet.
 //!
+//! # Conflated views
+//!
+//! [`Client::add_conflated_subscription`] gives a
+//! [`ConflatedSubscription`]: a view of a stream's keyed table that
+//! delivers each changed key's latest value. Every type the view's
+//! signatures name is exported here, so a crate on the facade uses one,
+//! or implements `karyos-archive`'s `ConflatedSource` for a view of its
+//! own, with no `karyos-sys` dependency (karyos#1350):
+//! [`ConflationConfig`] and the [`ConflationShape`] its publications
+//! check, [`ConflatedPollReport`], [`ReaderCounts`], [`ConflationError`],
+//! [`ViewClosed`] and the [`ViewTerminal`] it is made of, and the counter
+//! types of [`ConflatedSubscription::with_counters`]:
+//! [`ClientCounterHandle`], [`CounterKind`] and [`CounterError`].
+//!
+//! One type is not: [`ConflatedSubscription::new`] takes the driver's
+//! table reader, which the facade does not export. A view on the facade
+//! comes from a client of a driver that conflates the stream.
+//!
 //! # Versions
 //!
 //! [`CORE_VERSION`] is the core release this facade was built from, and
@@ -139,13 +157,15 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use karyos_client::PROTOCOL_VERSION;
 pub use karyos_client::{
-    Accepted, Claim, Client, ClientError, ConflatedBudget, ConflatedLimits, ConflatedOptions,
-    ConflatedSubscription, ConflatedValue, Connection, Context, ContextBuilder, Freshness,
-    IdleStrategy, ImageChange, ImageEnd, ImageStop, Lane, MessageInfo, MessageLength, MessageLimit,
-    NetworkAdmission, OfferError, OfferOptions, Overrun, PollError, PollSummary, Publication,
-    PublicationRoles, ReceiverIdentity, RejoinPolicy, SealReason, Secondary, SnapshotFailed,
-    SnapshotSource, Strategy, StreamId, SubscriberRole, Subscription, SubscriptionError,
-    SubscriptionOptions, SubscriptionPoll, ViewClosed,
+    Accepted, Claim, Client, ClientCounterHandle, ClientError, ConflatedBudget, ConflatedLimits,
+    ConflatedOptions, ConflatedPollReport, ConflatedSubscription, ConflatedValue, ConflationConfig,
+    ConflationError, ConflationShape, Connection, Context, ContextBuilder, CounterError,
+    CounterKind, Freshness, IdleStrategy, ImageChange, ImageEnd, ImageStop, Lane, MessageInfo,
+    MessageLength, MessageLimit, NetworkAdmission, OfferError, OfferOptions, Overrun, PollError,
+    PollSummary, Publication, PublicationRoles, ReaderCounts, ReceiverIdentity, RejoinPolicy,
+    SealReason, Secondary, SnapshotFailed, SnapshotSource, Strategy, StreamId, SubscriberRole,
+    Subscription, SubscriptionError, SubscriptionOptions, SubscriptionPoll, ViewClosed,
+    ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with
