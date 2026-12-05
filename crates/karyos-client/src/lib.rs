@@ -121,11 +121,11 @@ pub use karyos_sys::freshness::Freshness;
 /// [`ViewClosed::of`] takes and a [`ConflatedPollReport`] carries
 /// (karyos#1350).
 pub use karyos_sys::freshness::Terminal as ViewTerminal;
-/// The shape of a conflation table that its publications check, as
-/// [`ConflationConfig::shape`] returns it (karyos#1350).
 /// Why a receiver gave up a range of a network image: the payload of
 /// `SkipReason::LocalGap` (karyos#1357).
 pub use karyos_sys::local_gap::GapReason;
+/// The shape of a conflation table that its publications check, as
+/// [`ConflationConfig::shape`] returns it (karyos#1350).
 pub use karyos_sys::log_buffer::ConflationShape;
 /// Why a stream sealed, as a retired image's end reports it ([`ImageEnd`]).
 pub use karyos_sys::log_buffer::SealReason;
