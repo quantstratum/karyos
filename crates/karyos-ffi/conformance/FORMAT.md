@@ -433,13 +433,15 @@ declares the feature absent.
   fails; after the scenarios the runner sends it SIGTERM, waits at most
   10 s, then sends SIGKILL.
 - **Readiness.** karyosd binds its admission socket first and serves
-  it last, once its streams and its Archive exist, and the Archive makes
-  its files durable before that: the start lasts as long as the host's
-  disk takes to sync them, 5 to 11 s measured beside a heavy writer and
-  more than 20 s once on a shared host (karyos#1351). A
-  `karyos_client_connect` made in between finds the socket and, unless
-  karyosd serves within the connect's own timeout, answers
-  `KARYOS_E_TIMEOUT`.
+  it from then on, also while its Archive starts (karyos#1356). Its
+  start is complete once its streams and its Archive exist, and the
+  Archive makes its files durable before that: the start lasts as long
+  as the host's disk takes to sync them, 5 to 11 s measured beside a
+  heavy writer and more than 20 s once on a shared host (karyos#1351).
+  In between a readiness probe (`karyos-tools probe`) reads `starting`,
+  and a `karyos_client_connect` is admitted, but the Archive answers no
+  request yet: a request made then waits for the start, out of its own
+  deadline.
   The runner therefore waits for karyosd's start before it connects: the
   line `karyosd started` in karyosd's output, which karyosd logs at its
   default level. It stops waiting at once when karyosd has exited. The
