@@ -1772,8 +1772,8 @@ impl ArchiveHandle {
     /// failed its integrity work, before it chained them. Their chain
     /// records are later in the chain than the changes are in the catalog.
     /// The count is of the whole repair, known once the start is reported:
-    /// a start ended before its repair is has no handle, and what it
-    /// chained shows as the journal's length. Always 0 without a
+    /// a start that ends before its repair does reports no handle, and
+    /// what it chained shows as the journal's length. Always 0 without a
     /// `seal_interval` (karyos#1365).
     #[must_use]
     pub fn catalog_records_chained_at_start(&self) -> u64 {
@@ -2175,17 +2175,18 @@ fn run_replay<D: Disk>(
 /// One read of the log and of the journal at every start, and for each
 /// record chained one write and one sync, as any append to the journal:
 /// 1.1 to 1.8 ms a record measured on an XFS disk (karyos#1366), so a
-/// start chains some 17,000 records in 30 s. A death leaves one or two.
+/// start chains 17,000 to 27,000 records in 30 s. A death leaves one or
+/// two.
 /// Thousands are missing only after a run that kept recording once its
 /// integrity work failed, or when a `seal_interval` is first set on a
 /// directory whose catalog was never chained: that start chains the whole
 /// log.
 ///
-/// A start that is ended before the repair is, as by a daemon's startup
+/// A start that ends before its repair does, as at a daemon's startup
 /// deadline, keeps every record it chained, and the next start chains the
 /// rest: such a directory needs a first start whose deadline is the
-/// records of its log times that rate, or several starts. A start that
-/// ends says how many it chained
+/// records of its log times the slower rate, or several starts. A start
+/// that is reported says how many it chained
 /// ([`ArchiveHandle::catalog_records_chained_at_start`]); while one still
 /// repairs, the journal's length shows it, 112 bytes a record.
 ///
