@@ -1061,7 +1061,8 @@ mod w1 {
     /// index, digest, up) and its lost proposals (`lost`,
     /// [`lost_proposals`]). `tolerates_lost` is for a variant whose
     /// adapter is known to lose proposals it accepted (OpenRaft's,
-    /// karyos#1359): for any other, one lost proposal fails the run.
+    /// karyos#1363, which removes the allowance): for any other, one lost
+    /// proposal fails the run.
     ///
     /// # Errors
     ///
@@ -1121,6 +1122,116 @@ mod w1 {
             .filter(|leg| matches!(leg.step, Step::Retried { .. }))
             .map(|leg| leg.count)
             .sum()
+    }
+
+    /// Judges the end of a held run
+    /// (`a_deposed_leader_refuses_the_requests_it_took`, karyos#1359) on
+    /// what a slow host does not change, from its unfinished client
+    /// sessions (`waiting`), each server's state line (`states`, as
+    /// [`judged`] takes them) and what the processes left (`extras`, the
+    /// `servers` servers first). A client that did not finish is
+    /// accounted for, and the servers' state is compared either way (PR
+    /// #1361 review):
+    ///
+    /// - Every server is up, and servers at the same last applied index
+    ///   hold the same state. When every client finished, every server
+    ///   applied something and all end at one index with one state.
+    /// - No server ends with a request it took in a term it does not lead
+    ///   at the end ([`Mark::Unanswered`] against its last [`Window`]).
+    ///   The refusal leaves none, so a request unanswered at the end is
+    ///   with the server that still leads the term it took it in.
+    /// - With `answers_or_refuses`, no proposal a core accepted is in no
+    ///   log entry ([`Mark::Lost`]) and no client sent a request again
+    ///   having heard nothing since it last sent it ([`silent_retries`]):
+    ///   together with the line above, a request that stalled is caught
+    ///   whether or not its client's retry fell inside the run.
+    /// - Without it (the OpenRaft adapter, which loses proposals it
+    ///   accepted: karyos#1363), lost proposals are allowed, and silent
+    ///   retries only as far as they explain them: each follows a mark,
+    ///   so there are no more of them than proposals marked lost.
+    ///
+    /// # Errors
+    ///
+    /// What the run failed on.
+    pub fn held_judged(
+        servers: usize,
+        waiting: usize,
+        states: &[(NodeId, Option<u64>, u64, bool)],
+        extras: &[Extra],
+        answers_or_refuses: bool,
+    ) -> Result<(), String> {
+        if states.len() != servers || extras.len() < servers {
+            return Err(format!(
+                "{} states and {} diagnoses of {servers} servers",
+                states.len(),
+                extras.len()
+            ));
+        }
+        if !states.iter().all(|state| state.3) {
+            return Err(format!("a server is down: {states:?}"));
+        }
+        let diverged = states.iter().any(|one| {
+            states
+                .iter()
+                .any(|other| one.1 == other.1 && one.2 != other.2)
+        });
+        if diverged {
+            return Err(format!(
+                "servers at the same applied index disagree: {states:?}"
+            ));
+        }
+        if waiting == 0 {
+            let (_, applied, digest, _) = states[0];
+            if applied.is_none()
+                || states
+                    .iter()
+                    .any(|state| state.1 != applied || state.2 != digest)
+            {
+                return Err(format!(
+                    "every client finished and the servers disagree: {states:?}"
+                ));
+            }
+        }
+        for (server, extra) in extras.iter().take(servers).enumerate() {
+            let leads = extra
+                .windows
+                .last()
+                .filter(|window| window.leads)
+                .map(|window| window.term);
+            for (_, mark) in &extra.marks {
+                if let Mark::Unanswered {
+                    client,
+                    sequence,
+                    term,
+                    ..
+                } = *mark
+                    && leads != Some(term)
+                {
+                    return Err(format!(
+                        "server {server} ended with request {sequence} of client {client} unanswered, taken in term {term}, which it does not lead at the end (it leads {leads:?}): the refusal left it"
+                    ));
+                }
+            }
+        }
+        let lost = lost_proposals(extras, servers);
+        let retries = silent_retries(extras);
+        if answers_or_refuses {
+            if lost > 0 {
+                return Err(format!(
+                    "{lost} proposals the core accepted are in no log entry"
+                ));
+            }
+            if retries > 0 {
+                return Err(format!(
+                    "clients sent a request again {retries} times having heard nothing since they sent it: each waited out its retry delay"
+                ));
+            }
+        } else if retries > u64::try_from(lost).unwrap_or(u64::MAX) {
+            return Err(format!(
+                "clients sent a request again {retries} times having heard nothing since they sent it, and {lost} proposals are marked lost: the lost proposals do not explain them all"
+            ));
+        }
+        Ok(())
     }
 
     /// What a client process did on the wire, from its trail (karyos#1359).
@@ -1315,15 +1426,16 @@ mod w1 {
     /// Its run-record line is written as every run's.
     ///
     /// The OpenRaft variant's adapter can accept a proposal and leave it
-    /// in no log entry while its server keeps leading (karyos#1359: its
-    /// `propose_command` returns `Ok` whatever becomes of the write), and
-    /// the request then waits its client's whole retry delay, 4 s of the
-    /// run's 6 s. The adapter is the comparison's candidate as evaluated
-    /// and is not changed here, so a run of that variant in which a
-    /// server marked such a proposal ([`Mark::Lost`]) is judged on safety
-    /// only, and says so on standard output; with none marked it is
-    /// judged as every other. For the other variants one such proposal
-    /// fails the run.
+    /// in no log entry while its server keeps leading (karyos#1363, found
+    /// in karyos#1359: its `propose_command` returns `Ok` whatever becomes
+    /// of the write), and the request then waits its client's whole retry
+    /// delay, 4 s of the run's 6 s. The adapter is the comparison's
+    /// candidate as evaluated and is not changed here, so a run of that
+    /// variant in which a server marked such a proposal ([`Mark::Lost`])
+    /// is judged on safety only, and says so on standard output; with
+    /// none marked it is judged as every other. For the other variants
+    /// one such proposal fails the run. karyos#1363 restores the full
+    /// judgement for OpenRaft.
     pub fn processes_commit_and_apply_the_same_commands(core: &str, servers: usize) {
         use std::io::Write as _;
 
@@ -1346,7 +1458,7 @@ mod w1 {
         if let Judged::SafetyOnly(lost) = verdict {
             let _ = writeln!(
                 std::io::stdout(),
-                "{core} {}: {lost} proposals the adapter accepted are in no log entry (karyos#1359); judged on safety only, with {} client sessions unfinished",
+                "{core} {}: {lost} proposals the adapter accepted are in no log entry (karyos#1363); judged on safety only, with {} client sessions unfinished",
                 case.name,
                 ran.waiting
             );
@@ -1595,15 +1707,26 @@ const HOLD_TICKS: u64 = 100;
 ///
 /// Judged on what the refusal guarantees, which a slow host does not
 /// change (PR #1361 review): one server held and stopped leading; it
-/// refused at least one request it had taken; and, with `answers_or_refuses`,
-/// no client sent a request again having heard nothing since it last sent
-/// it, which is what a request that waited out its retry delay leaves on
-/// the client's trail ([`w1::silent_retries`]). When every client finished,
-/// the servers agree. That every client finishes within the case's 600
-/// steps is not asserted here: the hold spends 100 of them and a host
-/// whose disk stalls spends more, and that bound is the smoke run's
+/// refused at least one request it had taken; and the run's end is judged
+/// by [`w1::held_judged`]. With `answers_or_refuses`, no client sent a
+/// request again having heard nothing since it last sent it, which is what
+/// a request that waited out its retry delay leaves on the client's trail
+/// ([`w1::silent_retries`]), and no proposal a core accepted is in no log
+/// entry. For every variant, no server ends with a request taken in a term
+/// it no longer leads, every server is up, and servers at the same applied
+/// index hold the same state; when every client finished, the servers
+/// agree in full.
+///
+/// That every client finishes within the case's 600 steps is not asserted
+/// here: the hold spends 100 of them and a host whose disk stalls spends
+/// more, and that bound is the smoke run's
 /// (`processes_commit_and_apply_the_same_commands`), which runs under the
-/// same refusal. Nor is a wait from invocation to return bounded: it
+/// same refusal. A client that did not finish is accounted for instead: a
+/// request that stalled at a server is one of the three things above (left
+/// by a server that stopped leading, lost by a core, or sent again after a
+/// silence), also when its client's retry would fall after the run's end;
+/// any other unanswered request is with the server that still leads the
+/// term it took it in. Nor is a wait from invocation to return bounded: it
 /// counts the time with no leader at all, when a client is refused at
 /// every tick.
 ///
@@ -1640,26 +1763,16 @@ fn a_deposed_leader_refuses_the_requests_it_took(core: &str, answers_or_refuses:
         "{core}: the held server {server} refused no request it had taken\n{}",
         ran.diagnosis
     );
-    if answers_or_refuses {
-        let retries = w1::silent_retries(&ran.extras);
-        assert_eq!(
-            retries, 0,
-            "{core}: clients sent a request again {retries} times having heard nothing since they sent it: each waited out its retry delay ({} ticks)\n{}",
-            case.retry_after, ran.diagnosis
-        );
-    }
-    if ran.waiting == 0 {
-        let (_, applied, digest, _) = ran.states[0];
-        assert!(
-            applied.is_some()
-                && ran
-                    .states
-                    .iter()
-                    .all(|state| state.3 && state.1 == applied && state.2 == digest),
-            "{core} {}: the servers disagree: {:?}\n{}",
-            case.name,
-            ran.states,
-            ran.diagnosis
+    if let Err(why) = w1::held_judged(
+        case.servers,
+        ran.waiting,
+        &ran.states,
+        &ran.extras,
+        answers_or_refuses,
+    ) {
+        panic!(
+            "{core} {} (retry delay {} ticks, {} client sessions unfinished): {why}\n{}",
+            case.name, case.retry_after, ran.waiting, ran.diagnosis
         );
     }
 }
@@ -1674,16 +1787,21 @@ fn raft_a_deposed_leader_refuses_the_requests_it_took() {
     a_deposed_leader_refuses_the_requests_it_took("raft", true);
 }
 
-/// The OpenRaft variant does not assert that no client retried after a
-/// silence. Its adapter returns `Ok` for a write OpenRaft did not take
-/// (`propose_command` discards the outcome of `client_write_ff`,
-/// karyos#1359's second finding), so a server that keeps leading can hold
-/// a request with no log entry, and only the client's retry answers it. A
-/// held run sends every client's request to a just elected leader at once,
-/// which invites that loss: 3 of 25 runs on a Linux host (PR #1361
-/// review). The refusal cannot cover a server that still leads, and the
-/// adapter is the comparison's candidate as evaluated; the held server's
-/// own refusals are asserted as for the other variants.
+/// The OpenRaft variant does not assert that no proposal is lost nor that
+/// no client retried after a silence. Its adapter returns `Ok` for a write
+/// OpenRaft did not take (`propose_command` discards the outcome of
+/// `client_write_ff`: karyos#1363, found in karyos#1359), so a server that
+/// keeps leading can hold a request with no log entry, and only the
+/// client's retry answers it. A held run sends every client's request to a
+/// just elected leader at once, which invites that loss: 3 of 25 runs on a
+/// Linux host (PR #1361 review). The refusal cannot cover a server that
+/// still leads, and the adapter is the comparison's candidate as
+/// evaluated. The two assertions are bounded, not dropped whole: silent
+/// retries are allowed only up to the proposals marked lost, and
+/// everything else is asserted as for the other variants (the held
+/// server's refusals, no request left by a server that stopped leading,
+/// the servers' state). karyos#1363 restores both in full
+/// (`answers_or_refuses`) once the adapter reports such a write.
 #[test]
 fn openraft_a_deposed_leader_refuses_the_requests_it_took() {
     a_deposed_leader_refuses_the_requests_it_took("openraft", false);
@@ -2391,12 +2509,135 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
     }
 }
 
+/// A held run's end is judged on what the host does not change, with a
+/// client that did not finish accounted for (PR #1361 review): a server
+/// down, servers that diverge, a request left by a server that no longer
+/// leads the term it took it in, a lost proposal and a silent retry each
+/// fail it, whether or not the clients finished; a request still with the
+/// server that leads its term does not. For the variant whose adapter
+/// loses proposals (karyos#1363), lost proposals pass, and silent retries
+/// pass only up to their number.
+#[test]
+fn a_held_run_accounts_for_its_unfinished_clients() {
+    use karyos_raft_eval::process::{Leg, Mark, Step, Window};
+    use w1::{Extra, held_judged};
+
+    let agreed = [(0, Some(130), 7, true), (1, Some(130), 7, true)];
+    let behind = [(0, Some(130), 7, true), (1, Some(96), 5, true)];
+    let diverged = [(0, Some(130), 7, true), (1, Some(130), 8, true)];
+    let down = [(0, Some(130), 7, true), (1, Some(130), 7, false)];
+    let idle = [(0, None, 0, true), (1, None, 0, true)];
+    // Server 0 ends leading term 3 and server 1 following in it; two
+    // client processes follow.
+    let ended = |leads: bool, term: u64| Window {
+        leads,
+        term,
+        ..Window::default()
+    };
+    let quiet = || -> Vec<Extra> {
+        vec![
+            Extra {
+                windows: vec![ended(true, 2), ended(true, 3)],
+                ..Extra::default()
+            },
+            Extra {
+                windows: vec![ended(false, 3)],
+                ..Extra::default()
+            },
+            Extra::default(),
+            Extra::default(),
+        ]
+    };
+    let unanswered = |term: u64| Mark::Unanswered {
+        client: 9,
+        sequence: 4,
+        term,
+        taken: 5_000,
+    };
+    let lost = Mark::Lost {
+        client: 9,
+        sequence: 4,
+        term: 3,
+        taken: 5_000,
+    };
+    let retried = |count: u64| Leg {
+        session: 9,
+        step: Step::Retried {
+            server: 0,
+            sequence: 4,
+        },
+        first: 4_000,
+        last: 4_000,
+        count,
+    };
+    for strict in [true, false] {
+        // Every client finished and the servers agree.
+        assert_eq!(held_judged(2, 0, &agreed, &quiet(), strict), Ok(()));
+        // Clients unfinished: the servers may be at different indices,
+        // and never at one index with two states.
+        assert_eq!(held_judged(2, 3, &behind, &quiet(), strict), Ok(()));
+        assert!(held_judged(2, 0, &behind, &quiet(), strict).is_err());
+        assert!(held_judged(2, 0, &idle, &quiet(), strict).is_err());
+        assert_eq!(held_judged(2, 3, &idle, &quiet(), strict), Ok(()));
+        for waiting in [0, 3] {
+            assert!(held_judged(2, waiting, &diverged, &quiet(), strict).is_err());
+            assert!(held_judged(2, waiting, &down, &quiet(), strict).is_err());
+            assert!(held_judged(3, waiting, &agreed, &quiet(), strict).is_err());
+            assert!(held_judged(2, waiting, &agreed, &quiet()[..1], strict).is_err());
+        }
+        // A request unanswered at the end: with the server that leads the
+        // term it took it in, it is on its way; taken in a term the server
+        // no longer leads, or by a server that leads nothing, the refusal
+        // left it.
+        let mut extras = quiet();
+        extras[0].marks.push((6_000, unanswered(3)));
+        assert_eq!(held_judged(2, 1, &agreed, &extras, strict), Ok(()));
+        let mut extras = quiet();
+        extras[0].marks.push((6_000, unanswered(2)));
+        let why = held_judged(2, 1, &agreed, &extras, strict).unwrap_err();
+        assert!(why.contains("the refusal left it"), "{why}");
+        let mut extras = quiet();
+        extras[1].marks.push((6_000, unanswered(3)));
+        assert!(held_judged(2, 1, &agreed, &extras, strict).is_err());
+        // A server with no window at all leads nothing.
+        let mut extras = quiet();
+        extras[0].windows.clear();
+        extras[0].marks.push((6_000, unanswered(3)));
+        assert!(held_judged(2, 1, &agreed, &extras, strict).is_err());
+        // A client process's marks are not a server's.
+        let mut extras = quiet();
+        extras[2].marks.push((6_000, unanswered(2)));
+        assert_eq!(held_judged(2, 1, &agreed, &extras, strict), Ok(()));
+    }
+    // A lost proposal, and a silent retry, fail a variant that answers or
+    // refuses, clients finished or not.
+    let mut with_lost = quiet();
+    with_lost[0].marks.push((1_000, lost));
+    let mut with_retry = quiet();
+    with_retry[2].trail.push(retried(1));
+    let mut explained = with_lost.clone();
+    explained[2].trail.push(retried(1));
+    let mut unexplained = with_lost.clone();
+    unexplained[2].trail.push(retried(2));
+    for waiting in [0, 3] {
+        assert!(held_judged(2, waiting, &agreed, &with_lost, true).is_err());
+        assert!(held_judged(2, waiting, &agreed, &with_retry, true).is_err());
+        assert!(held_judged(2, waiting, &agreed, &explained, true).is_err());
+        // The adapter that loses proposals: lost ones pass, and a silent
+        // retry passes only when a lost proposal explains it.
+        assert_eq!(held_judged(2, waiting, &agreed, &with_lost, false), Ok(()));
+        assert_eq!(held_judged(2, waiting, &agreed, &explained, false), Ok(()));
+        assert!(held_judged(2, waiting, &agreed, &with_retry, false).is_err());
+        assert!(held_judged(2, waiting, &agreed, &unexplained, false).is_err());
+    }
+}
+
 /// A smoke run is judged complete only with every client finished and
 /// the servers at one state. With a proposal lost by an adapter known to
 /// lose them it is judged on safety only, whether or not its clients
 /// finished; servers that diverge, a server down and a lost proposal of
 /// any other variant fail it (karyos#1359, team lead's decision on PR
-/// #1361).
+/// #1361; karyos#1363 removes the allowance).
 #[test]
 fn a_smoke_run_with_a_lost_proposal_is_judged_on_safety_only() {
     use w1::{Judged, judged};
