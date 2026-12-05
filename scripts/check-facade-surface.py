@@ -21,7 +21,7 @@ compiled crate:
 4. Every capitalised identifier in that API must be nameable, a generic
    parameter, a name of the standard library listed below, or an exception
    listed below with its reason.
-5. `karyos::embedded` is not part of the supported surface (owner decision
+5. `karyos::embedded` is not part of the supported surface (owner decision D83
    of 2026-12-05). A type it alone exports can be written, but a checked
    signature may name one only if it is listed below with its reason; an
    entry that no signature names any more is refused too.

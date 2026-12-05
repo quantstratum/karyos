@@ -52,7 +52,7 @@
 //! [`embedded`] holds the low-level API the driver, the benchmarks and
 //! the simulator use: the client conductor and the per-lane handles with
 //! their outcome enums. It is not part of this facade's supported surface
-//! (owner decision of 2026-12-05). The Archive and Cluster APIs do not
+//! (owner decision D83 of 2026-12-05). The Archive and Cluster APIs do not
 //! exist yet.
 //!
 //! # Conflated views
@@ -215,7 +215,7 @@ pub use karyos_client::{
 /// The low-level client API: the conductor and the per-lane handles with
 /// their outcome enums, for embedded use and the tools built on them.
 ///
-/// Not part of the supported surface of this facade (owner decision of
+/// Not part of the supported surface of this facade (owner decision D83 of
 /// 2026-12-05). `Aborted`, `ConductorError` and `Overrun` are also
 /// exported at the top level, which is their supported path.
 pub mod embedded {
