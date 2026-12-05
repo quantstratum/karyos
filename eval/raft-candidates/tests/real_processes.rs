@@ -1764,14 +1764,16 @@ const HOLD_TICKS: u64 = 100;
 /// here: the hold spends 100 of them and a host whose disk stalls spends
 /// more, and that bound is the smoke run's
 /// (`processes_commit_and_apply_the_same_commands`), which runs under the
-/// same refusal. A client that did not finish is accounted for instead: a
-/// request that stalled at a server is one of the three things above (left
-/// by a server that stopped leading, lost by a core, or sent again after a
-/// silence), also when its client's retry would fall after the run's end;
-/// any other unanswered request is with the server that still leads the
-/// term it took it in. Nor is a wait from invocation to return bounded: it
-/// counts the time with no leader at all, when a client is refused at
-/// every tick.
+/// same refusal. A client that did not finish is accounted for instead,
+/// as far as the servers' marks and the clients' trails go: a request that
+/// stalled at a server is one of the three things above (left by a server
+/// that stopped leading, lost by a core, or sent again after a silence),
+/// also when its client's retry would fall after the run's end; any other
+/// unanswered request that a server took is with the server that still
+/// leads the term it took it in. A request that no server took is neither,
+/// and nothing accounts for it: that is the limit [`w1::held_judged`]
+/// states. Nor is a wait from invocation to return bounded: it counts the
+/// time with no leader at all, when a client is refused at every tick.
 ///
 /// `answers_or_refuses` is whether a server of `core` answers or refuses
 /// every request its core accepted while it keeps leading.
