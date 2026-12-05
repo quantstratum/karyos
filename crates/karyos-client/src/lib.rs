@@ -81,8 +81,30 @@ pub use karyos_protocol::roles::{PublicationRoles, ReceiverIdentity, Strategy};
 /// The publication identity a replay and a live merge name (merge module).
 pub use karyos_protocol::trace_hook::PublicationIdentity;
 pub use karyos_sys::conflation::Budget as ConflatedBudget;
+/// The configuration of a conflated view's table, as
+/// [`ConflatedSubscription::config`] returns it: named here so that a
+/// crate on this one or on the facade needs no `karyos-sys` dependency
+/// for it (karyos#1350).
+pub use karyos_sys::conflation::ConflationConfig;
+/// The conflation table's errors: the payload of
+/// [`ClientError::Conflation`] and the error of
+/// [`ConflationConfig::shape`] (karyos#1350).
+pub use karyos_sys::conflation::ConflationError;
+/// What one poll of a conflated view did, as
+/// [`ConflatedSubscription::poll_changed`] returns it (karyos#1350).
+pub use karyos_sys::conflation::PollReport as ConflatedPollReport;
+/// The error of a client counter's update
+/// ([`ClientCounterHandle::increment`]; karyos#1350).
+pub use karyos_sys::counters::CounterError;
 pub use karyos_sys::frame::Lane;
 pub use karyos_sys::freshness::Freshness;
+/// A conflated view's published terminal invalidation: what
+/// [`ViewClosed::of`] takes and a [`ConflatedPollReport`] carries
+/// (karyos#1350).
+pub use karyos_sys::freshness::Terminal as ViewTerminal;
+/// The shape of a conflation table that its publications check, as
+/// [`ConflationConfig::shape`] returns it (karyos#1350).
+pub use karyos_sys::log_buffer::ConflationShape;
 /// Why a stream sealed, as a retired image's end reports it ([`ImageEnd`]).
 pub use karyos_sys::log_buffer::SealReason;
 pub use loss::{LOSS_REPORT_QUEUE, LossReports};
