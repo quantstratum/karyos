@@ -314,6 +314,55 @@ refused "$(printf '%s\n' \
     'impl<T: Into<[u8; 1 << 2]>> Leak<T> {' \
     '    pub fn from_error(&self, _: karyos_client::CycleError) {}' \
     '}')" "karyos/src/lib.rs:$after: $unread"
+# In the header of a struct, a fn, a trait or a method, a comparison in a
+# const expression is refused as well: read to a wrong end, the list would
+# declare `CycleError` from the where clause, and a declared name passes.
+refused 'pub struct Leak<T: Into<[u8; { 0 < 1 } as usize]>>(pub T, pub CycleError) where T: Copy, CycleError: Copy;' \
+    "karyos/src/lib.rs:$((after - 1)): $unread"
+refused 'pub fn leak<T: Into<[u8; { 0 < 1 } as usize]>>(_: T, _: CycleError) where T: Copy, CycleError: Copy {}' \
+    "karyos/src/lib.rs:$((after - 1)): $unread"
+refused "$(printf '%s\n' \
+    'pub trait Leak<T: Into<[u8; { 0 < 1 } as usize]>>' \
+    'where' \
+    '    T: Copy,' \
+    '    CycleError: Copy,' \
+    '{' \
+    '    fn leak(&self) -> CycleError;' \
+    '}')" "karyos/src/lib.rs:$((after - 1)): $unread"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Leak {' \
+    '    pub fn leak<T: Into<[u8; { 0 < 1 } as usize]>>(&self, _: T, _: CycleError) where T: Copy, CycleError: Copy {}' \
+    '}')" "karyos/src/lib.rs:$((after + 1)): $unread"
+# The bounds of an impl's header are API: in its generic parameters and
+# in its where clause, of an inherent impl and of a trait impl.
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<karyos_client::CycleError>> Leak<T> {' \
+    '    pub fn ok(&self) {}' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T> Leak<T>' \
+    'where' \
+    '    T: Into<karyos_client::CycleError>,' \
+    '{' \
+    '    pub fn ok(&self) {}' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T: Into<karyos_client::CycleError>> Default for Leak<T> {' \
+    '    fn default() -> Self {' \
+    '        todo!()' \
+    '    }' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak<T>(T);' \
+    'impl<T> Default for Leak<T> where T: Into<karyos_client::CycleError> {' \
+    '    fn default() -> Self {' \
+    '        todo!()' \
+    '    }' \
+    '}')" "$leak"
 # Read, not compiled: a list that never closes is refused too.
 refused "$(printf '%s\n' \
     'pub struct Leak<T>(T);' \

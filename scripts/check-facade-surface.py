@@ -16,8 +16,10 @@ compiled crate:
 3. Its public API is read there: the `pub` fields of a struct, the variants of
    an enum, the methods, associated types and associated constants of a
    trait, the target of a type alias, the `pub fn` signatures and the `pub
-   const` types of its inherent impls, and the trait, associated types and
-   associated constants of each `impl Trait for` it in its crate. The
+   const` types of its inherent impls, the trait, associated types and
+   associated constants of each `impl Trait for` it in its crate, and the
+   header of each of those impls whole: the bounds of its generic
+   parameters and of its `where` clause too. The
    facade's own types, functions and constants are read the same way.
 4. Every capitalised identifier in that API must be nameable, a generic
    parameter, a name of the standard library listed below, or an exception
@@ -35,7 +37,12 @@ public item of the facade of another kind; code that follows, on its last
 line, a block comment that began after other code on an earlier line; an
 attribute with an item after it on its line; and, in the body of a checked
 struct, trait or impl, a row that is none of the members it reads or knows
-as not public (a macro call, an associated type of an inherent impl). Each
+as not public (a macro call, an associated type of an inherent impl); and
+a header (of a struct, an enum, a trait, a type alias, a union, a fn or an
+impl) whose generic parameters have brackets that do not pair, as a shift
+or a comparison in a const expression makes them (`{ N > 1 }`,
+`[u8; 1 << 2]`): where the list ends is then not known, so neither are
+the parameters it declares nor, for an impl, the type it is for. Each
 refusal names the file and the line.
 
 Limits, since this is not a compiler. Names are matched by their last path
@@ -281,7 +288,7 @@ def own_items(facade, rest):
         function = re.match(r"pub (?:const )?(?:unsafe )?(?:async )?fn (\w+)", line)
         if function:
             text = signature(lines, index)
-            out.append((function.group(1), where, names_in(text, generics(text))))
+            out.append((function.group(1), where, names_in(text, generics(text, where))))
             continue
         value = re.match(r"pub (?:const|static) (\w+)\s*:", line)
         if value:
@@ -441,20 +448,41 @@ def typed(text):
     return text
 
 
-def generics(header):
+PAIRS = {">": "<", ")": "(", "]": "[", "}": "{"}
+
+
+def pairing(text, start):
+    """The index of the bracket that closes the one at `start`, or None
+    when the brackets from there do not pair: one closes another kind, as
+    a shift or a comparison in a const expression reads, or the one at
+    `start` never closes. The `>` of `->` is not a bracket."""
+    opened = []
+    for index in range(start, len(text)):
+        char = text[index]
+        if char in "<([{":
+            opened.append(char)
+        elif char in PAIRS and not (char == ">" and text[index - 1] == "-"):
+            if opened.pop() != PAIRS[char]:
+                return None
+            if not opened:
+                return index
+    return None
+
+
+def generics(header, place):
     """The generic parameters a header declares: the list right after
-    `impl`, or after the name of a fn, a type or a trait."""
+    `impl`, or after the name of a fn, a type or a trait. A list whose
+    brackets do not pair is refused: read to a wrong end, it would declare
+    the names of whatever follows it, a `where` clause's among them, and a
+    declared name is not checked (PR #1360 review)."""
     names = set()
     for match in re.finditer(r"\b(?:impl|(?:fn|struct|enum|trait|type|union) \w+)\s*<", header):
-        depth, start = 1, match.end()
-        end = start
-        while end < len(header) and depth:
-            depth += {"<": 1, ">": -1}.get(header[end], 0)
-            if header[end] == ">" and header[end - 1] == "-":
-                depth += 1
-            end += 1
+        start = match.end()
+        end = pairing(header, start - 1)
+        if end is None:
+            unread(place, header)
         flat, depth = "", 0
-        for char in header[start : end - 1]:
+        for char in header[start:end]:
             depth += {"<": 1, "(": 1, ">": -1, ")": -1}.get(char, 0)
             flat += char if depth == 0 or char in "<(" else ""
         for part in flat.split(","):
@@ -507,9 +535,6 @@ def closing(text, start):
     return len(text) - 1
 
 
-PAIRS = {">": "<", ")": "(", "]": "[", "}": "{"}
-
-
 def impl_target(place, header):
     """What the header of an impl says after `impl` and its generic
     parameters.
@@ -522,18 +547,10 @@ def impl_target(place, header):
     rest = re.sub(r"^\s*(?:unsafe )?impl\b\s*", "", header)
     if not rest.startswith("<"):
         return rest
-    opened = []
-    for index, char in enumerate(rest):
-        if char in "<([{":
-            opened.append(char)
-        elif char in PAIRS and not (char == ">" and rest[index - 1] == "-"):
-            if opened.pop() != PAIRS[char]:
-                # A bracket that closes another kind: not a list this reads.
-                unread(place, header)
-            if not opened:
-                return rest[index + 1 :].lstrip()
-    # The list never closes.
-    unread(place, header)
+    end = pairing(rest, 0)
+    if end is None:
+        unread(place, header)
+    return rest[end + 1 :].lstrip()
 
 
 def tuple_fields(header, name):
@@ -591,7 +608,7 @@ def api(crate, module, original):
             body, indent, first = block(lines, index)
             where = f"{crate.name}/src/{relative}:{index + 1}"
             header = signature(lines, index)
-            declared = generics(header) | {original}
+            declared = generics(header, where) | {original}
             if kind == "type":
                 out.append((where, names_in(header.split("=", 1)[-1], declared)))
                 continue
@@ -628,7 +645,7 @@ def api(crate, module, original):
                 elif kind == "trait":
                     if re.match(FN, stripped):
                         text = signature(body, offset)
-                        out.append((place, names_in(text, declared | generics(text))))
+                        out.append((place, names_in(text, declared | generics(text, place))))
                     elif stripped.startswith("type "):
                         # An associated type: its bounds, not its own name.
                         text = re.sub(r"^type \w+", "", signature(body, offset))
@@ -656,11 +673,11 @@ def api(crate, module, original):
             if hidden(lines, index):
                 continue
             body, indent, first = block(lines, index)
-            declared = generics(header) | {original}
-            if trait is not None:
-                out.append((where, names_in(trait, declared)))
-            else:
-                out.append((where, names_in(target.split(" where ")[0], declared)))
+            declared = generics(header, where) | {original}
+            # The header whole: the trait and the type, and the bounds of
+            # the generic parameters and of the `where` clause, which a
+            # caller must name to use the impl (PR #1360 review).
+            out.append((where, names_in(re.sub(r"^\s*(?:unsafe )?impl\b", "", header), declared)))
             inner = " " * (indent + 4)
             for offset in range(first, len(body) - 1):
                 row = body[offset]
@@ -675,7 +692,7 @@ def api(crate, module, original):
                         continue
                     if re.match(r"pub\s+" + FN, stripped):
                         text = signature(body, offset)
-                        out.append((place, names_in(text, declared | generics(text))))
+                        out.append((place, names_in(text, declared | generics(text, place))))
                     elif re.match(r"pub\s+const \w+\s*:", stripped):
                         out.append((place, names_in(typed(signature(body, offset)), declared)))
                     elif not re.match(rf"(?:pub\s*\([^)]*\)\s*)?(?:{FN}|const \w+\s*:)", stripped):
