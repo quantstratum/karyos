@@ -79,11 +79,25 @@ def fail(message):
     sys.exit(1)
 
 
+TOKEN = re.compile(
+    r"""//[^\n]*|/\*.*?\*/|\br(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""",
+    flags=re.S,
+)
+
+
 def strip_comments(text):
-    """Source without comments and string literals, line count kept."""
-    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
-    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
-    return "\n".join(re.sub(r"//.*", "", line) for line in text.split("\n"))
+    """Source without comments, string literals and character literals, in
+    one pass so that a quote in a comment opens no string, with every line
+    kept at its number."""
+
+    def blank(match):
+        token = match.group(0)
+        lines = "\n" * token.count("\n")
+        if token.startswith("/"):
+            return lines
+        return ("' '" if token.startswith("'") else '""') + lines
+
+    return TOKEN.sub(blank, text)
 
 
 def use_items(text):
