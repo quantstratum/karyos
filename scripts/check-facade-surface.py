@@ -9,8 +9,7 @@ export, even when a facade signature hands it one: karyos#1305, #1349 and
 compiled crate:
 
 1. The facade's top-level exports (`crates/karyos/src/lib.rs`) and its own
-   top-level items are the checked set. Those and the exports of
-   `karyos::embedded` are the nameable set.
+   top-level items are the checked set, and the nameable set.
 2. Each checked export is followed through `karyos-client`'s root to the
    module that defines it, in `karyos-client`, `karyos-sys` or
    `karyos-protocol`.
@@ -22,6 +21,10 @@ compiled crate:
 4. Every capitalised identifier in that API must be nameable, a generic
    parameter, a name of the standard library listed below, or an exception
    listed below with its reason.
+5. `karyos::embedded` is not part of the supported surface (owner decision
+   of 2026-12-05). A type it alone exports can be written, but a checked
+   signature may name one only if it is listed below with its reason; an
+   entry that no signature names any more is refused too.
 
 What it cannot read it refuses, so that nothing passes unread: a `pub use`
 of the facade or of `karyos-client`'s root that is not `path::Name`,
@@ -37,13 +40,13 @@ are skipped; any other `cfg` is ignored, so an item of one platform is
 checked on all. Macro-generated items are not seen, and neither is a glob
 re-export inside a module of `karyos-client`, `karyos-sys` or
 `karyos-protocol`. The sources are expected in rustfmt's layout. The items
-of the facade's modules are not checked: `karyos::embedded` because whether
-it is part of the supported promise is not decided (karyos#1357), and
-`karyos::alloc_count` because it is a test aid behind a feature.
+of the facade's modules are not checked: `karyos::embedded` because it is
+not part of the supported surface, and `karyos::alloc_count` because it is
+a test aid behind a feature.
 
 Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
-(for the selftest: `--without NAME` drops NAME from the nameable set, and
-`--facade FILE` reads FILE as the facade's `lib.rs`.)
+(for the selftest: `--without NAME` drops NAME from what the facade exports,
+and `--facade FILE` reads FILE as the facade's `lib.rs`.)
 """
 
 import pathlib
@@ -70,6 +73,20 @@ STD = set(
 EXCEPTIONS = {
     "ConflationReader": "only `ConflatedSubscription::new` names it and no supported "
     "path gives a caller one: a view comes from a client (karyos#1350, karyos#1354)",
+}
+
+# Types a checked signature names that only `karyos::embedded` exports,
+# each with the signatures that name it. One reason holds for all five:
+# their own API is at the level of `karyos-sys` (it names the log buffer,
+# stream keys, generation links, trace hooks), so at the top level they
+# would bring that closure into the supported surface. The type can be
+# written through `karyos::embedded`; its own API is not supported.
+THROUGH_EMBEDDED = {
+    "ClientConductor": "the connection of an in-process `Client`",
+    "ClientPublication": "the per-lane handles `Publication::from_handles` takes",
+    "ClientSubscription": "what `Subscription::from` and `Replay::new` take and `ReplayTargetSubscriber::subscribe` returns",
+    "ClientConcurrentPublication": "what `Client::add_concurrent_publication` returns",
+    "RemoteClient": "the connection of the `Client` that `Client::connect` returns (Linux)",
 }
 
 CRATES = {
@@ -464,13 +481,14 @@ def main():
     top, embedded, rest = facade_names(facade_text)
     facade = Crate(root, "karyos", lib=facade_text)
     own = own_items(facade, rest)
-    checked = {name for _, _, name in top}
-    exported = checked | {name for name, _, _ in own} | embedded
-    nameable = exported - {without}
+    checked = {name for _, _, name in top} | {name for name, _, _ in own}
+    if without is not None and without not in checked | embedded:
+        fail(f"--without {without}: the facade does not export it")
+    nameable = checked - {without}
+    # Nameable, but only through the module that is not supported.
+    through = embedded - checked - {without}
     # A type exported under another name is nameable by that name.
     aliased = {original for _, original, name in top if original != name}
-    if without is not None and without not in exported:
-        fail(f"--without {without}: the facade does not export it")
     crates = {name: Crate(root, name) for name in set(CRATES.values())}
     client_root = {
         exported_as: (path, original)
@@ -488,11 +506,9 @@ def main():
         match = re.match(r"pub (?:const|static) (\w+)", line)
         if match:
             client_root[match.group(1)] = (None, match.group(1))
-    problems = []
+    used_by = []
     for name, where, names in own:
-        for used in sorted(names):
-            if used not in nameable and used not in STD and used not in EXCEPTIONS:
-                problems.append((name, used, where))
+        used_by += [(name, used, where) for used in names]
     for path, original, name in sorted(top):
         if path != "karyos_client":
             fail(f"`{name}` comes from `{path}`: this check follows `karyos_client` only")
@@ -510,21 +526,40 @@ def main():
         if found is None:
             fail(f"cannot find the definition of `{name}` ({source}::{defined_as})")
         for where, names in found:
-            for used in sorted(names):
-                if used in nameable or used in STD or used in EXCEPTIONS:
-                    continue
-                problems.append((name, used, where))
-    if problems:
-        seen = {}
-        for name, used, where in problems:
-            seen.setdefault(used, []).append((name, where))
+            used_by += [(name, used, where) for used in names]
+    missing, unlisted, listed = {}, {}, set()
+    for name, used, where in sorted(used_by):
+        if used in nameable or used in STD or used in EXCEPTIONS:
+            continue
+        if used not in through:
+            missing.setdefault(used, []).append((name, where))
+        elif used in THROUGH_EMBEDDED:
+            listed.add(used)
+        else:
+            unlisted.setdefault(used, []).append((name, where))
+    for seen, what in (
+        (missing, "is not nameable through karyos"),
+        (unlisted, "is nameable only through karyos::embedded, which is not part of the supported surface"),
+    ):
         for used in sorted(seen):
             name, where = seen[used][0]
             more = f" (and {len(seen[used]) - 1} more)" if len(seen[used]) > 1 else ""
-            print(f"check-facade-surface: `{used}` is not nameable through karyos: `{name}` names it at {where}{more}", file=sys.stderr)
-        fail(f"{len(seen)} type(s) the facade's top-level signatures name are not exported by it")
-    count = len(checked | {name for name, _, _ in own})
-    print(f"check-facade-surface: {count} top-level names checked, all they name is nameable")
+            print(f"check-facade-surface: `{used}` {what}: `{name}` names it at {where}{more}", file=sys.stderr)
+    if missing or unlisted:
+        fail(
+            f"the facade's top-level signatures name {len(missing)} type(s) it does not export"
+            f" and {len(unlisted)} it exports only in karyos::embedded without a listed reason"
+        )
+    if without is None:
+        for name in sorted(set(THROUGH_EMBEDDED) - listed):
+            fail(
+                f"`{name}` is listed as nameable only through karyos::embedded, but no top-level"
+                " signature names it there any more: remove it from THROUGH_EMBEDDED"
+            )
+    print(
+        f"check-facade-surface: {len(checked)} top-level names checked, all they name is nameable"
+        f" ({len(listed)} only through karyos::embedded, each listed)"
+    )
 
 
 if __name__ == "__main__":

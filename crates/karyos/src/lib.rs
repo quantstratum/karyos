@@ -51,7 +51,9 @@
 //!
 //! [`embedded`] holds the low-level API the driver, the benchmarks and
 //! the simulator use: the client conductor and the per-lane handles with
-//! their outcome enums. The Archive and Cluster APIs do not exist yet.
+//! their outcome enums. It is not part of this facade's supported surface
+//! (owner decision of 2026-12-05). The Archive and Cluster APIs do not
+//! exist yet.
 //!
 //! # Conflated views
 //!
@@ -89,14 +91,20 @@
 //! `scripts/check-facade-surface.py`, which `make pre-push` runs, fails
 //! when a signature names a type that is not exported.
 //!
-//! Two of those types are in [`embedded`], not here, because their own API
-//! is at the level of `karyos-sys` (it names the log buffer and other
-//! types this facade does not export): the connection of a client of a
-//! driver in another process, the `C` of the [`Client`] that
-//! `Client::connect` returns (`embedded::RemoteClient`, on Linux), and the
-//! concurrent publication of [`Client::add_concurrent_publication`]
-//! ([`embedded::ClientConcurrentPublication`], with its claim and its
-//! outcomes).
+//! Five of those types are exported only in [`embedded`], which is not
+//! part of the supported surface, because their own API is at the level
+//! of `karyos-sys` (it names the log buffer and other types this facade
+//! does not export): the per-lane handles that [`Publication`],
+//! [`Subscription`] and [`Replay`] name ([`embedded::ClientPublication`],
+//! [`embedded::ClientSubscription`]), the connection of an in-process
+//! [`Client`] ([`embedded::ClientConductor`]), the concurrent publication
+//! of [`Client::add_concurrent_publication`]
+//! ([`embedded::ClientConcurrentPublication`]) and the connection of a
+//! client of a driver in another process, the `C` of the [`Client`] that
+//! `Client::connect` returns (`embedded::RemoteClient`, on Linux). They
+//! can be written; their own API is not supported. The check lists the
+//! five and fails on a signature that names any other type of that
+//! module.
 //!
 //! # Versions
 //!
@@ -187,24 +195,29 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use karyos_client::AttachError;
 pub use karyos_client::PROTOCOL_VERSION;
 pub use karyos_client::{
-    Accepted, Claim, Client, ClientCounterHandle, ClientError, ConflatedBudget, ConflatedLimits,
-    ConflatedOptions, ConflatedPollReport, ConflatedSubscription, ConflatedValue, ConflationConfig,
-    ConflationError, ConflationShape, Connection, Context, ContextBuilder, CounterError,
-    CounterKind, ErrorCode, Freshness, GapReason, HeapTerms, IdleStrategy, ImageChange, ImageEnd,
-    ImageStop, JoinLoss, Lane, LayoutError, MergeError, MessageInfo, MessageLength, MessageLimit,
-    NetworkAdmission, NotRejoinable, OfferError, OfferOptions, OutcomeError, OutcomeKind,
-    OutcomeRecord, Overrun, PollError, PollSummary, ProtocolError, Publication,
-    PublicationIdentity, PublicationRoles, ReaderCounts, ReceiverIdentity, RejoinOutcome,
-    RejoinPolicy, RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider,
-    ReplayRequest, ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles,
-    ScheduleError, SealReason, Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped,
-    SnapshotFailed, SnapshotSource, Strategy, StreamId, SubscriberRole, Subscription,
-    SubscriptionError, SubscriptionOptions, SubscriptionPoll, SysError, TermBytes, TraceExtension,
-    TracePointHandle, UnknownCode, ViewClosed, ViewTerminal,
+    Aborted, Accepted, Claim, Client, ClientCounterHandle, ClientError, ConductorError,
+    ConflatedBudget, ConflatedLimits, ConflatedOptions, ConflatedPollReport, ConflatedSubscription,
+    ConflatedValue, ConflationConfig, ConflationError, ConflationShape, Connection, Context,
+    ContextBuilder, CounterError, CounterKind, ErrorCode, Freshness, GapReason, HeapTerms,
+    IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss, Lane, LayoutError, MergeError,
+    MessageInfo, MessageLength, MessageLimit, NetworkAdmission, NotRejoinable, OfferError,
+    OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, Overrun, PollError, PollSummary,
+    ProtocolError, Publication, PublicationIdentity, PublicationRoles, ReaderCounts,
+    ReceiverIdentity, RejoinOutcome, RejoinPolicy, RejoiningSubscription, Replay,
+    ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
+    ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, SealReason, Secondary,
+    SecondaryOutcome, SharedTerms, SkipReason, Skipped, SnapshotFailed, SnapshotSource, Strategy,
+    StreamId, SubscriberRole, Subscription, SubscriptionError, SubscriptionOptions,
+    SubscriptionPoll, SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
+    ViewClosed, ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with
 /// their outcome enums, for embedded use and the tools built on them.
+///
+/// Not part of the supported surface of this facade (owner decision of
+/// 2026-12-05). `Aborted`, `ConductorError` and `Overrun` are also
+/// exported at the top level, which is their supported path.
 pub mod embedded {
     /// The connection of a client of a driver in another process: the
     /// `C` of the `Client` that `Client::connect` returns.
@@ -217,8 +230,6 @@ pub mod embedded {
         OfferOutcome, Outcome, Overrun,
     };
 }
-
-use embedded::ConductorError;
 
 /// Every error of the public Karyos API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

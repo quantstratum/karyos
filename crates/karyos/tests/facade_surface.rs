@@ -20,13 +20,14 @@ use karyos::embedded::{
     ConcurrentOfferOutcome,
 };
 use karyos::{
-    Client, ClientError, Connection, ErrorCode, GapReason, HeapTerms, ImageChange, JoinLoss, Lane,
-    LayoutError, MergeError, MessageInfo, NotRejoinable, OfferError, OutcomeError, OutcomeKind,
-    OutcomeRecord, PollSummary, ProtocolError, Publication, PublicationIdentity, PublicationRoles,
-    RejoinOutcome, RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider,
-    ReplayRequest, ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles,
-    ScheduleError, Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped, StreamId,
-    Subscription, SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
+    Aborted, Client, ClientError, ConductorError, Connection, ErrorCode, GapReason, HeapTerms,
+    ImageChange, JoinLoss, Lane, LayoutError, MergeError, MessageInfo, NotRejoinable, OfferError,
+    OutcomeError, OutcomeKind, OutcomeRecord, PollSummary, ProtocolError, Publication,
+    PublicationIdentity, PublicationRoles, RejoinOutcome, RejoiningSubscription, Replay,
+    ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
+    ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, Secondary, SecondaryOutcome,
+    SharedTerms, SkipReason, Skipped, StreamId, Subscription, SysError, TermBytes, TraceExtension,
+    TracePointHandle, UnknownCode,
 };
 
 /// A provider with no Archive behind it: it records what it was asked
@@ -134,6 +135,10 @@ fn a_polls_loss_reports_are_named_through_the_facade() {
 
     let loss = JoinLoss::new(64, 256);
     assert_eq!((loss.from, loss.to), (64, 256));
+
+    summary.aborted = Some(Aborted::new(256, 64));
+    let aborted: Aborted = summary.aborted.unwrap();
+    assert_eq!((aborted.position, aborted.extent), (256, 64));
 }
 
 /// The payloads of the client's errors, by name.
@@ -150,6 +155,9 @@ fn the_payloads_of_the_clients_errors_are_named_through_the_facade() {
 
     let outcomes: ClientError = OutcomeError::Exhausted.into();
     assert_eq!(outcomes, ClientError::Outcomes(OutcomeError::Exhausted));
+
+    let conductor: karyos::Error = ConductorError::Full.into();
+    assert_eq!(conductor, karyos::Error::Conductor(ConductorError::Full));
 
     let refused = ClientError::Refused {
         code: ErrorCode::ResourcesUnavailable,

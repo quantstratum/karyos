@@ -9,6 +9,10 @@
 # another name, a name only `karyos::embedded` exports and a payload of the
 # facade's own error. A name the facade does not export is refused.
 #
+# `karyos::embedded` is not part of the supported surface: the check fails
+# on a signature that names a type only that module exports, unless the
+# script lists the type with its reason.
+#
 # With a line added to the facade, the check fails on an export whose API
 # names a type the facade does not export, written flat and after a block
 # comment that touches its keywords; on an item of the facade's own that
@@ -67,7 +71,7 @@ withdrawn ReplayStop ReplayStop
 withdrawn TermBytes TermBytes
 withdrawn HeapTerms HeapTerms
 withdrawn OutcomeKind Kind
-withdrawn ConductorError ConductorError
+withdrawn ClientConductor ClientConductor
 withdrawn OfferError OfferError
 
 if check --without NotAFacadeName; then
@@ -83,6 +87,8 @@ refused 'pub use karyos_client::RefreshCycle;' "$leak"
 refused 'pub/* a comment */use karyos_client::RefreshCycle;' "$leak"
 refused 'pub struct Leak(pub karyos_client::CycleError);' "$leak"
 refused 'pub fn leak(error: karyos_client::CycleError) {}' "$leak"
+refused 'pub fn through(outcome: embedded::OfferOutcome) {}' \
+    "\`OfferOutcome\` is nameable only through karyos::embedded"
 refused 'pub use karyos_client::{refresh::{RefreshCycle}};' "cannot read"
 refused 'pub use karyos_client::{refresh::RefreshCycle, Lane as Other};' "cannot read"
 refused 'pub use karyos_client::*;' "cannot read"
