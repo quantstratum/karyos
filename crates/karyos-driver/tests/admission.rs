@@ -3020,26 +3020,44 @@ fn a_held_hello_is_admitted_once_the_host_declares_its_startup() {
     }
 }
 
-/// karyos#1356: at most `max_pending_hellos` `Hello`s are held, and one
-/// more is refused with `LIMIT`; a probe is answered while that many are
-/// held; a held connection that closes, or sends anything after its
-/// `Hello`, frees its place; and the ones still held are admitted in
-/// their order once the host declares its startup.
+/// karyos#1356: as many `Hello`s are held as the driver could admit, more
+/// than `max_pending_hellos`: the held ones and the clients together stop
+/// at `max_clients`, and one more is refused with `LIMIT`; a probe is
+/// answered while that many are held; a held connection that closes, or
+/// sends anything after its `Hello`, frees its place; and the ones still
+/// held are admitted in their order once the host declares its startup.
 #[test]
 fn held_hellos_are_bounded_and_leave_probes_answered() {
     let dir = dir("hold-bound");
-    let mut driver = system_driver(&dir);
+    // Four clients; `ipc_config` lets two connections wait for their
+    // `Hello`.
+    let mut driver = EmbeddedDriver::with_ipc(
+        DriverConfig {
+            max_clients: 4,
+            ..DriverConfig::default()
+        },
+        ipc_config(&dir, 5_000_000_000),
+        Box::new(SystemClock::new()),
+    )
+    .unwrap();
+    // One client is admitted before the host asks for the hold: three
+    // places are left.
+    let admitted_before = attach_serving(&mut driver, &dir).unwrap();
+    assert_eq!(driver.clients(), 1);
     driver.hold_hellos_until_startup_complete();
-    // `ipc_config` holds two.
     let first = hello_sent(&dir);
     serve_until(&mut driver, |driver| driver.held_hellos() == 1);
     let second = hello_sent(&dir);
     serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    let third = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 3);
     assert_eq!(after_cycles(&mut driver, &first, 20), None);
     assert_eq!(after_cycles(&mut driver, &second, 0), None);
-    assert_eq!(driver.clients(), 0);
+    assert_eq!(after_cycles(&mut driver, &third, 0), None);
+    assert_eq!(driver.clients(), 1);
 
-    // A third is refused, and a probe is answered, while two are held.
+    // One more is refused, and a probe is answered, while three are held
+    // beside one client.
     let hello = encode(&Message::Hello { version: VERSION });
     let own = own_pidfd();
     assert_eq!(
@@ -3053,35 +3071,42 @@ fn held_hellos_are_bounded_and_leave_probes_answered() {
         probed(&mut driver, &dir),
         karyos_protocol::admission::probe::STARTING
     );
-    assert_eq!(driver.held_hellos(), 2);
+    assert_eq!(driver.held_hellos(), 3);
 
-    // The first closes: its place is free, and a third is held in it.
+    // The first closes: its place is free, and a fourth is held in it.
     drop(first);
-    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
-    let third = hello_sent(&dir);
     serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    let fourth = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 3);
     // The second sends a datagram before it was answered: dropped.
     assert_eq!(
         ipc::send(second.as_fd(), &encode(&Message::Leave), None).unwrap(),
         Sent::Sent
     );
-    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
-    serve_until_closed(&mut driver, second.as_fd());
-    // A fourth takes the place: two are held, the third the older.
-    let fourth = hello_sent(&dir);
     serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    serve_until_closed(&mut driver, second.as_fd());
+    // A fifth takes the place: three are held, the third the oldest.
+    let fifth = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 3);
 
     // The startup is declared: the Hellos still held are admitted, in the
-    // order they came, so the older one gets the lower client id.
+    // order they came, so an older one gets a lower client id.
     assert!(driver.startup_complete());
-    serve_until(&mut driver, |driver| driver.clients() == 2);
+    serve_until(&mut driver, |driver| driver.clients() == 4);
     assert_eq!(driver.held_hellos(), 0);
     let admitted =
         |driver: &mut IpcDriver, socket: &OwnedFd| match next_message(driver, socket.as_fd()).0 {
             Message::Admitted { client, .. } => client,
             other => panic!("not admitted: {other:?}"),
         };
-    let older = admitted(&mut driver, &third);
-    let newer = admitted(&mut driver, &fourth);
-    assert!(older < newer, "the third got {older}, the fourth {newer}");
+    let ids = [
+        admitted(&mut driver, &third),
+        admitted(&mut driver, &fourth),
+        admitted(&mut driver, &fifth),
+    ];
+    assert!(
+        ids[0] < ids[1] && ids[1] < ids[2],
+        "the third, the fourth and the fifth got {ids:?}"
+    );
+    drop(admitted_before);
 }

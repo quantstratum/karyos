@@ -2346,8 +2346,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     ///   once the host has declared its startup, the next duty cycle
     ///   treats each held `Hello` as if it had just arrived, in the order
     ///   they came;
-    /// - at most `max_pending_hellos` `Hello`s are held; one more is
-    ///   refused with `LIMIT` and its connection closed;
+    /// - as many `Hello`s are held as the driver could admit: the held
+    ///   ones and the clients together never pass `max_clients`. One more
+    ///   is refused with `LIMIT` and its connection closed, the answer it
+    ///   would get from a driver that had admitted the others. So a client
+    ///   that would be admitted without the hold is never refused for it,
+    ///   however many wait (`max_pending_hellos` bounds only the
+    ///   connections that have not sent their `Hello`);
     /// - a held connection that closes, or sends anything else, is dropped
     ///   and frees its place. The `Hello` timeout does not apply: it has
     ///   sent its `Hello`.

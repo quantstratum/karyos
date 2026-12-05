@@ -1549,12 +1549,18 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
 /// its offers are accepted whether or not the recording has joined, so
 /// the replay from the recording's start holds its first message only
 /// because no client exchanges anything before the boot recording has
-/// joined.
+/// joined. Six more clients wait for the start beside it, more than
+/// `--max-pending-hellos`: none is refused, and each is admitted after
+/// the start on the connection it made, as each was at main once karyosd
+/// accepted it from the listen backlog.
 #[test]
 fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     /// More probes than connections wait in the admission socket's
     /// backlog: unanswered, they would fill it (five did at main).
     const PROBES: usize = 12;
+    /// The other clients that wait for the start: more than karyosd's
+    /// `--max-pending-hellos` (4), which is also its listen backlog.
+    const OTHERS: usize = 6;
     const STARTED: &str = "karyosd started";
 
     let dir = dir("starting");
@@ -1618,8 +1624,38 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         );
     }
 
-    // A client connects during the start, once, with an attach timeout
-    // longer than the test holds the start. Once admitted it subscribes to
+    // More clients connect during the start than karyosd lets wait for
+    // their `Hello` (`--max-pending-hellos`, 4, also its listen backlog):
+    // at main they waited in the backlog, or retried their connect, and
+    // were admitted once karyosd had started, so none of them is refused
+    // here. Each connects once and stays until the test ends.
+    let leave = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (other, others) = std::sync::mpsc::channel();
+    let waiting: Vec<_> = (0..OTHERS)
+        .map(|_| {
+            let (dir, other, leave) = (dir.clone(), other.clone(), leave.clone());
+            std::thread::spawn(move || {
+                let context = Context::builder()
+                    .dir(&dir)
+                    .timeout(Duration::from_secs(120))
+                    .build()
+                    .unwrap();
+                let connected = Client::connect(context);
+                let _ = other.send(connected.as_ref().map(|_| ()).map_err(ToString::to_string));
+                if let Ok(mut client) = connected {
+                    while !leave.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = client.poll();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            })
+        })
+        .collect();
+    drop(other);
+
+    // One more client connects during the start, once, with an attach
+    // timeout longer than the test holds the start. Once admitted it
+    // subscribes to
     // the stream recorded at boot, publishes on it and reads what it
     // published, then replays the recording from its start. Its
     // subscription comes first: a publisher alone is not accepted until
@@ -1722,6 +1758,12 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
             "a client was admitted, or its connect failed, while karyosd started:\n{}",
             log(&log_path)
         );
+        let other = others.try_recv();
+        assert!(
+            matches!(other, Err(std::sync::mpsc::TryRecvError::Empty)),
+            "one of the other clients was answered while karyosd started: {other:?}\n{}",
+            log(&log_path)
+        );
     }
     assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
 
@@ -1761,16 +1803,36 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         "the client that connected during the start was not admitted after it:\n{}",
         log(&log_path)
     );
-    until(&mut daemon, &log_path, "the client in the log", || {
+    for nth in 0..OTHERS {
+        assert_eq!(
+            others.recv_timeout(Duration::from_secs(60)),
+            Ok(Ok(())),
+            "other client {nth}, which connected during the start:\n{}",
+            log(&log_path)
+        );
+    }
+    // The first clients the log counts come after the start line.
+    until(&mut daemon, &log_path, "the clients in the log", || {
         log(&log_path)
             .lines()
-            .skip_while(|line| !line.contains(STARTED))
-            .any(|line| {
-                ["clients changed", "clients=1", "before=0"]
-                    .iter()
-                    .all(|part| line.contains(part))
-            })
+            .any(|line| line.contains("clients changed"))
     });
+    let logged = log(&log_path);
+    let first = logged
+        .lines()
+        .skip_while(|line| !line.contains(STARTED))
+        .find(|line| line.contains("clients changed"))
+        .unwrap_or_else(|| panic!("clients were logged before the start line:\n{logged}"));
+    assert!(first.contains("before=0"), "{first}\n{logged}");
+    assert_eq!(
+        logged
+            .lines()
+            .take_while(|line| !line.contains(STARTED))
+            .filter(|line| line.contains("clients changed"))
+            .count(),
+        0,
+        "{logged}"
+    );
     // Every message it published was delivered to its subscription, and
     // every one is in the boot recording, from the first: the recording
     // had joined before any client could publish.
@@ -1784,6 +1846,10 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
         "the boot recording, replayed from its start:\n{}",
         log(&log_path)
     );
+    leave.store(true, std::sync::atomic::Ordering::Relaxed);
+    for other in waiting {
+        other.join().unwrap();
+    }
 
     assert!(daemon.stop().success(), "{}", log(&log_path));
     let _ = std::fs::remove_dir_all(&root);

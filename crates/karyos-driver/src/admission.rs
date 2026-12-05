@@ -64,9 +64,12 @@
 //! A host may ask that clients wait for its startup
 //! ([`EmbeddedDriver::hold_hellos_until_startup_complete`]; karyos#1356).
 //! Until it declares its startup, a client's `Hello` is read and held with
-//! its connection, unanswered, at most `max_pending_hellos` of them (one
-//! more is refused with `LIMIT`); tools and probes are answered as ever.
-//! Once declared, each held `Hello` is handled as if it had just arrived.
+//! its connection, unanswered; tools and probes are answered as ever. As
+//! many are held as the driver could admit: the held ones and the clients
+//! together never pass `max_clients`, and one more is refused with
+//! `LIMIT`, the answer it would get from a driver that had admitted the
+//! others. Once declared, each held `Hello` is handled as if it had just
+//! arrived.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
@@ -116,9 +119,10 @@ pub struct IpcConfig {
     /// The private directory of the socket (mode `0700`, created if
     /// absent).
     pub dir: PathBuf,
-    /// Connections accepted but not yet past `Hello`. Also the most
-    /// `Hello`s held while the host asked that clients wait for its
-    /// startup ([`EmbeddedDriver::hold_hellos_until_startup_complete`]).
+    /// Connections accepted but not yet past `Hello`. A `Hello` held for
+    /// the host's startup
+    /// ([`EmbeddedDriver::hold_hellos_until_startup_complete`]) is past it
+    /// and does not count here.
     pub max_pending_hellos: usize,
     /// How long a connection has to send `Hello`, in the driver clock's
     /// unit.
@@ -679,7 +683,11 @@ impl<T: StreamTerms> Admission<T> {
                     let pending = self.pending.swap_remove(index);
                     let bytes = buffer.get(..received.len).unwrap_or(&[]);
                     if driver.holding_hellos && is_client_hello(bytes) {
-                        if self.held.len() < self.config.max_pending_hellos {
+                        // Held ones count as the clients they will be: the
+                        // one past `max_clients` gets now the answer it
+                        // would get once the others are admitted.
+                        let taken = self.held.len().saturating_add(driver.clients.len());
+                        if taken < driver.config.max_clients {
                             self.held.push_back(Held {
                                 socket: pending.socket,
                                 bytes: bytes.to_vec(),
