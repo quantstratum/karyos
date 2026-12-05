@@ -81,20 +81,22 @@
 //! [`RejoiningSubscription`], [`MergeError`]), a delivery outcome
 //! ([`OutcomeRecord`]), a trace context ([`TraceExtension`]) and the
 //! payloads of [`ClientError`] ([`SysError`], [`OutcomeError`],
-//! [`ErrorCode`]; on Linux `AttachError`). `scripts/check-facade-surface.py`,
-//! which `make pre-push` runs, fails when a signature names a type that is
-//! not exported.
+//! [`ErrorCode`]; on Linux `AttachError`). So is the term storage of a
+//! handle, the `T` of a [`Publication`] and a [`Subscription`]:
+//! [`HeapTerms`] in process, [`SharedTerms`] for a client of a driver in
+//! another process, and the sealed [`TermBytes`] both implement. Generic
+//! code writes it as `C::Terms` of its [`Connection`].
+//! `scripts/check-facade-surface.py`, which `make pre-push` runs, fails
+//! when a signature names a type that is not exported.
 //!
-//! Three kinds of name are in [`embedded`], not here, because their own
-//! API is the low-level one: the term storage of a handle, the `T` of a
-//! [`Publication`] and a [`Subscription`] ([`embedded::HeapTerms`] in
-//! process, [`embedded::SharedTerms`] for a client of a driver in another
-//! process, and the sealed [`embedded::TermBytes`] both implement); that
-//! client's connection, the `C` of the [`Client`] that `Client::connect`
-//! returns (`embedded::RemoteClient`, on Linux); and the concurrent
-//! publication of [`Client::add_concurrent_publication`]
-//! ([`embedded::ClientConcurrentPublication`]). Generic code needs none of
-//! them: a handle's storage is `C::Terms` of its [`Connection`].
+//! Two of those types are in [`embedded`], not here, because their own API
+//! is at the level of `karyos-sys` (it names the log buffer and other
+//! types this facade does not export): the connection of a client of a
+//! driver in another process, the `C` of the [`Client`] that
+//! `Client::connect` returns (`embedded::RemoteClient`, on Linux), and the
+//! concurrent publication of [`Client::add_concurrent_publication`]
+//! ([`embedded::ClientConcurrentPublication`], with its claim and its
+//! outcomes).
 //!
 //! # Versions
 //!
@@ -188,17 +190,17 @@ pub use karyos_client::{
     Accepted, Claim, Client, ClientCounterHandle, ClientError, ConflatedBudget, ConflatedLimits,
     ConflatedOptions, ConflatedPollReport, ConflatedSubscription, ConflatedValue, ConflationConfig,
     ConflationError, ConflationShape, Connection, Context, ContextBuilder, CounterError,
-    CounterKind, ErrorCode, Freshness, GapReason, IdleStrategy, ImageChange, ImageEnd, ImageStop,
-    JoinLoss, Lane, LayoutError, MergeError, MessageInfo, MessageLength, MessageLimit,
+    CounterKind, ErrorCode, Freshness, GapReason, HeapTerms, IdleStrategy, ImageChange, ImageEnd,
+    ImageStop, JoinLoss, Lane, LayoutError, MergeError, MessageInfo, MessageLength, MessageLimit,
     NetworkAdmission, NotRejoinable, OfferError, OfferOptions, OutcomeError, OutcomeKind,
     OutcomeRecord, Overrun, PollError, PollSummary, ProtocolError, Publication,
     PublicationIdentity, PublicationRoles, ReaderCounts, ReceiverIdentity, RejoinOutcome,
     RejoinPolicy, RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider,
     ReplayRequest, ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles,
-    ScheduleError, SealReason, Secondary, SecondaryOutcome, SkipReason, Skipped, SnapshotFailed,
-    SnapshotSource, Strategy, StreamId, SubscriberRole, Subscription, SubscriptionError,
-    SubscriptionOptions, SubscriptionPoll, SysError, TraceExtension, TracePointHandle, UnknownCode,
-    ViewClosed, ViewTerminal,
+    ScheduleError, SealReason, Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped,
+    SnapshotFailed, SnapshotSource, Strategy, StreamId, SubscriberRole, Subscription,
+    SubscriptionError, SubscriptionOptions, SubscriptionPoll, SysError, TermBytes, TraceExtension,
+    TracePointHandle, UnknownCode, ViewClosed, ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with
@@ -211,8 +213,8 @@ pub mod embedded {
     pub use karyos_client::{
         Aborted, ClaimOutcome, ClientClaim, ClientConcurrentClaim, ClientConcurrentPublication,
         ClientConductor, ClientPublication, ClientSubscription, CommitOutcome, Completion,
-        ConcurrentClaimOutcome, ConcurrentOfferOutcome, ConductorError, ConductorPoll, HeapTerms,
-        OfferOutcome, Outcome, Overrun, SharedTerms, TermBytes,
+        ConcurrentClaimOutcome, ConcurrentOfferOutcome, ConductorError, ConductorPoll,
+        OfferOutcome, Outcome, Overrun,
     };
 }
 

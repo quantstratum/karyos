@@ -17,16 +17,16 @@
 
 use karyos::embedded::{
     ClientConcurrentClaim, ClientConcurrentPublication, CommitOutcome, ConcurrentClaimOutcome,
-    ConcurrentOfferOutcome, HeapTerms, SharedTerms, TermBytes,
+    ConcurrentOfferOutcome,
 };
 use karyos::{
-    Client, ClientError, Connection, ErrorCode, GapReason, ImageChange, JoinLoss, Lane,
+    Client, ClientError, Connection, ErrorCode, GapReason, HeapTerms, ImageChange, JoinLoss, Lane,
     LayoutError, MergeError, MessageInfo, NotRejoinable, OfferError, OutcomeError, OutcomeKind,
     OutcomeRecord, PollSummary, ProtocolError, Publication, PublicationIdentity, PublicationRoles,
     RejoinOutcome, RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider,
     ReplayRequest, ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles,
-    ScheduleError, Secondary, SecondaryOutcome, SkipReason, Skipped, StreamId, Subscription,
-    SysError, TraceExtension, TracePointHandle, UnknownCode,
+    ScheduleError, Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped, StreamId,
+    Subscription, SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
 };
 
 /// A provider with no Archive behind it: it records what it was asked
