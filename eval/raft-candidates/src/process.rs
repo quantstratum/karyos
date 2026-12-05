@@ -40,6 +40,29 @@
 //! `retry_after`, its `steps`, its `quiet`) are that many 10 ms of process
 //! time, and so are the cores' heartbeat and election timeouts, which
 //! each adapter counts in ticks.
+//!
+//! **A deposed leader's requests** (karyos#1359). A server answers a
+//! request it took when the entry is applied. When it stops leading the
+//! term in which it took one, that entry may be truncated by the next
+//! leader and never applied, so it refuses the request instead (the
+//! harness's `Refused`): the client sends it again at its next tick and
+//! follows the redirect, and the service's deduplication answers a
+//! request whose first entry survived. The simulator's `ServerNode` keeps such a
+//! request pending until the client's retry delay (version 1's 400 ticks,
+//! which W5's lost-reply case measures); on a process that delay is 4 s of
+//! a run's 6 s, so one election at the wrong moment ended the run with
+//! clients unfinished. This is the one place the runner's server departs
+//! from `ServerNode`.
+//!
+//! **What a run leaves to diagnose it** (karyos#1359), besides its
+//! observations: the requests a server refused once deposed or never
+//! answered, and when it stopped leading ([`Mark`]); its traffic in windows
+//! of [`WINDOW_TICKS`] ticks and per peer ([`Window`], [`Peer`]), read from
+//! the messages themselves ([`Wire::kind`]); its longest loop gap and disk
+//! sync ([`Stalls`]); and, from a client, each request it sent and each
+//! refusal, busy and redirect it got ([`Leg`]). None of it is on the
+//! declared path: the counters are fixed, and the marks are pushed outside
+//! every probe window.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -103,6 +126,15 @@ pub trait Wire: ConsensusCore {
     /// for any other message.
     fn acknowledged(message: &Self::Message) -> Option<(u64, u64)>;
 
+    /// What `message` is to a diagnosis of the traffic (karyos#1359): an
+    /// append, its answer or anything else, read from the message itself
+    /// without allocating. A core that does not say counts as
+    /// [`Kind::Other`].
+    fn kind(message: &Self::Message) -> Kind {
+        let _ = message;
+        Kind::Other
+    }
+
     /// Whether the node gives each message back to the core once it has
     /// sent it, through the Ready buffer ([`ReadyBuf::give_sent`]), for an
     /// adapter that pools its messages' buffers (C5 v3). Otherwise the node
@@ -140,6 +172,10 @@ impl<C: Wire> Wire for Probed<C> {
 
     fn acknowledged(message: &Self::Message) -> Option<(u64, u64)> {
         C::acknowledged(message)
+    }
+
+    fn kind(message: &Self::Message) -> Kind {
+        C::kind(message)
     }
 
     const RECLAIMS_SENT: bool = C::RECLAIMS_SENT;
@@ -295,6 +331,11 @@ pub struct NodeConfig {
     pub case: Case,
     /// How long it may serve without the test's stop.
     pub deadline: Duration,
+    /// A fault for the tests (karyos#1359), in ticks: the first server of
+    /// the run to take a client's request stops for this long, once,
+    /// before it writes or sends anything of it: a leader that pauses
+    /// past an election with requests taken. `None` in every measured run.
+    pub hold: Option<u64>,
 }
 
 /// A server's state when it stopped.
@@ -322,6 +363,11 @@ pub struct Served {
     pub state: ServerState,
     /// Its longest pauses, for a failed run's diagnosis.
     pub stalls: Stalls,
+    /// The requests it refused once deposed or never answered, and when
+    /// it stopped leading, each stamped ([`record::now`]), in order.
+    pub marks: Vec<(u64, Mark)>,
+    /// Its traffic, per window and per peer.
+    pub traffic: Traffic,
 }
 
 /// A server's longest pauses in one run, so a run whose commits stopped
@@ -329,27 +375,32 @@ pub struct Served {
 /// loop (the process was not running, or one pass blocked) and the
 /// longest single disk sync. Each is `(nanoseconds, stamp)`, the stamp
 /// ([`record::now`]) taken when the pause ended; `(0, 0)` when there was
-/// none.
+/// none. `gap_syncs` is the time the pass of the longest gap spent in disk
+/// syncs, so a long pass says whether the disk held it or the process was
+/// not running (karyos#1359).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stalls {
     /// The longest gap between the starts of two loop passes.
     pub loop_gap: (u64, u64),
     /// The longest `sync` or `sync_dir` of the server's log.
     pub sync: (u64, u64),
+    /// Nanoseconds of disk syncs inside the pass of `loop_gap`.
+    pub gap_syncs: u64,
 }
 
 impl Stalls {
     /// The line a node prints: `stalls <id> <loop ns> <loop stamp> <sync
-    /// ns> <sync stamp>`.
+    /// ns> <sync stamp> <gap syncs ns>`.
     #[must_use]
     pub fn line(&self, id: NodeId) -> String {
         format!(
-            "stalls {id} {} {} {} {}",
-            self.loop_gap.0, self.loop_gap.1, self.sync.0, self.sync.1
+            "stalls {id} {} {} {} {} {}",
+            self.loop_gap.0, self.loop_gap.1, self.sync.0, self.sync.1, self.gap_syncs
         )
     }
 
-    /// Reads [`Stalls::line`] back: the node's id and its stalls.
+    /// Reads [`Stalls::line`] back: the node's id and its stalls. A line
+    /// without the last field (a node before karyos#1359) reads it as 0.
     #[must_use]
     pub fn parse(line: &str) -> Option<(NodeId, Self)> {
         let mut fields = line.strip_prefix("stalls ")?.split(' ');
@@ -358,8 +409,613 @@ impl Stalls {
         let stalls = Self {
             loop_gap: (next()?, next()?),
             sync: (next()?, next()?),
+            gap_syncs: next().unwrap_or(0),
         };
         Some((id, stalls))
+    }
+}
+
+/// What a core's message is to a failed run's diagnosis (karyos#1359),
+/// read from the message itself ([`Wire::kind`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// An append, or a heartbeat when `entries` is 0.
+    Append {
+        /// The entries it carries.
+        entries: u64,
+        /// The last index it brings its follower to: its last entry's, or
+        /// its previous index when it is empty; 0 when the message does
+        /// not say (raft-rs's heartbeat).
+        last: u64,
+    },
+    /// An append's answer that accepts it up to `index`.
+    Accepted {
+        /// The index it acknowledges.
+        index: u64,
+    },
+    /// An append's answer that rejects it.
+    Rejected,
+    /// Anything else: a vote, a pre-vote, their answers.
+    Other,
+}
+
+/// The numbers of a diagnosis line after its `tag`: exactly `N`.
+fn numbers<const N: usize>(line: &str, tag: &str) -> Option<[u64; N]> {
+    let mut fields = line.strip_prefix(tag)?.strip_prefix(' ')?.split(' ');
+    let mut out = [0u64; N];
+    for slot in &mut out {
+        *slot = fields.next()?.parse().ok()?;
+    }
+    fields.next().is_none().then_some(out)
+}
+
+/// One thing a server notes for a failed run's diagnosis (karyos#1359),
+/// stamped ([`record::now`]) when it happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// It refused a request it had taken in `term` (its core accepted the
+    /// proposal while leading it), having stopped leading that term before
+    /// the request's entry was applied.
+    Orphaned {
+        /// The client.
+        client: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+        /// The term it was taken in.
+        term: u64,
+        /// When it was taken ([`record::now`]).
+        taken: u64,
+    },
+    /// A request it took in `term` was still unanswered when the run ended.
+    Unanswered {
+        /// The client.
+        client: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+        /// The term it was taken in.
+        term: u64,
+        /// When it was taken ([`record::now`]).
+        taken: u64,
+    },
+    /// It stopped leading `term`.
+    Deposed {
+        /// The term it led.
+        term: u64,
+    },
+    /// The tests' fault ([`NodeConfig::hold`]): it stopped for `ticks`.
+    Held {
+        /// How long, in ticks.
+        ticks: u64,
+    },
+}
+
+impl Mark {
+    /// The line a node prints: `mark <stamp> <what> <numbers>`.
+    #[must_use]
+    pub fn line(&self, stamp: u64) -> String {
+        match *self {
+            Self::Orphaned {
+                client,
+                sequence,
+                term,
+                taken,
+            } => format!("mark {stamp} orphaned {client} {sequence} {term} {taken}"),
+            Self::Unanswered {
+                client,
+                sequence,
+                term,
+                taken,
+            } => format!("mark {stamp} unanswered {client} {sequence} {term} {taken}"),
+            Self::Deposed { term } => format!("mark {stamp} deposed {term}"),
+            Self::Held { ticks } => format!("mark {stamp} held {ticks}"),
+        }
+    }
+
+    /// Reads [`Mark::line`] back: the stamp and the mark.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<(u64, Self)> {
+        let rest = line.strip_prefix("mark ")?;
+        let (stamp, rest) = rest.split_once(' ')?;
+        let stamp = stamp.parse().ok()?;
+        let request = |tag: &str| {
+            let [client, sequence, term, taken] = numbers::<4>(rest, tag)?;
+            Some((NodeId::try_from(client).ok()?, sequence, term, taken))
+        };
+        let mark = if let Some((client, sequence, term, taken)) = request("orphaned") {
+            Self::Orphaned {
+                client,
+                sequence,
+                term,
+                taken,
+            }
+        } else if let Some((client, sequence, term, taken)) = request("unanswered") {
+            Self::Unanswered {
+                client,
+                sequence,
+                term,
+                taken,
+            }
+        } else if let Some([term]) = numbers::<1>(rest, "deposed") {
+            Self::Deposed { term }
+        } else {
+            let [ticks] = numbers::<1>(rest, "held")?;
+            Self::Held { ticks }
+        };
+        Some((stamp, mark))
+    }
+}
+
+/// Ticks one [`Window`] of a server's traffic covers: 200 ms.
+pub const WINDOW_TICKS: u64 = 20;
+
+/// One server's traffic in one window of [`WINDOW_TICKS`] ticks of its own
+/// clock, and where it stood when the window closed (karyos#1359): a run
+/// whose commits stopped shows, window by window, whether the leader sent
+/// appends, whether they arrived and were answered, and whether any
+/// client's request came in at all. A window in which the server's loop
+/// never ran is missing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Window {
+    /// The window's first tick.
+    pub tick: u64,
+    /// Datagrams handed to the socket.
+    pub sent: u64,
+    /// Datagrams the socket refused.
+    pub failed: u64,
+    /// Datagrams read from the socket.
+    pub received: u64,
+    /// Appends with entries the core sent.
+    pub appends: u64,
+    /// Heartbeats (empty appends) the core sent.
+    pub heartbeats: u64,
+    /// Appends and heartbeats stepped.
+    pub appended: u64,
+    /// Accepting append answers stepped.
+    pub accepted: u64,
+    /// Rejecting append answers stepped.
+    pub rejected: u64,
+    /// Client requests taken.
+    pub taken: u64,
+    /// Client requests answered.
+    pub answered: u64,
+    /// Client requests refused, redirected or told busy.
+    pub turned: u64,
+    /// Whether it led when the window closed.
+    pub leads: bool,
+    /// Its term then.
+    pub term: u64,
+    /// Its log's last index then.
+    pub written: u64,
+    /// Its commit index then.
+    pub committed: u64,
+}
+
+impl Window {
+    /// The line a node prints: `window <id>` and the fields in order.
+    #[must_use]
+    pub fn line(&self, id: NodeId) -> String {
+        format!(
+            "window {id} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            self.tick,
+            self.sent,
+            self.failed,
+            self.received,
+            self.appends,
+            self.heartbeats,
+            self.appended,
+            self.accepted,
+            self.rejected,
+            self.taken,
+            self.answered,
+            self.turned,
+            u8::from(self.leads),
+            self.term,
+            self.written,
+            self.committed,
+        )
+    }
+
+    /// Reads [`Window::line`] back: the node's id and the window.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<(NodeId, Self)> {
+        let [
+            id,
+            tick,
+            sent,
+            failed,
+            received,
+            appends,
+            heartbeats,
+            appended,
+            accepted,
+            rejected,
+            taken,
+            answered,
+            turned,
+            leads,
+            term,
+            written,
+            committed,
+        ] = numbers::<17>(line, "window")?;
+        let window = Self {
+            tick,
+            sent,
+            failed,
+            received,
+            appends,
+            heartbeats,
+            appended,
+            accepted,
+            rejected,
+            taken,
+            answered,
+            turned,
+            leads: match leads {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            term,
+            written,
+            committed,
+        };
+        Some((NodeId::try_from(id).ok()?, window))
+    }
+}
+
+/// One server's traffic with one other server over the whole run
+/// (karyos#1359).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Peer {
+    /// The other server.
+    pub id: NodeId,
+    /// Datagrams handed to the socket for it.
+    pub sent: u64,
+    /// Datagrams to it the socket refused.
+    pub failed: u64,
+    /// Datagrams read from it.
+    pub received: u64,
+    /// The last index of the latest append with entries sent to it: the
+    /// leader's next index for it, less one.
+    pub sent_to: u64,
+    /// The highest index it acknowledged: the leader's match index for it,
+    /// as its answers gave it.
+    pub acknowledged: u64,
+    /// The longest time between two appends from it with no append from
+    /// another server in between, as `(nanoseconds, stamp)`: how long the
+    /// leader this server followed went unheard.
+    pub silence: (u64, u64),
+}
+
+impl Peer {
+    /// The line a node prints: `peer <id> <peer>` and the fields in order.
+    #[must_use]
+    pub fn line(&self, id: NodeId) -> String {
+        format!(
+            "peer {id} {} {} {} {} {} {} {} {}",
+            self.id,
+            self.sent,
+            self.failed,
+            self.received,
+            self.sent_to,
+            self.acknowledged,
+            self.silence.0,
+            self.silence.1,
+        )
+    }
+
+    /// Reads [`Peer::line`] back: the node's id and the peer.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<(NodeId, Self)> {
+        let [
+            id,
+            peer,
+            sent,
+            failed,
+            received,
+            sent_to,
+            acknowledged,
+            silence,
+            stamp,
+        ] = numbers::<9>(line, "peer")?;
+        let peer = Self {
+            id: NodeId::try_from(peer).ok()?,
+            sent,
+            failed,
+            received,
+            sent_to,
+            acknowledged,
+            silence: (silence, stamp),
+        };
+        Some((NodeId::try_from(id).ok()?, peer))
+    }
+}
+
+/// A server's traffic over a run (karyos#1359): per window and per peer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// The windows its loop ran in, in order.
+    pub windows: Vec<Window>,
+    /// One per other server, in the order of the run's peers.
+    pub peers: Vec<Peer>,
+}
+
+/// Client requests since the traffic's last window: taken, answered, and
+/// refused, redirected or told busy.
+#[derive(Debug, Clone, Copy, Default)]
+struct Requests {
+    taken: u64,
+    answered: u64,
+    turned: u64,
+}
+
+/// A server's traffic as it runs: every counter is fixed at its start, so
+/// counting allocates nothing.
+#[derive(Debug)]
+struct Meter {
+    traffic: Traffic,
+    /// The window being counted.
+    open: Window,
+    /// The server whose append was the last stepped, and when.
+    heard: Option<(NodeId, Instant)>,
+}
+
+impl Meter {
+    /// A meter for a server among `ids`, itself (`own`) left out, with
+    /// room for `windows` windows.
+    fn new(ids: &[NodeId], own: NodeId, windows: usize) -> Self {
+        Self {
+            traffic: Traffic {
+                windows: Vec::with_capacity(windows),
+                peers: ids
+                    .iter()
+                    .filter(|id| **id != own)
+                    .map(|id| Peer {
+                        id: *id,
+                        ..Peer::default()
+                    })
+                    .collect(),
+            },
+            open: Window::default(),
+            heard: None,
+        }
+    }
+
+    fn peer(&mut self, id: NodeId) -> Option<&mut Peer> {
+        self.traffic.peers.iter_mut().find(|peer| peer.id == id)
+    }
+
+    /// A pass of the loop at tick `now`: past the open window's end, the
+    /// window closes with `requests` and the server's `state` (whether it
+    /// leads, its term, its log's last index and its commit index), and
+    /// the next opens.
+    fn pass(
+        &mut self,
+        now: u64,
+        requests: &mut Requests,
+        state: impl FnOnce() -> (bool, u64, u64, u64),
+    ) {
+        if now / WINDOW_TICKS == self.open.tick / WINDOW_TICKS {
+            return;
+        }
+        self.close(requests, state());
+        self.open = Window {
+            tick: (now / WINDOW_TICKS).saturating_mul(WINDOW_TICKS),
+            ..Window::default()
+        };
+    }
+
+    /// Closes the open window.
+    fn close(&mut self, requests: &mut Requests, state: (bool, u64, u64, u64)) {
+        let taken = std::mem::take(requests);
+        self.open.taken = taken.taken;
+        self.open.answered = taken.answered;
+        self.open.turned = taken.turned;
+        (
+            self.open.leads,
+            self.open.term,
+            self.open.written,
+            self.open.committed,
+        ) = state;
+        self.traffic.windows.push(self.open);
+    }
+
+    /// A datagram read, from `from` when its header names a server.
+    fn datagram(&mut self, from: Option<NodeId>) {
+        self.open.received = self.open.received.saturating_add(1);
+        if let Some(peer) = from.and_then(|from| self.peer(from)) {
+            peer.received = peer.received.saturating_add(1);
+        }
+    }
+
+    /// A message of `kind` from `from`, stepped at `at`, which is read
+    /// only for an append; `stamp` only for a new longest silence.
+    fn stepped(
+        &mut self,
+        from: NodeId,
+        kind: Kind,
+        at: impl FnOnce() -> Instant,
+        stamp: impl FnOnce() -> u64,
+    ) {
+        match kind {
+            Kind::Append { .. } => {
+                let at = at();
+                self.open.appended = self.open.appended.saturating_add(1);
+                let before = self.heard.replace((from, at));
+                if let Some((leader, last)) = before
+                    && leader == from
+                {
+                    let gap = u64::try_from(at.duration_since(last).as_nanos()).unwrap_or(u64::MAX);
+                    if let Some(peer) = self.peer(from)
+                        && gap > peer.silence.0
+                    {
+                        peer.silence = (gap, stamp());
+                    }
+                }
+            }
+            Kind::Accepted { index } => {
+                self.open.accepted = self.open.accepted.saturating_add(1);
+                if let Some(peer) = self.peer(from) {
+                    peer.acknowledged = peer.acknowledged.max(index);
+                }
+            }
+            Kind::Rejected => self.open.rejected = self.open.rejected.saturating_add(1),
+            Kind::Other => {}
+        }
+    }
+
+    /// The core sends a message of `kind` to `to`.
+    fn sending(&mut self, to: NodeId, kind: Kind) {
+        let Kind::Append { entries, last } = kind else {
+            return;
+        };
+        if entries == 0 {
+            self.open.heartbeats = self.open.heartbeats.saturating_add(1);
+            return;
+        }
+        self.open.appends = self.open.appends.saturating_add(1);
+        if let Some(peer) = self.peer(to) {
+            peer.sent_to = last;
+        }
+    }
+
+    /// `sent` datagrams handed to the socket for `to`, `failed` of them
+    /// refused.
+    fn handed(&mut self, to: NodeId, (sent, failed): (u64, u64)) {
+        self.open.sent = self.open.sent.saturating_add(sent);
+        self.open.failed = self.open.failed.saturating_add(failed);
+        if let Some(peer) = self.peer(to) {
+            peer.sent = peer.sent.saturating_add(sent);
+            peer.failed = peer.failed.saturating_add(failed);
+        }
+    }
+}
+
+/// What a client session did on the wire (karyos#1359).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// It sent request `sequence` to `server`.
+    Sent {
+        /// The server.
+        server: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+    },
+    /// `server` refused its request.
+    Refused {
+        /// The server.
+        server: NodeId,
+    },
+    /// `server` told it busy.
+    Busy {
+        /// The server.
+        server: NodeId,
+    },
+    /// `server` redirected it to `to`.
+    Redirected {
+        /// The server.
+        server: NodeId,
+        /// Where to.
+        to: NodeId,
+    },
+}
+
+/// The same [`Step`] of one client session `count` times, from stamp
+/// `first` to stamp `last` ([`record::now`]), with at most one other step
+/// of the session between two of them: a session refused at every tick
+/// alternates a send and a refusal, and is two legs, not hundreds of
+/// lines (karyos#1359).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Leg {
+    /// The session's id.
+    pub session: NodeId,
+    /// What it did.
+    pub step: Step,
+    /// When first.
+    pub first: u64,
+    /// When last.
+    pub last: u64,
+    /// How many times.
+    pub count: u64,
+}
+
+impl Leg {
+    /// Adds `step` of `session` at `stamp` to `trail`: onto whichever of
+    /// the session's two latest legs is the same step, else as a new leg.
+    pub fn push(trail: &mut Vec<Self>, session: NodeId, step: Step, stamp: u64) {
+        if let Some(leg) = trail
+            .iter_mut()
+            .rev()
+            .filter(|leg| leg.session == session)
+            .take(2)
+            .find(|leg| leg.step == step)
+        {
+            leg.last = stamp;
+            leg.count = leg.count.saturating_add(1);
+            return;
+        }
+        trail.push(Self {
+            session,
+            step,
+            first: stamp,
+            last: stamp,
+            count: 1,
+        });
+    }
+
+    /// The line a client prints: `leg <session> <first> <last> <count>
+    /// <what> <numbers>`.
+    #[must_use]
+    pub fn line(&self) -> String {
+        let head = format!(
+            "leg {} {} {} {}",
+            self.session, self.first, self.last, self.count
+        );
+        match self.step {
+            Step::Sent { server, sequence } => format!("{head} sent {server} {sequence}"),
+            Step::Refused { server } => format!("{head} refused {server}"),
+            Step::Busy { server } => format!("{head} busy {server}"),
+            Step::Redirected { server, to } => format!("{head} redirected {server} {to}"),
+        }
+    }
+
+    /// Reads [`Leg::line`] back.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<Self> {
+        let mut fields = line.strip_prefix("leg ")?.splitn(5, ' ');
+        let session = fields.next()?.parse().ok()?;
+        let first = fields.next()?.parse().ok()?;
+        let last = fields.next()?.parse().ok()?;
+        let count = fields.next()?.parse().ok()?;
+        let rest = fields.next()?;
+        let server = |number: u64| NodeId::try_from(number).ok();
+        let step = if let Some([to, sequence]) = numbers::<2>(rest, "sent") {
+            Step::Sent {
+                server: server(to)?,
+                sequence,
+            }
+        } else if let Some([from]) = numbers::<1>(rest, "refused") {
+            Step::Refused {
+                server: server(from)?,
+            }
+        } else if let Some([from]) = numbers::<1>(rest, "busy") {
+            Step::Busy {
+                server: server(from)?,
+            }
+        } else {
+            let [from, to] = numbers::<2>(rest, "redirected")?;
+            Step::Redirected {
+                server: server(from)?,
+                to: server(to)?,
+            }
+        };
+        Some(Self {
+            session,
+            step,
+            first,
+            last,
+            count,
+        })
     }
 }
 
@@ -379,27 +1035,34 @@ struct Passes {
     last: Option<Instant>,
     /// The longest gap so far, `(nanoseconds, stamp)`.
     longest: (u64, u64),
+    /// Nanoseconds of disk syncs in the pass of the longest gap.
+    synced: u64,
 }
 
 impl Passes {
-    /// A pass starts at `started`; `stamp` is read only for a new longest.
-    fn pass(&mut self, started: Instant, stamp: impl FnOnce() -> u64) {
+    /// A pass starts at `started`, the pass before it having spent `synced`
+    /// nanoseconds in disk syncs; `stamp` is read only for a new longest.
+    fn pass(&mut self, started: Instant, synced: u64, stamp: impl FnOnce() -> u64) {
         if let Some(previous) = self.last.replace(started) {
             let gap =
                 u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
             if gap > self.longest.0 {
                 self.longest = (gap, stamp());
+                self.synced = synced;
             }
         }
     }
 }
 
 /// The server's log disk: [`StdDisk`], with the longest sync it made kept
-/// for [`Stalls::sync`]. Timing a sync costs two clock reads beside the
-/// sync itself.
+/// for [`Stalls::sync`], and the time its syncs took since the server
+/// last read it, for [`Stalls::gap_syncs`]. Timing a sync costs two clock
+/// reads beside the sync itself.
 #[derive(Debug, Default, Clone)]
 pub struct TimedDisk {
     longest: std::rc::Rc<Cell<(u64, u64)>>,
+    /// Nanoseconds of syncs since the server's loop last took it.
+    in_pass: std::rc::Rc<Cell<u64>>,
 }
 
 impl TimedDisk {
@@ -409,6 +1072,7 @@ impl TimedDisk {
         let synced = sync();
         let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         longer(&self.longest, nanos, record::now());
+        self.in_pass.set(self.in_pass.get().saturating_add(nanos));
         synced
     }
 }
@@ -911,7 +1575,26 @@ struct Serving<M> {
     /// Whether it records the appends it sends and the acknowledgements
     /// it steps (W2: the byte oracle's trace).
     traces: bool,
+    /// The term it leads, while it does: when that ends, a mark says so.
+    leading: Option<u64>,
+    /// The requests it took and has not answered, each with the term it
+    /// led when it took it and when (karyos#1359): those it refuses once
+    /// it no longer leads that term. One per request of `pending`, in the
+    /// same room.
+    taken: Vec<Taken>,
+    /// What it notes for a failed run's diagnosis.
+    marks: Vec<(u64, Mark)>,
+    /// Requests since its traffic's last window.
+    requests: Requests,
 }
+
+/// A request a server took: the client, its sequence, the term the server
+/// led and the stamp ([`record::now`]) when it took it.
+type Taken = (NodeId, u64, u64, u64);
+
+/// Marks a server holds without growing: one for each leadership that
+/// ended and each request refused for it, which a run has few of.
+const MARKS_ROOM: usize = 1024;
 
 /// A server's pool of reply buffers (C5 v3), prefilled at initialisation
 /// from the case's bounds: one buffer of [`REPLY_SMALL`] bytes per client
@@ -1003,6 +1686,7 @@ impl<M> Serving<M> {
         match core.propose_slice(&self.command, &mut LogView::metered(log, budget.as_ref())) {
             Ok(()) => {
                 self.pending.insert((command.client, sequence));
+                self.took(command.client, sequence, core.term());
             }
             Err(Refused::Backpressure(limit)) => {
                 self.observe(Observation::Backpressure {
@@ -1011,6 +1695,7 @@ impl<M> Serving<M> {
                     sequence,
                     limit,
                 });
+                self.requests.turned = self.requests.turned.saturating_add(1);
                 self.replies.push((
                     command.client,
                     Harness::Busy {
@@ -1028,6 +1713,7 @@ impl<M> Serving<M> {
                     sequence,
                     to: leader,
                 });
+                self.requests.turned = self.requests.turned.saturating_add(1);
                 self.replies.push((
                     command.client,
                     Harness::Redirect {
@@ -1036,13 +1722,71 @@ impl<M> Serving<M> {
                     },
                 ));
             }
-            Err(Refused::NotLeader(_)) => self.replies.push((
-                command.client,
+            Err(Refused::NotLeader(_)) => {
+                self.requests.turned = self.requests.turned.saturating_add(1);
+                self.replies.push((
+                    command.client,
+                    Harness::Refused {
+                        cluster: HARNESS_CLUSTER,
+                        sequence,
+                    },
+                ));
+            }
+        }
+    }
+
+    /// The request was taken while leading `term`: a retry taken again
+    /// keeps its one place, under the later term and stamp.
+    fn took(&mut self, client: NodeId, sequence: u64, term: u64) {
+        let stamp = record::now();
+        match self
+            .taken
+            .iter_mut()
+            .find(|(known, at, ..)| (*known, *at) == (client, sequence))
+        {
+            Some(known) => (known.2, known.3) = (term, stamp),
+            None => self.taken.push((client, sequence, term, stamp)),
+        }
+        self.requests.taken = self.requests.taken.saturating_add(1);
+    }
+
+    /// Refuses every request taken in a term the core no longer leads
+    /// (karyos#1359): its entry may be truncated by the next leader, and
+    /// then nothing would ever answer it. The client sends it again at its
+    /// next tick and follows the redirect; a request whose entry survived
+    /// is answered from the deduplication table, as any retry.
+    fn orphans<C: ConsensusCore<Message = M>>(&mut self, core: &C) {
+        if self.taken.is_empty() {
+            return;
+        }
+        let leading = core.leads().then(|| core.term());
+        let mut at = 0;
+        while let Some(&(client, sequence, term, taken)) = self.taken.get(at) {
+            if leading == Some(term) {
+                at = at.saturating_add(1);
+                continue;
+            }
+            let _ = self.taken.swap_remove(at);
+            if !self.pending.remove((client, sequence)) {
+                continue;
+            }
+            self.marks.push((
+                record::now(),
+                Mark::Orphaned {
+                    client,
+                    sequence,
+                    term,
+                    taken,
+                },
+            ));
+            self.requests.turned = self.requests.turned.saturating_add(1);
+            self.replies.push((
+                client,
                 Harness::Refused {
                     cluster: HARNESS_CLUSTER,
                     sequence,
                 },
-            )),
+            ));
         }
     }
 
@@ -1053,6 +1797,7 @@ impl<M> Serving<M> {
         core: &mut C,
         log: &mut RaftLog<TimedDisk>,
         out: &mut Vec<(NodeId, M)>,
+        meter: &mut Meter,
     ) {
         if self.stopped {
             return;
@@ -1070,6 +1815,8 @@ impl<M> Serving<M> {
             ready,
             limits,
             budget,
+            taken,
+            requests,
             ..
         } = self;
         let budget = limits.is_some().then_some(&*budget);
@@ -1079,6 +1826,7 @@ impl<M> Serving<M> {
             ready,
             (budget, None),
             &mut |to, message, release| {
+                meter.sending(to, C::kind(&message));
                 if traces && let Some((term, entries)) = C::appended(&message) {
                     items.borrow_mut().push((
                         record::now(),
@@ -1116,6 +1864,18 @@ impl<M> Serving<M> {
                         .then(|| reply_bytes.copy(response));
                     Some((applied, bytes))
                 });
+                // Answered: no longer a request it would refuse if deposed
+                // (karyos#1359). Outside the window: it is the runner's.
+                if let Some((applied, Some(_))) = &answered {
+                    let request = (applied.client, applied.sequence);
+                    if let Some(at) = taken
+                        .iter()
+                        .position(|(client, sequence, ..)| (*client, *sequence) == request)
+                    {
+                        let _ = taken.swap_remove(at);
+                    }
+                    requests.answered = requests.answered.saturating_add(1);
+                }
                 // The judge's record of the answer: instrumentation, off the
                 // declared path, so outside the window (C5 v3 run record).
                 let response = answered.is_some().then(|| response.clone());
@@ -1193,6 +1953,7 @@ impl<M> Serving<M> {
             self.observe(observation);
             self.stopped = true;
             self.pending.clear();
+            self.taken.clear();
             return;
         }
         self.record_state(core, log);
@@ -1219,6 +1980,13 @@ impl<M> Serving<M> {
             });
             self.configuration = Some(configuration);
         }
+        // The end of a leadership, for a failed run's diagnosis
+        // (karyos#1359): the observations say only when one began.
+        let leading = core.leads().then(|| core.term());
+        if let Some(term) = self.leading.filter(|term| leading != Some(*term)) {
+            self.marks.push((record::now(), Mark::Deposed { term }));
+        }
+        self.leading = leading;
         // Each term it leads, the first time, as `ServerNode` records it:
         // `check::one_leader_per_term` reads these.
         if core.leads() && self.led < Some(core.term()) {
@@ -1300,19 +2068,20 @@ fn arrived<'d, C: Wire>(
 /// nothing. The message itself is freed here too, as the outbox hands it
 /// over, unless the core takes its messages back ([`Wire::RECLAIMS_SENT`]):
 /// then it is returned, for the node to give back through its Ready
-/// buffer.
+/// buffer. With it, the datagrams handed to the socket and how many of
+/// them it refused (karyos#1359).
 fn send<C: Wire>(
     socket: &UdpSocket,
     (id, number): (NodeId, u32),
     message: C::Message,
     address: SocketAddr,
     buffers: &mut Buffers,
-) -> Option<C::Message> {
+) -> (Option<C::Message>, (u64, u64)) {
     probe::encoding(|| {
-        transmit::<C>(socket, (id, number), &message, address, buffers);
+        let handed = transmit::<C>(socket, (id, number), &message, address, buffers);
         // Given back for the node to return through its Ready buffer, or
         // freed here.
-        C::RECLAIMS_SENT.then_some(message)
+        (C::RECLAIMS_SENT.then_some(message), handed)
     })
 }
 
@@ -1333,24 +2102,28 @@ impl Buffers {
     }
 }
 
-/// `message`'s datagrams, sent to `address`, encoded in `buffers`.
+/// `message`'s datagrams, sent to `address`, encoded in `buffers`: how
+/// many were handed to the socket, and how many of them it refused (a
+/// datagram larger than the host sends, a full buffer). A refused datagram
+/// is lost like any other, and counted so a run can say so (karyos#1359).
 fn transmit<C: Wire>(
     socket: &UdpSocket,
     (id, number): (NodeId, u32),
     message: &C::Message,
     address: SocketAddr,
     buffers: &mut Buffers,
-) {
+) -> (u64, u64) {
     let Buffers { body, datagram } = buffers;
     if !C::encode_into(message, body) {
-        return;
+        return (0, 0);
     }
     let Ok(count) = u16::try_from(body.len().div_ceil(FRAGMENT).max(1)) else {
-        return;
+        return (0, 0);
     };
     if count > MAX_FRAGMENTS {
-        return;
+        return (0, 0);
     }
+    let mut failed = 0u64;
     for position in 0..count {
         let start = usize::from(position).saturating_mul(FRAGMENT);
         let chunk = body
@@ -1364,8 +2137,31 @@ fn transmit<C: Wire>(
         datagram.extend_from_slice(&count.to_le_bytes());
         datagram.extend_from_slice(chunk);
         // A lost datagram is the network's to lose.
-        let _ = socket.send_to(datagram, address);
+        if socket.send_to(datagram, address).is_err() {
+            failed = failed.saturating_add(1);
+        }
     }
+    (u64::from(count), failed)
+}
+
+/// The server a core datagram's header names as its sender.
+fn sender(datagram: &[u8]) -> Option<NodeId> {
+    let (kind, rest) = datagram.split_first()?;
+    (*kind == CORE).then_some(())?;
+    rest.first_chunk::<4>().map(|id| NodeId::from_le_bytes(*id))
+}
+
+/// Whether this server is the run's first to stop for the tests' fault
+/// ([`NodeConfig::hold`]): the one that creates `held` beside the servers'
+/// log directories.
+fn first_to_hold(dir: &Path) -> bool {
+    dir.parent().is_some_and(|root| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(root.join("held"))
+            .is_ok()
+    })
 }
 
 /// Queues `message` to `to` on the runner's send outbox, counted as the
@@ -1405,6 +2201,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     // crash; recovery is the simulator's to check).
     let disk = TimedDisk::default();
     let synced = std::rc::Rc::clone(&disk.longest);
+    let in_pass = std::rc::Rc::clone(&disk.in_pass);
     let mut log = RaftLog::create(disk, &config.dir, geometry, 1).map_err(ProcessError::Log)?;
     log.set_seal_interval(SEAL_TICKS);
     let cuts = isolations(&config.case).map_err(ProcessError::Schedule)?;
@@ -1433,6 +2230,8 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                 up: false,
             },
             stalls: Stalls::default(),
+            marks: Vec::new(),
+            traffic: Traffic::default(),
         });
     };
     // The service prefilled to the case's bounds, the same policy for every
@@ -1459,8 +2258,22 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         limits: config.case.limits,
         budget: ReadBudget::new(),
         traces: config.case.limits.is_some(),
+        leading: None,
+        taken: Vec::with_capacity(pending_room(&bounds)),
+        marks: Vec::with_capacity(MARKS_ROOM),
+        requests: Requests::default(),
     };
     serving.record_state(&core, &log);
+    // A window per WINDOW_TICKS of the case's steps and quiet period, and
+    // as many again for a run the test stops late.
+    let windows = config
+        .case
+        .steps
+        .saturating_add(config.case.quiet)
+        .saturating_mul(2)
+        / WINDOW_TICKS;
+    let mut meter = Meter::new(&ids, config.id, usize::try_from(windows).unwrap_or(0));
+    let mut hold = config.hold;
     // Room for the messages given back between two drives, at
     // initialisation.
     serving.ready.reserve_sent(SENT_ROOM);
@@ -1481,9 +2294,17 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let mut stop_at: Option<u64> = None;
     let mut passes = Passes::default();
     loop {
-        passes.pass(Instant::now(), record::now);
+        passes.pass(Instant::now(), in_pass.replace(0), record::now);
         let now = ticks_since(start);
         serving.now = now;
+        meter.pass(now, &mut serving.requests, || {
+            (
+                core.leads(),
+                core.term(),
+                log.last_index().unwrap_or(0),
+                core.committed().unwrap_or(0),
+            )
+        });
         if stop_at.is_some_and(|at| now >= at.saturating_add(config.case.quiet)) {
             break;
         }
@@ -1519,6 +2340,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                     if serving.stopped {
                         continue;
                     }
+                    meter.datagram(sender(datagram));
                     if let Some((from, message)) =
                         arrived::<C>(datagram, &mut reassembly, &mut decoder, now)
                     {
@@ -1526,6 +2348,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                         if cut(&cuts, now, config.id, from) {
                             continue;
                         }
+                        meter.stepped(from, C::kind(message), Instant::now, record::now);
                         if serving.traces
                             && let Some((term, index)) = C::acknowledged(message)
                         {
@@ -1561,6 +2384,16 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                 }
             }
         }
+        // The tests' fault (karyos#1359): the first server of the run to
+        // take a request stops here, once, with nothing of it written or
+        // sent, for longer than an election.
+        if let Some(ticks) = hold.filter(|_| !serving.taken.is_empty()) {
+            hold = None;
+            if first_to_hold(&config.dir) {
+                serving.marks.push((record::now(), Mark::Held { ticks }));
+                std::thread::sleep(Duration::from_millis(ticks.saturating_mul(TICK_MS)));
+            }
+        }
         if ticked != Some(now) && !serving.stopped {
             ticked = Some(now);
             core.tick(now, &mut LogView::metered(&mut log, budget.as_ref()));
@@ -1569,7 +2402,8 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
             // and the next drive stops the server.
             let _ = log.tick(now);
         }
-        serving.duty(&mut core, &mut log, &mut outbox);
+        serving.duty(&mut core, &mut log, &mut outbox, &mut meter);
+        serving.orphans(&core);
         for (to, message) in outbox.drain(..) {
             let address = config
                 .peers
@@ -1582,7 +2416,10 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
             let done = match address {
                 Some(address) => {
                     number = number.wrapping_add(1);
-                    send::<C>(&socket, (config.id, number), message, address, &mut buffers)
+                    let (done, handed) =
+                        send::<C>(&socket, (config.id, number), message, address, &mut buffers);
+                    meter.handed(to, handed);
+                    done
                 }
                 None => probe::encoding(|| C::RECLAIMS_SENT.then_some(message)),
             };
@@ -1627,13 +2464,43 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     };
     // The decoder's last message, freed as a decoding is (C5 v3 coverage).
     drop_decoder::<C>(decoder);
+    meter.close(
+        &mut serving.requests,
+        (
+            state.leads,
+            core.term(),
+            log.last_index().unwrap_or(0),
+            core.committed().unwrap_or(0),
+        ),
+    );
+    let stamp = record::now();
+    let mut marks = serving.marks;
+    marks.extend(
+        serving
+            .taken
+            .iter()
+            .map(|&(client, sequence, term, taken)| {
+                (
+                    stamp,
+                    Mark::Unanswered {
+                        client,
+                        sequence,
+                        term,
+                        taken,
+                    },
+                )
+            }),
+    );
     Ok(Served {
         items: serving.items,
         state,
         stalls: Stalls {
             loop_gap: passes.longest,
             sync: synced.get(),
+            gap_syncs: passes.synced,
         },
+        marks,
+        traffic: meter.traffic,
     })
 }
 
@@ -1665,14 +2532,285 @@ mod tests {
     fn the_first_loop_pass_has_no_gap_and_the_longest_gap_wins() {
         let start = Instant::now();
         let mut passes = Passes::default();
-        passes.pass(start, || 1);
+        passes.pass(start, 9, || 1);
         assert_eq!(passes.longest, (0, 0));
-        passes.pass(start + Duration::from_millis(5), || 2);
+        passes.pass(start + Duration::from_millis(5), 3_000_000, || 2);
         assert_eq!(passes.longest, (5_000_000, 2));
-        passes.pass(start + Duration::from_millis(6), || 3);
+        // The syncs kept are those of the longest gap's pass (karyos#1359).
+        assert_eq!(passes.synced, 3_000_000);
+        passes.pass(start + Duration::from_millis(6), 900_000, || 3);
         assert_eq!(passes.longest, (5_000_000, 2));
-        passes.pass(start + Duration::from_millis(16), || 4);
+        assert_eq!(passes.synced, 3_000_000);
+        passes.pass(start + Duration::from_millis(16), 0, || 4);
         assert_eq!(passes.longest, (10_000_000, 4));
+        assert_eq!(passes.synced, 0);
+    }
+
+    /// Every diagnosis line a node or a client prints reads back as what
+    /// was written, and a line cut short or with a field too many is not
+    /// one (karyos#1359).
+    #[test]
+    fn every_diagnosis_line_round_trips() {
+        let marks = [
+            Mark::Orphaned {
+                client: 7,
+                sequence: 2,
+                term: 3,
+                taken: 40,
+            },
+            Mark::Unanswered {
+                client: 8,
+                sequence: 1,
+                term: 4,
+                taken: 41,
+            },
+            Mark::Deposed { term: 3 },
+            Mark::Held { ticks: 100 },
+        ];
+        for mark in marks {
+            let line = mark.line(42);
+            assert_eq!(Mark::parse(&line), Some((42, mark)), "{line}");
+            assert_eq!(Mark::parse(&format!("{line} 1")), None, "{line}");
+        }
+        assert_eq!(Mark::parse("mark 42 orphaned 7 2 3"), None);
+        assert_eq!(Mark::parse("mark 42 stopped 7"), None);
+        let window = Window {
+            tick: 40,
+            sent: 1,
+            failed: 2,
+            received: 3,
+            appends: 4,
+            heartbeats: 5,
+            appended: 6,
+            accepted: 7,
+            rejected: 8,
+            taken: 9,
+            answered: 10,
+            turned: 11,
+            leads: true,
+            term: 12,
+            written: 13,
+            committed: 14,
+        };
+        let line = window.line(2);
+        assert_eq!(Window::parse(&line), Some((2, window)), "{line}");
+        assert_eq!(Window::parse(&format!("{line} 1")), None);
+        assert_eq!(Window::parse("window 2 40 1 2"), None);
+        // Whether it led is 0 or 1.
+        assert_eq!(
+            Window::parse("window 2 40 1 2 3 4 5 6 7 8 9 10 11 2 12 13 14"),
+            None
+        );
+        let peer = Peer {
+            id: 3,
+            sent: 1,
+            failed: 2,
+            received: 3,
+            sent_to: 4,
+            acknowledged: 5,
+            silence: (6, 7),
+        };
+        let line = peer.line(2);
+        assert_eq!(Peer::parse(&line), Some((2, peer)), "{line}");
+        assert_eq!(Peer::parse("peer 2 3 1 2"), None);
+        let steps = [
+            Step::Sent {
+                server: 1,
+                sequence: 9,
+            },
+            Step::Refused { server: 1 },
+            Step::Busy { server: 2 },
+            Step::Redirected { server: 0, to: 4 },
+        ];
+        for step in steps {
+            let leg = Leg {
+                session: 12,
+                step,
+                first: 5,
+                last: 8,
+                count: 3,
+            };
+            let line = leg.line();
+            assert_eq!(Leg::parse(&line), Some(leg), "{line}");
+            assert_eq!(Leg::parse(&format!("{line} 1")), None, "{line}");
+        }
+        assert_eq!(Leg::parse("leg 12 5 8 3 sent 1"), None);
+        // A stalls line of a node before karyos#1359 has no gap syncs.
+        assert_eq!(
+            Stalls::parse("stalls 1 2 3 4 5"),
+            Some((
+                1,
+                Stalls {
+                    loop_gap: (2, 3),
+                    sync: (4, 5),
+                    gap_syncs: 0,
+                }
+            ))
+        );
+    }
+
+    /// A session's same step is one leg with its count and its first and
+    /// last stamps, across one other step of the session (a send and its
+    /// refusal, tick after tick) and across other sessions' steps; a step
+    /// that is neither of the session's two latest legs starts a new one
+    /// (karyos#1359).
+    #[test]
+    fn a_trail_joins_a_sessions_repeated_steps() {
+        let refused = Step::Refused { server: 0 };
+        let busy = Step::Busy { server: 0 };
+        let sent = Step::Sent {
+            server: 0,
+            sequence: 1,
+        };
+        let mut trail = Vec::new();
+        Leg::push(&mut trail, 5, sent, 10);
+        Leg::push(&mut trail, 5, refused, 11);
+        Leg::push(&mut trail, 6, sent, 12);
+        Leg::push(&mut trail, 5, sent, 13);
+        Leg::push(&mut trail, 5, refused, 14);
+        Leg::push(&mut trail, 5, busy, 15);
+        // Its two latest legs are the busy and the refusal: a new leg.
+        Leg::push(&mut trail, 5, sent, 16);
+        Leg::push(&mut trail, 5, busy, 17);
+        let leg = |session, step, first, last, count| Leg {
+            session,
+            step,
+            first,
+            last,
+            count,
+        };
+        assert_eq!(
+            trail,
+            vec![
+                leg(5, sent, 10, 13, 2),
+                leg(5, refused, 11, 14, 2),
+                leg(6, sent, 12, 12, 1),
+                leg(5, busy, 15, 17, 2),
+                leg(5, sent, 16, 16, 1),
+            ]
+        );
+    }
+
+    /// The meter counts a window's traffic and closes it with the
+    /// requests and the server's state; per peer it keeps what was sent
+    /// and acknowledged and the longest silence of a leader it followed,
+    /// which a leader change does not count (karyos#1359).
+    #[test]
+    fn the_meter_counts_windows_and_peers() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut meter = Meter::new(&[0, 1, 2], 1, 4);
+        let mut requests = Requests::default();
+        let append = Kind::Append {
+            entries: 2,
+            last: 9,
+        };
+        let heartbeat = Kind::Append {
+            entries: 0,
+            last: 9,
+        };
+        meter.pass(0, &mut requests, || (false, 0, 0, 0));
+        meter.sending(0, append);
+        meter.sending(2, heartbeat);
+        meter.handed(0, (2, 1));
+        meter.datagram(Some(2));
+        meter.datagram(None);
+        meter.stepped(2, Kind::Accepted { index: 7 }, || at(1), || 1);
+        meter.stepped(2, Kind::Accepted { index: 5 }, || at(2), || 2);
+        meter.stepped(0, Kind::Rejected, || at(3), || 3);
+        // Server 0 leads: 40 ms unheard, then server 2 takes over, whose
+        // first append ends no silence of its own.
+        meter.stepped(0, heartbeat, || at(10), || 10);
+        meter.stepped(0, heartbeat, || at(50), || 50);
+        meter.stepped(2, heartbeat, || at(500), || 500);
+        meter.stepped(2, heartbeat, || at(530), || 530);
+        meter.stepped(0, Kind::Other, || at(531), || 531);
+        requests.taken = 3;
+        requests.answered = 2;
+        requests.turned = 1;
+        // Still the first window.
+        meter.pass(WINDOW_TICKS - 1, &mut requests, || (false, 0, 0, 0));
+        assert!(meter.traffic.windows.is_empty());
+        meter.pass(WINDOW_TICKS * 3 + 1, &mut requests, || (true, 4, 9, 7));
+        assert_eq!(
+            meter.traffic.windows,
+            vec![Window {
+                tick: 0,
+                sent: 2,
+                failed: 1,
+                received: 2,
+                appends: 1,
+                heartbeats: 1,
+                appended: 4,
+                accepted: 2,
+                rejected: 1,
+                taken: 3,
+                answered: 2,
+                turned: 1,
+                leads: true,
+                term: 4,
+                written: 9,
+                committed: 7,
+            }]
+        );
+        // The requests were taken with the window.
+        assert_eq!(requests.taken, 0);
+        meter.close(&mut requests, (false, 5, 9, 9));
+        assert_eq!(meter.traffic.windows.len(), 2);
+        assert_eq!(meter.traffic.windows[1].tick, WINDOW_TICKS * 3);
+        assert_eq!(
+            meter.traffic.peers,
+            vec![
+                Peer {
+                    id: 0,
+                    sent: 2,
+                    failed: 1,
+                    received: 0,
+                    sent_to: 9,
+                    acknowledged: 0,
+                    silence: (40_000_000, 50),
+                },
+                Peer {
+                    id: 2,
+                    sent: 0,
+                    failed: 0,
+                    received: 1,
+                    sent_to: 0,
+                    acknowledged: 7,
+                    silence: (30_000_000, 530),
+                },
+            ]
+        );
+    }
+
+    /// A datagram's sender is read from a core datagram's header only.
+    #[test]
+    fn a_core_datagram_names_its_sender() {
+        let mut datagram = vec![CORE];
+        datagram.extend_from_slice(&3u32.to_le_bytes());
+        datagram.extend_from_slice(&[0; 8]);
+        assert_eq!(sender(&datagram), Some(3));
+        assert_eq!(sender(&[STOP]), None);
+        assert_eq!(sender(&[CORE, 1, 0]), None);
+        assert_eq!(sender(&[]), None);
+    }
+
+    /// The tests' fault is taken by one server of a run: the first to
+    /// create the marker beside the servers' directories.
+    #[test]
+    fn only_the_first_server_of_a_run_holds() {
+        let root = std::env::temp_dir().join(format!(
+            "karyos-raft-eval-hold-{}-{}",
+            std::process::id(),
+            record::now()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        assert!(first_to_hold(&root.join("node-0")));
+        assert!(!first_to_hold(&root.join("node-1")));
+        assert!(!first_to_hold(&root.join("node-0")));
+        // A directory with no parent holds nothing.
+        assert!(!first_to_hold(Path::new("/")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// The reply pool hands out a prefilled buffer that fits and takes it
