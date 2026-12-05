@@ -43,7 +43,14 @@ use crate::group::record::{
 
 mod sources;
 
-pub use sources::{ConflatedSource, ImageReport, MessageSource, RecordingWord, SourceIdentity};
+/// The table configuration a [`ConflatedSource`] reports, named here so
+/// that a crate implements the trait with this crate and the `karyos`
+/// facade alone, without a `karyos-sys` dependency (karyos#1350). The
+/// facade exports the same type.
+pub use karyos_sys::conflation::ConflationConfig;
+pub use sources::{
+    ConflatedSource, ImageReport, MessageSource, RecordingWord, SourceIdentity, ValueHandler,
+};
 
 #[cfg(test)]
 mod tests;

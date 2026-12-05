@@ -238,7 +238,8 @@ impl<T: TermBytes> MessageSource for ClientSubscription<T> {
     }
 }
 
-/// What takes a conflated value: its key, bytes, version and freshness.
+/// What takes a conflated value: its key, bytes, version and freshness
+/// (the client's, which the `karyos` facade exports as `Freshness`).
 pub type ValueHandler<'a> = dyn FnMut(u32, &[u8], u64, ReadFreshness) + 'a;
 
 /// A conflated view the Gateway polls one value at a time.
