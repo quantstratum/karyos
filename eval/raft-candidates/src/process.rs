@@ -51,16 +51,21 @@
 //! request pending until the client's retry delay (version 1's 400 ticks,
 //! which W5's lost-reply case measures); on a process that delay is 4 s of
 //! a run's 6 s, so one election at the wrong moment ended the run with
-//! clients unfinished. This is the one place the runner's server departs
-//! from `ServerNode`.
+//! clients unfinished. A server that a drive error stops refuses what it
+//! took for the same reason, as it refuses every request from then on.
+//! These two refusals are where the runner's server departs from
+//! `ServerNode`.
 //!
 //! **What a run leaves to diagnose it** (karyos#1359), besides its
-//! observations: the requests a server refused once deposed or never
-//! answered, and when it stopped leading ([`Mark`]); its traffic in windows
-//! of [`WINDOW_TICKS`] ticks and per peer ([`Window`], [`Peer`]), read from
-//! the messages themselves ([`Wire::kind`]); its longest loop gap and disk
-//! sync ([`Stalls`]); and, from a client, each request it sent and each
-//! refusal, busy and redirect it got ([`Leg`]). None of it is on the
+//! observations: the requests a server refused once deposed or stopped,
+//! or never answered, those whose proposal its core accepted and left in
+//! no log entry, and when it stopped leading ([`Mark`]); its traffic
+//! in windows of [`WINDOW_TICKS`] ticks and per peer, with the largest
+//! datagram it sent ([`Window`], [`Peer`]), read from the messages
+//! themselves ([`Wire::kind`]); its longest loop gap and disk sync
+//! ([`Stalls`]); and, from a client, each request it sent, each it sent
+//! again having heard nothing since, and each refusal, busy and redirect
+//! it got ([`Leg`]). None of it is on the
 //! declared path: the counters are fixed, and the marks are pushed outside
 //! every probe window.
 
@@ -477,6 +482,35 @@ pub enum Mark {
         /// When it was taken ([`record::now`]).
         taken: u64,
     },
+    /// The proposal of a request it took in `term` is in no log entry:
+    /// it still leads `term`, its log holds nothing past its commit,
+    /// everything committed is applied, and the request, taken
+    /// [`LOST_TICKS`] of its ticks ago or more, is unanswered. The core
+    /// accepted the proposal and did not keep it. The request stays
+    /// pending: the runner reports what a core did and does not answer for
+    /// it.
+    Lost {
+        /// The client.
+        client: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+        /// The term it was taken in.
+        term: u64,
+        /// When it was taken ([`record::now`]).
+        taken: u64,
+    },
+    /// A drive error stopped it with this request taken in `term` and not
+    /// applied: it refused it, as it refuses every request from then on.
+    Stopped {
+        /// The client.
+        client: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+        /// The term it was taken in.
+        term: u64,
+        /// When it was taken ([`record::now`]).
+        taken: u64,
+    },
     /// It stopped leading `term`.
     Deposed {
         /// The term it led.
@@ -506,6 +540,18 @@ impl Mark {
                 term,
                 taken,
             } => format!("mark {stamp} unanswered {client} {sequence} {term} {taken}"),
+            Self::Stopped {
+                client,
+                sequence,
+                term,
+                taken,
+            } => format!("mark {stamp} stopped {client} {sequence} {term} {taken}"),
+            Self::Lost {
+                client,
+                sequence,
+                term,
+                taken,
+            } => format!("mark {stamp} lost {client} {sequence} {term} {taken}"),
             Self::Deposed { term } => format!("mark {stamp} deposed {term}"),
             Self::Held { ticks } => format!("mark {stamp} held {ticks}"),
         }
@@ -530,6 +576,20 @@ impl Mark {
             }
         } else if let Some((client, sequence, term, taken)) = request("unanswered") {
             Self::Unanswered {
+                client,
+                sequence,
+                term,
+                taken,
+            }
+        } else if let Some((client, sequence, term, taken)) = request("stopped") {
+            Self::Stopped {
+                client,
+                sequence,
+                term,
+                taken,
+            }
+        } else if let Some((client, sequence, term, taken)) = request("lost") {
+            Self::Lost {
                 client,
                 sequence,
                 term,
@@ -685,6 +745,10 @@ pub struct Peer {
     /// another server in between, as `(nanoseconds, stamp)`: how long the
     /// leader this server followed went unheard.
     pub silence: (u64, u64),
+    /// The largest datagram handed to the socket for it, in bytes: a host
+    /// refuses one over its limit (macOS: `net.inet.udp.maxdgram`, 9,216
+    /// bytes unless raised), and a refused datagram is a lost message.
+    pub largest: u64,
 }
 
 impl Peer {
@@ -692,7 +756,7 @@ impl Peer {
     #[must_use]
     pub fn line(&self, id: NodeId) -> String {
         format!(
-            "peer {id} {} {} {} {} {} {} {} {}",
+            "peer {id} {} {} {} {} {} {} {} {} {}",
             self.id,
             self.sent,
             self.failed,
@@ -701,6 +765,7 @@ impl Peer {
             self.acknowledged,
             self.silence.0,
             self.silence.1,
+            self.largest,
         )
     }
 
@@ -717,7 +782,8 @@ impl Peer {
             acknowledged,
             silence,
             stamp,
-        ] = numbers::<9>(line, "peer")?;
+            largest,
+        ] = numbers::<10>(line, "peer")?;
         let peer = Self {
             id: NodeId::try_from(peer).ok()?,
             sent,
@@ -726,6 +792,7 @@ impl Peer {
             sent_to,
             acknowledged,
             silence: (silence, stamp),
+            largest,
         };
         Some((NodeId::try_from(id).ok()?, peer))
     }
@@ -880,13 +947,14 @@ impl Meter {
     }
 
     /// `sent` datagrams handed to the socket for `to`, `failed` of them
-    /// refused.
-    fn handed(&mut self, to: NodeId, (sent, failed): (u64, u64)) {
+    /// refused, the largest of `largest` bytes.
+    fn handed(&mut self, to: NodeId, (sent, failed, largest): Handed) {
         self.open.sent = self.open.sent.saturating_add(sent);
         self.open.failed = self.open.failed.saturating_add(failed);
         if let Some(peer) = self.peer(to) {
             peer.sent = peer.sent.saturating_add(sent);
             peer.failed = peer.failed.saturating_add(failed);
+            peer.largest = peer.largest.max(largest);
         }
     }
 }
@@ -896,6 +964,16 @@ impl Meter {
 pub enum Step {
     /// It sent request `sequence` to `server`.
     Sent {
+        /// The server.
+        server: NodeId,
+        /// The request's sequence.
+        sequence: u64,
+    },
+    /// It sent request `sequence` to `server` again, no server having said
+    /// anything to the session since it last sent it: the client's retry
+    /// after its whole delay, which a request a server took and never
+    /// answered leaves.
+    Retried {
         /// The server.
         server: NodeId,
         /// The request's sequence.
@@ -973,6 +1051,7 @@ impl Leg {
         );
         match self.step {
             Step::Sent { server, sequence } => format!("{head} sent {server} {sequence}"),
+            Step::Retried { server, sequence } => format!("{head} retried {server} {sequence}"),
             Step::Refused { server } => format!("{head} refused {server}"),
             Step::Busy { server } => format!("{head} busy {server}"),
             Step::Redirected { server, to } => format!("{head} redirected {server} {to}"),
@@ -991,6 +1070,11 @@ impl Leg {
         let server = |number: u64| NodeId::try_from(number).ok();
         let step = if let Some([to, sequence]) = numbers::<2>(rest, "sent") {
             Step::Sent {
+                server: server(to)?,
+                sequence,
+            }
+        } else if let Some([to, sequence]) = numbers::<2>(rest, "retried") {
+            Step::Retried {
                 server: server(to)?,
                 sequence,
             }
@@ -1582,15 +1666,35 @@ struct Serving<M> {
     /// it no longer leads that term. One per request of `pending`, in the
     /// same room.
     taken: Vec<Taken>,
+    /// The ticks its core was given: its own count, which a stalled loop
+    /// does not advance.
+    beats: u64,
     /// What it notes for a failed run's diagnosis.
     marks: Vec<(u64, Mark)>,
     /// Requests since its traffic's last window.
     requests: Requests,
 }
 
-/// A request a server took: the client, its sequence, the term the server
-/// led and the stamp ([`record::now`]) when it took it.
-type Taken = (NodeId, u64, u64, u64);
+/// A request a server took.
+#[derive(Debug, Clone, Copy)]
+struct Taken {
+    client: NodeId,
+    sequence: u64,
+    /// The term the server led when it took it.
+    term: u64,
+    /// When it took it ([`record::now`]).
+    stamp: u64,
+    /// The server's [`Serving::beats`] when it took it.
+    beat: u64,
+    /// Marked [`Mark::Lost`] already.
+    lost: bool,
+}
+
+/// Ticks of its own a server gives a proposal its core accepted to reach
+/// its log before it marks the request [`Mark::Lost`]: the longest
+/// election timeout, many times the passes an adapter takes to hand an
+/// accepted proposal to its log.
+pub const LOST_TICKS: u64 = 30;
 
 /// Marks a server holds without growing: one for each leadership that
 /// ended and each request refused for it, which a run has few of.
@@ -1645,6 +1749,44 @@ fn observe(items: &mut Vec<(u64, Item)>, observation: Observation) {
 }
 
 impl<M> Serving<M> {
+    /// Server `id` at its start: the service and every buffer prefilled to
+    /// the case's `bounds`, the same policy for every variant (C5 v3),
+    /// under the case's `limits`, with the `commit` its core recovered.
+    fn new(
+        id: NodeId,
+        bounds: &ServiceBounds,
+        limits: Option<Limits>,
+        commit: Option<u64>,
+    ) -> Self {
+        Self {
+            id,
+            service: TestService::prefilled(bounds),
+            response: Vec::with_capacity(bounds.response_bytes()),
+            pending: Pending::prefilled(pending_room(bounds)),
+            commit,
+            led: None,
+            configuration: None,
+            configuration_stamp: None,
+            positions: None,
+            items: Vec::new(),
+            replies: Vec::with_capacity(reply_room(bounds)),
+            reply_bytes: ReplyBytes::prefilled(bounds),
+            framed: Vec::with_capacity(bounds.response_bytes().saturating_add(FRAME_HEADER)),
+            ready: ReadyBuf::default(),
+            command: Vec::with_capacity(command_room(bounds)),
+            now: 0,
+            stopped: false,
+            limits,
+            budget: ReadBudget::new(),
+            traces: limits.is_some(),
+            leading: None,
+            taken: Vec::with_capacity(pending_room(bounds)),
+            beats: 0,
+            marks: Vec::with_capacity(MARKS_ROOM),
+            requests: Requests::default(),
+        }
+    }
+
     fn observe(&mut self, observation: Observation) {
         observe(&mut self.items, observation);
     }
@@ -1736,18 +1878,56 @@ impl<M> Serving<M> {
     }
 
     /// The request was taken while leading `term`: a retry taken again
-    /// keeps its one place, under the later term and stamp.
+    /// keeps its one place, as a new proposal under the later term and
+    /// stamp.
     fn took(&mut self, client: NodeId, sequence: u64, term: u64) {
-        let stamp = record::now();
+        let taken = Taken {
+            client,
+            sequence,
+            term,
+            stamp: record::now(),
+            beat: self.beats,
+            lost: false,
+        };
         match self
             .taken
             .iter_mut()
-            .find(|(known, at, ..)| (*known, *at) == (client, sequence))
+            .find(|known| (known.client, known.sequence) == (client, sequence))
         {
-            Some(known) => (known.2, known.3) = (term, stamp),
-            None => self.taken.push((client, sequence, term, stamp)),
+            Some(known) => *known = taken,
+            None => self.taken.push(taken),
         }
         self.requests.taken = self.requests.taken.saturating_add(1);
+    }
+
+    /// Marks each request it took whose proposal is in no log entry
+    /// ([`Mark::Lost`], karyos#1359), once, after its duty: an entry of
+    /// that request would be past the commit, or applied and answered.
+    fn lost<C: ConsensusCore<Message = M>>(&mut self, core: &C, log: &RaftLog<TimedDisk>) {
+        if self.taken.is_empty() || !core.leads() {
+            return;
+        }
+        let committed = core.committed();
+        if log.last_index() != committed || self.service.applied() != committed {
+            return;
+        }
+        let (term, beats) = (core.term(), self.beats);
+        let Self { taken, marks, .. } = self;
+        for taken in taken.iter_mut() {
+            if taken.lost || taken.term != term || beats.saturating_sub(taken.beat) < LOST_TICKS {
+                continue;
+            }
+            taken.lost = true;
+            marks.push((
+                record::now(),
+                Mark::Lost {
+                    client: taken.client,
+                    sequence: taken.sequence,
+                    term,
+                    taken: taken.stamp,
+                },
+            ));
+        }
     }
 
     /// Refuses every request taken in a term the core no longer leads
@@ -1759,9 +1939,22 @@ impl<M> Serving<M> {
         if self.taken.is_empty() {
             return;
         }
-        let leading = core.leads().then(|| core.term());
+        self.refuse(core.leads().then(|| core.term()));
+    }
+
+    /// Refuses every request it took but those of the term `leading`, with
+    /// a mark for each: [`Mark::Stopped`] once a drive error stopped it,
+    /// else [`Mark::Orphaned`].
+    fn refuse(&mut self, leading: Option<u64>) {
         let mut at = 0;
-        while let Some(&(client, sequence, term, taken)) = self.taken.get(at) {
+        while let Some(&Taken {
+            client,
+            sequence,
+            term,
+            stamp: taken,
+            ..
+        }) = self.taken.get(at)
+        {
             if leading == Some(term) {
                 at = at.saturating_add(1);
                 continue;
@@ -1770,15 +1963,22 @@ impl<M> Serving<M> {
             if !self.pending.remove((client, sequence)) {
                 continue;
             }
-            self.marks.push((
-                record::now(),
+            let mark = if self.stopped {
+                Mark::Stopped {
+                    client,
+                    sequence,
+                    term,
+                    taken,
+                }
+            } else {
                 Mark::Orphaned {
                     client,
                     sequence,
                     term,
                     taken,
-                },
-            ));
+                }
+            };
+            self.marks.push((record::now(), mark));
             self.requests.turned = self.requests.turned.saturating_add(1);
             self.replies.push((
                 client,
@@ -1870,7 +2070,7 @@ impl<M> Serving<M> {
                     let request = (applied.client, applied.sequence);
                     if let Some(at) = taken
                         .iter()
-                        .position(|(client, sequence, ..)| (*client, *sequence) == request)
+                        .position(|taken| (taken.client, taken.sequence) == request)
                     {
                         let _ = taken.swap_remove(at);
                     }
@@ -1952,6 +2152,11 @@ impl<M> Serving<M> {
             };
             self.observe(observation);
             self.stopped = true;
+            // What it took is refused and marked, not dropped: nothing
+            // would answer it, its client would wait its whole retry
+            // delay, and the diagnosis would count no such request (PR
+            // #1361 review).
+            self.refuse(None);
             self.pending.clear();
             self.taken.clear();
             return;
@@ -2068,15 +2273,15 @@ fn arrived<'d, C: Wire>(
 /// nothing. The message itself is freed here too, as the outbox hands it
 /// over, unless the core takes its messages back ([`Wire::RECLAIMS_SENT`]):
 /// then it is returned, for the node to give back through its Ready
-/// buffer. With it, the datagrams handed to the socket and how many of
-/// them it refused (karyos#1359).
+/// buffer. With it, the datagrams handed to the socket, how many of
+/// them it refused and the largest's bytes (karyos#1359).
 fn send<C: Wire>(
     socket: &UdpSocket,
     (id, number): (NodeId, u32),
     message: C::Message,
     address: SocketAddr,
     buffers: &mut Buffers,
-) -> (Option<C::Message>, (u64, u64)) {
+) -> (Option<C::Message>, Handed) {
     probe::encoding(|| {
         let handed = transmit::<C>(socket, (id, number), &message, address, buffers);
         // Given back for the node to return through its Ready buffer, or
@@ -2102,28 +2307,34 @@ impl Buffers {
     }
 }
 
+/// What a send handed to the socket: datagrams, how many of them the
+/// socket refused, and the largest's bytes.
+type Handed = (u64, u64, u64);
+
 /// `message`'s datagrams, sent to `address`, encoded in `buffers`: how
-/// many were handed to the socket, and how many of them it refused (a
-/// datagram larger than the host sends, a full buffer). A refused datagram
-/// is lost like any other, and counted so a run can say so (karyos#1359).
+/// many were handed to the socket, how many of them it refused (a
+/// datagram larger than the host sends, a full buffer) and the largest's
+/// bytes. A refused datagram is lost like any other, and counted so a run
+/// can say so (karyos#1359).
 fn transmit<C: Wire>(
     socket: &UdpSocket,
     (id, number): (NodeId, u32),
     message: &C::Message,
     address: SocketAddr,
     buffers: &mut Buffers,
-) -> (u64, u64) {
+) -> Handed {
     let Buffers { body, datagram } = buffers;
     if !C::encode_into(message, body) {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let Ok(count) = u16::try_from(body.len().div_ceil(FRAGMENT).max(1)) else {
-        return (0, 0);
+        return (0, 0, 0);
     };
     if count > MAX_FRAGMENTS {
-        return (0, 0);
+        return (0, 0, 0);
     }
     let mut failed = 0u64;
+    let mut largest = 0u64;
     for position in 0..count {
         let start = usize::from(position).saturating_mul(FRAGMENT);
         let chunk = body
@@ -2136,12 +2347,13 @@ fn transmit<C: Wire>(
         datagram.extend_from_slice(&position.to_le_bytes());
         datagram.extend_from_slice(&count.to_le_bytes());
         datagram.extend_from_slice(chunk);
+        largest = largest.max(u64::try_from(datagram.len()).unwrap_or(u64::MAX));
         // A lost datagram is the network's to lose.
         if socket.send_to(datagram, address).is_err() {
             failed = failed.saturating_add(1);
         }
     }
-    (u64::from(count), failed)
+    (u64::from(count), failed, largest)
 }
 
 /// The server a core datagram's header names as its sender.
@@ -2237,32 +2449,8 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     // The service prefilled to the case's bounds, the same policy for every
     // variant (C5 v3), and room for its largest answer.
     let bounds = workloads::service_bounds(&config.case).ok_or(ProcessError::Bounds)?;
-    let mut serving: Serving<C::Message> = Serving {
-        id: config.id,
-        service: TestService::prefilled(&bounds),
-        response: Vec::with_capacity(bounds.response_bytes()),
-        pending: Pending::prefilled(pending_room(&bounds)),
-        commit: core.committed(),
-        led: None,
-        configuration: None,
-        configuration_stamp: None,
-        positions: None,
-        items: Vec::new(),
-        replies: Vec::with_capacity(reply_room(&bounds)),
-        reply_bytes: ReplyBytes::prefilled(&bounds),
-        framed: Vec::with_capacity(bounds.response_bytes().saturating_add(FRAME_HEADER)),
-        ready: ReadyBuf::default(),
-        command: Vec::with_capacity(command_room(&bounds)),
-        now: 0,
-        stopped: false,
-        limits: config.case.limits,
-        budget: ReadBudget::new(),
-        traces: config.case.limits.is_some(),
-        leading: None,
-        taken: Vec::with_capacity(pending_room(&bounds)),
-        marks: Vec::with_capacity(MARKS_ROOM),
-        requests: Requests::default(),
-    };
+    let mut serving: Serving<C::Message> =
+        Serving::new(config.id, &bounds, config.case.limits, core.committed());
     serving.record_state(&core, &log);
     // A window per WINDOW_TICKS of the case's steps and quiet period, and
     // as many again for a run the test stops late.
@@ -2396,6 +2584,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         }
         if ticked != Some(now) && !serving.stopped {
             ticked = Some(now);
+            serving.beats = serving.beats.saturating_add(1);
             core.tick(now, &mut LogView::metered(&mut log, budget.as_ref()));
             // The log's seal duty on the harness clock, as the simulator's
             // servers run it (karyos#1050): a failed seal poisons the log,
@@ -2404,6 +2593,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         }
         serving.duty(&mut core, &mut log, &mut outbox, &mut meter);
         serving.orphans(&core);
+        serving.lost(&core, &log);
         for (to, message) in outbox.drain(..) {
             let address = config
                 .peers
@@ -2475,22 +2665,17 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     );
     let stamp = record::now();
     let mut marks = serving.marks;
-    marks.extend(
-        serving
-            .taken
-            .iter()
-            .map(|&(client, sequence, term, taken)| {
-                (
-                    stamp,
-                    Mark::Unanswered {
-                        client,
-                        sequence,
-                        term,
-                        taken,
-                    },
-                )
-            }),
-    );
+    marks.extend(serving.taken.iter().map(|taken| {
+        (
+            stamp,
+            Mark::Unanswered {
+                client: taken.client,
+                sequence: taken.sequence,
+                term: taken.term,
+                taken: taken.stamp,
+            },
+        )
+    }));
     Ok(Served {
         items: serving.items,
         state,
@@ -2523,6 +2708,8 @@ pub fn drop_decoder<C: Wire>(decoder: C::Decoder) {
 
 #[cfg(test)]
 mod tests {
+    use karyos_sim::harness::core::{Persisted, Ready};
+
     use super::*;
 
     /// The first pass of a server loop records no gap: only the time
@@ -2563,6 +2750,18 @@ mod tests {
                 sequence: 1,
                 term: 4,
                 taken: 41,
+            },
+            Mark::Stopped {
+                client: 9,
+                sequence: 5,
+                term: 4,
+                taken: 39,
+            },
+            Mark::Lost {
+                client: 6,
+                sequence: 3,
+                term: 4,
+                taken: 38,
             },
             Mark::Deposed { term: 3 },
             Mark::Held { ticks: 100 },
@@ -2609,12 +2808,18 @@ mod tests {
             sent_to: 4,
             acknowledged: 5,
             silence: (6, 7),
+            largest: 8,
         };
         let line = peer.line(2);
         assert_eq!(Peer::parse(&line), Some((2, peer)), "{line}");
         assert_eq!(Peer::parse("peer 2 3 1 2"), None);
+        assert_eq!(Peer::parse(&format!("{line} 1")), None);
         let steps = [
             Step::Sent {
+                server: 1,
+                sequence: 9,
+            },
+            Step::Retried {
                 server: 1,
                 sequence: 9,
             },
@@ -2712,7 +2917,7 @@ mod tests {
         meter.pass(0, &mut requests, || (false, 0, 0, 0));
         meter.sending(0, append);
         meter.sending(2, heartbeat);
-        meter.handed(0, (2, 1));
+        meter.handed(0, (2, 1, 1_400));
         meter.datagram(Some(2));
         meter.datagram(None);
         meter.stepped(2, Kind::Accepted { index: 7 }, || at(1), || 1);
@@ -2769,6 +2974,7 @@ mod tests {
                     sent_to: 9,
                     acknowledged: 0,
                     silence: (40_000_000, 50),
+                    largest: 1_400,
                 },
                 Peer {
                     id: 2,
@@ -2778,9 +2984,226 @@ mod tests {
                     sent_to: 0,
                     acknowledged: 7,
                     silence: (30_000_000, 530),
+                    largest: 0,
                 },
             ]
         );
+    }
+
+    /// A core that leads term 3 and takes every proposal without ever
+    /// writing one. `RESTLESS` is never done: every `ready` hands over an
+    /// empty Ready, so a drive ends at its work budget. Otherwise it has
+    /// nothing ready, as a core that dropped what it accepted.
+    #[derive(Debug)]
+    struct Forgetful<const RESTLESS: bool>;
+
+    /// The core that is never done.
+    type Restless = Forgetful<true>;
+
+    impl<const RESTLESS: bool> ConsensusCore for Forgetful<RESTLESS> {
+        type Message = ();
+
+        fn recover(_id: NodeId, _peers: &[NodeId], _log: &mut LogView<'_>) -> Self {
+            Self
+        }
+
+        fn propose(&mut self, _command: Vec<u8>, _log: &mut LogView<'_>) -> Result<(), Refused> {
+            Ok(())
+        }
+
+        fn step(&mut self, _from: NodeId, _message: (), _log: &mut LogView<'_>) {}
+
+        fn tick(&mut self, _now: u64, _log: &mut LogView<'_>) {}
+
+        fn ready(&mut self, _log: &mut LogView<'_>) -> Option<Ready<()>> {
+            RESTLESS.then(Ready::default)
+        }
+
+        fn advance(&mut self, _persisted: Persisted, _log: &mut LogView<'_>) {}
+
+        fn term(&self) -> u64 {
+            3
+        }
+
+        fn leads(&self) -> bool {
+            true
+        }
+
+        fn received(&self) -> Option<u64> {
+            None
+        }
+
+        fn committed(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    impl<const RESTLESS: bool> Wire for Forgetful<RESTLESS> {
+        fn encode_into(_message: &(), _out: &mut Vec<u8>) -> bool {
+            false
+        }
+
+        fn decode(_bytes: &[u8]) -> Option<()> {
+            None
+        }
+
+        type Decoder = ();
+
+        fn decoder() {}
+
+        fn decode_lent<'a>(_decoder: &'a mut (), _bytes: &[u8]) -> Option<&'a mut ()> {
+            None
+        }
+
+        fn appended(_message: &()) -> Option<(u64, Vec<(u64, u64)>)> {
+            None
+        }
+
+        fn acknowledged(_message: &()) -> Option<(u64, u64)> {
+            None
+        }
+    }
+
+    /// A server over an empty log in a directory of its own, and a
+    /// request of client 7.
+    fn served(what: &str) -> (PathBuf, RaftLog<TimedDisk>, Serving<()>, Command) {
+        let dir = std::env::temp_dir().join(format!(
+            "karyos-raft-eval-{what}-{}-{}",
+            std::process::id(),
+            record::now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let geometry = workloads::geometry().unwrap();
+        let log = RaftLog::create(TimedDisk::default(), &dir, geometry, 1).unwrap();
+        let bounds = ServiceBounds {
+            clients: vec![7],
+            values: 8,
+            payload: 32,
+            answers: 4,
+        };
+        let command = Command {
+            client: 7,
+            sequence: 1,
+            op: karyos_sim::harness::node::Op::Append(vec![1, 2, 3]),
+        };
+        (dir, log, Serving::new(0, &bounds, None, None), command)
+    }
+
+    /// karyos#1359: a request whose proposal the core accepted and wrote
+    /// nowhere is marked lost once the server has given it
+    /// [`LOST_TICKS`] of its ticks, once, and stays pending; a retry of it
+    /// is a new proposal, marked again when it is lost again. Nothing is
+    /// marked for a server that does not lead the term it took it in.
+    #[test]
+    fn a_proposal_accepted_and_in_no_log_entry_is_marked_lost() {
+        let (dir, mut log, mut serving, command) = served("lost");
+        let mut core: Forgetful<false> = Forgetful;
+        let mut meter = Meter::new(&[0, 1, 2], 0, 4);
+        let mut outbox = Vec::new();
+        let lost = |serving: &Serving<()>| {
+            serving
+                .marks
+                .iter()
+                .filter(|(_, mark)| matches!(mark, Mark::Lost { .. }))
+                .count()
+        };
+        serving.request(&mut core, &mut log, &command);
+        for beat in 1..=LOST_TICKS + 5 {
+            serving.beats = beat;
+            serving.duty(&mut core, &mut log, &mut outbox, &mut meter);
+            serving.orphans(&core);
+            serving.lost(&core, &log);
+            assert_eq!(lost(&serving), usize::from(beat >= LOST_TICKS), "{beat}");
+        }
+        assert!(
+            matches!(
+                serving.marks.as_slice(),
+                [(
+                    _,
+                    Mark::Lost {
+                        client: 7,
+                        sequence: 1,
+                        term: 3,
+                        ..
+                    }
+                )]
+            ),
+            "{:?}",
+            serving.marks
+        );
+        assert!(serving.replies.is_empty() && serving.taken.len() == 1);
+        // The client's retry: a new proposal, lost as the first.
+        serving.request(&mut core, &mut log, &command);
+        serving.lost(&core, &log);
+        assert_eq!(lost(&serving), 1);
+        serving.beats += LOST_TICKS;
+        serving.lost(&core, &log);
+        assert_eq!(lost(&serving), 2);
+        // Taken in another term than the one it leads: not this mark's.
+        serving.taken[0].term = 2;
+        serving.taken[0].lost = false;
+        serving.lost(&core, &log);
+        assert_eq!(lost(&serving), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// PR #1361 review: a server that a drive error stops with a request
+    /// taken refuses it and marks it, so its client is not left waiting
+    /// its retry delay and the diagnosis counts the request; from then on
+    /// it refuses at once and marks nothing.
+    #[test]
+    fn a_server_stopped_by_a_drive_error_refuses_the_requests_it_took() {
+        let (dir, mut log, mut serving, command) = served("stop");
+        let mut core: Restless = Forgetful;
+        serving.request(&mut core, &mut log, &command);
+        assert_eq!(serving.taken.len(), 1);
+        assert!(serving.replies.is_empty() && serving.marks.is_empty());
+
+        let mut meter = Meter::new(&[0, 1, 2], 0, 4);
+        let mut outbox = Vec::new();
+        serving.duty(&mut core, &mut log, &mut outbox, &mut meter);
+        assert!(serving.stopped && serving.taken.is_empty());
+        assert!(
+            serving.items.iter().any(|(_, item)| matches!(
+                item,
+                Item::Observation(Observation::Contract {
+                    breach: Breach::WorkBudget,
+                    ..
+                })
+            )),
+            "{:?}",
+            serving.items
+        );
+        assert!(
+            matches!(
+                serving.replies.as_slice(),
+                [(7, Harness::Refused { sequence: 1, .. })]
+            ),
+            "{:?}",
+            serving.replies
+        );
+        assert!(
+            matches!(
+                serving.marks.as_slice(),
+                [(
+                    _,
+                    Mark::Stopped {
+                        client: 7,
+                        sequence: 1,
+                        term: 3,
+                        ..
+                    }
+                )]
+            ),
+            "{:?}",
+            serving.marks
+        );
+        // A deposed server's refusal has nothing left to refuse.
+        serving.orphans(&core);
+        serving.request(&mut core, &mut log, &command);
+        assert_eq!(serving.replies.len(), 2);
+        assert_eq!(serving.marks.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A datagram's sender is read from a core datagram's header only.

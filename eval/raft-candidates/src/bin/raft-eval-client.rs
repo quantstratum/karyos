@@ -21,7 +21,7 @@
 //!
 //! It prints every stamped line, then, for a failed run's diagnosis
 //! (karyos#1359), a `leg` line for each run of the same step of a session
-//! (`process::Leg`: a request sent, a refusal, a busy or a redirect, with
+//! (`process::Leg`: a request sent or retried, a refusal, a busy or a redirect, with
 //! its first and last stamp and its count), then `client <id> <done>` for
 //! each session, `done` 1 when its script completed, and exits 0; a
 //! malformed argument prints the usage and exits 2.
@@ -59,9 +59,22 @@ type Servers = Vec<(NodeId, SocketAddr)>;
 /// completed, its stamped lines, and what its sessions did on the wire.
 type Report = (Vec<(NodeId, bool)>, Vec<(u64, Item)>, Vec<Leg>);
 
+/// Each session's latest request, by its sequence, and whether a server
+/// has said anything to the session since it was last sent.
+type Open = BTreeMap<NodeId, (u64, bool)>;
+
 /// Notes what `server` sent session `session` on its trail, when it is a
 /// refusal, a busy or a redirect: an answer is in the history already.
-fn got(trail: &mut Vec<Leg>, session: NodeId, server: NodeId, message: &Wire<()>) {
+/// Whatever it is, the session has heard a server since its last send.
+fn got(
+    (trail, open): (&mut Vec<Leg>, &mut Open),
+    session: NodeId,
+    server: NodeId,
+    message: &Wire<()>,
+) {
+    if let Some((_, heard)) = open.get_mut(&session) {
+        *heard = true;
+    }
     let step = match message {
         Wire::Refused { .. } => Step::Refused { server },
         Wire::Busy { .. } => Step::Busy { server },
@@ -71,12 +84,22 @@ fn got(trail: &mut Vec<Leg>, session: NodeId, server: NodeId, message: &Wire<()>
     Leg::push(trail, session, step, record::now());
 }
 
-/// Notes a request session `session` sends to `server` on its trail.
-fn sent(trail: &mut Vec<Leg>, session: NodeId, server: NodeId, message: &Wire<()>) {
+/// Notes a request session `session` sends to `server` on its trail: a
+/// retry ([`Step::Retried`]) when it is the request the session sent last
+/// and no server has said anything to the session since. A session sends
+/// a request again at once when it is refused, told busy or redirected, so
+/// a send after a silence is its retry after the whole delay.
+fn sent(
+    (trail, open): (&mut Vec<Leg>, &mut Open),
+    session: NodeId,
+    server: NodeId,
+    message: &Wire<()>,
+) {
     if let Wire::Request(_, command) = message {
-        let step = Step::Sent {
-            server,
-            sequence: command.sequence,
+        let sequence = command.sequence;
+        let step = match open.insert(session, (sequence, false)) {
+            Some((last, false)) if last == sequence => Step::Retried { server, sequence },
+            _ => Step::Sent { server, sequence },
         };
         Leg::push(trail, session, step, record::now());
     }
@@ -155,6 +178,7 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
     let mut pending: Vec<(NodeId, Vec<u8>)> = Vec::new();
     let mut items = Vec::new();
     let mut trail = Vec::new();
+    let mut open = Open::new();
     let mut scratch = vec![0u8; 1 << 16];
     let mut out: Outbox<Wire<()>> = Vec::new();
     let mut ticked: Option<u64> = None;
@@ -172,11 +196,11 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
             for (id, message) in connection.poll::<()>(&mut scratch) {
                 quiet = false;
                 if let Some(session) = sessions.get_mut(&id) {
-                    got(&mut trail, id, *server, &message);
+                    got((&mut trail, &mut open), id, *server, &message);
                     session.deliver(*server, message, now, &mut out);
                     stamp(&recorder, &mut items);
                     for (to, message) in out.drain(..) {
-                        sent(&mut trail, id, to, &message);
+                        sent((&mut trail, &mut open), id, to, &message);
                         if let Some(framed) = frame(id, &message) {
                             pending.push((to, framed));
                         }
@@ -193,7 +217,7 @@ fn run(case: &Case, client: usize, servers: &[(NodeId, SocketAddr)]) -> Option<R
                 session.tick(now, &mut out);
                 stamp(&recorder, &mut items);
                 for (to, message) in out.drain(..) {
-                    sent(&mut trail, *id, to, &message);
+                    sent((&mut trail, &mut open), *id, to, &message);
                     if let Some(framed) = frame(*id, &message) {
                         pending.push((to, framed));
                     }

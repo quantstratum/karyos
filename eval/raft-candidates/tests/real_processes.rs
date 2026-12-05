@@ -466,10 +466,6 @@ mod w1 {
         /// What each process left besides its records, by process: the
         /// servers first.
         pub extras: Vec<Extra>,
-        /// Each process's longest wait between an invocation and its
-        /// return, in nanoseconds of its own clock ([`longest_wait`]); 0
-        /// for a server.
-        pub waits: Vec<u64>,
     }
 
     /// What a process left to diagnose a run besides its records
@@ -746,7 +742,6 @@ mod w1 {
         let mut traces = Vec::new();
         let mut stalls = Vec::new();
         let mut extras = Vec::new();
-        let mut waits = Vec::new();
         for (process, text) in texts.iter().enumerate() {
             let mut items: Vec<(u64, Item)> = Vec::new();
             let mut extra = Extra::default();
@@ -782,7 +777,6 @@ mod w1 {
                     }
                 }
             }
-            waits.push(longest_wait(&items));
             extras.push(extra);
             processes.push(items);
         }
@@ -829,7 +823,6 @@ mod w1 {
             stuck,
             diagnosis,
             extras,
-            waits,
             states,
             waiting,
         })
@@ -903,13 +896,21 @@ mod w1 {
                 servers().flat_map(|extra| &extra.windows).map(of).sum()
             };
             let refused = windows(|window| window.failed);
+            let largest = servers()
+                .flat_map(|extra| &extra.peers)
+                .map(|peer| peer.largest)
+                .max()
+                .unwrap_or(0);
             let malformed: usize = extras.iter().map(|extra| extra.malformed).sum();
             let _ = writeln!(
                 out,
-                "requests taken {}, refused by a server once it stopped leading {}, never answered {}; datagrams a socket refused {refused}; diagnosis lines that did not read back {malformed}",
+                "requests taken {}, refused by a server once it stopped leading {}, refused by a server a drive error stopped {}, accepted by a core and in no log entry {}, never answered {}, sent again by a client that had heard nothing {}; datagrams a socket refused {refused}, the largest sent {largest} bytes; diagnosis lines that did not read back {malformed}",
                 windows(|window| window.taken),
                 marks(|mark| matches!(mark, Mark::Orphaned { .. })),
+                marks(|mark| matches!(mark, Mark::Stopped { .. })),
+                lost_proposals(extras, servers().count()),
                 marks(|mark| matches!(mark, Mark::Unanswered { .. })),
+                silent_retries(extras),
             );
         }
         for (process, items) in processes.iter().enumerate().take(servers) {
@@ -1030,6 +1031,98 @@ mod w1 {
     /// finished in the diagnosis: a second, several elections long.
     const SLOW: u64 = 1_000_000_000;
 
+    /// The proposals a core accepted and left in no log entry
+    /// ([`Mark::Lost`]), over the `servers` server processes (karyos#1359).
+    pub fn lost_proposals(extras: &[Extra], servers: usize) -> usize {
+        extras
+            .iter()
+            .take(servers)
+            .flat_map(|extra| &extra.marks)
+            .filter(|(_, mark)| matches!(mark, Mark::Lost { .. }))
+            .count()
+    }
+
+    /// How a smoke run was judged ([`judged`]).
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum Judged {
+        /// Every client finished, every server is up, and all end at the
+        /// same last applied index with the same state digest.
+        Complete,
+        /// A core accepted proposals and left them in no log entry, this
+        /// many: the run is judged on safety only. Every server is up and
+        /// applied something, and servers at the same last applied index
+        /// hold the same state. Whether the clients finished is not
+        /// judged: each such request waits its client's retry delay.
+        SafetyOnly(usize),
+    }
+
+    /// Judges a smoke run per server from its unfinished client sessions
+    /// (`waiting`), each server's state line (`states`: id, last applied
+    /// index, digest, up) and its lost proposals (`lost`,
+    /// [`lost_proposals`]). `tolerates_lost` is for a variant whose
+    /// adapter is known to lose proposals it accepted (OpenRaft's,
+    /// karyos#1359): for any other, one lost proposal fails the run.
+    ///
+    /// # Errors
+    ///
+    /// What the run failed on.
+    pub fn judged(
+        servers: usize,
+        waiting: usize,
+        states: &[(NodeId, Option<u64>, u64, bool)],
+        (lost, tolerates_lost): (usize, bool),
+    ) -> Result<Judged, String> {
+        if states.len() != servers {
+            return Err(format!("{} of {servers} servers reported", states.len()));
+        }
+        if !states.iter().all(|state| state.3 && state.1.is_some()) {
+            return Err(format!("a server is down or applied nothing: {states:?}"));
+        }
+        if lost > 0 {
+            if !tolerates_lost {
+                return Err(format!(
+                    "{lost} proposals the core accepted are in no log entry"
+                ));
+            }
+            let diverged = states.iter().any(|one| {
+                states
+                    .iter()
+                    .any(|other| one.1 == other.1 && one.2 != other.2)
+            });
+            return if diverged {
+                Err(format!(
+                    "servers at the same applied index disagree: {states:?}"
+                ))
+            } else {
+                Ok(Judged::SafetyOnly(lost))
+            };
+        }
+        if waiting > 0 {
+            return Err(format!("{waiting} clients unfinished"));
+        }
+        let (_, applied, digest, _) = states[0];
+        if states
+            .iter()
+            .any(|state| state.1 != applied || state.2 != digest)
+        {
+            return Err(format!("the servers disagree: {states:?}"));
+        }
+        Ok(Judged::Complete)
+    }
+
+    /// How many times a client sent a request again having heard nothing
+    /// since it last sent it ([`Step::Retried`]), over every process's
+    /// trail: what a request that waited out its retry delay leaves, on
+    /// whatever host and however slow (karyos#1359).
+    pub fn silent_retries(extras: &[Extra]) -> u64 {
+        extras
+            .iter()
+            .flat_map(|extra| &extra.trail)
+            .filter(|leg| matches!(leg.step, Step::Retried { .. }))
+            .map(|leg| leg.count)
+            .sum()
+    }
+
     /// What a client process did on the wire, from its trail (karyos#1359).
     /// `ms` gives a stamp's time.
     fn wire(out: &mut String, trail: &[Leg], ms: &dyn Fn(u64) -> f64) {
@@ -1042,6 +1135,9 @@ mod w1 {
                 Step::Sent { server, sequence } => {
                     format!("sent request {sequence} to server {server}")
                 }
+                Step::Retried { server, sequence } => format!(
+                    "sent request {sequence} to server {server} again, having heard nothing since"
+                ),
                 Step::Refused { server } => format!("refused by server {server}"),
                 Step::Busy { server } => format!("told busy by server {server}"),
                 Step::Redirected { server, to } => {
@@ -1077,9 +1173,11 @@ mod w1 {
             |wanted: fn(&Mark) -> bool| extra.marks.iter().filter(|(_, mark)| wanted(mark)).count();
         let _ = write!(
             out,
-            "  requests: took {}, refused once it stopped leading {}, unanswered at the end {}",
+            "  requests: took {}, refused once it stopped leading {}, refused when a drive error stopped it {}, accepted by its core and in no log entry {}, unanswered at the end {}",
             extra.windows.iter().map(|window| window.taken).sum::<u64>(),
             count(|mark| matches!(mark, Mark::Orphaned { .. })),
+            count(|mark| matches!(mark, Mark::Stopped { .. })),
+            count(|mark| matches!(mark, Mark::Lost { .. })),
             count(|mark| matches!(mark, Mark::Unanswered { .. })),
         );
         let deposed: Vec<String> = extra
@@ -1110,6 +1208,28 @@ mod w1 {
                     ms(*stamp),
                     ms(taken)
                 ),
+                Mark::Stopped {
+                    client,
+                    sequence,
+                    term,
+                    taken,
+                } => writeln!(
+                    out,
+                    "  refused at {:.1}, stopped by a drive error: client {client} request {sequence}, taken in term {term} at {:.1}",
+                    ms(*stamp),
+                    ms(taken)
+                ),
+                Mark::Lost {
+                    client,
+                    sequence,
+                    term,
+                    taken,
+                } => writeln!(
+                    out,
+                    "  in no log entry at {:.1}: client {client} request {sequence}, taken in term {term} at {:.1}",
+                    ms(*stamp),
+                    ms(taken)
+                ),
                 Mark::Unanswered {
                     client,
                     sequence,
@@ -1135,8 +1255,14 @@ mod w1 {
             };
             let _ = writeln!(
                 out,
-                "  server {}: datagrams sent {} ({} refused), received {}; appended up to {}, acknowledged up to {}; longest silence while followed {silence}",
-                peer.id, peer.sent, peer.failed, peer.received, peer.sent_to, peer.acknowledged
+                "  server {}: datagrams sent {} ({} refused, the largest {} bytes), received {}; appended up to {}, acknowledged up to {}; longest silence while followed {silence}",
+                peer.id,
+                peer.sent,
+                peer.failed,
+                peer.largest,
+                peer.received,
+                peer.sent_to,
+                peer.acknowledged
             );
         }
         if !extra.windows.is_empty() {
@@ -1182,31 +1308,49 @@ mod w1 {
     /// checked): `servers` processes of `core` serve W1's case of 32
     /// clients and 32-byte payloads, and every server applies the same
     /// commands in the same order. Judged per server, never across
-    /// processes by stamps: every client finishes, every server is up,
-    /// and all end at the same last applied index with the same state
-    /// digest (the test service's digest covers every value in the order
-    /// applied); the probe measured entries past its warm-up. Its
-    /// run-record line is written as every run's.
+    /// processes by stamps ([`judged`]): every client finishes, every
+    /// server is up, and all end at the same last applied index with the
+    /// same state digest (the test service's digest covers every value in
+    /// the order applied); the probe measured entries past its warm-up.
+    /// Its run-record line is written as every run's.
+    ///
+    /// The OpenRaft variant's adapter can accept a proposal and leave it
+    /// in no log entry while its server keeps leading (karyos#1359: its
+    /// `propose_command` returns `Ok` whatever becomes of the write), and
+    /// the request then waits its client's whole retry delay, 4 s of the
+    /// run's 6 s. The adapter is the comparison's candidate as evaluated
+    /// and is not changed here, so a run of that variant in which a
+    /// server marked such a proposal ([`Mark::Lost`]) is judged on safety
+    /// only, and says so on standard output; with none marked it is
+    /// judged as every other. For the other variants one such proposal
+    /// fails the run.
     pub fn processes_commit_and_apply_the_same_commands(core: &str, servers: usize) {
+        use std::io::Write as _;
+
         let index = case_of(servers, 32, 32);
         let case = cases().into_iter().nth(index).unwrap();
         let ran = run_case(core, index, &case);
-        assert_eq!(
-            ran.waiting, 0,
-            "{core} {}: clients unfinished: {:?}\n{}",
-            case.name, ran.stuck, ran.diagnosis
+        let lost = lost_proposals(&ran.extras, servers);
+        let verdict = judged(
+            servers,
+            ran.waiting,
+            &ran.states,
+            (lost, core == "openraft"),
         );
-        assert_eq!(ran.states.len(), servers, "{core} {}", case.name);
-        let (_, applied, digest, _) = ran.states[0];
-        assert!(applied.is_some(), "{core} {}: {:?}", case.name, ran.states);
-        assert!(
-            ran.states
-                .iter()
-                .all(|state| state.3 && state.1 == applied && state.2 == digest),
-            "{core} {}: the servers disagree: {:?}",
-            case.name,
-            ran.states
-        );
+        let verdict = verdict.unwrap_or_else(|why| {
+            panic!(
+                "{core} {}: {why}: {:?}\n{}",
+                case.name, ran.stuck, ran.diagnosis
+            )
+        });
+        if let Judged::SafetyOnly(lost) = verdict {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{core} {}: {lost} proposals the adapter accepted are in no log entry (karyos#1359); judged on safety only, with {} client sessions unfinished",
+                case.name,
+                ran.waiting
+            );
+        }
         // The processes record each term a core leads (Codex review of
         // #1291), so `check::one_leader_per_term` judges a real election.
         let outcome = ran.outcome.as_ref().unwrap();
@@ -1443,19 +1587,30 @@ const HOLD_TICKS: u64 = 100;
 /// take a request stops for [`HOLD_TICKS`] before it writes or sends
 /// anything of it, so the next leader's log never holds those requests.
 /// The server finds it no longer leads the term it took them in and
-/// refuses each; every client sends again at once, follows the redirect
-/// and finishes. Without the refusal the requests stay pending for ever,
-/// each client waits its whole retry delay (400 ticks, 4 s of the run's
-/// 6 s), and the run's commits stop for that long under a leader that has
-/// nothing to commit: the stall of the issue.
+/// refuses each; every client sends again at once and follows the
+/// redirect. Without the refusal the requests stay pending for ever, each
+/// client waits its whole retry delay (400 ticks, 4 s of the run's 6 s)
+/// and then sends again unprompted, and the run's commits stop for that
+/// long under a leader that has nothing to commit: the stall of the issue.
 ///
-/// Judged per process, as the smoke runs: one server held and stopped
-/// leading; every client finished, and none waited as long as its retry
-/// delay between an invocation and its return (each on its own clock);
-/// the held server refused at least one request and none was left
-/// unanswered; the servers agree.
-fn a_deposed_leader_refuses_the_requests_it_took(core: &str) {
-    use karyos_raft_eval::process::{Mark, TICK_MS, cases};
+/// Judged on what the refusal guarantees, which a slow host does not
+/// change (PR #1361 review): one server held and stopped leading; it
+/// refused at least one request it had taken; and, with `answers_or_refuses`,
+/// no client sent a request again having heard nothing since it last sent
+/// it, which is what a request that waited out its retry delay leaves on
+/// the client's trail ([`w1::silent_retries`]). When every client finished,
+/// the servers agree. That every client finishes within the case's 600
+/// steps is not asserted here: the hold spends 100 of them and a host
+/// whose disk stalls spends more, and that bound is the smoke run's
+/// (`processes_commit_and_apply_the_same_commands`), which runs under the
+/// same refusal. Nor is a wait from invocation to return bounded: it
+/// counts the time with no leader at all, when a client is refused at
+/// every tick.
+///
+/// `answers_or_refuses` is whether a server of `core` answers or refuses
+/// every request its core accepted while it keeps leading.
+fn a_deposed_leader_refuses_the_requests_it_took(core: &str, answers_or_refuses: bool) {
+    use karyos_raft_eval::process::{Mark, cases};
 
     let index = case_of(5, 32, 32);
     let case = cases().into_iter().nth(index).unwrap();
@@ -1480,59 +1635,58 @@ fn a_deposed_leader_refuses_the_requests_it_took(core: &str) {
         "{core}: the held server {server} was not deposed\n{}",
         ran.diagnosis
     );
-    assert_eq!(
-        ran.waiting, 0,
-        "{core} {}: clients unfinished: {:?}\n{}",
-        case.name, ran.stuck, ran.diagnosis
-    );
-    let retry = case.retry_after * TICK_MS * 1_000_000;
-    let longest = ran.waits.iter().copied().max().unwrap();
-    assert!(
-        longest < retry,
-        "{core}: a client waited {:.1} ms for an answer, and its retry delay is {} ms\n{}",
-        longest as f64 / 1e6,
-        case.retry_after * TICK_MS,
-        ran.diagnosis
-    );
     assert!(
         marked(|mark| matches!(mark, Mark::Orphaned { .. }))[server] > 0,
         "{core}: the held server {server} refused no request it had taken\n{}",
         ran.diagnosis
     );
-    assert_eq!(
-        marked(|mark| matches!(mark, Mark::Unanswered { .. }))
-            .iter()
-            .sum::<usize>(),
-        0,
-        "{core}: requests left unanswered\n{}",
-        ran.diagnosis
-    );
-    let (_, applied, digest, _) = ran.states[0];
-    assert!(
-        applied.is_some()
-            && ran
-                .states
-                .iter()
-                .all(|state| state.3 && state.1 == applied && state.2 == digest),
-        "{core} {}: the servers disagree: {:?}",
-        case.name,
-        ran.states
-    );
+    if answers_or_refuses {
+        let retries = w1::silent_retries(&ran.extras);
+        assert_eq!(
+            retries, 0,
+            "{core}: clients sent a request again {retries} times having heard nothing since they sent it: each waited out its retry delay ({} ticks)\n{}",
+            case.retry_after, ran.diagnosis
+        );
+    }
+    if ran.waiting == 0 {
+        let (_, applied, digest, _) = ran.states[0];
+        assert!(
+            applied.is_some()
+                && ran
+                    .states
+                    .iter()
+                    .all(|state| state.3 && state.1 == applied && state.2 == digest),
+            "{core} {}: the servers disagree: {:?}\n{}",
+            case.name,
+            ran.states,
+            ran.diagnosis
+        );
+    }
 }
 
 #[test]
 fn custom_a_deposed_leader_refuses_the_requests_it_took() {
-    a_deposed_leader_refuses_the_requests_it_took("custom");
+    a_deposed_leader_refuses_the_requests_it_took("custom", true);
 }
 
 #[test]
 fn raft_a_deposed_leader_refuses_the_requests_it_took() {
-    a_deposed_leader_refuses_the_requests_it_took("raft");
+    a_deposed_leader_refuses_the_requests_it_took("raft", true);
 }
 
+/// The OpenRaft variant does not assert that no client retried after a
+/// silence. Its adapter returns `Ok` for a write OpenRaft did not take
+/// (`propose_command` discards the outcome of `client_write_ff`,
+/// karyos#1359's second finding), so a server that keeps leading can hold
+/// a request with no log entry, and only the client's retry answers it. A
+/// held run sends every client's request to a just elected leader at once,
+/// which invites that loss: 3 of 25 runs on a Linux host (PR #1361
+/// review). The refusal cannot cover a server that still leads, and the
+/// adapter is the comparison's candidate as evaluated; the held server's
+/// own refusals are asserted as for the other variants.
 #[test]
 fn openraft_a_deposed_leader_refuses_the_requests_it_took() {
-    a_deposed_leader_refuses_the_requests_it_took("openraft");
+    a_deposed_leader_refuses_the_requests_it_took("openraft", false);
 }
 
 /// W1's primary operating point (version 1: 3 servers, 256-byte payloads,
@@ -2034,6 +2188,18 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         term: 1,
         taken: 1_850_500_000,
     };
+    let stopped = Mark::Stopped {
+        client: 7,
+        sequence: 2,
+        term: 1,
+        taken: 1_851_500_000,
+    };
+    let lost = Mark::Lost {
+        client: 8,
+        sequence: 3,
+        term: 1,
+        taken: 1_852_000_000,
+    };
     let window = Window {
         tick: 80,
         sent: 12,
@@ -2060,12 +2226,15 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         sent_to: 77,
         acknowledged: 70,
         silence: (62_000_000, 4_013_000_000),
+        largest: 1_400,
     };
     for line in [
         Mark::Held { ticks: 100 }.line(1_851_000_000),
         Mark::Deposed { term: 1 }.line(2_860_000_000),
         orphaned.line(2_861_000_000),
         unanswered.line(7_000_000_000),
+        stopped.line(2_862_000_000),
+        lost.line(2_863_000_000),
         window.line(0),
         peer.line(0),
         "mark 12 orphaned 5 1 1".to_owned(),
@@ -2074,7 +2243,7 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         assert!(server.take(&line), "{line}");
     }
     assert_eq!(server.malformed, 2);
-    assert_eq!(server.marks.len(), 4);
+    assert_eq!(server.marks.len(), 6);
     // Not theirs: a record, a state line, a stalls line.
     for line in [
         "5339954418 success 5 36 1",
@@ -2151,17 +2320,31 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         ]
     };
     let mut slow = w1::Extra::default();
-    let retried = Leg {
-        session: 6,
-        step: Step::Sent {
-            server: 0,
-            sequence: 1,
-        },
-        first: 3_000_000_000,
-        last: 7_000_000_000,
-        count: 2,
-    };
-    assert!(slow.take(&retried.line()));
+    for (step, at) in [
+        (
+            Step::Sent {
+                server: 0,
+                sequence: 1,
+            },
+            3_000_000_000,
+        ),
+        (
+            Step::Retried {
+                server: 0,
+                sequence: 1,
+            },
+            7_000_000_000,
+        ),
+    ] {
+        let leg = Leg {
+            session: 6,
+            step,
+            first: at,
+            last: at,
+            count: 1,
+        };
+        assert!(slow.take(&leg.line()));
+    }
     let processes = vec![
         vec![leading],
         vec![invoked],
@@ -2185,11 +2368,13 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
     );
     assert!(!out.contains("client process 3"), "{out}");
     for wanted in [
-        "requests taken 2, refused by a server once it stopped leading 1, never answered 1; datagrams a socket refused 1; diagnosis lines that did not read back 2",
-        "  requests: took 2, refused once it stopped leading 1, unanswered at the end 1; stopped leading [term 1 at 1860.0]; held 100 ticks at 851.0",
+        "requests taken 2, refused by a server once it stopped leading 1, refused by a server a drive error stopped 1, accepted by a core and in no log entry 1, never answered 1, sent again by a client that had heard nothing 1; datagrams a socket refused 1, the largest sent 1400 bytes; diagnosis lines that did not read back 2",
+        "  requests: took 2, refused once it stopped leading 1, refused when a drive error stopped it 1, accepted by its core and in no log entry 1, unanswered at the end 1; stopped leading [term 1 at 1860.0]; held 100 ticks at 851.0",
+        "  in no log entry at 1863.0: client 8 request 3, taken in term 1 at 852.0",
         "  refused at 1861.0: client 5 request 1, taken in term 1 at 850.0",
+        "  refused at 1862.0, stopped by a drive error: client 7 request 2, taken in term 1 at 851.5",
         "  unanswered: client 6 request 1, taken in term 1 at 850.5",
-        "  server 1: datagrams sent 310 (1 refused), received 295; appended up to 77, acknowledged up to 70; longest silence while followed 62.0 ending at 3013.0",
+        "  server 1: datagrams sent 310 (1 refused, the largest 1400 bytes), received 295; appended up to 77, acknowledged up to 70; longest silence while followed 62.0 ending at 3013.0",
         "  windows of 200 ms, by first tick",
         "    80: 12 (1) 10; 3 + 4; 0; 7 / 2; 2 / 1 / 5; L 1 4 2",
         "  2 of its diagnosis lines did not read back",
@@ -2199,9 +2384,46 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         "    4851.0 session 5 redirected by server 2 to server 1",
         "    4860.0 session 5 told busy by server 1",
         "slow client process 2: waited 4200.0 for one answer",
-        "    0.0 to 4000.0 session 6 sent request 1 to server 0, 2 times",
+        "    0.0 session 6 sent request 1 to server 0",
+        "    4000.0 session 6 sent request 1 to server 0 again, having heard nothing since",
     ] {
         assert!(out.contains(wanted), "{wanted}\n{out}");
+    }
+}
+
+/// A smoke run is judged complete only with every client finished and
+/// the servers at one state. With a proposal lost by an adapter known to
+/// lose them it is judged on safety only, whether or not its clients
+/// finished; servers that diverge, a server down and a lost proposal of
+/// any other variant fail it (karyos#1359, team lead's decision on PR
+/// #1361).
+#[test]
+fn a_smoke_run_with_a_lost_proposal_is_judged_on_safety_only() {
+    use w1::{Judged, judged};
+
+    let agreed = [(0, Some(130), 7, true), (1, Some(130), 7, true)];
+    let behind = [(0, Some(130), 7, true), (1, Some(96), 5, true)];
+    let diverged = [(0, Some(130), 7, true), (1, Some(130), 8, true)];
+    let down = [(0, Some(130), 7, true), (1, Some(130), 7, false)];
+    let idle = [(0, Some(130), 7, true), (1, None, 0, true)];
+    // No proposal lost: as before.
+    assert_eq!(judged(2, 0, &agreed, (0, true)), Ok(Judged::Complete));
+    assert_eq!(judged(2, 0, &agreed, (0, false)), Ok(Judged::Complete));
+    assert!(judged(2, 3, &agreed, (0, true)).is_err());
+    assert!(judged(2, 0, &behind, (0, true)).is_err());
+    assert!(judged(2, 0, &diverged, (0, true)).is_err());
+    assert!(judged(3, 0, &agreed, (0, true)).is_err());
+    // Proposals lost by the adapter known for it: safety only, clients
+    // finished or not, servers level or not.
+    assert_eq!(judged(2, 0, &agreed, (4, true)), Ok(Judged::SafetyOnly(4)));
+    assert_eq!(judged(2, 3, &behind, (4, true)), Ok(Judged::SafetyOnly(4)));
+    assert!(judged(2, 3, &diverged, (4, true)).is_err());
+    // Any other variant fails on one.
+    assert!(judged(2, 0, &agreed, (1, false)).is_err());
+    // A server down, or one that applied nothing, fails every way.
+    for lost in [0, 4] {
+        assert!(judged(2, 0, &down, (lost, true)).is_err());
+        assert!(judged(2, 0, &idle, (lost, true)).is_err());
     }
 }
 
