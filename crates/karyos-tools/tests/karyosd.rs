@@ -12,6 +12,7 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -404,14 +405,29 @@ fn karyosd_exits_2_on_a_startup_error() {
 #[test]
 fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
     let dir = dir("startup-deadline");
-    let output = Command::new(env!("CARGO_BIN_EXE_karyosd"))
-        .arg("--dir")
-        .arg(&dir)
-        .args(["--startup-timeout", "1ns"])
-        .output()
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_karyosd"))
+            .arg("--dir")
+            .arg(&dir)
+            .args(["--startup-timeout", "1ns"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // A bounded wait: a `karyosd` that served on would keep the test for
+    // good where it should fail it.
+    let status = daemon.wait(Duration::from_secs(60));
+    let mut stderr = String::new();
+    let _ = daemon
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
         .unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(status.code(), Some(2), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(
         stderr.starts_with("karyosd: startup deadline missed: the start was not complete after "),
