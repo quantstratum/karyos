@@ -2896,3 +2896,182 @@ fn a_live_client_that_closes_is_faulty_after_the_fetch_deadline() {
         "counted twice"
     );
 }
+
+/// A connection that sent a valid `Hello` with this process's pidfd, and
+/// was not served yet.
+fn hello_sent(dir: &Path) -> OwnedFd {
+    let socket = ipc::connect(dir, Duration::from_millis(100)).unwrap();
+    let hello = encode(&Message::Hello { version: VERSION });
+    let own = own_pidfd();
+    assert_eq!(
+        ipc::send(socket.as_fd(), &hello, Some(own.as_fd())).unwrap(),
+        Sent::Sent
+    );
+    socket
+}
+
+/// What `socket` holds after `cycles` duty cycles: a message, or `None`
+/// while the driver has sent nothing and keeps the connection open.
+fn after_cycles(driver: &mut IpcDriver, socket: &OwnedFd, cycles: usize) -> Option<Message> {
+    for _ in 0..cycles {
+        let _ = driver.do_work().unwrap();
+    }
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    match ipc::recv(socket.as_fd(), &mut buffer) {
+        Ok(Recv::Message(received)) => Some(Message::decode(&buffer[..received.len]).unwrap()),
+        Ok(Recv::WouldBlock) => None,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// The state a probe reads, serving until it is answered.
+fn probed(driver: &mut IpcDriver, dir: &Path) -> u64 {
+    let probe = encode(&Message::ProbeHello { version: VERSION });
+    match raw_hello(driver, dir, &probe, None) {
+        Some(Message::ProbeState { state, .. }) => state,
+        other => panic!("a probe was answered {other:?}"),
+    }
+}
+
+/// R-CORE-35, "Connections": the startup state is not a condition of a
+/// valid `Hello`. A driver whose host has not declared its startup, and
+/// did not ask to hold `Hello`s, admits a client while it reads starting:
+/// what a library or a C host gets (karyos#1356).
+#[test]
+fn a_hello_is_admitted_while_the_driver_is_starting_by_default() {
+    let dir = dir("starting-admits");
+    let mut driver = system_driver(&dir);
+    assert!(!driver.is_holding_hellos());
+    assert_eq!(
+        probed(&mut driver, &dir),
+        karyos_protocol::admission::probe::STARTING
+    );
+    let client = attach_serving(&mut driver, &dir).unwrap();
+    assert_eq!(driver.clients(), 1);
+    assert_eq!(driver.held_hellos(), 0);
+    assert_eq!(
+        probed(&mut driver, &dir),
+        karyos_protocol::admission::probe::STARTING,
+        "admitting a client declared the startup"
+    );
+    drop(client);
+}
+
+/// karyos#1356: a host that asked to hold `Hello`s until its startup
+/// (`karyosd`) leaves a client's `Hello` unanswered while it starts, and
+/// answers probes meanwhile; once it declares its startup the same
+/// connection is admitted, with no second `Hello`. A startup declared late
+/// releases the `Hello`s as one declared in time does.
+#[test]
+fn a_held_hello_is_admitted_once_the_host_declares_its_startup() {
+    for late in [false, true] {
+        let dir = dir(if late { "hold-late" } else { "hold" });
+        let mut driver = EmbeddedDriver::with_ipc(
+            DriverConfig {
+                // One nanosecond: the startup is declared late.
+                startup_timeout: if late { 1 } else { 30_000_000_000 },
+                ..DriverConfig::default()
+            },
+            ipc_config(&dir, 5_000_000_000),
+            Box::new(SystemClock::new()),
+        )
+        .unwrap();
+        driver.hold_hellos_until_startup_complete();
+        assert!(driver.is_holding_hellos());
+        std::thread::scope(|scope| {
+            let attaching = scope.spawn(|| attach(&dir, Duration::from_secs(60), 16));
+            // Nothing below may panic before the attach has ended: the
+            // scope would wait for it. What is seen is asserted after.
+            let start = Instant::now();
+            while driver.held_hellos() == 0 && start.elapsed() < Duration::from_secs(30) {
+                let _ = driver.do_work();
+                std::thread::yield_now();
+            }
+            let held = driver.held_hellos();
+            // Held, not admitted, for as many cycles as the host takes.
+            for _ in 0..200 {
+                let _ = driver.do_work();
+            }
+            let while_held = (
+                driver.held_hellos(),
+                driver.clients(),
+                attaching.is_finished(),
+            );
+            let declared = driver.startup_complete();
+            let holding = driver.is_holding_hellos();
+            let start = Instant::now();
+            while !attaching.is_finished() && start.elapsed() < Duration::from_secs(30) {
+                let _ = driver.do_work();
+                std::thread::yield_now();
+            }
+            let client = attaching.join().unwrap();
+            assert_eq!(held, 1, "the Hello was not held");
+            assert_eq!(while_held, (1, 0, false), "held, clients, answered");
+            assert_eq!(declared, !late);
+            assert!(!holding);
+            assert!(client.is_ok(), "{:?}", client.err());
+            assert_eq!(driver.clients(), 1);
+            assert_eq!(driver.held_hellos(), 0);
+            drop(client);
+        });
+        // Asked for after the startup was declared: no effect.
+        driver.hold_hellos_until_startup_complete();
+        assert!(!driver.is_holding_hellos());
+    }
+}
+
+/// karyos#1356: at most `max_pending_hellos` `Hello`s are held, and one
+/// more is refused with `LIMIT`; a probe is answered while that many are
+/// held; a held connection that closes, or sends anything after its
+/// `Hello`, frees its place; and the ones still held are admitted in
+/// their order once the host declares its startup.
+#[test]
+fn held_hellos_are_bounded_and_leave_probes_answered() {
+    let dir = dir("hold-bound");
+    let mut driver = system_driver(&dir);
+    driver.hold_hellos_until_startup_complete();
+    // `ipc_config` holds two.
+    let first = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
+    let second = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    assert_eq!(after_cycles(&mut driver, &first, 20), None);
+    assert_eq!(after_cycles(&mut driver, &second, 0), None);
+    assert_eq!(driver.clients(), 0);
+
+    // A third is refused, and a probe is answered, while two are held.
+    let hello = encode(&Message::Hello { version: VERSION });
+    let own = own_pidfd();
+    assert_eq!(
+        raw_hello(&mut driver, &dir, &hello, Some(&own)),
+        Some(Message::Refused {
+            fetch: 0,
+            code: refusal::LIMIT
+        })
+    );
+    assert_eq!(
+        probed(&mut driver, &dir),
+        karyos_protocol::admission::probe::STARTING
+    );
+    assert_eq!(driver.held_hellos(), 2);
+
+    // The first closes: its place is free, and a third is held in it.
+    drop(first);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
+    let third = hello_sent(&dir);
+    serve_until(&mut driver, |driver| driver.held_hellos() == 2);
+    // The second sends a datagram before it was answered: dropped.
+    assert_eq!(
+        ipc::send(second.as_fd(), &encode(&Message::Leave), None).unwrap(),
+        Sent::Sent
+    );
+    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
+    serve_until_closed(&mut driver, second.as_fd());
+
+    // The startup is declared: the Hello still held is admitted.
+    assert!(driver.startup_complete());
+    serve_until(&mut driver, |driver| driver.clients() == 1);
+    assert_eq!(driver.held_hellos(), 0);
+    let (admitted, _) = next_message(&mut driver, third.as_fd());
+    assert!(matches!(admitted, Message::Admitted { .. }), "{admitted:?}");
+}

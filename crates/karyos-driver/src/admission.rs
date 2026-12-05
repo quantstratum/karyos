@@ -60,6 +60,13 @@
 //! against `max_clients` nor against `max_tools`. One step answers at most
 //! [`MAX_PROBES_PER_STEP`] probes; the next ones in that step are refused
 //! with `LIMIT`.
+//!
+//! A host may ask that clients wait for its startup
+//! ([`EmbeddedDriver::hold_hellos_until_startup_complete`]; karyos#1356).
+//! Until it declares its startup, a client's `Hello` is read and held with
+//! its connection, unanswered, at most `max_pending_hellos` of them (one
+//! more is refused with `LIMIT`); tools and probes are answered as ever.
+//! Once declared, each held `Hello` is handled as if it had just arrived.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, OwnedFd};
@@ -109,7 +116,9 @@ pub struct IpcConfig {
     /// The private directory of the socket (mode `0700`, created if
     /// absent).
     pub dir: PathBuf,
-    /// Connections accepted but not yet past `Hello`.
+    /// Connections accepted but not yet past `Hello`. Also the most
+    /// `Hello`s held while the host asked that clients wait for its
+    /// startup ([`EmbeddedDriver::hold_hellos_until_startup_complete`]).
     pub max_pending_hellos: usize,
     /// How long a connection has to send `Hello`, in the driver clock's
     /// unit.
@@ -163,6 +172,16 @@ pub struct IpcConfig {
 struct Pending {
     socket: OwnedFd,
     since: u64,
+}
+
+/// A client's `Hello` kept unanswered until the host declares its startup
+/// ([`EmbeddedDriver::hold_hellos_until_startup_complete`]): its
+/// connection, its bytes and the descriptor that came with it.
+#[derive(Debug)]
+struct Held {
+    socket: OwnedFd,
+    bytes: Vec<u8>,
+    fd: Option<OwnedFd>,
 }
 
 /// A message waiting for its client's socket, with its descriptor and,
@@ -259,6 +278,8 @@ pub(crate) struct Admission<T: StreamTerms> {
     config: IpcConfig,
     listener: OwnedFd,
     pending: Vec<Pending>,
+    /// The `Hello`s waiting for the host's startup, oldest first.
+    held: VecDeque<Held>,
     remotes: Vec<Remote<T>>,
     retiring: Vec<Retiring<T>>,
     tools: Vec<Tool>,
@@ -385,6 +406,14 @@ fn encode(message: &Message) -> Option<Vec<u8>> {
     out.get(..length).map(<[u8]>::to_vec)
 }
 
+/// Whether a connection's first datagram is a client's `Hello`, of any
+/// version: not a tool's and not a probe's, which are never held.
+fn is_client_hello(bytes: &[u8]) -> bool {
+    tool_hello_version(bytes).is_none()
+        && probe_hello_version(bytes).is_none()
+        && hello_version(bytes).is_some()
+}
+
 /// Refuses a hello, recording why in the error log (keyed by the refusal
 /// code, so a flood of refused hellos updates one record).
 fn reject<T: StreamTerms>(driver: &mut EmbeddedDriver<T>, socket: &OwnedFd, code: u64, why: &str) {
@@ -501,6 +530,7 @@ impl<T: StreamTerms> Admission<T> {
             config,
             listener,
             pending: Vec::new(),
+            held: VecDeque::new(),
             remotes: Vec::new(),
             retiring: Vec::new(),
             tools: Vec::new(),
@@ -607,6 +637,30 @@ impl<T: StreamTerms> Admission<T> {
             self.pending.push(Pending { socket, since });
             work.add(1);
         }
+        // The `Hello`s held for the host's startup, before the connections
+        // that came after them. Once the host declared it, each is handled
+        // as if it had just arrived. Until then a held connection that
+        // closed, or sent anything after its `Hello`, is dropped.
+        if !driver.holding_hellos {
+            while let Some(held) = self.held.pop_front() {
+                let now = *now.get_or_insert_with(|| driver.clock.now());
+                self.hello(driver, held.socket, &held.bytes, held.fd, now);
+                work.add(1);
+            }
+        }
+        let mut index = 0;
+        while let Some(held) = self.held.get(index) {
+            let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+            if matches!(
+                ipc::recv(held.socket.as_fd(), &mut buffer),
+                Ok(Recv::WouldBlock)
+            ) {
+                index += 1;
+            } else {
+                drop(self.held.remove(index));
+                work.add(1);
+            }
+        }
         // One datagram per pending connection.
         let mut index = 0;
         while let Some(pending) = self.pending.get(index) {
@@ -624,8 +678,20 @@ impl<T: StreamTerms> Admission<T> {
                 Ok(Recv::Message(received)) => {
                     let pending = self.pending.swap_remove(index);
                     let bytes = buffer.get(..received.len).unwrap_or(&[]);
-                    let now = *now.get_or_insert_with(|| driver.clock.now());
-                    self.hello(driver, pending.socket, bytes, received.fd, now);
+                    if driver.holding_hellos && is_client_hello(bytes) {
+                        if self.held.len() < self.config.max_pending_hellos {
+                            self.held.push_back(Held {
+                                socket: pending.socket,
+                                bytes: bytes.to_vec(),
+                                fd: received.fd,
+                            });
+                        } else {
+                            reject(driver, &pending.socket, refusal::LIMIT, "held hello limit");
+                        }
+                    } else {
+                        let now = *now.get_or_insert_with(|| driver.clock.now());
+                        self.hello(driver, pending.socket, bytes, received.fd, now);
+                    }
                     work.add(1);
                 }
                 Ok(Recv::PeerClosed) | Err(_) => {
@@ -1782,6 +1848,16 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         let work = admission.serve(self);
         self.admission = Some(admission);
         work
+    }
+
+    /// The `Hello`s held for the host's startup
+    /// ([`EmbeddedDriver::hold_hellos_until_startup_complete`]); 0 without
+    /// IPC.
+    #[must_use]
+    pub fn held_hellos(&self) -> usize {
+        self.admission
+            .as_ref()
+            .map_or(0, |admission| admission.held.len())
     }
 
     /// Tool connections admitted and not yet closed; 0 without IPC.

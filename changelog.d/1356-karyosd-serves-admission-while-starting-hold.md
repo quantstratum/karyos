@@ -1,0 +1,3 @@
+### Added
+
+- `EmbeddedDriver::hold_hellos_until_startup_complete`, with `is_holding_hellos` and `held_hellos`: a host that must not take a client before its own services exist asks its driver to leave each client's `Hello` unanswered until it calls `startup_complete`, in time or late. Probes and tools are answered meanwhile; at most `max_pending_hellos` `Hello`s are held and one more is refused with `LIMIT`; a held connection that closes frees its place; once the startup is declared each held `Hello` is handled as if it had just arrived. `karyosd` asks for it. A host that does not ask sees no change: a driver that is starting admits a client, as before, and the C ABI is unchanged (karyos#1356).
