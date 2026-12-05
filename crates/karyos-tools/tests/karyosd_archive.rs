@@ -1542,6 +1542,51 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
     }
 }
 
+/// What `karyosd` logs, once, when its Archive's start chained catalog
+/// records that its integrity journal did not hold (karyos#1365).
+const CHAINED: &str = "archive start chained catalog records";
+
+/// A catalog in the directory `archive`, which exists, with a recording
+/// of each of `streams`, the first `stopped` of them stopped empty, and
+/// no integrity journal: what a run that died between each catalog record
+/// and its chain record leaves (karyos#1365).
+fn unchained_catalog(archive: &Path, streams: &[i32], stopped: u64) {
+    use karyos_archive::catalog::{
+        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SyncPolicy};
+
+    let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+    for stream_id in streams.iter().copied() {
+        catalog
+            .start(NewRecording {
+                stream_id,
+                session_id: SESSION,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
+                policy: SyncPolicy::PerSegment,
+                format: StreamFormat {
+                    lane: karyos_sys::frame::Lane::ZERO,
+                    initial_term_id: 0,
+                    mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                    source: SourceIncarnation {
+                        driver: [1, 2],
+                        registration: 3,
+                        incarnation: 1,
+                    },
+                },
+                required: false,
+            })
+            .unwrap();
+    }
+    for id in 1..=stopped {
+        catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
+    }
+}
+
 /// A `karyosd` whose start is held open for as long as a test needs, with
 /// no timing: its trust file is a FIFO, the Archive's start reads it
 /// before it opens its catalog, and that read ends when [`release`] has
@@ -1937,6 +1982,15 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
 /// Its exit ended the Archive's start where it was, as a crash would. A
 /// second `karyosd` on the same directories, its start let go this time,
 /// starts, reads ready and admits a client.
+///
+/// The Archive's directory is made to hold what an exit between a catalog
+/// record and its chain record leaves (karyos#1365): two recordings
+/// started and stopped that no journal chains. The exit at the deadline
+/// leaves that catalog byte for byte, and the second `karyosd` chains its
+/// four records and logs the warning once, with the count. The start is
+/// held before the Archive opens its catalog, so the exit here does not
+/// itself land between a record and its chain record: the directory
+/// stands for one that did.
 #[test]
 fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     const STARTED: &str = "karyosd started";
@@ -1955,6 +2009,10 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         log_path,
         mut daemon,
     } = HeldStart::spawned("deadline", &["--startup-timeout", "2s"]);
+    // The held start has not opened its catalog, and never will.
+    let catalog = root.join("archive").join(karyos_archive::catalog::CATALOG);
+    unchained_catalog(&root.join("archive"), &[STREAM, STREAM], 2);
+    let left = std::fs::read(&catalog).unwrap();
 
     // A client connects during the start, once, and waits far longer
     // than the test lasts.
@@ -2006,6 +2064,8 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     );
     assert!(!text.contains(STARTED), "{text}");
     assert!(!text.contains("clients changed"), "{text}");
+    // The exit left the catalog as it was.
+    assert_eq!(std::fs::read(&catalog).unwrap(), left, "{text}");
 
     // The client was never admitted: its one connect fails once karyosd
     // has closed its connection.
@@ -2032,11 +2092,17 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     );
     drop(connect(&dir));
     assert!(daemon.stop().success(), "{}", log(&second_log));
-    assert!(
-        !log(&second_log).contains("startup deadline missed"),
-        "{}",
-        log(&second_log)
-    );
+    let logged = log(&second_log);
+    assert!(!logged.contains("startup deadline missed"), "{logged}");
+    // This start chained the four records the catalog held unchained, and
+    // said so once, with the count.
+    let chained: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains(CHAINED))
+        .collect();
+    assert_eq!(chained.len(), 1, "{logged}");
+    assert!(chained[0].contains(" WARN "), "{}", chained[0]);
+    assert!(chained[0].contains("catalog_records=4"), "{}", chained[0]);
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2137,14 +2203,9 @@ fn karyosd_serves_when_its_start_ends_within_a_raised_startup_timeout() {
 /// stopped.
 #[test]
 fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
-    use karyos_archive::catalog::{
-        CATALOG, Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
-    };
-    use karyos_archive::disk::StdDisk;
-    use karyos_archive::segment::{Geometry, SyncPolicy};
+    use karyos_archive::catalog::CATALOG;
 
     const STARTED: &str = "karyosd started";
-    const CHAINED: &str = "archive start chained catalog records";
     const CONFLICT: &str = "archive catalog and integrity journal disagree";
 
     /// The byte range of each record of the catalog log `bytes`, by the
@@ -2162,39 +2223,11 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
         ranges
     }
 
-    /// A catalog in `archive` with a recording of each of `streams`, the
-    /// first `stopped` of them stopped empty.
+    /// A new catalog in `archive`, as [`unchained_catalog`] makes it.
     fn catalog(archive: &Path, streams: &[i32], stopped: u64) {
         let _ = std::fs::remove_dir_all(archive);
         std::fs::create_dir_all(archive).unwrap();
-        let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
-        for stream_id in streams.iter().copied() {
-            catalog
-                .start(NewRecording {
-                    stream_id,
-                    session_id: SESSION,
-                    channel: b"karyos:ipc",
-                    start: 0,
-                    start_time_ns: 0,
-                    geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
-                    policy: SyncPolicy::PerSegment,
-                    format: StreamFormat {
-                        lane: karyos_sys::frame::Lane::ZERO,
-                        initial_term_id: 0,
-                        mtu: core::num::NonZeroU32::new(1408).unwrap(),
-                        source: SourceIncarnation {
-                            driver: [1, 2],
-                            registration: 3,
-                            incarnation: 1,
-                        },
-                    },
-                    required: false,
-                })
-                .unwrap();
-        }
-        for id in 1..=stopped {
-            catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
-        }
+        unchained_catalog(archive, streams, stopped);
     }
 
     let dir = dir("chained");
