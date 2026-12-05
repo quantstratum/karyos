@@ -1855,3 +1855,184 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// karyos#1365: a `karyosd` says, once per start, what its Archive's
+/// start found between the catalog and the integrity journal.
+///
+/// The directories are made, not left by a kill. The first catalog holds
+/// two recordings started and stopped that no journal chains, as an
+/// earlier run that died between each record and its chain record leaves
+/// them: the first `karyosd` chains the four records and logs one warning
+/// with the count; the second, after a clean stop, logs nothing.
+///
+/// Recording 1's `Started` is then replaced in the catalog by that of a
+/// recording 1 on another stream, so the journal chains a `Started` of
+/// recording 1 that the catalog does not hold, and the start of a
+/// recording 3 the journal knows nothing of is appended. The third
+/// `karyosd` chains recording 3's start, which is
+/// such a leftover (one warning, count 1), and logs one error that names
+/// recording 1 and does not chain its record; the fourth logs the error
+/// again and no warning.
+///
+/// Last, recording 1's own `Started` is put back and the stop the third
+/// run settled for recording 3, which that run chained, is cut from the
+/// catalog: every record the catalog holds is chained, and the fifth
+/// `karyosd` still logs the error, naming recording 3 with no record left
+/// unchained, and no warning.
+///
+/// Both lines come from the first duty cycle after the start line, so
+/// each run answers a probe, which a duty cycle does, before it is
+/// stopped.
+#[test]
+fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
+    use karyos_archive::catalog::{
+        CATALOG, Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SyncPolicy};
+
+    const STARTED: &str = "karyosd started";
+    const CHAINED: &str = "archive start chained catalog records";
+    const CONFLICT: &str = "archive catalog and integrity journal disagree";
+
+    /// The byte range of each record of the catalog log `bytes`, by the
+    /// envelope of ADR-0093: a header of 16 bytes, then for each record
+    /// its kind and its payload's length, 2 bytes each, the payload and a
+    /// CRC of 4.
+    fn records(bytes: &[u8]) -> Vec<core::ops::Range<usize>> {
+        let mut ranges = Vec::new();
+        let mut at = 16;
+        while at < bytes.len() {
+            let length = usize::from(u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]));
+            ranges.push(at..at + 4 + length + 4);
+            at += 4 + length + 4;
+        }
+        ranges
+    }
+
+    /// A catalog in `archive` with a recording of each of `streams`, the
+    /// first `stopped` of them stopped empty.
+    fn catalog(archive: &Path, streams: &[i32], stopped: u64) {
+        let _ = std::fs::remove_dir_all(archive);
+        std::fs::create_dir_all(archive).unwrap();
+        let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+        for stream_id in streams.iter().copied() {
+            catalog
+                .start(NewRecording {
+                    stream_id,
+                    session_id: SESSION,
+                    channel: b"karyos:ipc",
+                    start: 0,
+                    start_time_ns: 0,
+                    geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
+                    policy: SyncPolicy::PerSegment,
+                    format: StreamFormat {
+                        lane: karyos_sys::frame::Lane::ZERO,
+                        initial_term_id: 0,
+                        mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                        source: SourceIncarnation {
+                            driver: [1, 2],
+                            registration: 3,
+                            incarnation: 1,
+                        },
+                    },
+                    required: false,
+                })
+                .unwrap();
+        }
+        for id in 1..=stopped {
+            catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
+        }
+    }
+
+    let dir = dir("chained");
+    let archive = dir.with_extension("archive");
+    catalog(&archive, &[STREAM, STREAM], 2);
+
+    // Each run: the warning's count, and the conflict line's fields.
+    let replaced = ["catalog_records=1", "recordings=1", "listed=[1]"];
+    let cut = ["catalog_records=0", "recordings=1", "listed=[3]"];
+    let runs = [
+        ("first", Some(4), None),
+        ("second", None, None),
+        ("third", Some(1), Some(replaced)),
+        ("fourth", None, Some(replaced)),
+        ("fifth", None, Some(cut)),
+    ];
+    let mut original = Vec::new();
+    for (run, chained, conflict) in runs {
+        if run == "fifth" {
+            // Recording 1's own start again, and the log without its last
+            // record, the stop of recording 3.
+            let now = std::fs::read(archive.join(CATALOG)).unwrap();
+            let held = records(&now);
+            assert_eq!(held.len(), 6);
+            let mut changed = now[..held[0].start].to_vec();
+            changed.extend_from_slice(&original);
+            changed.extend_from_slice(&now[held[1].start..held[5].start]);
+            std::fs::write(archive.join(CATALOG), &changed).unwrap();
+        }
+        if run == "third" {
+            // The log's own records but the first, which comes from
+            // another catalog, as does a third recording's start.
+            let other = dir.with_extension("other");
+            catalog(&other, &[STREAM + 1, STREAM, STREAM], 0);
+            let mine = std::fs::read(archive.join(CATALOG)).unwrap();
+            let theirs = std::fs::read(other.join(CATALOG)).unwrap();
+            let (own, others) = (records(&mine), records(&theirs));
+            assert_eq!((own.len(), others.len()), (4, 3));
+            original = mine[own[0].clone()].to_vec();
+            let mut changed = mine[..own[0].start].to_vec();
+            changed.extend_from_slice(&theirs[others[0].clone()]);
+            changed.extend_from_slice(&mine[own[1].start..]);
+            changed.extend_from_slice(&theirs[others[2].clone()]);
+            std::fs::write(archive.join(CATALOG), &changed).unwrap();
+            let _ = std::fs::remove_dir_all(&other);
+        }
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(CHAINED))
+            .collect();
+        match chained {
+            Some(count) => {
+                assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+                assert!(lines[0].contains(" WARN "), "{run}: {}", lines[0]);
+                assert!(
+                    lines[0].contains(&format!("catalog_records={count}")),
+                    "{run}: {}",
+                    lines[0]
+                );
+            }
+            None => assert!(lines.is_empty(), "{run}:\n{logged}"),
+        }
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(CONFLICT))
+            .collect();
+        if let Some(fields) = conflict {
+            assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+            assert!(lines[0].contains("ERROR"), "{run}: {}", lines[0]);
+            for field in fields {
+                assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
+            }
+            assert!(!lines[0].contains("stopped"), "{run}: {}", lines[0]);
+        } else {
+            assert!(lines.is_empty(), "{run}:\n{logged}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
