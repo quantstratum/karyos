@@ -8,33 +8,42 @@ export, even when a facade signature hands it one: karyos#1305, #1349 and
 #1350 were each one such type. This check reads the sources, not the
 compiled crate:
 
-1. The facade's top-level exports (`crates/karyos/src/lib.rs`) are the
-   checked set. Those and the exports of `karyos::embedded` are the
-   nameable set.
-2. Each checked name is followed through `karyos-client`'s root to the
+1. The facade's top-level exports (`crates/karyos/src/lib.rs`) and its own
+   top-level items are the checked set. Those and the exports of
+   `karyos::embedded` are the nameable set.
+2. Each checked export is followed through `karyos-client`'s root to the
    module that defines it, in `karyos-client`, `karyos-sys` or
    `karyos-protocol`.
 3. Its public API is read there: the fields of a struct, the variants of
    an enum, the methods and associated types of a trait, the target of a
    type alias, the `pub fn` signatures of its inherent impls, and the trait
-   and associated types of each `impl Trait for` it in its crate.
+   and associated types of each `impl Trait for` it in its crate. The
+   facade's own types, functions and constants are read the same way.
 4. Every capitalised identifier in that API must be nameable, a generic
    parameter, a name of the standard library listed below, or an exception
    listed below with its reason.
+
+What it cannot read it refuses, so that nothing passes unread: a `pub use`
+of the facade or of `karyos-client`'s root that is not `path::Name`,
+`path::Name as Other` or `path::{Name, Name as Other}` (a glob, a nested
+group, a path inside a group); a module of the facade it does not know; a
+public item of the facade of another kind.
 
 Limits, since this is not a compiler. Names are matched by their last path
 segment: a type that shares its name with a nameable one passes, and the
 impls of every type of that name in the defining crate are read. Items
 marked `#[doc(hidden)]` or behind a `cfg` that names `test` are not API and
 are skipped; any other `cfg` is ignored, so an item of one platform is
-checked on all. Macro-generated items and glob re-exports are not seen. The
-sources are expected in rustfmt's layout. The low-level `karyos::embedded`
-items are not checked: whether that module is part of the supported promise
-is not decided (karyos#1357).
+checked on all. Macro-generated items are not seen, and neither is a glob
+re-export inside a module of `karyos-client`, `karyos-sys` or
+`karyos-protocol`. The sources are expected in rustfmt's layout. The items
+of the facade's modules are not checked: `karyos::embedded` because whether
+it is part of the supported promise is not decided (karyos#1357), and
+`karyos::alloc_count` because it is a test aid behind a feature.
 
-Usage: check-facade-surface.py [--root DIR] [--without NAME]
-(`--without NAME` drops NAME from the nameable set, for the selftest: the
-check must then fail.)
+Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
+(for the selftest: `--without NAME` drops NAME from the nameable set, and
+`--facade FILE` reads FILE as the facade's `lib.rs`.)
 """
 
 import pathlib
@@ -70,7 +79,13 @@ CRATES = {
     "karyos_protocol": "karyos-protocol",
 }
 
+# The facade's modules: whether their exports are nameable. None is checked.
+MODULES = {"embedded": True, "alloc_count": False}
+
 IDENT = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
+USE = re.compile(r"pub use ([\w:]+?)(?:::\{([^{}]*)\}|::(\w+)(?: as (\w+))?);")
+OPENER = re.compile(r"""//|/\*|\bb?r#*"|b?"|b?'""")
+CHAR = re.compile(r"""b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'""")
 ITEM = r"(?:pub\s+)?(?:struct|enum|trait|type|union)"
 
 
@@ -79,63 +94,144 @@ def fail(message):
     sys.exit(1)
 
 
-TOKEN = re.compile(
-    r"""//[^\n]*|/\*.*?\*/|\br(#*)".*?"\1|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'""",
-    flags=re.S,
-)
-
-
 def strip_comments(text):
-    """Source without comments, string literals and character literals, in
-    one pass so that a quote in a comment opens no string, with every line
-    kept at its number."""
+    """Source without comments, string literals and character literals.
 
-    def blank(match):
-        token = match.group(0)
-        lines = "\n" * token.count("\n")
-        if token.startswith("/"):
-            return lines
-        return ("' '" if token.startswith("'") else '""') + lines
-
-    return TOKEN.sub(blank, text)
-
-
-def use_items(text):
-    """(path, original, exported name) of each `pub use` in `text`."""
-    found = []
-    for match in re.finditer(r"pub use ([\w:]+?)(?:::\{([^}]*)\}|::(\w+)(?: as (\w+))?);", text):
-        path = match.group(1)
-        if match.group(2) is not None:
-            for item in match.group(2).split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                parts = item.split(" as ")
-                found.append((path, parts[0].strip(), parts[-1].strip()))
+    One pass, so that a quote in a comment opens no string. Block comments
+    nest, as in Rust, and leave a space, so that the tokens around one stay
+    apart. Every line keeps its number.
+    """
+    out = []
+    at = 0
+    while True:
+        found = OPENER.search(text, at)
+        if not found:
+            out.append(text[at:])
+            return "".join(out)
+        start, opener = found.start(), found.group(0)
+        out.append(text[at:start])
+        if opener == "//":
+            end = text.find("\n", start)
+            at = len(text) if end < 0 else end
+            continue
+        if opener == "/*":
+            depth, end = 1, start + 2
+            while depth and end < len(text):
+                if text.startswith("/*", end):
+                    depth, end = depth + 1, end + 2
+                elif text.startswith("*/", end):
+                    depth, end = depth - 1, end + 2
+                else:
+                    end += 1
+            blank = " "
+        elif opener.endswith("'"):
+            literal = CHAR.match(text, start)
+            if not literal:
+                # A lifetime or a loop label.
+                out.append(opener)
+                at = found.end()
+                continue
+            end, blank = literal.end(), "' '"
+        elif "r" in opener:
+            closing = '"' + "#" * opener.count("#")
+            end = text.find(closing, found.end())
+            end = len(text) if end < 0 else end + len(closing)
+            blank = '""'
         else:
+            end = found.end()
+            while end < len(text) and text[end] != '"':
+                end += 2 if text[end] == "\\" else 1
+            end += 1
+            blank = '""'
+        out.append(blank + "\n" * text.count("\n", start, end))
+        at = end
+
+
+def use_items(text, strict=None):
+    """(path, original, exported name) of each `pub use` in `text`.
+
+    With `strict` (the name of the file, for the message), a `pub use`
+    this does not read is refused: its items would go unchecked.
+    """
+    found = []
+    for statement in re.finditer(r"\bpub use\b[^;]*;", text):
+        match = USE.fullmatch(statement.group(0))
+        if not match:
+            if strict:
+                fail(f"{strict}: cannot read `{' '.join(statement.group(0).split())}`")
+            continue
+        path = match.group(1)
+        if match.group(2) is None:
             found.append((path, match.group(3), match.group(4) or match.group(3)))
+            continue
+        for item in match.group(2).split(","):
+            item = " ".join(item.split())
+            if not item:
+                continue
+            if not re.fullmatch(r"\w+(?: as \w+)?", item) or item.split()[0] == "self":
+                if strict:
+                    fail(f"{strict}: cannot read `{item}` in `pub use {path}::{{...}}`")
+                continue
+            parts = item.split(" as ")
+            found.append((path, parts[0], parts[-1]))
     return found
 
 
-def facade_names(root):
-    """The facade's top-level names and its `embedded` names."""
-    text = strip_comments((root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"))
-    modules = {}
-    for match in re.finditer(r"pub mod (\w+) \{(.*?)\n\}", text, flags=re.S):
-        modules[match.group(1)] = {name for _, _, name in use_items(match.group(2))}
-        text = text.replace(match.group(0), "")
-    top = {(path, original, name) for path, original, name in use_items(text)}
-    own = set(re.findall(r"^pub (?:struct|enum|trait|type) (\w+)", text, flags=re.M))
-    return top, own, modules.get("embedded", set())
+def facade_names(text):
+    """The facade's top-level exports, the exports of its modules whose
+    names are nameable, and its text without modules and exports."""
+    nameable = set()
+    for match in re.finditer(r"^pub mod (\w+) \{(.*?)\n\}", text, flags=re.S | re.M):
+        name = match.group(1)
+        if name not in MODULES:
+            fail(f"the facade has a module `{name}` this check does not know: list it in MODULES")
+        if MODULES[name]:
+            nameable |= {exported for _, _, exported in use_items(match.group(2), "the facade")}
+        text = text.replace(match.group(0), "\n" * match.group(0).count("\n"))
+    top = set(use_items(text, "the facade"))
+    rest = re.sub(r"\bpub use\b[^;]*;", lambda m: "\n" * m.group(0).count("\n"), text)
+    return top, nameable, rest
+
+
+def own_items(facade, rest):
+    """(name, where, names) for the API of each item the facade defines
+    at its top level."""
+    out = []
+    lines = rest.split("\n")
+    for index, line in enumerate(lines):
+        if not line.startswith("pub ") or hidden(lines, index):
+            continue
+        where = f"karyos/src/lib.rs:{index + 1}"
+        kind = re.match(r"pub (struct|enum|trait|type|union) (\w+)", line)
+        if kind:
+            for place, names in api(facade, [], kind.group(2)) or []:
+                out.append((kind.group(2), place, names))
+            continue
+        function = re.match(r"pub (?:const )?(?:unsafe )?(?:async )?fn (\w+)", line)
+        if function:
+            text = signature(lines, index)
+            out.append((function.group(1), where, names_in(text, generics(text))))
+            continue
+        value = re.match(r"pub (?:const|static) (\w+)\s*:", line)
+        if value:
+            text = signature(lines, index).split(":", 1)[1].split("=", 1)[0]
+            out.append((value.group(1), where, names_in(text, set())))
+            continue
+        fail(f"{where}: this check does not read `{' '.join(line.split())[:60]}`")
+    return out
 
 
 class Crate:
     """The non-test sources of one crate."""
 
-    def __init__(self, root, name):
+    def __init__(self, root, name, lib=None):
         self.name = name
         self.src = root / "crates" / name / "src"
         self.files = {}
+        if lib is not None:
+            # The selftest's facade: this text as the crate's only file.
+            self.files[pathlib.Path("lib.rs")] = lib.split("\n")
+            return
         for path in sorted(self.src.rglob("*.rs")):
             relative = path.relative_to(self.src)
             if "tests" in relative.parts or relative.name == "tests.rs":
@@ -363,22 +459,29 @@ def main():
     args = sys.argv[1:]
     root = pathlib.Path(args[args.index("--root") + 1]) if "--root" in args else pathlib.Path(".")
     without = args[args.index("--without") + 1] if "--without" in args else None
-    top, own, embedded = facade_names(root)
+    facade_file = pathlib.Path(args[args.index("--facade") + 1]) if "--facade" in args else None
+    facade_text = strip_comments((facade_file or root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"))
+    top, embedded, rest = facade_names(facade_text)
+    facade = Crate(root, "karyos", lib=facade_text)
+    own = own_items(facade, rest)
     checked = {name for _, _, name in top}
-    nameable = (checked | own | embedded) - {without}
+    exported = checked | {name for name, _, _ in own} | embedded
+    nameable = exported - {without}
     # A type exported under another name is nameable by that name.
     aliased = {original for _, original, name in top if original != name}
-    if without is not None and without not in checked | own | embedded:
+    if without is not None and without not in exported:
         fail(f"--without {without}: the facade does not export it")
     crates = {name: Crate(root, name) for name in set(CRATES.values())}
     client_root = {
-        exported: (path, original)
-        for path, original, exported in use_items("\n".join(crates["karyos-client"].files[pathlib.Path("lib.rs")]))
+        exported_as: (path, original)
+        for path, original, exported_as in use_items(
+            "\n".join(crates["karyos-client"].files[pathlib.Path("lib.rs")]), "karyos-client's root"
+        )
     }
     aliased |= {
         original
-        for exported, (_, original) in client_root.items()
-        if exported != original and exported in nameable
+        for exported_as, (_, original) in client_root.items()
+        if exported_as != original and exported_as in nameable
     }
     nameable |= aliased
     for line in crates["karyos-client"].files[pathlib.Path("lib.rs")]:
@@ -386,6 +489,10 @@ def main():
         if match:
             client_root[match.group(1)] = (None, match.group(1))
     problems = []
+    for name, where, names in own:
+        for used in sorted(names):
+            if used not in nameable and used not in STD and used not in EXCEPTIONS:
+                problems.append((name, used, where))
     for path, original, name in sorted(top):
         if path != "karyos_client":
             fail(f"`{name}` comes from `{path}`: this check follows `karyos_client` only")
@@ -416,7 +523,8 @@ def main():
             more = f" (and {len(seen[used]) - 1} more)" if len(seen[used]) > 1 else ""
             print(f"check-facade-surface: `{used}` is not nameable through karyos: `{name}` names it at {where}{more}", file=sys.stderr)
         fail(f"{len(seen)} type(s) the facade's top-level signatures name are not exported by it")
-    print(f"check-facade-surface: {len(checked)} top-level names checked, all they name is nameable")
+    count = len(checked | {name for name, _, _ in own})
+    print(f"check-facade-surface: {count} top-level names checked, all they name is nameable")
 
 
 if __name__ == "__main__":
