@@ -1129,9 +1129,10 @@ mod w1 {
     /// what a slow host does not change, from its unfinished client
     /// sessions (`waiting`), each server's state line (`states`, as
     /// [`judged`] takes them) and what the processes left (`extras`, the
-    /// `servers` servers first). A client that did not finish is
-    /// accounted for, and the servers' state is compared either way (PR
-    /// #1361 review):
+    /// `servers` servers first). The servers' state is compared whether
+    /// or not every client finished, and a client that did not finish is
+    /// accounted for as far as the servers' marks and the clients' trails
+    /// go (PR #1361 review):
     ///
     /// - Every server is up, and servers at the same last applied index
     ///   hold the same state. When every client finished, every server
@@ -1150,6 +1151,17 @@ mod w1 {
     ///   retry only of a request that is marked lost, at most as many
     ///   times as it is marked ([`unexplained_retry`]): a lost proposal
     ///   of one request does not cover the stall of another.
+    ///
+    /// The limit, which is deliberate: completion is not required, since
+    /// it would bound the host (how long the cluster has no leader after
+    /// the hold, how long a disk stalls). So a request that no server
+    /// took, whose client's retry delay did not elapse within the run,
+    /// leaves no mark and no retry, and is not accounted for: a run may
+    /// end with clients unfinished and nothing said about their requests.
+    /// A leader that leads and commits nothing is not caught here either
+    /// (its requests end unanswered in the term it leads, which passes);
+    /// the smoke runs' completion bound ([`judged`]) and
+    /// `crates/karyos-cluster/tests/consensus_model.rs` cover that.
     ///
     /// # Errors
     ///
@@ -2541,13 +2553,18 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
 }
 
 /// A held run's end is judged on what the host does not change, with a
-/// client that did not finish accounted for (PR #1361 review): a server
-/// down, servers that diverge, a request left by a server that no longer
-/// leads the term it took it in, a lost proposal and a silent retry each
-/// fail it, whether or not the clients finished; a request still with the
-/// server that leads its term does not. For the variant whose adapter
-/// loses proposals (karyos#1363), lost proposals pass, and a silent retry
-/// passes only for a request marked lost, as many times as it is marked.
+/// client that did not finish accounted for as far as the marks and the
+/// trails go (PR #1361 review): a server down, servers that diverge, a
+/// request left by a server that no longer leads the term it took it in,
+/// a lost proposal and a silent retry each fail it, whether or not the
+/// clients finished; a request still with the server that leads its term
+/// does not. For the variant whose adapter loses proposals (karyos#1363),
+/// lost proposals pass, and a silent retry passes only for a request
+/// marked lost, as many times as it is marked.
+///
+/// The stated limit is asserted too, so that it reads as one: clients
+/// unfinished with no mark and no retry pass, in both judgements, since
+/// completion is not required of a held run ([`w1::held_judged`]).
 #[test]
 fn a_held_run_accounts_for_its_unfinished_clients() {
     use karyos_raft_eval::process::{Leg, Mark, Step, Window};
@@ -2610,6 +2627,10 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
         assert_eq!(held_judged(2, 3, &behind, &quiet(), strict), Ok(()));
         assert!(held_judged(2, 0, &behind, &quiet(), strict).is_err());
         assert!(held_judged(2, 0, &idle, &quiet(), strict).is_err());
+        // The stated limit, not an oversight: three clients unfinished,
+        // nothing applied, no mark and no retry. No server took their
+        // requests and their retry delay did not elapse within the run,
+        // so nothing accounts for them, and completion is not required.
         assert_eq!(held_judged(2, 3, &idle, &quiet(), strict), Ok(()));
         for waiting in [0, 3] {
             assert!(held_judged(2, waiting, &diverged, &quiet(), strict).is_err());
