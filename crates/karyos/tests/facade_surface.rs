@@ -15,7 +15,10 @@
     reason = "test helpers, as ADR-0007 allows in tests"
 )]
 
-use karyos::embedded::{ClientConcurrentPublication, HeapTerms, SharedTerms, TermBytes};
+use karyos::embedded::{
+    ClientConcurrentClaim, ClientConcurrentPublication, CommitOutcome, ConcurrentClaimOutcome,
+    ConcurrentOfferOutcome, HeapTerms, SharedTerms, TermBytes,
+};
 use karyos::{
     Client, ClientError, Connection, ErrorCode, GapReason, ImageChange, JoinLoss, Lane,
     LayoutError, MergeError, MessageInfo, NotRejoinable, OfferError, OutcomeError, OutcomeKind,
@@ -245,6 +248,31 @@ fn handles_through_the_facade<C: Connection>(
     let point = client.add_trace_point("orders in")?;
     let concurrent = client.add_concurrent_publication("karyos:ipc", StreamId::new(7))?;
     Ok((targets, point, concurrent))
+}
+
+/// An offer and a claim on a concurrent publication, by name; compiling
+/// is the test.
+#[allow(
+    dead_code,
+    reason = "compiled, never called: it needs a publication of a running driver"
+)]
+fn a_concurrent_claim_through_the_facade<T: TermBytes>(
+    publication: &mut ClientConcurrentPublication<T>,
+) -> Result<Option<(Lane, u64)>, ClientError> {
+    let offered: ConcurrentOfferOutcome = publication.offer(b"order")?;
+    if offered == ConcurrentOfferOutcome::BackPressured {
+        return Ok(None);
+    }
+    let outcome: ConcurrentClaimOutcome<'_, T> = publication.try_claim(8)?;
+    let ConcurrentClaimOutcome::Claimed(claim) = outcome else {
+        return Ok(None);
+    };
+    let mut claim: ClientConcurrentClaim<'_, T> = claim;
+    claim.payload().fill(0);
+    Ok(match claim.commit() {
+        CommitOutcome::Accepted { lane, position } => Some((lane, position)),
+        _ => None,
+    })
 }
 
 /// A rejoin over a replay provider, by name; compiling is the test.
