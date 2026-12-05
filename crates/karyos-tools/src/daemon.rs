@@ -20,6 +20,15 @@
 //! [`Shutdown::Terminal`], logged as an error, whether or not a stop was
 //! requested, so that a supervisor sees the failure.
 //!
+//! The admission socket is served from the moment it exists (karyos#1356).
+//! The Archive's start waits for its agent, which makes its files durable,
+//! for as long as the disk takes; the thread that owns the driver runs duty
+//! cycles meanwhile. A readiness probe therefore reads `starting` until the
+//! start is declared complete (R-CORE-35; `quantstratum-docs:
+//! karyos/design/ipc-admission-server.md`, "Readiness"), and a client's
+//! `Hello` is admitted as at any other time (the same document,
+//! "Connections"); the Archive answers its requests once it has started.
+//!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
 //! [`crate::capability_log`]), from its own CnC, checked at most every
@@ -52,6 +61,10 @@ use crate::idle::BackoffIdle;
 
 /// How often, at most, the daemon looks for endpoints to log.
 pub const CAPABILITY_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Nanoseconds in a millisecond, for the durations the start logs.
+#[cfg(target_os = "linux")]
+const NS_PER_MS: u64 = 1_000_000;
 
 /// Exit status after an orderly shutdown with every client gone.
 pub const EXIT_CLEAN: u8 = 0;
@@ -362,6 +375,19 @@ enum Serving {
     Archive(Box<crate::daemon_archive::DaemonArchive>),
 }
 
+/// What a start has to say once a log subscriber exists
+/// ([`Daemon::log_started`]): [`Daemon::start`] runs before the binary
+/// installs one.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, Default)]
+struct StartReport {
+    /// How long the start took, in ns on the driver's clock, when it ended
+    /// past the driver's startup deadline (R-CORE-35).
+    missed_deadline: Option<u64>,
+    /// The last error of the duty cycles run while the Archive started.
+    cycle_error: Option<DriverError>,
+}
+
 /// A started daemon: its driver and the streams it configured.
 #[derive(Debug)]
 pub struct Daemon {
@@ -371,11 +397,16 @@ pub struct Daemon {
     streams: Vec<StreamHandle>,
     #[cfg(target_os = "linux")]
     linger: std::time::Duration,
-    /// The longest idle sleep between two duty cycles: the network's
-    /// `conductor_duty_period`, which its `barrier_ack_timeout` is
-    /// validated against (karyos#658), or the backoff's own 1 ms bound.
+    /// The duty loop's idle strategy, from the start on: it holds the
+    /// driver's spin meter (`conductor spin time`, M5), and its longest
+    /// sleep is the network's `conductor_duty_period`, which its
+    /// `barrier_ack_timeout` is validated against (karyos#658), or the
+    /// backoff's own 1 ms bound.
     #[cfg(target_os = "linux")]
-    max_sleep: std::time::Duration,
+    idle: BackoffIdle,
+    /// What the start left to log.
+    #[cfg(target_os = "linux")]
+    start: StartReport,
     /// The last duty cycle error logged, so a repeated one is logged once.
     #[cfg(target_os = "linux")]
     last_error: Option<DriverError>,
@@ -391,7 +422,9 @@ pub struct Daemon {
 
 impl Daemon {
     /// Builds the driver from `options`, opening its admission socket, and
-    /// adds the configured streams.
+    /// adds the configured streams. With `--archive`, runs the driver's
+    /// duty cycles on the calling thread while the Archive starts, so the
+    /// socket is served throughout (karyos#1356).
     ///
     /// # Errors
     ///
@@ -417,12 +450,30 @@ impl Daemon {
                 guard(&mut driver, options, stream, handle)?;
                 streams.push(handle);
             }
+            // This thread drives the conductor from here on, through the
+            // Archive's start and then in `serve`: its spin time is the
+            // driver's `conductor spin time` (M5).
+            let mut idle = BackoffIdle::default()
+                .with_max_sleep(max_sleep(options.driver.network.as_ref()))
+                .with_spin_meter(driver.take_spin_meter());
+            let mut start = StartReport::default();
             let serving = match &options.archive {
                 Some(archive) => {
+                    // R-CORE-35 (karyos#1356): the Archive's start waits
+                    // for the disk. The duty cycles run here meanwhile, on
+                    // the thread that owns the driver, so a probe is
+                    // answered `starting` and never left in the backlog.
                     let (archive, control) = crate::daemon_archive::DaemonArchive::start(
                         driver,
                         &options.terms,
                         archive,
+                        |driver| {
+                            let work = driver.do_work().unwrap_or_else(|error| {
+                                start.cycle_error = Some(error);
+                                0
+                            });
+                            idle.idle(work);
+                        },
                     )
                     .map_err(StartError::Archive)?;
                     streams.extend(control);
@@ -434,14 +485,20 @@ impl Daemon {
                 serving,
                 streams,
                 linger: options.shutdown_linger,
-                max_sleep: max_sleep(options.driver.network.as_ref()),
+                idle,
+                start,
                 last_error: None,
                 logged: Vec::new(),
                 next_check: Instant::now(),
             };
             // R-CORE-35: the configured streams, their guards and the
-            // Archive exist, so a probe may now report ready.
-            let _ = daemon.driver_mut().startup_complete();
+            // Archive exist, so a probe may now report ready. Past the
+            // driver's startup deadline it reports failed for good, which
+            // `log_started` says; what the daemon does about it is
+            // karyos#1355's to decide.
+            if !daemon.driver_mut().startup_complete() {
+                daemon.start.missed_deadline = Some(daemon.driver_mut().uptime());
+            }
             Ok(daemon)
         }
         #[cfg(not(target_os = "linux"))]
@@ -461,18 +518,35 @@ impl Daemon {
     /// (`crates/karyos-ffi/tests/conformance.rs`, `STARTED`) wait for this
     /// line before they connect a client (karyos#1351). It changes only
     /// together with them.
+    ///
+    /// After that line it logs what the start could not log itself: a
+    /// missed startup deadline (R-CORE-35), as an error with the start's
+    /// duration and the deadline, and the last error of the duty cycles
+    /// run while the Archive started (karyos#1356).
     pub fn log_started(&self, options: &Options) {
         #[cfg(target_os = "linux")]
-        tracing::info!(
-            dir = %options.admission.dir.display(),
-            instance = ?self.driver().instance().map(|instance| format!("{instance:032x}")),
-            streams = self.streams.len(),
-            max_clients = options.driver.max_clients,
-            network = options.driver.network.is_some(),
-            archive = ?options.archive.as_ref().map(|archive| archive.dir.display().to_string()),
-            shutdown_linger_ms = u64::try_from(options.shutdown_linger.as_millis()).unwrap_or(u64::MAX),
-            "karyosd started"
-        );
+        {
+            tracing::info!(
+                dir = %options.admission.dir.display(),
+                instance = ?self.driver().instance().map(|instance| format!("{instance:032x}")),
+                streams = self.streams.len(),
+                max_clients = options.driver.max_clients,
+                network = options.driver.network.is_some(),
+                archive = ?options.archive.as_ref().map(|archive| archive.dir.display().to_string()),
+                shutdown_linger_ms = u64::try_from(options.shutdown_linger.as_millis()).unwrap_or(u64::MAX),
+                "karyosd started"
+            );
+            if let Some(startup_ns) = self.start.missed_deadline {
+                tracing::error!(
+                    startup_ms = startup_ns / NS_PER_MS,
+                    startup_timeout_ms = options.driver.startup_timeout / NS_PER_MS,
+                    "startup deadline missed: readiness probes report failed for as long as this karyosd runs"
+                );
+            }
+            if let Some(error) = self.start.cycle_error {
+                tracing::warn!(%error, "duty cycle error during the start");
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = options;
@@ -539,7 +613,8 @@ impl Daemon {
             serving,
             streams,
             linger,
-            max_sleep,
+            idle,
+            start,
             last_error,
             logged,
             next_check,
@@ -553,7 +628,8 @@ impl Daemon {
             serving: Serving::Plain(driver),
             streams,
             linger,
-            max_sleep,
+            idle,
+            start,
             last_error,
             logged,
             next_check,
@@ -561,11 +637,8 @@ impl Daemon {
     }
 
     fn serve(mut self, stop: &AtomicBool) -> Shutdown {
-        // This loop drives the conductor: its spin time is the driver's
-        // `conductor spin time` (M5).
-        let mut idle = BackoffIdle::default()
-            .with_max_sleep(self.max_sleep)
-            .with_spin_meter(self.driver_mut().take_spin_meter());
+        // This loop drives the conductor with the idle strategy of the
+        // start, which holds the driver's spin meter.
         let mut clients = self.driver().clients();
         while !stop.load(Ordering::Acquire) {
             let work = self.cycle();
@@ -574,7 +647,7 @@ impl Daemon {
             if let Some(terminal) = self.terminal(clients) {
                 return terminal;
             }
-            idle.idle(work);
+            self.idle.idle(work);
         }
         tracing::info!(
             clients,
@@ -593,7 +666,7 @@ impl Daemon {
                 tracing::warn!(%error, "stream removal failed");
             }
         }
-        idle.reset();
+        self.idle.reset();
         loop {
             let work = self.cycle();
             self.log_capabilities();
@@ -617,7 +690,7 @@ impl Daemon {
                     streams: left,
                 };
             }
-            idle.idle(work);
+            self.idle.idle(work);
         }
     }
 

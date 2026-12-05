@@ -1495,3 +1495,242 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The request stream, counting the requests it accepted.
+struct CountedRequests {
+    inner: Requests,
+    accepted: usize,
+}
+
+impl ControlRequests for CountedRequests {
+    fn send(&mut self, message: &[u8]) -> bool {
+        let sent = self.inner.send(message);
+        if sent {
+            self.accepted += 1;
+        }
+        sent
+    }
+}
+
+/// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
+/// orchestrator's exec probe does (R-CORE-35): its line and exit status.
+fn probe(dir: &Path) -> (String, Option<i32>) {
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-tools"))
+        .args(["probe", "--dir"])
+        .arg(dir)
+        .args(["--timeout", "1000"])
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned(),
+        output.status.code(),
+    )
+}
+
+/// Waits until `seen` holds: for as long as `daemon` runs, and at most
+/// 60 s, a bound that only ends a run that is stuck.
+fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !seen() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "karyosd exited before {what}:\n{}",
+            log(log_path)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no {what}:\n{}",
+            log(log_path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// karyos#1356, R-CORE-35 (quantstratum-docs:
+/// karyos/design/ipc-admission-server.md, "Readiness"): `karyosd` serves
+/// its admission socket while its Archive starts.
+///
+/// The start is held open for as long as the test needs, with no timing:
+/// the trust file is a FIFO, the Archive's start reads it before it opens
+/// its catalog, and that read ends when the test has written the file.
+/// Until then every probe, more of them than the socket's backlog holds,
+/// is answered `starting` within its timeout; a client's `Hello` is
+/// admitted, its handles on the control streams are granted and its
+/// request is accepted; and the start line is not logged. After it the
+/// start line is logged, the probe reads `ready`, the early grant is
+/// audited and the early request is answered.
+#[test]
+fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
+    /// More probes than connections wait in the admission socket's
+    /// backlog: unanswered, they would fill it (five did at main).
+    const PROBES: usize = 12;
+    const STARTED: &str = "karyosd started";
+
+    let dir = dir("starting");
+    let root = dir.with_extension("root");
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = root.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    register_signer(&archive);
+    let trust = root.join("trust");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&trust)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let signer = root.join("signer.sh");
+    std::fs::write(
+        &signer,
+        format!(
+            "#!/bin/sh\n{SIGNER}=1 \"{}\" --exact signer_process --nocapture --test-threads=1 2>/dev/null | grep -E '^[0-9a-f]{{128}}$'\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let public =
+        hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
+    let record = format!("{STREAM}:{SESSION}");
+    let log_path = root.join("daemon.log");
+    let mut daemon = Daemon::start(
+        &dir,
+        &archive,
+        &[
+            "--record",
+            &record,
+            "--archive-signer",
+            signer.to_str().unwrap(),
+            "--archive-signer-key",
+            &public,
+            "--archive-trust",
+            trust.to_str().unwrap(),
+        ],
+        &log_path,
+    );
+    let socket = dir.join("driver.sock");
+    until(&mut daemon, &log_path, "admission socket", || {
+        socket.exists()
+    });
+
+    // The start is held: each probe is answered, and says so.
+    for nth in 0..PROBES {
+        assert_eq!(
+            probe(&dir),
+            ("starting".to_owned(), Some(1)),
+            "probe {nth} of a karyosd that is starting:\n{}",
+            log(&log_path)
+        );
+    }
+    // A client's Hello is admitted, as on any driver that is starting; it
+    // takes its handles on the control streams and sends a request.
+    let context = Context::builder()
+        .dir(&dir)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let mut client = Client::connect(context).unwrap_or_else(|error| {
+        panic!("a Hello while karyosd starts: {error}\n{}", log(&log_path))
+    });
+    let requests = client
+        .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
+        .unwrap();
+    let responses = client
+        .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
+        .unwrap();
+    let mut lister = RecordingLister::new(
+        ListerConfig::new(0xC6),
+        CountedRequests {
+            inner: Requests(requests),
+            accepted: 0,
+        },
+        Responses(responses),
+    );
+    lister.start();
+    assert_eq!(lister.poll(), ListPoll::Pending);
+    assert_eq!(
+        lister.transports_mut().0.accepted,
+        1,
+        "request not accepted"
+    );
+    assert_eq!(
+        probe(&dir),
+        ("starting".to_owned(), Some(1)),
+        "{}",
+        log(&log_path)
+    );
+    assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
+
+    // The start goes on once the trust file can be read. Opening the FIFO
+    // to write waits for karyosd's reader, so nothing is written to a
+    // FIFO nobody reads.
+    let authority = karyos_archive::integrity::test_key::TestKey::from_seed(AUTHORITY_SEED);
+    let text = format!(
+        "archive {}\nauthority {}\njournal 0\n",
+        hex(&ARCHIVE_ID),
+        hex(&authority.public())
+    );
+    let (written, done) = std::sync::mpsc::channel();
+    let fifo = trust.clone();
+    let _writer = std::thread::spawn(move || {
+        let _ = written.send(std::fs::write(&fifo, text));
+    });
+    assert!(
+        matches!(done.recv_timeout(Duration::from_secs(60)), Ok(Ok(()))),
+        "the trust file was not read:\n{}",
+        log(&log_path)
+    );
+    until(&mut daemon, &log_path, "start line", || {
+        log(&log_path).contains(STARTED)
+    });
+    assert_eq!(
+        probe(&dir),
+        ("ready".to_owned(), Some(0)),
+        "{}",
+        log(&log_path)
+    );
+
+    // The grant taken during the start is audited once the Archive runs.
+    let granted = [
+        "archive control stream granted".to_owned(),
+        format!("pid=Some({})", std::process::id()),
+        format!("stream_id={REQUESTS}"),
+    ];
+    until(&mut daemon, &log_path, "audit of the early grant", || {
+        log(&log_path)
+            .lines()
+            .any(|line| granted.iter().all(|part| line.contains(part)))
+    });
+    // And the request sent during the start is answered.
+    let start = Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no listing:\n{}",
+            log(&log_path)
+        );
+        let _ = client.poll();
+        match lister.poll() {
+            ListPoll::Done(_) => break,
+            ListPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            other => panic!("listing: {other:?}"),
+        }
+    }
+    assert_eq!(
+        lister.transports_mut().0.accepted,
+        1,
+        "the listing was asked for again"
+    );
+
+    drop(lister);
+    drop(client);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
