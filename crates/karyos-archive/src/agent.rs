@@ -2134,6 +2134,69 @@ fn run_replay<D: Disk>(
     (moved, spent, None)
 }
 
+/// Chains every record of the catalog's log that the integrity journal
+/// does not chain yet, in log order, and returns how many (karyos#1365).
+///
+/// A catalog record is durable before its chain record is appended: at the
+/// settle of a start, and at every start and stop after it. A process that
+/// dies between the two leaves the record out of the chain, and so does an
+/// integrity journal that failed while the Archive kept recording. The
+/// chain covers every catalog change (SPEC.md §8.4, "Sealing and tamper
+/// evidence"; ADR-0093, decision 2), so each start chains what is missing
+/// before it changes the catalog again.
+///
+/// A record is chained when the journal holds a catalog record of its
+/// recording with the digest of its bytes, whatever its generation: a
+/// compaction moves a record in the log and keeps its bytes. Records are
+/// matched one for one, so the repair is idempotent: a death during it
+/// leaves the first of them chained, and the next start chains the rest.
+fn chain_unchained<D: Disk>(
+    catalog: &mut Catalog<D>,
+    journal: &mut IntegrityJournal<D>,
+) -> Result<u64, AgentError> {
+    use crate::integrity::{Digest, SealKind, digest};
+
+    // For each record the log holds, by recording and digest: how many the
+    // log holds, then how many of them the journal chains.
+    let mut held: std::collections::BTreeMap<(u64, Digest), (u64, u64)> =
+        std::collections::BTreeMap::new();
+    catalog.logged(|recording, _, bytes| {
+        let (logged, _) = held.entry((recording, digest(bytes))).or_insert((0, 0));
+        *logged = logged.checked_add(1).ok_or(IntegrityError::Overflow)?;
+        Ok::<_, AgentError>(())
+    })?;
+    if held.is_empty() {
+        return Ok(0);
+    }
+    journal.scan(|record| {
+        if record.kind == SealKind::Catalog
+            && let Some((logged, chained)) = held.get_mut(&(record.subject, record.content))
+            && let Some(more) = chained.checked_add(1).filter(|more| *more <= *logged)
+        {
+            *chained = more;
+        }
+    })?;
+    if held.values().all(|(logged, chained)| chained == logged) {
+        return Ok(0);
+    }
+    // The records the journal chains are the first of their bytes: the
+    // rest are chained, in log order, at their offsets.
+    let mut count = 0u64;
+    catalog.logged(|recording, offset, bytes| {
+        let Some((_, chained)) = held.get_mut(&(recording, digest(bytes))) else {
+            return Ok(());
+        };
+        if let Some(left) = chained.checked_sub(1) {
+            *chained = left;
+            return Ok(());
+        }
+        journal.record_catalog_change(recording, offset, bytes)?;
+        count = count.checked_add(1).ok_or(IntegrityError::Overflow)?;
+        Ok::<_, AgentError>(())
+    })?;
+    Ok(count)
+}
+
 /// The agent's thread.
 fn run<D>(
     disk: D,
@@ -2191,6 +2254,14 @@ fn run<D>(
             return;
         }
     };
+    // A catalog record an earlier run left without its chain record is
+    // chained before the catalog changes again (karyos#1365).
+    if let Some(integrity) = integrity.as_mut()
+        && let Err(error) = chain_unchained(&mut catalog, &mut integrity.journal)
+    {
+        let _ = ready.send(Err(error));
+        return;
+    }
     // An offload a crash cut short is finished before any recording is
     // scanned (ADR-0104, decision 4): its local copy stops counting, its
     // files are released and removed, and its start raised, so its segment
@@ -3610,7 +3681,10 @@ where
     }
 
     /// Chains the catalog's changes and seals what is due (A10). A
-    /// failure stops the integrity work, never a recording.
+    /// failure stops the integrity work, never a recording: the catalog
+    /// changes it leaves out of the chain, like those of a process that
+    /// dies before this duty, are chained by the next start
+    /// ([`chain_unchained`]; karyos#1365).
     fn integrity_duty(&mut self, now: u64) -> bool {
         let changes = self.catalog.take_changes();
         let Some(integrity) = self
