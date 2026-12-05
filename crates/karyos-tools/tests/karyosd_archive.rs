@@ -1560,7 +1560,8 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
 /// admitted, its handles on the control streams are granted and its
 /// request is accepted; and the start line is not logged. After it the
 /// start line is logged, the probe reads `ready`, the early client is
-/// logged, its grant is audited and its request is answered.
+/// logged, its grant is audited and its request is answered: with the boot
+/// recording, which the daemon asked for ahead of any client's request.
 #[test]
 fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
     /// More probes than connections wait in the admission socket's
@@ -1720,9 +1721,11 @@ fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
             .lines()
             .any(|line| granted.iter().all(|part| line.contains(part)))
     });
-    // And the request sent during the start is answered.
+    // And the request sent during the start is answered. It lists the
+    // boot recording: the daemon's own request for it is ahead of this
+    // client's on the request stream, as for a client admitted later.
     let start = Instant::now();
-    loop {
+    let listing = loop {
         assert!(
             start.elapsed() < Duration::from_secs(60),
             "no listing:\n{}",
@@ -1730,15 +1733,24 @@ fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
         );
         let _ = client.poll();
         match lister.poll() {
-            ListPoll::Done(_) => break,
+            ListPoll::Done(listing) => break listing,
             ListPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
             other => panic!("listing: {other:?}"),
         }
-    }
+    };
+    assert_eq!(
+        listing.recordings.len(),
+        1,
+        "{listing:?}\n{}",
+        log(&log_path)
+    );
+    // Two pages: the one asked for during the start, which the Archive
+    // answered with the recording, and the page after it, which ends the
+    // listing. The first was not asked for again.
     assert_eq!(
         lister.transports_mut().0.accepted,
-        1,
-        "the listing was asked for again"
+        2,
+        "the page sent during the start was asked for again"
     );
 
     drop(lister);
