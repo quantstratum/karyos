@@ -265,3 +265,30 @@ registry and the conformance runs on the signed `libkaryos` artifacts come
 after this file; they are recorded in the GitHub release of
 `v0.1.0-alpha.5` and, here, as dated rows (`RELEASING.md`, "After the
 tag").
+
+### After the tag
+
+Dated rows (`RELEASING.md`, "After the tag"). The tag `v0.1.0-alpha.5` is
+on `b2389c22b13316d89f38e841137ac9d1d2f155ae`, the merge of karyos#1345.
+Its tree is the tree of the reviewed head, `8d9e8387`, which differs from
+the gated tree `6aa707f3` in the two documentation files named above.
+
+| Date | Check | Command | Platform | Head | Result |
+| --- | --- | --- | --- | --- | --- |
+| 2026-12-04 | Conformance on the released `libkaryos` artifact, aarch64 macOS | `make libkaryos-release-check`: `scripts/release-libkaryos.sh`, then `scripts/conformance-package.sh <libkaryos tarball>` | studiom4, macOS 27.2 (Darwin 27.2.0) arm64, rustc 1.99.0 | `v0.1.0-alpha.5` (`b2389c22`), clean clone | Exit 0, 74 s: `conformance against libkaryos-0.1.9-0.1.0-alpha.5-aarch64-apple-darwin.tar.gz (sha256 705b70c94db051863c054662b03bfb89caee9255c23f44c66c6bbbbdb1a272f8), ABI 0.1.9, core b2389c22b13316d89f38e841137ac9d1d2f155ae: test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s (exit 0)` |
+| 2026-12-04 | Conformance on the released `libkaryos` artifact, aarch64 Linux | the same | studiom4, Docker `rust:1.99`, kernel 6.8.0-117-generic aarch64, rustc 1.99.0 | `v0.1.0-alpha.5` (`b2389c22`), clean clone | Exit 0, 150 s: `conformance against libkaryos-0.1.9-0.1.0-alpha.5-aarch64-unknown-linux-gnu.tar.gz (sha256 e594bc532d5cf33223cde1d45647121d586a5d2b5af421f1cf557596b231d79b), ABI 0.1.9, core b2389c22b13316d89f38e841137ac9d1d2f155ae: test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 38.69s (exit 0)` |
+| 2026-12-04 | Conformance on the released `libkaryos` artifact, x86_64 Linux | the same | flumix, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64, rustc 1.99.0 | `v0.1.0-alpha.5` (`b2389c22`), clean clone | Exit 0, 278 s: `conformance against libkaryos-0.1.9-0.1.0-alpha.5-x86_64-unknown-linux-gnu.tar.gz (sha256 b3591c348d7677e8a63734aac30739402f7d78a3a607fe1946032a4ab9580b2d), ABI 0.1.9, core b2389c22b13316d89f38e841137ac9d1d2f155ae: test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 61.90s (exit 0)` |
+| 2026-12-05 | The crates.io publication | `cargo +1.99.0 publish --locked -p <crate>` for each of the eleven crates, in the order of "Published crates"; after each, `cargo +1.99.0 info <crate>@0.1.0-alpha.5` from a directory outside the workspace, before the next | studiom4, macOS 27.2 arm64, cargo 1.99.0 | `v0.1.0-alpha.5` (`b2389c22`), clean clone | Exit 0, 09:11:36Z to 09:12:58Z: each crate was packaged, verified by cargo, uploaded and then shown by the index at 0.1.0-alpha.5. crates.io gives these upload times: `karyos-sys` 09:11:42Z, `karyos-protocol` 09:11:51Z, `karyos-trace` 09:11:59Z, `karyos-codec` 09:12:04Z, `karyos-codec-derive` 09:12:09Z, `karyos-client` 09:12:15Z, `karyos-io` 09:12:23Z, `karyos-archive` 09:12:32Z, `karyos-cluster` 09:12:44Z, `karyos-cluster-sim` 09:12:50Z, `karyos` 09:12:56Z, and 0.1.0-alpha.5 as the newest version of each, none yanked (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only). The owner authorised the publication on 2026-12-05 (owner decision D79) |
+| 2026-12-05 | The scratch project build | `cargo +1.99.0 new --vcs none --bin karyos-scratch` outside the workspace, `karyos = "=0.1.0-alpha.5"` in its `Cargo.toml`, `cargo +1.99.0 build` | studiom4, macOS 27.2 arm64, cargo 1.99.0 | crates.io, 0.1.0-alpha.5 | Exit 0, 8 s: 80 packages locked, each from the crates.io registry, none by path or git. The ten Karyos crates the facade depends on resolve to 0.1.0-alpha.5; `karyos-cluster-sim` is not one of them, since nothing published depends on it |
+
+2026-12-05: the cause of the failed conformance run recorded above
+(karyos#1351) was found, and fixed on main by karyos#1353, after this
+release. The runner connected to the `karyosd` it had started before that
+`karyosd` served: its start waits for the host's disk (the Archive agent's
+`fdatasync` and `fsync` calls), which took up to 10.7 s under a disk
+stress, and each connect made before it gave up after its own 5 s with
+`KARYOS_E_TIMEOUT`. The runner now waits for the line `karyosd started`
+before it connects, stops at once when `karyosd` exits, and says what it
+saw when it fails. The fix changes the conformance runner and
+`FORMAT.md`; in the shipped code it adds one comment. It is not in
+0.1.0-alpha.5.
