@@ -18,7 +18,14 @@
 # comment that touches its keywords; on an item of the facade's own that
 # names one (a struct, a function); and on what it cannot read (a nested
 # group, a glob, a module it does not know). It passes when the same export
-# is inside a nested block comment. Nothing is built.
+# is inside a nested block comment.
+#
+# A type that rustfmt breaks over several lines is read to its last line:
+# the check fails on a type named only on a continuation line of a struct's
+# field (one the facade does not export, and one only `karyos::embedded`
+# exports and the script does not list), of an element and of a field of an
+# enum's variant, and of an associated type of a trait impl. Nothing is
+# built.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -94,6 +101,51 @@ refused 'pub use karyos_client::{refresh::RefreshCycle, Lane as Other};' "cannot
 refused 'pub use karyos_client::*;' "cannot read"
 refused 'pub mod extra { pub use karyos_client::RefreshCycle; }' "does not read"
 refused "$(printf 'pub mod extra {\n    pub use karyos_client::RefreshCycle;\n}')" "does not know"
+
+# A type over several lines, in rustfmt's layout: every name of it is on a
+# continuation line.
+refused "$(printf '%s\n' \
+    'pub struct Leak {' \
+    '    pub pair: (' \
+    '        karyos_client::CycleError,' \
+    '        karyos_client::CycleError,' \
+    '    ),' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Through {' \
+    '    pub pair: (' \
+    '        embedded::OfferOutcome,' \
+    '        embedded::OfferOutcome,' \
+    '    ),' \
+    '}')" "\`OfferOutcome\` is nameable only through karyos::embedded"
+refused "$(printf '%s\n' \
+    'use karyos_client::CycleError;' \
+    'pub enum Leak {' \
+    '    Pair(' \
+    '        CycleError,' \
+    '        CycleError,' \
+    '    ),' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub enum Leak {' \
+    '    Pair {' \
+    '        pair: (' \
+    '            karyos_client::CycleError,' \
+    '            karyos_client::CycleError,' \
+    '        ),' \
+    '    },' \
+    '}')" "$leak"
+refused "$(printf '%s\n' \
+    'pub struct Leak;' \
+    'impl Iterator for Leak {' \
+    '    type Item = (' \
+    '        karyos_client::CycleError,' \
+    '        karyos_client::CycleError,' \
+    '    );' \
+    '    fn next(&mut self) -> Option<Self::Item> {' \
+    '        None' \
+    '    }' \
+    '}')" "$leak"
 
 added '/* outer /* inner */ pub use karyos_client::RefreshCycle; */'
 if ! check --facade "$work/lib.rs"; then

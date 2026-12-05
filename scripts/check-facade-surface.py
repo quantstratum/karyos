@@ -39,7 +39,9 @@ marked `#[doc(hidden)]` or behind a `cfg` that names `test` are not API and
 are skipped; any other `cfg` is ignored, so an item of one platform is
 checked on all. Macro-generated items are not seen, and neither is a glob
 re-export inside a module of `karyos-client`, `karyos-sys` or
-`karyos-protocol`. The sources are expected in rustfmt's layout. The items
+`karyos-protocol`. The sources are expected in rustfmt's layout; a type it
+breaks over several lines (a field, an element of a variant, an associated
+type) is read to its last line. The items
 of the facade's modules are not checked: `karyos::embedded` because it is
 not part of the supported surface, and `karyos::alloc_count` because it is
 a test aid behind a feature.
@@ -104,6 +106,7 @@ USE = re.compile(r"pub use ([\w:]+?)(?:::\{([^{}]*)\}|::(\w+)(?: as (\w+))?);")
 OPENER = re.compile(r"""//|/\*|\bb?r#*"|b?"|b?'""")
 CHAR = re.compile(r"""b?'(?:\\(?:u\{[0-9a-fA-F_]+\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])'""")
 ITEM = r"(?:pub\s+)?(?:struct|enum|trait|type|union)"
+CLOSERS = (")", "]", "}", ">")
 
 
 def fail(message):
@@ -338,6 +341,25 @@ def signature(lines, start):
     return text.rsplit("{", 1)[0] if text.rstrip().endswith(("{", "{}")) else text
 
 
+def continued(rows, start, depth):
+    """The row at `start` with the rows that continue it.
+
+    rustfmt breaks a long type over several lines: the rows indented
+    deeper than `depth` spaces, then the closing bracket at `depth`. Read
+    to there, a field's type is whole and not only its first line.
+    """
+    text = rows[start].strip()
+    for row in rows[start + 1 :]:
+        stripped = row.strip()
+        if not stripped:
+            continue
+        own = len(row) - len(row.lstrip())
+        if own < depth or (own == depth and not stripped.startswith(CLOSERS)):
+            break
+        text += " " + stripped
+    return text
+
+
 def names_in(text, declared):
     """The capitalised identifiers of `text` that are not its own."""
     # An associated type of `Self` or of a type parameter, and the private
@@ -376,18 +398,19 @@ def api(crate, module, original):
                     if kind != "enum" or not row.startswith(inner + "    ") or row.startswith(inner + "     "):
                         continue
                 stripped = row.strip()
-                if stripped.startswith(("#", "}", ")")) or hidden(body, offset):
+                if stripped.startswith(("#",) + CLOSERS) or hidden(body, offset):
                     continue
                 place = f"{crate.name}/src/{relative}:{index + 1 + offset}"
                 if kind in ("struct", "union"):
                     if stripped.startswith("pub ") and ":" in stripped:
-                        out.append((place, names_in(stripped.split(":", 1)[1], declared)))
-                    elif header.rstrip().endswith(");"):
-                        pass
+                        text = continued(body, offset, indent + 4)
+                        out.append((place, names_in(text.split(":", 1)[1], declared)))
                 elif kind == "enum":
                     if row.startswith(inner + "    "):
-                        if ":" in stripped:
-                            out.append((place, names_in(stripped.split(":", 1)[1], declared)))
+                        # A field of a variant or, when rustfmt broke the
+                        # variant, one of its elements: the name of a field
+                        # is not capitalised, so the row is read whole.
+                        out.append((place, names_in(continued(body, offset, indent + 8), declared)))
                     else:
                         out.append((place, names_in(re.sub(r"^\w+", "", stripped), declared)))
                 elif kind == "trait":
@@ -435,7 +458,7 @@ def api(crate, module, original):
                         text = signature(body, offset)
                         out.append((place, names_in(text, declared | generics(text))))
                 elif stripped.startswith("type "):
-                    out.append((place, names_in(stripped.split("=", 1)[-1], declared)))
+                    out.append((place, names_in(signature(body, offset).split("=", 1)[-1], declared)))
     return out
 
 
