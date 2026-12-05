@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `karyosd`'s startup deadline (Linux; R-CORE-35, `quantstratum-docs:
-//! karyos/design/ipc-admission-server.md`, "Readiness"; karyos#1356): a
-//! start that ends past the driver's `startup_timeout` says so in the log,
-//! after the start line. What `karyosd` does about a missed deadline
-//! beyond that is karyos#1355's.
+//! karyos/design/ipc-admission-server.md`, "Readiness"; karyos#1355,
+//! owner decision D82): a start that ends past the driver's
+//! `startup_timeout` fails with [`StartError::StartupDeadline`], and
+//! nothing is left running.
 //!
 //! One test, in a process of its own: it installs the process's log
 //! subscriber after [`Daemon::start`], as the binary does.
@@ -17,11 +17,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use karyos_tools::args::Options;
-use karyos_tools::daemon::{Daemon, Shutdown};
+use karyos_tools::daemon::{Daemon, Shutdown, StartError};
 
 /// The start line, which runners wait for.
 const STARTED: &str = "karyosd started";
-/// The line of a missed startup deadline.
+/// The text of a missed startup deadline.
 const MISSED: &str = "startup deadline missed";
 
 /// The log, kept in memory.
@@ -46,9 +46,8 @@ impl Captured {
     }
 }
 
-/// A daemon's options on a directory of its own, with the driver's
-/// startup deadline at `startup_timeout` ns when given.
-fn options(name: &str, startup_timeout: Option<u64>) -> Options {
+/// A daemon's options on a directory of its own.
+fn options(name: &str) -> Options {
     let dir = std::env::temp_dir().join(format!(
         "karyosd-startup-deadline-{}-{name}",
         std::process::id()
@@ -56,19 +55,16 @@ fn options(name: &str, startup_timeout: Option<u64>) -> Options {
     let _ = std::fs::remove_dir_all(&dir);
     let mut options = Options::new(dir);
     options.terms.term_length = karyos_sys::sizing::MIN_TERM_LENGTH;
-    if let Some(startup_timeout) = startup_timeout {
-        options.driver.startup_timeout = startup_timeout;
-    }
     options
 }
 
 /// A start within the deadline logs its start line and nothing about the
 /// deadline. A start past it (a deadline of 1 ns, which the creation of
-/// the driver alone outlasts) logs the start line, unchanged and first,
-/// then the missed deadline as an error with the deadline; the daemon
-/// runs and shuts down as before.
+/// the driver alone outlasts) is a start error that names the time taken
+/// and the deadline; nothing was logged and nothing is left running: the
+/// same directory starts again at once, which a live socket would refuse.
 #[test]
-fn a_start_past_the_startup_deadline_is_logged_after_the_start_line() {
+fn a_start_past_the_startup_deadline_fails_and_leaves_nothing_running() {
     let captured = Captured::default();
     let writer = captured.clone();
     tracing_subscriber::fmt()
@@ -77,33 +73,27 @@ fn a_start_past_the_startup_deadline_is_logged_after_the_start_line() {
         .try_init()
         .unwrap();
 
-    let in_time = options("in-time", None);
-    let daemon = Daemon::start(&in_time).unwrap();
-    daemon.log_started(&in_time);
+    let mut options = options("late");
+    options.driver.startup_timeout = 1;
+    let error = Daemon::start(&options).unwrap_err();
+    let StartError::StartupDeadline { elapsed, timeout } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(timeout, 1);
+    assert!(elapsed > timeout, "{elapsed}");
+    let line = error.to_string();
+    assert!(line.starts_with(MISSED), "{line}");
+    assert!(line.ends_with("past --startup-timeout 1ns"), "{line}");
+    assert_eq!(captured.take(), "");
+
+    // In time, on the directory of the failed start.
+    options.driver.startup_timeout = karyos_driver::DriverConfig::default().startup_timeout;
+    let daemon = Daemon::start(&options).unwrap();
+    daemon.log_started(&options);
     let text = captured.take();
     assert!(text.contains(STARTED), "{text}");
     assert!(!text.contains(MISSED), "{text}");
     assert_eq!(daemon.run(&AtomicBool::new(true)), Shutdown::Clean);
-    let _ = captured.take();
 
-    let late = options("late", Some(1));
-    let daemon = Daemon::start(&late).unwrap();
-    daemon.log_started(&late);
-    let text = captured.take();
-    let lines: Vec<&str> = text.lines().collect();
-    let started = lines.iter().position(|line| line.contains(STARTED));
-    let missed = lines.iter().position(|line| line.contains(MISSED));
-    assert!(
-        matches!((started, missed), (Some(started), Some(missed)) if started < missed),
-        "{text}"
-    );
-    let line = lines[missed.unwrap()];
-    assert!(line.contains("ERROR"), "{line}");
-    assert!(line.contains("startup_timeout_ms=0"), "{line}");
-    assert!(line.contains("startup_ms="), "{line}");
-    assert_eq!(daemon.run(&AtomicBool::new(true)), Shutdown::Clean);
-
-    for options in [in_time, late] {
-        let _ = std::fs::remove_dir_all(&options.admission.dir);
-    }
+    let _ = std::fs::remove_dir_all(&options.admission.dir);
 }

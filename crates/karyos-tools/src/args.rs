@@ -77,6 +77,8 @@ Driver limits:
   --cutover-deadline <duration>     time a handle has to move to a successor [1s]
   --heartbeat-interval <duration>   driver heartbeat period [100ms]
   --client-liveness-timeout <duration>  silence before a client times out [10s]
+  --startup-timeout <duration>      time the start may take; karyosd exits with
+                                    status 2 when its start ends past it [30s]
   --counters-capacity <n>           cells of the counters region [1024]
   --client-counters-capacity <n>    cells of the client counters region [1024]
   --max-counters-per-client <n>     client counter cells per client [64]
@@ -977,6 +979,7 @@ const OPTIONS: &[&str] = &[
     "--cutover-deadline",
     "--heartbeat-interval",
     "--client-liveness-timeout",
+    "--startup-timeout",
     "--counters-capacity",
     "--client-counters-capacity",
     "--max-counters-per-client",
@@ -1062,6 +1065,7 @@ fn apply(options: &mut Options, option: &str, value: &str) -> Option<()> {
         "--cutover-deadline" => driver.cutover_deadline = nanos(value)?,
         "--heartbeat-interval" => driver.heartbeat_interval = nanos(value)?,
         "--client-liveness-timeout" => driver.client_liveness_timeout = nanos(value)?,
+        "--startup-timeout" => driver.startup_timeout = nanos(value)?,
         "--counters-capacity" => driver.counters_capacity = count(value)?,
         "--client-counters-capacity" => driver.client_counters_capacity = count(value)?,
         "--max-counters-per-client" => driver.max_counters_per_client = count(value)?,
@@ -2151,6 +2155,8 @@ mod tests {
             "50ms",
             "--client-liveness-timeout",
             "2s",
+            "--startup-timeout",
+            "45s",
             "--sample-interval",
             "250us",
             "--error-log-records",
@@ -2194,6 +2200,7 @@ mod tests {
         assert_eq!(parsed.driver.broadcast_capacity, 1 << 20);
         assert_eq!(parsed.driver.heartbeat_interval, 50_000_000);
         assert_eq!(parsed.driver.client_liveness_timeout, 2_000_000_000);
+        assert_eq!(parsed.driver.startup_timeout, 45_000_000_000);
         assert_eq!(parsed.driver.position_sample_interval, 250_000);
         assert_eq!(parsed.driver.error_log_records, 8);
         assert_eq!(parsed.driver.loss_report_records, 9);
@@ -2336,6 +2343,31 @@ mod tests {
         }
     }
 
+    /// karyos#1355 (owner decision D82): the startup deadline is the
+    /// driver's 30 s unless `--startup-timeout` sets it, in either
+    /// spelling and in any of the duration units.
+    #[test]
+    fn the_startup_timeout_is_set_from_the_command_line() {
+        let timeout = |args: &[&str]| options(args).driver.startup_timeout;
+        assert_eq!(timeout(&["--dir", "/d"]), 30_000_000_000);
+        assert_eq!(
+            timeout(&["--dir", "/d"]),
+            karyos_driver::DriverConfig::default().startup_timeout
+        );
+        assert_eq!(
+            timeout(&["--dir", "/d", "--startup-timeout", "120s"]),
+            120_000_000_000
+        );
+        assert_eq!(
+            timeout(&["--dir", "/d", "--startup-timeout=250ms"]),
+            250_000_000
+        );
+        assert_eq!(
+            run(&["--dir", "/d", "--startup-timeout"]),
+            Err(ArgsError::MissingValue("--startup-timeout"))
+        );
+    }
+
     #[test]
     fn invalid_arguments_are_errors() {
         assert_eq!(run(&[]), Err(ArgsError::Missing("--dir")));
@@ -2356,6 +2388,8 @@ mod tests {
             ("--max-clients", "many"),
             ("--hello-timeout", "5"),
             ("--hello-timeout", "5h"),
+            ("--startup-timeout", "30"),
+            ("--startup-timeout", "1m"),
             ("--shutdown-linger", "s"),
             ("--ring-capacity", "4x"),
             ("--max-fetch-bytes", "99999999999999g"),
