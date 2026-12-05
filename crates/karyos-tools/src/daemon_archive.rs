@@ -30,11 +30,17 @@
 //!   before it reports, and its first two calls). Each runs on a thread of
 //!   its own ([`START_THREAD`]), which ends with it, while the caller's
 //!   thread, the driver's only owner, serves the driver (karyos#1356).
+//!   The caller may end the start from there: `karyosd` does at its
+//!   startup deadline (karyos#1355). The start's thread is then not
+//!   waited for: it goes on alone and ends with its part of the start, or
+//!   with the process, which is to the Archive's files what a crash at
+//!   that point is.
 //!   Those cycles answer probes and tools and admit no client: the daemon
 //!   asked its driver to hold each `Hello` until the start is declared. So
 //!   no client exists before the first cycle of the daemon's loop, which
 //!   is also the one that asks for the boot recordings, as before.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -123,6 +129,9 @@ pub enum ArchiveStartError {
     /// The agent did not start: the catalog in the directory could not be
     /// opened or created.
     Agent(String),
+    /// The caller ended the start before it was complete: its `serve`
+    /// answered [`ControlFlow::Break`] ([`DaemonArchive::start`]).
+    Abandoned,
 }
 
 impl std::fmt::Display for ArchiveStartError {
@@ -131,6 +140,7 @@ impl std::fmt::Display for ArchiveStartError {
             Self::Stream(error) => write!(f, "archive control stream refused: {error}"),
             Self::Handle(error) => write!(f, "archive control handle refused: {error}"),
             Self::Agent(error) => write!(f, "archive agent did not start: {error}"),
+            Self::Abandoned => write!(f, "archive start ended by the caller"),
         }
     }
 }
@@ -569,6 +579,12 @@ impl DaemonArchive {
     /// idles there, so the driver's admission socket is served throughout
     /// (karyos#1356). The driver never leaves the calling thread.
     ///
+    /// `serve` answers whether the start goes on. On
+    /// [`ControlFlow::Break`] the start ends at once with
+    /// [`ArchiveStartError::Abandoned`], without waiting for the part of it
+    /// that waits for the disk: that part's thread is left to end alone
+    /// and what it started is dropped there (karyos#1355).
+    ///
     /// # Errors
     ///
     /// [`ArchiveStartError`]; the driver is dropped with what it holds.
@@ -576,7 +592,7 @@ impl DaemonArchive {
         mut driver: EmbeddedDriver<SharedTerms>,
         terms: &TermOptions,
         options: &ArchiveOptions,
-        mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>),
+        mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
     ) -> Result<(Self, Vec<StreamHandle>), ArchiveStartError> {
         let mut configs = control_configs(terms, options)?.into_iter();
         let (Some(requests_config), Some(responses_config)) = (configs.next(), configs.next())
@@ -636,12 +652,12 @@ impl DaemonArchive {
         let replica_error = |error: crate::daemon_replica::ReplicaStartError| {
             ArchiveStartError::Agent(error.to_string())
         };
-        let open_replicas = || {
-            crate::daemon_replica::Replicas::open(
-                &options.dir,
-                &options.replicas,
-                options.trusted_network,
-            )
+        // What the thread reads is its own: it may outlive this call.
+        let open_replicas = {
+            let dir = options.dir.clone();
+            let replicas = options.replicas.clone();
+            let trusted_network = options.trusted_network;
+            move || crate::daemon_replica::Replicas::open(&dir, &replicas, trusted_network)
         };
         let opened = if options.replicas.is_empty() {
             open_replicas()
@@ -695,9 +711,12 @@ impl DaemonArchive {
         };
         // The agent's start waits for the disk and for the agent, on its
         // own thread; the driver stays here and is served meanwhile.
-        let agent = serving_while(&mut driver, &mut serve, move || {
-            start_agent(options, declared)
-        })??;
+        let agent = {
+            let options = options.clone();
+            serving_while(&mut driver, &mut serve, move || {
+                start_agent(&options, declared)
+            })??
+        };
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -964,30 +983,46 @@ fn start_agent(
 /// what it returned. `serve` runs at least once, and the driver is never
 /// shared: only the calling thread touches it.
 ///
+/// When `serve` answers [`ControlFlow::Break`] this returns at once and
+/// does not wait for `start`: its thread goes on alone, and what `start`
+/// returns is dropped on it. That is why `start` borrows nothing.
+///
 /// # Errors
 ///
+/// [`ArchiveStartError::Abandoned`] when `serve` ended the wait;
 /// [`ArchiveStartError::Agent`] when the thread cannot be created, or when
 /// `start` panicked.
-fn serving_while<T: Send>(
+fn serving_while<T: Send + 'static>(
     driver: &mut EmbeddedDriver<SharedTerms>,
-    mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>),
-    start: impl FnOnce() -> T + Send,
+    mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
+    start: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ArchiveStartError> {
-    std::thread::scope(|scope| {
-        let started = std::thread::Builder::new()
-            .name(START_THREAD.to_owned())
-            .spawn_scoped(scope, start)
-            .map_err(|error| ArchiveStartError::Agent(format!("start thread: {error}")))?;
-        loop {
-            serve(driver);
-            if started.is_finished() {
-                break;
+    let (done, result) = std::sync::mpsc::sync_channel(1);
+    let started = std::thread::Builder::new()
+        .name(START_THREAD.to_owned())
+        .spawn(move || {
+            // Nobody waits any more once the caller has ended the start.
+            let _ = done.send(start());
+        })
+        .map_err(|error| ArchiveStartError::Agent(format!("start thread: {error}")))?;
+    loop {
+        if serve(driver).is_break() {
+            // The thread is not joined: it may wait for the disk for good.
+            return Err(ArchiveStartError::Abandoned);
+        }
+        match result.try_recv() {
+            Ok(value) => {
+                let _ = started.join();
+                return Ok(value);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err(ArchiveStartError::Agent(
+                    "the start thread panicked".to_owned(),
+                ));
             }
         }
-        started
-            .join()
-            .map_err(|_| ArchiveStartError::Agent("the start thread panicked".to_owned()))
-    })
+    }
 }
 
 /// The trace stream's self message (ADR-0117, point 1): the namespace word
@@ -1146,7 +1181,8 @@ mod tests {
     /// karyos#1356: while a start runs on its own thread, the driver is
     /// served on the calling thread, which alone touches it, until the
     /// start has returned, and at least once; a start that panicked is an
-    /// error of the Archive's start.
+    /// error of the Archive's start. karyos#1355: when the serving ends
+    /// the wait, the call returns at once and does not wait for the start.
     #[test]
     fn the_driver_is_served_on_its_own_thread_while_the_start_runs() {
         let base = std::env::temp_dir();
@@ -1155,11 +1191,8 @@ mod tests {
         let mut host = host(&dir, &base, 0);
         let owner = std::thread::current().id();
 
-        // The start waits until the driver was served three times. Nothing
-        // may panic while it waits: the scope would wait for the start,
-        // which waits for the third cycle, and the test would hang where
-        // it should fail. What each cycle saw is kept and asserted once
-        // the start has returned.
+        // The start waits until the driver was served three times. What
+        // each cycle saw is kept and asserted once the start has returned.
         let (served, wait) = std::sync::mpsc::channel();
         let mut cycles = Vec::new();
         let name = serving_while(
@@ -1169,6 +1202,7 @@ mod tests {
                 if cycles.len() == 3 {
                     let _ = served.send(());
                 }
+                ControlFlow::Continue(())
             },
             move || {
                 let _ = wait.recv();
@@ -1185,11 +1219,59 @@ mod tests {
 
         // A start that returns at once: the driver is still served once.
         let mut cycles = 0_u32;
-        serving_while(host.driver_mut(), |_| cycles += 1, || ()).unwrap();
+        serving_while(
+            host.driver_mut(),
+            |_| {
+                cycles += 1;
+                ControlFlow::Continue(())
+            },
+            || (),
+        )
+        .unwrap();
         assert!(cycles >= 1);
 
+        // A start that never ends while the call lasts: the second cycle
+        // ends the wait, and the call returns without the start, which is
+        // still waiting. It ends when the test lets it, on its own thread.
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let (ended, has_ended) = std::sync::mpsc::channel();
+        let mut cycles = 0_u32;
+        let abandoned = serving_while(
+            host.driver_mut(),
+            |_| {
+                cycles += 1;
+                if cycles == 2 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+            move || {
+                let _ = held.recv();
+                let _ = ended.send(std::thread::current().name().map(str::to_owned));
+            },
+        );
+        assert_eq!(abandoned, Err(ArchiveStartError::Abandoned));
+        assert_eq!(cycles, 2);
+        assert_eq!(
+            has_ended.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+        drop(let_go);
+        assert_eq!(
+            has_ended
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap()
+                .as_deref(),
+            Some(START_THREAD)
+        );
+
         // A start that panics.
-        let panicked = serving_while(host.driver_mut(), |_| {}, || -> u8 { panic!("the start") });
+        let panicked = serving_while(
+            host.driver_mut(),
+            |_| ControlFlow::Continue(()),
+            || -> u8 { panic!("the start") },
+        );
         assert_eq!(
             panicked,
             Err(ArchiveStartError::Agent(

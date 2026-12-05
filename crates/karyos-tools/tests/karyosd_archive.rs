@@ -1561,6 +1561,42 @@ impl HeldStart {
     /// Starts `karyosd` with `extra` arguments and waits for its admission
     /// socket.
     fn new(name: &str, extra: &[&str]) -> Self {
+        let mut held = Self::spawned(name, extra);
+        let socket = held.dir.join("driver.sock");
+        until(&mut held.daemon, &held.log_path, "admission socket", || {
+            socket.exists()
+        });
+        held
+    }
+
+    /// The arguments of a start held on the trust file of `root`.
+    fn args(root: &Path) -> Vec<String> {
+        let public =
+            hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
+        vec![
+            "--record".to_owned(),
+            format!("{STREAM}:{SESSION}"),
+            "--archive-signer".to_owned(),
+            root.join("signer.sh").to_str().unwrap().to_owned(),
+            "--archive-signer-key".to_owned(),
+            public,
+            "--archive-trust".to_owned(),
+            root.join("trust").to_str().unwrap().to_owned(),
+        ]
+    }
+
+    /// Starts `karyosd` again on the directories of a held start, its log
+    /// in `log`: the trust file is still the FIFO, so this start is held
+    /// too until [`release`].
+    fn again(dir: &Path, root: &Path, extra: &[&str], log: &Path) -> Daemon {
+        let args = Self::args(root);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra);
+        Daemon::start(dir, &root.join("archive"), &args, log)
+    }
+
+    /// Starts `karyosd` with `extra` arguments and waits for nothing.
+    fn spawned(name: &str, extra: &[&str]) -> Self {
         let dir = dir(name);
         let root = dir.with_extension("root");
         let _ = std::fs::remove_dir_all(&root);
@@ -1588,26 +1624,11 @@ impl HeldStart {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let public =
-            hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
-        let record = format!("{STREAM}:{SESSION}");
         let log_path = root.join("daemon.log");
-        let mut args = vec![
-            "--record",
-            &record,
-            "--archive-signer",
-            signer.to_str().unwrap(),
-            "--archive-signer-key",
-            &public,
-            "--archive-trust",
-            trust.to_str().unwrap(),
-        ];
+        let args = Self::args(&root);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
         args.extend_from_slice(extra);
-        let mut daemon = Daemon::start(&dir, &archive, &args, &log_path);
-        let socket = dir.join("driver.sock");
-        until(&mut daemon, &log_path, "admission socket", || {
-            socket.exists()
-        });
+        let daemon = Daemon::start(&dir, &archive, &args, &log_path);
         Self {
             dir,
             root,
@@ -1904,31 +1925,47 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// karyos#1355 (owner decision D82), R-CORE-35: a `karyosd` whose start
-/// ends past its startup deadline does not serve. The deadline is set
-/// with `--startup-timeout` and the start is held open past it. From the
-/// deadline on the probe reads `failed startup_deadline`, as the contract
-/// says, while the start still runs and a client that connected still
-/// waits. When the start has ended `karyosd` prints the error on standard
-/// error and exits with status 2: it never logs its start line, the
-/// client is not admitted (its connection closes unanswered), and the
-/// socket answers nobody afterwards.
+/// karyos#1355 (owner decision D82), R-CORE-35: a `karyosd` whose start is
+/// not complete at its startup deadline exits at that deadline. The start
+/// is held open and never let go, so nothing but the deadline can end it:
+/// `karyosd` prints the error on standard error and exits with status 2,
+/// no sooner than its `--startup-timeout` and within a bound that only a
+/// start waited for would pass. It never logs its start line, a client
+/// that connected during the start is not admitted (its connection closes
+/// unanswered), and the socket answers nobody afterwards.
+///
+/// Its exit ended the Archive's start where it was, as a crash would. A
+/// second `karyosd` on the same directories, its start let go this time,
+/// starts, reads ready and admits a client.
 #[test]
-fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
+fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
     const STARTED: &str = "karyosd started";
+    /// The deadline: long enough for a client to connect during the start
+    /// on a loaded host. The assertions hold if it does not.
+    const DEADLINE: Duration = Duration::from_secs(2);
+    /// Far more than the deadline, and what a start that waited for its
+    /// Archive would pass: this one is never let go.
+    const BOUND: Duration = Duration::from_secs(40);
+
+    let spawned = Instant::now();
     let HeldStart {
         dir,
         root,
         trust,
         log_path,
         mut daemon,
-    } = HeldStart::new("deadline", &["--startup-timeout", "500ms"]);
+    } = HeldStart::spawned("deadline", &["--startup-timeout", "2s"]);
 
     // A client connects during the start, once, and waits far longer
     // than the test lasts.
     let (connected, was_connected) = std::sync::mpsc::channel();
     let client_dir = dir.clone();
     let client = std::thread::spawn(move || {
+        let socket = client_dir.join("driver.sock");
+        let waited = Instant::now();
+        while !socket.exists() && waited.elapsed() < DEADLINE {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let context = Context::builder()
             .dir(&client_dir)
             .timeout(Duration::from_secs(120))
@@ -1938,45 +1975,35 @@ fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
         let _ = connected.send(connect.map(|_| ()).map_err(|error| error.to_string()));
     });
 
-    // The start is held past the deadline: the probe says failed, and
-    // karyosd, whose start has not ended, still runs.
-    until(&mut daemon, &log_path, "a probe that reads failed", || {
-        probe(&dir) == ("failed startup_deadline".to_owned(), Some(2))
-    });
-    let answer = was_connected.try_recv();
-    assert!(
-        matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)),
-        "the client was answered while karyosd started: {answer:?}\n{}",
-        log(&log_path)
-    );
-    assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
-
-    // The start ends, past its deadline: karyosd exits with the status of
-    // a startup error and says why.
-    release(&trust, &log_path);
-    let start = Instant::now();
+    // Nobody lets the start go. karyosd exits all the same, at its
+    // deadline, with the status of a startup error, and says why.
     let status = loop {
         if let Some(status) = daemon.0.try_wait().unwrap() {
             break status;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "karyosd did not exit:\n{}",
+            spawned.elapsed() < BOUND,
+            "karyosd did not exit at its startup deadline:\n{}",
             log(&log_path)
         );
         std::thread::sleep(Duration::from_millis(5));
     };
+    let lasted = spawned.elapsed();
     let text = log(&log_path);
     assert_eq!(status.code(), Some(2), "{text}");
-    let line = text
-        .lines()
-        .find(|line| line.contains("startup deadline missed"))
-        .unwrap_or_else(|| panic!("no line for the missed deadline:\n{text}"));
     assert!(
-        line.starts_with("karyosd: startup deadline missed: the start took "),
-        "{line}"
+        lasted >= DEADLINE,
+        "karyosd exited after {lasted:?}:\n{text}"
     );
-    assert!(line.ends_with("past --startup-timeout 500ms"), "{line}");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with("karyosd: startup deadline missed: the start was not complete after "),
+        "{text}"
+    );
+    assert!(
+        text.trim_end().ends_with("past --startup-timeout 2s"),
+        "{text}"
+    );
     assert!(!text.contains(STARTED), "{text}");
     assert!(!text.contains("clients changed"), "{text}");
 
@@ -1990,16 +2017,35 @@ fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
     client.join().unwrap();
     assert_eq!(probe(&dir).1, Some(3), "{text}");
 
+    // The same directories start again: this start is let go.
+    let second_log = root.join("second.log");
+    let mut daemon = HeldStart::again(&dir, &root, &["--startup-timeout", "120s"], &second_log);
+    release(&trust, &second_log);
+    until(&mut daemon, &second_log, "start line", || {
+        log(&second_log).contains(STARTED)
+    });
+    assert_eq!(
+        probe(&dir),
+        ("ready".to_owned(), Some(0)),
+        "{}",
+        log(&second_log)
+    );
+    drop(connect(&dir));
+    assert!(daemon.stop().success(), "{}", log(&second_log));
+    assert!(
+        !log(&second_log).contains("startup deadline missed"),
+        "{}",
+        log(&second_log)
+    );
+
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// karyos#1355: the same held start under a raised deadline serves. It is
-/// held for a second, twice the `--startup-timeout` that ends the start of
-/// `karyosd_exits_when_its_start_ends_past_its_startup_timeout`; with
-/// `--startup-timeout 120s` the probe reads `starting` all that time,
-/// then `karyosd` logs its start line, reads `ready` and admits the client
-/// that waited.
+/// karyos#1355: a held start under a raised deadline serves. With
+/// `--startup-timeout 120s` the probe reads `starting` for the second the
+/// start is held, then `karyosd` logs its start line, reads `ready` and
+/// admits the client that waited.
 #[test]
 fn karyosd_serves_when_its_start_ends_within_a_raised_startup_timeout() {
     const STARTED: &str = "karyosd started";

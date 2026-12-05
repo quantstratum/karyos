@@ -6,8 +6,9 @@
 //! `SIGTERM` and `SIGINT` only set a flag (`signal_hook::flag`), which the
 //! duty cycle loop polls. A configuration or startup error prints one line
 //! on standard error, before the log subscriber exists, and exits with
-//! status 2. A start that ends past `--startup-timeout` is one
-//! (karyos#1355).
+//! status 2. A start that is not complete at `--startup-timeout` is one
+//! (karyos#1355): `karyosd` exits at that deadline and does not wait for a
+//! start that may never end.
 
 use std::io::Write;
 use std::process::ExitCode;

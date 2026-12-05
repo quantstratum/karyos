@@ -78,7 +78,7 @@ Driver limits:
   --heartbeat-interval <duration>   driver heartbeat period [100ms]
   --client-liveness-timeout <duration>  silence before a client times out [10s]
   --startup-timeout <duration>      time the start may take; karyosd exits with
-                                    status 2 when its start ends past it [30s]
+                                    status 2 when it is not complete by then [30s]
   --counters-capacity <n>           cells of the counters region [1024]
   --client-counters-capacity <n>    cells of the client counters region [1024]
   --max-counters-per-client <n>     client counter cells per client [64]

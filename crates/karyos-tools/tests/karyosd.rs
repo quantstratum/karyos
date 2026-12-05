@@ -396,6 +396,40 @@ fn karyosd_exits_2_on_a_startup_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1355 (owner decision D82): a `karyosd` with no Archive has
+/// nothing to wait for during its start, so it finds its startup deadline
+/// missed when its start ends (a deadline of 1 ns, which the creation of
+/// the driver alone outlasts). It prints the one line of a startup error
+/// and exits with status 2, and the same directory starts again.
+#[test]
+fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
+    let dir = dir("startup-deadline");
+    let output = Command::new(env!("CARGO_BIN_EXE_karyosd"))
+        .arg("--dir")
+        .arg(&dir)
+        .args(["--startup-timeout", "1ns"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("karyosd: startup deadline missed: the start was not complete after "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.trim_end().ends_with("past --startup-timeout 1ns"),
+        "{stderr}"
+    );
+
+    let mut daemon = start(&dir, "1s");
+    let client = attach_when_ready(&dir);
+    drop(client);
+    daemon.terminate();
+    assert_eq!(daemon.wait(Duration::from_secs(10)).code(), Some(0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--network on`: through two `karyosd` processes, a client of one creates
 /// a `karyos:udp` subscription and a client of the other an exclusive
 /// publication, by URI, on loopback, and the subscriber reads what the

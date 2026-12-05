@@ -2,9 +2,11 @@
 
 //! `karyosd`'s startup deadline (Linux; R-CORE-35, `quantstratum-docs:
 //! karyos/design/ipc-admission-server.md`, "Readiness"; karyos#1355,
-//! owner decision D82): a start that ends past the driver's
+//! owner decision D82): a start that is not complete at the driver's
 //! `startup_timeout` fails with [`StartError::StartupDeadline`], and
-//! nothing is left running.
+//! nothing is left running. This start has no Archive, so it finds its
+//! deadline missed when it ends; `karyosd_archive.rs` has the start that
+//! never ends.
 //!
 //! One test, in a process of its own: it installs the process's log
 //! subscriber after [`Daemon::start`], as the binary does.
@@ -76,11 +78,17 @@ fn a_start_past_the_startup_deadline_fails_and_leaves_nothing_running() {
     let mut options = options("late");
     options.driver.startup_timeout = 1;
     let error = Daemon::start(&options).unwrap_err();
-    let StartError::StartupDeadline { elapsed, timeout } = error else {
+    let StartError::StartupDeadline {
+        elapsed,
+        timeout,
+        cycle_error,
+    } = error
+    else {
         panic!("{error:?}");
     };
     assert_eq!(timeout, 1);
     assert!(elapsed > timeout, "{elapsed}");
+    assert_eq!(cycle_error, None);
     let line = error.to_string();
     assert!(line.starts_with(MISSED), "{line}");
     assert!(line.ends_with("past --startup-timeout 1ns"), "{line}");
