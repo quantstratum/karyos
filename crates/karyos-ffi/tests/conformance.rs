@@ -4006,14 +4006,15 @@ mod archive_host {
             /// recorded stream: the client, the recording's id and its
             /// end.
             pub(crate) fn seed(&self) -> (u64, u64, u64) {
-                // karyosd binds its admission socket first and serves it
-                // last, once its streams and its Archive exist, and the
-                // Archive makes its files durable before that: on a busy
-                // disk the socket is there for many seconds before a
-                // client is answered, and a connect made meanwhile answers
-                // `timeout` after its own 5 s (karyos#1351). So the runner
-                // waits for karyosd's own word that it started, and
-                // connects then.
+                // karyosd serves its admission socket from the moment it
+                // binds it, also while its Archive starts (karyos#1356),
+                // and the Archive makes its files durable before the
+                // start is complete: on a busy disk that takes many
+                // seconds (karyos#1351). A connect made meanwhile is held
+                // and answered once karyosd has started, or answers
+                // `timeout` after its own 5 s if the start takes longer.
+                // So the runner waits for karyosd's own word that it
+                // started, and connects then.
                 self.wait_for("start of karyosd", Duration::from_millis(10), || {
                     if self.output().contains(STARTED) {
                         Ok(())

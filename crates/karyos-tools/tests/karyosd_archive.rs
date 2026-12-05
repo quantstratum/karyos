@@ -1495,3 +1495,363 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
+/// orchestrator's exec probe does (R-CORE-35): its line and exit status.
+fn probe(dir: &Path) -> (String, Option<i32>) {
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-tools"))
+        .args(["probe", "--dir"])
+        .arg(dir)
+        .args(["--timeout", "1000"])
+        .output()
+        .unwrap();
+    (
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned(),
+        output.status.code(),
+    )
+}
+
+/// Waits until `seen` holds: for as long as `daemon` runs, and at most
+/// 60 s, a bound that only ends a run that is stuck.
+fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !seen() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "karyosd exited before {what}:\n{}",
+            log(log_path)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no {what}:\n{}",
+            log(log_path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// karyos#1356, R-CORE-35 (quantstratum-docs:
+/// karyos/design/ipc-admission-server.md, "Readiness"): `karyosd` serves
+/// its admission socket while its Archive starts. It answers probes, and
+/// it holds a client's `Hello` until it has started.
+///
+/// The start is held open for as long as the test needs, with no timing:
+/// the trust file is a FIFO, the Archive's start reads it before it opens
+/// its catalog, and that read ends when the test has written the file.
+/// Until then every probe, more of them than the socket's backlog holds,
+/// is answered `starting` within its timeout; a client that connects is
+/// not admitted; and the start line is not logged. After it the start
+/// line is logged, the probe reads `ready`, and the client's one `Hello`,
+/// made during the start, is admitted. That client subscribes to the
+/// stream recorded at boot and then publishes on it: with a subscriber
+/// its offers are accepted whether or not the recording has joined, so
+/// the replay from the recording's start holds its first message only
+/// because no client exchanges anything before the boot recording has
+/// joined. Six more clients wait for the start beside it, more than
+/// `--max-pending-hellos`: none is refused, and each is admitted after
+/// the start on the connection it made, as each was at main once karyosd
+/// accepted it from the listen backlog.
+#[test]
+fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
+    /// More probes than connections wait in the admission socket's
+    /// backlog: unanswered, they would fill it (five did at main).
+    const PROBES: usize = 12;
+    /// The other clients that wait for the start: more than karyosd's
+    /// `--max-pending-hellos` (4), which is also its listen backlog.
+    const OTHERS: usize = 6;
+    const STARTED: &str = "karyosd started";
+
+    let dir = dir("starting");
+    let root = dir.with_extension("root");
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = root.join("archive");
+    std::fs::create_dir_all(&archive).unwrap();
+    register_signer(&archive);
+    let trust = root.join("trust");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&trust)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let signer = root.join("signer.sh");
+    std::fs::write(
+        &signer,
+        format!(
+            "#!/bin/sh\n{SIGNER}=1 \"{}\" --exact signer_process --nocapture --test-threads=1 2>/dev/null | grep -E '^[0-9a-f]{{128}}$'\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let public =
+        hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
+    let record = format!("{STREAM}:{SESSION}");
+    let log_path = root.join("daemon.log");
+    let mut daemon = Daemon::start(
+        &dir,
+        &archive,
+        &[
+            "--record",
+            &record,
+            "--archive-signer",
+            signer.to_str().unwrap(),
+            "--archive-signer-key",
+            &public,
+            "--archive-trust",
+            trust.to_str().unwrap(),
+        ],
+        &log_path,
+    );
+    let socket = dir.join("driver.sock");
+    until(&mut daemon, &log_path, "admission socket", || {
+        socket.exists()
+    });
+
+    // The start is held: each probe is answered, and says so.
+    for nth in 0..PROBES {
+        assert_eq!(
+            probe(&dir),
+            ("starting".to_owned(), Some(1)),
+            "probe {nth} of a karyosd that is starting:\n{}",
+            log(&log_path)
+        );
+    }
+
+    // More clients connect during the start than karyosd lets wait for
+    // their `Hello` (`--max-pending-hellos`, 4, also its listen backlog):
+    // at main they waited in the backlog, or retried their connect, and
+    // were admitted once karyosd had started, so none of them is refused
+    // here. Each connects once and stays until the test ends.
+    let leave = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (other, others) = std::sync::mpsc::channel();
+    let waiting: Vec<_> = (0..OTHERS)
+        .map(|_| {
+            let (dir, other, leave) = (dir.clone(), other.clone(), leave.clone());
+            std::thread::spawn(move || {
+                let context = Context::builder()
+                    .dir(&dir)
+                    .timeout(Duration::from_secs(120))
+                    .build()
+                    .unwrap();
+                let connected = Client::connect(context);
+                let _ = other.send(connected.as_ref().map(|_| ()).map_err(ToString::to_string));
+                if let Ok(mut client) = connected {
+                    while !leave.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = client.poll();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            })
+        })
+        .collect();
+    drop(other);
+
+    // One more client connects during the start, once, with an attach
+    // timeout longer than the test holds the start. Once admitted it
+    // subscribes to
+    // the stream recorded at boot, publishes on it and reads what it
+    // published, then replays the recording from its start. Its
+    // subscription comes first: a publisher alone is not accepted until
+    // the recording has joined, and one with a subscriber is.
+    let (admitted, was_admitted) = std::sync::mpsc::channel();
+    let client_dir = dir.clone();
+    let client = std::thread::spawn(move || {
+        let context = Context::builder()
+            .dir(&client_dir)
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let mut client = Client::connect(context)
+            .unwrap_or_else(|error| panic!("the Hello made while karyosd started: {error}"));
+        let _ = admitted.send(());
+        let mut subscription = client
+            .add_subscription("karyos:ipc", StreamId::new(STREAM))
+            .unwrap();
+        let mut publication = client
+            .add_exclusive_publication("karyos:ipc", StreamId::new(STREAM))
+            .unwrap();
+        let mut read = Vec::new();
+        let (mut sent, start) = (0u32, Instant::now());
+        while sent < MESSAGES || read.len() < MESSAGES as usize {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "sent {sent}, read {read:?}"
+            );
+            let _ = client.poll();
+            if sent < MESSAGES {
+                match publication.offer(&sent.to_le_bytes()) {
+                    Ok(_) => sent += 1,
+                    Err(
+                        OfferError::NotConnected
+                        | OfferError::BackPressured
+                        | OfferError::AdminAction,
+                    ) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(error) => panic!("offer: {error}"),
+                }
+            }
+            let _ = subscription.poll(
+                |bytes, _| read.push(u32::from_le_bytes(bytes[..4].try_into().unwrap())),
+                MessageLimit::new(16),
+            );
+        }
+        // Listed until what it wrote is stable: the recorder has caught up
+        // with every accepted message.
+        let written = |listing: &Listing| {
+            listing
+                .recordings
+                .first()
+                .map(|recorded| match recorded.state {
+                    RecordingState::Recording { written, .. } => written,
+                    _ => 0,
+                })
+        };
+        let mut listing = list(&mut client);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "{listing:?}");
+            std::thread::sleep(Duration::from_millis(50));
+            let again = list(&mut client);
+            let stable = written(&again).is_some() && written(&again) == written(&listing);
+            listing = again;
+            if stable {
+                break;
+            }
+        }
+        assert_eq!(listing.recordings.len(), 1, "{listing:?}");
+        let recorded = &listing.recordings[0];
+        let length = written(&listing).unwrap() - recorded.start;
+        assert!(
+            length > 0,
+            "the boot recording holds nothing of what was published: {listing:?}"
+        );
+        let replay_id = replay(&mut client, recorded.recording_id, recorded.start, length);
+        let replayed = read_replay(&client_dir, replay_id, MESSAGES);
+        client.remove_publication(publication);
+        drop(subscription);
+        drop(client);
+        (read, replayed)
+    });
+
+    // For a second of probes the start is still held, and the client is
+    // not admitted: a karyosd that admitted during its start would have
+    // answered it within milliseconds.
+    let observed = Instant::now();
+    while observed.elapsed() < Duration::from_secs(1) {
+        assert_eq!(
+            probe(&dir),
+            ("starting".to_owned(), Some(1)),
+            "{}",
+            log(&log_path)
+        );
+        assert!(
+            matches!(
+                was_admitted.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "a client was admitted, or its connect failed, while karyosd started:\n{}",
+            log(&log_path)
+        );
+        let other = others.try_recv();
+        assert!(
+            matches!(other, Err(std::sync::mpsc::TryRecvError::Empty)),
+            "one of the other clients was answered while karyosd started: {other:?}\n{}",
+            log(&log_path)
+        );
+    }
+    assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
+
+    // The start goes on once the trust file can be read. Opening the FIFO
+    // to write waits for karyosd's reader, so nothing is written to a
+    // FIFO nobody reads.
+    let authority = karyos_archive::integrity::test_key::TestKey::from_seed(AUTHORITY_SEED);
+    let text = format!(
+        "archive {}\nauthority {}\njournal 0\n",
+        hex(&ARCHIVE_ID),
+        hex(&authority.public())
+    );
+    let (written, done) = std::sync::mpsc::channel();
+    let fifo = trust.clone();
+    let _writer = std::thread::spawn(move || {
+        let _ = written.send(std::fs::write(&fifo, text));
+    });
+    assert!(
+        matches!(done.recv_timeout(Duration::from_secs(60)), Ok(Ok(()))),
+        "the trust file was not read:\n{}",
+        log(&log_path)
+    );
+    until(&mut daemon, &log_path, "start line", || {
+        log(&log_path).contains(STARTED)
+    });
+    assert_eq!(
+        probe(&dir),
+        ("ready".to_owned(), Some(0)),
+        "{}",
+        log(&log_path)
+    );
+
+    // The Hello made during the start is admitted now, on the connection
+    // it was made on, and logged after the start line.
+    assert!(
+        was_admitted.recv_timeout(Duration::from_secs(60)).is_ok(),
+        "the client that connected during the start was not admitted after it:\n{}",
+        log(&log_path)
+    );
+    for nth in 0..OTHERS {
+        assert_eq!(
+            others.recv_timeout(Duration::from_secs(60)),
+            Ok(Ok(())),
+            "other client {nth}, which connected during the start:\n{}",
+            log(&log_path)
+        );
+    }
+    // The first clients the log counts come after the start line.
+    until(&mut daemon, &log_path, "the clients in the log", || {
+        log(&log_path)
+            .lines()
+            .any(|line| line.contains("clients changed"))
+    });
+    let logged = log(&log_path);
+    let first = logged
+        .lines()
+        .skip_while(|line| !line.contains(STARTED))
+        .find(|line| line.contains("clients changed"))
+        .unwrap_or_else(|| panic!("clients were logged before the start line:\n{logged}"));
+    assert!(first.contains("before=0"), "{first}\n{logged}");
+    assert_eq!(
+        logged
+            .lines()
+            .take_while(|line| !line.contains(STARTED))
+            .filter(|line| line.contains("clients changed"))
+            .count(),
+        0,
+        "{logged}"
+    );
+    // Every message it published was delivered to its subscription, and
+    // every one is in the boot recording, from the first: the recording
+    // had joined before any client could publish.
+    let (read, replayed) = client
+        .join()
+        .unwrap_or_else(|_| panic!("the client failed:\n{}", log(&log_path)));
+    assert_eq!(read, (0..MESSAGES).collect::<Vec<_>>());
+    assert_eq!(
+        replayed,
+        (0..MESSAGES).collect::<Vec<_>>(),
+        "the boot recording, replayed from its start:\n{}",
+        log(&log_path)
+    );
+    leave.store(true, std::sync::atomic::Ordering::Relaxed);
+    for other in waiting {
+        other.join().unwrap();
+    }
+
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
