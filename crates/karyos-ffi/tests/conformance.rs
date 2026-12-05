@@ -3458,6 +3458,139 @@ fn the_sized_struct_checks_see_writes() {
     assert!(!accepted.tail_intact());
 }
 
+/// How long a provisioning step waits for the process it started
+/// (karyos#1351). It is not an expected duration: each such wait ends on a
+/// condition the runner observes, and at once when the process has exited
+/// ([`await_step`]), so the bound only ends a run whose process is alive
+/// and stuck. karyosd makes its Archive's files durable before it serves
+/// its first client, so its start lasts as long as the host's disk takes to
+/// sync them: 0.05 s on an idle host, 5 to 11 s beside a disk stress on the
+/// same host, and once, as a release gate beside other containers, more
+/// than the 20 s this bound used to be.
+#[cfg(target_os = "linux")]
+const PROVISIONING_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Why a provisioning wait ended without its step ([`await_step`]).
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum GaveUp {
+    /// The process exited: the step can no longer happen.
+    Exited {
+        /// Its exit status.
+        status: std::process::ExitStatus,
+        /// What the step last saw.
+        last: String,
+    },
+    /// The process is still running and the bound passed.
+    Stuck {
+        /// What the step last saw.
+        last: String,
+    },
+}
+
+/// Waits for `step` to answer `Ok`, asking every `pause`: the value and
+/// how long it took. A step answers `Err` with what it saw instead. The
+/// wait ends early when `exited` gives the process's exit status, and after
+/// `bound` while the process still runs; the step is asked once more
+/// before either, so a process that made it possible and then exited, or
+/// did so as the bound passed, is not given up on.
+#[cfg(target_os = "linux")]
+fn await_step<T>(
+    bound: std::time::Duration,
+    pause: std::time::Duration,
+    mut exited: impl FnMut() -> Option<std::process::ExitStatus>,
+    mut step: impl FnMut() -> Result<T, String>,
+) -> Result<(T, std::time::Duration), GaveUp> {
+    let start = std::time::Instant::now();
+    loop {
+        // Read before the step, so the step below runs after them.
+        let status = exited();
+        let late = start.elapsed() > bound;
+        let last = match step() {
+            Ok(value) => return Ok((value, start.elapsed())),
+            Err(last) => last,
+        };
+        if let Some(status) = status {
+            return Err(GaveUp::Exited { status, last });
+        }
+        if late {
+            return Err(GaveUp::Stuck { last });
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// karyos#1351: a provisioning wait ends with its step's value as soon as
+/// the step answers, at once when the process has exited, and at the bound
+/// when the process still runs; each ending says what the step last saw.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_provisioning_wait_ends_on_its_step_an_exit_or_the_bound() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use std::time::{Duration, Instant};
+    let pause = Duration::from_millis(1);
+    let hour = Duration::from_secs(3600);
+    // The step answers on its third call: its value, well within the bound.
+    let mut calls = 0;
+    let (value, took) = await_step(
+        hour,
+        pause,
+        || None,
+        || {
+            calls += 1;
+            if calls == 3 {
+                Ok(calls)
+            } else {
+                Err(format!("call {calls}"))
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(value, 3);
+    assert!(took < hour);
+    // The process exited: given up on at once, never at the bound, with
+    // the status and what the step last saw.
+    let start = Instant::now();
+    let status = ExitStatus::from_raw(2 << 8);
+    let gave_up = await_step(
+        hour,
+        pause,
+        || Some(status),
+        || Err::<(), _>("no socket".to_owned()),
+    );
+    assert_eq!(
+        gave_up,
+        Err(GaveUp::Exited {
+            status,
+            last: "no socket".to_owned()
+        })
+    );
+    assert!(start.elapsed() < hour);
+    // It exited after it made the step possible: the step still counts.
+    assert_eq!(
+        await_step(hour, pause, || Some(status), || Ok::<_, String>(7)).map(|(value, _)| value),
+        Ok(7)
+    );
+    // The process runs and the step never answers: given up on once the
+    // bound passed, not before.
+    let bound = Duration::from_millis(50);
+    let start = Instant::now();
+    let gave_up = await_step(
+        bound,
+        pause,
+        || None,
+        || Err::<(), _>("not logged".to_owned()),
+    );
+    assert_eq!(
+        gave_up,
+        Err(GaveUp::Stuck {
+            last: "not logged".to_owned()
+        })
+    );
+    assert!(start.elapsed() > bound);
+}
+
 /// What a runner offering `incompatible-driver` provides (FORMAT.md,
 /// Incompatible driver): two `karyos-admission-stub`s, one refusing every
 /// client's version and one admitting it at `VERSION + 1`, and their
@@ -3500,7 +3633,9 @@ mod incompatible_host {
     mod linux {
         use std::path::{Path, PathBuf};
         use std::process::{Child, Command, Stdio};
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
+
+        use super::super::{GaveUp, PROVISIONING_BOUND, await_step};
 
         /// A running stub: killed and waited for when dropped.
         pub(crate) struct Stub {
@@ -3527,7 +3662,7 @@ mod incompatible_host {
         impl Stub {
             pub(crate) fn start(root: &Path, mode: &str) -> Self {
                 let dir = root.join(mode);
-                let child = Command::new(binary())
+                let mut child = Command::new(binary())
                     .arg("--dir")
                     .arg(&dir)
                     .args(["--mode", mode])
@@ -3535,16 +3670,35 @@ mod incompatible_host {
                     .stderr(Stdio::inherit())
                     .spawn()
                     .unwrap();
-                // Listening once its socket exists.
-                let start = Instant::now();
-                while !dir.join(karyos_sys::ipc::SOCKET_NAME).exists() {
-                    assert!(
-                        start.elapsed() < Duration::from_secs(10),
-                        "karyos-admission-stub --mode {mode} did not listen"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
+                // Listening once its socket exists; a stub that exited
+                // never will (karyos#1351). Its output is the test's own
+                // standard error.
+                let socket = dir.join(karyos_sys::ipc::SOCKET_NAME);
+                let listening = await_step(
+                    PROVISIONING_BOUND,
+                    Duration::from_millis(10),
+                    || child.try_wait().ok().flatten(),
+                    || {
+                        if socket.exists() {
+                            Ok(())
+                        } else {
+                            Err(format!("no {}", socket.display()))
+                        }
+                    },
+                );
+                match listening {
+                    Ok(_) => Self { child, dir },
+                    Err(GaveUp::Exited { status, last }) => panic!(
+                        "karyos-admission-stub --mode {mode} exited ({status}) without listening: {last}"
+                    ),
+                    Err(GaveUp::Stuck { last }) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!(
+                            "karyos-admission-stub --mode {mode} was running but did not listen within {PROVISIONING_BOUND:?}: {last}"
+                        )
+                    }
                 }
-                Self { child, dir }
             }
 
             pub(crate) fn dir(&self) -> String {
@@ -3619,10 +3773,11 @@ mod archive_host {
     pub(crate) mod linux {
         use std::ffi::CString;
         use std::path::PathBuf;
-        use std::process::{Child, Command, Stdio};
+        use std::process::{Child, Command, ExitStatus, Stdio};
+        use std::sync::{Mutex, PoisonError};
         use std::time::{Duration, Instant};
 
-        use super::super::abi;
+        use super::super::{GaveUp, PROVISIONING_BOUND, abi, await_step};
 
         /// The recorded stream and the Archive's control streams
         /// (FORMAT.md, Archive replays). The replay target's stream, 1041,
@@ -3640,13 +3795,22 @@ mod archive_host {
         pub(crate) const UNTIMED: i32 = 26;
         const REQUESTS: i32 = 1030;
         const RESPONSES: i32 = 1031;
+        /// What karyosd logs, at its default level, once it has started
+        /// (`Daemon::log_started` of `karyos-tools`): its streams, their
+        /// guards and its Archive exist, and it serves clients from then
+        /// on.
+        const STARTED: &str = "karyosd started";
 
         /// A karyosd of the runner's: stopped with SIGTERM, a bounded
         /// wait, then SIGKILL, when dropped.
         pub(crate) struct Karyosd {
-            child: Child,
+            child: Mutex<Child>,
             root: PathBuf,
             log: PathBuf,
+            /// When it was spawned.
+            spawned: Instant,
+            /// The provisioning steps done, with how long each waited.
+            steps: Mutex<Vec<(String, Duration)>>,
         }
 
         /// The karyosd binary: `KARYOS_KARYOSD`, else built with cargo
@@ -3669,6 +3833,16 @@ mod archive_host {
             /// clients time out after `liveness` of silence when given,
             /// else after karyosd's default.
             pub(crate) fn start_with(name: &str, liveness: Option<&str>) -> Self {
+                Self::start_with_arguments(name, liveness, &[])
+            }
+
+            /// As [`Karyosd::start_with`], with `more` arguments after
+            /// the runner's own.
+            pub(crate) fn start_with_arguments(
+                name: &str,
+                liveness: Option<&str>,
+                more: &[&str],
+            ) -> Self {
                 let root = std::env::temp_dir()
                     .join(format!("karyos-conformance-{name}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&root);
@@ -3708,35 +3882,152 @@ mod archive_host {
                     .args(["--archive-control", &format!("{REQUESTS},{RESPONSES}")])
                     .args(["--archive-anchor-interval", "3600s"])
                     .args(["--record", &format!("{RECORDED}:1")])
+                    .args(more)
                     .stdout(Stdio::from(out.try_clone().unwrap()))
                     .stderr(Stdio::from(out))
                     .spawn()
                     .unwrap();
-                Self { child, root, log }
+                Self {
+                    child: Mutex::new(child),
+                    root,
+                    log,
+                    spawned: Instant::now(),
+                    steps: Mutex::new(Vec::new()),
+                }
             }
 
+            /// karyosd's output so far.
+            fn output(&self) -> String {
+                std::fs::read_to_string(&self.log).unwrap_or_default()
+            }
+
+            /// karyosd's exit status, once it has exited.
+            fn exited(&self) -> Option<ExitStatus> {
+                self.child
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .try_wait()
+                    .ok()
+                    .flatten()
+            }
+
+            /// The steps done so far: those that waited a millisecond or
+            /// more with how long, and how many waited less.
+            fn steps(&self) -> String {
+                let steps = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
+                let (slow, fast): (Vec<_>, Vec<_>) = steps
+                    .iter()
+                    .partition(|(_, waited)| *waited >= Duration::from_millis(1));
+                let mut listed: Vec<String> = slow
+                    .iter()
+                    .map(|(what, waited)| format!("{what} {waited:.1?}"))
+                    .collect();
+                if !fast.is_empty() {
+                    listed.push(format!("{} under 1 ms", fast.len()));
+                }
+                if listed.is_empty() {
+                    "none".to_owned()
+                } else {
+                    listed.join(", ")
+                }
+            }
+
+            /// Fails the run with `what`, what the runner sees of karyosd
+            /// now (karyos#1351) and karyosd's output.
             fn fail(&self, what: &str) -> ! {
-                let log = std::fs::read_to_string(&self.log).unwrap_or_default();
-                panic!("archive-replay provisioning: {what}\nkaryosd:\n{log}");
+                let process = match self.exited() {
+                    Some(status) => format!("exited ({status})"),
+                    None => "running".to_owned(),
+                };
+                let socket = self.root.join("driver").join(karyos_sys::ipc::SOCKET_NAME);
+                let socket = if socket.exists() { "present" } else { "absent" };
+                let output = self.output();
+                let started = if output.contains(STARTED) {
+                    "logged"
+                } else {
+                    "not logged"
+                };
+                panic!(
+                    "archive-replay provisioning: {what}\n\
+                     observed {:.1?} after karyosd's spawn: karyosd {process}; its admission \
+                     socket {socket}; its \"{STARTED}\" line {started}; steps done: {}\n\
+                     karyosd's output ({} bytes):\n{output}",
+                    self.spawned.elapsed(),
+                    self.steps(),
+                    output.len(),
+                );
+            }
+
+            /// Prints how long each step of the provisioning waited: in a
+            /// test's captured output, shown when the test fails, it says
+            /// how slow its karyosd was (karyos#1351).
+            #[allow(
+                clippy::print_stderr,
+                reason = "a test's diagnostic output, as ADR-0007 allows in tests"
+            )]
+            fn report(&self) {
+                eprintln!("archive-replay provisioning: {}", self.steps());
+            }
+
+            /// Records that the step `what` is done and how long it took.
+            fn done(&self, what: &str, took: Duration) {
+                self.steps
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((what.to_owned(), took));
+            }
+
+            /// Waits for `step` of the provisioning, named `what`, as
+            /// [`await_step`] does, and records how long it waited. A
+            /// karyosd that exited, or that still runs after
+            /// [`PROVISIONING_BOUND`], fails the run with what `step` last
+            /// saw.
+            fn wait_for<T>(
+                &self,
+                what: &str,
+                pause: Duration,
+                step: impl FnMut() -> Result<T, String>,
+            ) -> T {
+                match await_step(PROVISIONING_BOUND, pause, || self.exited(), step) {
+                    Ok((value, waited)) => {
+                        self.done(what, waited);
+                        value
+                    }
+                    Err(GaveUp::Exited { status, last }) => self.fail(&format!(
+                        "karyosd exited ({status}) while the runner waited for {what}; last seen: {last}"
+                    )),
+                    Err(GaveUp::Stuck { last }) => self.fail(&format!(
+                        "no {what} within {PROVISIONING_BOUND:?}, with karyosd still running; last seen: {last}"
+                    )),
+                }
             }
 
             /// Connects the client and records "r0" to "r9" on the
             /// recorded stream: the client, the recording's id and its
             /// end.
             pub(crate) fn seed(&self) -> (u64, u64, u64) {
-                let deadline = Duration::from_secs(20);
+                // karyosd binds its admission socket first and serves it
+                // last, once its streams and its Archive exist, and the
+                // Archive makes its files durable before that: on a busy
+                // disk the socket is there for many seconds before a
+                // client is answered, and a connect made meanwhile answers
+                // `timeout` after its own 5 s (karyos#1351). So the runner
+                // waits for karyosd's own word that it started, and
+                // connects then.
+                self.wait_for("start of karyosd", Duration::from_millis(10), || {
+                    if self.output().contains(STARTED) {
+                        Ok(())
+                    } else {
+                        Err(format!("no \"{STARTED}\" line in its output"))
+                    }
+                });
                 let dir = CString::new(self.root.join("driver").to_str().unwrap()).unwrap();
-                let start = Instant::now();
-                let client = loop {
-                    let (status, client, _) = abi::client_connect(&dir);
-                    if status == 0 {
-                        break client;
+                let client = self.wait_for("client of karyosd", Duration::from_millis(20), || {
+                    match abi::client_connect(&dir) {
+                        (0, client, _) => Ok(client),
+                        (status, ..) => Err(format!("karyos_client_connect answered {status}")),
                     }
-                    if start.elapsed() > deadline {
-                        self.fail(&format!("no client of karyosd (status {status})"));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                };
+                });
                 let (status, publication, _) =
                     abi::client_add_publication(client, c"karyos:ipc", RECORDED, 24);
                 if status != 0 {
@@ -3750,28 +4041,28 @@ mod archive_host {
                     client_id: 1,
                     deadline_ns: 10_000_000_000,
                 };
+                let connecting = Instant::now();
                 let (status, archive) = abi::archive_connect(client, &options);
                 if status != 0 {
                     self.fail(&format!("no Archive connection ({status})"));
                 }
+                self.done("Archive connection", connecting.elapsed());
                 // The recording once it is past `last`, the start of the
                 // last message offered, which, one frame, is then recorded
                 // whole: its id and position.
                 let recorded_past = |last: u64| {
-                    let start = Instant::now();
-                    loop {
+                    let what = format!("recording past {last}");
+                    self.wait_for(&what, Duration::from_millis(10), || {
                         let (status, recordings) = abi::archive_recordings(archive, 0, 16);
-                        if let Some(&(id, position)) = recordings.first()
-                            && status == 0
-                            && position > last
-                        {
-                            break (id, position);
+                        match recordings.first() {
+                            Some(&(id, position)) if status == 0 && position > last => {
+                                Ok((id, position))
+                            }
+                            _ => Err(format!(
+                                "karyos_archive_list answered {status} with {recordings:?}"
+                            )),
                         }
-                        if start.elapsed() > deadline {
-                            self.fail(&format!("not recorded past {last}: {recordings:?}"));
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+                    })
                 };
                 let mut last = 0;
                 for index in 0..10u8 {
@@ -3787,45 +4078,81 @@ mod archive_host {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     let message = format!("r{index}");
-                    let start = Instant::now();
-                    last = loop {
+                    let what = format!("offer of {message}");
+                    last = self.wait_for(&what, Duration::from_millis(1), || {
                         let (status, accepted) =
                             abi::publication_offer_on(publication, 0, message.as_bytes(), 16);
                         if status == 0 {
-                            break abi::accepted_fields(&accepted).unwrap().1;
-                        }
-                        if start.elapsed() > deadline {
-                            self.fail(&format!("{message} not offered ({status})"));
+                            return Ok(abi::accepted_fields(&accepted).unwrap().1);
                         }
                         let _ = abi::client_poll(client);
-                        std::thread::sleep(Duration::from_millis(1));
-                    };
+                        Err(format!("karyos_publication_offer answered {status}"))
+                    });
                 }
                 let _ = abi::publication_close(publication);
                 let (recording, end) = recorded_past(last);
                 let _ = abi::archive_close(archive);
+                self.report();
                 (client, recording, end)
             }
         }
 
         impl Drop for Karyosd {
             fn drop(&mut self) {
+                let child = self.child.get_mut().unwrap_or_else(PoisonError::into_inner);
+                // A karyosd that already exited was waited for: its pid
+                // is no longer its own, and is not signalled.
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = std::fs::remove_dir_all(&self.root);
+                    return;
+                }
                 let _ = Command::new("kill")
-                    .args(["-TERM", &self.child.id().to_string()])
+                    .args(["-TERM", &child.id().to_string()])
                     .status();
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_secs(10) {
-                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
                         let _ = std::fs::remove_dir_all(&self.root);
                         return;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = std::fs::remove_dir_all(&self.root);
             }
         }
+    }
+}
+
+/// karyos#1351: a karyosd that exits fails the provisioning at once, not
+/// at the bound, and the failure names the step the runner waited for and
+/// what it saw: the exit status, that karyosd never logged its start, and
+/// karyosd's output, here its one line about the argument it refused.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore = "starts karyosd, which Miri's isolation forbids")]
+fn a_karyosd_that_exits_fails_the_provisioning_at_once_with_what_was_seen() {
+    let karyosd =
+        archive_host::linux::Karyosd::start_with_arguments("exits", None, &["--no-such-option"]);
+    let start = std::time::Instant::now();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| karyosd.seed()))
+        .expect_err("a karyosd that refused its arguments was seeded");
+    assert!(
+        start.elapsed() < PROVISIONING_BOUND,
+        "{:?}",
+        start.elapsed()
+    );
+    let message = failure.downcast_ref::<String>().unwrap();
+    for part in [
+        "karyosd exited (exit status: 2) while the runner waited for start of karyosd",
+        "last seen: no \"karyosd started\" line in its output",
+        "karyosd exited (exit status: 2); its admission socket absent",
+        "its \"karyosd started\" line not logged; steps done: none",
+        "karyosd: ",
+        "--no-such-option",
+    ] {
+        assert!(message.contains(part), "no {part:?} in:\n{message}");
     }
 }
 
