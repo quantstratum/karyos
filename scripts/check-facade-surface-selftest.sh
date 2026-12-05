@@ -382,6 +382,14 @@ refused "$(printf '%s\n' \
     'pub struct Flag<const B: bool, T>(pub Option<T>);' \
     'pub const LEAK: Flag<{ 1 >= 0 }, CycleError> = Flag(None);')" \
     "karyos/src/lib.rs:$after: $unread"
+# Two comparisons: the first `>` closes the brace and the brace closes
+# the list, so no bracket is left open or closes with none open, and the
+# `=` of the second `>=` would end the type. Only the kind of each
+# bracket that closes tells (PR #1360 review).
+refused "$(printf '%s\n' \
+    'pub struct Flags<const A: bool, const B: bool, T>(pub Option<T>);' \
+    'pub const LEAK: Flags<{ 1 > 0 }, { 2 >= 1 }, CycleError> = Flags(None);')" \
+    "karyos/src/lib.rs:$after: $unread"
 refused 'pub struct Leak(pub [u8; 1 << 2], pub CycleError);' \
     "karyos/src/lib.rs:$((after - 1)): $unread"
 # A field that is not public is not API, after a field whose type has an
