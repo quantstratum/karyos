@@ -29,13 +29,11 @@
 //!   trust file read, the catalog and journals the agent makes durable
 //!   before it reports, and its first two calls). Each runs on a thread of
 //!   its own ([`START_THREAD`]), which ends with it, while the caller's
-//!   thread, the driver's only owner, serves the driver (karyos#1356). A
-//!   client admitted meanwhile is answered on the control streams once the
-//!   server runs: its requests wait on REQ, which the server's
-//!   subscription holds from before the driver is first served, behind
-//!   the daemon's own requests for its boot recordings, and its grants
-//!   wait in the driver's audit queue (64; one more is dropped, counted
-//!   and logged as a hole).
+//!   thread, the driver's only owner, serves the driver (karyos#1356).
+//!   Those cycles answer probes and tools and admit no client: the daemon
+//!   asked its driver to hold each `Hello` until the start is declared. So
+//!   no client exists before the first cycle of the daemon's loop, which
+//!   is also the one that asks for the boot recordings, as before.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -632,50 +630,6 @@ impl DaemonArchive {
             options.trusted_network,
         )
         .map_err(|error| ArchiveStartError::Agent(error.to_string()))?;
-        let handle = ArchiveStartError::Handle;
-        let reading = Requests(driver.subscribe(requests, Role::Required).map_err(handle)?);
-        let writing = Responses(driver.publication(responses).map_err(handle)?);
-        let retention = match (options.retention_responses, retention_stream) {
-            (Some(id), Some(stream)) => Some((
-                id,
-                Arc::new(Mutex::new(Responses(
-                    driver.publication(stream).map_err(handle)?,
-                ))),
-            )),
-            _ => None,
-        };
-        let mut requester = Requester {
-            requests: Some(driver.concurrent_publication(requests).map_err(handle)?),
-            responses: Some(
-                driver
-                    .subscribe(responses, Role::Optional)
-                    .map_err(handle)?,
-            ),
-            queued: Vec::new(),
-            waiting: Vec::new(),
-            started: Vec::new(),
-            next: 1,
-        };
-        // The boot recordings are asked for here, before the driver is
-        // first served: their requests are then ahead of any client's on
-        // the request stream, so a client admitted while the Archive
-        // starts finds them started, as one admitted later does
-        // (karyos#1356). The server reads them once the agent runs, so
-        // after the trace recording is declared (ADR-0117, point 9). A
-        // request the stream does not take now is offered by the first
-        // cycles, as all of them were.
-        for record in &options.records {
-            requester.ask(Asked::Start(*record), "karyos:ipc");
-        }
-        if let Some(trace) = &options.trace {
-            let record = RecordOption {
-                stream_id: trace.stream_id,
-                session_id: trace.session_id,
-                sync: karyos_archive::segment::SyncPolicy::PerSegment,
-            };
-            requester.ask(Asked::Start(record), "karyos:ipc");
-        }
-        let _ = requester.serve();
         // The replicas' stores are opened on a thread of their own while
         // the driver is served here; their subscriptions are the driver's,
         // taken here.
@@ -702,6 +656,29 @@ impl DaemonArchive {
         )
         .map_err(replica_error)?;
         let handle = ArchiveStartError::Handle;
+        let reading = Requests(driver.subscribe(requests, Role::Required).map_err(handle)?);
+        let writing = Responses(driver.publication(responses).map_err(handle)?);
+        let retention = match (options.retention_responses, retention_stream) {
+            (Some(id), Some(stream)) => Some((
+                id,
+                Arc::new(Mutex::new(Responses(
+                    driver.publication(stream).map_err(handle)?,
+                ))),
+            )),
+            _ => None,
+        };
+        let requester = Requester {
+            requests: Some(driver.concurrent_publication(requests).map_err(handle)?),
+            responses: Some(
+                driver
+                    .subscribe(responses, Role::Optional)
+                    .map_err(handle)?,
+            ),
+            queued: Vec::new(),
+            waiting: Vec::new(),
+            started: Vec::new(),
+            next: 1,
+        };
         let trace = match trace_stream {
             Some(stream) => {
                 control.push(stream);
@@ -740,6 +717,17 @@ impl DaemonArchive {
                 .filter(|trace| trace.clock.is_some())
                 .map_or(std::time::Duration::ZERO, |trace| trace.calibration_wait),
         };
+        for record in &options.records {
+            archive.requester.ask(Asked::Start(*record), "karyos:ipc");
+        }
+        if let Some(trace) = &options.trace {
+            let record = RecordOption {
+                stream_id: trace.stream_id,
+                session_id: trace.session_id,
+                sync: karyos_archive::segment::SyncPolicy::PerSegment,
+            };
+            archive.requester.ask(Asked::Start(record), "karyos:ipc");
+        }
         archive.release_idle_requester();
         Ok((archive, control))
     }
@@ -1167,27 +1155,33 @@ mod tests {
         let mut host = host(&dir, &base, 0);
         let owner = std::thread::current().id();
 
-        // The start waits until the driver was served three times.
+        // The start waits until the driver was served three times. Nothing
+        // may panic while it waits: the scope would wait for the start,
+        // which waits for the third cycle, and the test would hang where
+        // it should fail. What each cycle saw is kept and asserted once
+        // the start has returned.
         let (served, wait) = std::sync::mpsc::channel();
-        let mut cycles = 0_u32;
+        let mut cycles = Vec::new();
         let name = serving_while(
             host.driver_mut(),
             |driver| {
-                assert_eq!(std::thread::current().id(), owner);
-                let _ = driver.do_work().unwrap();
-                cycles += 1;
-                if cycles == 3 {
-                    served.send(()).unwrap();
+                cycles.push((std::thread::current().id(), driver.do_work().is_ok()));
+                if cycles.len() == 3 {
+                    let _ = served.send(());
                 }
             },
             move || {
-                wait.recv().unwrap();
+                let _ = wait.recv();
                 std::thread::current().name().map(str::to_owned)
             },
         )
         .unwrap();
         assert_eq!(name.as_deref(), Some(START_THREAD));
-        assert!(cycles >= 3, "{cycles}");
+        assert!(cycles.len() >= 3, "{cycles:?}");
+        assert!(
+            cycles.iter().all(|cycle| *cycle == (owner, true)),
+            "{owner:?}: {cycles:?}"
+        );
 
         // A start that returns at once: the driver is still served once.
         let mut cycles = 0_u32;

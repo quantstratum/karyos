@@ -25,9 +25,13 @@
 //! for as long as the disk takes; the thread that owns the driver runs duty
 //! cycles meanwhile. A readiness probe therefore reads `starting` until the
 //! start is declared complete (R-CORE-35; `quantstratum-docs:
-//! karyos/design/ipc-admission-server.md`, "Readiness"), and a client's
-//! `Hello` is admitted as at any other time (the same document,
-//! "Connections"); the Archive answers its requests once it has started.
+//! karyos/design/ipc-admission-server.md`, "Readiness"). A client's
+//! `Hello` is held until then, unanswered: the daemon asks its driver for
+//! that (`EmbeddedDriver::hold_hellos_until_startup_complete`), so that
+//! its readiness and its admission agree and no client exchanges a
+//! message on a stream before its boot recording has joined. The client
+//! waits within its own attach timeout and is admitted by the first cycle
+//! after the start, as it was when the socket was not served.
 //!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
@@ -439,6 +443,10 @@ impl Daemon {
                 Box::new(SystemClock::new()),
             )
             .map_err(StartError::Driver)?;
+            // No client before the start is declared, below: a `Hello`
+            // waits on its connection while probes are answered
+            // (karyos#1356).
+            driver.hold_hellos_until_startup_complete();
             if options.trace_network {
                 set_network_trace_hooks(&mut driver, options.driver.max_trace_journals);
             }
@@ -463,6 +471,7 @@ impl Daemon {
                     // for the disk. The duty cycles run here meanwhile, on
                     // the thread that owns the driver, so a probe is
                     // answered `starting` and never left in the backlog.
+                    // They admit no client: its `Hello` is held.
                     let (archive, control) = crate::daemon_archive::DaemonArchive::start(
                         driver,
                         &options.terms,
@@ -638,10 +647,8 @@ impl Daemon {
 
     fn serve(mut self, stop: &AtomicBool) -> Shutdown {
         // This loop drives the conductor with the idle strategy of the
-        // start, which holds the driver's spin meter. A client admitted
-        // while the Archive started is logged here, now that a subscriber
-        // exists.
-        let mut clients = self.log_clients(0);
+        // start, which holds the driver's spin meter.
+        let mut clients = self.driver().clients();
         while !stop.load(Ordering::Acquire) {
             let work = self.cycle();
             self.log_capabilities();

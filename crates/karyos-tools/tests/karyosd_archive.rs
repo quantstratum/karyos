@@ -1496,22 +1496,6 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The request stream, counting the requests it accepted.
-struct CountedRequests {
-    inner: Requests,
-    accepted: usize,
-}
-
-impl ControlRequests for CountedRequests {
-    fn send(&mut self, message: &[u8]) -> bool {
-        let sent = self.inner.send(message);
-        if sent {
-            self.accepted += 1;
-        }
-        sent
-    }
-}
-
 /// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
 /// orchestrator's exec probe does (R-CORE-35): its line and exit status.
 fn probe(dir: &Path) -> (String, Option<i32>) {
@@ -1550,20 +1534,22 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
 
 /// karyos#1356, R-CORE-35 (quantstratum-docs:
 /// karyos/design/ipc-admission-server.md, "Readiness"): `karyosd` serves
-/// its admission socket while its Archive starts.
+/// its admission socket while its Archive starts. It answers probes, and
+/// it holds a client's `Hello` until it has started.
 ///
 /// The start is held open for as long as the test needs, with no timing:
 /// the trust file is a FIFO, the Archive's start reads it before it opens
 /// its catalog, and that read ends when the test has written the file.
 /// Until then every probe, more of them than the socket's backlog holds,
-/// is answered `starting` within its timeout; a client's `Hello` is
-/// admitted, its handles on the control streams are granted and its
-/// request is accepted; and the start line is not logged. After it the
-/// start line is logged, the probe reads `ready`, the early client is
-/// logged, its grant is audited and its request is answered: with the boot
-/// recording, which the daemon asked for ahead of any client's request.
+/// is answered `starting` within its timeout; a client that connects is
+/// not admitted; and the start line is not logged. After it the start
+/// line is logged, the probe reads `ready`, and the client's one `Hello`,
+/// made during the start, is admitted. Whatever that client then
+/// publishes on the stream recorded at boot is in the recording from its
+/// first message: no client exchanges anything before the boot recording
+/// has joined.
 #[test]
-fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
+fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     /// More probes than connections wait in the admission socket's
     /// backlog: unanswered, they would fill it (five did at main).
     const PROBES: usize = 12;
@@ -1629,43 +1615,90 @@ fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
             log(&log_path)
         );
     }
-    // A client's Hello is admitted, as on any driver that is starting; it
-    // takes its handles on the control streams and sends a request.
-    let context = Context::builder()
-        .dir(&dir)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .unwrap();
-    let mut client = Client::connect(context).unwrap_or_else(|error| {
-        panic!("a Hello while karyosd starts: {error}\n{}", log(&log_path))
+
+    // A client connects during the start, once, with an attach timeout
+    // longer than the test holds the start. Once admitted it publishes on
+    // the stream recorded at boot, then replays the recording from its
+    // start.
+    let (admitted, was_admitted) = std::sync::mpsc::channel();
+    let client_dir = dir.clone();
+    let client = std::thread::spawn(move || {
+        let context = Context::builder()
+            .dir(&client_dir)
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let mut client = Client::connect(context)
+            .unwrap_or_else(|error| panic!("the Hello made while karyosd started: {error}"));
+        let _ = admitted.send(());
+        let mut publication = client
+            .add_exclusive_publication("karyos:ipc", StreamId::new(STREAM))
+            .unwrap();
+        let (mut sent, start) = (0u32, Instant::now());
+        while sent < MESSAGES {
+            assert!(start.elapsed() < Duration::from_secs(60), "sent {sent}");
+            let _ = client.poll();
+            match publication.offer(&sent.to_le_bytes()) {
+                Ok(_) => sent += 1,
+                Err(
+                    OfferError::NotConnected | OfferError::BackPressured | OfferError::AdminAction,
+                ) => std::thread::sleep(Duration::from_millis(1)),
+                Err(error) => panic!("offer: {error}"),
+            }
+        }
+        // Listed until what it wrote is stable: the recorder has caught up
+        // with every accepted message.
+        let written = |listing: &Listing| {
+            listing
+                .recordings
+                .first()
+                .map(|recorded| match recorded.state {
+                    RecordingState::Recording { written, .. } => written,
+                    _ => 0,
+                })
+        };
+        let mut listing = list(&mut client);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "{listing:?}");
+            std::thread::sleep(Duration::from_millis(50));
+            let again = list(&mut client);
+            let stable = written(&again).is_some() && written(&again) == written(&listing);
+            listing = again;
+            if stable {
+                break;
+            }
+        }
+        assert_eq!(listing.recordings.len(), 1, "{listing:?}");
+        let recorded = &listing.recordings[0];
+        let length = written(&listing).unwrap() - recorded.start;
+        let replay_id = replay(&mut client, recorded.recording_id, recorded.start, length);
+        let replayed = read_replay(&client_dir, replay_id, MESSAGES);
+        client.remove_publication(publication);
+        drop(client);
+        replayed
     });
-    let requests = client
-        .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
-        .unwrap();
-    let responses = client
-        .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
-        .unwrap();
-    let mut lister = RecordingLister::new(
-        ListerConfig::new(0xC6),
-        CountedRequests {
-            inner: Requests(requests),
-            accepted: 0,
-        },
-        Responses(responses),
-    );
-    lister.start();
-    assert_eq!(lister.poll(), ListPoll::Pending);
-    assert_eq!(
-        lister.transports_mut().0.accepted,
-        1,
-        "request not accepted"
-    );
-    assert_eq!(
-        probe(&dir),
-        ("starting".to_owned(), Some(1)),
-        "{}",
-        log(&log_path)
-    );
+
+    // For a second of probes the start is still held, and the client is
+    // not admitted: a karyosd that admitted during its start would have
+    // answered it within milliseconds.
+    let observed = Instant::now();
+    while observed.elapsed() < Duration::from_secs(1) {
+        assert_eq!(
+            probe(&dir),
+            ("starting".to_owned(), Some(1)),
+            "{}",
+            log(&log_path)
+        );
+        assert!(
+            matches!(
+                was_admitted.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ),
+            "a client was admitted, or its connect failed, while karyosd started:\n{}",
+            log(&log_path)
+        );
+    }
     assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
 
     // The start goes on once the trust file can be read. Opening the FIFO
@@ -1697,64 +1730,35 @@ fn karyosd_answers_probes_and_admits_a_client_while_its_archive_starts() {
         log(&log_path)
     );
 
-    // The client admitted during the start is logged once karyosd logs,
-    // and the grant it took then is audited once the Archive runs.
-    until(
-        &mut daemon,
-        &log_path,
-        "the early client in the log",
-        || {
-            log(&log_path).lines().any(|line| {
+    // The Hello made during the start is admitted now, on the connection
+    // it was made on, and logged after the start line.
+    assert!(
+        was_admitted.recv_timeout(Duration::from_secs(60)).is_ok(),
+        "the client that connected during the start was not admitted after it:\n{}",
+        log(&log_path)
+    );
+    until(&mut daemon, &log_path, "the client in the log", || {
+        log(&log_path)
+            .lines()
+            .skip_while(|line| !line.contains(STARTED))
+            .any(|line| {
                 ["clients changed", "clients=1", "before=0"]
                     .iter()
                     .all(|part| line.contains(part))
             })
-        },
-    );
-    let granted = [
-        "archive control stream granted".to_owned(),
-        format!("pid=Some({})", std::process::id()),
-        format!("stream_id={REQUESTS}"),
-    ];
-    until(&mut daemon, &log_path, "audit of the early grant", || {
-        log(&log_path)
-            .lines()
-            .any(|line| granted.iter().all(|part| line.contains(part)))
     });
-    // And the request sent during the start is answered. It lists the
-    // boot recording: the daemon's own request for it is ahead of this
-    // client's on the request stream, as for a client admitted later.
-    let start = Instant::now();
-    let listing = loop {
-        assert!(
-            start.elapsed() < Duration::from_secs(60),
-            "no listing:\n{}",
-            log(&log_path)
-        );
-        let _ = client.poll();
-        match lister.poll() {
-            ListPoll::Done(listing) => break listing,
-            ListPoll::Pending => std::thread::sleep(Duration::from_millis(1)),
-            other => panic!("listing: {other:?}"),
-        }
-    };
+    // Every message it published is in the boot recording, from the
+    // first: the recording had joined before any client could publish.
+    let replayed = client
+        .join()
+        .unwrap_or_else(|_| panic!("the client failed:\n{}", log(&log_path)));
     assert_eq!(
-        listing.recordings.len(),
-        1,
-        "{listing:?}\n{}",
+        replayed,
+        (0..MESSAGES).collect::<Vec<_>>(),
+        "{}",
         log(&log_path)
-    );
-    // Two pages: the one asked for during the start, which the Archive
-    // answered with the recording, and the page after it, which ends the
-    // listing. The first was not asked for again.
-    assert_eq!(
-        lister.transports_mut().0.accepted,
-        2,
-        "the page sent during the start was asked for again"
     );
 
-    drop(lister);
-    drop(client);
     assert!(daemon.stop().success(), "{}", log(&log_path));
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);

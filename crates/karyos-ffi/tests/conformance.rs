@@ -4010,11 +4010,11 @@ mod archive_host {
                 // binds it, also while its Archive starts (karyos#1356),
                 // and the Archive makes its files durable before the
                 // start is complete: on a busy disk that takes many
-                // seconds (karyos#1351). A client connected meanwhile is
-                // admitted, but the Archive answers no request yet, so
-                // the seeding's Archive connection would spend its
-                // deadline on the start. So the runner waits for
-                // karyosd's own word that it started, and connects then.
+                // seconds (karyos#1351). A connect made meanwhile is held
+                // and answered once karyosd has started, or answers
+                // `timeout` after its own 5 s if the start takes longer.
+                // So the runner waits for karyosd's own word that it
+                // started, and connects then.
                 self.wait_for("start of karyosd", Duration::from_millis(10), || {
                     if self.output().contains(STARTED) {
                         Ok(())
