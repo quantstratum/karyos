@@ -161,12 +161,12 @@ serves it from `do_work`; a client process attaches with
 | `karyos-trace` | Trace records, sampling, clock calibration, histograms, the trace report | On the data path through the driver's and the clients' trace hooks; its analysis surface is supported |
 | `karyos-codec`, `karyos-codec-derive` | The message codec runtime of ADR-0036 and its derive macro | Implemented; the Archive's and the Cluster's messages use it |
 | `karyos-archive` | Recording, catalog, replay, recording groups, integrity journals, retention, replication | Implemented; in a product's process or in `karyosd` |
-| `karyos-tiering` | The Archive's object storage client (S3 over TLS 1.3) | Implemented |
+| `karyos-tiering` | The Archive's object storage client (S3 over TLS 1.3) and the `karyos-tiering` binary, offline tiering of an Archive directory | Implemented |
 | `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
 | `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
 | `karyos` | Public facade | Re-exports the client API only; no Archive or Cluster API |
 | `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.9: clients, publications, subscriptions, the Archive's client and the Cluster client |
-| `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`) | Implemented |
+| `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
 | `karyos-otlp` | OTLP export of the agent's metrics | Implemented |
 | `karyos-control` | The agent's API v1 relayed over mutual TLS 1.3 | Implemented |
