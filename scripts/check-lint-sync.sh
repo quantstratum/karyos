@@ -101,6 +101,9 @@ fi
 # The scripts stay shellcheck-clean, where shellcheck is installed (a
 # directive in a script states each deliberate exception).
 if command -v shellcheck >/dev/null 2>&1; then
+    # Its version, since what it reports differs between versions and a
+    # host's log must say which one judged the scripts (karyos#1382).
+    echo "lint-sync: shellcheck $(shellcheck --version | sed -n 's/^version: //p')"
     if ! shellcheck "$root"/scripts/*.sh; then
         echo 'a script under scripts/ has shellcheck findings' >&2
         status=1
