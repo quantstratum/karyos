@@ -486,6 +486,55 @@ fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
     }
 }
 
+/// karyos#1376 review: the same condition changes what the verifier says
+/// of a purge whose floor moved and whose purge record is not chained: a
+/// crash between the two, or an intent that stays outstanding because its
+/// recheck fails. The ranges below the floor were a read error that
+/// failed the command; they are now `inconsistent` with
+/// `shortened_index`, beside the ranges still held. The Archive's start
+/// lists nothing for them, since the outstanding intent excuses them
+/// there; the verifier does not read the intents, so until the purge
+/// record is chained it reports as missing what was purged on purpose.
+#[test]
+fn verify_reports_a_purge_with_no_record_yet_as_a_shortened_index() {
+    let dir = std::env::temp_dir().join(format!("karyos-verify-purging-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, &dir, 1, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = open_journal(&dir);
+    for index in 0..6u8 {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
+        store.append(at, &bytes).unwrap();
+        journal.seal_segment(1, at, &bytes, false).unwrap();
+    }
+    store.sync().unwrap();
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+    drop(journal);
+    assert!(dir.join(format!("{:016x}.floor", 1)).exists());
+    assert!(!dir.join(format!("{:016x}-{:016x}.seg", 1, 0)).exists());
+
+    let (status, out, err) = run(&[&dir], &[]);
+    assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("recording 1 ["))
+        .collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    for (index, line) in lines.iter().enumerate() {
+        let range = format!("[{}, {})", index * 4096, (index + 1) * 4096);
+        assert!(line.contains(&range), "{line}");
+        assert!(line.contains("inconsistent"), "{line}");
+        assert_eq!(line.contains("shortened_index"), index < 2, "{line}");
+        assert_eq!(line.contains("untrusted_evidence"), index >= 2, "{line}");
+    }
+    assert!(!out.contains("purged"), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_store_that_cannot_be_opened_is_an_error_not_a_shortened_index() {
     use std::os::unix::fs::PermissionsExt as _;

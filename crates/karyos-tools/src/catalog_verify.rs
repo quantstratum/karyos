@@ -1181,7 +1181,9 @@ impl Stores {
         // store holds before anything is allocated for it. Below the
         // store's start the bytes are missing as they are above its end: a
         // leading segment is gone, and no purge or offload record says why,
-        // or the range would not be read (karyos#1376).
+        // or the range would not be read (karyos#1376). A purge whose
+        // floor moved and whose record is not chained yet reads the same:
+        // the verifier does not read the purge intents.
         if start > end || end > store.written() || start < store.start() {
             return RangeBytes::Missing;
         }
