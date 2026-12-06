@@ -351,8 +351,9 @@ of the earlier gated tree and of the additional rows, and the paragraph on
 and no gate reads them: `make fmt-check`, `make lint-sync`,
 `make deps-check` and `CHANGELOG_RELEASE=1 make changelog-check` pass on
 the release head, `make lint-sync` with ShellCheck 0.11.0. Every row of
-the table is for that tree; none is historical. Each job ran under its host's gate lock with its timeout
-inside the lock, at the pinned toolchain: Rust 1.99.0 on the hosts, with
+the table is for that tree; none is historical. Each job ran under its
+host's gate lock with its timeout inside the lock, at the pinned
+toolchain: Rust 1.99.0 on the hosts, with
 `RUSTUP_AUTO_INSTALL=0`, and in the `rust:1.99` image, which installs
 1.99.0 from `rust-toolchain.toml`. The jobs of a host ran one after
 another in one clone of that tree, made fresh for them with no target
