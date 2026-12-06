@@ -135,9 +135,17 @@ karyos#975 (the first two).
 
 ## Process runs on a stalled host (karyos#1383)
 
-The real-process tests judge a run's liveness (every client finished
-within the case's steps; a held leader deposed) on whatever host runs
-them, and a host that does not run the servers for longer than an
+The real-process tests judge a run's liveness on whatever host runs
+them: a smoke run's is that every client finished within the case's
+steps; a held run's is the election alone (another server led a later
+term within the hold's bound, and the held server was deposed). A held
+run does not require its clients to finish, since the hold spends some
+of the steps: a client it leaves unfinished is accounted for by the
+safety checks instead (its request was left by a server that stopped
+leading, lost by a core, sent again after a silence, or is with the
+server that still leads the term that took it), and a run in which no
+server took the request passes as "held run inconclusive on recovery"
+with how many clients, which is not the stalled host's verdict. A host that does not run the servers for longer than an
 election timeout (another project's build, a disk that stalls a sync)
 can fail a liveness check that the cores would meet on a host that ran
 them. The runs therefore measure their own stall and say so:
@@ -166,8 +174,9 @@ them. The runs therefore measure their own stall and say so:
 - **The verdict** (`w1::settled`). Safety is judged first and is never
   excused: one leader a term, the same state at the same applied index,
   no proposal accepted and in no log entry, no silent retry, no request
-  left with a server that no longer leads its term. A liveness failure on
-  a run that did not stall fails as before. A liveness failure on a
+  left with a server that no longer leads its term. A liveness failure
+  (a smoke run's unfinished client; a held run's missing election or
+  deposition) on a run that did not stall fails as before. A liveness failure on a
   stalled run is **inconclusive: host stalled**, printed with the
   figures, and the case is run once more inside the same test: the
   second run must pass; a second inconclusive run, or any failure, fails
