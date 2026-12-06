@@ -2077,3 +2077,157 @@ fn a_trace_recording_without_entries_is_found_from_its_seals() {
     );
     assert!(out.contains("time verdict: no_evidence"), "{out}");
 }
+
+/// A `Publish` record of journal 7, generation 1, stating `uncertainty`.
+fn trace_record(time: u64, uncertainty: u64) -> karyos_trace::stream::StreamMessage {
+    use karyos_trace::{ObservedTime, Point, PublicationId, RECORD_WORDS, TraceIds, TraceRecord};
+    let trace = TraceRecord {
+        point: Point::Publish,
+        publication: PublicationId {
+            driver: [1, 2],
+            registration: 3,
+            stream_id: 4,
+            session_id: 5,
+            incarnation: 6,
+        },
+        lane: 0,
+        position: time,
+        ids: TraceIds {
+            trace_id: [time, 1],
+            span_id: 1,
+            parent_span_id: 0,
+            message_id: time,
+        },
+        observed: ObservedTime {
+            time,
+            clock: 1,
+            epoch: 1,
+            uncertainty,
+        },
+        subscriber: None,
+        packet: None,
+        network: None,
+        root: true,
+    };
+    // The observation, then the collection stamp (time, clock, epoch).
+    let mut words = [0u64; RECORD_WORDS];
+    for (word, value) in words
+        .iter_mut()
+        .zip(trace.encode().unwrap().into_iter().chain([time, 1, 1]))
+    {
+        *word = value;
+    }
+    karyos_trace::stream::StreamMessage::Record(karyos_trace::stream::StreamRecord {
+        journal: 7,
+        generation: 1,
+        sequence: time,
+        words,
+    })
+}
+
+/// karyos#1377: verify names why a trace recording's records have no
+/// evidence when they state an uncertainty past the granularity the
+/// recording declares, from the recording's own bytes: how many, against
+/// which granularity, the largest, on a line of its own, in the verdict
+/// and in the JSON. A record at the granularity exactly is not one, and
+/// another recording alone reports none.
+#[test]
+fn verify_names_the_records_past_the_declared_granularity() {
+    use karyos_archive::integrity::time::{Source, SyncState};
+    use karyos_archive::integrity::time_evidence::{Entry, EntryStore, NO_BOUND, entries_dir};
+    use karyos_trace::stream::{DriverSelf, JournalFacts, StreamMessage};
+
+    let root = std::env::temp_dir().join(format!("karyos-verify-past-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = Archive { root };
+    let dir = archive.dir();
+    std::fs::create_dir_all(entries_dir(&dir)).unwrap();
+    std::fs::create_dir_all(archive.anchors()).unwrap();
+    let mut bytes = trace_frame(&StreamMessage::DriverSelf(DriverSelf {
+        namespace: 1,
+        namespace_inode: 9,
+        clock: [0, 0, 0, 5, 77],
+        granularity: 1000,
+    }));
+    bytes.extend(trace_frame(&StreamMessage::Facts(JournalFacts {
+        journal: 7,
+        generation: 1,
+        kind: 2,
+        time_namespace: 1,
+        provenance: karyos_trace::ClockProvenance::HostMonotonic.word(),
+    })));
+    for (time, uncertainty) in [(5_000, 1000), (6_000, 1001), (7_000, 1956)] {
+        bytes.extend(trace_frame(&trace_record(time, uncertainty)));
+    }
+    let length = bytes.len() as u64;
+    let mut recording = SegmentStore::create(
+        StdDisk,
+        &dir,
+        7,
+        Geometry::new(4096, 8192).unwrap(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    recording.append(0, &bytes).unwrap();
+    recording.sync().unwrap();
+    drop(recording);
+    let mut sealed = open_journal(&dir);
+    sealed.seal_segment(7, 0, &bytes, false).unwrap();
+    drop(sealed);
+    // The entry the Archive gives such records: no clock, no bound.
+    let unbounded = Entry {
+        source: Source::NotStated,
+        sync_state: SyncState::NotStated,
+        clock: [0; 5],
+        recording: 7,
+        start: 0,
+        end: length,
+        min_time: 6000,
+        max_time: 7000,
+        granularity: 0,
+        bound_min_ns: NO_BOUND,
+        bound_max_ns: NO_BOUND,
+        calibration: [0; 32],
+        utc_reference: [0; 32],
+        tick_fs: 0,
+    };
+    let mut store = EntryStore::open(StdDisk, &dir).unwrap();
+    store.append(&unbounded).unwrap();
+    drop(store);
+    sign_time_evidence(&archive, &entries_dir(&dir), 1);
+    let (_, out, err) = time_run(&archive, &["--time-requirement", "1000:1000"]);
+    assert_eq!(err, "", "{out}");
+    assert!(
+        out.contains(&format!(
+            "time recording 7 [0, {length}) clock 0:0 no_evidence"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "time recording 7 clock domain 5: 2 records state an uncertainty past the \
+             declared granularity of 1000 ns, the largest 1956 ns: out of session, no_evidence"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.ends_with("time verdict: no_evidence (2 records past the declared granularity)\n"),
+        "{out}"
+    );
+    let (_, out, _) = time_run(&archive, &["--time-requirement", "1000:1000", "--json"]);
+    assert!(
+        out.contains(
+            "\"past_granularity\":[{\"recording\":7,\"domain\":5,\"granularity\":1000,\"records\":2,\"largest\":1956}]"
+        ),
+        "{out}"
+    );
+    // Another recording alone: nothing of 7's.
+    let (_, out, _) = time_run(
+        &archive,
+        &["--time-requirement", "1000:1000", "--recording", "8"],
+    );
+    assert!(!out.contains("past the declared granularity"), "{out}");
+    assert!(out.ends_with("time verdict: no_evidence\n"), "{out}");
+    let _ = std::fs::remove_dir_all(&archive.root);
+}

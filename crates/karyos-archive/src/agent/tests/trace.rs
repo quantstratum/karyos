@@ -134,6 +134,18 @@ fn run(
     snapshot: Snapshot,
     wait: Duration,
 ) -> (Vec<Entry>, u64, Duration) {
+    let (entries, length, took, _) = run_counting(name, bytes, snapshot, wait);
+    (entries, length, took)
+}
+
+/// [`run`], and what the agent reported of the records past the declared
+/// granularity, read after its shutdown (karyos#1377).
+fn run_counting(
+    name: &str,
+    bytes: Vec<u8>,
+    snapshot: Snapshot,
+    wait: Duration,
+) -> (Vec<Entry>, u64, Duration, Vec<TracePastGranularity>) {
     let dir = temp_dir(name);
     std::fs::create_dir(dir.join(DIR)).unwrap();
     let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
@@ -163,12 +175,13 @@ fn run(
         .unwrap();
     assert_eq!(id, 1);
     std::thread::sleep(Duration::from_millis(50));
+    let past = agent.trace_past_reports();
     let stopped = Instant::now();
     agent.shutdown().unwrap();
     let took = stopped.elapsed();
     let entries = read_sealed(StdDisk, &dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (entries, length, took)
+    (entries, length, took, past.read())
 }
 
 /// The entries tile `[0, length)` of recording 1, in order.
@@ -299,4 +312,59 @@ fn a_trace_declaration_needs_a_store_and_a_clock() {
     ));
     agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1377: the records only their own uncertainty put out of session
+/// are counted on the handle, per recording, with the declared clock's
+/// domain and granularity, the first and the largest uncertainty, and
+/// final once the recording stopped; a recording whose records are within
+/// the granularity, or out of session by another rule, reports nothing.
+#[test]
+fn the_records_past_the_granularity_are_counted_on_the_handle() {
+    let mut bytes = frame(&StreamMessage::DriverSelf(OWN));
+    bytes.extend(frame(&facts(7, 1, 1, 2)));
+    for (time, uncertainty) in [(5_000, 1000), (6_000, 1001), (7_000, 1956), (8_000, 1200)] {
+        bytes.extend(frame(&record(7, 1, time, uncertainty)));
+    }
+    let (entries, length, _, past) = run_counting(
+        "trace-past",
+        bytes,
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert_tiled(&entries, length);
+    // The record within it has the declared clock; the three past it none.
+    assert!(
+        entries.iter().any(|entry| entry.clock == CLOCK.clock)
+            && entries.iter().any(|entry| entry.clock == [0; 5]),
+        "{entries:?}"
+    );
+    let [past] = past[..] else {
+        panic!("{past:?}");
+    };
+    assert_eq!(
+        (past.recording, past.domain, past.granularity),
+        (1, 5, 1000)
+    );
+    assert_eq!(
+        (past.records, past.first, past.largest, past.stopped),
+        (3, 1001, 1956, true)
+    );
+    // Within the granularity: nothing.
+    let (_, _, _, past) = run_counting(
+        "trace-past-within",
+        stream(2, &[5_000, 6_000]),
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert!(past.is_empty(), "{past:?}");
+    // Out of session for its provenance: not this count.
+    let (entries, _, _, past) = run_counting(
+        "trace-past-opaque",
+        stream(0, &[5_000, 6_000]),
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert!(entries.iter().all(|entry| entry.clock == [0; 5]));
+    assert!(past.is_empty(), "{past:?}");
 }

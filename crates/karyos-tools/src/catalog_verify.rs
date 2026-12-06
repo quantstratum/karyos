@@ -90,7 +90,11 @@ Usage: karyos-catalog verify <dir> [--trust FILE] [--anchors HEX=DIR]...
                  no time verdict is reported. A trace recording's losses
                  (ADR-0117) are reported beside it, each sealed range
                  with the lost journal and sequences, and the verdict is
-                 then never met: no_evidence, capture incomplete.
+                 then never met: no_evidence, capture incomplete. Its
+                 records that state an uncertainty past the granularity
+                 the recording declares (karyosd --archive-trace-clock)
+                 are counted beside it too, with the largest: they are
+                 out of session and have no evidence.
                  Without it, a trace recording's entries are judged
                  against the requirement the recording carries for
                  their clock domain (karyosd --archive-time-requirement),
@@ -473,6 +477,10 @@ pub struct TimeReport {
     /// its sealed range. Each makes the verdict `no_evidence` for
     /// capture, never `met`.
     pub losses: Vec<RangeLoss>,
+    /// The records of each trace recording that state an uncertainty
+    /// past the granularity it declares (ADR-0117, point 2; karyos#1377):
+    /// why their entries name no clock.
+    pub past: Vec<RecordsPast>,
     /// The requirements the recordings carry, by recording (karyos#1128):
     /// they decide the verdicts unless `--time-requirement` overrides them.
     pub recorded: Vec<(u64, karyos_trace::stream::TimeRequirement)>,
@@ -496,6 +504,26 @@ pub struct RangeLoss {
     /// What was lost: the journal (0 for ring records whose journal is
     /// unknown) and the first and last lost sequence.
     pub loss: karyos_trace::stream::StreamLoss,
+}
+
+/// The records of a trace recording that only their own uncertainty put
+/// out of session (ADR-0117, point 2; karyos#1377): each states more than
+/// the granularity of the clock the recording's first message declares,
+/// which is the one `karyosd --archive-trace-clock` gave its Archive. Read
+/// from the recording's own sealed bytes, by the rule the Archive applied
+/// when it produced the entries; no entry holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordsPast {
+    /// The trace recording.
+    pub recording: u64,
+    /// The declared clock's domain.
+    pub domain: u64,
+    /// The declared granularity, in ns.
+    pub granularity: u64,
+    /// How many records.
+    pub records: u64,
+    /// The largest uncertainty among them, in ns.
+    pub largest: u64,
 }
 
 /// The time verdict of `args.dir`'s entries against its requirement,
@@ -544,7 +572,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
             .collect()
     };
     let mut gaps = coverage(&args.dir, &dir, &entries)?;
-    let (mut losses, carried) = trace_reading(&args.dir, &entries)?;
+    let (mut losses, carried, mut past) = trace_reading(&args.dir, &entries)?;
     // A recording that carries a requirement and has no entry: its sealed
     // ranges are uncovered, `no_evidence`, never silent.
     for (recording, start, end) in sealed_ranges(&args.dir, &dir)? {
@@ -593,6 +621,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
     if let Some(recording) = args.recording {
         gaps.retain(|(subject, _, _)| *subject == recording);
         losses.retain(|loss| loss.recording == recording);
+        past.retain(|past| past.recording == recording);
     }
     let length = time_evidence::ENTRY_LENGTH as u64;
     let mut at = 0u64;
@@ -642,6 +671,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
         entries: out,
         gaps,
         losses,
+        past,
         recorded,
         applied: args.time_requirement,
         verdict,
@@ -650,12 +680,15 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
 
 /// The loss messages of each trace recording among the subjects of
 /// `entries` (ADR-0117, point 5), each in the sealed range that holds it,
-/// and the time requirements each carries (karyos#1128).
+/// the time requirements each carries (karyos#1128), and its records past
+/// the granularity it declares (karyos#1377).
 /// A recording is a trace recording when its first message is the trace
 /// stream's self message; its sealed bytes are read in position order and
 /// walked as [`karyos_archive::integrity::trace_evidence::fold`] walks
 /// them. Bytes the store no longer serves end the walk of that recording:
-/// the integrity report says why.
+/// the integrity report says why. The records past the granularity come
+/// from a second walk of the same bytes, against the clock the
+/// recording's first message declares.
 ///
 /// # Errors
 ///
@@ -663,7 +696,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
 fn trace_reading(
     archive: &std::path::Path,
     entries: &[time_evidence::Entry],
-) -> Result<(Vec<RangeLoss>, Carried), VerifyError> {
+) -> Result<(Vec<RangeLoss>, Carried, Vec<RecordsPast>), VerifyError> {
     use karyos_archive::integrity::time_producer::EventClock;
     use karyos_archive::integrity::trace_evidence::{TraceSession, fold};
     let mut carried = Carried::new();
@@ -694,6 +727,7 @@ fn trace_reading(
         granularity: 0,
     };
     let mut losses = Vec::new();
+    let mut past = Vec::new();
     for subject in subjects {
         let mut seals: Vec<(u64, u64)> = records
             .iter()
@@ -703,6 +737,9 @@ fn trace_reading(
         seals.sort_unstable();
         seals.dedup();
         let mut session = TraceSession::new();
+        // The same frames against the declared clock: only this walk
+        // tells a record past the granularity from the others.
+        let mut stated = TraceSession::new();
         let Some(mut at) = seals.first().map(|&(start, _)| start) else {
             continue;
         };
@@ -719,9 +756,14 @@ fn trace_reading(
                 break;
             };
             let folded = fold(&mut session, &clock, &bytes, at);
-            if session.own().is_none() {
+            let Some(own) = session.own() else {
                 break;
-            }
+            };
+            let declared = EventClock {
+                clock: own.clock,
+                granularity: own.granularity,
+            };
+            let _ = fold(&mut stated, &declared, &bytes, at);
             losses.extend(folded.losses.iter().map(|&(_, loss)| RangeLoss {
                 recording: subject,
                 start,
@@ -733,10 +775,23 @@ fn trace_reading(
         if !session.requirements().is_empty() {
             let _ = carried.insert(subject, session.requirements().clone());
         }
+        let seen = stated.past_granularity();
+        if let Some(own) = session.own()
+            && seen.records > 0
+        {
+            let [.., domain, _] = own.clock;
+            past.push(RecordsPast {
+                recording: subject,
+                domain,
+                granularity: own.granularity,
+                records: seen.records,
+                largest: seen.largest,
+            });
+        }
     }
     match stores.error {
         Some(error) => Err(error),
-        None => Ok((losses, carried)),
+        None => Ok((losses, carried, past)),
     }
 }
 
@@ -954,14 +1009,37 @@ pub fn time_text(report: &TimeReport) -> String {
             loss.loss.last
         );
     }
-    if report.losses.is_empty() {
+    for past in &report.past {
+        let _ = writeln!(
+            out,
+            "time recording {} clock domain {}: {} records state an uncertainty past the declared granularity of {} ns, the largest {} ns: out of session, no_evidence",
+            past.recording, past.domain, past.records, past.granularity, past.largest
+        );
+    }
+    // Why the verdict is not an unqualified one: the losses, and the
+    // records past the declared granularity (karyos#1377).
+    let mut reasons = Vec::new();
+    if !report.losses.is_empty() {
+        reasons.push(format!(
+            "capture incomplete: {} losses",
+            report.losses.len()
+        ));
+    }
+    let records = report
+        .past
+        .iter()
+        .fold(0u64, |sum, past| sum.saturating_add(past.records));
+    if records > 0 {
+        reasons.push(format!("{records} records past the declared granularity"));
+    }
+    if reasons.is_empty() {
         let _ = writeln!(out, "time verdict: {}", verdict_name(report.verdict));
     } else {
         let _ = writeln!(
             out,
-            "time verdict: {} (capture incomplete: {} losses)",
+            "time verdict: {} ({})",
             verdict_name(report.verdict),
-            report.losses.len()
+            reasons.join("; ")
         );
     }
     out
@@ -1008,12 +1086,23 @@ pub fn time_json(report: &TimeReport) -> String {
             )
         })
         .collect();
+    let past: Vec<String> = report
+        .past
+        .iter()
+        .map(|past| {
+            format!(
+                "{{\"recording\":{},\"domain\":{},\"granularity\":{},\"records\":{},\"largest\":{}}}",
+                past.recording, past.domain, past.granularity, past.records, past.largest
+            )
+        })
+        .collect();
     format!(
-        "{{\"verdict\":\"{}\",\"entries\":[{}],\"gaps\":[{}],\"losses\":[{}]}}",
+        "{{\"verdict\":\"{}\",\"entries\":[{}],\"gaps\":[{}],\"losses\":[{}],\"past_granularity\":[{}]}}",
         verdict_name(report.verdict),
         entries.join(","),
         gaps.join(","),
-        losses.join(",")
+        losses.join(","),
+        past.join(",")
     )
 }
 

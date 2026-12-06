@@ -566,6 +566,14 @@ pub struct DaemonArchive {
     /// journal (`--archive-calibration-wait`, ADR-0117 point 7); zero
     /// without a declared clock.
     trace_wait: std::time::Duration,
+    /// The agent's reports of the trace records past the declared
+    /// granularity (karyos#1377), read again when they change.
+    trace_past: karyos_archive::agent::TracePastReports,
+    /// Their change count as last read.
+    trace_past_seen: u64,
+    /// The recordings whose first such record is logged, each with
+    /// whether its totals are logged too.
+    trace_past_logged: Vec<(u64, bool)>,
 }
 
 impl std::fmt::Debug for DaemonArchive {
@@ -725,6 +733,7 @@ impl DaemonArchive {
             })??
         };
         let chained_at_start = agent.catalog_records_chained_at_start();
+        let trace_past = agent.trace_past_reports();
         let conflict_at_start = (
             agent.catalog_records_in_conflict_at_start(),
             agent.recordings_in_conflict_at_start(),
@@ -749,6 +758,9 @@ impl DaemonArchive {
                 .trace
                 .filter(|trace| trace.clock.is_some())
                 .map_or(std::time::Duration::ZERO, |trace| trace.calibration_wait),
+            trace_past,
+            trace_past_seen: 0,
+            trace_past_logged: Vec::new(),
         };
         for record in &options.records {
             archive.requester.ask(Asked::Start(*record), "karyos:ipc");
@@ -789,6 +801,9 @@ impl DaemonArchive {
         self.server.host_mut().inner.finish_ended();
         let _ = self.requester.serve();
         self.release_idle_requester();
+        // After the answers are read: a recording whose stop was just
+        // answered has its totals in this cycle (karyos#1377).
+        self.report_trace_past();
         let (agent, host) = self.server.agent_and_host_mut();
         let replicated = self.replications.duty(agent, host.driver_mut())
             | self.replicas.duty(host.driver_mut());
@@ -892,6 +907,32 @@ impl DaemonArchive {
         }
     }
 
+    /// Logs the trace records that only their own uncertainty put out of
+    /// session (ADR-0117, point 2; karyos#1377), as the agent reports
+    /// them ([`ArchiveHandle::trace_records_past_granularity`]): each
+    /// states an uncertainty larger than the granularity
+    /// `--archive-trace-clock` declares, so it has no time evidence, and
+    /// its entry does not say why. One warning when the first of a
+    /// recording is reported, with the recording, the clock domain, the
+    /// declared granularity and that record's uncertainty; one more with
+    /// the recording's totals once it stopped. Never a line per record,
+    /// and nothing for a recording whose records are all in session. A
+    /// record is reported when its entry is produced, so once the range
+    /// that holds it is sealed. The trace recording is durable per
+    /// segment and its segments are 128 MiB, about 466,000 records of 288
+    /// bytes: that is at the close of the record's segment or, for most
+    /// runs, at the recording's stop, where both lines are written, in
+    /// this order (karyos#1390 asks for it sooner). A cycle that finds
+    /// the reports unchanged reads one atomic.
+    fn report_trace_past(&mut self) {
+        let changes = self.trace_past.changes();
+        if changes == self.trace_past_seen {
+            return;
+        }
+        self.trace_past_seen = changes;
+        log_trace_past(&self.trace_past.read(), &mut self.trace_past_logged, false);
+    }
+
     /// How much longer than its linger the stop of the boot recordings may
     /// take: the trace recording's calibration wait, which its stop
     /// applies to its last ranges (ADR-0117, point 7).
@@ -969,6 +1010,10 @@ impl DaemonArchive {
         if let Err(error) = stopped {
             tracing::warn!(?error, "archive agent shutdown error");
         }
+        // The totals no cycle logged: of a trace recording the agent's own
+        // shutdown stopped, or one whose production ended before its stop.
+        let mut logged = self.trace_past_logged;
+        log_trace_past(&self.trace_past.read(), &mut logged, true);
         // The replays that ended are finished now, past their linger or not.
         host.inner.finish_all_ended();
         host.inner.into_driver()
@@ -1046,6 +1091,62 @@ const CONFLICTS_LOGGED: usize = 32;
 /// The recordings a conflict line lists: the first [`CONFLICTS_LOGGED`].
 fn conflicts_logged(recordings: &[u64]) -> &[u64] {
     recordings.get(..CONFLICTS_LOGGED).unwrap_or(recordings)
+}
+
+/// Which lines a report of trace records past the declared granularity
+/// is due (karyos#1377), `logged` holding each recording already logged
+/// with whether its totals are: the first occurrence, once per
+/// recording, and the totals, once, when the recording has `stopped` or
+/// at the `last` reading, the daemon's shutdown.
+fn trace_past_due(
+    recording: u64,
+    stopped: bool,
+    last: bool,
+    logged: &mut Vec<(u64, bool)>,
+) -> (bool, bool) {
+    let first = logged.iter().all(|(known, _)| *known != recording);
+    if first {
+        logged.push((recording, false));
+    }
+    let totals = logged
+        .iter_mut()
+        .find(|(known, _)| *known == recording)
+        .is_some_and(|(_, totalled)| (stopped || last) && !std::mem::replace(totalled, true));
+    (first, totals)
+}
+
+/// Logs what `reports` are due by [`trace_past_due`].
+fn log_trace_past(
+    reports: &[karyos_archive::agent::TracePastGranularity],
+    logged: &mut Vec<(u64, bool)>,
+    last: bool,
+) {
+    for report in reports {
+        let (first, totals) = trace_past_due(report.recording, report.stopped, last, logged);
+        if first {
+            tracing::warn!(
+                recording = report.recording,
+                clock_domain = report.domain,
+                granularity_ns = report.granularity,
+                uncertainty_ns = report.first,
+                "trace record past the declared granularity: it states a larger uncertainty \
+                 than --archive-trace-clock declares, so it is out of session and has no time \
+                 evidence; the recording's totals are logged when it stops"
+            );
+        }
+        if totals {
+            tracing::warn!(
+                recording = report.recording,
+                clock_domain = report.domain,
+                granularity_ns = report.granularity,
+                records = report.records,
+                largest_uncertainty_ns = report.largest,
+                stopped = report.stopped,
+                "trace records past the declared granularity, totals: each is out of session \
+                 and has no time evidence"
+            );
+        }
+    }
 }
 
 /// Runs `start` on a thread of its own ([`START_THREAD`]) and `serve` on
@@ -1434,6 +1535,26 @@ mod tests {
         );
         assert_ne!(clock(1).clock, clock(2).clock);
         assert_eq!(clock(1).granularity, 1000);
+    }
+
+    /// karyos#1377: a recording's first record past the declared
+    /// granularity is due one line, its totals one more once it stopped
+    /// or at the daemon's last reading, and no report is due either twice.
+    #[test]
+    fn a_recording_past_the_granularity_is_due_two_lines() {
+        let mut logged = Vec::new();
+        assert_eq!(trace_past_due(4, false, false, &mut logged), (true, false));
+        // More of its records, still running: nothing.
+        assert_eq!(trace_past_due(4, false, false, &mut logged), (false, false));
+        assert_eq!(trace_past_due(4, true, false, &mut logged), (false, true));
+        assert_eq!(trace_past_due(4, true, false, &mut logged), (false, false));
+        assert_eq!(trace_past_due(4, true, true, &mut logged), (false, false));
+        // One first reported when already stopped: both at once.
+        assert_eq!(trace_past_due(9, true, false, &mut logged), (true, true));
+        // One never marked stopped: its totals at the last reading.
+        assert_eq!(trace_past_due(11, false, false, &mut logged), (true, false));
+        assert_eq!(trace_past_due(11, false, true, &mut logged), (false, true));
+        assert_eq!(logged, [(4, true), (9, true), (11, true)]);
     }
 
     /// A conflict line lists the first recordings, [`CONFLICTS_LOGGED`]
