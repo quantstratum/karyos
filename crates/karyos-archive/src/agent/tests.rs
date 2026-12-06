@@ -7928,9 +7928,11 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
 /// whose store does not open (one file of its segment gone). The start
 /// reconciles what it can, names the recording `purge reconcile` with the
 /// store's error, and leaves the intent outstanding: no purge record is
-/// chained, at this start or the next. With the file put back, the next
-/// start reconciles the intent, names nothing, and the purge record is
-/// chained.
+/// chained, at this start or the next. With every file of the recording
+/// moved aside the start names it all the same, with no segment found:
+/// moving the files aside is no way out. With the files put back, the
+/// next start reconciles the intent, names nothing, and the purge record
+/// is chained.
 #[test]
 fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     use crate::integrity::SealKind;
@@ -7981,11 +7983,81 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
         agent.shutdown().unwrap();
         assert!(!purged(&dir), "{run}");
     }
+    let rest = recording_files(&dir, id);
+    for (name, _) in &rest {
+        std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+    }
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(
+        agent.recordings_unrecovered_at_start(),
+        [Unrecovered::new(
+            id,
+            UnrecoveredCause::PurgeReconcile,
+            SegmentError::NotFound { recording: id }.to_string()
+        )]
+    );
+    agent.shutdown().unwrap();
+    assert!(!purged(&dir));
+    for (name, _) in &rest {
+        std::fs::rename(aside.join(name), dir.join(name)).unwrap();
+    }
     std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     assert_eq!(agent.recordings_unrecovered_at_start(), []);
     agent.shutdown().unwrap();
     assert!(purged(&dir));
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389: an offloaded recording whose offload record is chained and
+/// whose files are then moved aside, whole. Its reconcile finds no segment
+/// and fails, so the start names it `offload reconcile` at every start and
+/// refuses a purge of it `offloaded`: moving the files aside is no way out
+/// for this cause, and a local copy record with no file behind it is not
+/// left to count. With the files put back, the next start reconciles it
+/// and names nothing.
+#[test]
+fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
+    use crate::server::RetentionAnswer;
+
+    let Some((dir, id, _)) = two_segments_copied("offload-aside") else {
+        return;
+    };
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let files = recording_files(&dir, id);
+    for (name, _) in &files {
+        std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+    }
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(
+            agent.recordings_unrecovered_at_start(),
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::OffloadReconcile,
+                SegmentError::NotFound { recording: id }.to_string()
+            )],
+            "{run}"
+        );
+        assert_eq!(
+            answered(agent.post_purge(id, 8192, 1 + run, 9)),
+            RetentionAnswer::Refused("offloaded".to_owned()),
+            "{run}"
+        );
+        agent.shutdown().unwrap();
+    }
+    for (name, _) in &files {
+        std::fs::rename(aside.join(name), dir.join(name)).unwrap();
+    }
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    agent.shutdown().unwrap();
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
     std::fs::remove_dir_all(&aside).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

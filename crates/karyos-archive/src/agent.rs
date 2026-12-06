@@ -1204,7 +1204,8 @@ pub enum UnrecoveredCause {
     /// a replication and a verification of it fail (karyos#1389).
     OffloadReconcile,
     /// A recording with a purge intent a crash left outstanding whose
-    /// store does not open: the intent stays outstanding (karyos#1389).
+    /// store does not open, or that has no segment file at all: the intent
+    /// stays outstanding (karyos#1389).
     PurgeReconcile,
 }
 

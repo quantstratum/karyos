@@ -345,7 +345,8 @@ impl<D: Disk + Clone> State<D> {
     /// now, then completed or cancelled. An intent that cannot be
     /// reconciled (no integrity journal or copy catalog, a store or
     /// journal error) stays outstanding until a later start. A recording
-    /// whose store does not open is returned, so the start reports it
+    /// whose store does not open, or that has no segment file at all (its
+    /// files moved aside), is returned, so the start reports it
     /// (karyos#1389).
     pub(super) fn reconcile_purges(&mut self) -> Vec<super::Unrecovered> {
         let mut unrecovered = Vec::new();
@@ -367,7 +368,17 @@ impl<D: Disk + Clone> State<D> {
             };
             let mut store = match open_stopped(&self.disk, &self.dir, &recording) {
                 Ok(Some(store)) => store,
-                Ok(None) => continue,
+                // No segment file at all: the intent is no more
+                // reconcilable than with a store that does not open.
+                Ok(None) => {
+                    unrecovered.push(super::Unrecovered {
+                        recording: id,
+                        cause: super::UnrecoveredCause::PurgeReconcile,
+                        error: crate::segment::SegmentError::NotFound { recording: id }
+                            .to_string(),
+                    });
+                    continue;
+                }
                 Err(answer) => {
                     unrecovered.push(super::Unrecovered {
                         recording: id,
