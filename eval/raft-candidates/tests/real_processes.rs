@@ -905,7 +905,7 @@ mod w1 {
                 &extras,
                 // One CLOCK_MONOTONIC for every process on Linux only:
                 // elsewhere each process stamps from its own origin.
-                cfg!(target_os = "linux"),
+                ONE_CLOCK,
             )
         );
         let recorded = record::merge(processes);
@@ -1979,11 +1979,26 @@ mod w1 {
         })
     }
 
+    /// Whether every process of a run stamps its records from one clock:
+    /// Linux's `CLOCK_MONOTONIC`, which `host_monotonic_ns` in
+    /// `crates/karyos-sys/src/host_clock.rs` reads there. On every other
+    /// target that function counts from each process's own first call (an
+    /// `Instant` origin per process), so records of different processes
+    /// merged by their stamps are in no order the run had, and nothing that
+    /// orders them across processes may judge a run there
+    /// (`the_simulators_checks_are_read_only_under_one_clock`).
+    pub const ONE_CLOCK: bool = cfg!(target_os = "linux");
+
     /// The simulator's safety checks of a process run's outcome
     /// (`check::all` through `workloads::outcome`: one leader a term, a
     /// linearizable history, no divergent prefix, and the rest), which no
-    /// host excuses (PR #1394 review); an outcome the harness could not
-    /// build fails as well.
+    /// host excuses (PR #1394 review), where the processes share one clock
+    /// ([`ONE_CLOCK`]): the checks read every process's records in the
+    /// order of their stamps, so elsewhere they would judge an order the
+    /// run never had (a follower's durable entry after the leader's reply
+    /// to it, karyos#1383's gate on studiom4), and a run there is judged
+    /// per server only, as before karyos#1383. An outcome the harness
+    /// could not build fails everywhere.
     ///
     /// # Errors
     ///
@@ -1991,6 +2006,7 @@ mod w1 {
     pub fn simulated(ran: &Ran) -> Result<(), String> {
         match &ran.outcome {
             Err(error) => Err(format!("the harness could not judge the run: {error:?}")),
+            Ok(_) if !ONE_CLOCK => Ok(()),
             Ok(outcome) => outcome
                 .safety
                 .clone()
@@ -2750,15 +2766,21 @@ fn a_held_run_separates_the_election_from_what_no_host_excuses() {
         );
     }
     // The simulator's safety checks come first, whatever the marks say
-    // (PR #1394 review), and so does an outcome the harness could not
-    // build.
+    // (PR #1394 review), where the processes share one clock; elsewhere
+    // they are not read, and the verdict is the marks'. An outcome the
+    // harness could not build fails everywhere.
     for marks in [&[held(true), deposed, orphaned][..], &[held(false)][..]] {
         let mut violated = run(marks, true);
         violated.outcome.as_mut().unwrap().safety = Err(undecided());
-        let Judged::Failed(why) = held_run_judged(&case, 300, &violated) else {
-            panic!("a safety violation passed: {marks:?}");
-        };
-        assert!(why.contains("the simulator's safety checks"), "{why}");
+        let judged = held_run_judged(&case, 300, &violated);
+        if w1::ONE_CLOCK {
+            let Judged::Failed(why) = judged else {
+                panic!("a safety violation passed: {marks:?}");
+            };
+            assert!(why.contains("the simulator's safety checks"), "{why}");
+        } else {
+            assert_eq!(judged, held_run_judged(&case, 300, &run(marks, true)));
+        }
         let mut unbuilt = run(marks, true);
         unbuilt.outcome = Err(karyos_sim::harness::workloads::RunError::Count);
         assert!(
@@ -2772,6 +2794,32 @@ fn a_held_run_separates_the_election_from_what_no_host_excuses() {
 /// tests: which one does not matter to them.
 fn undecided() -> karyos_sim::harness::check::Violation {
     karyos_sim::harness::check::Violation::Undecided { explored: 0 }
+}
+
+/// The simulator's cross-process checks are read only where the processes
+/// share one clock (PR #1394's gate of 076a594f): Linux, the one target
+/// where `crates/karyos-sys/src/host_clock.rs` reads one
+/// `CLOCK_MONOTONIC` for every process. On any other target each process
+/// stamps from its own origin, the merged order is not the run's, and a
+/// judge that read `outcome.safety` there failed OpenRaft's smoke and held
+/// runs on studiom4 with a follower's durable entry after the leader's
+/// reply. This pins both halves, so that neither changes alone.
+#[test]
+fn the_simulators_checks_are_read_only_under_one_clock() {
+    use karyos_sim::harness::workloads::RunError;
+
+    assert_eq!(w1::ONE_CLOCK, cfg!(target_os = "linux"));
+    let mut violated = ran_with(Vec::new());
+    violated.outcome.as_mut().unwrap().safety = Err(undecided());
+    if cfg!(target_os = "linux") {
+        assert!(w1::simulated(&violated).is_err());
+    } else {
+        assert_eq!(w1::simulated(&violated), Ok(()));
+    }
+    // An outcome the harness could not build fails on every target.
+    let mut unbuilt = ran_with(Vec::new());
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(w1::simulated(&unbuilt).is_err());
 }
 
 /// A smoke run and a W1 run are judged whole (PR #1394 review): the
@@ -2812,12 +2860,17 @@ fn a_run_fails_the_simulators_safety_checks_and_waits_on_its_clients() {
         if waiting == 0 {
             assert!(why.contains("again 1 times"), "{why}");
         }
-        // A safety violation fails it, whatever waits.
+        // A safety violation fails it, whatever waits, where the
+        // processes share one clock; elsewhere it is not read.
         retried.outcome.as_mut().unwrap().safety = Err(undecided());
-        let Judged::Failed(why) = smoke_judged(&smoke, &retried) else {
-            panic!("a safety violation passed, {waiting} clients waiting");
-        };
-        assert!(why.contains("the simulator's safety checks"), "{why}");
+        if w1::ONE_CLOCK {
+            let Judged::Failed(why) = smoke_judged(&smoke, &retried) else {
+                panic!("a safety violation passed, {waiting} clients waiting");
+            };
+            assert!(why.contains("the simulator's safety checks"), "{why}");
+        } else {
+            assert!(matches!(smoke_judged(&smoke, &retried), Judged::Waited(_)));
+        }
     }
     let mut unbuilt = agreed(three());
     unbuilt.outcome = Err(RunError::Count);
