@@ -2485,6 +2485,34 @@ fn a_hung_runs_record_names_what_still_runs_and_the_hosts_counts() {
     }
 }
 
+/// karyos#1383 (PR #1411 review): on Linux the record reads each
+/// process's threads from its `stat`: this process's entry counts the
+/// tasks `/proc/self/task` lists. Other tests start and end threads
+/// meanwhile, so a reading counts only when the tasks are the same before
+/// and after it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_records_threads_are_each_processs_tasks() {
+    let tasks = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let own = std::process::id();
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let before = tasks();
+        let threads = hung::processes()
+            .into_iter()
+            .find(|proc| proc.pid == own)
+            .map(|proc| proc.threads);
+        if before == tasks() {
+            if threads == u64::try_from(before).ok() {
+                return;
+            }
+            seen.push((before, threads));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no reading matched /proc/self/task: {seen:?}");
+}
+
 /// karyos#1383: the record tells a run's own clients from those of other
 /// runs, one other run per set of peers.
 #[test]
