@@ -377,6 +377,78 @@ fn a_range_its_index_contradicts_is_not_sealed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A write may be longer than a range a start seals: here one write
+/// fills a segment, which is two ranges. It is sealed in those two
+/// ranges; and with a byte of its second half changed, neither half is
+/// sealed, though the bytes of the first are as written: the checksum
+/// the index holds is of the whole write, and no part of a write it
+/// contradicts is attested (the second review of karyos#1403).
+#[test]
+fn a_write_longer_than_a_range_is_sealed_whole_or_not_at_all() {
+    for damaged in [false, true] {
+        let dir = temp_dir("recovered-long-write");
+        let geometry = Geometry::new(4096, 8192).unwrap();
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let id = catalog
+            .start(NewRecording {
+                stream_id: 10,
+                session_id: 3,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry,
+                policy: SyncPolicy::PerSegment,
+                format: format(),
+                required: false,
+            })
+            .unwrap();
+        drop(catalog);
+        let mut store =
+            SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+        let long: Vec<u8> = (0..8192u32).map(|index| index.to_le_bytes()[0]).collect();
+        store.append(0, &long).unwrap();
+        store.append(8192, &write(2)).unwrap();
+        store.sync().unwrap();
+        drop(store);
+        // Stopped as recovered by an Archive that does not seal.
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+        agent.shutdown().unwrap();
+        assert_eq!(seals(&dir, id), Vec::new());
+        if damaged {
+            let path = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[5000] = !bytes[5000];
+            std::fs::write(&path, &bytes).unwrap();
+            for pass in 0..2 {
+                assert_eq!(start(&dir), (sealed(0, 0, 1), Vec::new()), "{pass}");
+                assert_eq!(seals(&dir, id), Vec::new(), "{pass}");
+            }
+        } else {
+            assert_eq!(start(&dir), (sealed(1, 3, 0), Vec::new()));
+            assert_eq!(seals(&dir, id), whole(0));
+            let chain = records(&dir);
+            let of = |start: u64| {
+                chain
+                    .iter()
+                    .find(|record| {
+                        record.subject == id
+                            && record.start == start
+                            && matches!(
+                                record.kind,
+                                SealKind::OpenSegment | SealKind::ClosedSegment
+                            )
+                    })
+                    .unwrap()
+                    .content
+            };
+            assert_eq!(of(0), digest(&long[..4096]));
+            assert_eq!(of(4096), digest(&long[4096..]));
+            assert_eq!(of(8192), digest(&write(2)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A recording sealed at recovery replicates like any other stopped
 /// recording: its bytes in order, each range's seal after its bytes, the
 /// run's and those made at recovery alike, to its end. A replica that

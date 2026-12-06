@@ -108,7 +108,7 @@ use std::path::{Path, PathBuf};
 
 pub use crate::disk::{Disk, StdDisk};
 
-use crate::crc32c::crc32c;
+use crate::crc32c::{Crc32c, crc32c};
 
 /// The default segment length, where the term length divides it.
 pub const DEFAULT_SEGMENT_LENGTH: u64 = 128 << 20;
@@ -270,6 +270,23 @@ impl EntryKind {
 pub const FILL_RECORD: usize = 32;
 /// [`FILL_RECORD`] as an entry length.
 const FILL_RECORD_LEN: u32 = 32;
+
+/// The most [`SegmentStore::matches_index`] reads at once of a write it
+/// checks from its file: a write may be as long as its segment.
+const CHECK_PIECE: usize = 64 << 10;
+
+/// A write longer than the range [`SegmentStore::matches_index`] met it
+/// in: checked whole from its file then, and the checksum, so far, of
+/// its bytes as the ranges hold them, which the range that holds its end
+/// completes.
+#[derive(Debug, Clone, Copy)]
+struct Spanning {
+    /// Where the write starts.
+    start: u64,
+    /// Up to where its bytes are in `crc`.
+    fed: u64,
+    crc: Crc32c,
+}
 
 /// The lost ranges a store records at most; a gap past them is refused
 /// ([`SegmentError::TooManyGaps`]), so the list a read checks is bounded.
@@ -580,6 +597,8 @@ pub struct SegmentStore<D: Disk> {
     /// opening its file for every read (karyos#1001). Dropped before any
     /// segment file is created, cut or removed.
     reader: Option<(u64, D::File)>,
+    /// The write [`SegmentStore::matches_index`] is part way through.
+    spanning: Option<Spanning>,
     /// The lost ranges, in order: reads inside them are refused.
     gaps: Vec<(u64, u64)>,
     /// Finished segments the interval policy syncs at its next tick.
@@ -1048,6 +1067,7 @@ impl<D: Disk> SegmentStore<D> {
             durable: start,
             current: None,
             reader: None,
+            spanning: None,
             gaps: Vec::new(),
             finished: Vec::new(),
             unsynced_behind: None,
@@ -2287,11 +2307,22 @@ impl<D: Disk> SegmentStore<D> {
     /// Whether `bytes`, as read at `position`, are what the index says
     /// was written there: every write the range touches is in the index
     /// of its segment, the writes adjoin over the whole range, and what
-    /// each stored matches the checksum its entry holds of it. A write
-    /// the range holds only a part of is read whole from its file for
-    /// the check. It is the check [`SegmentStore::open_verified`] makes
-    /// of a whole recording, made of one range: a store opened by
+    /// each stored matches the checksum its entry holds of it. It is the
+    /// check [`SegmentStore::open_verified`] makes of a whole recording,
+    /// made of one range: a store opened by
     /// [`SegmentStore::open_indexed`] has not made it (karyos#1391).
+    ///
+    /// A write the range holds only a part of, which may be as long as a
+    /// segment, is checked whole from its file, read in pieces of at most
+    /// 64 KiB, and `bytes` must agree with the file where they hold it.
+    /// That is done once for a write when the ranges are given in order,
+    /// each starting where the one before ended: the later ranges of the
+    /// write are not read again, their bytes are added to a checksum of
+    /// the write as the ranges hold it, and the range that holds the
+    /// write's end is refused when that checksum is not the entry's. So
+    /// each byte is read once for the check beside the caller's own read,
+    /// whatever the length of a write, and the memory used does not grow
+    /// with it.
     ///
     /// # Errors
     ///
@@ -2386,9 +2417,10 @@ impl<D: Disk> SegmentStore<D> {
     }
 
     /// Whether what `entry` stored matches the checksum it holds of it:
-    /// taken from `bytes`, read at `position`, where they hold it whole,
-    /// and otherwise from its file, which must then agree with `bytes`
-    /// where the two overlap. A recorded loss matches nothing.
+    /// taken from `bytes`, read at `position`, where they hold it whole.
+    /// A write they hold a part of is checked from its file when it is
+    /// first met ([`SegmentStore::spanning_checked`]) and by the checksum
+    /// of its parts from then on. A recorded loss matches nothing.
     fn entry_matches(
         &mut self,
         entry: Entry,
@@ -2400,33 +2432,91 @@ impl<D: Disk> SegmentStore<D> {
             EntryKind::Fill if entry.length >= FILL_RECORD_LEN => FILL_RECORD_LEN,
             EntryKind::Fill | EntryKind::Gap => return Ok(false),
         };
-        let stored = usize::try_from(stored).map_err(|_| SegmentError::PositionOverflow)?;
+        let length = usize::try_from(stored).map_err(|_| SegmentError::PositionOverflow)?;
         let held = entry
             .start
             .checked_sub(position)
             .and_then(|offset| usize::try_from(offset).ok())
-            .and_then(|offset| bytes.get(offset..offset.checked_add(stored)?));
+            .and_then(|offset| bytes.get(offset..offset.checked_add(length)?));
         if let Some(held) = held {
             return Ok(crc32c(held) == entry.data_crc);
         }
-        let mut whole = vec![0u8; stored];
-        self.read(entry.start, &mut whole)?;
-        // Where `bytes` and the write overlap: a suffix of one is a
-        // prefix of the other.
-        let agree = if entry.start < position {
-            let skipped = usize::try_from(position.saturating_sub(entry.start))
-                .map_err(|_| SegmentError::PositionOverflow)?;
-            let tail = whole.get(skipped..).unwrap_or_default();
-            let shared = tail.len().min(bytes.len());
-            tail.get(..shared) == bytes.get(..shared)
-        } else {
-            let skipped = usize::try_from(entry.start.saturating_sub(position))
-                .map_err(|_| SegmentError::PositionOverflow)?;
-            let tail = bytes.get(skipped..).unwrap_or_default();
-            let shared = tail.len().min(whole.len());
-            tail.get(..shared) == whole.get(..shared)
+        // The part of the write the range holds: `[from, to)`, which is
+        // empty past what a fill stored.
+        let Some(stored_end) = entry.start.checked_add(u64::from(stored)) else {
+            return Ok(false);
         };
-        Ok(agree && crc32c(&whole) == entry.data_crc)
+        let range_end = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|length| position.checked_add(length))
+            .ok_or(SegmentError::PositionOverflow)?;
+        let from = entry.start.max(position);
+        let to = stored_end.min(range_end).max(from);
+        let part = usize::try_from(from.saturating_sub(position))
+            .ok()
+            .zip(usize::try_from(to.saturating_sub(position)).ok())
+            .and_then(|(from, to)| bytes.get(from..to))
+            .ok_or(SegmentError::PositionOverflow)?;
+        let continued = self
+            .spanning
+            .take()
+            .filter(|spanning| spanning.start == entry.start && spanning.fed == from);
+        let mut spanning = match continued {
+            Some(spanning) => spanning,
+            None => match self.spanning_checked(entry, stored_end, from, part)? {
+                Some(spanning) => spanning,
+                None => return Ok(false),
+            },
+        };
+        spanning.crc.update(part);
+        spanning.fed = to;
+        if to < stored_end {
+            self.spanning = Some(spanning);
+            return Ok(true);
+        }
+        Ok(spanning.crc.finish() == entry.data_crc)
+    }
+
+    /// Checks from its file the write of `entry`, which ends at
+    /// `stored_end`, in pieces of at most [`CHECK_PIECE`]: its checksum
+    /// is the entry's, and where it holds `part`, read at `from`, the two
+    /// agree. Returns the checksum of the write up to `from`, for the
+    /// ranges to go on from; `None` when the write does not match.
+    fn spanning_checked(
+        &mut self,
+        entry: Entry,
+        stored_end: u64,
+        from: u64,
+        part: &[u8],
+    ) -> Result<Option<Spanning>, SegmentError> {
+        let mut whole = Crc32c::new();
+        let mut before = Crc32c::new();
+        let mut agree = true;
+        let mut piece = vec![0u8; CHECK_PIECE];
+        let mut at = entry.start;
+        while at < stored_end {
+            let take = usize::try_from(stored_end.saturating_sub(at))
+                .map_or(CHECK_PIECE, |left| left.min(CHECK_PIECE));
+            let read = piece.get_mut(..take).unwrap_or_default();
+            self.read(at, read)?;
+            whole.update(read);
+            // What of this piece is before `from`, and what is in `part`.
+            let head = usize::try_from(from.saturating_sub(at)).map_or(take, |head| head.min(take));
+            before.update(read.get(..head).unwrap_or_default());
+            let skipped = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
+            let shared = part.get(skipped..).unwrap_or_default();
+            let ours = read.get(head..).unwrap_or_default();
+            let both = shared.len().min(ours.len());
+            agree &= shared.get(..both) == ours.get(..both);
+            at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+        }
+        Ok(
+            (agree && whole.finish() == entry.data_crc).then_some(Spanning {
+                start: entry.start,
+                fed: from,
+                crc: before,
+            }),
+        )
     }
 
     /// Recovers recording `recording` in `dir` after a crash or a close:
@@ -2616,6 +2706,7 @@ impl<D: Disk> SegmentStore<D> {
                 dirty: false,
             }),
             reader: None,
+            spanning: None,
             gaps,
             finished: Vec::new(),
             unsynced_behind: None,

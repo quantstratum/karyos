@@ -1898,7 +1898,12 @@ fn open_verified_opens_only_for_reading_and_reads_what_recover_keeps() {
 
 /// A disk that counts the bytes read through it; everything goes to the
 /// disk it wraps.
-struct CountingReads<D>(D, std::sync::Arc<std::sync::atomic::AtomicU64>);
+struct CountingReads<D>(
+    D,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The longest single read.
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
 
 impl<D: Disk> Disk for CountingReads<D> {
     type File = D::File;
@@ -1920,10 +1925,13 @@ impl<D: Disk> Disk for CountingReads<D> {
     }
 
     fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let _ = self.1.fetch_add(
-            u64::try_from(buf.len()).unwrap(),
-            std::sync::atomic::Ordering::AcqRel,
-        );
+        let length = u64::try_from(buf.len()).unwrap();
+        let _ = self
+            .1
+            .fetch_add(length, std::sync::atomic::Ordering::AcqRel);
+        let _ = self
+            .2
+            .fetch_max(length, std::sync::atomic::Ordering::AcqRel);
         self.0.read_at(file, offset, buf)
     }
 
@@ -1953,6 +1961,128 @@ impl<D: Disk> Disk for CountingReads<D> {
 
     fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         self.0.rename(from, to)
+    }
+}
+
+/// karyos#1391 (the second review of karyos#1403): a write may be as
+/// long as its segment, so longer than the ranges a start seals. Checked
+/// range by range in order, such a write is read from its file once, in
+/// pieces of bounded size, whatever the number of ranges, and not once a
+/// range; a walk that starts inside it, as a start resumed after a cut
+/// does, costs the same. A byte of it changed in its file refuses the
+/// first range that meets it, wherever the byte is; a byte changed only
+/// in what a range holds refuses that range when it is the first to meet
+/// the write, and the range that holds the write's end otherwise.
+#[test]
+fn a_write_longer_than_the_ranges_is_checked_once_in_bounded_pieces() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const WRITE: usize = 300_000;
+    const RANGE: usize = 40_000;
+    let geometry = Geometry::new(4096, 1 << 20).unwrap();
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stream(WRITE + 1000);
+    {
+        let mut store = SegmentStore::create(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::PerSegment,
+            0,
+        )
+        .unwrap();
+        store.append(0, &bytes[..1000]).unwrap();
+        store.append(1000, &bytes[1000..]).unwrap();
+        store.close().unwrap();
+    }
+    let open = || {
+        let read = Arc::new(AtomicU64::new(0));
+        let longest = Arc::new(AtomicU64::new(0));
+        let counting = CountingReads(
+            crate::disk::ReadOnly(disk.clone()),
+            Arc::clone(&read),
+            Arc::clone(&longest),
+        );
+        let store =
+            SegmentStore::open_indexed(counting, dir, RECORDING, geometry, SyncPolicy::None)
+                .unwrap();
+        read.store(0, Ordering::Release);
+        longest.store(0, Ordering::Release);
+        (store, read, longest)
+    };
+    // The ranges from `from` to the end, each checked as read, with
+    // `change` applied to what a range holds before its check: which of
+    // them matched.
+    let walk = |store: &mut SegmentStore<CountingReads<crate::disk::ReadOnly<FaultDisk>>>,
+                from: usize,
+                change: Option<usize>| {
+        let mut matched = Vec::new();
+        let mut at = from;
+        while at < bytes.len() {
+            let end = (at + RANGE).min(bytes.len());
+            let mut held = vec![0u8; end - at];
+            store.read(u64::try_from(at).unwrap(), &mut held).unwrap();
+            if let Some(position) = change
+                && (at..end).contains(&position)
+            {
+                held[position - at] = !held[position - at];
+            }
+            matched.push(
+                store
+                    .matches_index(u64::try_from(at).unwrap(), &held)
+                    .unwrap(),
+            );
+            at = end;
+        }
+        matched
+    };
+    let total = u64::try_from(bytes.len()).unwrap();
+    let ranges = bytes.len().div_ceil(RANGE);
+    for from in [0, 120_000] {
+        let (mut store, read, longest) = open();
+        let matched = walk(&mut store, from, None);
+        assert!(
+            matched.iter().all(|matched| *matched),
+            "{from}: {matched:?}"
+        );
+        // The walk's own reads, the long write once, and the index: not
+        // the long write once a range.
+        let walked = total - u64::try_from(from).unwrap();
+        let cost = read.load(Ordering::Acquire);
+        let long = u64::try_from(WRITE).unwrap();
+        assert!(cost >= walked + long, "{from}: {cost}");
+        assert!(cost < walked + long + 20_000, "{from}: {cost}");
+        assert!(longest.load(Ordering::Acquire) <= 64 << 10, "{from}");
+    }
+    // A byte changed in a range's bytes only: the first range, which
+    // meets the write, is refused at once; a later one is found by the
+    // range that holds the write's end.
+    let (mut store, ..) = open();
+    let mut expected = vec![true; ranges];
+    expected[0] = false;
+    assert_eq!(walk(&mut store, 0, Some(20_000)), expected);
+    let (mut store, ..) = open();
+    let mut expected = vec![true; ranges];
+    expected[ranges - 1] = false;
+    assert_eq!(walk(&mut store, 0, Some(130_000)), expected);
+    // A byte changed in the file, near the write's end: no range of the
+    // write matches, from the first that meets it.
+    let name = data_name(RECORDING, 0);
+    let mut byte = [0u8; 1];
+    let mut raw = disk.clone();
+    let file = raw.open(&dir.join(&name)).unwrap();
+    raw.read_at(&file, 290_000, &mut byte).unwrap();
+    raw.write_at(&file, 290_000, &[!byte[0]]).unwrap();
+    for from in [0, 120_000] {
+        let (mut store, ..) = open();
+        let matched = walk(&mut store, from, None);
+        assert!(
+            matched.iter().all(|matched| !*matched),
+            "{from}: {matched:?}"
+        );
     }
 }
 
@@ -1993,7 +2123,11 @@ fn open_indexed_opens_from_the_index_alone() {
     // The store, and the bytes read to open it.
     let open = |indexed: bool| {
         let read = Arc::new(AtomicU64::new(0));
-        let counting = CountingReads(crate::disk::ReadOnly(disk.clone()), Arc::clone(&read));
+        let counting = CountingReads(
+            crate::disk::ReadOnly(disk.clone()),
+            Arc::clone(&read),
+            Arc::new(AtomicU64::new(0)),
+        );
         let store = if indexed {
             SegmentStore::open_indexed(counting, dir, RECORDING, geometry, SyncPolicy::None)
         } else {

@@ -6038,6 +6038,11 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// range that does not match is not sealed, nothing of the recording
 /// past it is, and the recording is counted with those left unread. No
 /// seal made here attests bytes the Archive's own checksums contradict.
+/// A write longer than a range, which may be as long as a segment, is
+/// read once more, from its file and in pieces of bounded size, when the
+/// first range of it is read, and no range of it is sealed unless the
+/// whole write matches: the memory a start uses is one range, whatever
+/// the writes are.
 ///
 /// # Errors
 ///
