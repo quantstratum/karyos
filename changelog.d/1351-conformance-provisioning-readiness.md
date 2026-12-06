@@ -1,3 +1,0 @@
-### Fixed
-
-- The conformance runner's archive-replay provisioning no longer fails on a busy disk alone: it waits for karyosd's `karyosd started` line before it connects its client, since karyosd binds its admission socket long before its Archive's files are durable and it serves, stops at once when karyosd has exited, and bounds each wait by a liveness bound of 120 s instead of 20 s. A provisioning that gives up names the step it waited for and what it saw (whether karyosd was running, its socket, its start line, the steps done) with karyosd's output; the admission stubs' start is waited for the same way. `conformance/FORMAT.md` states the readiness rule for binding runners (karyos#1351).
