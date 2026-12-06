@@ -96,7 +96,9 @@ use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
 use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::verify::{Evidence, RangeBytes, RangeReport, verify};
-use karyos_archive::integrity::{DecodeError, Inconsistency, SEAL_RECORD_LENGTH, SealKind};
+use karyos_archive::integrity::{
+    DecodeError, Inconsistency, SEAL_RECORD_LENGTH, SealKind, verify_chain,
+};
 use karyos_archive::queue::{QueueConfig, QueueError, QueueSource};
 use karyos_archive::recorder::{Mode, Recorder, RecorderError};
 use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
@@ -825,10 +827,11 @@ pub enum JournalError {
         recording: u64,
     },
     /// The open journal recording has no segment, and the integrity
-    /// journal cannot say whether it had one: it reads up to a record
-    /// that does not decode and is not its torn tail, with no record of
-    /// the recording before it, and one after it cannot be ruled out.
-    /// Nothing is created (karyos#1373).
+    /// journal cannot say whether it had one: its records do not chain,
+    /// so one may have been removed, or it reads up to a record that does
+    /// not decode and is not its torn tail, so one may follow; and no
+    /// record of the recording was read. Nothing is created
+    /// (karyos#1373).
     #[error(
         "journal recording {recording} has no segment, and the integrity journal cannot say \
          whether it had one: {fault}"
@@ -836,7 +839,7 @@ pub enum JournalError {
     Undecided {
         /// The recording.
         recording: u64,
-        /// Where the integrity journal stops being readable.
+        /// Where the integrity journal stops chaining or being readable.
         fault: Inconsistency,
     },
 }
@@ -1790,10 +1793,12 @@ fn conflict_line(repair: &CatalogRepair) -> Option<String> {
 ///
 /// [`JournalError::Lost`] when such a record exists: the recording had
 /// its segment, and its segments are gone. [`JournalError::Undecided`]
-/// when none was read and the integrity journal stops at a record that
-/// does not decode and is not its torn tail, which is when its own open
-/// refuses it: what follows that record is not known. The operating
-/// system's error when the integrity journal cannot be read.
+/// when none was read and the integrity journal's own open would refuse
+/// it: the records read do not chain (a counter left out, a link that
+/// does not hold), so a record of the recording may have been removed;
+/// or they stop at a record that does not decode and is not the torn
+/// tail, and what follows it is not known. The operating system's error
+/// when the integrity journal cannot be read.
 fn never_created(dir: &Path, recording: u64) -> Result<(), JournalError> {
     let (records, fault) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
     let created = records.iter().any(|record| {
@@ -1802,6 +1807,11 @@ fn never_created(dir: &Path, recording: u64) -> Result<(), JournalError> {
     });
     if created {
         return Err(JournalError::Lost { recording });
+    }
+    // No record of the recording in a chain that does not hold says
+    // nothing: one may have been taken out of it.
+    if let Err(fault) = verify_chain(&records) {
+        return Err(JournalError::Undecided { recording, fault });
     }
     match fault {
         Some(Inconsistency::Malformed {

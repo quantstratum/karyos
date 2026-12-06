@@ -1498,12 +1498,14 @@ fn a_refused_journal_opens_again_once_its_directory_is_repaired() {
 
 /// karyos#1373: an integrity journal that stops at a record that does not
 /// decode, with whole records after it, cannot say that a recording with
-/// no segment never had one: a record of it may follow that record. The
-/// open then creates nothing and says so, at every start; a record of the
-/// recording read before the damage still names it lost. The integrity
-/// journal's torn tail is not such damage, whether a partial record at
-/// its end or a last whole record that fails its checksum: that journal's
-/// own open cuts it, and the unfinished recording is completed.
+/// no segment never had one: a record of it may follow that record. Nor
+/// can one whose whole records do not chain: a record of it may have been
+/// taken out. The open then creates nothing and says so, at every start;
+/// a record of the recording read before the damage still names it lost.
+/// The integrity journal's torn tail is not such damage, whether a
+/// partial record at its end or a last whole record that fails its
+/// checksum: that journal's own open cuts it, and the unfinished
+/// recording is completed.
 #[test]
 fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say() {
     use std::io::Write as _;
@@ -1567,6 +1569,56 @@ fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say(
         "{refused:?}"
     );
     assert!(!data.exists() && !index.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Whole records that do not chain: a journal that ran and was
+    // stopped by another hand, a second one whose start died before its
+    // first segment, and the integrity journal with its second record
+    // taken out. It holds no record of the second recording, and cannot
+    // say that it never did.
+    let dir = self::dir("undecided-unchained");
+    let mut journal = Journal::open(&dir, 10).unwrap();
+    let first = journal.recording();
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 11, 3), 11)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(
+            first,
+            0,
+            12,
+            karyos_archive::catalog::StopReason::Stopped,
+            false,
+        )
+        .unwrap();
+    let recording = catalog.start(new_recording(geometry, 13)).unwrap();
+    drop(catalog);
+    let path = dir.join(JOURNAL_FILE);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() >= 3 * SEAL_RECORD_LENGTH, "{}", bytes.len());
+    let _ = bytes.drain(SEAL_RECORD_LENGTH..2 * SEAL_RECORD_LENGTH);
+    std::fs::write(&path, &bytes).unwrap();
+    let (records, fault) = read_records(&mut StdDisk, &dir).unwrap();
+    assert_eq!(fault, None);
+    assert!(records.iter().all(|record| record.subject != recording));
+    let (data, index) = first_segment(&dir, recording);
+    for now in [20, 30] {
+        let refused = Journal::open(&dir, now);
+        assert!(
+            matches!(
+                refused,
+                Err(JournalError::Undecided {
+                    recording: undecided,
+                    fault: Inconsistency::CounterGap { .. } | Inconsistency::BrokenLink { .. },
+                }) if undecided == recording
+            ),
+            "{refused:?}"
+        );
+        assert!(!data.exists() && !index.exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     // The torn tail never became a record: a partial record at the end,
