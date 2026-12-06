@@ -28,8 +28,9 @@
 //! its `--client-liveness-timeout`, 10 s by default, and a client is
 //! heard when it is polled. So nothing that blocks stands between an
 //! attach and a poll: the product's Archive and its group, which wait
-//! for syncs, are made before the clients attach, every wait polls them,
-//! and they leave before the group is stopped.
+//! for syncs, are made before the clients attach, every wait polls every
+//! client, the one it does not wait on too, and they leave before the
+//! group is stopped.
 //!
 //! What it does not show, the limits the document states:
 //!
@@ -388,9 +389,11 @@ enum Recorded {
 }
 
 /// Offers `payload` with `reserved_value`, which on the conflated stream
-/// is the key, until the publication takes it.
+/// is the key, until the publication takes it. `other` is the client
+/// this wait does not use: it is polled too, so that it stays live.
 fn offer(
     client: &mut Client<impl Connection>,
+    other: &mut Client<impl Connection>,
     publication: &mut Publication<SharedTerms>,
     payload: &[u8],
     reserved_value: i64,
@@ -409,15 +412,18 @@ fn offer(
         };
         assert!(start.elapsed() < WAIT, "never accepted: {refused:?}");
         let _ = client.poll();
+        let _ = other.poll();
         std::thread::yield_now();
     }
 }
 
 /// Step 5, the event loop: dispatches until the Gateway gives the service
-/// its next event, and returns that event's `group_seq`.
+/// its next event, and returns that event's `group_seq`. Both clients
+/// are polled between dispatches.
 fn next_event(
     gateway: &mut impl GroupGateway,
     client: &mut Client<impl Connection>,
+    other: &mut Client<impl Connection>,
     service: &mut Service,
 ) -> u64 {
     let start = Instant::now();
@@ -434,6 +440,7 @@ fn next_event(
             service.0.last()
         );
         let _ = client.poll();
+        let _ = other.poll();
         std::thread::yield_now();
     }
 }
@@ -442,9 +449,11 @@ fn next_event(
 /// over the Archive's control streams: its id, its start and the
 /// publication it records, whose incarnation is the one a source of that
 /// stream names. The boot recordings start through the control path, so
-/// the listing is asked again until it holds them.
+/// the listing is asked again until it holds them: the longest wait
+/// here, in which `other`, the client it does not use, is polled too.
 fn recordings<C: Connection<Terms = SharedTerms>>(
     client: &mut Client<C>,
+    other: &mut Client<impl Connection>,
     streams: [(i32, i32); 2],
 ) -> [ListedRecording; 2] {
     let control = ControlStreams::new(ARCHIVE_CONTROL.0, ARCHIVE_CONTROL.1);
@@ -456,6 +465,7 @@ fn recordings<C: Connection<Terms = SharedTerms>>(
     let start = Instant::now();
     let found = loop {
         let _ = client.poll();
+        let _ = other.poll();
         match lister.poll() {
             ListPoll::Done(listing) => {
                 let live = |stream: (i32, i32)| {
@@ -580,7 +590,7 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
     let mut gateway = Gateway::new(Inert, clock, sender, Capture::Strict, 1, 4096, 4).unwrap();
     // The publications the daemon's Archive records, from its catalog:
     // each source names the incarnation listed for its stream.
-    let [orders_recorded, fills_recorded] = recordings(&mut reader, [ORDERS, FILLS]);
+    let [orders_recorded, fills_recorded] = recordings(&mut reader, &mut writer, [ORDERS, FILLS]);
     assert_ne!(
         orders_recorded.recording_id, fills_recorded.recording_id,
         "one recording for two streams"
@@ -605,13 +615,23 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         payload: payload.to_vec(),
     };
 
-    let first = offer(&mut writer, &mut to_orders, b"order 1", 7);
-    seqs.push(next_event(&mut gateway, &mut reader, &mut service));
+    let first = offer(&mut writer, &mut reader, &mut to_orders, b"order 1", 7);
+    seqs.push(next_event(
+        &mut gateway,
+        &mut reader,
+        &mut writer,
+        &mut service,
+    ));
     expected.push(message(orders, first, 7, b"order 1"));
     assert_eq!(service.0, expected);
 
-    let accepted = offer(&mut writer, &mut to_fills, b"fill 1", 9);
-    seqs.push(next_event(&mut gateway, &mut reader, &mut service));
+    let accepted = offer(&mut writer, &mut reader, &mut to_fills, b"fill 1", 9);
+    seqs.push(next_event(
+        &mut gateway,
+        &mut reader,
+        &mut writer,
+        &mut service,
+    ));
     expected.push(message(fills, accepted, 9, b"fill 1"));
     assert_eq!(service.0, expected);
 
@@ -620,8 +640,19 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
     let written: [(u32, &[u8]); 3] = [(1, b"bid 10"), (1, b"bid 11"), (3, b"ask 12")];
     let mut versions = Vec::new();
     for (key, value) in written {
-        let _ = offer(&mut writer, &mut to_quotes, value, i64::from(key));
-        seqs.push(next_event(&mut gateway, &mut reader, &mut service));
+        let _ = offer(
+            &mut writer,
+            &mut reader,
+            &mut to_quotes,
+            value,
+            i64::from(key),
+        );
+        seqs.push(next_event(
+            &mut gateway,
+            &mut reader,
+            &mut writer,
+            &mut service,
+        ));
         let Some(Seen::Value { version, .. }) = service.0.last() else {
             panic!("not a value: {:?}", service.0.last());
         };
@@ -641,8 +672,13 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         "key 1's version did not grow: {versions:?}"
     );
 
-    let second = offer(&mut writer, &mut to_orders, b"order 2", -1);
-    seqs.push(next_event(&mut gateway, &mut reader, &mut service));
+    let second = offer(&mut writer, &mut reader, &mut to_orders, b"order 2", -1);
+    seqs.push(next_event(
+        &mut gateway,
+        &mut reader,
+        &mut writer,
+        &mut service,
+    ));
     assert!(
         second.position() > first.position(),
         "the second order is not after the first: {second:?}, {first:?}"
@@ -662,6 +698,26 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         assert!(start.elapsed() < WAIT, "the group never became durable");
         let _ = reader.poll();
         let _ = writer.poll();
+    }
+
+    // Both clients are still served. The daemon closes a client it has
+    // not heard for its liveness timeout, and a writer's offers go
+    // through all the same: only a request shows it.
+    for (name, served) in [
+        (
+            "reader",
+            reader
+                .add_subscription("karyos:ipc", StreamId::new(ORDERS.0))
+                .map(drop),
+        ),
+        (
+            "writer",
+            writer
+                .add_subscription("karyos:ipc", StreamId::new(ORDERS.0))
+                .map(drop),
+        ),
+    ] {
+        assert!(served.is_ok(), "the daemon closed the {name}: {served:?}");
     }
 
     // Step 6, stop and cleanup: every handle and client, then the group
