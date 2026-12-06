@@ -340,8 +340,9 @@ pub struct NodeConfig {
     /// the run to take a client's request stops, once, before it writes
     /// or sends anything of it: a leader that pauses past an election with
     /// requests taken. It stays stopped until another server of the run
-    /// records that it leads a later term ([`announce`]), and for this
-    /// long at most (karyos#1383): the stop is as long as an election
+    /// records that it leads a later term (a file `led-<term>-<id>` beside
+    /// the servers' log directories), and for this long at most
+    /// (karyos#1383): the stop is as long as an election
     /// takes on the host the run is on, not a constant a loaded host
     /// outlasts. `None` in every measured run.
     pub hold: Option<u64>,

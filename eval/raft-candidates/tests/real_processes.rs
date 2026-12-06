@@ -431,24 +431,10 @@ mod w1 {
         let case = w1_cases().into_iter().nth(index).unwrap();
         // A liveness failure on a host the run measured as stalled is run
         // again once ([`settled`], karyos#1383); the simulator's safety
-        // checks fail the run whatever the host did.
-        let what = format!("{core} {}", case.name);
-        let ran = settled(&what, false, case.servers, |_| {
-            let ran = run_case(core, index, &case);
-            let outcome = ran.outcome.as_ref().unwrap();
-            let judged = match workloads::pass(&case, outcome) {
-                Ok(None) => Judged::Passed,
-                Ok(Some(liveness)) => Judged::Waited(format!("{liveness:?}")),
-                Err(failed) => Judged::Failed(format!(
-                    "{failed:?}: {} observations, {} history events",
-                    outcome.observations.len(),
-                    outcome.history.events().len(),
-                )),
-            };
-            (ran, judged)
-        })
-        .unwrap_or_else(|unsettled| panic!("{}", unsettled.why))
-        .ran;
+        // checks fail the run whatever the host did ([`w1_judged`]).
+        let ran = w1_settled(core, index, &case, false, [Faults::default(); 2])
+            .unwrap_or_else(|unsettled| panic!("{}", unsettled.why))
+            .ran;
         // A case with more entries than the warm-up measures past it.
         let operations = case.sessions().unwrap() * case.operations;
         if u64::try_from(operations).unwrap() > 2 * WARMUP {
@@ -457,6 +443,68 @@ mod w1 {
                 "the probe measured no entry: {:?}",
                 ran.probes
             );
+        }
+    }
+
+    /// A run of W1 case `index` (`case`) settled ([`settled`]): run
+    /// `attempt` under `faults[attempt]` and judged by [`w1_judged`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unsettled`]: the case failed.
+    pub fn w1_settled(
+        core: &str,
+        index: usize,
+        case: &Case,
+        injected: bool,
+        faults: [Faults; 2],
+    ) -> Result<Settled, Unsettled> {
+        let what = format!("{core} {}", case.name);
+        settled(&what, injected, case.servers, |attempt| {
+            let ran = run_case_with(core, index, case, &faults[attempt]);
+            let judged = w1_judged(case, &ran);
+            (ran, judged)
+        })
+    }
+
+    /// Judges a W1 run by the simulator's pass conditions
+    /// (`workloads::pass`; karyos#1383, PR #1394 review). Its liveness
+    /// failure, a client unfinished where the case expects every one to
+    /// finish (`Failed::Liveness`), is [`Judged::Waited`] once the smoke
+    /// run's checks of what no host excuses hold ([`smoke_judged`]),
+    /// since `pass` stops there and compares no state. Everything else
+    /// `pass` fails, its safety checks first, is [`Judged::Failed`], and
+    /// so is a stop the simulator lets pass (`Ok(Some(_))`, a case whose
+    /// servers' flushes fail): a W1 case expects every client to finish,
+    /// as it did before karyos#1383.
+    pub fn w1_judged(case: &Case, ran: &Ran) -> Judged {
+        let outcome = match &ran.outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Judged::Failed(format!("the harness could not judge the run: {error:?}"));
+            }
+        };
+        let detail = || {
+            format!(
+                "{} observations, {} history events; waiting clients: {:?}",
+                outcome.observations.len(),
+                outcome.history.events().len(),
+                ran.stuck
+            )
+        };
+        match workloads::pass(case, outcome) {
+            Ok(None) => Judged::Passed,
+            Err(Failed::Liveness(gap)) => match smoke_judged(case, ran) {
+                Judged::Failed(why) => Judged::Failed(why),
+                Judged::Passed | Judged::Waited(_) => {
+                    Judged::Waited(format!("{gap:?}, {} clients unfinished", ran.waiting))
+                }
+            },
+            Ok(Some(gap)) => Judged::Failed(format!(
+                "a W1 case expects every client to finish, and the simulator let {gap:?} pass: {}",
+                detail()
+            )),
+            Err(failed) => Judged::Failed(format!("{failed:?}: {}", detail())),
         }
     }
 
@@ -1926,16 +1974,62 @@ mod w1 {
         let what = format!("{core} {}", case.name);
         settled(&what, injected, case.servers, |attempt| {
             let ran = run_case_with(core, index, case, &faults[attempt]);
-            let lost = lost_proposals(&ran.extras, case.servers);
-            let judged = judged(case.servers, ran.waiting, &ran.states, lost);
+            let judged = smoke_judged(case, &ran);
             (ran, judged)
         })
     }
 
+    /// The simulator's safety checks of a process run's outcome
+    /// (`check::all` through `workloads::outcome`: one leader a term, a
+    /// linearizable history, no divergent prefix, and the rest), which no
+    /// host excuses (PR #1394 review); an outcome the harness could not
+    /// build fails as well.
+    ///
+    /// # Errors
+    ///
+    /// What failed.
+    pub fn simulated(ran: &Ran) -> Result<(), String> {
+        match &ran.outcome {
+            Err(error) => Err(format!("the harness could not judge the run: {error:?}")),
+            Ok(outcome) => outcome
+                .safety
+                .clone()
+                .map_err(|violation| format!("the simulator's safety checks: {violation:?}")),
+        }
+    }
+
+    /// Judges a smoke run whole (karyos#1383, PR #1394 review): the
+    /// simulator's safety checks first ([`simulated`]), then [`judged`] on
+    /// the servers' states and lost proposals, then the requests a client
+    /// sent again having heard nothing since it last sent them
+    /// ([`silent_retries`]). A silent retry is [`Judged::Waited`]: on a
+    /// host that did not stall it fails the run as surely, but a client
+    /// waits out its retry delay (400 ticks) also when a stall outlasts
+    /// it, or when the host drops the datagrams a stopped server could
+    /// not read, so on a host the run measured as stalled it is
+    /// inconclusive and the next run settles it. None of the 792 runs
+    /// measured for karyos#1383 had one.
+    pub fn smoke_judged(case: &Case, ran: &Ran) -> Judged {
+        if let Err(why) = simulated(ran) {
+            return Judged::Failed(why);
+        }
+        let lost = lost_proposals(&ran.extras, case.servers);
+        match judged(case.servers, ran.waiting, &ran.states, lost) {
+            Judged::Passed => match silent_retries(&ran.extras) {
+                0 => Judged::Passed,
+                retries => Judged::Waited(format!(
+                    "clients sent a request again {retries} times having heard nothing since they last sent it"
+                )),
+            },
+            other => other,
+        }
+    }
+
     /// Judges a held run (`a_deposed_leader_refuses_the_requests_it_took`)
-    /// whole (karyos#1383). Its end first ([`held_judged`]): what no host
-    /// excuses fails it, [`Judged::Failed`]. Then the fault itself, from
-    /// the servers' marks:
+    /// whole (karyos#1383). The simulator's safety checks first
+    /// ([`simulated`], PR #1394 review), then its end ([`held_judged`]):
+    /// what no host excuses fails it, [`Judged::Failed`]. Then the fault
+    /// itself, from the servers' marks:
     ///
     /// - no server held: none took a request, so none was elected in the
     ///   run. Liveness, [`Judged::Waited`];
@@ -1945,6 +2039,9 @@ mod w1 {
     /// - it was deposed and refused no request it had taken: failed;
     /// - more than one server held: failed.
     pub fn held_run_judged(case: &Case, bound: u64, ran: &Ran) -> Judged {
+        if let Err(why) = simulated(ran) {
+            return Judged::Failed(why);
+        }
         if let Err(why) = held_judged(case.servers, &ran.unfinished, &ran.states, &ran.extras) {
             return Judged::Failed(format!(
                 "(retry delay {} ticks, {} client sessions unfinished): {why}",
@@ -2260,15 +2357,30 @@ fn smoke_stall(case: &karyos_sim::harness::workloads::Case) -> karyos_raft_eval:
 ///   nothing is run again. Should the host itself stall during that run,
 ///   the second run fails too, so the case fails either way.
 fn a_stalled_smoke_run_is_run_again_and_a_defect_still_fails(core: &str) {
-    use karyos_raft_eval::process::{Sever, cases};
+    use karyos_raft_eval::process::cases;
 
     let index = case_of(3, 32, 32);
     let case = cases().into_iter().nth(index).unwrap();
+    a_stalled_run_is_run_again_and_a_defect_still_fails(core, &case, |faults| {
+        w1::smoke_settled(core, index, &case, true, faults)
+    });
+}
+
+/// The acceptance of a run whose liveness is its clients finishing (a
+/// smoke run, a W1 run) on `core`, for `case` settled by `settle`: as
+/// `a_stalled_smoke_run_is_run_again_and_a_defect_still_fails` states.
+fn a_stalled_run_is_run_again_and_a_defect_still_fails(
+    core: &str,
+    case: &karyos_sim::harness::workloads::Case,
+    settle: impl Fn([Faults; 2]) -> Result<w1::Settled, w1::Unsettled>,
+) {
+    use karyos_raft_eval::process::Sever;
+
     let stalled = Faults {
-        stall: Some(smoke_stall(&case)),
+        stall: Some(smoke_stall(case)),
         ..Faults::default()
     };
-    let settled = w1::smoke_settled(core, index, &case, true, [stalled, Faults::default()])
+    let settled = settle([stalled, Faults::default()])
         .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
     let first = settled
         .first
@@ -2277,7 +2389,7 @@ fn a_stalled_smoke_run_is_run_again_and_a_defect_still_fails(core: &str) {
         first.contains("inconclusive: host stalled") && first.contains("clients unfinished"),
         "{first}"
     );
-    let Err(twice) = w1::smoke_settled(core, index, &case, true, [stalled; 2]) else {
+    let Err(twice) = settle([stalled; 2]) else {
         panic!("{core}: stalled twice, the case passed");
     };
     assert_eq!((twice.runs, twice.inconclusive), (2, 2), "{}", twice.why);
@@ -2286,7 +2398,7 @@ fn a_stalled_smoke_run_is_run_again_and_a_defect_still_fails(core: &str) {
         sever: Some(Sever::Always),
         ..Faults::default()
     };
-    let Err(defect) = w1::smoke_settled(core, index, &case, true, [severed; 2]) else {
+    let Err(defect) = settle([severed; 2]) else {
         panic!("{core}: a cluster that cannot elect passed");
     };
     assert!(defect.why.contains("clients unfinished"), "{}", defect.why);
@@ -2313,6 +2425,22 @@ fn openraft_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
 #[test]
 fn custom_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
     a_stalled_smoke_run_is_run_again_and_a_defect_still_fails("custom");
+}
+
+/// karyos#1383's acceptance for W1's operating point on 3 servers (PR
+/// #1394 review), as the smoke runs': W1's runs are settled the same way,
+/// judged by the simulator's pass conditions ([`w1::w1_judged`]). On the
+/// custom core; on Linux, where W1's runs on processes are made.
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_a_stalled_w1_run_is_run_again_and_a_defect_still_fails() {
+    use karyos_raft_eval::process::w1_cases;
+
+    let index = case_of(3, 256, 32);
+    let case = w1_cases().into_iter().nth(index).unwrap();
+    a_stalled_run_is_run_again_and_a_defect_still_fails("custom", &case, |faults| {
+        w1::w1_settled("custom", index, &case, true, faults)
+    });
 }
 
 /// The bound of the hold in the held acceptance runs, in ticks: short, so
@@ -2390,11 +2518,24 @@ fn custom_a_stalled_held_run_is_run_again_and_a_defect_still_fails() {
     a_stalled_held_run_is_run_again_and_a_defect_still_fails("custom");
 }
 
-/// A run with nothing in it but what its servers left: for the tests of
-/// the verdicts, which read only that.
+/// A run with nothing in it but what its servers left, and an outcome
+/// every safety check of the simulator passed: for the tests of the
+/// verdicts, which read only that.
 fn ran_with(extras: Vec<w1::Extra>) -> w1::Ran {
     w1::Ran {
-        outcome: Err(karyos_sim::harness::workloads::RunError::Count),
+        outcome: Ok(karyos_sim::harness::workloads::Outcome {
+            safety: Ok(()),
+            liveness: Ok(()),
+            observations: Vec::new(),
+            history: karyos_sim::lin::History::new(),
+            trace: Vec::new(),
+            digest: 0,
+            states: Vec::new(),
+            deduplicated: 0,
+            promoted: false,
+            faults: Vec::new(),
+            waiting_on: Vec::new(),
+        }),
         probes: Vec::new(),
         pools: Vec::new(),
         trace: Vec::new(),
@@ -2608,6 +2749,103 @@ fn a_held_run_separates_the_election_from_what_no_host_excuses() {
             "{marks:?} {up}"
         );
     }
+    // The simulator's safety checks come first, whatever the marks say
+    // (PR #1394 review), and so does an outcome the harness could not
+    // build.
+    for marks in [&[held(true), deposed, orphaned][..], &[held(false)][..]] {
+        let mut violated = run(marks, true);
+        violated.outcome.as_mut().unwrap().safety = Err(undecided());
+        let Judged::Failed(why) = held_run_judged(&case, 300, &violated) else {
+            panic!("a safety violation passed: {marks:?}");
+        };
+        assert!(why.contains("the simulator's safety checks"), "{why}");
+        let mut unbuilt = run(marks, true);
+        unbuilt.outcome = Err(karyos_sim::harness::workloads::RunError::Count);
+        assert!(
+            matches!(held_run_judged(&case, 300, &unbuilt), Judged::Failed(_)),
+            "{marks:?}"
+        );
+    }
+}
+
+/// A violation the simulator's safety checks report, for the verdicts'
+/// tests: which one does not matter to them.
+fn undecided() -> karyos_sim::harness::check::Violation {
+    karyos_sim::harness::check::Violation::Undecided { explored: 0 }
+}
+
+/// A smoke run and a W1 run are judged whole (PR #1394 review): the
+/// simulator's safety checks fail either, whatever else holds; a smoke
+/// run's silent retry is its liveness, as clients unfinished are; a W1
+/// run's unfinished clients are its liveness once the servers agree.
+#[test]
+fn a_run_fails_the_simulators_safety_checks_and_waits_on_its_clients() {
+    use karyos_raft_eval::process::{Leg, Step, cases, w1_cases};
+    use karyos_sim::harness::workloads::{Liveness, RunError};
+    use w1::{Extra, Judged, smoke_judged, w1_judged};
+
+    let failed = |judged: Judged| matches!(judged, Judged::Failed(_));
+    let three = || ran_with(vec![Extra::default(), Extra::default(), Extra::default()]);
+    let agreed = |mut ran: w1::Ran| {
+        ran.states = (0..3).map(|id| (id, Some(130), 7, true)).collect();
+        ran
+    };
+    let smoke = cases().into_iter().nth(case_of(3, 32, 32)).unwrap();
+    assert_eq!(smoke_judged(&smoke, &agreed(three())), Judged::Passed);
+    // A silent retry, clients finished or not.
+    for waiting in [0, 3] {
+        let mut retried = agreed(three());
+        retried.waiting = waiting;
+        retried.extras[1].trail.push(Leg {
+            session: 9,
+            step: Step::Retried {
+                server: 0,
+                sequence: 4,
+            },
+            first: 4_000,
+            last: 4_000,
+            count: 1,
+        });
+        let Judged::Waited(why) = smoke_judged(&smoke, &retried) else {
+            panic!("a silent retry passed or failed, {waiting} clients waiting");
+        };
+        if waiting == 0 {
+            assert!(why.contains("again 1 times"), "{why}");
+        }
+        // A safety violation fails it, whatever waits.
+        retried.outcome.as_mut().unwrap().safety = Err(undecided());
+        let Judged::Failed(why) = smoke_judged(&smoke, &retried) else {
+            panic!("a safety violation passed, {waiting} clients waiting");
+        };
+        assert!(why.contains("the simulator's safety checks"), "{why}");
+    }
+    let mut unbuilt = agreed(three());
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(failed(smoke_judged(&smoke, &unbuilt)));
+    // W1: clients unfinished where the case expects every one to finish.
+    let w1 = w1_cases().into_iter().nth(case_of(3, 256, 32)).unwrap();
+    let waited = |second: (Option<u64>, u64)| {
+        let mut ran = three();
+        ran.states = vec![
+            (0, Some(130), 7, true),
+            (1, second.0, second.1, true),
+            (2, Some(130), 7, true),
+        ];
+        ran.waiting = 3;
+        ran.outcome.as_mut().unwrap().liveness = Err(Liveness::Stalled { waiting: 3 });
+        ran
+    };
+    let Judged::Waited(why) = w1_judged(&w1, &waited((Some(96), 5))) else {
+        panic!("unfinished clients behind a healthy cluster were not its liveness");
+    };
+    assert!(why.contains("3 clients unfinished"), "{why}");
+    assert!(failed(w1_judged(&w1, &waited((Some(130), 8)))));
+    let mut violated = waited((Some(96), 5));
+    violated.outcome.as_mut().unwrap().safety = Err(undecided());
+    assert!(failed(w1_judged(&w1, &violated)));
+    let mut unbuilt = waited((Some(96), 5));
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(failed(w1_judged(&w1, &unbuilt)));
 }
 
 #[test]
