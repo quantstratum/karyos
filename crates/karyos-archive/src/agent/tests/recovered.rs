@@ -456,8 +456,103 @@ fn a_write_longer_than_a_range_is_sealed_whole_or_not_at_all() {
 #[derive(Debug, Clone, Default)]
 struct OneReadDiffers(std::sync::Arc<std::sync::atomic::AtomicU64>);
 
+/// The operating system's files, with reads of a segment's data file
+/// that fail: the next `n` of them once [`ReadsFail::fail_next`] says
+/// so, each with an error of the operating system's kind, and none
+/// otherwise. Nothing else fails, and a read that fails changes nothing.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ReadsFail(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ReadsFail {
+    /// The next `reads` reads of a segment's data file fail.
+    pub(super) fn fail_next(&self, reads: u64) {
+        self.0.store(reads, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The reads still to fail.
+    pub(super) fn left(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Disk for ReadsFail {
+    type File = MarkedFile;
+
+    fn modified(&mut self, path: &Path) -> std::io::Result<u64> {
+        StdDisk.modified(path)
+    }
+
+    fn create(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(OneReadDiffers::file(StdDisk.create(path)?, path))
+    }
+
+    fn create_new(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(OneReadDiffers::file(StdDisk.create_new(path)?, path))
+    }
+
+    fn open(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(OneReadDiffers::file(StdDisk.open(path)?, path))
+    }
+
+    fn open_read(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(OneReadDiffers::file(StdDisk.open_read(path)?, path))
+    }
+
+    fn write_at(&mut self, file: &MarkedFile, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        StdDisk.write_at(&file.file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &MarkedFile, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        use std::sync::atomic::Ordering;
+
+        if file.data
+            && self
+                .0
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        {
+            return Err(std::io::Error::other("the read failed"));
+        }
+        StdDisk.read_at(&file.file, offset, buf)
+    }
+
+    fn len(&mut self, file: &MarkedFile) -> std::io::Result<u64> {
+        StdDisk.len(&file.file)
+    }
+
+    fn set_len(&mut self, file: &MarkedFile, len: u64) -> std::io::Result<()> {
+        StdDisk.set_len(&file.file, len)
+    }
+
+    fn sync(&mut self, file: &MarkedFile) -> std::io::Result<()> {
+        StdDisk.sync(&file.file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        StdDisk.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> std::io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> std::io::Result<()> {
+        StdDisk.remove(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &MarkedFile) -> std::io::Result<()> {
+        StdDisk.lock(&file.file)
+    }
+}
+
 #[derive(Debug)]
-struct MarkedFile {
+pub(super) struct MarkedFile {
     file: std::fs::File,
     data: bool,
 }

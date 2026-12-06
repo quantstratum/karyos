@@ -612,11 +612,16 @@ pub enum Event {
     /// end, which this event cannot name.
     IndexShortened(crate::integrity::damage::ShortenedIndex),
     /// The sealing of a recording stopped short of its end: the range
-    /// that was due could not be read from its store, which a loss the
-    /// recording recorded or a failed store causes, and nothing of it
-    /// past its last seal is sealed (karyos#1380). The recording goes on;
-    /// the verifier reports its tail `unsealed`. Sent once for a
-    /// recording, while it records or at its stop;
+    /// that was due could not be read from its store, and nothing of it
+    /// past its last seal is sealed (karyos#1380). A loss the recording
+    /// recorded and a failed store stop it for good; a read that failed
+    /// while the recording goes on
+    /// ([`SealingStop::ReadFailed`](crate::integrity::sealer::SealingStop::ReadFailed))
+    /// is tried again at every seal interval, and the range is sealed if
+    /// a later read succeeds. The recording goes on; the verifier reports
+    /// its tail `unsealed` until a seal covers it. Sent once for a
+    /// recording, while it records or at its stop, and once more for a
+    /// failure that follows a seal made after a read that failed;
     /// [`ArchiveHandle::sealing_stops`] holds them whatever the event
     /// queue dropped, and [`ArchiveHandle::sealing_stopped_at_start`]
     /// what every later start finds.
@@ -1992,7 +1997,9 @@ impl ArchiveHandle {
 
     /// Recordings whose sealing stopped short of their end while this
     /// Archive ran: each counted once, when a range of it that was due
-    /// could not be read from its store (karyos#1380). A recording is
+    /// could not be read from its store (karyos#1380), and once more
+    /// when that happens again after a read that failed was followed by
+    /// a seal. A recording is
     /// counted after it is kept for [`ArchiveHandle::sealing_stops`]: read
     /// this first and the stops second, and the first `n` kept stops are
     /// the `n` counted. Always 0 without a `seal_interval`.
@@ -2005,6 +2012,8 @@ impl ArchiveHandle {
     /// ranges end and why, whatever the event queue dropped: the first
     /// [`SEALING_STOPS_KEPT`] of them, of which
     /// [`ArchiveHandle::sealing_stopped`] is the count (karyos#1380).
+    /// Each is as it was found: one whose reason is a read that failed
+    /// stays here when a later read sealed its range.
     ///
     /// Only an asynchronous recording records a loss
     /// ([`Mode::Async`]); a required one never does. One found at a
@@ -3055,13 +3064,23 @@ impl<D: Disk> Integrity<D> {
                 |id, start, end| {
                     let read = read_range(active, id, start, end);
                     if let Err(error) = &read {
-                        unread = Some(unread_range(id, start, end, error));
+                        // The recording goes on: what is not a recorded
+                        // loss is read again at the next interval.
+                        let stop = SealingStop::ReadFailed;
+                        unread = Some(unread_range(id, start, end, error, stop));
                     }
                     read
                 },
             );
             match (sealed, unread) {
-                (Ok(_), _) => {}
+                // A seal made: the sealing of the recording goes on, so a
+                // read that failed before it was passing, and a failure
+                // after it is reported anew.
+                (Ok(appended), _) => {
+                    if appended > 0 {
+                        self.stopped.remove(&id);
+                    }
+                }
                 (Err(_), Some(stopped)) => {
                     self.untrack(id);
                     self.note_stopped(stopped);
@@ -3094,8 +3113,10 @@ impl<D: Disk> Integrity<D> {
     }
 
     /// Notes that a recording's sealing stopped, once for a recording: it
-    /// is tracked again by its next durable write, and its range fails
-    /// the same at every interval.
+    /// is tracked again by its next durable write, and a range that holds
+    /// a recorded loss fails the same at every interval. A read that
+    /// failed for another reason may succeed then: the seal it makes
+    /// takes the recording out of those noted ([`Integrity::seal`]).
     fn note_stopped(&mut self, stopped: SealingStopped) {
         if self.stopped.insert(stopped.recording) {
             self.stops.push(stopped);
@@ -5970,7 +5991,9 @@ fn seal_last<D: Disk>(
         |_, start, end| {
             let read = read_store(store, start, end);
             if let Err(error) = &read {
-                unread = Some(unread_range(id, start, end, error));
+                // The recording ends here: nothing reads this range again.
+                let stop = SealingStop::Unreadable;
+                unread = Some(unread_range(id, start, end, error, stop));
             }
             read
         },
@@ -5988,8 +6011,16 @@ fn seal_last<D: Disk>(
 }
 
 /// What a read of `[start, end)` of `recording` that failed says of its
-/// sealing: the loss the store names, or a range it could not serve.
-fn unread_range(recording: u64, start: u64, end: u64, error: &std::io::Error) -> SealingStopped {
+/// sealing: the loss the store names, or `otherwise`, which is a read to
+/// try again while the recording goes on and a range never read at its
+/// stop.
+fn unread_range(
+    recording: u64,
+    start: u64,
+    end: u64,
+    error: &std::io::Error,
+    otherwise: SealingStop,
+) -> SealingStopped {
     let reason = match error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<SegmentError>())
@@ -5998,7 +6029,7 @@ fn unread_range(recording: u64, start: u64, end: u64, error: &std::io::Error) ->
             from: *from,
             to: *to,
         },
-        _ => SealingStop::Unreadable,
+        _ => otherwise,
     };
     SealingStopped::new(recording, start, end, reason)
 }

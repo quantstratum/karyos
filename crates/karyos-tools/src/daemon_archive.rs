@@ -1001,9 +1001,10 @@ impl DaemonArchive {
     /// Logs the recordings whose sealing stopped since the last cycle
     /// ([`ArchiveHandle::sealing_stopped`]; karyos#1380): one warning for
     /// those a cycle finds, with their count and the first
-    /// [`UNSEALED_LOGGED`] named with the reason, a loss the recording
-    /// recorded or a store that could not be read. The recordings go on;
-    /// nothing of them past their last seal is sealed.
+    /// [`UNSEALED_LOGGED`] named with the reason: a loss the recording
+    /// recorded or a store that failed, which stop the sealing for good,
+    /// or a read that failed, which the Archive tries again and may
+    /// seal. The recordings go on.
     fn report_sealing_stopped(&mut self) {
         let agent = self.server.agent();
         let stopped = agent.sealing_stopped();
@@ -1025,7 +1026,9 @@ impl DaemonArchive {
             "archive sealing stopped for these recordings: the range that was due could \
              not be read from the recording's store, and nothing of the recording past \
              its last seal is sealed; the recording goes on, and `karyos-catalog verify` \
-             reports the range `unsealed`"
+             reports the range `unsealed`. A recorded loss stops the sealing for good; a \
+             read that failed is tried again at every seal interval, and the range is \
+             sealed if a later read succeeds"
         );
         self.sealing_stopped = stopped;
     }
@@ -1255,8 +1258,10 @@ const UNSEALED_LOGGED: usize = 8;
 
 /// What a line of stopped sealing says of `stops`: the first
 /// [`UNSEALED_LOGGED`] of them, each as `recording R [sealed, end)
-/// unsealed: ` and its reason, `it recorded the loss of [from, to)` or
-/// `its store could not be read`.
+/// unsealed: ` and its reason: `it recorded the loss of [from, to)`,
+/// `a read of its store failed, and is tried again at every seal
+/// interval` for a recording that goes on, or `its store could not be
+/// read` for one that ended so.
 fn sealing_stops_logged(stops: &[SealingStopped]) -> String {
     use std::fmt::Write as _;
 
@@ -1275,6 +1280,10 @@ fn sealing_stops_logged(stops: &[SealingStopped]) -> String {
             SealingStop::RecordedLoss { from, to } => {
                 write!(listed, "it recorded the loss of [{from}, {to})")
             }
+            SealingStop::ReadFailed => write!(
+                listed,
+                "a read of its store failed, and is tried again at every seal interval"
+            ),
             _ => write!(listed, "its store could not be read"),
         };
     }
@@ -1832,9 +1841,15 @@ mod tests {
             to: 5120,
         };
         assert_eq!(
-            sealing_stops_logged(&[stopped(3, loss), stopped(5, SealingStop::Unreadable)]),
+            sealing_stops_logged(&[
+                stopped(3, loss),
+                stopped(5, SealingStop::Unreadable),
+                stopped(6, SealingStop::ReadFailed)
+            ]),
             "recording 3 [4096, 8192) unsealed: it recorded the loss of [4160, 5120); \
-             recording 5 [4096, 8192) unsealed: its store could not be read"
+             recording 5 [4096, 8192) unsealed: its store could not be read; \
+             recording 6 [4096, 8192) unsealed: a read of its store failed, and is tried \
+             again at every seal interval"
         );
         let many: Vec<SealingStopped> = (1..=11).map(|id| stopped(id, loss)).collect();
         let listed = sealing_stops_logged(&many);

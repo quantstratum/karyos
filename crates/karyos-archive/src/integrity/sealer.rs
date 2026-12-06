@@ -342,6 +342,8 @@ impl Sealer {
 }
 
 /// Why the sealing of a recording stopped short of its end (karyos#1380).
+/// A recorded loss and a failed store stop it for good; a read that
+/// failed while the recording goes on is tried again, and may pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SealingStop {
@@ -355,14 +357,24 @@ pub enum SealingStop {
         /// Its end.
         to: u64,
     },
-    /// The recording's store failed, or could not serve the range for a
-    /// reason other than a recorded loss.
+    /// The recording's store failed, or could not serve the range of
+    /// its closing seal for a reason other than a recorded loss: the
+    /// recording has ended, and nothing of it past its last seal is
+    /// sealed by this Archive.
     Unreadable,
+    /// A read of the range that was due failed, for a reason other than
+    /// a recorded loss, while the recording goes on. The range stays in
+    /// the backlog and is read again at the next seal interval: when a
+    /// later read succeeds it is sealed, and the sealing goes on. It is
+    /// reported once for as long as no seal is made; after a seal, a
+    /// later failure is reported again.
+    ReadFailed,
 }
 
-/// A recording whose sealing stopped: nothing of it at or after `sealed`
-/// is sealed, and the verifier reports that tail `unsealed`
-/// (karyos#1380).
+/// A recording whose sealing stopped: when this was found, nothing of it
+/// at or after `sealed` was sealed, and the verifier reports that tail
+/// `unsealed` for as long as that holds, which is for good unless the
+/// reason is [`SealingStop::ReadFailed`] (karyos#1380).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SealingStopped {
