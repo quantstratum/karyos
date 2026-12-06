@@ -448,7 +448,8 @@ mod tests {
         assert_eq!(report.probe, "pause");
         assert_eq!(report.period_us, 5_000);
         assert!(report.tail.count >= 1, "{report:?}");
-        assert!(report.tail.count <= 40, "{report:?}");
+        let most = run.as_micros().checked_div(tick.as_micros()).unwrap_or(0);
+        assert!(u128::from(report.tail.count) <= most, "{report:?}");
         assert!(report.cadence_us >= report.period_us, "{report:?}");
         // The cadence is the run's length over the samples, rounded down.
         let covered = report
