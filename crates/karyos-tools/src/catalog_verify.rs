@@ -327,14 +327,20 @@ pub enum VerifyError {
         source: SegmentError,
     },
     /// A sealed range lies below the floor the recording's store records
-    /// and no purge record covers it: a purge moved the floor and its
-    /// record is not chained yet.
+    /// and no purge or offload record covers it. A purge whose floor
+    /// moved and whose record is not chained yet reads so; a start of the
+    /// Archive chains that record when the purge's intent is outstanding
+    /// and passes its recheck, and otherwise leaves it. The verifier does
+    /// not read the purge intents, so it cannot tell that purge from a
+    /// floor that no intent explains.
     #[error(
-        "{} recording {recording} [{start}, {end}): below the recording's floor {floor} with no \
-         purge record: a purge is not reconciled, and a start of the Archive reconciles it",
+        "{} recording {recording} [{start}, {end}): below the floor {floor} its store records, \
+         and no purge or offload record covers it: a start of the Archive completes a purge \
+         whose intent is outstanding and passes its recheck; this command does not read the \
+         intents",
         dir.display()
     )]
-    PurgeNotReconciled {
+    UncoveredBelowFloor {
         /// The archive directory.
         dir: PathBuf,
         /// The recording.
@@ -1207,11 +1213,14 @@ impl Stores {
         // Below the store's start the bytes are missing as they are above
         // its end: a leading segment is gone, and no purge or offload
         // record says why, or the range would not be read (karyos#1376).
-        // Unless the store itself records a floor above the range: then a
-        // purge moved the floor and its record is not chained yet, which a
-        // crash can leave and the Archive's next start reconciles. That is
-        // not damage and stays an error of the command, as it was; the
-        // verifier does not read the purge intents.
+        // Unless the store itself records a floor above the range: a purge
+        // whose floor moved and whose record is not chained yet reads so,
+        // which a crash can leave. That is not damage, so it is not
+        // reported as such and stays an error of the command, as it was.
+        // The verifier does not read the purge intents: the error states
+        // the floor and the missing record, and what a start does for an
+        // intent that is outstanding and passes its recheck. An intent
+        // that fails it, or a floor with no intent, stays as it is.
         if start < store.start() {
             let floor = match floor_of(&mut ReadOnly(StdDisk), &self.dir, recording) {
                 Ok(floor) => floor.map(|(floor, _, _)| floor),
@@ -1225,7 +1234,7 @@ impl Stores {
                 }
             };
             if let Some(floor) = floor.filter(|floor| start < *floor) {
-                let _ = self.error.get_or_insert(VerifyError::PurgeNotReconciled {
+                let _ = self.error.get_or_insert(VerifyError::UncoveredBelowFloor {
                     dir: self.dir.clone(),
                     recording,
                     start,

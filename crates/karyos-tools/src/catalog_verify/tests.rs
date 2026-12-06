@@ -486,19 +486,21 @@ fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
     }
 }
 
-/// karyos#1376 review: a purge whose floor moved and whose purge record
-/// is not chained yet, which a crash between the two leaves, is not a
-/// leading segment that is gone. The store records the floor, so the
-/// sealed ranges below it are not reported `inconsistent`: the command
-/// fails, as it did, and says that a purge is not reconciled. The
-/// verifier does not read the purge intents. After a start of the
-/// Archive, which chains the purge record of the intent it finds, the
-/// command reports every range and none as a shortened index: the ranges
-/// below the floor are under a purge record, which this run, having no
-/// trust file, reports `unauthenticated_purge`.
-#[test]
-fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_start() {
-    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+/// What the verifier prints of a sealed range below a floor its store
+/// records, with no purge or offload record over it (karyos#1376).
+const BELOW_FLOOR: &str = "recording 1 [0, 4096): below the floor 8192 its store records, and no \
+                           purge or offload record covers it: a start of the Archive completes a \
+                           purge whose intent is outstanding and passes its recheck; this command \
+                           does not read the intents";
+
+/// An archive directory whose recording 1, stopped at 24576 and sealed in
+/// six ranges over three segments, has its floor at 8192 and no purge
+/// record: what a purge leaves between moving the floor and chaining its
+/// record. With `intent`, the purge's intent is in the operations
+/// journal, as the Archive journals it before it moves a floor; with
+/// `copy`, a verified copy of the recording is recorded at another
+/// location, which the recheck of an intent asks for.
+fn floor_moved_without_a_purge_record(name: &str, intent: bool, copy: bool) -> PathBuf {
     use karyos_archive::catalog::{
         Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
     };
@@ -507,15 +509,12 @@ fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_star
     };
     use karyos_archive::integrity::ledger::Ledger;
     use karyos_archive::integrity::retention::{
-        OPERATION_LENGTH, OPERATIONS_FILE, Operation, OperationsJournal, PurgeMode, PurgeSource,
-        RetentionPolicy, seals_digest,
+        OPERATION_LENGTH, OPERATIONS_FILE, Operation, OperationsJournal, PurgeSource, seals_digest,
     };
 
-    let dir = std::env::temp_dir().join(format!("karyos-verify-purging-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("karyos-verify-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // A stopped recording of three segments, sealed in six ranges, with a
-    // verified copy at another location.
     let geometry = Geometry::new(4096, 8192).unwrap();
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     let id = catalog
@@ -540,6 +539,7 @@ fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_star
             required: false,
         })
         .unwrap();
+    assert_eq!(id, 1);
     let mut store =
         SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
     let mut journal = open_journal(&dir);
@@ -554,62 +554,59 @@ fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_star
         .stop(id, 24576, 0, StopReason::Recovered, false)
         .unwrap();
     drop(catalog);
-    let records = journal.records().unwrap();
-    let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
-    copies
-        .record(
-            CopyRecord {
-                sequence: 0,
+    if copy {
+        let records = journal.records().unwrap();
+        let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
+        copies
+            .record(
+                CopyRecord {
+                    sequence: 0,
+                    recording: id,
+                    start: 0,
+                    end: 24576,
+                    location: [6; 32],
+                    digest: seals_digest(&records, id, 0, 24576),
+                    retain_until_ns: 0,
+                    state: CopyState::Verified,
+                    enforcement: Enforcement::Unsupported,
+                    profile: ArrivalProfile::Local,
+                },
+                &mut journal,
+            )
+            .unwrap();
+    }
+    drop(journal);
+    if intent {
+        let mut operations =
+            Ledger::<StdDisk, OPERATION_LENGTH>::open(StdDisk, &dir, OPERATIONS_FILE).unwrap();
+        OperationsJournal::append(
+            &mut operations,
+            &Operation::PurgeIntent {
+                id: 1,
                 recording: id,
-                start: 0,
-                end: 24576,
-                location: [6; 32],
-                digest: seals_digest(&records, id, 0, 24576),
-                retain_until_ns: 0,
-                state: CopyState::Verified,
-                enforcement: Enforcement::Unsupported,
-                profile: ArrivalProfile::Local,
+                before: 8192,
+                operator: 9,
+                closed_ns: 1,
+                source: PurgeSource::Operator,
+                from: 0,
             },
-            &mut journal,
         )
         .unwrap();
-    drop(copies);
-    drop(journal);
-    // The crash: the intent is journalled and the floor moved, and the
-    // purge record is not chained.
-    let mut operations =
-        Ledger::<StdDisk, OPERATION_LENGTH>::open(StdDisk, &dir, OPERATIONS_FILE).unwrap();
-    OperationsJournal::append(
-        &mut operations,
-        &Operation::PurgeIntent {
-            id: 1,
-            recording: id,
-            before: 8192,
-            operator: 9,
-            closed_ns: 1,
-            source: PurgeSource::Operator,
-            from: 0,
-        },
-    )
-    .unwrap();
-    drop(operations);
+    }
     assert_eq!(store.purge_before(8192).unwrap(), 8192);
     drop(store);
     assert!(dir.join(format!("{id:016x}.floor")).exists());
     assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+    dir
+}
 
-    let (status, out, err) = run(&[&dir], &[]);
-    assert_eq!(status, EXIT_ERROR, "{out}{err}");
-    assert!(out.is_empty(), "{out}");
-    assert!(
-        err.contains(
-            "recording 1 [0, 4096): below the recording's floor 8192 with no purge record: a \
-             purge is not reconciled, and a start of the Archive reconciles it"
-        ),
-        "{err}"
-    );
+/// Starts the Archive on `dir` with a retention policy and a copy
+/// location, as an Archive that purges runs, and returns the sealed
+/// ranges its start reports missing, as (recording, start, end, counter).
+fn start_of_a_purging_archive(dir: &Path) -> Vec<(u64, u64, u64, u64)> {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+    use karyos_archive::integrity::retention::{PurgeMode, RetentionPolicy};
 
-    // The Archive's start reconciles the purge: its record is chained.
     let config = AgentConfig::default()
         .with_seal_interval(Some(std::time::Duration::from_millis(1)))
         .with_copy_location(Some([5; 32]))
@@ -621,9 +618,47 @@ fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_star
             storage_tier: 0,
             purge: PurgeMode::Manual,
         }));
-    let agent = ArchiveHandle::spawn(StdDisk, &dir, config).unwrap();
-    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    let agent = ArchiveHandle::spawn(StdDisk, dir, config).unwrap();
+    let missing = agent
+        .sealed_ranges_missing_at_start()
+        .iter()
+        .map(|lost| (lost.recording, lost.start, lost.end, lost.counter))
+        .collect();
     agent.shutdown().unwrap();
+    missing
+}
+
+/// The purge records of the integrity journal in `dir`.
+fn purge_records(dir: &Path) -> usize {
+    open_journal(dir)
+        .records()
+        .unwrap()
+        .iter()
+        .filter(|record| record.kind == karyos_archive::integrity::SealKind::Purge)
+        .count()
+}
+
+/// karyos#1376 review: a purge whose floor moved and whose purge record
+/// is not chained yet, which a crash between the two leaves, is not a
+/// leading segment that is gone. The store records the floor, so the
+/// sealed ranges below it are not reported `inconsistent`: the command
+/// fails, as it did, and says what it sees and what a start does for a
+/// purge that is pending. The verifier does not read the purge intents.
+/// Here the intent passes its recheck: the start of the Archive chains
+/// its purge record, and the command then reports every range and none
+/// as a shortened index: the ranges below the floor are under a purge
+/// record, which this run, having no trust file, reports
+/// `unauthenticated_purge`.
+#[test]
+fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_start() {
+    let dir = floor_moved_without_a_purge_record("purging", true, true);
+    let (status, out, err) = run(&[&dir], &[]);
+    assert_eq!(status, EXIT_ERROR, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains(BELOW_FLOOR), "{err}");
+
+    assert_eq!(start_of_a_purging_archive(&dir), []);
+    assert_eq!(purge_records(&dir), 1);
 
     let (status, out, err) = run(&[&dir], &[]);
     assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
@@ -641,6 +676,51 @@ fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_star
         // No trust file: every range is untrusted evidence, which is the
         // status 1 of this run.
         assert!(line.contains("untrusted_evidence"), "{line}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376 review: an intent that fails its recheck stays outstanding
+/// (here no verified copy is elsewhere, so it is below the policy's
+/// minimum of copies), and no start chains its purge record. The
+/// verifier fails with the same line before and after each start, which
+/// is why that line promises a start's reconciliation only for an intent
+/// that passes its recheck. The start reports nothing for the ranges
+/// below the floor: the outstanding intent excuses them.
+#[test]
+fn verify_keeps_failing_on_a_purge_whose_intent_fails_its_recheck() {
+    let dir = floor_moved_without_a_purge_record("purging-below-copies", true, false);
+    for pass in 0..3 {
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_ERROR, "{pass}: {out}{err}");
+        assert!(out.is_empty(), "{pass}: {out}");
+        assert!(err.contains(BELOW_FLOOR), "{pass}: {err}");
+        assert_eq!(start_of_a_purging_archive(&dir), [], "{pass}");
+        assert_eq!(purge_records(&dir), 0, "{pass}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376 review: a floor that no purge intent explains reads the
+/// same to the verifier, which does not read the intents, and a start
+/// has nothing to complete: the command fails with the same line before
+/// and after each start. The start, having no intent to excuse them,
+/// lists the ranges below the floor as missing. The state is made by
+/// hand: the Archive journals a purge's intent before it moves a floor.
+#[test]
+fn verify_keeps_failing_below_a_floor_that_no_purge_intent_explains() {
+    let dir = floor_moved_without_a_purge_record("floor-alone", false, true);
+    for pass in 0..3 {
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_ERROR, "{pass}: {out}{err}");
+        assert!(out.is_empty(), "{pass}: {out}");
+        assert!(err.contains(BELOW_FLOOR), "{pass}: {err}");
+        assert_eq!(
+            start_of_a_purging_archive(&dir),
+            [(1, 0, 8192, 0)],
+            "{pass}"
+        );
+        assert_eq!(purge_records(&dir), 0, "{pass}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
