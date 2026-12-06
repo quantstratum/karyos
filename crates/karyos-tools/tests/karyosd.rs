@@ -12,6 +12,7 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -393,6 +394,55 @@ fn karyosd_exits_2_on_a_startup_error() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(stderr.starts_with("karyosd: "), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1355 (owner decision D82): a `karyosd` with no Archive has
+/// nothing to wait for during its start, so it finds its startup deadline
+/// missed when its start ends (a deadline of 1 ns, which the creation of
+/// the driver alone outlasts). It prints the one line of a startup error
+/// and exits with status 2, and the same directory starts again.
+#[test]
+fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
+    let dir = dir("startup-deadline");
+    let mut daemon = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_karyosd"))
+            .arg("--dir")
+            .arg(&dir)
+            .args(["--startup-timeout", "1ns"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    // A bounded wait: a `karyosd` that served on would keep the test for
+    // good where it should fail it.
+    let status = daemon.wait(Duration::from_secs(60));
+    let mut stderr = String::new();
+    let _ = daemon
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("karyosd: startup deadline missed: the start was not complete after "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.trim_end().ends_with("past --startup-timeout 1ns"),
+        "{stderr}"
+    );
+
+    let mut daemon = start(&dir, "1s");
+    let client = attach_when_ready(&dir);
+    drop(client);
+    daemon.terminate();
+    assert_eq!(daemon.wait(Duration::from_secs(10)).code(), Some(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -442,6 +442,14 @@ declares the feature absent.
   and a `karyos_client_connect` is not answered yet: karyosd holds it
   and admits it once it has started, unless the connect's own timeout
   ends first, which answers `KARYOS_E_TIMEOUT`.
+  A start that is not complete at karyosd's startup deadline
+  (`--startup-timeout`, 30 s by default) is a failed start: at the
+  deadline karyosd prints `karyosd: startup deadline missed` with the
+  time and the deadline, exits with status 2 and never logs its start
+  line; a connect it held is closed unanswered (karyos#1355). A runner
+  on a host whose disk can take that
+  long raises the deadline: the core's runner adds
+  `--startup-timeout 120s`, the bound of its own wait.
   The runner therefore waits for karyosd's start before it connects: the
   line `karyosd started` in karyosd's output, which karyosd logs at its
   default level. It stops waiting at once when karyosd has exited. The

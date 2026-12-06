@@ -3882,6 +3882,11 @@ mod archive_host {
                     .args(["--archive-control", &format!("{REQUESTS},{RESPONSES}")])
                     .args(["--archive-anchor-interval", "3600s"])
                     .args(["--record", &format!("{RECORDED}:1")])
+                    // A start past karyosd's startup deadline, 30 s by
+                    // default, exits (karyos#1355); a shared host's disk
+                    // has taken more than 20 s (karyos#1351). The
+                    // deadline is this runner's own bound on the start.
+                    .args(["--startup-timeout", "120s"])
                     .args(more)
                     .stdout(Stdio::from(out.try_clone().unwrap()))
                     .stderr(Stdio::from(out))

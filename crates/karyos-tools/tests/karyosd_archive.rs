@@ -40,6 +40,12 @@ const RESPONSES: i32 = 101;
 const MESSAGES: u32 = 20;
 /// The stream a replay is written to.
 const TARGET: i32 = 300;
+/// The startup deadline of every `karyosd` these tests start, past the
+/// longest wait a test makes for a start ([`until`], 60 s): a start that a
+/// loaded host's disk slows is ended by the test's own wait, which names
+/// what it waited for, and not by a `karyosd` that exits at its default
+/// 30 s (karyos#1355). The two tests of the deadline set their own.
+const STARTUP_TIMEOUT: &str = "120s";
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("karyosd-archive-{}-{name}", std::process::id()));
@@ -60,12 +66,16 @@ impl Drop for Daemon {
 impl Daemon {
     /// Starts `karyosd` on `dir`, recording in `archive`, with `extra`
     /// arguments; its log goes to `log`.
+    ///
+    /// Its startup deadline is [`STARTUP_TIMEOUT`] unless `extra` sets
+    /// another: an option given twice takes its last value.
     fn start(dir: &Path, archive: &Path, extra: &[&str], log: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_karyosd"))
             .arg("--dir")
             .arg(dir)
             .arg("--archive")
             .arg(archive)
+            .args(["--startup-timeout", STARTUP_TIMEOUT])
             .args([
                 "--archive-control",
                 &format!("{REQUESTS},{RESPONSES}"),
@@ -1532,6 +1542,170 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
     }
 }
 
+/// What `karyosd` logs, once, when its Archive's start chained catalog
+/// records that its integrity journal did not hold (karyos#1365).
+const CHAINED: &str = "archive start chained catalog records";
+
+/// A catalog in the directory `archive`, which exists, with a recording
+/// of each of `streams`, the first `stopped` of them stopped empty, and
+/// no integrity journal: what a run that died between each catalog record
+/// and its chain record leaves (karyos#1365).
+fn unchained_catalog(archive: &Path, streams: &[i32], stopped: u64) {
+    use karyos_archive::catalog::{
+        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SyncPolicy};
+
+    let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+    for stream_id in streams.iter().copied() {
+        catalog
+            .start(NewRecording {
+                stream_id,
+                session_id: SESSION,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
+                policy: SyncPolicy::PerSegment,
+                format: StreamFormat {
+                    lane: karyos_sys::frame::Lane::ZERO,
+                    initial_term_id: 0,
+                    mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                    source: SourceIncarnation {
+                        driver: [1, 2],
+                        registration: 3,
+                        incarnation: 1,
+                    },
+                },
+                required: false,
+            })
+            .unwrap();
+    }
+    for id in 1..=stopped {
+        catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
+    }
+}
+
+/// A `karyosd` whose start is held open for as long as a test needs, with
+/// no timing: its trust file is a FIFO, the Archive's start reads it
+/// before it opens its catalog, and that read ends when [`release`] has
+/// written the file. It records [`STREAM`] at boot.
+struct HeldStart {
+    /// The driver's directory.
+    dir: PathBuf,
+    /// The directory of the Archive, the trust file and the log.
+    root: PathBuf,
+    /// The FIFO in place of the trust file.
+    trust: PathBuf,
+    log_path: PathBuf,
+    daemon: Daemon,
+}
+
+impl HeldStart {
+    /// Starts `karyosd` with `extra` arguments and waits for its admission
+    /// socket.
+    fn new(name: &str, extra: &[&str]) -> Self {
+        let mut held = Self::spawned(name, extra);
+        let socket = held.dir.join("driver.sock");
+        until(&mut held.daemon, &held.log_path, "admission socket", || {
+            socket.exists()
+        });
+        held
+    }
+
+    /// The arguments of a start held on the trust file of `root`.
+    fn args(root: &Path) -> Vec<String> {
+        let public =
+            hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
+        vec![
+            "--record".to_owned(),
+            format!("{STREAM}:{SESSION}"),
+            "--archive-signer".to_owned(),
+            root.join("signer.sh").to_str().unwrap().to_owned(),
+            "--archive-signer-key".to_owned(),
+            public,
+            "--archive-trust".to_owned(),
+            root.join("trust").to_str().unwrap().to_owned(),
+        ]
+    }
+
+    /// Starts `karyosd` again on the directories of a held start, its log
+    /// in `log`: the trust file is still the FIFO, so this start is held
+    /// too until [`release`].
+    fn again(dir: &Path, root: &Path, extra: &[&str], log: &Path) -> Daemon {
+        let args = Self::args(root);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra);
+        Daemon::start(dir, &root.join("archive"), &args, log)
+    }
+
+    /// Starts `karyosd` with `extra` arguments and waits for nothing.
+    fn spawned(name: &str, extra: &[&str]) -> Self {
+        let dir = dir(name);
+        let root = dir.with_extension("root");
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        register_signer(&archive);
+        let trust = root.join("trust");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&trust)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let signer = root.join("signer.sh");
+        std::fs::write(
+            &signer,
+            format!(
+                "#!/bin/sh\n{SIGNER}=1 \"{}\" --exact signer_process --nocapture --test-threads=1 2>/dev/null | grep -E '^[0-9a-f]{{128}}$'\n",
+                std::env::current_exe().unwrap().display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let log_path = root.join("daemon.log");
+        let args = Self::args(&root);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend_from_slice(extra);
+        let daemon = Daemon::start(&dir, &archive, &args, &log_path);
+        Self {
+            dir,
+            root,
+            trust,
+            log_path,
+            daemon,
+        }
+    }
+}
+
+/// Lets a held start go on: writes the trust file. Opening the FIFO to
+/// write waits for karyosd's reader, so nothing is written to a FIFO
+/// nobody reads.
+fn release(trust: &Path, log_path: &Path) {
+    let authority = karyos_archive::integrity::test_key::TestKey::from_seed(AUTHORITY_SEED);
+    let text = format!(
+        "archive {}\nauthority {}\njournal 0\n",
+        hex(&ARCHIVE_ID),
+        hex(&authority.public())
+    );
+    let (written, done) = std::sync::mpsc::channel();
+    let fifo = trust.to_path_buf();
+    let _writer = std::thread::spawn(move || {
+        let _ = written.send(std::fs::write(&fifo, text));
+    });
+    assert!(
+        matches!(done.recv_timeout(Duration::from_secs(60)), Ok(Ok(()))),
+        "the trust file was not read:\n{}",
+        log(log_path)
+    );
+}
+
 /// karyos#1356, R-CORE-35 (quantstratum-docs:
 /// karyos/design/ipc-admission-server.md, "Readiness"): `karyosd` serves
 /// its admission socket while its Archive starts. It answers probes, and
@@ -1563,56 +1737,13 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     const OTHERS: usize = 6;
     const STARTED: &str = "karyosd started";
 
-    let dir = dir("starting");
-    let root = dir.with_extension("root");
-    let _ = std::fs::remove_dir_all(&root);
-    let archive = root.join("archive");
-    std::fs::create_dir_all(&archive).unwrap();
-    register_signer(&archive);
-    let trust = root.join("trust");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&trust)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let signer = root.join("signer.sh");
-    std::fs::write(
-        &signer,
-        format!(
-            "#!/bin/sh\n{SIGNER}=1 \"{}\" --exact signer_process --nocapture --test-threads=1 2>/dev/null | grep -E '^[0-9a-f]{{128}}$'\n",
-            std::env::current_exe().unwrap().display()
-        ),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let public =
-        hex(&karyos_archive::integrity::test_key::TestKey::from_seed(SIGNER_SEED).public());
-    let record = format!("{STREAM}:{SESSION}");
-    let log_path = root.join("daemon.log");
-    let mut daemon = Daemon::start(
-        &dir,
-        &archive,
-        &[
-            "--record",
-            &record,
-            "--archive-signer",
-            signer.to_str().unwrap(),
-            "--archive-signer-key",
-            &public,
-            "--archive-trust",
-            trust.to_str().unwrap(),
-        ],
-        &log_path,
-    );
-    let socket = dir.join("driver.sock");
-    until(&mut daemon, &log_path, "admission socket", || {
-        socket.exists()
-    });
+    let HeldStart {
+        dir,
+        root,
+        trust,
+        log_path,
+        mut daemon,
+    } = HeldStart::new("starting", &[]);
 
     // The start is held: each probe is answered, and says so.
     for nth in 0..PROBES {
@@ -1767,25 +1898,8 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     }
     assert!(!log(&log_path).contains(STARTED), "{}", log(&log_path));
 
-    // The start goes on once the trust file can be read. Opening the FIFO
-    // to write waits for karyosd's reader, so nothing is written to a
-    // FIFO nobody reads.
-    let authority = karyos_archive::integrity::test_key::TestKey::from_seed(AUTHORITY_SEED);
-    let text = format!(
-        "archive {}\nauthority {}\njournal 0\n",
-        hex(&ARCHIVE_ID),
-        hex(&authority.public())
-    );
-    let (written, done) = std::sync::mpsc::channel();
-    let fifo = trust.clone();
-    let _writer = std::thread::spawn(move || {
-        let _ = written.send(std::fs::write(&fifo, text));
-    });
-    assert!(
-        matches!(done.recv_timeout(Duration::from_secs(60)), Ok(Ok(()))),
-        "the trust file was not read:\n{}",
-        log(&log_path)
-    );
+    // The start goes on once the trust file can be read.
+    release(&trust, &log_path);
     until(&mut daemon, &log_path, "start line", || {
         log(&log_path).contains(STARTED)
     });
@@ -1856,6 +1970,210 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1355 (owner decision D82), R-CORE-35: a `karyosd` whose start is
+/// not complete at its startup deadline exits at that deadline. The start
+/// is held open and never let go, so nothing but the deadline can end it:
+/// `karyosd` prints the error on standard error and exits with status 2,
+/// no sooner than its `--startup-timeout` and within a bound that only a
+/// start waited for would pass. It never logs its start line, a client
+/// that connected during the start is not admitted (its connection closes
+/// unanswered), and the socket answers nobody afterwards.
+///
+/// Its exit ended the Archive's start where it was, as a crash would. A
+/// second `karyosd` on the same directories, its start let go this time,
+/// starts, reads ready and admits a client.
+///
+/// The Archive's directory is made to hold what an exit between a catalog
+/// record and its chain record leaves (karyos#1365): two recordings
+/// started and stopped that no journal chains. The exit at the deadline
+/// leaves that catalog byte for byte, and the second `karyosd` chains its
+/// four records and logs the warning once, with the count. The start is
+/// held before the Archive opens its catalog, so the exit here does not
+/// itself land between a record and its chain record: the directory
+/// stands for one that did.
+#[test]
+fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
+    const STARTED: &str = "karyosd started";
+    /// The deadline: long enough for a client to connect during the start
+    /// on a loaded host. The assertions hold if it does not.
+    const DEADLINE: Duration = Duration::from_secs(2);
+    /// Far more than the deadline, and what a start that waited for its
+    /// Archive would pass: this one is never let go.
+    const BOUND: Duration = Duration::from_secs(40);
+
+    let spawned = Instant::now();
+    let HeldStart {
+        dir,
+        root,
+        trust,
+        log_path,
+        mut daemon,
+    } = HeldStart::spawned("deadline", &["--startup-timeout", "2s"]);
+    // The held start has not opened its catalog, and never will.
+    let catalog = root.join("archive").join(karyos_archive::catalog::CATALOG);
+    unchained_catalog(&root.join("archive"), &[STREAM, STREAM], 2);
+    let left = std::fs::read(&catalog).unwrap();
+
+    // A client connects during the start, once, and waits far longer
+    // than the test lasts.
+    let (connected, was_connected) = std::sync::mpsc::channel();
+    let client_dir = dir.clone();
+    let client = std::thread::spawn(move || {
+        let socket = client_dir.join("driver.sock");
+        let waited = Instant::now();
+        while !socket.exists() && waited.elapsed() < DEADLINE {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let context = Context::builder()
+            .dir(&client_dir)
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let connect = Client::connect(context);
+        let _ = connected.send(connect.map(|_| ()).map_err(|error| error.to_string()));
+    });
+
+    // Nobody lets the start go. karyosd exits all the same, at its
+    // deadline, with the status of a startup error, and says why.
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            spawned.elapsed() < BOUND,
+            "karyosd did not exit at its startup deadline:\n{}",
+            log(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let lasted = spawned.elapsed();
+    let text = log(&log_path);
+    assert_eq!(status.code(), Some(2), "{text}");
+    assert!(
+        lasted >= DEADLINE,
+        "karyosd exited after {lasted:?}:\n{text}"
+    );
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with("karyosd: startup deadline missed: the start was not complete after "),
+        "{text}"
+    );
+    assert!(
+        text.trim_end().ends_with("past --startup-timeout 2s"),
+        "{text}"
+    );
+    assert!(!text.contains(STARTED), "{text}");
+    assert!(!text.contains("clients changed"), "{text}");
+    // The exit left the catalog as it was.
+    assert_eq!(std::fs::read(&catalog).unwrap(), left, "{text}");
+
+    // The client was never admitted: its one connect fails once karyosd
+    // has closed its connection.
+    let answer = was_connected.recv_timeout(Duration::from_secs(60));
+    assert!(
+        matches!(answer, Ok(Err(_))),
+        "the client that waited for the start: {answer:?}\n{text}"
+    );
+    client.join().unwrap();
+    assert_eq!(probe(&dir).1, Some(3), "{text}");
+
+    // The same directories start again: this start is let go.
+    let second_log = root.join("second.log");
+    let mut daemon = HeldStart::again(&dir, &root, &["--startup-timeout", "120s"], &second_log);
+    release(&trust, &second_log);
+    until(&mut daemon, &second_log, "start line", || {
+        log(&second_log).contains(STARTED)
+    });
+    assert_eq!(
+        probe(&dir),
+        ("ready".to_owned(), Some(0)),
+        "{}",
+        log(&second_log)
+    );
+    drop(connect(&dir));
+    assert!(daemon.stop().success(), "{}", log(&second_log));
+    let logged = log(&second_log);
+    assert!(!logged.contains("startup deadline missed"), "{logged}");
+    // This start chained the four records the catalog held unchained, and
+    // said so once, with the count.
+    let chained: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains(CHAINED))
+        .collect();
+    assert_eq!(chained.len(), 1, "{logged}");
+    assert!(chained[0].contains(" WARN "), "{}", chained[0]);
+    assert!(chained[0].contains("catalog_records=4"), "{}", chained[0]);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1355: a held start under a raised deadline serves. With
+/// `--startup-timeout 120s` the probe reads `starting` for the second the
+/// start is held, then `karyosd` logs its start line, reads `ready` and
+/// admits the client that waited.
+#[test]
+fn karyosd_serves_when_its_start_ends_within_a_raised_startup_timeout() {
+    const STARTED: &str = "karyosd started";
+    let HeldStart {
+        dir,
+        root,
+        trust,
+        log_path,
+        mut daemon,
+    } = HeldStart::new("deadline-raised", &["--startup-timeout", "120s"]);
+
+    let (connected, was_connected) = std::sync::mpsc::channel();
+    let (leave, left) = std::sync::mpsc::channel::<()>();
+    let client_dir = dir.clone();
+    let client = std::thread::spawn(move || {
+        let context = Context::builder()
+            .dir(&client_dir)
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap();
+        let connect = Client::connect(context);
+        let _ = connected.send(connect.as_ref().map(|_| ()).map_err(ToString::to_string));
+        // Attached until the test has seen it.
+        let _ = left.recv();
+        drop(connect);
+    });
+
+    let held = Instant::now();
+    while held.elapsed() < Duration::from_secs(1) {
+        assert_eq!(
+            probe(&dir),
+            ("starting".to_owned(), Some(1)),
+            "{}",
+            log(&log_path)
+        );
+    }
+    release(&trust, &log_path);
+    until(&mut daemon, &log_path, "start line", || {
+        log(&log_path).contains(STARTED)
+    });
+    assert_eq!(
+        probe(&dir),
+        ("ready".to_owned(), Some(0)),
+        "{}",
+        log(&log_path)
+    );
+    assert_eq!(
+        was_connected.recv_timeout(Duration::from_secs(60)),
+        Ok(Ok(())),
+        "the client that waited for the start:\n{}",
+        log(&log_path)
+    );
+    let text = log(&log_path);
+    assert!(!text.contains("startup deadline missed"), "{text}");
+    drop(leave);
+    client.join().unwrap();
+
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// karyos#1365: a `karyosd` says, once per start, what its Archive's
 /// start found between the catalog and the integrity journal.
 ///
@@ -1885,14 +2203,9 @@ fn karyosd_answers_probes_and_holds_a_client_until_its_archive_has_started() {
 /// stopped.
 #[test]
 fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
-    use karyos_archive::catalog::{
-        CATALOG, Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
-    };
-    use karyos_archive::disk::StdDisk;
-    use karyos_archive::segment::{Geometry, SyncPolicy};
+    use karyos_archive::catalog::CATALOG;
 
     const STARTED: &str = "karyosd started";
-    const CHAINED: &str = "archive start chained catalog records";
     const CONFLICT: &str = "archive catalog and integrity journal disagree";
 
     /// The byte range of each record of the catalog log `bytes`, by the
@@ -1910,39 +2223,11 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
         ranges
     }
 
-    /// A catalog in `archive` with a recording of each of `streams`, the
-    /// first `stopped` of them stopped empty.
+    /// A new catalog in `archive`, as [`unchained_catalog`] makes it.
     fn catalog(archive: &Path, streams: &[i32], stopped: u64) {
         let _ = std::fs::remove_dir_all(archive);
         std::fs::create_dir_all(archive).unwrap();
-        let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
-        for stream_id in streams.iter().copied() {
-            catalog
-                .start(NewRecording {
-                    stream_id,
-                    session_id: SESSION,
-                    channel: b"karyos:ipc",
-                    start: 0,
-                    start_time_ns: 0,
-                    geometry: Geometry::new(64 * 1024, 1024 * 1024).unwrap(),
-                    policy: SyncPolicy::PerSegment,
-                    format: StreamFormat {
-                        lane: karyos_sys::frame::Lane::ZERO,
-                        initial_term_id: 0,
-                        mtu: core::num::NonZeroU32::new(1408).unwrap(),
-                        source: SourceIncarnation {
-                            driver: [1, 2],
-                            registration: 3,
-                            incarnation: 1,
-                        },
-                    },
-                    required: false,
-                })
-                .unwrap();
-        }
-        for id in 1..=stopped {
-            catalog.stop(id, 0, 0, StopReason::Empty, false).unwrap();
-        }
+        unchained_catalog(archive, streams, stopped);
     }
 
     let dir = dir("chained");

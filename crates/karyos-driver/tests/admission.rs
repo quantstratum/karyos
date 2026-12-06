@@ -3088,6 +3088,111 @@ fn a_hello_refused_for_itself_takes_no_place_among_the_held_ones() {
     }
 }
 
+const HELD_CHILD: &str = "KARYOS_ADMISSION_HELD_CHILD";
+const HELD_KEEPER: &str = "KARYOS_ADMISSION_HELD_KEEPER";
+
+/// karyos#1356, karyos#1355: a held `Hello` has its peer proven again when
+/// the host declares its startup. The child's `Hello` passes its checks
+/// and is held while the child lives; the child hands its connection over
+/// to this process, which keeps it open, and is killed. The held
+/// connection therefore neither closes nor says anything, and only the
+/// second proof finds its peer gone: at the release it is refused with
+/// `PROFILE`, where a release without that proof would admit a client
+/// that no longer exists.
+#[test]
+fn a_held_hello_whose_peer_exited_is_refused_at_the_release() {
+    let dir = dir("hold-exited");
+    let keeper_dir = dir.with_extension("keeper");
+    let _ = std::fs::remove_dir_all(&keeper_dir);
+    let mut driver = system_driver(&dir);
+    driver.hold_hellos_until_startup_complete();
+    let keeper = ipc::listen(&keeper_dir, 1).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_sends_a_hello_and_hands_its_socket_over",
+            "--nocapture",
+        ])
+        .env(HELD_CHILD, &dir)
+        .env(HELD_KEEPER, &keeper_dir)
+        .spawn()
+        .unwrap();
+    // The child's connection to the driver, received from the child.
+    let start = Instant::now();
+    let handed = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the child never connected"
+        );
+        let _ = driver.do_work().unwrap();
+        if let Some(handed) = ipc::accept(keeper.as_fd()).unwrap() {
+            break handed;
+        }
+        std::thread::yield_now();
+    };
+    let kept = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the child never handed its socket over"
+        );
+        let _ = driver.do_work().unwrap();
+        let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+        match ipc::recv(handed.as_fd(), &mut buffer).unwrap() {
+            Recv::Message(received) => break received.fd.unwrap(),
+            Recv::WouldBlock => std::thread::yield_now(),
+            Recv::PeerClosed => panic!("the child closed without its socket"),
+        }
+    };
+    // Held while its peer lives: it passed the first proof.
+    serve_until(&mut driver, |driver| driver.held_hellos() == 1);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // The connection is still open here, so it stays held and unanswered.
+    assert_eq!(after_cycles(&mut driver, &kept, 20), None);
+    assert_eq!(driver.held_hellos(), 1);
+
+    assert!(driver.startup_complete());
+    let (answer, _) = next_message(&mut driver, kept.as_fd());
+    assert_eq!(
+        answer,
+        Message::Refused {
+            fetch: 0,
+            code: refusal::PROFILE
+        }
+    );
+    assert_eq!(driver.held_hellos(), 0);
+    assert_eq!(driver.clients(), 0);
+    let _ = std::fs::remove_dir_all(&keeper_dir);
+}
+
+/// Runs only as the child of
+/// `a_held_hello_whose_peer_exited_is_refused_at_the_release`: it sends a
+/// valid `Hello` with its own pidfd, hands that connection to the parent
+/// over the parent's socket, and waits to be killed.
+#[test]
+fn child_sends_a_hello_and_hands_its_socket_over() {
+    let (Some(dir), Some(keeper)) = (std::env::var_os(HELD_CHILD), std::env::var_os(HELD_KEEPER))
+    else {
+        return;
+    };
+    // A short receive timeout: the parent reads this connection too.
+    let socket = ipc::connect(&PathBuf::from(dir), Duration::from_millis(20)).unwrap();
+    let hello = encode(&Message::Hello { version: VERSION });
+    let own = own_pidfd();
+    assert_eq!(
+        ipc::send(socket.as_fd(), &hello, Some(own.as_fd())).unwrap(),
+        Sent::Sent
+    );
+    let keeper = ipc::connect(&PathBuf::from(keeper), Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        ipc::send(keeper.as_fd(), b"socket", Some(socket.as_fd())).unwrap(),
+        Sent::Sent
+    );
+    // Killed by the parent; the bound only ends an orphan.
+    std::thread::sleep(Duration::from_secs(60));
+    std::process::exit(1);
+}
+
 /// karyos#1356: as many `Hello`s are held as the driver could admit, more
 /// than `max_pending_hellos`: the held ones and the clients together stop
 /// at `max_clients`, and one more is refused with `LIMIT`; a probe is

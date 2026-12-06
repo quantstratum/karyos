@@ -615,6 +615,130 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Makes [`a_process_that_exits_with_requests_in_flight`] the process
+    /// that exits: the directory of its two programs.
+    const EXITING: &str = "KARYOSD_SIGNER_TEST_EXITS";
+
+    /// The process of [`a_program_left_by_an_exit_is_not_ended_by_it`]:
+    /// it asks two programs to sign and exits while both run, with no
+    /// destructor, as `karyosd` exits at its startup deadline with its
+    /// Archive's start left behind (karyos#1355). Without the variable it
+    /// does nothing.
+    #[test]
+    fn a_process_that_exits_with_requests_in_flight() {
+        let Some(dir) = std::env::var_os(EXITING) else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mut answering = CommandSigner::new(dir.join("answering"), &[3; 32]);
+        let mut silent = CommandSigner::new(dir.join("silent"), &[3; 32]);
+        assert_eq!(answering.sign(&head()), Err(SignerUnavailable));
+        assert_eq!(silent.sign(&head()), Err(SignerUnavailable));
+        let _ = wait_for(&dir.join("answering.pid"));
+        let _ = wait_for(&dir.join("silent.pid"));
+        std::process::exit(0);
+    }
+
+    /// Whether process `pid` has ended: it is gone, or a zombie nobody has
+    /// reaped yet, which a host with no reaper for orphans keeps.
+    fn ended(pid: &str) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                stat.rsplit_once(") ")
+                    .is_none_or(|(_, rest)| rest.starts_with('Z'))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            state.trim().is_empty() || state.trim().starts_with('Z')
+        }
+    }
+
+    /// karyos#1355: `karyosd` exits at its startup deadline without waiting
+    /// for its Archive's start. The agent asks its signer only from its
+    /// duty loop, which begins when its start has reported, so a program
+    /// can be running at that exit only when the deadline falls between
+    /// that report and the daemon's next duty cycle. What becomes of it
+    /// then is what this test shows, with a process that exits while two
+    /// programs run: the exit ends neither, since each is in a process
+    /// group of its own and nothing signals it. One that answers ends at
+    /// its answer; one that waits and never answers stays, an orphan that
+    /// no timeout of the daemon ends any more, as after a crash.
+    #[test]
+    fn a_program_left_by_an_exit_is_not_ended_by_it() {
+        let dir = dir("left");
+        let go = dir.join("go");
+        script(
+            &dir,
+            "answering",
+            &format!(
+                "read input\necho $$ > {}\nwhile [ ! -e {} ]; do sleep 0.05; done\necho {}",
+                dir.join("answering.pid").display(),
+                go.display(),
+                "ab".repeat(SIGNATURE_LENGTH)
+            ),
+        );
+        script(
+            &dir,
+            "silent",
+            &format!(
+                "echo $$ > {}\nexec sleep 60",
+                dir.join("silent.pid").display()
+            ),
+        );
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "archive_signer::tests::a_process_that_exits_with_requests_in_flight",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(EXITING, &dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status:?}");
+        let answering = wait_for(&dir.join("answering.pid"));
+        let silent = wait_for(&dir.join("silent.pid"));
+
+        // The process is gone and both programs run on.
+        assert!(
+            !ended(&answering),
+            "the answering program ended with the exit"
+        );
+        assert!(!ended(&silent), "the silent program ended with the exit");
+
+        // The one that answers ends there: nobody reads its answer.
+        std::fs::write(&go, "").unwrap();
+        let start = Instant::now();
+        while !ended(&answering) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(&answering), "the answering program still runs");
+
+        // The one that never answers is still there; the test ends it.
+        assert!(!ended(&silent), "the silent program ended by itself");
+        let killed = Command::new("kill")
+            .args(["-KILL", &silent])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let start = Instant::now();
+        while !ended(&silent) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(&silent));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// karyos#966 review P2: an answer is read up to `MAX_ANSWER` bytes; a
     /// program that prints more is unavailable, not read without bound.
     #[test]

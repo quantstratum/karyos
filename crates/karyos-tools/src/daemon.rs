@@ -33,6 +33,28 @@
 //! waits within its own attach timeout and is admitted by the first cycle
 //! after the start, as it was when the socket was not served.
 //!
+//! A start that is not complete at the startup deadline
+//! (`--startup-timeout`, 30 s by default) is a failed start (karyos#1355,
+//! owner decision D82), and it fails at the deadline: the thread that
+//! owns the driver sees the deadline pass in the duty cycles it runs
+//! while the Archive starts, and [`Daemon::start`] returns
+//! [`StartError::StartupDeadline`] then, without waiting for the
+//! Archive's start, which may never end. The driver goes with it, so a
+//! held `Hello` is closed unanswered and no client is admitted; `karyosd`
+//! prints the error and exits with [`EXIT_STARTUP`] without logging its
+//! start line. Its exit ends the Archive's start where it is: to the
+//! Archive's files that is a crash during the start, with what a crash
+//! there leaves. One such state is a recording the start had stopped in
+//! the catalog and not yet chained in the integrity journal: the next
+//! start chains every catalog record its journal does not hold, and
+//! `karyosd` then logs one warning with their count (karyos#1365;
+//! `crate::daemon_archive`). An operator's signer program
+//! (`--archive-signer`) is asked only once the Archive's agent has
+//! started, so one can be running at that exit only when the deadline
+//! falls between the agent's report and the next duty cycle here; the
+//! exit does not end it (`crate::archive_signer`, its tests). A start
+//! with no Archive has nothing to wait for and is checked when it ends.
+//!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
 //! [`crate::capability_log`]), from its own CnC, checked at most every
@@ -42,6 +64,8 @@
 //! binary's job.
 
 use std::fmt;
+#[cfg(target_os = "linux")]
+use std::ops::ControlFlow;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
@@ -50,7 +74,9 @@ use std::time::Instant;
 
 use karyos_driver::{DriverError, LossPolicy, StreamConfig};
 #[cfg(target_os = "linux")]
-use karyos_driver::{EmbeddedDriver, IpcConfig, StreamHandle, StreamState, SystemClock};
+use karyos_driver::{
+    EmbeddedDriver, FailedReason, IpcConfig, Readiness, StreamHandle, StreamState, SystemClock,
+};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{LogBufferConfig, PublicationMode};
 use karyos_sys::sizing::TermLength;
@@ -65,10 +91,6 @@ use crate::idle::BackoffIdle;
 
 /// How often, at most, the daemon looks for endpoints to log.
 pub const CAPABILITY_CHECK: std::time::Duration = std::time::Duration::from_millis(250);
-
-/// Nanoseconds in a millisecond, for the durations the start logs.
-#[cfg(target_os = "linux")]
-const NS_PER_MS: u64 = 1_000_000;
 
 /// Exit status after an orderly shutdown with every client gone.
 pub const EXIT_CLEAN: u8 = 0;
@@ -119,6 +141,19 @@ pub enum StartError {
     /// No sizing report could be made (`--sizing-report`).
     #[cfg(target_os = "linux")]
     Sizing(karyos_driver::sizing::SizingError),
+    /// The start was not complete at the startup deadline
+    /// (`--startup-timeout`; R-CORE-35, karyos#1355): the driver reports
+    /// failed for good, so the daemon does not serve.
+    StartupDeadline {
+        /// How long the start had taken when the daemon found the
+        /// deadline missed, in ns on the driver's clock.
+        elapsed: u64,
+        /// The deadline, in ns.
+        timeout: u64,
+        /// The last error of the duty cycles run while the Archive
+        /// started, which may be why the start was slow (karyos#1356).
+        cycle_error: Option<DriverError>,
+    },
 }
 
 impl fmt::Display for StartError {
@@ -146,6 +181,23 @@ impl fmt::Display for StartError {
             Self::Archive(error) => write!(f, "{error}"),
             #[cfg(target_os = "linux")]
             Self::Sizing(error) => write!(f, "sizing report: {error}"),
+            Self::StartupDeadline {
+                elapsed,
+                timeout,
+                cycle_error,
+            } => {
+                write!(
+                    f,
+                    "startup deadline missed: the start was not complete after {:?}, past --startup-timeout {:?}",
+                    std::time::Duration::from_nanos(*elapsed),
+                    std::time::Duration::from_nanos(*timeout)
+                )?;
+                // On the same line: a startup error is one line.
+                match cycle_error {
+                    Some(error) => write!(f, "; duty cycle error during the start: {error}"),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -385,9 +437,6 @@ enum Serving {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, Default)]
 struct StartReport {
-    /// How long the start took, in ns on the driver's clock, when it ended
-    /// past the driver's startup deadline (R-CORE-35).
-    missed_deadline: Option<u64>,
     /// The last error of the duty cycles run while the Archive started.
     cycle_error: Option<DriverError>,
 }
@@ -430,9 +479,19 @@ impl Daemon {
     /// duty cycles on the calling thread while the Archive starts, so the
     /// socket is served throughout (karyos#1356).
     ///
+    /// A start that is not complete at the driver's startup deadline
+    /// (`--startup-timeout`) fails (karyos#1355): no client was admitted,
+    /// and a `Hello` held for the start is closed with the driver. With
+    /// `--archive` it fails at the deadline, seen from those duty cycles,
+    /// and does not wait for the Archive's start.
+    ///
     /// # Errors
     ///
-    /// Returns [`StartError`]; nothing is left running.
+    /// Returns [`StartError`]; nothing is left running, but for one case:
+    /// after [`StartError::StartupDeadline`] with `--archive`, the thread
+    /// of the Archive's start may still be waiting for the disk. It ends
+    /// with its part of the start and drops what it started, or ends with
+    /// the process, as it does in `karyosd`, which exits.
     pub fn start(options: &Options) -> Result<Self, StartError> {
         #[cfg(target_os = "linux")]
         {
@@ -472,7 +531,12 @@ impl Daemon {
                     // the thread that owns the driver, so a probe is
                     // answered `starting` and never left in the backlog.
                     // They admit no client: its `Hello` is held.
-                    let (archive, control) = crate::daemon_archive::DaemonArchive::start(
+                    //
+                    // They also see the startup deadline pass (karyos#1355,
+                    // owner decision D82): the start fails then, and does
+                    // not wait for the Archive's, which may never end.
+                    let mut missed = None;
+                    let started = crate::daemon_archive::DaemonArchive::start(
                         driver,
                         &options.terms,
                         archive,
@@ -481,10 +545,30 @@ impl Daemon {
                                 start.cycle_error = Some(error);
                                 0
                             });
+                            if driver.readiness()
+                                == Readiness::Failed(FailedReason::StartupDeadline)
+                            {
+                                missed = Some(driver.uptime());
+                                return ControlFlow::Break(());
+                            }
                             idle.idle(work);
+                            ControlFlow::Continue(())
                         },
-                    )
-                    .map_err(StartError::Archive)?;
+                    );
+                    let (archive, control) = match (started, missed) {
+                        (Ok(started), _) => started,
+                        (
+                            Err(crate::daemon_archive::ArchiveStartError::Abandoned),
+                            Some(elapsed),
+                        ) => {
+                            return Err(StartError::StartupDeadline {
+                                elapsed,
+                                timeout: options.driver.startup_timeout,
+                                cycle_error: start.cycle_error,
+                            });
+                        }
+                        (Err(error), _) => return Err(StartError::Archive(error)),
+                    };
                     streams.extend(control);
                     Serving::Archive(Box::new(archive))
                 }
@@ -502,11 +586,20 @@ impl Daemon {
             };
             // R-CORE-35: the configured streams, their guards and the
             // Archive exist, so a probe may now report ready. Past the
-            // driver's startup deadline it reports failed for good, which
-            // `log_started` says; what the daemon does about it is
-            // karyos#1355's to decide.
+            // driver's startup deadline it reports failed for good, and a
+            // daemon whose probe says failed must not serve (karyos#1355,
+            // owner decision D82): the start fails. This is where a start
+            // with no Archive finds its deadline missed, and one whose
+            // Archive started between the last duty cycle and here.
+            // Dropping the daemon stops the Archive and closes the socket
+            // with every `Hello` held for the start, before a duty cycle
+            // could admit one.
             if !daemon.driver_mut().startup_complete() {
-                daemon.start.missed_deadline = Some(daemon.driver_mut().uptime());
+                return Err(StartError::StartupDeadline {
+                    elapsed: daemon.driver_mut().uptime(),
+                    timeout: options.driver.startup_timeout,
+                    cycle_error: daemon.start.cycle_error,
+                });
             }
             Ok(daemon)
         }
@@ -528,10 +621,9 @@ impl Daemon {
     /// line before they connect a client (karyos#1351). It changes only
     /// together with them.
     ///
-    /// After that line it logs what the start could not log itself: a
-    /// missed startup deadline (R-CORE-35), as an error with the start's
-    /// duration and the deadline, and the last error of the duty cycles
-    /// run while the Archive started (karyos#1356).
+    /// After that line it logs what the start could not log itself: the
+    /// last error of the duty cycles run while the Archive started
+    /// (karyos#1356).
     pub fn log_started(&self, options: &Options) {
         #[cfg(target_os = "linux")]
         {
@@ -545,13 +637,6 @@ impl Daemon {
                 shutdown_linger_ms = u64::try_from(options.shutdown_linger.as_millis()).unwrap_or(u64::MAX),
                 "karyosd started"
             );
-            if let Some(startup_ns) = self.start.missed_deadline {
-                tracing::error!(
-                    startup_ms = startup_ns / NS_PER_MS,
-                    startup_timeout_ms = options.driver.startup_timeout / NS_PER_MS,
-                    "startup deadline missed: readiness probes report failed for as long as this karyosd runs"
-                );
-            }
             if let Some(error) = self.start.cycle_error {
                 tracing::warn!(%error, "duty cycle error during the start");
             }
@@ -810,6 +895,33 @@ fn max_sleep(network: Option<&karyos_driver::net::NetworkConfig>) -> std::time::
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// karyos#1355: a missed startup deadline is one line that names the
+    /// time and the deadline, and the last duty cycle error of the start
+    /// when there was one (it may be why the start was slow, and nothing
+    /// else reports it once the daemon does not log its start).
+    #[test]
+    fn a_missed_startup_deadline_names_the_duty_cycle_error_of_the_start() {
+        let missed = |cycle_error| StartError::StartupDeadline {
+            elapsed: 30_001_000_000,
+            timeout: 30_000_000_000,
+            cycle_error,
+        };
+        assert_eq!(
+            missed(None).to_string(),
+            "startup deadline missed: the start was not complete after 30.001s, past --startup-timeout 30s"
+        );
+        let with_error = missed(Some(DriverError::NetworkStart)).to_string();
+        assert_eq!(
+            with_error,
+            format!(
+                "{}; duty cycle error during the start: {}",
+                missed(None),
+                DriverError::NetworkStart
+            )
+        );
+        assert_eq!(with_error.lines().count(), 1, "{with_error}");
+    }
 
     const STREAM: StreamOption = StreamOption {
         stream_id: 10,
