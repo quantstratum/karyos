@@ -713,3 +713,350 @@ fn a_verification_stands_for_its_period() {
     journal.verify(20 + VERIFY_PERIOD_NS);
     assert_eq!(journal.integrity(), None);
 }
+
+/// The catalog records of the journal directory `dir`, in log order, each
+/// with its kind, its recording and how many catalog records of the
+/// integrity journal chain it by that recording and the digest of its
+/// bytes (karyos#1367); the chain itself verifies.
+fn catalog_chain(dir: &std::path::Path) -> Vec<(u16, u64, usize)> {
+    use karyos_archive::integrity::journal::read_records;
+    use karyos_archive::integrity::{SealKind, digest, verify_chain};
+    let mut catalog = Catalog::open(StdDisk, dir).unwrap().catalog;
+    let mut logged = Vec::new();
+    catalog
+        .logged(|recording, _, bytes| {
+            let kind = u16::from_le_bytes([bytes[0], bytes[1]]);
+            logged.push((kind, recording, digest(bytes)));
+            Ok::<_, CatalogError>(())
+        })
+        .unwrap();
+    let (seals, damage) = read_records(&mut StdDisk, dir).unwrap();
+    assert_eq!(damage, None);
+    assert!(verify_chain(seals.iter()).is_ok());
+    logged
+        .iter()
+        .map(|(kind, recording, content)| {
+            let times = seals
+                .iter()
+                .filter(|seal| {
+                    seal.kind == SealKind::Catalog
+                        && seal.subject == *recording
+                        && seal.content == *content
+                })
+                .count();
+            (*kind, *recording, times)
+        })
+        .collect()
+}
+
+/// The catalog's record kinds (ADR-0093, decision 0).
+const STARTED: u16 = 1;
+const STOPPED: u16 = 2;
+
+/// A repair that chained `chained` records and found no conflict.
+fn chained_only(chained: u64) -> CatalogRepair {
+    CatalogRepair {
+        chained,
+        conflicting: 0,
+        contradicted: Vec::new(),
+    }
+}
+
+/// karyos#1367: the journal chains the catalog record it writes. After an
+/// open, a durable append and a drop, the directory's one catalog record,
+/// the journal's `Started`, has exactly one chain record with its
+/// recording and the digest of its bytes; a later open resumes the
+/// recording and chains nothing more.
+#[test]
+fn an_open_chains_the_catalog_record_of_the_journal_it_starts() {
+    let dir = dir("catalog-chained");
+    let mut journal = Journal::open(&dir, 10).unwrap();
+    let recording = journal.recording();
+    // Its own record is no leftover of an earlier start.
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    assert_eq!(journal.failed_seals(), 0);
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 12, 3), 12)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+
+    for now in [20, 30] {
+        let journal = Journal::open(&dir, now).unwrap();
+        assert_eq!(journal.recording(), recording);
+        assert_eq!(journal.catalog_repair(), &chained_only(0));
+        drop(journal);
+        assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: a directory written before the journal chained its
+/// catalog records (its `Started` in the catalog, its ranges sealed, no
+/// catalog record in the chain) is chained once at the next open, and
+/// not again.
+#[test]
+fn a_directory_written_before_the_chaining_is_chained_once_at_the_next_open() {
+    use retention::fault::{CatalogChain, set_catalog_chain};
+    let dir = dir("catalog-before");
+    set_catalog_chain(CatalogChain::Skipped);
+    let mut journal = Journal::open(&dir, 10).unwrap();
+    set_catalog_chain(CatalogChain::Runs);
+    let recording = journal.recording();
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 12, 3), 12)
+        .unwrap();
+    assert!(!journal.unsealed());
+    journal.stop(13).unwrap();
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+
+    let journal = Journal::open(&dir, 20).unwrap();
+    assert_eq!(journal.recording(), recording);
+    assert_eq!(journal.catalog_repair(), &chained_only(1));
+    assert_eq!(journal.failed_seals(), 0);
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+
+    let journal = Journal::open(&dir, 30).unwrap();
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: a stopped journal is replaced by a new one, and both
+/// `Started` records are chained, each once, with the stop between them,
+/// which nothing chained when it was appended.
+#[test]
+fn a_replaced_journal_has_both_of_its_starts_chained() {
+    let dir = dir("catalog-replaced");
+    let journal = Journal::open(&dir, 10).unwrap();
+    let first = journal.recording();
+    drop(journal);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(
+            first,
+            0,
+            12,
+            karyos_archive::catalog::StopReason::Stopped,
+            false,
+        )
+        .unwrap();
+    drop(catalog);
+    assert_eq!(
+        catalog_chain(&dir),
+        [(STARTED, first, 1), (STOPPED, first, 0)]
+    );
+
+    let journal = Journal::open(&dir, 50).unwrap();
+    let second = journal.recording();
+    assert_ne!(second, first);
+    // The stop was a leftover; the new start is this open's own record.
+    assert_eq!(journal.catalog_repair(), &chained_only(1));
+    drop(journal);
+    let chained = [
+        (STARTED, first, 1),
+        (STOPPED, first, 1),
+        (STARTED, second, 1),
+    ];
+    assert_eq!(catalog_chain(&dir), chained);
+
+    let journal = Journal::open(&dir, 60).unwrap();
+    assert_eq!(journal.recording(), second);
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), chained);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: a death between the catalog append and the chain record
+/// is repaired by the next open. The directory is what an open leaves
+/// when it dies there: the `Started` in the catalog, the recording's
+/// store created, and no integrity journal yet.
+#[test]
+fn a_death_between_the_catalog_record_and_its_chain_record_is_repaired() {
+    let dir = dir("catalog-death");
+    let geometry = Geometry::new(TERM_LENGTH, u64::from(TERM_LENGTH)).unwrap();
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+    let store = SegmentStore::create(
+        StdDisk,
+        &dir,
+        recording,
+        geometry,
+        SyncPolicy::PerSegment,
+        0,
+    )
+    .unwrap();
+    drop((catalog, store));
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+
+    let mut journal = Journal::open(&dir, 20).unwrap();
+    assert_eq!(journal.recording(), recording);
+    assert_eq!(journal.catalog_repair(), &chained_only(1));
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 22, 3), 22)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+
+    let journal = Journal::open(&dir, 30).unwrap();
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: chaining the catalog's records is not a condition of the
+/// start. When it fails the journal opens and appends, unsealed and
+/// counted as after a failed seal, with nothing reported chained; the
+/// next open chains what was left.
+#[test]
+fn a_catalog_that_cannot_be_chained_leaves_the_journal_open_and_unsealed() {
+    use retention::fault::{CatalogChain, set_catalog_chain};
+    let dir = dir("catalog-fails");
+    set_catalog_chain(CatalogChain::Fails);
+    let mut journal = Journal::open(&dir, 10).unwrap();
+    set_catalog_chain(CatalogChain::Runs);
+    let recording = journal.recording();
+    assert_eq!(journal.catalog_repair(), &chained_only(0));
+    assert_eq!(journal.failed_seals(), 1);
+    assert!(journal.unsealed());
+    assert!(!journal.unavailable());
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 12, 3), 12)
+        .unwrap();
+    assert!(journal.unsealed());
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+
+    let mut journal = Journal::open(&dir, 20).unwrap();
+    assert_eq!(journal.catalog_repair(), &chained_only(1));
+    assert_eq!(journal.failed_seals(), 0);
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 22, 3), 22)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: a recording the integrity journal contradicts is
+/// reported, not chained. The journal's `Started` is chained; it is then
+/// replaced in the catalog by one that differs in its `required` flag
+/// only, which has other bytes. Every open names the recording and leaves the
+/// record unchained, the integrity journal keeps the record it had, and
+/// the journal still opens, appends and seals.
+#[test]
+fn a_catalog_record_the_integrity_journal_contradicts_is_reported_not_chained() {
+    use karyos_archive::catalog::CATALOG;
+    let dir = dir("catalog-conflict");
+    let journal = Journal::open(&dir, 10).unwrap();
+    let recording = journal.recording();
+    drop(journal);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)]);
+
+    // The same journal's catalog, but for the flag.
+    let other = self::dir("catalog-conflict-other");
+    let geometry = Catalog::open(StdDisk, &dir).unwrap().catalog.recordings()[0].geometry;
+    let mut catalog = Catalog::open(StdDisk, &other).unwrap().catalog;
+    let mut changed = new_recording(geometry, 10);
+    changed.required = false;
+    assert_eq!(catalog.start(changed).unwrap(), recording);
+    drop(catalog);
+    let mine = std::fs::read(dir.join(CATALOG)).unwrap();
+    let theirs = std::fs::read(other.join(CATALOG)).unwrap();
+    assert_eq!(mine.len(), theirs.len());
+    assert_ne!(mine, theirs);
+    std::fs::write(dir.join(CATALOG), &theirs).unwrap();
+    let _ = std::fs::remove_dir_all(&other);
+    assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+
+    let found = CatalogRepair {
+        chained: 0,
+        conflicting: 1,
+        contradicted: vec![recording],
+    };
+    for now in [20, 30] {
+        let mut journal = Journal::open(&dir, now).unwrap();
+        assert_eq!(journal.recording(), recording);
+        assert_eq!(journal.catalog_repair(), &found);
+        assert_eq!(journal.failed_seals(), 0);
+        let _ = journal
+            .append_durable(&request(Kind::CloseOutcome, now + 1, 3), now + 1)
+            .unwrap();
+        assert!(!journal.unsealed());
+        drop(journal);
+        assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1367: what the agent logs of an open's catalog repair: nothing
+/// for an open that chained nothing and found no conflict; one warning
+/// with the records chained; one error with the recordings the integrity
+/// journal contradicts, the first 32 of them, their count and their
+/// records left unchained, also when none was left unchained.
+#[test]
+fn the_catalog_report_says_what_was_chained_and_what_is_contradicted() {
+    assert!(catalog_report(&chained_only(0)).is_empty());
+
+    let lines = catalog_report(&chained_only(3));
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("warning: "), "{}", lines[0]);
+    assert!(
+        lines[0].contains("chained 3 catalog records"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[0].contains("an earlier start"), "{}", lines[0]);
+
+    let lines = catalog_report(&CatalogRepair {
+        chained: 0,
+        conflicting: 0,
+        contradicted: vec![2],
+    });
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].starts_with("error: "), "{}", lines[0]);
+    assert!(
+        lines[0].contains("about 1 recordings, [2]:"),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("; 0 of their catalog records"),
+        "{}",
+        lines[0]
+    );
+
+    let many: Vec<u64> = (1..=40).collect();
+    let lines = catalog_report(&CatalogRepair {
+        chained: 5,
+        conflicting: 7,
+        contradicted: many.clone(),
+    });
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].starts_with("warning: "), "{}", lines[0]);
+    assert!(
+        lines[0].contains("chained 5 catalog records"),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].starts_with("error: "), "{}", lines[1]);
+    assert!(
+        lines[1].contains(&format!("about 40 recordings, {:?}:", &many[..32])),
+        "{}",
+        lines[1]
+    );
+    assert!(
+        lines[1].contains("; 7 of their catalog records"),
+        "{}",
+        lines[1]
+    );
+}

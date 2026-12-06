@@ -315,6 +315,12 @@ impl Agent {
             None => (None, None),
             Some(dir) => match Journal::open_with(dir, start, config.journal_retention.clone()) {
                 Ok(mut journal) => {
+                    // What the open found between the journal directory's
+                    // catalog and its integrity journal, on standard
+                    // error, as the agent logs (karyos#1367).
+                    for line in crate::journal::catalog_report(journal.catalog_repair()) {
+                        let _ = writeln!(std::io::stderr(), "karyos-agent: {line}");
+                    }
                     // An earlier start that could not open the journal is
                     // an unknown interval, from its marker (karyos#773
                     // review); the marker goes once it is recorded.

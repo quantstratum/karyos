@@ -34,6 +34,18 @@
 //!   the directory reports its ranges. A seal that fails stops the sealing
 //!   until the agent restarts, and counts in [`Journal::failed_seals`]; the
 //!   journal itself goes on, its later ranges shown unsealed.
+//! - **Catalog records** (karyos#1367). The chain covers every catalog
+//!   change (SPEC.md §8.4), and the directory's catalog holds the
+//!   `Started` of each journal recording: [`Journal::open`] chains the
+//!   `Started` it writes, as the Archive chains any catalog change, and
+//!   before it every record of the catalog its integrity journal lacks
+//!   ([`chain_unchained`]): one a death left between the catalog and the
+//!   chain, and those of a directory written before this was done
+//!   ([`Journal::catalog_repair`] counts them). It is not a condition of the
+//!   start: when it fails, the journal goes on unsealed, as after a failed
+//!   seal, and the next start chains what is left. A recording the
+//!   integrity journal contradicts is reported and its records are not
+//!   chained ([`Journal::catalog_repair`]).
 //! - **Verification** (karyos#702). [`Journal::verify`] runs the Archive's
 //!   verifier over the directory's integrity journal and the recording, as
 //!   `karyos-catalog verify` does without a trust file, and keeps each
@@ -72,6 +84,7 @@ use karyos_archive::catalog::{
 };
 use karyos_archive::disk::StdDisk;
 use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
+use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::verify::{Evidence, RangeBytes, RangeReport, verify};
 use karyos_archive::queue::{QueueConfig, QueueError, QueueSource};
@@ -801,6 +814,9 @@ pub struct Journal {
     /// failed.
     integrity: Option<IntegrityJournal<StdDisk>>,
     failed_seals: u64,
+    /// What this open found between the catalog and the integrity
+    /// journal (karyos#1367).
+    catalog_repair: CatalogRepair,
     /// The bytes of one seal, reused.
     seal_buf: Vec<u8>,
     /// The most bytes one seal reads.
@@ -907,6 +923,8 @@ impl Journal {
     ) -> Result<Self, JournalError> {
         std::fs::create_dir_all(dir).map_err(CatalogError::Io)?;
         let mut catalog = Catalog::open(StdDisk, dir)?.catalog;
+        // The record this open may append is chained below (karyos#1367).
+        catalog.collect_changes();
         let open = catalog
             .recordings()
             .iter()
@@ -938,16 +956,34 @@ impl Journal {
         let recorder = Recorder::new(store, source, Mode::Required, buffer, MAX_QUEUED)?;
         // An integrity journal that cannot be opened leaves the journal
         // unsealed, counted, never unavailable.
-        let integrity = IntegrityJournal::open(StdDisk, dir)
+        let mut integrity = IntegrityJournal::open(StdDisk, dir)
             .ok()
             .map(|opened| opened.journal);
+        let mut failed_seals = u64::from(integrity.is_none());
+        // The catalog's records are chained before anything is sealed
+        // (karyos#1367): the `Started` written above, and the ones an
+        // earlier start left unchained. A failure leaves the journal
+        // unsealed, counted, never unavailable; the next start chains
+        // what is left.
+        let mut catalog_repair = CatalogRepair::default();
+        if let Some(chain) = integrity.as_mut() {
+            match chain_catalog(&mut catalog, chain) {
+                Some(Ok(repair)) => catalog_repair = repair,
+                Some(Err(_)) => {
+                    integrity = None;
+                    failed_seals = failed_seals.saturating_add(1);
+                }
+                None => {}
+            }
+        }
         let mut journal = Self {
             recorder: Some(recorder),
             recording,
             failed_appends: 0,
             failed_at: None,
             gap: scan.gap,
-            failed_seals: u64::from(integrity.is_none()),
+            failed_seals,
+            catalog_repair,
             integrity,
             seal_buf: Vec::new(),
             seal_chunk,
@@ -1018,11 +1054,29 @@ impl Journal {
     }
 
     /// Seals that failed (or an integrity journal that could not be
-    /// opened) since the agent started: the journal's later ranges are
-    /// unsealed.
+    /// opened, or the catalog's records that could not be chained at the
+    /// open; karyos#1367) since the agent started: the journal's later
+    /// ranges are unsealed.
     #[must_use]
     pub const fn failed_seals(&self) -> u64 {
         self.failed_seals
+    }
+
+    /// What this open found between the directory's catalog and its
+    /// integrity journal (karyos#1367): the catalog records an earlier
+    /// start left without a chain record, which it chained (one a death
+    /// left unchained, those of a directory written before the journal
+    /// chained them; not the `Started` of a journal this open started,
+    /// which it chains as it writes it), and the recordings the
+    /// integrity journal contradicts, whose records found unchained were
+    /// left so ([`chain_unchained`]). The integrity journal is append
+    /// only, so a recording named once is named at every open. All zero
+    /// and empty when the integrity journal could not be opened or the
+    /// chaining failed: [`Journal::failed_seals`] counts that, and the
+    /// next open chains what is left.
+    #[must_use]
+    pub const fn catalog_repair(&self) -> &CatalogRepair {
+        &self.catalog_repair
     }
 
     /// Whether a part of the recording has no seal (karyos#702): a seal
@@ -1469,6 +1523,67 @@ impl AnchorEvidence for NoAnchors {
     fn confirms(&self, _anchor: &Anchor) -> bool {
         false
     }
+}
+
+/// Chains the record this open appended to `catalog`, if any, as any
+/// catalog change is chained, then the records of `catalog` that
+/// `integrity` lacks, and says what that repair did ([`chain_unchained`];
+/// karyos#1367). `None` only in tests, for an open that leaves them
+/// unchained as the code before it did.
+fn chain_catalog(
+    catalog: &mut Catalog<StdDisk>,
+    integrity: &mut IntegrityJournal<StdDisk>,
+) -> Option<Result<CatalogRepair, ()>> {
+    #[cfg(test)]
+    match retention::fault::catalog_chain() {
+        retention::fault::CatalogChain::Runs => {}
+        retention::fault::CatalogChain::Skipped => return None,
+        retention::fault::CatalogChain::Fails => return Some(Err(())),
+    }
+    for change in catalog.take_changes() {
+        if integrity
+            .record_catalog_change(change.recording, change.offset, &change.bytes)
+            .is_err()
+        {
+            return Some(Err(()));
+        }
+    }
+    Some(chain_unchained(catalog, integrity).map_err(|_| ()))
+}
+
+/// The most recordings one line of [`catalog_report`] lists.
+const CONFLICTS_LISTED: usize = 32;
+
+/// What an agent logs of [`Journal::catalog_repair`], one line each, none
+/// when the open chained nothing and found no conflict (karyos#1367): a
+/// warning with the records chained, and an error with the recordings the
+/// integrity journal contradicts, at most [`CONFLICTS_LISTED`] of them,
+/// and their records left unchained.
+pub(crate) fn catalog_report(repair: &CatalogRepair) -> Vec<String> {
+    let mut lines = Vec::new();
+    if repair.chained > 0 {
+        lines.push(format!(
+            "warning: the operations journal chained {} catalog records that an earlier start \
+             left without a chain record in its integrity journal: it stopped before chaining \
+             them, or a version that did not chain them wrote them",
+            repair.chained
+        ));
+    }
+    if !repair.contradicted.is_empty() {
+        let listed = repair
+            .contradicted
+            .get(..CONFLICTS_LISTED)
+            .unwrap_or(&repair.contradicted);
+        lines.push(format!(
+            "error: the operations journal's catalog and its integrity journal disagree about \
+             {} recordings, {listed:?}: the integrity journal chains catalog records of them \
+             that the catalog does not hold; {} of their catalog records found without a chain \
+             record were left unchained, and every start reports this",
+            repair.contradicted.len(),
+            repair.conflicting
+        ));
+    }
+    lines
 }
 
 /// The catalog entry of a new journal recording.
