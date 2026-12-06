@@ -579,13 +579,29 @@ impl Drop for OsRing {
     }
 }
 
-/// Datagrams the probe writes at most to fill the peer's queue.
-const PROBE_FILL: u32 = 1 << 16;
+/// The send buffer the probe asks for on its sender. The kernel keeps
+/// its own minimum when that is larger (8,192 bytes for this request on
+/// Linux 7.0), which 11 of the probe's datagrams fill.
+const PROBE_SEND_BUFFER: usize = 4096;
+
+/// Datagrams the probe writes at most to fill its sender's buffer: far
+/// more than [`PROBE_SEND_BUFFER`] holds, and fewer than the 278 a
+/// default buffer of 212,992 bytes holds, so that a fill bounded by the
+/// host's default and not by the probe's own buffer does not pass for
+/// one.
+const PROBE_FILL: u32 = 64;
 
 /// The send parking probe of design 4.1: on an `AF_UNIX` datagram pair
-/// without `O_NONBLOCK`, fill the peer's queue, submit one `SENDMSG` and
-/// see whether it parks (no completion until a cancel, then
+/// without `O_NONBLOCK`, fill the sender's buffer, submit one `SENDMSG`
+/// and see whether it parks (no completion until a cancel, then
 /// `-ECANCELED`) or completes with `-EAGAIN`. Control path only.
+///
+/// `ProbeFailed` carries the errno of the call that failed, or of the
+/// send's completion when it did not park. Its errno is 0 when no call
+/// failed and the kernel gave no answer to report: the sender's buffer
+/// did not fill, the probe's own ring took no entry, or no completion
+/// of the cancelled send came within the probe's wait. None of the
+/// three says that the kernel does not park a send.
 #[must_use]
 pub fn probe_send_parking() -> CapabilityState {
     match send_parks() {
@@ -602,21 +618,7 @@ fn send_parks() -> Result<(), i32> {
         None,
     )
     .map_err(|errno| errno.raw_os_error())?;
-    let filler = [0_u8; 64];
-    let mut full = false;
-    for _ in 0..PROBE_FILL {
-        match rustix::net::send(&sender, &filler, SendFlags::DONTWAIT) {
-            Ok(_) => {}
-            Err(rustix::io::Errno::AGAIN) => {
-                full = true;
-                break;
-            }
-            Err(errno) => return Err(errno.raw_os_error()),
-        }
-    }
-    if !full {
-        return Err(0);
-    }
+    fill(&sender)?;
     let ring = IoUring::new(4).map_err(|error| io_errno(&error))?;
     let mut ring = OsRing::with_ring(ring, sender, false, 1, 64);
     let send = UserData::new(0, 1);
@@ -642,6 +644,33 @@ fn send_parks() -> Result<(), i32> {
             };
         }
         std::thread::sleep(Duration::from_millis(1));
+    }
+    Err(0)
+}
+
+/// Fills the send buffer of the probe's `sender` and returns the
+/// datagrams it took. A datagram pair's sender is bounded by its send
+/// buffer alone, never by its peer's queue, and that buffer starts at the
+/// host's default (`net.core.wmem_default`), which a host may set far
+/// past any fill: at 128 MiB it took 174,763 of these datagrams, the
+/// probe gave up at its 65,536 and reported a kernel that parks sends as
+/// one whose probe failed (karyos#1395). So the probe asks for a buffer
+/// of its own first.
+///
+/// # Errors
+///
+/// The errno of the call that failed; 0 when [`PROBE_FILL`] datagrams
+/// did not fill the buffer.
+pub(crate) fn fill(sender: &OwnedFd) -> Result<u32, i32> {
+    rustix::net::sockopt::set_socket_send_buffer_size(sender, PROBE_SEND_BUFFER)
+        .map_err(|errno| errno.raw_os_error())?;
+    let filler = [0_u8; 64];
+    for taken in 0..PROBE_FILL {
+        match rustix::net::send(sender, &filler, SendFlags::DONTWAIT) {
+            Ok(_) => {}
+            Err(rustix::io::Errno::AGAIN) => return Ok(taken),
+            Err(errno) => return Err(errno.raw_os_error()),
+        }
     }
     Err(0)
 }

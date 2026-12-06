@@ -39,6 +39,11 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: cargo install cbindgen --version 0.29.4 --locked
+      # The check resolves the workspace offline and locked, so that
+      # cbindgen cannot fetch or update anything; the registry must hold
+      # the locked packages first, which installing cbindgen does not
+      # bring (karyos#1382).
+      - run: cargo fetch --locked
       - run: make header-check
 
   # Every job runs on GitHub-hosted runners. karyos is public, so the macOS
