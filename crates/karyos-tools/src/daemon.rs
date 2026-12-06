@@ -46,8 +46,10 @@
 //! Archive's files that is a crash during the start, with what a crash
 //! there leaves. One such state is a recording the start had stopped in
 //! the catalog and not yet chained in the integrity journal: the next
-//! start chains every catalog record its journal does not hold, and
-//! `karyosd` then logs one warning with their count (karyos#1365;
+//! start chains every catalog record its journal does not hold, except
+//! those of a recording the journal contradicts, which it leaves and
+//! reports as an error at every start, and `karyosd` then logs one
+//! warning with the count of those it chained (karyos#1365;
 //! `crate::daemon_archive`). An operator's signer program
 //! (`--archive-signer`) is asked only once the Archive's agent has
 //! started, so one can be running at that exit only when the deadline

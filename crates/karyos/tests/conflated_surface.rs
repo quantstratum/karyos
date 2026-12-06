@@ -3,12 +3,17 @@
 //! A crate on the `karyos` facade and `karyos-archive` alone names every
 //! type the conflated view's signatures name, and implements the live
 //! Gateway's [`ConflatedSource`] for a view of its own (karyos#1350).
-//! This file names no `karyos_sys` and no `karyos_client` path: it
-//! compiles only while the two crates re-export those types.
+//! This file names no path of `karyos-sys` or `karyos-client`: it
+//! compiles only while the two crates re-export those types, and
+//! `crates/karyos-tools/tests/supported_paths.rs` fails if a word of it
+//! is another Karyos crate.
 //!
-//! The source here is a double. A real view cannot be built from these
-//! two crates: it comes from a client of a driver that conflates the
-//! stream.
+//! The source here is a double: the unit level of a product's tests
+//! (owner decision D81 of 2026-12-05). A real view cannot be built from
+//! these two crates alone: it comes from a client of a driver that
+//! conflates the stream, and
+//! `crates/karyos-tools/tests/karyosd_product_harness.rs` reads one of a
+//! `karyosd` process, the acceptance level.
 
 #![allow(
     clippy::unwrap_used,
