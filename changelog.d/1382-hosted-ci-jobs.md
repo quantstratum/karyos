@@ -1,3 +1,4 @@
 ### Fixed
 
 - `scripts/package-libkaryos.sh` reads rustc's `native-static-libs` note whatever colour its caller asked of cargo: it builds the static library with `--color never`. With `CARGO_TERM_COLOR=always` in the environment, as the hosted workflow sets it, the note came with colour codes, the script found none and stopped with "rustc printed no native-static-libs for the staticlib" after a build that had succeeded; the package it produces is unchanged (karyos#1382).
+- `scripts/package-libkaryos.sh` sorts and compares its symbol lists in the C locale. On a host whose `sort` orders by the locale and whose `comm` compares bytes (uutils coreutils under `en_US.UTF-8`, as on Ubuntu 26.04), `comm` refused the static library's list as unsorted and the script, so `make libkaryos-release-check` too, stopped with comm's message and none of its own; what the comparison refuses is unchanged (karyos#1382).
