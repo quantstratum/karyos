@@ -7,9 +7,10 @@ publish and subscribe to message streams through log buffers in shared
 memory, managed by a media driver that runs embedded in the application or
 as a separate process. Correctness under pauses, crashes and concurrent
 writers is designed first and checked with model checking, Miri and a
-deterministic simulator. `unsafe` code is confined to `karyos-sys`,
-`karyos-io` and the boundary module `abi` of `karyos-ffi` (the crate
-table below), and the default build compiles no C.
+deterministic simulator. The libraries' `unsafe` code is confined to
+`karyos-sys`, `karyos-io` and the boundary module `abi` of `karyos-ffi`
+(the crate table below; `karyos-ffi`'s tests also call its C ABI through
+`unsafe`), and the default build compiles no C.
 
 ## Status: 0.1.0-alpha.6
 
