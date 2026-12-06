@@ -660,15 +660,14 @@ fn a_removed_publication_sends_only_eos_through_its_linger() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_removed_two_path_publication_ends_at_its_eos_on_both_paths() {
-    use std::io::Write as _;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 
     if let Err(why) = super::multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED a_removed_two_path_publication_ends_at_its_eos_on_both_paths: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_removed_two_path_publication_ends_at_its_eos_on_both_paths: {why}"),
         );
         return;
     }

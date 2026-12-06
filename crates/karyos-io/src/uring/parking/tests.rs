@@ -82,6 +82,31 @@ fn only_a_send_its_cancel_took_is_a_parked_one() {
     );
 }
 
+/// One run is read from its two looks at the ring, in one place. A
+/// completion before the cancel is the send's own, whatever came after
+/// it; without one, the completion after the cancel says whether the
+/// send was parked; without either the wait was missed, karyos#1401's
+/// third report, which was `ProbeFailed { errno: 0 }` and must never
+/// read as a parked send.
+#[test]
+fn a_run_is_read_from_its_two_looks_at_the_ring() {
+    assert_eq!(
+        Parking::seen(Some(64), None),
+        Parking::Completed { result: 64 }
+    );
+    assert_eq!(
+        Parking::seen(Some(-11), Some(-125)),
+        Parking::Completed { result: -11 }
+    );
+    assert_eq!(Parking::seen(None, Some(-125)), Parking::Parked);
+    assert_eq!(
+        Parking::seen(None, Some(64)),
+        Parking::Completed { result: 64 }
+    );
+    assert_eq!(Parking::seen(None, None), Parking::NoCompletion);
+    assert_eq!(Parking::seen(None, None).state(), INCONCLUSIVE);
+}
+
 #[test]
 fn a_call_that_failed_is_reported_with_its_errno_and_without_one_as_inconclusive() {
     assert_eq!(
@@ -101,6 +126,11 @@ fn a_missed_wait_and_a_send_that_went_out_are_tried_once_more() {
     );
     assert_eq!(
         concluded(&[Parking::Completed { result: 64 }, Parking::Parked]),
+        (Parking::Parked, 2)
+    );
+    // A send of no bytes went out too.
+    assert_eq!(
+        concluded(&[Parking::Completed { result: 0 }, Parking::Parked]),
         (Parking::Parked, 2)
     );
     // Once more, not until it concludes.

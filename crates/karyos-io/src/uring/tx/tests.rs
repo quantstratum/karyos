@@ -634,7 +634,7 @@ mod kernel {
     use super::*;
     use crate::backend::Reason;
     use crate::uring::parking::Parking;
-    use crate::uring::ring::{OsRing, probe_send_parking, send_parks};
+    use crate::uring::ring::{OsRing, probe_send_parking, probe_with, send_parks};
 
     fn required() -> bool {
         std::env::var_os("KARYOS_URING_REQUIRED").is_some()
@@ -792,6 +792,34 @@ mod kernel {
             seen.state(),
             CapabilityState::Fallback(Reason::Inconclusive)
         );
+    }
+
+    /// The probe's second run (karyos#1401), through the probe itself: a
+    /// first run whose send goes out, its sender left with room, and a
+    /// second whose sender is full. The capability is the second run's
+    /// answer, and the probe ran twice.
+    #[test]
+    fn a_probe_whose_first_send_goes_out_runs_once_more() {
+        let mut runs = 0;
+        let state = probe_with(|sender| {
+            runs += 1;
+            if runs == 1 {
+                Ok(0)
+            } else {
+                crate::uring::ring::fill(sender)
+            }
+        });
+        if !required()
+            && matches!(
+                state,
+                CapabilityState::Fallback(Reason::ProbeFailed { errno: 1 | 38 })
+            )
+        {
+            crate::test_skip::skipped("io_uring", "io_uring unavailable");
+            return;
+        }
+        assert_eq!(state, CapabilityState::Active);
+        assert_eq!(runs, 2);
     }
 
     /// The default Docker profile job of IU-10: with

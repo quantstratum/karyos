@@ -609,7 +609,14 @@ const PROBE_FILL: u32 = 64;
 /// its two runs (karyos#1401).
 #[must_use]
 pub fn probe_send_parking() -> CapabilityState {
-    parking::conclude(|| send_parks(fill)).state()
+    probe_with(fill)
+}
+
+/// The probe, its sender filled by `fill` at each of its runs.
+pub(crate) fn probe_with(
+    mut fill: impl FnMut(&OwnedFd) -> Result<u32, Parking>,
+) -> CapabilityState {
+    parking::conclude(|| send_parks(&mut fill)).state()
 }
 
 /// The longest [`probe_send_parking`] waits for completions in all, on
@@ -640,26 +647,34 @@ fn try_send_parks(fill: impl FnOnce(&OwnedFd) -> Result<u32, Parking>) -> Result
         .map_err(|_| Parking::NoEntry)?;
     ring.enter().map_err(|errno| failed(errno.0))?;
     std::thread::sleep(parking::PARK_WAIT);
+    let before = completion_of(&mut ring, send);
+    let mut after = None;
+    if before.is_none() {
+        // No completion yet: the send is taken as parked, and cancelled.
+        ring.push_cancel(CancelTarget::One(send), UserData::new(1, 1))
+            .map_err(|_| Parking::NoEntry)?;
+        ring.enter().map_err(|errno| failed(errno.0))?;
+        let deadline = Instant::now() + parking::CANCEL_WAIT;
+        loop {
+            after = completion_of(&mut ring, send);
+            if after.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // The one place a run's outcome is made (karyos#1401).
+    Ok(Parking::seen(before, after))
+}
+
+/// The result of the completion of `send`, where `ring` holds it now.
+fn completion_of(ring: &mut OsRing, send: UserData) -> Option<i32> {
     let mut cqes = [Cqe::EMPTY; 4];
     let reaped = ring.reap(&mut cqes);
-    if let Some(cqe) = cqes.iter().take(reaped).find(|cqe| cqe.user_data == send) {
-        // Completed without a cancel: it did not park.
-        return Ok(Parking::Completed { result: cqe.result });
-    }
-    ring.push_cancel(CancelTarget::One(send), UserData::new(1, 1))
-        .map_err(|_| Parking::NoEntry)?;
-    ring.enter().map_err(|errno| failed(errno.0))?;
-    let deadline = Instant::now() + parking::CANCEL_WAIT;
-    loop {
-        let reaped = ring.reap(&mut cqes);
-        if let Some(cqe) = cqes.iter().take(reaped).find(|cqe| cqe.user_data == send) {
-            return Ok(Parking::after_cancel(cqe.result));
-        }
-        if Instant::now() >= deadline {
-            return Ok(Parking::NoCompletion);
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    cqes.iter()
+        .take(reaped)
+        .find(|cqe| cqe.user_data == send)
+        .map(|cqe| cqe.result)
 }
 
 /// Fills the send buffer of the probe's `sender` and returns the

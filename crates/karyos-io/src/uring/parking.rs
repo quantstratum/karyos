@@ -70,11 +70,25 @@ pub(crate) enum Parking {
 }
 
 impl Parking {
+    /// What one run saw, from its two looks at the ring: `before` is the
+    /// result of the send's completion within [`PARK_WAIT`], before any
+    /// cancel, and `after` that of its completion within [`CANCEL_WAIT`]
+    /// of the cancel, which is looked for only where there was none
+    /// before.
+    pub(crate) const fn seen(before: Option<i32>, after: Option<i32>) -> Self {
+        match (before, after) {
+            // Completed without a cancel: it did not park.
+            (Some(result), _) => Self::Completed { result },
+            (None, Some(result)) => Self::after_cancel(result),
+            (None, None) => Self::NoCompletion,
+        }
+    }
+
     /// What the completion of the send says once the probe has cancelled
     /// it: a parked send where the cancel took it, and otherwise the
     /// send's own completion, which came between the probe's wait and its
     /// cancel.
-    pub(crate) const fn after_cancel(result: i32) -> Self {
+    const fn after_cancel(result: i32) -> Self {
         if result == CANCELED {
             Self::Parked
         } else {
