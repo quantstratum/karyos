@@ -11,7 +11,7 @@
 # conformance formats of FORMAT.md's marker line, which the package script
 # reads, equal the reference runner's FORMATS.
 # Also fail on a shellcheck finding in scripts/, where shellcheck is
-# installed.
+# installed, and on a grep that tests a pipe (karyos#1408), everywhere.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 workspace_lints="$(awk '/^\[workspace.lints.clippy\]/{f=1;next} /^\[/{f=0} f && /=/' "$root/Cargo.toml" | sed 's/ //g')"
@@ -33,7 +33,8 @@ done
 # src/xdp.rs, and the Linux-only `mod linux_sys` of src/lib.rs (the joint
 # libc record); never allowed.
 io="$root/crates/karyos-io"
-if ! awk '/^\[lints.rust\]/{f=1;next} /^\[/{f=0} f' "$io/Cargo.toml" | grep -qx 'unsafe_code = "deny"'; then
+io_rust_lints="$(awk '/^\[lints.rust\]/{f=1;next} /^\[/{f=0} f' "$io/Cargo.toml")"
+if ! grep -qx 'unsafe_code = "deny"' <<<"$io_rust_lints"; then
     echo 'karyos-io must set unsafe_code = "deny" in [lints.rust]' >&2
     status=1
 fi
@@ -61,7 +62,8 @@ if grep -rqE 'allow\(\s*unsafe_code' "$io/src"; then
 fi
 
 ffi="$root/crates/karyos-ffi"
-if ! awk '/^\[lints.rust\]/{f=1;next} /^\[/{f=0} f' "$ffi/Cargo.toml" | grep -qx 'unsafe_code = "deny"'; then
+ffi_rust_lints="$(awk '/^\[lints.rust\]/{f=1;next} /^\[/{f=0} f' "$ffi/Cargo.toml")"
+if ! grep -qx 'unsafe_code = "deny"' <<<"$ffi_rust_lints"; then
     echo 'karyos-ffi must set unsafe_code = "deny" in [lints.rust]' >&2
     status=1
 fi
@@ -107,6 +109,95 @@ if command -v shellcheck >/dev/null 2>&1; then
     fi
 else
     echo 'lint-sync: shellcheck not installed: scripts/ not checked' >&2
+fi
+# No script tests a pipe with a grep that leaves at its first match
+# (karyos#1408): grep -q, -m or -L, or a grep whose output goes to
+# /dev/null, which GNU grep ends at the first match as well. The scripts
+# run under pipefail, where the producer then dies of SIGPIPE and the
+# pipeline's status says "no match" for a match: a check built on it lets
+# through what it exists to refuse. ShellCheck reports the first form as
+# SC2337, from 0.12.0 on only; this check needs no ShellCheck and runs on
+# every host. It prints the offending lines of the files given, of those
+# that name pipefail: without it a pipeline's status is grep's own.
+pipe_grep() {
+    local file
+    for file in "$@"; do
+        grep -q 'pipefail' "$file" || continue
+        pipe_grep_lines "$file"
+    done
+}
+pipe_grep_lines() {
+    awk '
+        FNR == 1 { held = "" }
+        /^[[:space:]]*#/ { next }
+        {
+            line = held $0
+            # A pipe or a backslash at the end of the line: the command goes on.
+            if (line ~ /(^|[^|])\|[[:space:]]*$/ || line ~ /\\$/) { sub(/\\$/, "", line); held = line " "; next }
+            held = ""
+            into = "(^|[^|])\\|[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*grep"
+            if (line ~ (into "([[:space:]]+-[^[:space:]]+)*[[:space:]]+(-[A-Za-z]*[qmL][A-Za-z0-9]*|--quiet|--silent|--max-count[=0-9]*|--files-without-match)([[:space:]]|$)") ||
+                line ~ (into "[[:space:]][^|;]*[^0-9>&]&?>[[:space:]]*/dev/null"))
+                print FILENAME ":" FNR ": " $0
+        }' "$@"
+}
+# The check sees each form it exists for and none of the forms that are
+# sound, before its verdict on scripts/ is believed. The bar of each sample
+# is put in by printf, so that this file does not hold the form itself.
+pipe_grep_work="$(mktemp -d)"
+trap 'rm -rf "$pipe_grep_work"' EXIT
+# The samples are text for the check, not shell to expand.
+# shellcheck disable=SC2016
+printf '%s\n' \
+    'set -euo pipefail' \
+    'producer BAR grep -q pattern' \
+    "producer BAR grep -qE 'a|b'" \
+    'producer BAR' \
+    '    grep -q pattern' \
+    'producer BS' \
+    '    BAR grep -q pattern' \
+    'producer BAR LC_ALL=C grep -aqF pattern' \
+    'first="$(producer BAR grep -m1 pattern)"' \
+    'producer BAR grep -L pattern' \
+    'producer BAR grep --quiet pattern' \
+    'producer BAR grep pattern >/dev/null' \
+    'producer BAR grep -E pattern &>/dev/null' |
+    sed -e 's/BAR/|/g' -e 's/ BS$/ \\/' >"$pipe_grep_work/bad.sh"
+# shellcheck disable=SC2016
+printf '%s\n' \
+    'set -euo pipefail' \
+    'grep -q pattern <<<"$captured"' \
+    'grep -q pattern file BARBAR producer' \
+    'producer BAR grep pattern >"$file"' \
+    'producer BAR grep -c pattern' \
+    'producer BAR grep -v pattern 2>/dev/null BAR sort' \
+    '# producer BAR grep -q pattern' \
+    'producer BAR sort BAR uniq' |
+    sed -e 's/BARBAR/||/g' -e 's/BAR/|/g' >"$pipe_grep_work/good.sh"
+# The same bad forms in a script without pipefail: none is reported.
+sed '1d' "$pipe_grep_work/bad.sh" >"$pipe_grep_work/plain.sh"
+pipe_grep_bad="$(pipe_grep "$pipe_grep_work/bad.sh")"
+pipe_grep_good="$(pipe_grep "$pipe_grep_work/good.sh" "$pipe_grep_work/plain.sh")"
+# bad.sh holds ten commands on twelve lines; each is reported once, on its last line.
+if [ "$(grep -c '' <<<"$pipe_grep_bad")" != 10 ] || [ -n "$pipe_grep_good" ]; then
+    printf 'lint-sync: the check for a grep that tests a pipe fails its self test:\nreported of the bad forms:\n%s\nreported of the sound forms:\n%s\n' "$pipe_grep_bad" "$pipe_grep_good" >&2
+    status=1
+fi
+pipe_grep_found="$(pipe_grep "$root"/scripts/*.sh)"
+if [ -n "$pipe_grep_found" ]; then
+    printf '%s\n' "$pipe_grep_found" >&2
+    cat >&2 <<'EOF'
+a script under scripts/ that names pipefail tests a pipe with a grep that
+leaves at its first match (grep -q, -m, -L, or output to /dev/null): the
+producer dies of SIGPIPE and a match reads as "no match" (karyos#1408).
+Capture, then test:
+    out="$(producer)" || fail "producer failed"
+    grep -q PATTERN <<<"$out"
+or write the producer's output to a file and grep the file. Do not swap
+-q for a redirection to /dev/null: GNU grep leaves at the first match
+there too.
+EOF
+    status=1
 fi
 if grep -qE '^[[:space:]]*panic[[:space:]]*=[[:space:]]*"abort"' "$root/Cargo.toml"; then
     echo 'a workspace profile sets panic = "abort"; libkaryos must unwind' >&2

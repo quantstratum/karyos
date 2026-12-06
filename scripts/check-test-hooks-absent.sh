@@ -8,6 +8,22 @@
 # code is not there either, not only the symbol. Run after a release
 # build (`make build-release`, which pre-push runs first).
 #
+# The symbol listing is written to a file and then searched, and it is
+# accounted for (karyos#1408): `nm | grep -q` under pipefail read a match as
+# "absent" whenever grep left before nm had written everything, which on
+# the static library is always. So nm's status is read, its standard error
+# may hold nothing but `no symbols` notices, the listing must name a
+# `karyos_` symbol at all, and for the static library it must hold one
+# header for each object `ar -t` lists.
+#
+# On macOS the system nm (Apple's LLVM) cannot read the members that the
+# Rust toolchain's newer LLVM produced, and exits 1: the llvm-nm of the
+# Homebrew llvm the Mac builds use is taken instead when it is there
+# (KARYOS_LLVM_NM, by default /opt/homebrew/opt/llvm@23/bin/llvm-nm).
+# Without it the system nm is used and the members it could not read are
+# named: none may be one of this repository's crates, and for the others
+# only the check of the bytes below speaks.
+#
 # Usage: scripts/check-test-hooks-absent.sh [RELEASE DIR] (default
 # target/release).
 set -euo pipefail
@@ -23,13 +39,78 @@ fail() {
 
 grep -qF "\"$marker\"" "$root/crates/karyos-ffi/src/api/driver.rs" ||
     fail "the hook's panic text is no longer \"$marker\": update this check"
+
+nm_tool="nm"
+# Whether the nm in use is known to leave members unread (see above).
+partial=no
+if [ "$(uname -s)" = Darwin ]; then
+    llvm_nm="${KARYOS_LLVM_NM:-/opt/homebrew/opt/llvm@23/bin/llvm-nm}"
+    if [ -x "$llvm_nm" ]; then
+        nm_tool="$llvm_nm"
+    else
+        partial=yes
+    fi
+fi
+nm_version="$("$nm_tool" --version 2>&1)" || fail "$nm_tool --version failed"
+# The first line that holds a number: GNU nm's first, llvm-nm's second.
+nm_version_line="$(awk '/[0-9]/ && !found { print; found = 1 }' <<<"$nm_version")"
+echo "check-test-hooks-absent: nm is $(command -v "$nm_tool") (${nm_version_line:-${nm_version%%$'\n'*}})"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# The global symbols of library $1 hold no `karyos_test_`, and the listing
+# they are read from is whole.
+check_symbols() {
+    local library="$1" status=0 objects headers unread ours
+    "$nm_tool" -g "$library" >"$work/nm.out" 2>"$work/nm.err" || status=$?
+    # First, whatever else is wrong with the listing.
+    if grep -q 'karyos_test_' "$work/nm.out"; then
+        fail "$library exports a karyos_test_ symbol"
+    fi
+    grep -q 'karyos_' "$work/nm.out" ||
+        fail "$nm_tool lists no karyos_ symbol in $library (status $status): not a listing of libkaryos"
+    unread=
+    case "$library" in
+    *.a)
+        ar -t "$library" >"$work/members" || fail "ar cannot list $library"
+        if grep -vE '\.o$|^__\.SYMDEF' "$work/members" >"$work/odd"; then
+            fail "$library holds members that are not objects: $(tr '\n' ' ' <"$work/odd"): update this check"
+        fi
+        grep -E '\.o$' "$work/members" | LC_ALL=C sort >"$work/objects" || true
+        sed -n 's/^\(.*\.o\):$/\1/p' "$work/nm.out" | LC_ALL=C sort >"$work/headers"
+        objects="$(wc -l <"$work/objects" | tr -d ' ')"
+        headers="$(wc -l <"$work/headers" | tr -d ' ')"
+        [ "$objects" -gt 0 ] || fail "$library holds no object"
+        if [ "$headers" != "$objects" ]; then
+            unread="$(LC_ALL=C comm -23 "$work/objects" "$work/headers")"
+            [ -n "$unread" ] ||
+                fail "$nm_tool lists $headers objects of $library and ar $objects: the listing cannot be accounted for"
+        fi
+        ;;
+    esac
+    if [ "$partial" = yes ] && [ -n "$unread" ]; then
+        # The system nm of macOS: say what it left unread, and refuse if
+        # any of it is this repository's.
+        ours="$(grep -E '^karyos' <<<"$unread" || true)"
+        [ -z "$ours" ] ||
+            fail "$nm_tool cannot read members of this repository in $library: $(tr '\n' ' ' <<<"$ours")"
+        echo "check-test-hooks-absent: $nm_tool cannot read $(grep -c '' <<<"$unread") of the $objects objects of $library, none of them this repository's; their symbols are not checked and the check of the bytes carries them (install llvm@23, or set KARYOS_LLVM_NM, for a whole listing): $(tr '\n' ' ' <<<"$unread")" >&2
+        return 0
+    fi
+    [ -z "$unread" ] ||
+        fail "$nm_tool cannot read $(grep -c '' <<<"$unread") objects of $library (an llvm-nm older than the toolchain's LLVM cannot read its members: use the one the build uses): $(tr '\n' ' ' <<<"$unread")"
+    [ "$status" -eq 0 ] ||
+        fail "$nm_tool exits $status on $library: $(tr '\n' ' ' <"$work/nm.err")"
+    if grep -v 'no symbols$' "$work/nm.err" >"$work/complaints"; then
+        fail "$nm_tool complains about $library: $(tr '\n' ' ' <"$work/complaints")"
+    fi
+}
+
 checked=0
 for library in "$release/libkaryos_ffi.so" "$release/libkaryos_ffi.dylib" "$release/libkaryos_ffi.a"; do
     [ -f "$library" ] || continue
     checked=$((checked + 1))
-    if nm -g "$library" 2>/dev/null | grep -q 'karyos_test_'; then
-        fail "$library exports a karyos_test_ symbol"
-    fi
+    check_symbols "$library"
     if LC_ALL=C grep -aqF "$marker" "$library"; then
         fail "$library carries the fault hook's code"
     fi

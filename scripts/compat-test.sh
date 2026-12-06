@@ -97,7 +97,11 @@ start() { # <side>
     "/target/$1/release/karyosd" --dir "/tmp/d-$1" --network on >"/tmp/karyosd-$1.log" 2>&1 &
     pids+=($!)
     for _ in $(seq 100); do
-        probe "$1" attach "/tmp/d-$1" | grep -q '^attach ok' && return 0
+        # Captured, then tested: a pipe into `grep -q` can read a match
+        # as absent under pipefail (karyos#1408).
+        if attached="$(probe "$1" attach "/tmp/d-$1")" && grep -q '^attach ok' <<<"$attached"; then
+            return 0
+        fi
         sleep 0.1
     done
     echo "karyosd ($1) never admitted its own client" >&2
