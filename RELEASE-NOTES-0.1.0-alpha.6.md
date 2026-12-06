@@ -325,17 +325,22 @@ selftest. The release head differs from that tree only in documentation,
 in two files: this file (the paragraph on `LC_ALL=C` in "libkaryos and
 karyosd", the limit of karyos#1395 in "Known limits", and this section)
 and `RELEASING.md` (the result of `cargo deny check` in the 2026-12-06
-row of the admission review, and the record of the earlier gated tree and
-of the additional rows in its paragraph on 0.1.0-alpha.6). No crate
-compiles or packages either, and no gate reads them: `make fmt-check`,
-`make lint-sync`, `make deps-check` and
-`CHANGELOG_RELEASE=1 make changelog-check` pass on the release head. Every
-row of the table is for that tree; none is historical. Each job ran under
-its host's gate lock with its timeout inside the lock, from a fresh clone
-with no target directory and, in Docker, a fresh target volume, at the
-pinned toolchain: Rust 1.99.0 on the hosts, with `RUSTUP_AUTO_INSTALL=0`,
-and in the `rust:1.99` image, which installs 1.99.0 from
-`rust-toolchain.toml`.
+row of the admission review, and in its part on 0.1.0-alpha.6 the record
+of the earlier gated tree and of the additional rows, and the paragraph on
+`LC_ALL=C` for the Linux artifacts). No crate compiles or packages either,
+and no gate reads them: `make fmt-check`, `make lint-sync`,
+`make deps-check` and `CHANGELOG_RELEASE=1 make changelog-check` pass on
+the release head. Every row of the table is for that tree; none is
+historical. Each job ran under its host's gate lock with its timeout
+inside the lock, at the pinned toolchain: Rust 1.99.0 on the hosts, with
+`RUSTUP_AUTO_INSTALL=0`, and in the `rust:1.99` image, which installs
+1.99.0 from `rust-toolchain.toml`. The jobs of a host ran one after
+another in one clone of that tree, made fresh for them with no target
+directory. On studiom4 the local gate built in it first, and the later
+rows of that host reuse its target directory. In Docker each job started
+from a fresh target volume, except the netem tests, which ran in the
+volume the `io_uring` row had started fresh and built `karyos-io` in just
+before; the dry run had a target directory of its own, empty at its start.
 
 The Linux tests row does not exercise `io_uring`: its container runs
 under Docker's default seccomp profile, which denies the `io_uring`
