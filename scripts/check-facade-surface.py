@@ -31,9 +31,10 @@ compiled crate:
 6. A type the facade exports at its top level by its name only is listed
    below with its reason (owner decision of 2026-12-06, karyos#1385): its
    name must resolve to a definition, and its own API is not read, since
-   it is not part of the supported surface. Any other top-level type is
-   read as point 3 says; an entry the facade does not export at its top
-   level is refused.
+   it is not part of the supported surface: neither its definition's body
+   nor its impls are parsed, so nothing in them can fail the check. Any
+   other top-level type is read as point 3 says; an entry the facade does
+   not export at its top level is refused.
 
 What it cannot read it refuses, so that nothing passes unread: a `pub use`
 of the facade or of `karyos-client`'s root that is not `path::Name`,
@@ -126,8 +127,8 @@ THROUGH_EMBEDDED = {
 
 # Types the facade exports at its top level by their name only, each with
 # the reason: the name is supported, so a signature or a binding can write
-# it, and its own API (its impls) is not read, since it is not part of the
-# supported surface. An entry is a decision of the owner, not a way to
+# it, and its own API (its definition's body and its impls) is not parsed,
+# since it is not part of the supported surface. An entry is a decision of the owner, not a way to
 # silence the check: any other top-level type's API is read whole.
 NAME_ONLY = {
     "RemoteClient": "the connection of the `Client` that `Client::connect` returns (Linux), "
@@ -630,8 +631,12 @@ def names_in(text, declared):
     }
 
 
-def api(crate, module, original):
-    """(where, names) for each piece of the public API of `original`."""
+def api(crate, module, original, name_only=False):
+    """(where, names) for each piece of the public API of `original`.
+
+    With `name_only`, only that `original` is defined in `module`: an empty
+    list, its body and its impls not parsed (a type exported by its name
+    only, point 6)."""
     out = []
     defined = False
     for relative in crate.module_files(module):
@@ -640,6 +645,8 @@ def api(crate, module, original):
             match = re.match(rf"\s*pub (struct|enum|trait|type|union) {original}\b", line)
             if not match:
                 continue
+            if name_only:
+                return []
             defined = True
             kind = match.group(1)
             body, indent, first = block(lines, index)
@@ -745,10 +752,11 @@ def api(crate, module, original):
     return out
 
 
-def resolve(crates, crate_name, module, original, depth=0):
-    """The API of `original` in `module`, following re-exports."""
+def resolve(crates, crate_name, module, original, depth=0, name_only=False):
+    """The API of `original` in `module`, following re-exports; with
+    `name_only`, an empty list once its definition is found."""
     crate = crates[crate_name]
-    found = api(crate, module, original)
+    found = api(crate, module, original, name_only)
     if found is not None:
         return found
     if depth > 4:
@@ -772,7 +780,7 @@ def resolve(crates, crate_name, module, original, depth=0):
                 target, rest = crate_name, module + segments
             if target not in crates:
                 return None
-            found = resolve(crates, target, rest, name, depth + 1)
+            found = resolve(crates, target, rest, name, depth + 1, name_only)
             if found is not None:
                 return found
     return None
@@ -833,12 +841,11 @@ def main():
             crate_name, module = CRATES[segments[0]], segments[1:]
         else:
             crate_name, module = "karyos-client", segments
-        found = resolve(crates, crate_name, module, defined_as)
+        # Exported by its name only: its definition is found, its API is
+        # not parsed (point 6).
+        found = resolve(crates, crate_name, module, defined_as, name_only=name in name_only)
         if found is None:
             fail(f"cannot find the definition of `{name}` ({source}::{defined_as})")
-        # Exported by its name only: the name resolved; its API is not read.
-        if name in name_only:
-            continue
         for where, names in found:
             used_by += [(name, used, where) for used in names]
     exported = {name for _, _, name in top}

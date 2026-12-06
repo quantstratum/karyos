@@ -98,7 +98,8 @@
 //! # Every type a signature names
 //!
 //! A crate that depends on this facade alone can write every type that a
-//! signature of an item exported here names (karyos#1357): what a poll
+//! signature of an item exported here names (karyos#1357), the methods of
+//! the one type exported by its name only excepted (below): what a poll
 //! reports ([`Skipped`] with its
 //! [`SkipReason`], [`RejoinOutcome`], [`JoinLoss`]), a rejoin over an
 //! Archive's replays ([`ReplayProvider`], [`Replay`],
