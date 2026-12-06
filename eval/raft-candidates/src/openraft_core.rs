@@ -799,6 +799,20 @@ impl RaftNetworkV2<C> for Client {
 
 type Handle = Raft<C, StateMachine>;
 
+/// Whether `entry` is the entry of the write whose command's buffer was
+/// at `buffer` (its address and length) when it was handed to OpenRaft.
+/// OpenRaft moves a write's command into its entry and the entry into the
+/// log store, so the entry of a write holds that very buffer and no other
+/// write's entry does, whatever its bytes. An empty command has no
+/// buffer: any empty command's entry stands for it, the same bytes.
+fn carries(entry: &OEntry, buffer: (*const u8, usize)) -> bool {
+    matches!(
+        &entry.payload,
+        EntryPayload::Normal(command)
+            if command.0.len() == buffer.1 && std::ptr::eq(command.0.as_ptr(), buffer.0)
+    )
+}
+
 /// OpenRaft's refusal of a write as the harness's: the leader it names,
 /// when it names one. A leader whose lease is not valid names none.
 fn refused_by(refusal: &ClientWriteError<C>) -> NotLeader {
@@ -822,6 +836,9 @@ pub struct OpenRaftCore<const PRE_VOTE: bool, const BATCH: u64 = 0> {
     last_tick: Option<u64>,
     /// A Ready is out and not advanced.
     out: bool,
+    /// Polls a call pumps at most: [`PUMP_BUDGET`], but in a test of the
+    /// budget's boundary ([`Self::set_pump_budget`]).
+    budget: usize,
     /// Calls that ended with tasks still woken: the work budget was hit.
     overruns: u64,
     /// Proposals refused because the call ended with neither OpenRaft's
@@ -956,12 +973,19 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     }
 
     /// Proposals refused because their call ended with neither OpenRaft's
-    /// refusal nor the write's entry in the log: OpenRaft's core did not
-    /// get to the write within the call's work budget. None is expected;
-    /// the count says when the budget decided a proposal.
+    /// refusal nor the write's own entry in the log: OpenRaft's core did
+    /// not get to the write within the call's work budget. None is
+    /// expected; the count says when the budget decided a proposal.
     #[must_use]
     pub fn undecided(&self) -> u64 {
         self.undecided
+    }
+
+    /// Sets the polls a call pumps at most. For tests of the budget's
+    /// boundary only: no run of the comparison calls it, and every core
+    /// starts at [`PUMP_BUDGET`].
+    pub fn set_pump_budget(&mut self, polls: usize) {
+        self.budget = polls;
     }
 
     /// Whether OpenRaft started.
@@ -1005,6 +1029,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             io: Arc::clone(&io),
             last_tick: None,
             out: false,
+            budget: PUMP_BUDGET,
             overruns: 0,
             undecided: 0,
             limits: limits.copied(),
@@ -1063,9 +1088,12 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     ///   a quorum, and whenever no quorum acknowledged it within the
     ///   lease. Its metrics read `Leader` all the while, which is all
     ///   [`ConsensusCore::leads`] sees.
-    /// - The write's entry is in the log view (or already applied):
+    /// - The write's own entry is in the log view (or already applied):
     ///   accepted. From here OpenRaft loses it only by truncating it under
-    ///   another leader, as any core does.
+    ///   another leader, as any core does. Its own: the entry that holds
+    ///   the command's buffer ([`carries`]). That the log grew in the call
+    ///   is not enough, since the pump may have appended an earlier
+    ///   write's entry and stopped at its budget before this one.
     /// - Neither: OpenRaft's core did not get to the write within the
     ///   call's work budget. Refused and counted ([`Self::undecided`]):
     ///   nothing could tell the harness later, and should the entry be
@@ -1113,6 +1141,9 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         }
         let (responder, mut outcome) =
             ProgressResponder::<C, ClientWriteResult<C>>::complete_only();
+        // Read before the command moves into OpenRaft, compared and never
+        // read through.
+        let buffer = (command.as_ptr(), command.len());
         self.executor.enter(|| {
             drop(self.executor.spawn(async move {
                 // A fatal error stops OpenRaft and drops the responder:
@@ -1128,10 +1159,14 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             // Applied within the call.
             Ok(Some(Ok(_))) => return Ok(()),
             // Not answered yet, or the responder dropped unanswered: the
-            // log view says whether the entry was appended.
+            // log view says whether this write's entry was appended.
             Ok(None) | Err(_) => {}
         }
-        let appended = lock(&self.io).log.last_key_value().map(|(index, _)| *index) > last;
+        let appended = {
+            let io = lock(&self.io);
+            let new = last.map_or(0, |last| last.saturating_add(1));
+            io.log.range(new..).any(|(_, entry)| carries(entry, buffer))
+        };
         if !appended {
             self.undecided = self.undecided.saturating_add(1);
             return Err(NotLeader { leader: None }.into());
@@ -1140,7 +1175,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     }
 
     fn pump(&mut self) {
-        if self.executor.pump(PUMP_BUDGET).left > 0 {
+        if self.executor.pump(self.budget).left > 0 {
             self.overruns = self.overruns.saturating_add(1);
         }
     }
@@ -1756,6 +1791,35 @@ mod tests {
             refused_by(&ClientWriteError::ForwardToLeader(beyond)),
             NotLeader { leader: None }
         );
+    }
+
+    /// A write's entry is the one that holds its command's buffer
+    /// (karyos#1363): another write's entry is not, even with the same
+    /// bytes, and neither is a blank entry.
+    #[test]
+    fn an_entry_is_a_writes_own_only_when_it_holds_its_buffer() {
+        let entry = |payload| OEntry {
+            log_id: log_id(1, 1),
+            payload,
+        };
+        let command = b"command".to_vec();
+        let buffer = (command.as_ptr(), command.len());
+        let twin = entry(EntryPayload::Normal(Command(b"command".to_vec())));
+        let own = entry(EntryPayload::Normal(Command(command)));
+        assert!(carries(&own, buffer));
+        assert!(!carries(&twin, buffer));
+        assert!(!carries(&entry(EntryPayload::Blank), buffer));
+        // A shorter view of the same buffer is another command.
+        assert!(!carries(&own, (buffer.0, buffer.1 - 1)));
+        // No buffer to tell empty commands apart: the same bytes.
+        let empty = Vec::<u8>::new();
+        let nothing = (empty.as_ptr(), empty.len());
+        assert!(carries(
+            &entry(EntryPayload::Normal(Command(Vec::new()))),
+            nothing
+        ));
+        assert!(!carries(&entry(EntryPayload::Blank), nothing));
+        assert!(!carries(&own, nothing));
     }
 
     #[test]

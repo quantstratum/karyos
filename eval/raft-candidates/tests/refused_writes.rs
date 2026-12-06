@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use karyos_cluster::RaftLog;
-use karyos_raft_eval::openraft_core::{Message, OpenRaft};
+use karyos_raft_eval::openraft_core::{Message, OpenRaft, PUMP_BUDGET};
 use karyos_sim::disk::SimDisk;
 use karyos_sim::harness::core::{ConsensusCore, LogView, NotLeader, Refused, drive};
 use karyos_sim::harness::workloads;
@@ -315,4 +315,46 @@ fn a_leader_saving_a_later_vote_refuses_a_write_without_queueing_it() {
     mini.run(100);
     assert_eq!(mini.applied(b"after"), (3, 3));
     assert_eq!(mini.applied(b"late"), (0, 0));
+}
+
+/// A proposal is accepted on its own entry, not on the log having grown
+/// in its call (the review of karyos#1369). With one poll a call, the
+/// first write is queued for OpenRaft's core and the call ends before the
+/// core runs: refused, undecided. The second call's one poll is the
+/// core's, which appends the first write's entry and nothing of the
+/// second, still to be sent: the log grew, and the second write is in no
+/// entry. Accepted on the log's growth, it was reported in the log while
+/// OpenRaft had yet to take or refuse it.
+#[test]
+fn a_proposal_is_not_accepted_on_another_writes_entry() {
+    let mut mini = Mini::new();
+    mini.run(100);
+    let leader = mini.leader(None).unwrap();
+    let index = usize::try_from(leader).unwrap();
+    assert_eq!(mini.propose(leader, b"settled"), Ok(()));
+    mini.run(20);
+    assert_eq!(mini.applied(b"settled"), (3, 3));
+    let (overruns, on_disk) = (mini.core(leader).overruns(), mini.logs[index].last_index());
+
+    mini.cores[index].set_pump_budget(1);
+    assert_eq!(mini.propose(leader, b"first"), NO_LEADER);
+    assert_eq!(mini.core(leader).undecided(), 1);
+    assert_eq!(mini.propose(leader, b"second"), NO_LEADER);
+    assert_eq!(mini.core(leader).undecided(), 2);
+    assert_eq!(mini.core(leader).overruns(), overruns + 2);
+    // What the second call left for the disk: one entry, the first
+    // write's (the second was not sent to OpenRaft's core yet). Driven
+    // with no poll at all, so that nothing else is appended meanwhile.
+    mini.cores[index].set_pump_budget(0);
+    mini.drive(leader);
+    assert_eq!(mini.logs[index].last_index(), on_disk.map(|last| last + 1));
+
+    // Both writes were queued and neither withdrawn: with the budget back
+    // each is appended and applied once, as the refusals allow (a client
+    // sends again, and the service deduplicates).
+    mini.cores[index].set_pump_budget(PUMP_BUDGET);
+    mini.run(100);
+    assert_eq!(mini.applied(b"first"), (3, 3));
+    assert_eq!(mini.applied(b"second"), (3, 3));
+    assert_eq!(mini.core(leader).undecided(), 2);
 }
