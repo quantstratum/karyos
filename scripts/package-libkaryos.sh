@@ -138,7 +138,10 @@ static_log="$(mktemp)"
 # every check passed.
 stage="$dest.partial.$$"
 trap 'rm -f "$static_log"; rm -rf "$stage"' EXIT
-"$cargo" rustc -p karyos-ffi --lib --release --locked --crate-type staticlib \
+# Without colour, whatever the caller's CARGO_TERM_COLOR: the note is read
+# from this output below, and a coloured line does not begin with "note:"
+# (the hosted workflow sets CARGO_TERM_COLOR=always, karyos#1382).
+"$cargo" rustc --color never -p karyos-ffi --lib --release --locked --crate-type staticlib \
     -- --print native-static-libs 2>"$static_log" ||
     { cat "$static_log" >&2; fail "the staticlib build failed"; }
 # Cargo replays the note when the staticlib is fresh.
