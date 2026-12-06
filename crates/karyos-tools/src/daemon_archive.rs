@@ -563,6 +563,9 @@ pub struct DaemonArchive {
     /// The sealed ranges the agent's start found missing from the archive
     /// directory, still to log; none once logged (karyos#1376).
     missing_at_start: Vec<karyos_archive::integrity::damage::MissingSealed>,
+    /// The recordings the agent's start could not bring to their settled
+    /// state, still to log; none once logged (karyos#1384, karyos#1389).
+    unrecovered_at_start: Vec<karyos_archive::agent::Unrecovered>,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -742,6 +745,7 @@ impl DaemonArchive {
             agent.recordings_in_conflict_at_start(),
         );
         let missing_at_start = agent.sealed_ranges_missing_at_start();
+        let unrecovered_at_start = agent.recordings_unrecovered_at_start();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -758,6 +762,7 @@ impl DaemonArchive {
             chained_at_start,
             conflict_at_start,
             missing_at_start,
+            unrecovered_at_start,
             trace,
             trace_wait: options
                 .trace
@@ -828,6 +833,7 @@ impl DaemonArchive {
         self.report_signing();
         self.report_chained_at_start();
         self.report_missing_at_start();
+        self.report_unrecovered_at_start();
         // A request served counts as work, so the idle strategy does not
         // back off while requests arrive.
         work.map(|work| {
@@ -919,6 +925,37 @@ impl DaemonArchive {
              integrity journal seals these ranges, and the recordings' segment files are \
              gone or the recordings stop below them; the Archive started and records, \
              `karyos-catalog verify` checks the directory, and every start reports this"
+        );
+    }
+
+    /// Logs, once, the recordings the agent's start could not bring to
+    /// their settled state
+    /// ([`ArchiveHandle::recordings_unrecovered_at_start`]; karyos#1384,
+    /// karyos#1389): one error, whatever their number, with the count of
+    /// the recordings and the first [`UNRECOVERED_LOGGED`] named, each as
+    /// `recording R <cause>: <error>`, the cause being `settle`, `offload
+    /// reconcile` or `purge reconcile`. The handle holds them all. The
+    /// Archive started and records; each such recording is left as it is,
+    /// and every start tries it again and writes the line for as long as
+    /// one is left. A repair made while the Archive runs takes effect at
+    /// the next start.
+    ///
+    /// A start that left none logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_unrecovered_at_start(&mut self) {
+        let unrecovered = std::mem::take(&mut self.unrecovered_at_start);
+        if unrecovered.is_empty() {
+            return;
+        }
+        let (recordings, listed) = unrecovered_logged(&unrecovered);
+        tracing::error!(
+            recordings,
+            listed = %listed,
+            "archive recordings the start could not settle or reconcile: each is left as \
+             it is, with its files untouched, and refused where its state is unknown; the \
+             Archive started and records, every start tries each again and reports this, \
+             and a repair takes effect at the next start"
         );
     }
 
@@ -1140,6 +1177,42 @@ const MISSING_LOGGED: usize = 8;
 /// A missing sealed range: its recording, start, end and first seal
 /// record.
 type MissingRange = (u64, u64, u64, u64);
+
+/// The recordings one line of recordings the start could not settle or
+/// reconcile names at most (karyos#1384).
+const UNRECOVERED_LOGGED: usize = 8;
+
+/// What the line of recordings the start could not settle or reconcile
+/// says of `unrecovered`, which is in order of recording: how many
+/// recordings they are, and the first [`UNRECOVERED_LOGGED`] entries, each
+/// as `recording R <cause>: <error>`.
+fn unrecovered_logged(unrecovered: &[karyos_archive::agent::Unrecovered]) -> (usize, String) {
+    use std::fmt::Write as _;
+
+    let mut recordings = 0_usize;
+    let mut last = None;
+    let mut listed = String::new();
+    for (index, one) in unrecovered.iter().enumerate() {
+        if last != Some(one.recording) {
+            recordings = recordings.saturating_add(1);
+            last = Some(one.recording);
+        }
+        if index < UNRECOVERED_LOGGED {
+            if index > 0 {
+                listed.push_str("; ");
+            }
+            // Writing to a `String` does not fail.
+            let _ = write!(
+                listed,
+                "recording {} {}: {}",
+                one.recording,
+                one.cause.word(),
+                one.error
+            );
+        }
+    }
+    (recordings, listed)
+}
 
 /// What the line of missing sealed ranges says of `missing`, which is in
 /// order of recording: how many recordings they are of, and the first
@@ -1675,6 +1748,36 @@ mod tests {
         assert_eq!(named[7], "recording 7 [0, 8) seal record 70");
         let (recordings, listed) = missing_logged(&ranges[..8]);
         assert_eq!((recordings, listed.split("; ").count()), (7, 8));
+    }
+
+    /// The line of recordings the start could not settle or reconcile
+    /// counts the recordings and names the first entries,
+    /// [`UNRECOVERED_LOGGED`] at most, with their cause words (karyos#1384,
+    /// karyos#1389).
+    #[test]
+    fn an_unrecovered_line_counts_recordings_and_names_at_most_its_cap() {
+        use karyos_archive::agent::{Unrecovered, UnrecoveredCause};
+        let one =
+            |recording, cause, error: &str| Unrecovered::new(recording, cause, error.to_owned());
+        assert_eq!(UNRECOVERED_LOGGED, 8);
+        assert_eq!(unrecovered_logged(&[]), (0, String::new()));
+        assert_eq!(
+            unrecovered_logged(&[one(3, UnrecoveredCause::Settle, "denied")]),
+            (1, "recording 3 settle: denied".to_owned())
+        );
+        // Recording 1 twice, then one entry of each of 2 to 11.
+        let mut all = vec![
+            one(1, UnrecoveredCause::OffloadReconcile, "a"),
+            one(1, UnrecoveredCause::PurgeReconcile, "b"),
+        ];
+        all.extend((2..=11).map(|recording| one(recording, UnrecoveredCause::Settle, "c")));
+        let (recordings, listed) = unrecovered_logged(&all);
+        assert_eq!(recordings, 11);
+        let named: Vec<&str> = listed.split("; ").collect();
+        assert_eq!(named.len(), 8, "{listed}");
+        assert_eq!(named[0], "recording 1 offload reconcile: a");
+        assert_eq!(named[1], "recording 1 purge reconcile: b");
+        assert_eq!(named[7], "recording 7 settle: c");
     }
 
     /// An unreadable archive directory refuses the recording, never

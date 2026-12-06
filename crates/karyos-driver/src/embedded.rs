@@ -2752,6 +2752,34 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .ok_or(DriverError::NotManaged)
     }
 
+    /// Tests: the next probe answers' sends return `outcomes`, oldest
+    /// first, instead of being sent: a send buffer found full, or a kernel
+    /// without memory, without a loaded host (karyos#1388; the
+    /// `test-hooks` feature). Without the admission socket, nothing.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+    #[doc(hidden)]
+    pub fn fail_next_probe_answers(
+        &mut self,
+        outcomes: impl IntoIterator<
+            Item = Result<karyos_sys::ipc::Sent, karyos_sys::error::SysError>,
+        >,
+    ) {
+        if let Some(admission) = self.admission.as_mut() {
+            admission.fail_next_probe_answers(outcomes);
+        }
+    }
+
+    /// Tests: the probe answers the admission step owes (karyos#1388; the
+    /// `test-hooks` feature); 0 without the admission socket.
+    #[cfg(all(target_os = "linux", any(test, feature = "test-hooks")))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn owed_probe_answers(&self) -> usize {
+        self.admission
+            .as_ref()
+            .map_or(0, crate::admission::Admission::owed_probe_answers)
+    }
+
     /// Tests: replaces the host clock the managed guards read (the
     /// `test-hooks` feature: a simulated host, karyos#748).
     #[cfg(any(test, feature = "test-hooks"))]
