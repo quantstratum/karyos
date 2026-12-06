@@ -24,6 +24,13 @@
 //! The race goes away only when a subscription can take `endpoint=host:0`
 //! and report the port it bound, owner item 26 (quantstratum-docs:
 //! `karyos/design/ephemeral-subscription-port.md`, docs#181).
+//!
+//! The premise is the host's default ephemeral range. A host whose
+//! `net.ipv4.ip_local_port_range` was widened over the test range (1024 to
+//! 65535, say) hands test ports to binds of port 0: the range test below
+//! fails there and says so, and a run made directly on such a host is no
+//! evidence for the tests that take a test port. A container has the
+//! default range whatever its host's is (karyos#1370).
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -82,7 +89,14 @@ mod tests {
             let port = u32::from(socket.local_addr().unwrap().port());
             assert!(
                 !range.contains(&port),
-                "ephemeral port {port} in the test range"
+                "ephemeral port {port} in the test range, {FIRST} to {}: this host's \
+                 ephemeral range overlaps it (on Linux `net.ipv4.ip_local_port_range`, \
+                 32768 to 60999 by default), so a bind to port 0 can take a port a \
+                 test checked and has not bound yet, and a run made here is no \
+                 evidence for the tests that take a test port. Run them in the \
+                 container (`scripts/linux-test.sh`), which has the default range \
+                 (karyos#1370)",
+                FIRST + COUNT - 1
             );
         }
         let (first, second) = (test_port(), test_port());
