@@ -134,9 +134,36 @@ fn run(
     snapshot: Snapshot,
     wait: Duration,
 ) -> (Vec<Entry>, u64, Duration) {
+    let (entries, length, took, _) = run_counting(name, bytes, snapshot, wait);
+    (entries, length, took)
+}
+
+/// [`run`], and what the agent reported of the records past the declared
+/// granularity, read after its shutdown (karyos#1377).
+fn run_counting(
+    name: &str,
+    bytes: Vec<u8>,
+    snapshot: Snapshot,
+    wait: Duration,
+) -> (Vec<Entry>, u64, Duration, Vec<TracePastGranularity>) {
+    run_on(StdDisk, name, bytes, snapshot, wait)
+}
+
+/// [`run_counting`], the agent on `disk`.
+fn run_on<D>(
+    disk: D,
+    name: &str,
+    bytes: Vec<u8>,
+    snapshot: Snapshot,
+    wait: Duration,
+) -> (Vec<Entry>, u64, Duration, Vec<TracePastGranularity>)
+where
+    D: Disk + Clone + Send + 'static,
+    D::File: Send,
+{
     let dir = temp_dir(name);
     std::fs::create_dir(dir.join(DIR)).unwrap();
-    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
     agent.set_calibration_source(Box::new(snapshot)).unwrap();
     agent
         .declare_trace_recording(TraceRecording::new(
@@ -163,12 +190,13 @@ fn run(
         .unwrap();
     assert_eq!(id, 1);
     std::thread::sleep(Duration::from_millis(50));
+    let past = agent.trace_past_reports();
     let stopped = Instant::now();
     agent.shutdown().unwrap();
     let took = stopped.elapsed();
     let entries = read_sealed(StdDisk, &dir).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-    (entries, length, took)
+    (entries, length, took, past.read())
 }
 
 /// The entries tile `[0, length)` of recording 1, in order.
@@ -299,4 +327,214 @@ fn a_trace_declaration_needs_a_store_and_a_clock() {
     ));
     agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1377: the records only their own uncertainty put out of session
+/// are counted on the handle, per recording, with the declared clock's
+/// domain and granularity, the first and the largest uncertainty, and
+/// final once the recording stopped; a recording whose records are within
+/// the granularity, or out of session by another rule, reports nothing.
+#[test]
+fn the_records_past_the_granularity_are_counted_on_the_handle() {
+    let mut bytes = frame(&StreamMessage::DriverSelf(OWN));
+    bytes.extend(frame(&facts(7, 1, 1, 2)));
+    for (time, uncertainty) in [(5_000, 1000), (6_000, 1001), (7_000, 1956), (8_000, 1200)] {
+        bytes.extend(frame(&record(7, 1, time, uncertainty)));
+    }
+    let (entries, length, _, past) = run_counting(
+        "trace-past",
+        bytes,
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert_tiled(&entries, length);
+    // The record within it has the declared clock; the three past it none.
+    assert!(
+        entries.iter().any(|entry| entry.clock == CLOCK.clock)
+            && entries.iter().any(|entry| entry.clock == [0; 5]),
+        "{entries:?}"
+    );
+    let [past] = past[..] else {
+        panic!("{past:?}");
+    };
+    assert_eq!(
+        (past.recording, past.domain, past.granularity),
+        (1, 5, 1000)
+    );
+    assert_eq!(
+        (past.records, past.first, past.largest, past.stopped),
+        (3, 1001, 1956, true)
+    );
+    // Within the granularity: nothing.
+    let (_, _, _, past) = run_counting(
+        "trace-past-within",
+        stream(2, &[5_000, 6_000]),
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert!(past.is_empty(), "{past:?}");
+    // Out of session for its provenance: not this count.
+    let (entries, _, _, past) = run_counting(
+        "trace-past-opaque",
+        stream(0, &[5_000, 6_000]),
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert!(entries.iter().all(|entry| entry.clock == [0; 5]));
+    assert!(past.is_empty(), "{past:?}");
+}
+
+/// The operating system's files, where the entries' store takes only so
+/// many entries: a write of one entry to its segment fails once `left`
+/// is 0. Everything else, the entries' own journal included, is written.
+#[derive(Debug, Clone)]
+struct EntriesFull {
+    left: Arc<AtomicU64>,
+}
+
+#[derive(Debug)]
+struct EntriesFile {
+    file: std::fs::File,
+    /// Whether it is a segment of the entries' store.
+    entries: bool,
+}
+
+impl EntriesFull {
+    fn file(file: std::fs::File, path: &Path) -> EntriesFile {
+        let in_entries = path
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == DIR);
+        let segment = path.extension().is_some_and(|extension| extension == "seg");
+        EntriesFile {
+            file,
+            entries: in_entries && segment,
+        }
+    }
+}
+
+impl Disk for EntriesFull {
+    type File = EntriesFile;
+
+    fn modified(&mut self, path: &Path) -> std::io::Result<u64> {
+        StdDisk.modified(path)
+    }
+
+    fn create(&mut self, path: &Path) -> std::io::Result<EntriesFile> {
+        Ok(Self::file(StdDisk.create(path)?, path))
+    }
+
+    fn create_new(&mut self, path: &Path) -> std::io::Result<EntriesFile> {
+        Ok(Self::file(StdDisk.create_new(path)?, path))
+    }
+
+    fn open(&mut self, path: &Path) -> std::io::Result<EntriesFile> {
+        Ok(Self::file(StdDisk.open(path)?, path))
+    }
+
+    fn open_read(&mut self, path: &Path) -> std::io::Result<EntriesFile> {
+        Ok(Self::file(StdDisk.open_read(path)?, path))
+    }
+
+    fn write_at(&mut self, file: &EntriesFile, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        if file.entries && bytes.len() == crate::integrity::time_evidence::ENTRY_LENGTH {
+            let left = self.left.load(Ordering::Acquire);
+            if left == 0 {
+                return Err(std::io::Error::other("the entries' store is full"));
+            }
+            self.left.store(left - 1, Ordering::Release);
+        }
+        StdDisk.write_at(&file.file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &EntriesFile, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        StdDisk.read_at(&file.file, offset, buf)
+    }
+
+    fn len(&mut self, file: &EntriesFile) -> std::io::Result<u64> {
+        StdDisk.len(&file.file)
+    }
+
+    fn set_len(&mut self, file: &EntriesFile, len: u64) -> std::io::Result<()> {
+        StdDisk.set_len(&file.file, len)
+    }
+
+    fn sync(&mut self, file: &EntriesFile) -> std::io::Result<()> {
+        StdDisk.sync(&file.file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        StdDisk.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> std::io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> std::io::Result<()> {
+        StdDisk.remove(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &EntriesFile) -> std::io::Result<()> {
+        StdDisk.lock(&file.file)
+    }
+}
+
+/// karyos#1377 review: a batch whose production fails after an entry was
+/// appended keeps the count of the records that entry covers, and the
+/// report is still marked final at the stop. Two records past the
+/// granularity, one within it, one more past it: three entries, and the
+/// store takes the first only. That entry stays, its two records are
+/// reported with the first and the largest of them, final; the third
+/// record past the granularity has no entry and is not counted.
+#[test]
+fn a_production_that_fails_keeps_the_count_of_the_entries_it_appended() {
+    let mut bytes = frame(&StreamMessage::DriverSelf(OWN));
+    bytes.extend(frame(&facts(7, 1, 1, 2)));
+    for (time, uncertainty) in [(5_000, 1001), (6_000, 1956), (7_000, 1000), (8_000, 3000)] {
+        bytes.extend(frame(&record(7, 1, time, uncertainty)));
+    }
+    // Unfailed, the same recording: three entries, three records past.
+    let (entries, _, _, past) = run_counting(
+        "trace-past-whole",
+        bytes.clone(),
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    assert_eq!(entries.len(), 3, "{entries:?}");
+    assert_eq!(
+        past.iter()
+            .map(|past| (past.records, past.largest))
+            .collect::<Vec<_>>(),
+        [(3, 3000)]
+    );
+    let disk = EntriesFull {
+        left: Arc::new(AtomicU64::new(1)),
+    };
+    let (entries, _, _, past) = run_on(
+        disk,
+        "trace-past-failed",
+        bytes,
+        Snapshot::new(&chain(77), true),
+        Duration::from_millis(50),
+    );
+    let [entry] = entries[..] else {
+        panic!("{entries:?}");
+    };
+    assert_eq!((entry.clock, entry.bound_max_ns), ([0; 5], NO_BOUND));
+    let [past] = past[..] else {
+        panic!("{past:?}");
+    };
+    assert_eq!(
+        (past.recording, past.domain, past.granularity),
+        (1, 5, 1000)
+    );
+    assert_eq!(
+        (past.records, past.first, past.largest, past.stopped),
+        (2, 1001, 1956, true)
+    );
 }

@@ -124,6 +124,24 @@ pub enum Observation {
     Untimed,
 }
 
+/// The records a session found past the declared granularity (ADR-0117,
+/// point 2; karyos#1377): in session by every other rule (the stream
+/// declares that clock, the record's facts came before it and say
+/// `HostMonotonic` in the driver's own namespace), and stating an
+/// uncertainty larger than the granularity. Such a record gets no
+/// evidence, and its entry does not say why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PastGranularity {
+    /// How many; sticky at `u64::MAX`.
+    pub records: u64,
+    /// The uncertainty the first of them states, in the clock's unit; 0
+    /// with none.
+    pub first: u64,
+    /// The largest uncertainty among them; 0 with none.
+    pub largest: u64,
+}
+
 /// The state a trace recording's messages build, read from its start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceSession {
@@ -137,6 +155,8 @@ pub struct TraceSession {
     /// The time requirement the recording carries for each clock domain:
     /// the first of each domain.
     requirements: BTreeMap<u64, TimeRequirement>,
+    /// The records found past the declared granularity so far.
+    past: PastGranularity,
 }
 
 impl TraceSession {
@@ -156,6 +176,13 @@ impl TraceSession {
     #[must_use]
     pub fn requirements(&self) -> &BTreeMap<u64, TimeRequirement> {
         &self.requirements
+    }
+
+    /// The records read so far that only their own uncertainty put out of
+    /// session, against the clock each was read with (karyos#1377).
+    #[must_use]
+    pub const fn past_granularity(&self) -> PastGranularity {
+        self.past
     }
 
     /// Reads one frame's payload (`None` for a frame that carries no whole
@@ -203,15 +230,24 @@ impl TraceSession {
                         && own.namespace != 0
                 });
                 let facts = self.facts.get(&(record.journal, record.generation));
-                let in_session = declared
+                // Every rule but the record's own uncertainty.
+                let eligible = declared
                     && clock.clock != [0; 5]
                     && facts.is_some_and(|facts| {
                         facts.provenance == ClockProvenance::HostMonotonic.word()
                             && self
                                 .own
                                 .is_some_and(|own| facts.time_namespace == own.namespace)
-                    })
-                    && observed.uncertainty <= clock.granularity;
+                    });
+                let within = observed.uncertainty <= clock.granularity;
+                if eligible && !within {
+                    if self.past.records == 0 {
+                        self.past.first = observed.uncertainty;
+                    }
+                    self.past.records = self.past.records.saturating_add(1);
+                    self.past.largest = self.past.largest.max(observed.uncertainty);
+                }
+                let in_session = eligible && within;
                 Observation::Timed {
                     time: observed.time,
                     in_session,

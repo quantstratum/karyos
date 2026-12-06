@@ -205,8 +205,15 @@ Archive:
                                     own measurement: the clients, and karyosd itself for its
                                     network journals (--trace-network); a record that states
                                     a larger uncertainty is out of session and gets no time
-                                    evidence; needs --archive-trace-record,
-                                    --archive-time-evidence and --archive-calibration-journal
+                                    evidence: karyosd warns of the first such record of a
+                                    recording and then of the recording's totals, when their
+                                    entries are produced, which is once their segment of
+                                    128 MiB is sealed (about 466,000 records) or, for most
+                                    runs, at the recording's stop, the daemon's own or one
+                                    asked for over the Archive's control streams
+                                    (karyos#1390); needs
+                                    --archive-trace-record, --archive-time-evidence and
+                                    --archive-calibration-journal
   --archive-calibration-wait <duration>
                                     how long a sealed range of the trace recording waits for
                                     the calibration journal to publish past it, at a stop too;

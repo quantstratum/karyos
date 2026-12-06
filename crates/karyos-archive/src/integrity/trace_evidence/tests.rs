@@ -355,3 +355,43 @@ fn a_data_message_that_does_not_decode_is_unreadable() {
         (0, false)
     );
 }
+
+/// karyos#1377: the session counts the records that only their own
+/// uncertainty puts out of session, with the first and the largest of
+/// them; a record out of session by another rule is not one of them,
+/// whatever it states.
+#[test]
+fn the_records_past_the_granularity_are_counted_apart() {
+    let own = StreamMessage::DriverSelf(OWN);
+    let mut session = session_with(&[own, facts(7, 1, 1, HOST), facts(8, 1, 1, 0)]);
+    assert_eq!(session.past_granularity(), PastGranularity::default());
+    // At the granularity exactly: in session, not counted.
+    assert!(in_session(observe(&mut session, &record(7, 1, 5000, 1000))));
+    assert_eq!(session.past_granularity(), PastGranularity::default());
+    for uncertainty in [1001, 1956, 1200] {
+        assert!(!in_session(observe(
+            &mut session,
+            &record(7, 1, 6000, uncertainty)
+        )));
+    }
+    // Another provenance, and a journal without facts.
+    assert!(!in_session(observe(
+        &mut session,
+        &record(8, 1, 6000, 5000)
+    )));
+    assert!(!in_session(observe(
+        &mut session,
+        &record(9, 1, 6000, 5000)
+    )));
+    let past = session.past_granularity();
+    assert_eq!((past.records, past.first, past.largest), (3, 1001, 1956));
+    // Against no declared clock nothing is past it: the losses' reading.
+    let none = EventClock {
+        clock: [0; 5],
+        granularity: 0,
+    };
+    let mut out = [0u8; MAX_MESSAGE_BYTES];
+    let length = record(7, 1, 7000, 9000).encode(&mut out).unwrap();
+    let _ = session.observe(Some(&out[..length]), &none);
+    assert_eq!(session.past_granularity(), past);
+}
