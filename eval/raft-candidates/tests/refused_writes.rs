@@ -23,7 +23,9 @@ use std::path::Path;
 use karyos_cluster::RaftLog;
 use karyos_raft_eval::openraft_core::{Message, OpenRaft, PUMP_BUDGET};
 use karyos_sim::disk::SimDisk;
-use karyos_sim::harness::core::{ConsensusCore, LogView, NotLeader, Refused, drive};
+use karyos_sim::harness::core::{
+    ConsensusCore, LogView, NotLeader, Persisted, Ready, Refused, drive,
+};
 use karyos_sim::harness::workloads;
 use karyos_sim::net::NodeId;
 
@@ -104,6 +106,45 @@ impl Mini {
         )
         .unwrap();
         self.queue.extend(sent);
+    }
+
+    /// What `drive` does with one Ready, by hand, for a call between a
+    /// Ready and its advance, where `drive` leaves no room for one.
+    fn take(&mut self, id: NodeId, ready: Ready<Message>) {
+        let index = usize::try_from(id).unwrap();
+        let log = &mut self.logs[index];
+        self.queue.extend(
+            ready
+                .messages
+                .into_iter()
+                .map(|(to, message)| (id, to, message)),
+        );
+        if let Some(from) = ready.truncate_from {
+            log.truncate_suffix(from).unwrap();
+        }
+        let durable = if ready.entries.is_empty() && ready.truncate_from.is_none() {
+            log.durable_index()
+        } else {
+            if !ready.entries.is_empty() {
+                let _ = log.append(&ready.entries).unwrap();
+            }
+            log.sync().unwrap()
+        };
+        if let Some(state) = ready.hard_state {
+            log.save_hard_state(state).unwrap();
+        }
+        let persisted = Persisted {
+            durable,
+            hard_state: ready.hard_state,
+        };
+        self.cores[index].advance(persisted, &mut LogView::new(log));
+        self.queue.extend(
+            ready
+                .after_persist
+                .into_iter()
+                .map(|(to, message)| (id, to, message)),
+        );
+        self.applied[index].extend(ready.committed.into_iter().map(|entry| entry.payload));
     }
 
     /// The next call into a core, driven: a node's tick or a message's
@@ -277,7 +318,9 @@ fn a_leader_whose_lease_ran_out_refuses_a_write() {
 /// A leader that a later vote reached reads as leading until that vote is
 /// on its disk, and OpenRaft's core handles nothing meanwhile: a write
 /// handed to it then would be answered after the call, with a refusal no
-/// one could hear. It is refused in the call, before it is queued.
+/// one could hear. It is refused in the call, before it is queued: while
+/// the vote waits for the next Ready, and while it is in the harness's
+/// hands, between that Ready and its advance.
 #[test]
 fn a_leader_saving_a_later_vote_refuses_a_write_without_queueing_it() {
     let mut mini = Mini::new();
@@ -306,6 +349,16 @@ fn a_leader_saving_a_later_vote_refuses_a_write_without_queueing_it() {
     // Refused before it was queued, not because the call's budget ended
     // with the write undecided.
     assert_eq!(mini.core(old).undecided(), 0);
+    // The Ready that carries the vote, taken by hand: the vote is handed
+    // over and not on the disk, and the node still reads as leading.
+    let ready = mini.cores[index]
+        .ready(&mut LogView::new(&mut mini.logs[index]))
+        .expect("a vote to save asks for a Ready");
+    assert!(ready.hard_state.is_some());
+    assert!(mini.core(old).leads());
+    assert_eq!(mini.propose(old, b"later"), NO_LEADER);
+    assert_eq!(mini.core(old).undecided(), 0);
+    mini.take(old, ready);
     mini.drive(old);
     assert!(!mini.core(old).leads());
     mini.cut = None;
@@ -315,6 +368,7 @@ fn a_leader_saving_a_later_vote_refuses_a_write_without_queueing_it() {
     mini.run(100);
     assert_eq!(mini.applied(b"after"), (3, 3));
     assert_eq!(mini.applied(b"late"), (0, 0));
+    assert_eq!(mini.applied(b"later"), (0, 0));
 }
 
 /// With one poll a call, the leader is handed `first` and then `second`.
