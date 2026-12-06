@@ -1587,6 +1587,10 @@ fn chain_catalog(
 }
 
 /// The most recordings one line of [`catalog_report`] lists.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the agent that logs the report is Linux only")
+)]
 const CONFLICTS_LISTED: usize = 32;
 
 /// What an agent logs of [`Journal::catalog_repair`], one line each, none
@@ -1594,6 +1598,10 @@ const CONFLICTS_LISTED: usize = 32;
 /// warning with the records chained, and an error with the recordings the
 /// integrity journal contradicts, at most [`CONFLICTS_LISTED`] of them,
 /// and their records left unchained.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the agent that logs the report is Linux only")
+)]
 pub(crate) fn catalog_report(repair: &CatalogRepair) -> Vec<String> {
     let mut lines = Vec::new();
     if repair.chained > 0 {
