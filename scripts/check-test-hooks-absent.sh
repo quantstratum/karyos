@@ -21,8 +21,9 @@
 # Homebrew llvm the Mac builds use is taken instead when it is there
 # (KARYOS_LLVM_NM, by default /opt/homebrew/opt/llvm@23/bin/llvm-nm).
 # Without it the system nm is used and the members it could not read are
-# named: none may be one of this repository's crates, and for the others
-# only the check of the bytes below speaks.
+# named: none may be one of this repository's crates, each must be one nm
+# reports an error for, nm may say nothing else and must exit 1; for those
+# members only the check of the bytes below speaks.
 #
 # Usage: scripts/check-test-hooks-absent.sh [RELEASE DIR] (default
 # target/release).
@@ -61,7 +62,7 @@ trap 'rm -rf "$work"' EXIT
 # The global symbols of library $1 hold no `karyos_test_`, and the listing
 # they are read from is whole.
 check_symbols() {
-    local library="$1" status=0 objects headers unread ours
+    local library="$1" status=0 objects extra unread ours named
     "$nm_tool" -g "$library" >"$work/nm.out" 2>"$work/nm.err" || status=$?
     # First, whatever else is wrong with the listing.
     if grep -q 'karyos_test_' "$work/nm.out"; then
@@ -79,13 +80,13 @@ check_symbols() {
         grep -E '\.o$' "$work/members" | LC_ALL=C sort >"$work/objects" || true
         sed -n 's/^\(.*\.o\):$/\1/p' "$work/nm.out" | LC_ALL=C sort >"$work/headers"
         objects="$(wc -l <"$work/objects" | tr -d ' ')"
-        headers="$(wc -l <"$work/headers" | tr -d ' ')"
         [ "$objects" -gt 0 ] || fail "$library holds no object"
-        if [ "$headers" != "$objects" ]; then
-            unread="$(LC_ALL=C comm -23 "$work/objects" "$work/headers")"
-            [ -n "$unread" ] ||
-                fail "$nm_tool lists $headers objects of $library and ar $objects: the listing cannot be accounted for"
-        fi
+        # The two lists are compared name by name: equal counts would not
+        # say that the objects listed are the objects held.
+        extra="$(LC_ALL=C comm -13 "$work/objects" "$work/headers")"
+        [ -z "$extra" ] ||
+            fail "$nm_tool lists objects that ar does not find in $library: $(tr '\n' ' ' <<<"$extra")"
+        unread="$(LC_ALL=C comm -23 "$work/objects" "$work/headers")"
         ;;
     esac
     if [ "$partial" = yes ] && [ -n "$unread" ]; then
@@ -94,6 +95,18 @@ check_symbols() {
         ours="$(grep -E '^karyos' <<<"$unread" || true)"
         [ -z "$ours" ] ||
             fail "$nm_tool cannot read members of this repository in $library: $(tr '\n' ' ' <<<"$ours")"
+        # The partial listing is taken only as the one failure it is
+        # known for: nm names each object it left out in an error of its
+        # own, says nothing else, and exits with the 1 of those errors.
+        # Anything more is another failure, and the check stays closed.
+        named="$(sed -n 's/^.*: error: .*(\(.*\.o\)): .*$/\1/p' "$work/nm.err" | LC_ALL=C sort)"
+        [ "$named" = "$unread" ] ||
+            fail "$nm_tool leaves objects of $library unread without an error for each, or the other way round: unread $(tr '\n' ' ' <<<"$unread"); errors for ${named:+$(tr '\n' ' ' <<<"$named")}"
+        if grep -vE '^$|no symbols$|: error: .*\(.*\.o\): ' "$work/nm.err" >"$work/complaints"; then
+            fail "$nm_tool complains about $library: $(tr '\n' ' ' <"$work/complaints")"
+        fi
+        [ "$status" -eq 1 ] ||
+            fail "$nm_tool exits $status on $library with objects unread, not 1"
         echo "check-test-hooks-absent: $nm_tool cannot read $(grep -c '' <<<"$unread") of the $objects objects of $library, none of them this repository's; their symbols are not checked and the check of the bytes carries them (install llvm@23, or set KARYOS_LLVM_NM, for a whole listing): $(tr '\n' ' ' <<<"$unread")" >&2
         return 0
     fi
@@ -101,7 +114,7 @@ check_symbols() {
         fail "$nm_tool cannot read $(grep -c '' <<<"$unread") objects of $library (an llvm-nm older than the toolchain's LLVM cannot read its members: use the one the build uses): $(tr '\n' ' ' <<<"$unread")"
     [ "$status" -eq 0 ] ||
         fail "$nm_tool exits $status on $library: $(tr '\n' ' ' <"$work/nm.err")"
-    if grep -v 'no symbols$' "$work/nm.err" >"$work/complaints"; then
+    if grep -vE '^$|no symbols$' "$work/nm.err" >"$work/complaints"; then
         fail "$nm_tool complains about $library: $(tr '\n' ' ' <"$work/complaints")"
     fi
 }

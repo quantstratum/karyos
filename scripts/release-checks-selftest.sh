@@ -92,12 +92,33 @@ real_nm="$(command -v "$real_nm")"
 mkdir "$work/fake"
 cat >"$work/fake/nm" <<'EOF'
 #!/usr/bin/env bash
-# FAKE_NM: leave <object> | status | complain. FAKE_NM_REAL: the nm to run.
+# FAKE_NM says what to do to the listing of a static library (a shared one
+# is listed as it is); FAKE_NM_REAL is the nm to run.
+#   leave <object>     the object is left out, in silence, status 0
+#   swap <object>      the object's header names another one, status 0
+#   unread <object>    the object is left out with an error for it, status 1
+#   unread0 <object>   the same, status 0
+#   unread+ <object>   the same as unread, and one more complaint
+#   status             the whole listing, status 1
+#   complain           the whole listing and a complaint, status 0
 [ "$1" = --version ] && { echo "stand-in nm version 0"; exit 0; }
+case "$2" in *.a) ;; *) exec "$FAKE_NM_REAL" "$@" ;; esac
+object="${FAKE_NM#* }"
+without() { "$FAKE_NM_REAL" "$@" | awk -v object="$object:" '$0 ~ /\.o:$/ { skip = ($0 == object) } !skip'; }
 case "$FAKE_NM" in
-leave\ *) "$FAKE_NM_REAL" "$@" | awk -v object="${FAKE_NM#leave }:" '$0 ~ /\.o:$/ { skip = ($0 == object) } !skip' ;;
+leave\ *) without "$@" ;;
+swap\ *) "$FAKE_NM_REAL" "$@" | awk -v object="$object:" '$0 == object { print "ghost.o:"; next } { print }' ;;
+unread\ * | unread0\ * | unread+\ *)
+    without "$@"
+    echo "nm: error: $2($object): cannot be read" >&2
+    case "$FAKE_NM" in
+    unread+\ *) echo "nm: warning: something else is wrong" >&2 ;;
+    unread0\ *) exit 0 ;;
+    esac
+    exit 1
+    ;;
 status) "$FAKE_NM_REAL" "$@"; exit 1 ;;
-complain) "$FAKE_NM_REAL" "$@"; echo "nm: error: a member could not be read" >&2 ;;
+complain) "$FAKE_NM_REAL" "$@"; echo "nm: warning: something is wrong" >&2 ;;
 esac
 EOF
 chmod 755 "$work/fake/nm"
@@ -118,12 +139,15 @@ expect ok "a static library of two objects" "" "$hooks" "$work/two"
 expect ok "the stand-in nm, leaving nothing out" "" with_nm "leave nothing.o" "$hooks" "$work/two"
 expect refuse "an nm that leaves an object out and exits 0" "cannot read 1 objects" \
     with_nm "leave karyos_second.o" "$hooks" "$work/two"
+expect refuse "an nm that lists as many objects, one of them another" "that ar does not find" \
+    with_nm "swap karyos_second.o" "$hooks" "$work/two"
 expect refuse "an nm that exits 1" "exits 1" with_nm status "$hooks" "$work/two"
 expect refuse "an nm that complains and exits 0" "complains about" with_nm complain "$hooks" "$work/two"
 if [ "$(uname -s)" = Darwin ]; then
     # Without the Homebrew llvm-nm the system nm is used (here the stand-in,
-    # as the first nm on PATH): it still refuses the hook, and an object it
-    # leaves out only when that object is one of this repository's.
+    # as the first nm on PATH): it still refuses the hook. An object it
+    # could not read is accepted only when it is not this repository's,
+    # nm reports an error for it, says nothing else, and exits 1.
     system_nm() { # <FAKE_NM> <command...>
         local how="$1"
         shift
@@ -134,12 +158,20 @@ if [ "$(uname -s)" = Darwin ]; then
     expect ok "the system nm, nothing left out" "" system_nm "leave nothing.o" "$hooks" "$work/two"
     expect refuse "the system nm, a static library that exports the hook" "exports a karyos_test_ symbol" \
         system_nm "leave nothing.o" "$hooks" "$work/static-symbol"
-    expect refuse "the system nm, an object of this repository left out" "of this repository" \
-        system_nm "leave karyos_second.o" "$hooks" "$work/two"
-    expect ok "the system nm, an object of another crate left out" "" \
+    expect refuse "the system nm, an object of this repository unread" "of this repository" \
+        system_nm "unread karyos_second.o" "$hooks" "$work/two"
+    expect ok "the system nm, an object of another crate unread, with its error and status 1" "" \
+        system_nm "unread other_second.o" "$hooks" "$work/other"
+    expect refuse "the system nm, an object of another crate left out in silence" "without an error for each" \
         system_nm "leave other_second.o" "$hooks" "$work/other"
-    expect refuse "llvm-nm, an object of another crate left out" "cannot read 1 objects" \
-        with_nm "leave other_second.o" "$hooks" "$work/other"
+    expect refuse "the system nm, an object unread and another complaint" "complains about" \
+        system_nm "unread+ other_second.o" "$hooks" "$work/other"
+    expect refuse "the system nm, an object unread and status 0" "with objects unread, not 1" \
+        system_nm "unread0 other_second.o" "$hooks" "$work/other"
+    expect refuse "the system nm, as many objects listed, one of them another" "that ar does not find" \
+        system_nm "swap other_second.o" "$hooks" "$work/other"
+    expect refuse "llvm-nm, an object of another crate unread" "cannot read 1 objects" \
+        with_nm "unread other_second.o" "$hooks" "$work/other"
 fi
 
 # An archive $1 of a directory named $2, holding the entries given and $3
