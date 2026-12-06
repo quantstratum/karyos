@@ -1167,12 +1167,17 @@ impl<T: StreamTerms> Admission<T> {
     /// new probes of the step and only in the probe slots they left
     /// ([`MAX_PROBES_PER_STEP`]): owed answers never take a new probe's
     /// slot, and the new probes of a step are at most that many, so an
-    /// owed answer waits at most for its deadline. One sent, or whose send
-    /// fails for good, or owed for [`IpcConfig::hello_timeout`], ends its
-    /// connection; the others stay owed.
+    /// owed answer waits at most for its deadline. One owed for
+    /// [`IpcConfig::hello_timeout`] ends its connection before any send,
+    /// whatever the slots left, so a step whose new probes took every slot
+    /// still frees it; one sent, or whose send fails for good, ends its
+    /// connection too; the others stay owed.
     fn send_owed(&mut self, now: u64, work: &mut Work) {
         let mut owed = core::mem::take(&mut self.owed);
         owed.retain(|one| {
+            if age_ns(now, one.since) >= self.config.hello_timeout {
+                return false;
+            }
             if self.probes >= MAX_PROBES_PER_STEP {
                 return true;
             }
@@ -1180,7 +1185,6 @@ impl<T: StreamTerms> Admission<T> {
             work.add(1);
             let sent = self.send_answer(&one.socket, &one.answer);
             ipc::send_may_succeed_later(&sent)
-                && age_ns(now, one.since) < self.config.hello_timeout
         });
         self.owed = owed;
     }

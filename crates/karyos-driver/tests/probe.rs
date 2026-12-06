@@ -385,6 +385,39 @@ fn a_probe_answer_owed_is_bounded_by_the_hello_timeout() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1388 review: an owed answer ends at its deadline even when the
+/// new probes of every step take all its slots, so it never keeps a place
+/// among the owed past the deadline: its probe reads the close, and every
+/// new probe is answered meanwhile.
+#[test]
+fn an_owed_probe_answer_ends_at_its_deadline_while_new_probes_take_every_slot() {
+    let dir = dir("owed-busy");
+    let mut driver = driver_with(&dir, 4, 4, 300_000_000);
+    // The answer and its retry in the same step fail; no later send does.
+    driver.fail_next_probe_answers([Ok(Sent::WouldBlock), Ok(Sent::WouldBlock)]);
+    let owed = sent(&dir, &probe_hello());
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.owed_probe_answers(), 1);
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(450) {
+        let busy: Vec<OwnedFd> = (0..MAX_PROBES_PER_STEP)
+            .map(|_| sent(&dir, &probe_hello()))
+            .collect();
+        let _ = driver.do_work().unwrap();
+        for (nth, probe) in busy.iter().enumerate() {
+            let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+            let got = ipc::recv(probe.as_fd(), &mut buffer).unwrap();
+            assert!(matches!(got, Recv::Message(_)), "probe {nth}: {got:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(driver.owed_probe_answers(), 0);
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let got = ipc::recv(owed.as_fd(), &mut buffer).unwrap();
+    assert!(matches!(got, Recv::PeerClosed), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// karyos#1388: the answers owed are at most `max_pending_hellos` (8
 /// here). The answer of a probe past that bound whose send fails is
 /// dropped with its connection, as every failed answer was before: that
