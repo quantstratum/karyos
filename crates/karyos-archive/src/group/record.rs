@@ -62,7 +62,8 @@ pub const CONTRACT_VERSION: u16 = 1;
 /// `Gateway::new`'s (`group::gateway::live`). With a smaller budget a
 /// message that does not fit is not recorded: best effort gives it to the
 /// service and records a gap marker in its place, reason
-/// [`GapReason::BudgetExceeded`], strict capture ends the journal at it. A smaller ring is refused when the group starts.
+/// [`GapReason::BudgetExceeded`], strict capture ends the journal at it.
+/// A smaller ring is refused when the group starts.
 pub const MAX_INLINE: usize = 65_535;
 /// The longest manifest, in bytes.
 pub const MAX_MANIFEST: usize = 4096;

@@ -32,7 +32,8 @@ use crate::group::gateway::{ClaimCommit, DeliveryOutcome, Effects, GroupGateway,
 use crate::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
 use crate::group::prefix::Coverage;
 use crate::group::record::{
-    Clock, EVENT_END, EXTENSION, GapReason, JournalHeader, MAX_RECORD, MESSAGE_EVENT, Outcome,
+    Clock, EVENT_END, EXTENSION, GapMarker, GapReason, JournalHeader, MAX_RECORD, MESSAGE_EVENT,
+    Outcome,
 };
 use crate::segment::SyncPolicy;
 
@@ -366,7 +367,11 @@ fn strict_declines_a_message_it_cannot_record() {
 /// range as a loss whose effects are refused from the start, the Gateway
 /// refuses every later dispatch at once, and the job ends the group
 /// (not failed). Best effort delivers the message: its payload recorded
-/// unavailable above `MAX_INLINE`, else the message is a gap.
+/// unavailable above `MAX_INLINE`, else the message is a gap of reason
+/// budget exceeded. Each refusal is counted by its reason (karyos#1396):
+/// under `MAX_INLINE` a budget miss in both modes, above it with no
+/// recording payload unavailable under strict, and nothing refused under
+/// best effort, which records the message.
 #[test]
 fn a_payload_that_cannot_be_recorded() {
     for (length, max_event) in [(MAX_INLINE + 1, 4096), (2000, 1000)] {
@@ -394,6 +399,17 @@ fn a_payload_that_cannot_be_recorded() {
                 (Capture::BestEffort, false) => assert_eq!(result, Ok(Dispatched::Uncaptured)),
                 _ => assert_eq!(result, Ok(Dispatched::Event { group_seq: 1 }), "{length}"),
             }
+            let stats = *rig.gateway.stats();
+            let counted = match (mode, length > MAX_INLINE) {
+                (_, false) => (1, 0),
+                (Capture::Strict, true) => (0, 1),
+                (_, true) => (0, 0),
+            };
+            assert_eq!(
+                (stats.budget_exceeded, stats.payload_unavailable),
+                counted,
+                "{mode:?} {length}"
+            );
             match mode {
                 Capture::Strict => {
                     assert_eq!(seen, [(true, Outcome::Gated)], "{length}");
@@ -437,11 +453,13 @@ fn a_payload_that_cannot_be_recorded() {
                     } else {
                         // Under `MAX_INLINE`, an unavailable payload is not
                         // a record: the message is a gap, delivered.
-                        assert!(
-                            records
-                                .iter()
-                                .any(|record| matches!(record, GroupRecord::Gap(_)))
-                        );
+                        assert!(records.iter().any(|record| matches!(
+                            record,
+                            GroupRecord::Gap(GapMarker {
+                                reason: GapReason::BudgetExceeded,
+                                ..
+                            })
+                        )));
                     }
                 }
             }
