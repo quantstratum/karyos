@@ -2296,6 +2296,44 @@ fn a_floor_record_with_an_offload_floor_round_trips_and_an_inverted_one_is_damag
     assert_eq!(decode_floor(RECORDING, &torn), None);
 }
 
+/// karyos#1389: a purge above an offload keeps the floor record's offload
+/// floor. The record a purge writes carries the store's offload floor, so
+/// the lowest retained position still shows the offloaded segment, which
+/// is what the check of offloaded segments reads, and recovery reads the
+/// same.
+#[test]
+fn a_purge_above_an_offload_keeps_the_offload_floor() {
+    let disk = FaultDisk::default();
+    let mut store = purgeable(disk.clone(), 500);
+    assert_eq!(store.raise_start_for_offload().unwrap(), 128);
+    assert_eq!((store.start(), store.offload_floor()), (128, Some(0)));
+    // 280, a write start in the segment at 256.
+    assert_eq!(store.purge_before(280).unwrap(), 280);
+    assert_eq!((store.start(), store.offload_floor()), (280, Some(0)));
+    assert_eq!(store.lowest_retained(), 0);
+    assert_eq!(
+        floor_of(&mut disk.clone(), Path::new(DIR), RECORDING).unwrap(),
+        Some((280, Some(0), false))
+    );
+    drop(store);
+    let recovered = recover_checked(
+        disk,
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            recovered.store.start(),
+            recovered.store.offload_floor(),
+            recovered.store.lowest_retained()
+        ),
+        (280, Some(0), 0)
+    );
+}
+
 #[test]
 fn an_offload_raises_the_start_and_recovery_keeps_the_offload_floor() {
     let disk = FaultDisk::default();

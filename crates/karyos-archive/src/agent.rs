@@ -1155,7 +1155,7 @@ struct Counts {
     /// (karyos#1376).
     missing_at_start: std::sync::Mutex<Vec<MissingSealed>>,
     /// The recordings this start could not bring to their settled state
-    /// (karyos#1384).
+    /// (karyos#1384, karyos#1389).
     unrecovered_at_start: std::sync::Mutex<Vec<Unrecovered>>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
@@ -1163,7 +1163,7 @@ struct Counts {
 
 /// A recording the agent's start could not bring to the state its start
 /// leaves every other recording in, and tries again at every start
-/// (karyos#1384): the Archive started and records, and the
+/// (karyos#1384, karyos#1389): the Archive started and records, and the
 /// recording waits, with every file of its own as it is, until a start
 /// finds its cause gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1198,14 +1198,25 @@ pub enum UnrecoveredCause {
     /// is written for it, so it stays open in the catalog, and nothing
     /// records it (karyos#1384).
     Settle,
+    /// An offloaded recording whose offload a crash may have cut short and
+    /// whose reconcile failed (ADR-0104, decision 4): until a start
+    /// reconciles it, a purge of it is refused `offloaded`, and a replay,
+    /// a replication and a verification of it fail (karyos#1389).
+    OffloadReconcile,
+    /// A recording with a purge intent a crash left outstanding whose
+    /// store does not open: the intent stays outstanding (karyos#1389).
+    PurgeReconcile,
 }
 
 impl UnrecoveredCause {
-    /// The cause's word in a report: `settle`.
+    /// The cause's word in a report: `settle`, `offload reconcile` or
+    /// `purge reconcile`.
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
             Self::Settle => "settle",
+            Self::OffloadReconcile => "offload reconcile",
+            Self::PurgeReconcile => "purge reconcile",
         }
     }
 }
@@ -1957,9 +1968,11 @@ impl ArchiveHandle {
     }
 
     /// The recordings this start could not bring to their settled state,
-    /// in order of recording, then of cause (karyos#1384): a recording a
-    /// crash left open whose store does not recover. The start went on
-    /// past each, and every start tries each
+    /// in order of recording, then of cause (karyos#1384, karyos#1389):
+    /// a recording a crash left open whose store does not recover, an
+    /// offloaded one whose offload reconcile failed, one whose outstanding
+    /// purge intent could not be reconciled because its store does not
+    /// open. The start went on past each, and every start tries each
     /// again: a repair of its cause takes effect at the next start, not in
     /// this run. Empty when there is none.
     #[must_use]
@@ -2408,14 +2421,31 @@ fn run<D>(
     // scanned (ADR-0104, decision 4): its local copy stops counting, its
     // files are released and removed, and its start raised, so its segment
     // is never taken for a local one, nor purged.
+    // A recording whose reconcile fails is skipped and reported, and
+    // tried again at the next start; until one reconciles it, the paths
+    // that would act on its files refuse it (karyos#1389).
+    let mut unrecovered: Vec<Unrecovered> = Vec::new();
+    let mut offload_pending = std::collections::BTreeMap::new();
     if let Some(integrity) = integrity.as_mut()
         && integrity.journal.tiered()
-        && let Err(error) = reconcile_offloads(&disk, &dir, integrity, &catalog)
     {
-        let _ = ready.send(Err(error));
-        return;
+        match reconcile_offloads(&disk, &dir, integrity, &catalog) {
+            Ok(pending) => {
+                for one in pending {
+                    let _ = offload_pending.insert(one.recording, (one.lowest, one.start));
+                    unrecovered.push(Unrecovered {
+                        recording: one.recording,
+                        cause: UnrecoveredCause::OffloadReconcile,
+                        error: one.error,
+                    });
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
     }
-    let mut unrecovered: Vec<Unrecovered> = Vec::new();
     // The configured retention policy is chained in the integrity journal
     // when its terms changed (SPEC.md 8.4; karyos#1123), but only after
     // the purges a crash cut short are reconciled: they are rechecked, and
@@ -2546,10 +2576,11 @@ fn run<D>(
         replication_out: Vec::with_capacity(REPLICATION_QUEUE),
         calibrations: None,
         trace_declared: None,
+        offload_pending,
     };
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
-    state.reconcile_purges();
+    unrecovered.extend(state.reconcile_purges());
     unrecovered.sort_by_key(|one| (one.recording, one.cause));
     if let Ok(mut reported) = outbox.counts.unrecovered_at_start.lock() {
         *reported = unrecovered;
@@ -2656,6 +2687,15 @@ struct State<D: Disk> {
     calibrations: Option<Box<dyn crate::integrity::time_producer::CalibrationSource>>,
     /// The trace recording declared and not yet started (ADR-0117).
     trace_declared: Option<TraceRecording>,
+    /// The offloaded recordings whose offload reconcile failed at this
+    /// start, each with the lowest and the highest position its offload
+    /// records cover (karyos#1389). Filled at start only, so a repair made
+    /// while the agent runs changes nothing until the next start, whose
+    /// reconcile is the one that empties it: until then a purge of one is
+    /// refused `offloaded`, and its replays, replications and
+    /// verifications fail, since its floor may not show its offload yet
+    /// and its files below the floor may still be there.
+    offload_pending: std::collections::BTreeMap<u64, (u64, u64)>,
     disk: D,
     dir: PathBuf,
     config: AgentConfig,
@@ -3669,6 +3709,9 @@ where
         let Some(recording) = self.catalog.get(id) else {
             return Ok(None);
         };
+        if self.offload_pending.contains_key(&id) {
+            return Err(AgentError::Segment(SegmentError::Failed));
+        }
         Ok(Some(SegmentStore::open_verified(
             crate::disk::ReadOnly(self.disk.clone()),
             &self.dir,
@@ -4882,6 +4925,11 @@ where
     ) -> Result<Prepared, AgentError> {
         let id = prepare.recording_id;
         let recording = self.catalog.get(id).ok_or(AgentError::Unknown { id })?;
+        // Its segment files below a raised floor may still be there, which
+        // a replay would serve (karyos#1389).
+        if self.offload_pending.contains_key(&id) {
+            return Err(AgentError::Replay(ReplayError::Segment(SegmentError::Failed)));
+        }
         let described = described(recording, &self.active);
         let from = prepare.position;
         let to = if prepare.length == u64::MAX {
@@ -5149,20 +5197,35 @@ fn sealed_missing_at_start<D: Disk>(
     Ok(sealed_missing(&records, &held))
 }
 
+/// An offloaded recording [`reconcile_offloads`] could not reconcile, with
+/// the lowest and the highest position its offload records cover.
+struct OffloadPending {
+    recording: u64,
+    lowest: u64,
+    start: u64,
+    error: String,
+}
+
 /// Finishes, at start, every offload of a tiered Archive a crash cut
 /// short (ADR-0104, decision 4): each offloaded recording's data files
 /// below its offloaded end are released from immutability first, then,
 /// with a copy catalog, its store is recovered and
 /// [`crate::integrity::tiering::Tiering::reconcile`] uncounts the local
 /// copy, raises the start and removes the files; without one, only the
-/// start is raised.
+/// start is raised. A recording whose release, recovery or reconcile
+/// fails is skipped and returned, and the others go on (karyos#1389).
+///
+/// # Errors
+///
+/// The integrity journal's read error and the directory's listing error,
+/// which are no one recording's.
 fn reconcile_offloads<D: Disk + Clone>(
     disk: &D,
     dir: &Path,
     integrity: &mut Integrity<D>,
     catalog: &Catalog<D>,
-) -> Result<(), AgentError> {
-    use crate::integrity::tiering::{Releasing, Tiering, offloaded, reconcile_floors};
+) -> Result<Vec<OffloadPending>, AgentError> {
+    use crate::integrity::tiering::{Releasing, Tiering, offloaded, reconcile_floor};
     let tiering_error = |error: crate::integrity::tiering::TieringError| {
         AgentError::Io(std::io::Error::other(error.to_string()))
     };
@@ -5172,6 +5235,7 @@ fn reconcile_offloads<D: Disk + Clone>(
     #[cfg(not(target_os = "linux"))]
     let mut backend = crate::integrity::copies::NoImmutability;
     let names = disk.clone().list(dir)?;
+    let mut pending = Vec::new();
     for (id, offloads) in offloaded(&records) {
         let Some(recording) = catalog.get(id) else {
             continue;
@@ -5181,43 +5245,63 @@ fn reconcile_offloads<D: Disk + Clone>(
             .map(|offload| offload.end)
             .max()
             .unwrap_or(0);
+        let lowest = offloads
+            .iter()
+            .map(|offload| offload.start)
+            .min()
+            .unwrap_or(recording.start);
         let floor_base = recording.geometry.base_of(end);
         let prefix = format!("{id:016x}-");
-        for name in &names {
-            let below = name
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(".seg"))
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                .is_some_and(|base| base < floor_base);
-            if below {
-                crate::integrity::copies::ImmutabilityBackend::release(
-                    &mut backend,
-                    &dir.join(name),
-                )?;
+        let reconcile = || -> Result<(), AgentError> {
+            for name in &names {
+                let below = name
+                    .strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".seg"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .is_some_and(|base| base < floor_base);
+                if below {
+                    crate::integrity::copies::ImmutabilityBackend::release(
+                        &mut backend,
+                        &dir.join(name),
+                    )?;
+                }
             }
-        }
-        if let Some((copies, local)) = integrity.copies.as_mut() {
-            let mut store =
-                SegmentStore::recover(disk.clone(), dir, id, recording.geometry, recording.policy)?
-                    .store;
-            // The destination plays no part after the offload record.
-            Tiering {
-                local: *local,
-                remote: *local,
+            if let Some((copies, local)) = integrity.copies.as_mut() {
+                let mut store = SegmentStore::recover(
+                    disk.clone(),
+                    dir,
+                    id,
+                    recording.geometry,
+                    recording.policy,
+                )?
+                .store;
+                // The destination plays no part after the offload record.
+                Tiering {
+                    local: *local,
+                    remote: *local,
+                }
+                .reconcile(
+                    copies,
+                    &mut integrity.journal,
+                    &mut store,
+                    &mut Releasing(&mut backend),
+                )
+                .map_err(tiering_error)?;
+            } else {
+                let _ = reconcile_floor(&mut disk.clone(), dir, id, offloads)?;
             }
-            .reconcile(
-                copies,
-                &mut integrity.journal,
-                &mut store,
-                &mut Releasing(&mut backend),
-            )
-            .map_err(tiering_error)?;
+            Ok(())
+        };
+        if let Err(error) = reconcile() {
+            pending.push(OffloadPending {
+                recording: id,
+                lowest,
+                start: end,
+                error: error.to_string(),
+            });
         }
     }
-    if integrity.copies.is_none() {
-        let _ = reconcile_floors(&mut disk.clone(), dir, &records)?;
-    }
-    Ok(())
+    Ok(pending)
 }
 
 impl<D: Disk> Integrity<D> {

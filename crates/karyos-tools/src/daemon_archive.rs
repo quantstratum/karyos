@@ -564,7 +564,7 @@ pub struct DaemonArchive {
     /// directory, still to log; none once logged (karyos#1376).
     missing_at_start: Vec<karyos_archive::integrity::damage::MissingSealed>,
     /// The recordings the agent's start could not bring to their settled
-    /// state, still to log; none once logged (karyos#1384).
+    /// state, still to log; none once logged (karyos#1384, karyos#1389).
     unrecovered_at_start: Vec<karyos_archive::agent::Unrecovered>,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
@@ -915,10 +915,11 @@ impl DaemonArchive {
 
     /// Logs, once, the recordings the agent's start could not bring to
     /// their settled state
-    /// ([`ArchiveHandle::recordings_unrecovered_at_start`]; karyos#1384):
-    /// one error, whatever their number, with the count of the recordings
-    /// and the first [`UNRECOVERED_LOGGED`] named, each as `recording R
-    /// <cause>: <error>`, the cause being `settle`. The handle holds them all. The
+    /// ([`ArchiveHandle::recordings_unrecovered_at_start`]; karyos#1384,
+    /// karyos#1389): one error, whatever their number, with the count of
+    /// the recordings and the first [`UNRECOVERED_LOGGED`] named, each as
+    /// `recording R <cause>: <error>`, the cause being `settle`, `offload
+    /// reconcile` or `purge reconcile`. The handle holds them all. The
     /// Archive started and records; each such recording is left as it is,
     /// and every start tries it again and writes the line for as long as
     /// one is left. A repair made while the Archive runs takes effect at
@@ -1626,8 +1627,8 @@ mod tests {
 
     /// The line of recordings the start could not settle or reconcile
     /// counts the recordings and names the first entries,
-    /// [`UNRECOVERED_LOGGED`] at most, with their cause words
-    /// (karyos#1384).
+    /// [`UNRECOVERED_LOGGED`] at most, with their cause words (karyos#1384,
+    /// karyos#1389).
     #[test]
     fn an_unrecovered_line_counts_recordings_and_names_at_most_its_cap() {
         use karyos_archive::agent::{Unrecovered, UnrecoveredCause};
@@ -1641,16 +1642,16 @@ mod tests {
         );
         // Recording 1 twice, then one entry of each of 2 to 11.
         let mut all = vec![
-            one(1, UnrecoveredCause::Settle, "a"),
-            one(1, UnrecoveredCause::Settle, "b"),
+            one(1, UnrecoveredCause::OffloadReconcile, "a"),
+            one(1, UnrecoveredCause::PurgeReconcile, "b"),
         ];
         all.extend((2..=11).map(|recording| one(recording, UnrecoveredCause::Settle, "c")));
         let (recordings, listed) = unrecovered_logged(&all);
         assert_eq!(recordings, 11);
         let named: Vec<&str> = listed.split("; ").collect();
         assert_eq!(named.len(), 8, "{listed}");
-        assert_eq!(named[0], "recording 1 settle: a");
-        assert_eq!(named[1], "recording 1 settle: b");
+        assert_eq!(named[0], "recording 1 offload reconcile: a");
+        assert_eq!(named[1], "recording 1 purge reconcile: b");
         assert_eq!(named[7], "recording 7 settle: c");
     }
 

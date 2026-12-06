@@ -7739,3 +7739,253 @@ fn a_new_recording_of_the_stream_of_one_left_open_records() {
     agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A stopped recording of two segments, sealed, and a verified copy of
+/// it elsewhere, in a new directory with a purge policy (karyos#1389):
+/// the directory, the recording, its end; `None` when the local copy took
+/// the immutable attribute, which this host's process may not release.
+/// Its first write fills the first segment exactly and is sealed before
+/// the second is read, so a seal ends where the segment does, as an
+/// offload of it needs.
+fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
+    let dir = temp_dir(name);
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    // 84 frames of 96 and one of 128: 8192 bytes.
+    let mut first = frames(84, 1);
+    let mut last = vec![1u8; 128];
+    last[..4].copy_from_slice(&128i32.to_le_bytes());
+    first.extend_from_slice(&last);
+    assert_eq!(first.len(), 8192);
+    let chunks: Vec<Vec<u8>> = vec![first, frames(43, 2)];
+    let end = u64::try_from(chunks.iter().map(Vec::len).sum::<usize>()).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let id = agent
+        .start(StartRecording {
+            source: Box::new(Gated {
+                position: 0,
+                chunks: chunks.into(),
+                gate: Arc::clone(&gate),
+                waiting: Arc::clone(&waiting),
+            }),
+            // Durable, so sealed, without the next write's roll.
+            policy: SyncPolicy::Every {
+                interval_ns: 1_000_000,
+            },
+            ..start(Chunks::default())
+        })
+        .unwrap();
+    wait(&waiting);
+    // Read without the journal's lock, which the agent holds.
+    let sealed_first = || {
+        crate::integrity::journal::read_records(&mut StdDisk, &dir)
+            .unwrap()
+            .0
+            .iter()
+            .any(|record| record.kind.is_range() && record.subject == id && record.end == 8192)
+    };
+    for _ in 0..5000 {
+        if sealed_first() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(sealed_first(), "no seal ends at 8192");
+    // The second write, read once the gate opens; the source then waits
+    // again, with nothing left.
+    waiting.store(false, Ordering::Release);
+    gate.store(true, Ordering::Release);
+    wait(&waiting);
+    let _ = agent.stop(id).unwrap();
+    agent.shutdown().unwrap();
+    let recorded = crate::catalog::list(StdDisk, &dir).unwrap().recordings;
+    assert_eq!(recorded[0].stop.map(|stop| stop.position), Some(end));
+    assert!(dir.join(format!("{id:016x}-{:016x}.seg", 8192)).exists());
+    if !copy_elsewhere(&dir, id, end) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return None;
+    }
+    Some((dir, id, end))
+}
+
+/// karyos#1389, the crash state S1 of an offload: its offload record of
+/// the first segment is chained, and nothing after it ran (the local copy
+/// still counts, the floor is not raised, the files are there). The start
+/// cannot reconcile it: one file of the recording's last segment is gone.
+/// The start goes on and names it `offload reconcile`, with the store's
+/// error. The file is then put back while the agent runs. In that run a
+/// purge of the offloaded segment is refused `offloaded`, from the
+/// offload record, since the floor does not show it, and a replay, a
+/// replication and a verification of the recording fail with the store's
+/// "failed earlier" error. Without the refusal the purge goes through and
+/// chains a purge record over the offloaded range. The next start
+/// reconciles it and names nothing: the floor is raised, so the purge is
+/// refused `offloaded` as for any offload, and the replay from the floor
+/// is served.
+#[test]
+fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
+    use crate::integrity::SealKind;
+    use crate::replication::{MAX_CHUNK, Mode, ReplicateRecording};
+    use crate::server::RetentionAnswer;
+
+    let Some((dir, id, end)) = two_segments_copied("offload-pending") else {
+        return;
+    };
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let index = format!("{id:016x}-{:016x}.idx", 8192);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    let error = AgentError::from(
+        SegmentStore::recover(
+            StdDisk,
+            &dir,
+            id,
+            Geometry::new(4096, 8192).unwrap(),
+            SyncPolicy::PerSegment,
+        )
+        .unwrap_err(),
+    )
+    .to_string();
+    let failed = SegmentError::Failed.to_string();
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(
+        agent.recordings_unrecovered_at_start(),
+        [Unrecovered::new(id, UnrecoveredCause::OffloadReconcile, error)]
+    );
+    // The repair, while the agent runs.
+    std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+    assert_eq!(
+        answered(agent.post_purge(id, 8192, 1, 9)),
+        RetentionAnswer::Refused("offloaded".to_owned())
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let replay = agent.replay(replay_of(id, end, Sink::new(&seen)));
+    assert!(
+        matches!(
+            replay,
+            Err(AgentError::Replay(crate::replay::ReplayError::Segment(SegmentError::Failed)))
+        ),
+        "{replay:?}"
+    );
+    let replicate = answer(agent.post_replicate(
+        ReplicateRecording {
+            correlation_id: 7,
+            recording_id: id,
+            from: 0,
+            until: u64::MAX,
+            mode: Mode::OnDemand,
+        },
+        MAX_CHUNK,
+    ));
+    assert!(
+        matches!(replicate, Err(AgentError::Segment(SegmentError::Failed))),
+        "{:?}",
+        replicate.err()
+    );
+    let verified = answer(agent.post_verify(id));
+    assert!(
+        matches!(&verified, Ok(Err(RetentionAnswer::Error(why))) if *why == failed),
+        "{verified:?}"
+    );
+    agent.shutdown().unwrap();
+    let records = IntegrityJournal::open(StdDisk, &dir)
+        .unwrap()
+        .journal
+        .records()
+        .unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.kind == SealKind::Purge && record.subject == id),
+        "a purge record over the offloaded range"
+    );
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    assert_eq!(
+        answered(agent.post_purge(id, 8192, 2, 9)),
+        RetentionAnswer::Refused("offloaded".to_owned())
+    );
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+    // The sink checks positions from 0: the offloaded bytes stand in.
+    let above = Arc::new(std::sync::Mutex::new(Seen::default()));
+    above.lock().unwrap().bytes = vec![0; 8192];
+    let served = agent.replay(StartReplay {
+        from: 8192,
+        ..replay_of(id, end, Sink::new(&above))
+    });
+    assert!(served.is_ok(), "{served:?}");
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389: a purge intent a crash left outstanding, of a recording
+/// whose store does not open (one file of its segment gone). The start
+/// reconciles what it can, names the recording `purge reconcile` with the
+/// store's error, and leaves the intent outstanding: no purge record is
+/// chained, at this start or the next. With the file put back, the next
+/// start reconciles the intent, names nothing, and the purge record is
+/// chained.
+#[test]
+fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
+    use crate::integrity::SealKind;
+
+    let dir = temp_dir("purge-intent-unopened");
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    let (id, all) = sealed_recording(&agent);
+    let end = u64::try_from(all.len()).unwrap();
+    agent.shutdown().unwrap();
+    if !copy_elsewhere(&dir, id, end) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    journal_intent(&dir, 1, id, end);
+    let index = format!("{id:016x}-{:016x}.idx", 0);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    let error = SegmentStore::open_verified(
+        StdDisk,
+        &dir,
+        id,
+        Geometry::new(4096, 8192).unwrap(),
+        SyncPolicy::None,
+    )
+    .unwrap_err()
+    .to_string();
+    let purged = |dir: &Path| {
+        IntegrityJournal::open(StdDisk, dir)
+            .unwrap()
+            .journal
+            .records()
+            .unwrap()
+            .iter()
+            .any(|record| record.kind == SealKind::Purge && record.subject == id)
+    };
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(
+            agent.recordings_unrecovered_at_start(),
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::PurgeReconcile,
+                error.clone()
+            )],
+            "{run}"
+        );
+        agent.shutdown().unwrap();
+        assert!(!purged(&dir), "{run}");
+    }
+    std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    agent.shutdown().unwrap();
+    assert!(purged(&dir));
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

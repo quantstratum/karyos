@@ -278,6 +278,16 @@ impl<D: Disk + Clone> State<D> {
         if let Some(refused) = self.retention.refuse_early(&request) {
             return purge_failed(&refused);
         }
+        // An offload this start could not reconcile: its floor may not
+        // show the offload yet, which the check of offloaded segments
+        // reads, so it is refused from the offload records (karyos#1389).
+        if let Some(&(lowest, start)) = self.offload_pending.get(&request.recording) {
+            return purge_failed(
+                &self
+                    .retention
+                    .refuse_after_holds(&request, PurgeRefusal::Offloaded { lowest, start }),
+            );
+        }
         // Read only (karyos#1121 review): validation changes nothing, so a
         // refused purge never cuts a damaged tail, and segments a local
         // copy made immutable open. Only an approved purge releases and
@@ -334,8 +344,11 @@ impl<D: Disk + Clone> State<D> {
     /// rechecked against the holds, the policy and the copies as they are
     /// now, then completed or cancelled. An intent that cannot be
     /// reconciled (no integrity journal or copy catalog, a store or
-    /// journal error) stays outstanding until a later start.
-    pub(super) fn reconcile_purges(&mut self) {
+    /// journal error) stays outstanding until a later start. A recording
+    /// whose store does not open is returned, so the start reports it
+    /// (karyos#1389).
+    pub(super) fn reconcile_purges(&mut self) -> Vec<super::Unrecovered> {
+        let mut unrecovered = Vec::new();
         let recordings: std::collections::BTreeSet<u64> = self
             .retention
             .outstanding()
@@ -343,17 +356,29 @@ impl<D: Disk + Clone> State<D> {
             .map(|request| request.recording)
             .collect();
         if recordings.is_empty() {
-            return;
+            return unrecovered;
         }
         let Some(now_ns) = utc_now_ns() else {
-            return;
+            return unrecovered;
         };
         for id in recordings {
             let Some(recording) = self.catalog.get(id).cloned() else {
                 continue;
             };
-            let Ok(Some(mut store)) = open_stopped(&self.disk, &self.dir, &recording) else {
-                continue;
+            let mut store = match open_stopped(&self.disk, &self.dir, &recording) {
+                Ok(Some(store)) => store,
+                Ok(None) => continue,
+                Err(answer) => {
+                    unrecovered.push(super::Unrecovered {
+                        recording: id,
+                        cause: super::UnrecoveredCause::PurgeReconcile,
+                        error: match answer {
+                            RetentionAnswer::Error(why) => why,
+                            other => format!("{other:?}"),
+                        },
+                    });
+                    continue;
+                }
             };
             // An unfinished intent is rechecked against the segments'
             // modification times as they are now, never only the close
@@ -375,10 +400,10 @@ impl<D: Disk + Clone> State<D> {
                 self.retention.raise_close_time(intent.id, closed_ns);
             }
             let Some(integrity) = self.integrity.as_mut() else {
-                return;
+                return unrecovered;
             };
             let Some((copies, local)) = integrity.copies.as_ref() else {
-                return;
+                return unrecovered;
             };
             let context = PurgeContext {
                 policy: self.config.retention_policy.as_ref(),
@@ -395,6 +420,7 @@ impl<D: Disk + Clone> State<D> {
                 &mut integrity.journal,
             );
         }
+        unrecovered
     }
 
     /// Verifies `id`'s seals off the agent's thread (karyos#1111): the
@@ -456,6 +482,12 @@ impl<D: Disk + Clone> State<D> {
         let Some(recording) = self.catalog.get(id).cloned() else {
             return Err(RetentionAnswer::UnknownRecording);
         };
+        // Its floor may not show its offload yet (karyos#1389).
+        if self.offload_pending.contains_key(&id) {
+            return Err(RetentionAnswer::Error(
+                crate::segment::SegmentError::Failed.to_string(),
+            ));
+        }
         let end = super::described(&recording, &self.active).end;
         let Some(integrity) = self.integrity.as_mut() else {
             return Err(RetentionAnswer::Error(
