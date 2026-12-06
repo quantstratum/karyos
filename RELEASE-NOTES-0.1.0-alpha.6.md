@@ -212,6 +212,11 @@ aarch64 macOS, as in 0.1.0-alpha.5:
   (`contents=karyosd`, `excludes=libkaryos`).
 - `SHA256SUMS` per host.
 
+The Linux archives are built with `LC_ALL=C` in the command's environment:
+on a host with uutils coreutils and a UTF-8 locale
+`scripts/package-libkaryos.sh` otherwise stops at its symbol comparison
+(`comm: file 2 is not in sorted order`, exit 2; karyos#1382).
+
 **Signed, from this release with a signing subkey.** Each archive and each
 `SHA256SUMS` has a detached, armored OpenPGP signature beside it,
 `<file>.asc`, made by `scripts/sign-release.sh` (karyos-deploy ADR-0022).
@@ -280,6 +285,20 @@ ring is refused when the group starts. The documentation of `Gateway::new`
 gave a sizing 8 bytes short for a message with a trace extension (147
 where it now says 155): a budget computed from it needs those 8 bytes.
 
+**The `io_uring` send parking capability is misreported on a host with a
+very large default send buffer (karyos#1395).** When `karyos-io` opens a
+ring it probes whether the kernel parks a send on a full socket
+(`uring_send_parks`): it fills an `AF_UNIX` datagram pair with at most
+65,536 datagrams of 64 bytes and then submits one send. A datagram pair's
+sender is bounded by its send buffer, which starts at the host's
+`net.core.wmem_default`. With the usual 212,992 bytes 278 datagrams fill
+it; on a host set to 134,217,728 bytes the probe's datagrams do not, the
+probe never reaches its `io_uring` part, and the ring reports the
+capability as a fallback, `Fallback(ProbeFailed { errno: 0 })`, on a
+kernel that parks sends. `io_uring` itself works on such a host. The fix,
+a probe that sets its own send buffer, is karyos#1393 and is not in this
+release.
+
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
 image's sender is the `publisher_id` its `group` key names, and before
@@ -291,3 +310,76 @@ off that session only until B's image retires.
 ## Changes
 
 See the `0.1.0-alpha.6` section of `CHANGELOG.md`.
+
+## Evidence
+
+Functional evidence only. Docker and virtual machines say nothing about
+latency on physical hosts.
+
+The release-gate rows were run on tree `ab535d7d`
+(`ab535d7dec598f0dbe0b730c19dee6a0f5e5ee52`, the tree of `0d28ae9f`, the
+head of karyos#1400 before the commit that adds this section): main
+`b23f4269` merged into the release branch, with the version, changelog and
+records of this release and the signing subkey cases of the signing
+selftest. The release head differs from that tree only in documentation,
+in two files: this file (the paragraph on `LC_ALL=C` in "libkaryos and
+karyosd", the limit of karyos#1395 in "Known limits", and this section)
+and `RELEASING.md` (the result of `cargo deny check` in the 2026-12-06
+row of the admission review, and the record of the earlier gated tree and
+of the additional rows in its paragraph on 0.1.0-alpha.6). No crate
+compiles or packages either, and no gate reads them: `make fmt-check`,
+`make lint-sync`, `make deps-check` and
+`CHANGELOG_RELEASE=1 make changelog-check` pass on the release head. Every
+row of the table is for that tree; none is historical. Each job ran under
+its host's gate lock with its timeout inside the lock, from a fresh clone
+with no target directory and, in Docker, a fresh target volume, at the
+pinned toolchain: Rust 1.99.0 on the hosts, with `RUSTUP_AUTO_INSTALL=0`,
+and in the `rust:1.99` image, which installs 1.99.0 from
+`rust-toolchain.toml`.
+
+The Linux tests row does not exercise `io_uring`: its container runs
+under Docker's default seccomp profile, which denies the `io_uring`
+system calls, and the kernel tests of `karyos-io`'s `uring` module return
+early on the denial, so their `ok` in that log is a skip. The row "The
+`io_uring` kernel tests" runs them under `ci/seccomp/io-uring.json` with
+`KARYOS_URING_REQUIRED=1`, which fails a test where `io_uring` is denied
+instead of skipping it. That row and the last one are additional to the
+gates of `RELEASING.md`, which lists no gate that runs those tests.
+
+| Check | Command | Platform | Head | Result |
+| --- | --- | --- | --- | --- |
+| The local gate | `CHANGELOG_RELEASE=1 make pre-push` | studiom4, macOS 27.2.1 (Darwin 27.2.0) arm64 | tree `ab535d7d` | Exit 0: 331 test suites, 7457 passed, 0 failed, 48 ignored; no warning; `abi manifest: 0.1.9, 22 structs, 172 constants, 84 declarations: matches; the same as released ABI 0.1.9`; `sign-release-selftest: ok`, with the signing subkey cases, on GnuPG 2.5.24; `check-facade-surface: 92 top-level names checked, all they name is nameable (4 only through karyos::embedded, each listed; 1 exported by its name only, its API not read)`; 2564 s, taken at a load average of 5.85 |
+| The Loom models marked `#[ignore]` | `make loom-full`: `RUSTFLAGS="--cfg loom" cargo test -p karyos-sys --release --locked --test 'loom_*' -- --include-ignored` | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0: 212 passed, 0 failed, 0 ignored over the 40 `loom_*` binaries; 1759 s |
+| Miri, `karyos-sys` | `cargo +nightly-2026-10-11 miri test -p karyos-sys --lib --locked`, Miri 0.1.0 (`6f5da406b5`, 2026-10-10), rustc 1.101.0-nightly (`6f5da406b`), in 10 shards of `--exact` names: the 1021 names of `-- --list`, sorted bytewise (`LC_ALL=C sort`), name `i` from 0 to shard `i mod 10 + 1`. The shards ran 5 at a time inside one hold of the host lock, each with its own timeout of 3600 s | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0 on every shard: 1019 passed, 0 failed, 2 ignored. Shard 1: 102 passed, 1 ignored, 1606 s; shards 2 to 9: 102 passed each, in 501 s, 552 s, 424 s, 474 s, 697 s, 792 s, 677 s and 1384 s; shard 10: 101 passed, 1 ignored, 941 s. The names the shards ran are exactly the 1021 of the list, none missing and none twice. 2314 s under the lock: 11 s for the list step, 2303 s for the shards |
+| Miri, `karyos-ffi` | `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked`, same Miri and rustc, in shards per `crates/karyos-ffi/MIRI.md`: 6 library shards of `--exact` names (the 199 names of `-- --list`, sorted bytewise, name `i` from 0 to shard `i mod 6 + 1`), one shard for the integration tests (`--test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes`) and one for the doc tests (`--doc`). The 8 shards ran 4 at a time inside one hold of the host lock, each with its own timeout of 3600 s | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0 on every shard: 155 passed, 0 failed, 71 ignored. Library, 139 passed and 60 ignored: shard 1, 25 passed, 9 ignored, 309 s; shard 2, 25 and 8, 633 s; shard 3, 21 and 12, 151 s; shard 4, 23 and 10, 795 s; shard 5, 22 and 11, 361 s; shard 6, 23 and 10, 258 s. The names the library shards ran are exactly the 199 of the list, none missing and none twice. Integration, 16 passed and 11 ignored in 271 s: `abi` 5 passed; `cluster_alloc` 1; `conformance` 4 passed, 8 ignored; `driver` 6 passed, 3 ignored; `connect` and `outcomes` run nothing on macOS. Doc tests: none. The ignored tests are the ones the crate marks `ignore` under Miri (`MIRI.md`). 902 s under the lock: 10 s for the list step, 892 s for the shards |
+| The simulator sweep | `make sim`: `KARYOS_SIM_SEED= KARYOS_SIM_SEEDS=2000 cargo test -p karyos-sim --release --locked --test scenarios --test uring_model --test xdp_model` (seeds 1 to 2000) | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0: 18 passed, 0 failed, 0 ignored over 3 binaries; 29 s |
+| The Linux tests | `scripts/linux-test.sh --clean --workspace --all-features --locked --no-fail-fast` | flumix, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 277 test suites, 7751 passed, 0 failed, 62 ignored; 2541 s |
+| Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, clippy 0.1.99 (`b940084d7e`) | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0, no warnings; 48 s |
+| The netem tests | `scripts/netem-test.sh` (Docker with `NET_ADMIN`; profile `limit 100000 loss 2% reorder 10% 50% delay 1ms duplicate 1%`) | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 13 passed, 0 failed, 0 ignored; 93 s |
+| The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0 each: libkaryos 0.1.9, soname `@rpath/libkaryos.0.1.dylib`, protocol 7, 79 functions, pkg-config checked (`karyos`, `karyos-static`); links statically through `karyos-static.pc` (plain and `--static`); two loaded copies each refuse the other's handles with `KARYOS_E_CLOSED`; 33 s, 2 s and 2 s. The static link prints `ld: warning: ignoring duplicate libraries: '-lSystem', '-lc'` |
+| The binding conformance suite | `scripts/linux-test.sh --clean -p karyos-ffi --all-features --locked --test conformance` | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 16 passed, 0 failed, 0 ignored; 107 s, taken at a load average of 3.47 |
+| The wire compatibility matrix | `KARYOS_COMPAT_TARGET=karyos-compat-target-fin-a6-rel scripts/compat-test.sh <worktree of v0.1.0-alpha.5> main` | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` against `v0.1.0-alpha.5` (`b2389c22`) | Exit 0, 0 failures, every pair expected to `interoperate` as two builds of the `main` column. Admission: each release's client attaches to the other's driver, in both directions; the negative check with no driver is not an attach (`stat(dir)`, errno 2). Frame: 200 of 200 in order in both directions, and in both same-build controls. C ABI: a 0.1.9 header's client runs on the 0.1.9 library in both directions. 286 s |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0: 2 passed, 0 failed (`cnc::journal_tests`); 7 s |
+| Advisories, bans, licences and sources | `cargo deny check` and `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check`, cargo-deny 0.20.2, advisory database `7720381` of 2026-12-05 | studiom4, macOS 27.2.1 arm64 | tree `ab535d7d` | Exit 0 each: `advisories ok, bans ok, licenses ok, sources ok` for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock`; no error, and only `warning[duplicate]` diagnostics (3 and 18); 1 s each |
+| Joint package dry run | `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`, cargo 1.99.0 | swarmer03, Linux 7.0.0-44-generic x86_64, clean clone | tree `ab535d7d` | Exit 0: 11 crates packaged and verified against one another's packaged sources, each upload aborted by the dry run; 50 s |
+| Packaged requirements of the codec pair | `tar -xzOf target/package/tmp-crate/<crate>-0.1.0-alpha.6.crate <crate>-0.1.0-alpha.6/Cargo.toml` for each of the 11 | swarmer03 | tree `ab535d7d` | `karyos-archive` requires `karyos-codec` and `karyos-codec-derive` as `=0.1.0-alpha.6`; `karyos-cluster` requires `karyos-codec` as `=0.1.0-alpha.6`; no other packaged manifest names either (ADR-0108) |
+| Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners`, anonymous, read only | crates.io, 2026-12-06 13:51Z | n/a | The eleven crates are each owned only by `joaquinbejar` and each at 0.1.0-alpha.5, with no version yanked and no 0.1.0-alpha.6 |
+| The release key's public export | `gpg --show-keys` on the export of 2026-12-06 in a throwaway keyring, GnuPG 2.5.24; nothing imported, no secret key touched | studiom4 | n/a | sha256 `735952037492d973e0d8779adaf40cfff153c76b64ce5d846c7ea20485ef7e18`: the release key `706B03A2175635DF09E065C15782A6A9361489B6` (RSA 4096) with the signing subkey `6D5A2D0BD10CC1937935A016980D76322FF3691A` (ed25519, created 2026-12-06, expires 2028-12-05); two user ids, one revoked; no secret key packet. The reviewer of karyos#1400 read the same file in a keyring of its own with the same result, and found no signing subkey in the `karyos-release-key.asc` attached to the 0.1.0-alpha.5 release |
+| The `io_uring` kernel tests (additional) | `env KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json scripts/linux-test.sh --clean -p karyos-io --features uring --locked uring`, the command of the hosted job "io_uring (narrow seccomp profile)" with `--clean` | swarmer03, Docker `rust:1.99` under `ci/seccomp/io-uring.json`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 47 passed, 0 failed, 0 ignored, the 10 `kernel` tests of `uring::rx` and `uring::tx` among them, `a_send_on_a_full_buffer_parks_and_is_cancelled` included (that host's `net.core.wmem_default` is 212,992; karyos#1395); 24 s |
+| The release artifact check (additional) | `make libkaryos-release-check`: `scripts/release-libkaryos.sh` into `target/release-artifacts`, then `scripts/conformance-package.sh` on the library archive; it signs and publishes nothing. On Linux with `LC_ALL=C` in the command's environment (karyos#1382) | studiom4, macOS 27.2.1 arm64; swarmer03, Docker `rust:1.99` (GNU coreutils 9.7), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0 on each: the library archive, the daemon archive and `SHA256SUMS` for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu`; the conformance suite against the packaged library, ABI 0.1.9: 12 passed, 0 failed on macOS and 16 passed, 0 failed on Linux; 26 s and 225 s. That image's `comm` is GNU's, where the failure of karyos#1382 (uutils coreutils with a UTF-8 locale) does not arise, so this row does not show that `LC_ALL=C` avoids it. These archives are not the release's, which are built at the tag |
+
+### The earlier gated tree
+
+The gates first started at 14:16Z on tree `ccec5a59`
+(`ccec5a591fe24a24953b08045bf8b238d68ff19b`, the tree of `6048d229`): main
+`df12dc42` with this release's changes. At 14:30Z karyos#1387 merged into
+main, as `b23f4269`. The tag goes on main, so that tree was no longer the
+release's: the branch merged main, and every gate was run from the start
+on the tree above. No running gate was stopped. What had started on
+`ccec5a59` ran to its end and passed: on studiom4 `cargo deny check` for
+both lockfiles, the local gate (exit 0, 2883 s), the Loom models, the
+simulator sweep, the C library package and the error code check; on
+flumix the Linux tests (exit 0: 277 test suites, 7748 passed, 0 failed,
+62 ignored; 2662 s). Miri and the gates of swarmer03 had not started
+there and were withdrawn. Those runs are history, not evidence: the table
+above replaces them.
