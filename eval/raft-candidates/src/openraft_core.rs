@@ -33,6 +33,14 @@
 //!   its [`Message::Response`]; a lost one is OpenRaft's own RPC timeout.
 //!   The pre-vote RPC is a real one: the peer runs OpenRaft's pre-vote
 //!   handler, never the trait's default, which synthesises a grant.
+//! - A proposal is accepted only when OpenRaft appended its entry in the
+//!   call. `client_write_ff` queues the write and returns `Ok` whatever
+//!   becomes of it; the outcome goes to the write's responder, so the
+//!   adapter gives it one and refuses the proposal OpenRaft refused
+//!   (`OpenRaftCore::propose_command`, karyos#1363). A leader refuses a
+//!   write while its quorum lease is not valid, from its election to its
+//!   first acknowledgement by a quorum, with its metrics already reading
+//!   `Leader`.
 //!
 //! **Indices.** OpenRaft's log starts at 0 (its initialisation writes the
 //! membership there); C4's at 1: harness index = OpenRaft index + 1.
@@ -70,11 +78,12 @@ use karyos_sim::harness::core::{
 };
 use karyos_sim::harness::reference::{decode_configuration, encode_configuration};
 use karyos_sim::net::NodeId;
-use openraft::error::{NetworkError, RPCError, StreamingError, Unreachable};
+use openraft::error::{ClientWriteError, NetworkError, RPCError, StreamingError, Unreachable};
+use openraft::impls::ProgressResponder;
 use openraft::network::RPCOption;
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendEntriesResponse, ClientWriteResult, SnapshotResponse,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
@@ -790,6 +799,19 @@ impl RaftNetworkV2<C> for Client {
 
 type Handle = Raft<C, StateMachine>;
 
+/// OpenRaft's refusal of a write as the harness's: the leader it names,
+/// when it names one. A leader whose lease is not valid names none.
+fn refused_by(refusal: &ClientWriteError<C>) -> NotLeader {
+    let leader = match refusal {
+        ClientWriteError::ForwardToLeader(forward)
+        | ClientWriteError::LogEntryDiscarded(forward) => forward.leader_id,
+        _ => None,
+    };
+    NotLeader {
+        leader: leader.and_then(|leader| NodeId::try_from(leader).ok()),
+    }
+}
+
 /// `openraft` 0.10.0-alpha.37 behind [`ConsensusCore`], pre-vote on when
 /// `PRE_VOTE` (see the module).
 pub struct OpenRaftCore<const PRE_VOTE: bool, const BATCH: u64 = 0> {
@@ -802,6 +824,9 @@ pub struct OpenRaftCore<const PRE_VOTE: bool, const BATCH: u64 = 0> {
     out: bool,
     /// Calls that ended with tasks still woken: the work budget was hit.
     overruns: u64,
+    /// Proposals refused because the call ended with neither OpenRaft's
+    /// refusal nor the write's entry ([`Self::undecided`]).
+    undecided: u64,
     /// The declared limits (W2), when started with them.
     limits: Option<Limits>,
     /// The kept buffers of the metered read back
@@ -930,6 +955,15 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         self.overruns
     }
 
+    /// Proposals refused because their call ended with neither OpenRaft's
+    /// refusal nor the write's entry in the log: OpenRaft's core did not
+    /// get to the write within the call's work budget. None is expected;
+    /// the count says when the budget decided a proposal.
+    #[must_use]
+    pub fn undecided(&self) -> u64 {
+        self.undecided
+    }
+
     /// Whether OpenRaft started.
     #[must_use]
     pub fn running(&self) -> bool {
@@ -972,6 +1006,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             last_tick: None,
             out: false,
             overruns: 0,
+            undecided: 0,
             limits: limits.copied(),
             reads: crate::raft_rs::ReadBack::default(),
         };
@@ -1010,6 +1045,38 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         core
     }
 
+    /// Proposes `command`, accepted only when OpenRaft appended its entry
+    /// in this call (karyos#1363).
+    ///
+    /// `client_write_ff` queues the write for OpenRaft's core and returns
+    /// `Ok` whatever becomes of it: the outcome goes to the write's
+    /// responder, an error as soon as the core does not take the write,
+    /// the result once its entry is applied. With no responder a write the
+    /// core refused was reported accepted and was in no log entry, and its
+    /// client waited out its retry delay under a leader that kept leading.
+    /// So the write gets a responder, and the call ends one of three ways:
+    ///
+    /// - OpenRaft answered the write with an error: refused, naming the
+    ///   leader the error names. A leader refuses a write while its quorum
+    ///   lease is not valid, `ForwardToLeader` with reason `LeaseExpired`
+    ///   and no leader: from its election to the first acknowledgement by
+    ///   a quorum, and whenever no quorum acknowledged it within the
+    ///   lease. Its metrics read `Leader` all the while, which is all
+    ///   [`ConsensusCore::leads`] sees.
+    /// - The write's entry is in the log view (or already applied):
+    ///   accepted. From here OpenRaft loses it only by truncating it under
+    ///   another leader, as any core does.
+    /// - Neither: OpenRaft's core did not get to the write within the
+    ///   call's work budget. Refused and counted ([`Self::undecided`]):
+    ///   nothing could tell the harness later, and should the entry be
+    ///   appended after all, the client's next send is deduplicated as any
+    ///   retry is.
+    ///
+    /// While OpenRaft's core saves a vote it waits for the harness's
+    /// `advance` and handles no message; its metrics can still read
+    /// `Leader` with the vote that deposes it on its way to the disk. A
+    /// write queued then would be answered after the call, so it is
+    /// refused before it is queued.
     fn propose_command(&mut self, command: Vec<u8>) -> Result<(), Refused> {
         let leader = self
             .metrics(|metrics| metrics.current_leader)
@@ -1021,6 +1088,16 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         let Some(raft) = self.raft.clone() else {
             return Err(NotLeader { leader: None }.into());
         };
+        let (saving_vote, last) = {
+            let io = lock(&self.io);
+            (
+                !io.vote_waiters.is_empty() || !io.voting.is_empty(),
+                io.log.last_key_value().map(|(index, _)| *index),
+            )
+        };
+        if saving_vote {
+            return Err(NotLeader { leader: None }.into());
+        }
         if let Some(limits) = self.limits {
             let (last, committed) = self
                 .metrics(|metrics| {
@@ -1034,12 +1111,31 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
                 .unwrap_or((0, 0));
             crate::raft_rs::refuse_past(&limits, &command, last, committed)?;
         }
+        let (responder, mut outcome) =
+            ProgressResponder::<C, ClientWriteResult<C>>::complete_only();
         self.executor.enter(|| {
             drop(self.executor.spawn(async move {
-                let _ = raft.client_write_ff(Command(command), None).await;
+                // A fatal error stops OpenRaft and drops the responder:
+                // the write is then in no entry, and refused below.
+                let _ = raft
+                    .client_write_ff(Command(command), Some(responder))
+                    .await;
             }));
         });
         self.pump();
+        match outcome.try_recv() {
+            Ok(Some(Err(refusal))) => return Err(refused_by(&refusal).into()),
+            // Applied within the call.
+            Ok(Some(Ok(_))) => return Ok(()),
+            // Not answered yet, or the responder dropped unanswered: the
+            // log view says whether the entry was appended.
+            Ok(None) | Err(_) => {}
+        }
+        let appended = lock(&self.io).log.last_key_value().map(|(index, _)| *index) > last;
+        if !appended {
+            self.undecided = self.undecided.saturating_add(1);
+            return Err(NotLeader { leader: None }.into());
+        }
         Ok(())
     }
 
@@ -1630,6 +1726,36 @@ mod tests {
         // byte-identical request under the same number; the answer made
         // for the earlier incarnation is dropped all the same.
         assert!(!answers(&waiting, now, 2, before, &vote_request_of(2)));
+    }
+
+    /// OpenRaft's refusal of a write names the leader to send it to, or
+    /// none (karyos#1363): a leader whose quorum lease is not valid
+    /// forwards to no one, and so does a leader id the harness cannot
+    /// hold.
+    #[test]
+    fn a_refused_write_names_the_leader_openraft_names() {
+        use openraft::error::{ForwardReason, ForwardToLeader};
+
+        let lease = ForwardToLeader::<C>::empty().with_reason(ForwardReason::LeaseExpired);
+        assert_eq!(lease.leader_id, None);
+        assert_eq!(
+            refused_by(&ClientWriteError::ForwardToLeader(lease)),
+            NotLeader { leader: None }
+        );
+        let elsewhere = ForwardToLeader::<C>::new(2, EmptyNode {});
+        assert_eq!(
+            refused_by(&ClientWriteError::ForwardToLeader(elsewhere.clone())),
+            NotLeader { leader: Some(2) }
+        );
+        assert_eq!(
+            refused_by(&ClientWriteError::LogEntryDiscarded(elsewhere)),
+            NotLeader { leader: Some(2) }
+        );
+        let beyond = ForwardToLeader::<C>::new(u64::MAX, EmptyNode {});
+        assert_eq!(
+            refused_by(&ClientWriteError::ForwardToLeader(beyond)),
+            NotLeader { leader: None }
+        );
     }
 
     #[test]
