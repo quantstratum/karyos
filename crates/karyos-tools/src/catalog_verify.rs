@@ -572,6 +572,17 @@ pub struct RecordsPast {
 ///
 /// As [`run_checks`], for the entries' directory, and a malformed entry.
 pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError> {
+    time_report_past(args, &BTreeSet::new())
+}
+
+/// [`time_report`], past the recordings in `unopened`, whose store does
+/// not open: their bytes are not read, as bytes the store no longer
+/// serves are not, and the integrity report's caller names each
+/// (karyos#1384).
+fn time_report_past(
+    args: &VerifyArgs,
+    unopened: &BTreeSet<u64>,
+) -> Result<Option<TimeReport>, VerifyError> {
     // A requirement is declared by the flag, or carried by a recording
     // (read below); without the flag the entries' anchors still decide.
     if args.time_requirement.is_none() && args.time_anchors.is_empty() {
@@ -609,7 +620,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
             .collect()
     };
     let mut gaps = coverage(&args.dir, &dir, &entries)?;
-    let (mut losses, carried, mut past) = trace_reading(&args.dir, &entries)?;
+    let (mut losses, carried, mut past) = trace_reading(&args.dir, &entries, unopened)?;
     // A recording that carries a requirement and has no entry: its sealed
     // ranges are uncovered, `no_evidence`, never silent.
     for (recording, start, end) in sealed_ranges(&args.dir, &dir)? {
@@ -727,14 +738,17 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
 /// from a second walk, against the clock the recording's first message
 /// declares, of the bytes `entries` cover for that recording and of no
 /// others: a sealed range without an entry (a production that stopped
-/// part way) is reported uncovered, and its records are not counted.
+/// part way) is reported uncovered, and its records are not counted. The
+/// stores of `unopened` are not opened: their bytes are read as gone.
 ///
 /// # Errors
 ///
-/// The journal's read error, and a store that cannot be opened.
+/// The journal's read error, and a store, not in `unopened`, that cannot
+/// be opened.
 fn trace_reading(
     archive: &std::path::Path,
     entries: &[time_evidence::Entry],
+    unopened: &BTreeSet<u64>,
 ) -> Result<(Vec<RangeLoss>, Carried, Vec<RecordsPast>), VerifyError> {
     use karyos_archive::integrity::time_producer::EventClock;
     use karyos_archive::integrity::trace_evidence::{TraceSession, fold};
@@ -758,7 +772,7 @@ fn trace_reading(
     let mut stores = Stores {
         dir: archive.to_path_buf(),
         open: BTreeMap::new(),
-        unopened: BTreeSet::new(),
+        unopened: unopened.clone(),
         error: None,
     };
     // No clock: only the losses are read.
@@ -2025,7 +2039,17 @@ pub fn run_verify(
         Err(error) => return report_error(stderr, &VerifyError::Usage(error)),
     };
     match checked(&parsed, Chain::Integrity).and_then(|checked| {
-        let time = time_report(&parsed)?;
+        // The time report goes on past the stores the integrity check
+        // could not open, as that check does (karyos#1384).
+        let unopened: BTreeSet<u64> = checked
+            .unopened
+            .iter()
+            .filter_map(|error| match error {
+                VerifyError::Store { recording, .. } => Some(*recording),
+                _ => None,
+            })
+            .collect();
+        let time = time_report_past(&parsed, &unopened)?;
         let copies = copies_report(&parsed, checked.accepted(), &checked.local)?;
         Ok((checked.verification, time, copies, checked.unopened))
     }) {
