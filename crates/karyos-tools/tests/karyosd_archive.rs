@@ -1354,6 +1354,12 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
     assert!(daemon.stop().success(), "{}", log(&log_path));
     let text = log(&log_path);
     assert!(text.contains("trace mirror published"), "{text}");
+    // Every record is in session: neither line of the records past the
+    // declared granularity (karyos#1377).
+    assert!(
+        !text.contains(PAST_FIRST) && !text.contains(PAST_TOTALS),
+        "{text}"
+    );
 
     // The clean shutdown waited for the last heads' signatures: the
     // operator's anchors cover them, with no second run.
@@ -1430,6 +1436,7 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
         "{shown}"
     );
     assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("past the declared granularity"), "{shown}");
     for entry in &bounded {
         let [.., domain, epoch] = entry.clock;
         let line = format!(
@@ -1545,7 +1552,66 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     reference_now(&journal, &tracking, 10_000);
     std::thread::sleep(Duration::from_millis(1_500));
     drop(traced);
+    // karyos#1377: the trace recording is stopped over the control
+    // streams while karyosd runs. A record is reported when its entry is
+    // produced, so once its range is sealed; karyosd's trace recording is
+    // durable per segment of 128 MiB, about 466,000 records of 288 bytes,
+    // and a shorter one has its only seal at its stop (karyos#1390): this
+    // stop is one. Both lines are waited for before the daemon's own
+    // stop, so they come from the reading in the daemon's cycle; the
+    // reading at its shutdown, which writes the same lines for a
+    // recording the daemon's stop ends, cannot stand in for it here.
+    let mut control = connect(&dir);
+    let listing = list(&mut control);
+    let trace_recording = listing
+        .recordings
+        .iter()
+        .find(|recorded| recorded.stream_id == 50)
+        .map(|recorded| recorded.recording_id)
+        .unwrap_or_else(|| panic!("{listing:?}"));
+    stop_recording(&mut control, trace_recording);
+    until(
+        &mut daemon,
+        &log_path,
+        "the totals of the stopped trace recording",
+        || log(&log_path).contains(PAST_TOTALS),
+    );
+    let running = log(&log_path);
+    assert!(
+        running.find(PAST_FIRST) < running.find(PAST_TOTALS),
+        "{running}"
+    );
+    drop(control);
     assert!(daemon.stop().success(), "{}", log(&log_path));
+
+    // karyosd says so twice and no more, whatever the 20 records: the
+    // first of them with what it states, then the recording's totals;
+    // the daemon's own stop writes neither again.
+    let text = log(&log_path);
+    let lines =
+        |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
+    let (first, totals) = (lines(PAST_FIRST), lines(PAST_TOTALS));
+    assert_eq!((first.len(), totals.len()), (1, 1), "{text}");
+    assert!(text.find(PAST_FIRST) < text.find(PAST_TOTALS), "{text}");
+    let past = granularity + 1;
+    for field in [
+        "WARN".to_owned(),
+        "clock_domain=5".to_owned(),
+        format!("granularity_ns={granularity} "),
+        format!("uncertainty_ns={past}"),
+    ] {
+        assert!(first[0].contains(&field), "{field:?} not in {text}");
+    }
+    for field in [
+        "WARN".to_owned(),
+        "clock_domain=5".to_owned(),
+        format!("granularity_ns={granularity} "),
+        "records=20 ".to_owned(),
+        format!("largest_uncertainty_ns={past} "),
+        "stopped=true".to_owned(),
+    ] {
+        assert!(totals[0].contains(&field), "{field:?} not in {text}");
+    }
 
     let entries = read_sealed(StdDisk, &archive).unwrap();
     let (bounded, unbounded): (Vec<&Entry>, Vec<&Entry>) = entries
@@ -1592,6 +1658,21 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     }
     assert!(shown.contains("time verdict: no_evidence"), "{shown}");
     assert!(!shown.contains("time verdict: met"), "{shown}");
+    // And verify names the reason, from the recording's own bytes
+    // (karyos#1377).
+    let recording = unbounded[0].recording;
+    assert!(
+        shown.contains(&format!(
+            "time recording {recording} clock domain 5: 20 records state an uncertainty past \
+             the declared granularity of {granularity} ns, the largest {past} ns: out of \
+             session, no_evidence"
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("time verdict: no_evidence (20 records past the declared granularity)"),
+        "{shown}"
+    );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2095,6 +2176,61 @@ fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Asks for the stop of `recording` over the control streams, as
+/// [`replay`] asks for a replay, and waits for the answer `Ok`.
+fn stop_recording(client: &mut Client<karyos_client::ipc::RemoteClient>, recording: u64) {
+    const CORRELATION: u64 = (0xC3 << 32) | 1;
+    let mut requests = Requests(
+        client
+            .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
+            .unwrap(),
+    );
+    let mut responses = Responses(
+        client
+            .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
+            .unwrap(),
+    );
+    let mut out = vec![0u8; MAX_REQUEST];
+    let length = ControlMessage::StopRecording(karyos_archive::control::StopRecording {
+        correlation_id: CORRELATION,
+        recording_id: recording,
+    })
+    .encode(&mut out)
+    .unwrap();
+    let start = Instant::now();
+    while !requests.send(&out[..length]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "request not sent"
+        );
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut answer = vec![0u8; MAX_ANSWER];
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "no stop answer");
+        let _ = client.poll();
+        if let Some(read) = responses.next(&mut answer)
+            && let Ok(ControlMessage::ControlResponse(response)) =
+                ControlMessage::decode(&answer[..read])
+            && response.correlation_id == CORRELATION
+        {
+            assert_eq!(response.code, ResponseCode::Ok, "{}", response.message);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What `karyosd` logs, once per recording, when the first of its trace
+/// records states an uncertainty past the declared granularity
+/// (karyos#1377).
+const PAST_FIRST: &str = "trace record past the declared granularity";
+
+/// And with the recording's totals of such records, once, at its stop:
+/// the daemon's own, or one asked for over the control streams.
+const PAST_TOTALS: &str = "trace records past the declared granularity, totals";
 
 /// What `karyosd` logs, once, when its Archive's start chained catalog
 /// records that its integrity journal did not hold (karyos#1365).
@@ -3179,4 +3315,331 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
     }
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A loopback UDP port no socket holds now, below every ephemeral range,
+/// as `karyosd.rs`'s `test_port` picks one (karyos#520).
+fn udp_port() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 12_000;
+    let start = std::process::id().wrapping_mul(2_654_435_761) % COUNT;
+    loop {
+        let taken = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(taken < COUNT, "no free test port left in the range");
+        let port = u16::try_from(FIRST + (start + taken) % COUNT).unwrap();
+        if std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return port;
+        }
+    }
+}
+
+/// The traced messages a [`network_traced`] run carries.
+const NETWORK_MESSAGES: u32 = 16;
+
+/// What a [`network_traced`] run left.
+struct NetworkTraced {
+    /// The daemon's log.
+    text: String,
+    /// The trace recording's time evidence entries.
+    entries: Vec<karyos_archive::integrity::time_evidence::Entry>,
+    /// What `karyos-catalog verify` printed for the archive.
+    shown: String,
+}
+
+/// The number field `name` of a log line.
+fn field(line: &str, name: &str) -> u64 {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(name)?.strip_prefix('='))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in {line:?}"))
+}
+
+/// Runs `karyosd --network on --trace-network` recording its trace
+/// journal with time evidence against a trace clock of `granularity` ns,
+/// and carries [`NETWORK_MESSAGES`] traced messages over a `karyos:udp`
+/// publication to a subscription of the same driver, within one
+/// calibration and one UTC reference; the later calibration and reference
+/// reach past them. No client stamps a record: each message carries a
+/// trace extension and no client has a trace agent, so every record of the
+/// recording is the daemon's own (`SenderPickup`, `ReceiverCommit`),
+/// stamped in the daemon's process with the step its host clock measured
+/// there (karyos#1377). `None` where the time identity is unreadable.
+fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::anchor::LedgerAnchorStore;
+    use karyos_archive::integrity::time_evidence::read_sealed;
+    use karyos_client::{Client, Context, MessageLimit, StreamId};
+    use karyos_protocol::frame::TraceExtension;
+    use karyos_sys::log_buffer::AppendOptions;
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return None;
+    }
+    let dir = dir(name);
+    let root = dir.with_extension("root");
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = root.join("archive");
+    let journal = root.join("calibrations");
+    let time_anchors = root.join("time-anchors");
+    for path in [&archive, &time_anchors] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    // The entries' anchor store must be there for verify to read it.
+    drop(LedgerAnchorStore::open(StdDisk, &time_anchors, OPERATOR).unwrap());
+    let tracking = root.join("tracking");
+    std::fs::write(
+        &tracking,
+        "A29FC87B,ntp.example,2,1700000000.0,0.000001,0,0,0,0.001,0.002,0.0001,0.0002,64,Normal\n",
+    )
+    .unwrap();
+    let trace_clock = format!("5:boot:{granularity}");
+    let log_path = root.join("daemon.log");
+    let mut daemon = Daemon::start(
+        &dir,
+        &archive,
+        &[
+            "--network",
+            "on",
+            "--trace-network",
+            "--archive-time-evidence",
+            "--archive-calibration-journal",
+            journal.to_str().unwrap(),
+            "--archive-trace-record",
+            "50:1",
+            "--archive-trace-clock",
+            &trace_clock,
+            "--archive-calibration-wait",
+            "10s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+        &log_path,
+    );
+    // The publisher, once the daemon's socket answers.
+    let start = Instant::now();
+    let mut publisher = loop {
+        match karyos_client::ipc::attach(&dir, Duration::from_secs(5), 16) {
+            Ok(client) => break client,
+            Err(error) => {
+                assert!(start.elapsed() < Duration::from_secs(10), "attach: {error}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+    let context = Context::builder()
+        .dir(&dir)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut subscriber = Client::connect(context).unwrap();
+    let port = udp_port();
+    let mut reading = subscriber
+        .add_subscription(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}"),
+            StreamId::new(7),
+        )
+        .unwrap();
+    let _ = publisher
+        .add_network_publication(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1"),
+            7,
+            false,
+        )
+        .unwrap();
+    let mut grant = None;
+    while grant.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "no grant");
+        let _ = subscriber.poll();
+        let _ = publisher.poll(usize::MAX, |completion| {
+            if let Outcome::Fetchable(fetchable) = completion.outcome {
+                grant = Some(fetchable);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut publication = publisher.take_publication(&grant.unwrap()).unwrap();
+    // The image joins where it attaches, and the network journals are
+    // open by then: on each side when its end of the stream came up.
+    while reading.image_count() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no image");
+        let _ = subscriber.poll();
+        let _ = publisher.poll(usize::MAX, |_| {});
+        let _ = reading.poll(|_, _| {}, MessageLimit::new(0));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // One calibration and one UTC reference valid over every record.
+    reference_now(&journal, &tracking, 60_000);
+    let c1 = calibrate_monotonic(&journal, 5_000);
+    let (mut sent, mut seen) = (0u32, 0u32);
+    while seen < NETWORK_MESSAGES {
+        assert!(
+            karyos_sys::host_clock::host_monotonic_ns() < c1,
+            "C1 ended: sent {sent}, seen {seen}\n{}",
+            log(&log_path)
+        );
+        if sent < NETWORK_MESSAGES {
+            let mut extension = [0u8; 64];
+            TraceExtension {
+                extension_flags: 0,
+                trace_id: [u64::from(sent) + 1, 6],
+                span_id: 2,
+                parent_span_id: 0,
+                message_id: u64::from(sent) + 1,
+            }
+            .encode(&mut extension)
+            .unwrap();
+            let options = AppendOptions {
+                extension: Some(extension),
+                ..AppendOptions::default()
+            };
+            if let Ok(karyos_client::OfferOutcome::Accepted { .. }) =
+                publication.offer_with(&sent.to_le_bytes(), options)
+            {
+                sent += 1;
+            }
+        }
+        let _ = subscriber.poll();
+        let _ = publisher.poll(usize::MAX, |_| {});
+        let _ = reading
+            .poll(|_, _| seen += 1, MessageLimit::new(16))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The later records, past every observation.
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(&journal, 5_000);
+    reference_now(&journal, &tracking, 10_000);
+    std::thread::sleep(Duration::from_millis(1_500));
+    drop((reading, publication, subscriber, publisher));
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let text = log(&log_path);
+    let entries = read_sealed(StdDisk, &archive).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .arg("--time-requirement")
+        .arg(format!("1000000000:{granularity}"))
+        .arg("--time-anchors")
+        .arg(format!("{}={}", hex(&OPERATOR), time_anchors.display()))
+        .output()
+        .unwrap();
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+    Some(NetworkTraced {
+        text,
+        entries,
+        shown,
+    })
+}
+
+/// ADR-0117 with `--trace-network`, end to end (karyos#1377): the records
+/// `karyosd` itself stamps for its network journals get time evidence
+/// when the declared granularity covers the step the daemon's own process
+/// measures. Declared at 1 ms, above that step on any clock source (`tsc`
+/// tens of ns, `hpet` 2 us at most), every entry of the recording names
+/// the declared clock and is bounded, the daemon logs neither line of the
+/// records past the granularity, and verify names none.
+#[test]
+fn karyosd_gives_its_own_network_trace_records_time_evidence() {
+    use karyos_archive::integrity::time_evidence::NO_BOUND;
+
+    let granularity = 1_000_000;
+    let Some(run) = network_traced("network-traced", granularity) else {
+        return;
+    };
+    let (text, entries, shown) = (&run.text, &run.entries, &run.shown);
+    // Both ends recorded each message, a pickup and a commit: the mirror
+    // published those records, beside the stream's own messages.
+    let published = text
+        .lines()
+        .find(|line| line.contains("trace mirror published"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        field(published, "published") >= 2 * u64::from(NETWORK_MESSAGES),
+        "{text}"
+    );
+    assert_eq!(field(published, "losses"), 0, "{text}");
+    assert!(!entries.is_empty(), "{text}");
+    for entry in entries {
+        assert_eq!(entry.clock[..4], [0, 0, 0, 5], "{entries:#?}");
+        assert_eq!(entry.granularity, granularity, "{entries:#?}");
+        assert_ne!(entry.bound_max_ns, NO_BOUND, "{entries:#?}");
+    }
+    assert!(
+        !text.contains(PAST_FIRST) && !text.contains(PAST_TOTALS),
+        "{text}"
+    );
+    assert!(!shown.contains("past the declared granularity"), "{shown}");
+    assert!(!shown.contains("clock 0:0"), "{shown}");
+}
+
+/// karyos#1377 for the daemon's own records: with `--trace-network`,
+/// `karyosd` stamps its network journals in its own process, so a declared
+/// granularity below the step that process measures leaves them out of
+/// session with no client involved. Declared at 1 ns (a measured step of
+/// 1 ns would take two reads of the clock 1 ns apart), every entry of the
+/// recording names no clock; the daemon logs the first such record with
+/// the uncertainty it states and then the recording's totals, both at
+/// the stop of a recording this short (its only segment is sealed then), and
+/// verify names the same count and largest uncertainty from the
+/// recording's own bytes.
+#[test]
+fn karyosd_reports_its_own_network_trace_records_past_the_granularity() {
+    use karyos_archive::integrity::time_evidence::NO_BOUND;
+
+    let Some(run) = network_traced("network-past", 1) else {
+        return;
+    };
+    let (text, entries, shown) = (&run.text, &run.entries, &run.shown);
+    let lines =
+        |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
+    let (first, totals) = (lines(PAST_FIRST), lines(PAST_TOTALS));
+    assert_eq!((first.len(), totals.len()), (1, 1), "{text}");
+    assert!(text.find(PAST_FIRST) < text.find(PAST_TOTALS), "{text}");
+    assert!(
+        first[0].contains("WARN") && totals[0].contains("WARN"),
+        "{text}"
+    );
+    for line in [first[0], totals[0]] {
+        assert_eq!(field(line, "clock_domain"), 5, "{text}");
+        assert_eq!(field(line, "granularity_ns"), 1, "{text}");
+    }
+    let stated = field(first[0], "uncertainty_ns");
+    assert!(stated > 1, "{text}");
+    let (records, largest) = (
+        field(totals[0], "records"),
+        field(totals[0], "largest_uncertainty_ns"),
+    );
+    // Every record of the recording: a pickup and a commit per message.
+    assert_eq!(records, 2 * u64::from(NETWORK_MESSAGES), "{text}");
+    assert!(largest >= stated, "{text}");
+    assert!(totals[0].contains("stopped=true"), "{text}");
+
+    assert!(!entries.is_empty(), "{text}");
+    for entry in entries {
+        assert_eq!(entry.clock, [0; 5], "{entries:#?}");
+        assert_eq!(entry.bound_max_ns, NO_BOUND, "{entries:#?}");
+    }
+    let recording = entries[0].recording;
+    assert!(
+        shown.contains(&format!(
+            "time recording {recording} clock domain 5: {records} records state an uncertainty \
+             past the declared granularity of 1 ns, the largest {largest} ns: out of session, \
+             no_evidence"
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "time verdict: no_evidence ({records} records past the declared granularity)"
+        )),
+        "{shown}"
+    );
 }

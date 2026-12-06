@@ -1156,6 +1156,9 @@ struct Counts {
     /// The recordings the journal contradicts, each once, in ascending
     /// order, with or without such a record (karyos#1365).
     contradicted_at_start: std::sync::Mutex<Vec<u64>>,
+    /// The trace recordings with records past the declared granularity,
+    /// as each one's production last left it (karyos#1377).
+    trace_past: Arc<TracePastState>,
     /// Signing polls refused because the shared signer's lock is
     /// poisoned (karyos#1128).
     poisoned_signer: AtomicU64,
@@ -1183,6 +1186,67 @@ struct Counts {
     sealed_at_recovery: std::sync::Mutex<SealedAtRecovery>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
+}
+
+/// The records of one trace recording that only their own uncertainty put
+/// out of session (ADR-0117, point 2; karyos#1377): each states an
+/// uncertainty larger than the granularity declared for the recording's
+/// clock, so its time evidence entry names no clock, `no_evidence`, where
+/// every other rule had it in session. The entry does not say why; this
+/// does. Counted over the ranges whose entries are produced: a range
+/// still waiting for the calibration journal is not in it yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TracePastGranularity {
+    /// The recording.
+    pub recording: u64,
+    /// The declared clock's domain.
+    pub domain: u64,
+    /// The declared granularity, in the clock's unit (ns).
+    pub granularity: u64,
+    /// How many records; sticky at `u64::MAX`.
+    pub records: u64,
+    /// The uncertainty the first of them states, in the clock's unit.
+    pub first: u64,
+    /// The largest uncertainty among them.
+    pub largest: u64,
+    /// Whether the recording has stopped: the counts are final.
+    pub stopped: bool,
+}
+
+/// Where the agent publishes each [`TracePastGranularity`].
+#[derive(Debug, Default)]
+struct TracePastState {
+    /// How many times `held` changed.
+    changes: AtomicU64,
+    /// One per recording, in the order each first had such a record.
+    held: std::sync::Mutex<Vec<TracePastGranularity>>,
+}
+
+/// A reader of the agent's [`TracePastGranularity`] reports
+/// ([`ArchiveHandle::trace_past_reports`]). It outlives the handle, so
+/// what the agent's own shutdown stopped can still be read after it.
+#[derive(Debug, Clone)]
+pub struct TracePastReports(Arc<TracePastState>);
+
+impl TracePastReports {
+    /// How many times the reports changed so far: a reader that polls
+    /// reads them again only when this moved. One atomic load.
+    #[must_use]
+    pub fn changes(&self) -> u64 {
+        self.0.changes.load(Ordering::Acquire)
+    }
+
+    /// The reports, one per recording that has such a record, in the
+    /// order each first had one; empty while there is none.
+    #[must_use]
+    pub fn read(&self) -> Vec<TracePastGranularity> {
+        self.0
+            .held
+            .lock()
+            .map(|held| held.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// The coverage lag of the running Archive's head signing, as its last
@@ -2030,6 +2094,26 @@ impl ArchiveHandle {
         self.counts.dropped_replay_ends.load(Ordering::Relaxed)
     }
 
+    /// The trace recordings of this run that hold records only their own
+    /// uncertainty put out of session, as each one's time evidence
+    /// production last left it (ADR-0117, point 2; karyos#1377): empty
+    /// while every record is within the declared granularity, and without
+    /// a declared trace recording. A recording whose production failed
+    /// keeps the count of the records whose entries were appended before
+    /// the failure, those of the failing batch included, and it is
+    /// marked final at the recording's stop as any other.
+    #[must_use]
+    pub fn trace_records_past_granularity(&self) -> Vec<TracePastGranularity> {
+        self.trace_past_reports().read()
+    }
+
+    /// A reader of [`Self::trace_records_past_granularity`] that tells a
+    /// change by one atomic load and outlives this handle.
+    #[must_use]
+    pub fn trace_past_reports(&self) -> TracePastReports {
+        TracePastReports(Arc::clone(&self.counts.trace_past))
+    }
+
     /// The head signing's coverage lag as its last poll left it; `None`
     /// without signing, or before its first poll (karyos#1031).
     #[must_use]
@@ -2149,7 +2233,7 @@ struct Active<D: Disk> {
     /// word before one of an image of the same key.
     origin: RecordedFrom,
     /// Its time evidence, when it is the declared trace recording
-    /// (ADR-0117); `None` once production failed.
+    /// (ADR-0117).
     trace: Option<TraceProduction>,
 }
 
@@ -2165,6 +2249,42 @@ struct TraceProduction {
     /// The batch waiting for the calibrations: its end, pinned when it
     /// began waiting, and when that was.
     pending: Option<(u64, u64)>,
+    /// Where its records past the declared granularity are published.
+    past: Arc<TracePastState>,
+    /// Whether production failed: no further entry is produced. What was
+    /// counted stays, to be marked final at the stop (karyos#1377).
+    failed: bool,
+}
+
+impl TraceProduction {
+    /// Publishes what the session has counted past the declared
+    /// granularity for `recording`, once there is any (karyos#1377);
+    /// `stopped` says the counts are final.
+    fn publish_past(&self, recording: u64, stopped: bool) {
+        let seen = self.session.past_granularity();
+        if seen.records == 0 {
+            return;
+        }
+        let [.., domain, _] = self.declared.clock.clock;
+        let report = TracePastGranularity {
+            recording,
+            domain,
+            granularity: self.declared.clock.granularity,
+            records: seen.records,
+            first: seen.first,
+            largest: seen.largest,
+            stopped,
+        };
+        let Ok(mut held) = self.past.held.lock() else {
+            return;
+        };
+        match held.iter_mut().find(|held| held.recording == recording) {
+            Some(held) if *held == report => return,
+            Some(held) => *held = report,
+            None => held.push(report),
+        }
+        let _ = self.past.changes.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 /// Clears a recording's word when the recording leaves the active set.
@@ -2577,6 +2697,7 @@ fn run<D>(
         replication_out: Vec::with_capacity(REPLICATION_QUEUE),
         calibrations: None,
         trace_declared: None,
+        trace_past: Arc::clone(&outbox.counts.trace_past),
     };
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
@@ -2715,6 +2836,9 @@ struct State<D: Disk> {
     calibrations: Option<Box<dyn crate::integrity::time_producer::CalibrationSource>>,
     /// The trace recording declared and not yet started (ADR-0117).
     trace_declared: Option<TraceRecording>,
+    /// Where a trace recording's records past the declared granularity
+    /// are published (karyos#1377).
+    trace_past: Arc<TracePastState>,
     disk: D,
     dir: PathBuf,
     config: AgentConfig,
@@ -4973,6 +5097,8 @@ where
                         session: crate::integrity::trace_evidence::TraceSession::new(),
                         next: position,
                         pending: None,
+                        past: Arc::clone(&self.trace_past),
+                        failed: false,
                     });
                 self.active.push(Active {
                     id,
@@ -5181,6 +5307,11 @@ fn stop<D: Disk + Clone>(
                 true,
             )
         {}
+    }
+    // Its records past the declared granularity: the counts are final,
+    // whatever its last ranges got (karyos#1377).
+    if let Some(trace) = &trace {
+        trace.publish_past(id, true);
     }
     let start = recorder.store().start();
     // A list that cannot be read is no file list: the copy then records
@@ -5680,6 +5811,9 @@ fn produce_trace<D: Disk + Clone>(
     let Some(trace) = slot.as_mut() else {
         return false;
     };
+    if trace.failed {
+        return false;
+    }
     let (Some(sealed), range) = (
         integrity.journal.sealed_end(id),
         integrity.journal.sealed_range(id),
@@ -5698,7 +5832,7 @@ fn produce_trace<D: Disk + Clone>(
         return false;
     }
     let Ok(bytes) = read_store(recorder.store_mut(), trace.next, limit) else {
-        *slot = None;
+        trace.failed = true;
         return false;
     };
     let clock = trace.declared.clock;
@@ -5736,16 +5870,39 @@ fn produce_trace<D: Disk + Clone>(
         snapshot
     };
     let mut appended = false;
+    // The end of the entries appended so far.
+    let mut produced = trace.next;
     for entry in produce_observed(id, &events, width, Some(&clock), &snapshot) {
         if admit_time_evidence(range, &entry).is_err() || evidence.store.append(&entry).is_err() {
-            *slot = None;
+            // The entries appended before the failure stay in the store:
+            // the session moves past the records they cover, so those
+            // past the granularity among them are counted and reported
+            // (karyos#1377 review). Nothing more is produced.
+            let prefix = usize::try_from(produced.saturating_sub(trace.next))
+                .ok()
+                .and_then(|length| bytes.get(..length));
+            if let Some(prefix) = prefix.filter(|_| appended) {
+                let mut partial = trace.session.clone();
+                let _ = crate::integrity::trace_evidence::fold(
+                    &mut partial,
+                    &clock,
+                    prefix,
+                    trace.next,
+                );
+                trace.session = partial;
+                trace.next = produced;
+                trace.publish_past(id, false);
+            }
+            trace.failed = true;
             return appended;
         }
         appended = true;
+        produced = entry.end;
     }
     trace.next = stop;
     trace.session = session;
     trace.pending = None;
+    trace.publish_past(id, false);
     appended
 }
 
