@@ -466,6 +466,7 @@ fn strict_refuses_an_event_it_cannot_record() {
     );
     assert!(!ran);
     assert_eq!(gateway.stats().payload_unavailable, 1);
+    assert_eq!(gateway.stats().budget_exceeded, 0);
 }
 
 /// Best effort delivers what it cannot record. The events refused in a
@@ -588,9 +589,62 @@ fn a_gap_keeps_its_first_reason() {
         ]
     );
     assert_eq!(gateway.stats().payload_unavailable, 1);
+    assert_eq!(gateway.stats().budget_exceeded, 0);
     // The large value behind the pending gap counts as gap pending.
     assert_eq!(gateway.stats().ring_full, 2);
     assert_eq!(gateway.stats().gap_pending, 1);
+}
+
+/// An event whose records miss the event budget, its value `MAX_INLINE`
+/// bytes or less, is a budget miss and not an unavailable payload
+/// (karyos#1396): best effort delivers it and writes a gap of reason
+/// budget exceeded, strict refuses it; both count it as such.
+#[test]
+fn an_event_over_its_budget_is_a_budget_miss() {
+    for mode in [Capture::BestEffort, Capture::Strict] {
+        let (mut gateway, job, disk, _) = gateway(mode, SMALL_RING, 1000);
+        let over = vec![0u8; 1000];
+        assert!(over.len() <= MAX_INLINE);
+        let mut delivered = 0;
+        let refused =
+            gateway.deliver_external(1, &over, &mut |_: &Event<'_>, _: &mut dyn Effects| {
+                delivered += 1;
+            });
+        let next = gateway.deliver_external(1, b"y", &mut |_: &Event<'_>, _: &mut dyn Effects| {});
+        let stats = *gateway.stats();
+        assert_eq!(
+            (stats.budget_exceeded, stats.payload_unavailable),
+            (1, 0),
+            "{mode:?}"
+        );
+        if mode == Capture::Strict {
+            assert_eq!(refused, Err(GatewayError::TooLarge(1000)));
+            assert_eq!(delivered, 0);
+            assert_eq!(next, Ok(Dispatched::Event { group_seq: 1 }));
+            assert_eq!(stats.gaps, 0);
+            continue;
+        }
+        assert_eq!(refused, Ok(Dispatched::Uncaptured));
+        assert_eq!(delivered, 1);
+        assert_eq!(next, Ok(Dispatched::Event { group_seq: 2 }));
+        assert_eq!((stats.uncaptured, stats.gaps), (1, 1));
+        let bytes = records(job, &disk);
+        let gaps: Vec<GapMarker> = decoded(&bytes)
+            .into_iter()
+            .filter_map(|record| match record {
+                GroupRecord::Gap(gap) => Some(gap),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gaps,
+            [GapMarker {
+                from_seq: 1,
+                to_seq: 1,
+                reason: GapReason::BudgetExceeded,
+            }]
+        );
+    }
 }
 
 /// Observations past the event buffer end the event incomplete. Best

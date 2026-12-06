@@ -2223,7 +2223,8 @@ fn two_images_of_one_alias_replay_as_two_sources() {
 /// with a trace extension and 65 651 without, `Gateway::new`'s sizing.
 /// With that budget it is recorded inline, extension and all; with a byte
 /// less, best effort gives it to the handler and records a gap marker in
-/// its place, and the next message is recorded.
+/// its place, reason budget exceeded (karyos#1396), and the next message
+/// is recorded.
 #[test]
 fn the_event_budget_of_a_max_inline_message_is_exact() {
     let end = 12 + usize::from(EVENT_END.block_length);
@@ -2299,7 +2300,7 @@ fn the_event_budget_of_a_max_inline_message_is_exact() {
                     ]
                 );
                 assert_eq!(messages, [(2, 16, None)]);
-                assert_eq!(gaps, [(1, 1, GapReason::PayloadUnavailable)]);
+                assert_eq!(gaps, [(1, 1, GapReason::BudgetExceeded)]);
             }
         }
     }

@@ -61,8 +61,8 @@ pub const CONTRACT_VERSION: u16 = 1;
 /// the product's settings, not the daemon's; the sizing is
 /// `Gateway::new`'s (`group::gateway::live`). With a smaller budget a
 /// message that does not fit is not recorded: best effort gives it to the
-/// service and records a gap marker in its place, strict capture ends the
-/// journal at it. A smaller ring is refused when the group starts.
+/// service and records a gap marker in its place, reason
+/// [`GapReason::BudgetExceeded`], strict capture ends the journal at it. A smaller ring is refused when the group starts.
 pub const MAX_INLINE: usize = 65_535;
 /// The longest manifest, in bytes.
 pub const MAX_MANIFEST: usize = 4096;
@@ -1050,13 +1050,17 @@ pub struct EventEnd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GapReason {
-    /// An event exceeded its capture budget.
+    /// An event's records did not fit the Gateway's event budget
+    /// (`max_event`), a message's payload of [`MAX_INLINE`] bytes or less
+    /// included. Written since karyos#1396: a journal written before it
+    /// gives such an event [`GapReason::PayloadUnavailable`].
     BudgetExceeded,
     /// The ring to the Archive was full.
     RingFull,
-    /// A payload above [`MAX_INLINE`] of a source this Archive does not
-    /// record, or a message whose record does not fit the Gateway's event
-    /// budget, a payload of [`MAX_INLINE`] bytes or less included.
+    /// A value above [`MAX_INLINE`] that is not a message's (an external
+    /// event's), which no record holds. A journal written before
+    /// karyos#1396 also gives this reason to an event that missed the event
+    /// budget, [`GapReason::BudgetExceeded`] since.
     PayloadUnavailable,
 }
 

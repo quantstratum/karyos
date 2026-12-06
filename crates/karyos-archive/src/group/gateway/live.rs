@@ -16,10 +16,11 @@
 //!   effort delivers it unrecorded, and the events refused in a row are
 //!   coalesced into one pending gap marker, written first once the ring has
 //!   room for it. Its reason is the first refusal's: ring full for a full
-//!   ring or a full tracker, payload unavailable for a value over
-//!   `MAX_INLINE` or a message whose record does not fit the event budget
-//!   (`max_event`; a `MAX_INLINE` payload included, karyos#1368). Each
-//!   refusal is counted by its own reason.
+//!   ring or a full tracker, budget exceeded for an event whose records do
+//!   not fit the event budget (`max_event`; a message of `MAX_INLINE`
+//!   bytes or less included, karyos#1368 and karyos#1396), payload
+//!   unavailable for an external value over `MAX_INLINE`. Each refusal is
+//!   counted by its own reason.
 //! - **The buffer.** An observation that does not fit ends the event
 //!   incomplete; the call is still performed, unrecorded (the budgets per
 //!   mode are A7d-2b's). A strict journal ends at an incomplete event.
@@ -101,10 +102,14 @@ pub struct GatewayStats {
     pub ring_full: u64,
     /// Events refused because the prefix tracker was full.
     pub in_flight: u64,
-    /// Events refused because a value exceeded `MAX_INLINE`, or because
-    /// a message's record did not fit the event budget (`max_event`), a
-    /// payload of `MAX_INLINE` bytes or less included.
+    /// Events refused because a value exceeded `MAX_INLINE`: an external
+    /// value (gap reason 3), or under strict capture a message's payload
+    /// with no recording to reference.
     pub payload_unavailable: u64,
+    /// Events refused because their records did not fit the event budget
+    /// (`max_event`), a message's payload of `MAX_INLINE` bytes or less
+    /// included (gap reason 1; karyos#1396).
+    pub budget_exceeded: u64,
     /// Events delivered and not recorded (best effort), gaps or not.
     pub uncaptured: u64,
     /// Events that ended incomplete.
@@ -409,11 +414,13 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
     fn count(&mut self, refusal: Refusal) -> GapReason {
         self.stats.bump(match refusal {
             Refusal::InFlight => |stats| &mut stats.in_flight,
-            Refusal::TooLarge => |stats| &mut stats.payload_unavailable,
+            Refusal::TooLarge => |stats| &mut stats.budget_exceeded,
+            Refusal::PayloadUnavailable => |stats| &mut stats.payload_unavailable,
             _ => |stats| &mut stats.ring_full,
         });
         match refusal {
-            Refusal::TooLarge => GapReason::PayloadUnavailable,
+            Refusal::TooLarge => GapReason::BudgetExceeded,
+            Refusal::PayloadUnavailable => GapReason::PayloadUnavailable,
             _ => GapReason::RingFull,
         }
     }
@@ -636,7 +643,7 @@ impl<P: Port, C: FnMut() -> u64> GroupGateway for Gateway<P, C> {
         let event = Event::External { kind, value };
         let first = |group_seq: u64, out: &mut [u8]| {
             if value.len() > MAX_INLINE {
-                return Err(Refusal::TooLarge);
+                return Err(Refusal::PayloadUnavailable);
             }
             GroupRecord::External(ExternalEvent {
                 group_seq,
@@ -648,7 +655,7 @@ impl<P: Port, C: FnMut() -> u64> GroupGateway for Gateway<P, C> {
             .map_err(|_| Refusal::TooLarge)
         };
         match self.dispatch_event(&event, logical_time, &first, handler) {
-            Err(GatewayError::Refused(Refusal::TooLarge)) => {
+            Err(GatewayError::Refused(Refusal::TooLarge | Refusal::PayloadUnavailable)) => {
                 Err(GatewayError::TooLarge(value.len()))
             }
             other => other,
