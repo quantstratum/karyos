@@ -971,8 +971,11 @@ fn printed_record(out: &str) -> Vec<String> {
 /// the host's clock source is `tsc`, and 0.9 to 1.9 us where it is
 /// `hpet`, either side of 1000 ns from one process to the next
 /// (karyos#1374). The traced client of these tests ([`Traced`]) is in
-/// this process, so on any clock source its records are within what is
-/// declared, as an operator's declaration for the host has to be.
+/// this process and is the only one that stamps records (their daemon
+/// has no `--trace-network`, with which it would stamp its network
+/// journals by its own measurement), so on any clock source the records
+/// are within what is declared, as an operator's declaration has to be
+/// for every process that stamps them.
 fn trace_granularity_ns() -> u64 {
     karyos_trace::HostMonotonicClock::resolution().max(1_000)
 }
