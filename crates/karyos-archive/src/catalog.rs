@@ -1209,6 +1209,24 @@ pub struct Listing {
     pub behind: Option<u64>,
     /// The directory has no catalog: nothing was ever recorded there.
     pub missing: bool,
+    /// The `Stopped` record of each listed recording that has one, in log
+    /// order, as the log holds it: what its chain record in the integrity
+    /// journal is made over, so a verifier can tell which chain record is
+    /// a recording's stop (karyos#1391).
+    pub stops: Vec<StopRecord>,
+}
+
+/// A recording's `Stopped` record as the catalog log holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StopRecord {
+    /// The recording.
+    pub recording: u64,
+    /// The record's offset in the log.
+    pub offset: u64,
+    /// Its bytes as stored: kind, length, payload and CRC, the bytes of
+    /// the [`CatalogChange`] its append gave.
+    pub bytes: Vec<u8>,
 }
 
 /// Lists the catalog of `dir` without writing anything (quantstratum-docs:
@@ -1232,6 +1250,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
             recordings: Vec::new(),
             behind: None,
             missing: true,
+            stops: Vec::new(),
         });
     }
     let file = disk.open(&dir.join(CATALOG))?;
@@ -1241,6 +1260,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
             recordings: Vec::new(),
             behind: Some(0),
             missing: false,
+            stops: Vec::new(),
         });
     }
     let mut found = [0u8; HEADER];
@@ -1250,11 +1270,27 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
     let mut behind = None;
     let mut offset = HEADER_LEN;
     let mut buf = Vec::new();
+    let mut stops: Vec<StopRecord> = Vec::new();
     while offset < length {
         match parse(&mut disk, &file, offset, length, &mut buf)? {
             Parsed::Record(record, end) => {
+                let (stopped, forgotten) = match &record {
+                    Record::Stopped { id, .. } => (Some(*id), None),
+                    Record::Forgotten(id) => (None, Some(*id)),
+                    _ => (None, None),
+                };
                 if !state.apply(record) {
                     return Err(CatalogError::Corrupt { offset });
+                }
+                if let Some(recording) = stopped {
+                    stops.push(StopRecord {
+                        recording,
+                        offset,
+                        bytes: buf.clone(),
+                    });
+                }
+                if let Some(forgotten) = forgotten {
+                    stops.retain(|stop| stop.recording != forgotten);
                 }
                 offset = end;
             }
@@ -1269,6 +1305,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
         recordings: state.recordings,
         behind,
         missing: false,
+        stops,
     })
 }
 

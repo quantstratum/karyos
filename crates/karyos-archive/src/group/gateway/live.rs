@@ -17,7 +17,9 @@
 //!   coalesced into one pending gap marker, written first once the ring has
 //!   room for it. Its reason is the first refusal's: ring full for a full
 //!   ring or a full tracker, payload unavailable for a value over
-//!   `MAX_INLINE`. Each refusal is counted by its own reason.
+//!   `MAX_INLINE` or a message whose record does not fit the event budget
+//!   (`max_event`; a `MAX_INLINE` payload included, karyos#1368). Each
+//!   refusal is counted by its own reason.
 //! - **The buffer.** An observation that does not fit ends the event
 //!   incomplete; the call is still performed, unrecorded (the budgets per
 //!   mode are A7d-2b's). A strict journal ends at an incomplete event.
@@ -99,7 +101,9 @@ pub struct GatewayStats {
     pub ring_full: u64,
     /// Events refused because the prefix tracker was full.
     pub in_flight: u64,
-    /// Events refused because a value exceeded `MAX_INLINE`.
+    /// Events refused because a value exceeded `MAX_INLINE`, or because
+    /// a message's record did not fit the event budget (`max_event`), a
+    /// payload of `MAX_INLINE` bytes or less included.
     pub payload_unavailable: u64,
     /// Events delivered and not recorded (best effort), gaps or not.
     pub uncaptured: u64,
@@ -208,9 +212,12 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
     /// strict capture ends the journal at it, and best effort delivers it
     /// in a gap (above `MAX_INLINE`, its payload recorded unavailable). To
     /// record every inline payload of a source with no recording to
-    /// reference, `max_event` needs at least 147 + `MAX_INLINE` + the end
-    /// record (12 + its block): a message head with a trace extension, the
-    /// largest inline payload and its end.
+    /// reference, `max_event` needs at least `MESSAGE_EVENT.max_length` +
+    /// the end record (12 + its block), 155 + `MAX_INLINE` + 25 = 65 715
+    /// bytes: a message head with a trace extension, the largest inline
+    /// payload and its end; 64 bytes less with no trace extension. The
+    /// capture path's ring must then be at least 1 MiB (an eighth of it
+    /// holds the event).
     ///
     /// # Errors
     ///

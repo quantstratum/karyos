@@ -685,6 +685,10 @@ impl<H: ArchiveHost, Q: RequestSource, R: ResponseSink> ControlServer<H, Q, R> {
             // `ArchiveHandle::shortened_indexes` and reported by the
             // verifier as `inconsistent` (karyos#671).
             Event::IndexShortened(_) => return,
+            // Nor this one, for the same reason: the handle counts and
+            // keeps it (`ArchiveHandle::sealing_stops`), and the verifier
+            // reports the range `unsealed` (karyos#1380).
+            Event::SealingStopped(_) => return,
         };
         if self.pending.len() >= self.config.max_pending_signals {
             count(&mut self.dropped_signals);

@@ -1164,6 +1164,26 @@ fn challenge_a(rig: &mut Rig, from: SocketAddr, bytes: &[u8], rounds: usize) {
 /// other than `old` or a boot table refusal is counted; returns whether
 /// it bound.
 fn restart_and_rebind(rig: &mut Rig, old: Option<crate::wire_auth::Party>) -> bool {
+    restart_and_rebind_with(rig, old, |_| {})
+}
+
+/// [`restart_and_rebind`] for a rig whose keys come from a real store:
+/// the store is conducted before each round ([`conduct_keys`]), so the
+/// key fence stays fresh however long the rounds take.
+fn restart_and_rebind_conducted(
+    rig: &mut Rig,
+    old: Option<crate::wire_auth::Party>,
+    wire: &mut crate::net::wire::WireKeys,
+) -> bool {
+    restart_and_rebind_with(rig, old, |rig| conduct_keys(rig, wire))
+}
+
+/// [`restart_and_rebind`], with `conduct` run before each round.
+fn restart_and_rebind_with(
+    rig: &mut Rig,
+    old: Option<crate::wire_auth::Party>,
+    mut conduct: impl FnMut(&mut Rig),
+) -> bool {
     use crate::agents::roles::receive_auth::AuthReason;
 
     let full = refused_for(rig, AuthReason::Full);
@@ -1171,6 +1191,7 @@ fn restart_and_rebind(rig: &mut Rig, old: Option<crate::wire_auth::Party>) -> bo
     let receiver = &mut rig.agents.receiver;
     receiver.role.restart_receive_side(&receiver.sessions, now);
     for _ in 0..20_000 {
+        conduct(rig);
         rig.round(true);
         if bound_party(rig).is_some() && bound_party(rig) != old {
             return true;

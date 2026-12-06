@@ -9,8 +9,10 @@
 # key or by an expired one, a SHA256SUMS line with a name that is not plain, a public export that
 # carries a secret key or not the pinned key, and the signing step's
 # refusals (no key, a key that is not a full fingerprint, an archive
-# SHA256SUMS does not list, archives that do not match it). Nothing is
-# fetched.
+# SHA256SUMS does not list, archives that do not match it). A key with a
+# signing subkey, the shape of the release key from 0.1.0-alpha.6, signs
+# with the subkey and verifies under either pin, and an export taken
+# before the subkey existed is refused. Nothing is fetched.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
@@ -165,6 +167,43 @@ for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS
 done
 gpg --batch --armor --export "$d" >"$work/d.pub.asc"
 expect fail "a signature by an expired key" "revoked or expired" verify "$d" "$work/d.pub.asc"
+
+# A signing subkey (RELEASING.md, step 3 of the artifacts): the key gets
+# its signing subkey after a first export, as the release key did, so
+# that export does not hold it. KARYOS_RELEASE_KEY names the subkey and
+# KARYOS_RELEASE_FINGERPRINT pins the primary key.
+e="$(key 'karyos selftest E')"
+gpg --batch --armor --export "$e" >"$work/e.before.asc"
+gpg --batch --quiet --passphrase '' --pinentry-mode loopback \
+    --quick-add-key "$e" ed25519 sign never 2>/dev/null
+es="$(gpg --batch --with-colons --list-keys "$e" 2>/dev/null | awk -F: '$1 == "sub" {sub_seen = 1} sub_seen && $1 == "fpr" {print $10; exit}')"
+gpg --batch --armor --export "$e" >"$work/e.pub.asc"
+sign_pinned() {
+    KARYOS_RELEASE_KEY="$1" KARYOS_RELEASE_FINGERPRINT="$2" KARYOS_RELEASE_PUBKEY="$3" "$here/sign-release.sh" "$work/rel"
+}
+# `<signing key> <primary key>` of the signature of SHA256SUMS.
+signer() {
+    gpg --batch --status-fd 1 --verify "$work/rel/SHA256SUMS.asc" "$work/rel/SHA256SUMS" 2>/dev/null |
+        awk '$1 == "[GNUPG:]" && $2 == "VALIDSIG" {print $3, $NF}'
+}
+if [ -z "$es" ] || [ "$es" = "$e" ]; then
+    echo "FAIL: no signing subkey was made" >&2
+    failures=$((failures + 1))
+fi
+release
+expect ok "sign with a signing subkey, pinned to the primary key" "" sign_pinned "$es" "$e" "$work/e.pub.asc"
+[ "$(signer)" = "$es $e" ] ||
+    { echo "FAIL: signed by $(signer), not by the subkey $es of $e" >&2; failures=$((failures + 1)); }
+expect ok "a subkey's signatures under the primary key's pin" "" verify "$e" "$work/e.pub.asc"
+expect ok "a subkey's signatures under the subkey's pin" "" verify "$es" "$work/e.pub.asc"
+expect fail "a subkey's signatures against an export taken before the subkey" "the signature does not verify" verify "$e" "$work/e.before.asc"
+expect fail "the subkey's pin on an export taken before the subkey" "does not hold the pinned key" verify "$es" "$work/e.before.asc"
+# The primary key's fingerprint as the signing key signs with the primary
+# key itself, never with its subkey.
+release
+expect ok "sign with the primary key of a key that has a signing subkey" "" sign "$e" "$work/e.pub.asc"
+[ "$(signer)" = "$e $e" ] ||
+    { echo "FAIL: signed by $(signer), not by the primary key $e itself" >&2; failures=$((failures + 1)); }
 
 if [ "$failures" -ne 0 ]; then
     echo "sign-release-selftest: $failures failed" >&2

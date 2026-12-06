@@ -10277,11 +10277,19 @@ fn rotation_wall() -> i64 {
     1_795_176_000
 }
 
-/// The driver's key store reloads (its cadence moved on by `skew_s`) and
-/// its view, when it changed, is applied to both roles in the same duty,
-/// as the conductor does (H8 R3-1).
-fn reload_and_apply(rig: &mut Rig, wire: &mut crate::net::wire::WireKeys, skew_s: u64) {
-    crate::net::wire::MONO_SKEW.with(|skew| skew.set(skew.get() + skew_s * 1_000_000_000));
+/// The conductor's key duty of one duty cycle (the driver's `wire_duty`):
+/// the driver's key store reloads when its cadence says so, its view, when
+/// it changed, is posted to both roles, and the key fence's freshness is
+/// renewed once both roles applied the view (H8 R3-1, RLD-4).
+///
+/// That freshness runs [`crate::net::wire::FRESH_NS`], 10 s, on the
+/// process's monotonic clock, never on the rig's. A test that starts a
+/// real store and then runs rounds for longer than that on a slow host
+/// calls this each round, as the conductor does each cycle (it reloads
+/// every 5 s): without it the freshness its one reload granted lapses and
+/// both roles refuse every authenticated use, which is what the fence is
+/// for and not what such a test asserts (karyos#1370).
+fn conduct_keys(rig: &mut Rig, wire: &mut crate::net::wire::WireKeys) {
     let fence = rig.agents.sender.role.key_fence();
     if let Some(view) = wire.duty(&fence) {
         for link in [&rig.links.sender, &rig.links.receiver] {
@@ -10293,6 +10301,14 @@ fn reload_and_apply(rig: &mut Rig, wire: &mut crate::net::wire::WireKeys, skew_s
         }
         wire.posted(true);
     }
+}
+
+/// The driver's key store reloads (its cadence moved on by `skew_s`) and
+/// its view, when it changed, is applied to both roles in the same duty,
+/// as the conductor does (H8 R3-1).
+fn reload_and_apply(rig: &mut Rig, wire: &mut crate::net::wire::WireKeys, skew_s: u64) {
+    crate::net::wire::MONO_SKEW.with(|skew| skew.set(skew.get() + skew_s * 1_000_000_000));
+    conduct_keys(rig, wire);
     rig.round(true);
 }
 

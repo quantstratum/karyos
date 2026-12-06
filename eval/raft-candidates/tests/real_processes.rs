@@ -179,7 +179,8 @@ mod w1 {
     use std::time::{Duration, Instant};
 
     use karyos_raft_eval::process::{
-        Leg, Mark, Peer, STOP, Stalls, Step, TICK_MS, WINDOW_TICKS, Window, cases, w1_cases,
+        Cause, Leg, Mark, PAUSE_FLOOR_MS, Pause, Peer, STOP, Sever, Stall, Stalls, Step, TICK_MS,
+        WINDOW_TICKS, Window, cases, pauses_of, w1_cases,
     };
     use karyos_raft_eval::record::{self, Item};
     use karyos_sim::harness::core::Limit;
@@ -400,29 +401,40 @@ mod w1 {
              \"processes\":{},\"commit\":\"{commit}\",\"tick_ms\":{TICK_MS},\
              \"encoding\":\"{encoding}\",\"host\":\"{host}\",\"warmup\":{WARMUP},\
              \"entries\":{entries},\"allocations\":{allocations},\"frees\":{frees},\
-             \"stages\":{{{}}},\"case\":\"{}\",\"batch_entries\":16,\"clock\":\"{}\"}}",
+             \"stages\":{{{}}},\"case\":\"{}\",\"batch_entries\":16,\"clock\":\"{}\",\
+             \"clock_source\":\"{}\"}}",
             case.servers,
             stages.join(","),
             json_escaped(&case.name),
             json_escaped(record::CLOCK),
+            json_escaped(&clock_source()),
         );
+    }
+
+    /// The host's clock source, for each run's record line and diagnosis
+    /// (karyos#1383): what the kernel reads its clocks from, which decides
+    /// what a clock read costs, so a host's absolute times do not carry to
+    /// a host on another source (a host on `hpet` reads its clock far more
+    /// slowly than one on `tsc`, karyos#1374). Linux names it in sysfs;
+    /// where the system names none, this says so.
+    pub fn clock_source() -> String {
+        std::fs::read_to_string("/sys/devices/system/clocksource/clocksource0/current_clocksource")
+            .map_or_else(
+                |_| format!("not named by {}", std::env::consts::OS),
+                |source| source.trim().to_owned(),
+            )
     }
 
     /// Runs W1 case `index` of variant `core` on processes and passes it
     /// through the simulator's pass conditions.
     pub fn w1_case_passes(core: &str, index: usize) {
         let case = w1_cases().into_iter().nth(index).unwrap();
-        let ran = run_case(core, index, &case);
-        let outcome = ran.outcome.as_ref().unwrap();
-        assert_eq!(
-            workloads::pass(&case, outcome),
-            Ok(None),
-            "{core} {}: {} observations, {} history events; waiting clients: {:?}",
-            case.name,
-            outcome.observations.len(),
-            outcome.history.events().len(),
-            ran.stuck
-        );
+        // A liveness failure on a host the run measured as stalled is run
+        // again once ([`settled`], karyos#1383); the simulator's safety
+        // checks fail the run whatever the host did ([`w1_judged`]).
+        let ran = w1_settled(core, index, &case, false, [Faults::default(); 2])
+            .unwrap_or_else(|unsettled| panic!("{}", unsettled.why))
+            .ran;
         // A case with more entries than the warm-up measures past it.
         let operations = case.sessions().unwrap() * case.operations;
         if u64::try_from(operations).unwrap() > 2 * WARMUP {
@@ -431,6 +443,68 @@ mod w1 {
                 "the probe measured no entry: {:?}",
                 ran.probes
             );
+        }
+    }
+
+    /// A run of W1 case `index` (`case`) settled ([`settled`]): run
+    /// `attempt` under `faults[attempt]` and judged by [`w1_judged`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unsettled`]: the case failed.
+    pub fn w1_settled(
+        core: &str,
+        index: usize,
+        case: &Case,
+        injected: bool,
+        faults: [Faults; 2],
+    ) -> Result<Settled, Unsettled> {
+        let what = format!("{core} {}", case.name);
+        settled(&what, injected, case.servers, |attempt| {
+            let ran = run_case_with(core, index, case, &faults[attempt]);
+            let judged = w1_judged(case, &ran);
+            (ran, judged)
+        })
+    }
+
+    /// Judges a W1 run by the simulator's pass conditions
+    /// (`workloads::pass`; karyos#1383, PR #1394 review). Its liveness
+    /// failure, a client unfinished where the case expects every one to
+    /// finish (`Failed::Liveness`), is [`Judged::Waited`] once the smoke
+    /// run's checks of what no host excuses hold ([`smoke_judged`]),
+    /// since `pass` stops there and compares no state. Everything else
+    /// `pass` fails, its safety checks first, is [`Judged::Failed`], and
+    /// so is a stop the simulator lets pass (`Ok(Some(_))`, a case whose
+    /// servers' flushes fail): a W1 case expects every client to finish,
+    /// as it did before karyos#1383.
+    pub fn w1_judged(case: &Case, ran: &Ran) -> Judged {
+        let outcome = match &ran.outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Judged::Failed(format!("the harness could not judge the run: {error:?}"));
+            }
+        };
+        let detail = || {
+            format!(
+                "{} observations, {} history events; waiting clients: {:?}",
+                outcome.observations.len(),
+                outcome.history.events().len(),
+                ran.stuck
+            )
+        };
+        match workloads::pass(case, outcome) {
+            Ok(None) => Judged::Passed,
+            Err(Failed::Liveness(gap)) => match smoke_judged(case, ran) {
+                Judged::Failed(why) => Judged::Failed(why),
+                Judged::Passed | Judged::Waited(_) => {
+                    Judged::Waited(format!("{gap:?}, {} clients unfinished", ran.waiting))
+                }
+            },
+            Ok(Some(gap)) => Judged::Failed(format!(
+                "a W1 case expects every client to finish, and the simulator let {gap:?} pass: {}",
+                detail()
+            )),
+            Err(failed) => Judged::Failed(format!("{failed:?}: {}", detail())),
         }
     }
 
@@ -479,6 +553,11 @@ mod w1 {
         pub windows: Vec<Window>,
         pub peers: Vec<Peer>,
         pub trail: Vec<Leg>,
+        /// A server's passes of [`PAUSE_FLOOR_MS`] or longer that it kept
+        /// (karyos#1383).
+        pub pauses: Vec<Pause>,
+        /// How many it counted, from its `pauses` line.
+        pub paused: Option<u64>,
         /// Lines that began as one of these and did not read back.
         pub malformed: usize,
     }
@@ -493,6 +572,8 @@ mod w1 {
                 Some("window") => Window::parse(line).map(|(_, window)| self.windows.push(window)),
                 Some("peer") => Peer::parse(line).map(|(_, peer)| self.peers.push(peer)),
                 Some("leg") => Leg::parse(line).map(|leg| self.trail.push(leg)),
+                Some("pause") => Pause::parse(line).map(|(_, pause)| self.pauses.push(pause)),
+                Some("pauses") => pauses_of(line).map(|(_, paused)| self.paused = Some(paused)),
                 _ => return false,
             };
             if read.is_none() {
@@ -530,19 +611,33 @@ mod w1 {
     /// Runs case `index` of `cases()` for variant `core` on processes, one
     /// run at a time, and writes its run-record line.
     pub fn run_case(core: &str, index: usize, case: &Case) -> Ran {
-        run_case_held(core, index, case, None)
+        run_case_with(core, index, case, &Faults::default())
     }
 
-    /// [`run_case`] with the tests' fault when `hold` is set
-    /// (`process::NodeConfig::hold`, karyos#1359): the first server to
-    /// take a client's request stops for that many ticks, once.
-    pub fn run_case_held(core: &str, index: usize, case: &Case, hold: Option<u64>) -> Ran {
+    /// The tests' faults of one run, each set in its servers' environment
+    /// and nowhere else: none in a measured run.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct Faults {
+        /// `process::NodeConfig::hold` (karyos#1359): the first server to
+        /// take a client's request stops, once, until another server leads
+        /// a later term, and for this many ticks at most.
+        pub hold: Option<u64>,
+        /// `process::NodeConfig::stall` (karyos#1383): an emulated stall
+        /// of the host.
+        pub stall: Option<Stall>,
+        /// `process::NodeConfig::sever` (karyos#1383): a cluster that
+        /// cannot elect.
+        pub sever: Option<Sever>,
+    }
+
+    /// [`run_case`] under `faults`.
+    pub fn run_case_with(core: &str, index: usize, case: &Case, faults: &Faults) -> Ran {
         let _serial = serial();
         for attempt in 1..=ATTEMPTS {
-            match run_once(core, index, case, hold) {
+            match run_once(core, index, case, faults) {
                 Ok(ran) => {
                     // A faulted run is no evidence for the run record.
-                    if hold.is_none() {
+                    if *faults == Faults::default() {
                         record_line(core, case, &ran.probes);
                     }
                     // A passing run's diagnosis too, when asked: how a
@@ -634,7 +729,7 @@ mod w1 {
     }
 
     /// One run; `Err` with a failed child's stderr.
-    fn run_once(core: &str, index: usize, case: &Case, hold: Option<u64>) -> Result<Ran, String> {
+    fn run_once(core: &str, index: usize, case: &Case, faults: &Faults) -> Result<Ran, String> {
         let addresses = free_addresses(case.servers);
         let peers: Vec<String> = addresses
             .iter()
@@ -652,11 +747,21 @@ mod w1 {
         let started = Instant::now();
         for id in 0..case.servers {
             let mut command = Command::new(env!("CARGO_BIN_EXE_raft-eval-node"));
-            // The tests' fault is this run's to set, never the
-            // environment's the test runs in.
-            command.env_remove("RAFT_EVAL_HOLD");
-            if let Some(ticks) = hold {
+            // The tests' faults are this run's to set, never the
+            // environment's the test runs in: nothing a caller sets stalls
+            // a server, and so nothing a caller sets makes a run
+            // inconclusive (karyos#1383).
+            for fault in ["RAFT_EVAL_HOLD", "RAFT_EVAL_STALL", "RAFT_EVAL_SEVER"] {
+                command.env_remove(fault);
+            }
+            if let Some(ticks) = faults.hold {
                 command.env("RAFT_EVAL_HOLD", ticks.to_string());
+            }
+            if let Some(stall) = faults.stall {
+                command.env("RAFT_EVAL_STALL", stall.text());
+            }
+            if let Some(sever) = faults.sever {
+                command.env("RAFT_EVAL_SEVER", sever.text());
             }
             let mut child = command
                 .arg(core)
@@ -788,16 +893,20 @@ mod w1 {
         }
         assert_eq!(probes.len(), case.servers);
         assert_eq!(states.len(), case.servers);
-        let diagnosis = diagnosis(
-            case.servers,
-            &processes,
-            &texts,
-            &stuck_processes,
-            &stalls,
-            &extras,
-            // One CLOCK_MONOTONIC for every process on Linux only:
-            // elsewhere each process stamps from its own origin.
-            cfg!(target_os = "linux"),
+        let diagnosis = format!(
+            "clock source of the host: {}\n{}",
+            clock_source(),
+            diagnosis(
+                case.servers,
+                &processes,
+                &texts,
+                &stuck_processes,
+                &stalls,
+                &extras,
+                // One CLOCK_MONOTONIC for every process on Linux only:
+                // elsewhere each process stamps from its own origin.
+                ONE_CLOCK,
+            )
         );
         let recorded = record::merge(processes);
         // As `workloads::run` takes them: the servers that are up.
@@ -918,6 +1027,26 @@ mod w1 {
                 lost_proposals(extras, servers().count()),
                 marks(|mark| matches!(mark, Mark::Unanswered { .. })),
                 silent_retries(extras),
+            );
+            // Which path turned each request away (karyos#1383).
+            let by_cause: Vec<String> = Cause::ALL
+                .iter()
+                .map(|cause| {
+                    let count: u64 = servers()
+                        .flat_map(|extra| &extra.windows)
+                        .map(|window| window.causes.of(*cause))
+                        .sum();
+                    format!("{} {count}", cause.name())
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "requests turned away {}: {}; leaderships begun {} and ended {}; adapter calls its work budget cut short {}",
+                windows(|window| window.turned),
+                by_cause.join(", "),
+                windows(|window| window.began),
+                windows(|window| window.ended),
+                windows(|window| window.overruns),
             );
         }
         for (process, items) in processes.iter().enumerate().take(servers) {
@@ -1056,37 +1185,243 @@ mod w1 {
     /// end at the same last applied index with the same state digest, and
     /// no core accepted a proposal that is in no log entry.
     ///
-    /// # Errors
     ///
-    /// What the run failed on.
+    /// Which failure it is decides what a stalled host may excuse
+    /// (karyos#1383). Clients unfinished at the bound is the run's
+    /// liveness check, [`Judged::Waited`]: on a host the run measured as
+    /// stalled it is inconclusive and the run is made again ([`settled`]).
+    /// Everything else is [`Judged::Failed`] whatever the host did, and is
+    /// looked at first, so that no stall hides it: a server missing or
+    /// down, a lost proposal, and two servers at the same applied index
+    /// with different states.
     pub fn judged(
         servers: usize,
         waiting: usize,
         states: &[(NodeId, Option<u64>, u64, bool)],
         lost: usize,
-    ) -> Result<(), String> {
+    ) -> Judged {
         if states.len() != servers {
-            return Err(format!("{} of {servers} servers reported", states.len()));
+            return Judged::Failed(format!("{} of {servers} servers reported", states.len()));
         }
-        if !states.iter().all(|state| state.3 && state.1.is_some()) {
-            return Err(format!("a server is down or applied nothing: {states:?}"));
+        if !states.iter().all(|state| state.3) {
+            return Judged::Failed(format!("a server is down: {states:?}"));
         }
         if lost > 0 {
-            return Err(format!(
+            return Judged::Failed(format!(
                 "{lost} proposals the core accepted are in no log entry"
             ));
         }
+        if diverged(states) {
+            return Judged::Failed(format!(
+                "servers at the same applied index disagree: {states:?}"
+            ));
+        }
         if waiting > 0 {
-            return Err(format!("{waiting} clients unfinished"));
+            return Judged::Waited(format!("{waiting} clients unfinished"));
+        }
+        if !states.iter().all(|state| state.1.is_some()) {
+            return Judged::Failed(format!("a server applied nothing: {states:?}"));
         }
         let (_, applied, digest, _) = states[0];
         if states
             .iter()
             .any(|state| state.1 != applied || state.2 != digest)
         {
-            return Err(format!("the servers disagree: {states:?}"));
+            return Judged::Failed(format!("the servers disagree: {states:?}"));
         }
-        Ok(())
+        Judged::Passed
+    }
+
+    /// Whether two servers hold different states at the same last applied
+    /// index: never a matter of how far a server got.
+    fn diverged(states: &[(NodeId, Option<u64>, u64, bool)]) -> bool {
+        states.iter().any(|one| {
+            states
+                .iter()
+                .any(|other| one.1 == other.1 && one.2 != other.2)
+        })
+    }
+
+    /// How a run was judged (karyos#1383).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Judged {
+        /// Every check held.
+        Passed,
+        /// A liveness check failed and nothing else did: the run did not
+        /// get somewhere in its bound (clients unfinished, the held server
+        /// not deposed). The only failure a stalled host can make
+        /// inconclusive.
+        Waited(String),
+        /// Any other check failed: safety, or what no host excuses.
+        Failed(String),
+    }
+
+    /// A pass of a server's loop this long, the tests' hold left out, is a
+    /// stall of the host as far as a run can measure one: the shortest
+    /// election timeout of every core, 15 ticks
+    /// (`raft_rs::ELECTION_TICKS`, `openraft_core::ELECTION_MS.0`,
+    /// `karyos_cluster::custom::ELECTION_MIN`). A leader that does not run
+    /// for that long can be deposed by a healthy follower, and a follower
+    /// that does not run for that long can start an election against a
+    /// healthy leader; below it no timeout of any core fires for the pause
+    /// alone. Measured (the README's "Process runs on a stalled host"): no
+    /// run on a Linux host without a build beside comes near it, and every
+    /// run that failed on studiom4 on 2026-12-06 passes it (293 to 747 ms),
+    /// where the longest timeout, 300 ms, would miss one.
+    pub const STALL_MS: u64 = 15 * TICK_MS;
+
+    /// What a run measured of a stalled host in its own servers
+    /// (karyos#1383): `Some` with the figures when a pass of some
+    /// server's loop took [`STALL_MS`] or longer beside the tests' own
+    /// hold ([`Pause::stalled`]), each such server with how many passes,
+    /// the longest, and how much of that one its disk syncs took. Read
+    /// from the servers' `pause` lines and from nothing else: not the
+    /// host's load, not the environment.
+    pub fn stalled(extras: &[Extra], servers: usize) -> Option<String> {
+        let floor = STALL_MS * 1_000_000;
+        let figures: Vec<String> = extras
+            .iter()
+            .take(servers)
+            .enumerate()
+            .filter_map(|(server, extra)| {
+                let long: Vec<&Pause> = extra
+                    .pauses
+                    .iter()
+                    .filter(|pause| pause.stalled() >= floor)
+                    .collect();
+                let longest = long.iter().max_by_key(|pause| pause.stalled())?;
+                Some(format!(
+                    "server {server}: {} passes of its loop took {STALL_MS} ms or longer, the longest {:.1} ms ({:.1} ms of it in disk syncs)",
+                    long.len(),
+                    longest.stalled() as f64 / 1e6,
+                    longest.synced as f64 / 1e6,
+                ))
+            })
+            .collect();
+        (!figures.is_empty()).then(|| figures.join("; "))
+    }
+
+    /// A run that passed, with the first run's verdict when that one was
+    /// inconclusive and this is the second.
+    pub struct Settled {
+        /// The run that passed.
+        pub ran: Ran,
+        /// The inconclusive first run's verdict line, when there was one.
+        pub first: Option<String>,
+    }
+
+    /// A case that failed: why, after how many runs, and how many of them
+    /// were inconclusive.
+    #[derive(Debug)]
+    pub struct Unsettled {
+        /// What it failed on, with each run's record.
+        pub why: String,
+        /// Runs made: 1 or 2.
+        pub runs: usize,
+        /// Runs judged inconclusive: 0, 1 or 2.
+        pub inconclusive: usize,
+    }
+
+    /// The verdict line's start for a run of the gate: what
+    /// `check.sh` counts at the end of `make raft-eval`.
+    const VERDICT: &str = "raft-eval verdict:";
+
+    /// The same for a run under a fault a test injected, which is no
+    /// verdict on the host and is not counted.
+    const INJECTED: &str = "raft-eval injected-fault verdict:";
+
+    /// Runs `what` through `attempt` until it is settled, at most twice
+    /// (karyos#1383). `attempt` makes run 0 or 1 and judges it.
+    ///
+    /// - A run that passes settles it.
+    /// - A run that fails anything but liveness ([`Judged::Failed`])
+    ///   fails it, at once, whatever the host did.
+    /// - A run that fails liveness ([`Judged::Waited`]) on a host its own
+    ///   servers did not measure as stalled ([`stalled`]) fails it, at
+    ///   once: on a healthy host the judgement is what it was.
+    /// - A run that fails liveness with a stall measured is
+    ///   **inconclusive: host stalled**. That is not a pass: its verdict
+    ///   is printed with the figures, and the case is run once more. The
+    ///   second run settles it: a pass passes, and anything else fails
+    ///   with both runs' records, a second inconclusive run included.
+    ///
+    /// Every verdict goes to stdout as one line, so the gate's log shows
+    /// and counts them; a test that injects the stall itself says so
+    /// (`injected`), and its lines are not counted as the host's.
+    ///
+    /// # Errors
+    ///
+    /// [`Unsettled`]: the case failed.
+    pub fn settled(
+        what: &str,
+        injected: bool,
+        servers: usize,
+        mut attempt: impl FnMut(usize) -> (Ran, Judged),
+    ) -> Result<Settled, Unsettled> {
+        use std::io::Write as _;
+        let said = if injected { INJECTED } else { VERDICT };
+        let record = |ran: &Ran| format!("{:?}\n{}", ran.stuck, ran.diagnosis);
+        let (ran, judged) = attempt(0);
+        let why = match judged {
+            Judged::Passed => return Ok(Settled { ran, first: None }),
+            Judged::Failed(why) => {
+                return Err(Unsettled {
+                    why: format!("{what}: {why}: {}", record(&ran)),
+                    runs: 1,
+                    inconclusive: 0,
+                });
+            }
+            Judged::Waited(why) => why,
+        };
+        let Some(figures) = stalled(&ran.extras, servers) else {
+            return Err(Unsettled {
+                why: format!(
+                    "{what}: {why}, and no server measured a stall of {STALL_MS} ms or longer: {}",
+                    record(&ran)
+                ),
+                runs: 1,
+                inconclusive: 0,
+            });
+        };
+        let first = format!("{said} inconclusive: host stalled: {what}: {why}; {figures}");
+        let _ = writeln!(std::io::stdout(), "{first}; run once more");
+        let (again, judged) = attempt(1);
+        let (second, inconclusive) = match judged {
+            Judged::Passed => {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "{said} passed on its second run after an inconclusive first: {what}"
+                );
+                return Ok(Settled {
+                    ran: again,
+                    first: Some(first),
+                });
+            }
+            Judged::Failed(why) => (format!("failed: {why}"), 1),
+            Judged::Waited(why) => match stalled(&again.extras, servers) {
+                Some(figures) => {
+                    let second =
+                        format!("{said} inconclusive: host stalled: {what}: {why}; {figures}");
+                    let _ = writeln!(std::io::stdout(), "{second}; inconclusive twice, failed");
+                    (format!("inconclusive twice: {second}"), 2)
+                }
+                None => (
+                    format!(
+                        "failed: {why}, and no server measured a stall of {STALL_MS} ms or longer"
+                    ),
+                    1,
+                ),
+            },
+        };
+        Err(Unsettled {
+            why: format!(
+                "{what}: the second run {second}\nthe first run: {first}\nthe first run's record: {}\nthe second run's record: {}",
+                record(&ran),
+                record(&again)
+            ),
+            runs: 2,
+            inconclusive,
+        })
     }
 
     /// How many times a client sent a request again having heard nothing
@@ -1341,11 +1676,50 @@ mod w1 {
             .collect();
         let _ = write!(out, "; stopped leading [{}]", deposed.join(", "));
         for (stamp, mark) in &extra.marks {
-            if let Mark::Held { ticks } = mark {
-                let _ = write!(out, "; held {ticks} ticks at {:.1}", ms(*stamp));
+            if let Mark::Held { ticks, elected } = mark {
+                let _ = write!(
+                    out,
+                    "; held {ticks} ticks at {:.1}, {}",
+                    ms(*stamp),
+                    if *elected {
+                        "until another server led a later term"
+                    } else {
+                        "to its bound: no other server led a later term"
+                    }
+                );
             }
         }
         out.push('\n');
+        // What it measured of a stalled host (karyos#1383).
+        if extra.paused.is_some() || !extra.pauses.is_empty() {
+            let kept: Vec<String> = extra
+                .pauses
+                .iter()
+                .map(|pause| {
+                    let mut text = format!(
+                        "{:.1} ending at {:.1}",
+                        pause.nanos as f64 / 1e6,
+                        ms(pause.stamp)
+                    );
+                    if pause.synced > 0 {
+                        let _ = write!(text, " ({:.1} in disk syncs)", pause.synced as f64 / 1e6);
+                    }
+                    if pause.held > 0 {
+                        let _ = write!(text, " ({:.1} held by the test)", pause.held as f64 / 1e6);
+                    }
+                    text
+                })
+                .collect();
+            let _ = writeln!(
+                out,
+                "  passes of its loop of {PAUSE_FLOOR_MS} ms or longer: {}, kept {}: [{}]",
+                extra
+                    .paused
+                    .map_or_else(|| "not said".to_owned(), |paused| paused.to_string()),
+                kept.len(),
+                kept.join(", ")
+            );
+        }
         for (stamp, mark) in &extra.marks {
             let _ = match *mark {
                 Mark::Orphaned {
@@ -1419,14 +1793,27 @@ mod w1 {
         if !extra.windows.is_empty() {
             let _ = writeln!(
                 out,
-                "  windows of {} ms, by first tick: datagrams sent (refused) and received; appends + heartbeats sent; appends received; answers accepted / rejected; requests taken / answered / turned away; then L or F, term, last index, commit",
+                "  windows of {} ms, by first tick: datagrams sent (refused) and received; appends + heartbeats sent; appends received; answers accepted / rejected; requests taken / answered / turned away; then L or F, term, last index, commit; then, when any, the requests turned away by cause, its leaderships that began and ended inside the window, and the adapter calls its work budget cut short",
                 WINDOW_TICKS * TICK_MS
             );
         }
         for window in &extra.windows {
+            let mut more = String::new();
+            for cause in Cause::ALL {
+                let count = window.causes.of(cause);
+                if count > 0 {
+                    let _ = write!(more, "; {} {count}", cause.tag());
+                }
+            }
+            if window.began > 0 || window.ended > 0 {
+                let _ = write!(more, "; led: began {} ended {}", window.began, window.ended);
+            }
+            if window.overruns > 0 {
+                let _ = write!(more, "; overruns {}", window.overruns);
+            }
             let _ = writeln!(
                 out,
-                "    {}: {} ({}) {}; {} + {}; {}; {} / {}; {} / {} / {}; {} {} {} {}",
+                "    {}: {} ({}) {}; {} + {}; {}; {} / {}; {} / {} / {}; {} {} {} {}{more}",
                 window.tick,
                 window.sent,
                 window.failed,
@@ -1473,14 +1860,11 @@ mod w1 {
     pub fn processes_commit_and_apply_the_same_commands(core: &str, servers: usize) {
         let index = case_of(servers, 32, 32);
         let case = cases().into_iter().nth(index).unwrap();
-        let ran = run_case(core, index, &case);
-        let lost = lost_proposals(&ran.extras, servers);
-        if let Err(why) = judged(servers, ran.waiting, &ran.states, lost) {
-            panic!(
-                "{core} {}: {why}: {:?}\n{}",
-                case.name, ran.stuck, ran.diagnosis
-            );
-        }
+        // Clients unfinished on a host the run measured as stalled is
+        // inconclusive, and the case is run once more (karyos#1383).
+        let ran = smoke_settled(core, index, &case, false, [Faults::default(); 2])
+            .unwrap_or_else(|unsettled| panic!("{}", unsettled.why))
+            .ran;
         // The processes record each term a core leads (Codex review of
         // #1291), so `check::one_leader_per_term` judges a real election.
         let outcome = ran.outcome.as_ref().unwrap();
@@ -1572,6 +1956,173 @@ mod w1 {
                 ran.pools
             );
         }
+    }
+
+    /// A smoke run of `case` settled ([`settled`]): run `attempt` under
+    /// `faults[attempt]` and judged by [`judged`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unsettled`]: the case failed.
+    pub fn smoke_settled(
+        core: &str,
+        index: usize,
+        case: &Case,
+        injected: bool,
+        faults: [Faults; 2],
+    ) -> Result<Settled, Unsettled> {
+        let what = format!("{core} {}", case.name);
+        settled(&what, injected, case.servers, |attempt| {
+            let ran = run_case_with(core, index, case, &faults[attempt]);
+            let judged = smoke_judged(case, &ran);
+            (ran, judged)
+        })
+    }
+
+    /// Whether every process of a run stamps its records from one clock:
+    /// Linux's `CLOCK_MONOTONIC`, which `host_monotonic_ns` in
+    /// `crates/karyos-sys/src/host_clock.rs` reads there. On every other
+    /// target that function counts from each process's own first call (an
+    /// `Instant` origin per process), so records of different processes
+    /// merged by their stamps are in no order the run had, and nothing that
+    /// orders them across processes may judge a run there
+    /// (`the_simulators_checks_are_read_only_under_one_clock`).
+    pub const ONE_CLOCK: bool = cfg!(target_os = "linux");
+
+    /// The simulator's safety checks of a process run's outcome
+    /// (`check::all` through `workloads::outcome`: one leader a term, a
+    /// linearizable history, no divergent prefix, and the rest), which no
+    /// host excuses (PR #1394 review), where the processes share one clock
+    /// ([`ONE_CLOCK`]): the checks read every process's records in the
+    /// order of their stamps, so elsewhere they would judge an order the
+    /// run never had (a follower's durable entry after the leader's reply
+    /// to it, karyos#1383's gate on studiom4), and a run there is judged
+    /// per server only, as before karyos#1383. An outcome the harness
+    /// could not build fails everywhere.
+    ///
+    /// # Errors
+    ///
+    /// What failed.
+    pub fn simulated(ran: &Ran) -> Result<(), String> {
+        match &ran.outcome {
+            Err(error) => Err(format!("the harness could not judge the run: {error:?}")),
+            Ok(_) if !ONE_CLOCK => Ok(()),
+            Ok(outcome) => outcome
+                .safety
+                .clone()
+                .map_err(|violation| format!("the simulator's safety checks: {violation:?}")),
+        }
+    }
+
+    /// Judges a smoke run whole (karyos#1383, PR #1394 review): the
+    /// simulator's safety checks first ([`simulated`]), then [`judged`] on
+    /// the servers' states and lost proposals, then the requests a client
+    /// sent again having heard nothing since it last sent them
+    /// ([`silent_retries`]). A silent retry is [`Judged::Waited`]: on a
+    /// host that did not stall it fails the run as surely, but a client
+    /// waits out its retry delay (400 ticks) also when a stall outlasts
+    /// it, or when the host drops the datagrams a stopped server could
+    /// not read, so on a host the run measured as stalled it is
+    /// inconclusive and the next run settles it. None of the 792 runs
+    /// measured for karyos#1383 had one.
+    pub fn smoke_judged(case: &Case, ran: &Ran) -> Judged {
+        if let Err(why) = simulated(ran) {
+            return Judged::Failed(why);
+        }
+        let lost = lost_proposals(&ran.extras, case.servers);
+        match judged(case.servers, ran.waiting, &ran.states, lost) {
+            Judged::Passed => match silent_retries(&ran.extras) {
+                0 => Judged::Passed,
+                retries => Judged::Waited(format!(
+                    "clients sent a request again {retries} times having heard nothing since they last sent it"
+                )),
+            },
+            other => other,
+        }
+    }
+
+    /// Judges a held run (`a_deposed_leader_refuses_the_requests_it_took`)
+    /// whole (karyos#1383). The simulator's safety checks first
+    /// ([`simulated`], PR #1394 review), then its end ([`held_judged`]):
+    /// what no host excuses fails it, [`Judged::Failed`]. Then the fault
+    /// itself, from the servers' marks:
+    ///
+    /// - no server held: none took a request, so none was elected in the
+    ///   run. Liveness, [`Judged::Waited`];
+    /// - the held server's stop ended at its bound, no other server having
+    ///   led a later term in `bound` ticks: liveness;
+    /// - the held server was never deposed: liveness;
+    /// - it was deposed and refused no request it had taken: failed;
+    /// - more than one server held: failed.
+    pub fn held_run_judged(case: &Case, bound: u64, ran: &Ran) -> Judged {
+        if let Err(why) = simulated(ran) {
+            return Judged::Failed(why);
+        }
+        if let Err(why) = held_judged(case.servers, &ran.unfinished, &ran.states, &ran.extras) {
+            return Judged::Failed(format!(
+                "(retry delay {} ticks, {} client sessions unfinished): {why}",
+                case.retry_after, ran.waiting
+            ));
+        }
+        let servers = || ran.extras.iter().take(case.servers).enumerate();
+        let holds: Vec<(usize, u64, bool)> = servers()
+            .flat_map(|(server, extra)| {
+                extra.marks.iter().filter_map(move |(_, mark)| match *mark {
+                    Mark::Held { ticks, elected } => Some((server, ticks, elected)),
+                    _ => None,
+                })
+            })
+            .collect();
+        let (server, ticks, elected) = match holds.as_slice() {
+            [] => return Judged::Waited("no server took a request, so none held".to_owned()),
+            [one] => *one,
+            _ => return Judged::Failed(format!("one server holds, once: {holds:?}")),
+        };
+        if !elected {
+            return Judged::Waited(format!(
+                "the held server {server} stopped {ticks} ticks, its bound of {bound}, and no other server led a later term: it was not deposed"
+            ));
+        }
+        let marked = |wanted: fn(&Mark) -> bool| {
+            ran.extras[server]
+                .marks
+                .iter()
+                .filter(|(_, mark)| wanted(mark))
+                .count()
+        };
+        if marked(|mark| matches!(mark, Mark::Deposed { .. })) == 0 {
+            return Judged::Waited(format!("the held server {server} was not deposed"));
+        }
+        if marked(|mark| matches!(mark, Mark::Orphaned { .. })) == 0 {
+            return Judged::Failed(format!(
+                "the held server {server} refused no request it had taken"
+            ));
+        }
+        Judged::Passed
+    }
+
+    /// A held run settled ([`settled`]): run `attempt` under
+    /// `faults[attempt]`, whose hold is its bound, and judged by
+    /// [`held_run_judged`].
+    ///
+    /// # Errors
+    ///
+    /// [`Unsettled`]: the case failed.
+    pub fn held_settled(
+        core: &str,
+        injected: bool,
+        faults: [Faults; 2],
+    ) -> Result<(Case, Settled), Unsettled> {
+        let index = case_of(5, 32, 32);
+        let case = cases().into_iter().nth(index).unwrap();
+        let what = format!("{core} {} with a held leader", case.name);
+        let settled = settled(&what, injected, case.servers, |attempt| {
+            let faults = &faults[attempt];
+            let ran = run_case_with(core, index, &case, faults);
+            let judged = held_run_judged(&case, faults.hold.unwrap_or(0), &ran);
+            (ran, judged)
+        })?;
+        Ok((case, settled))
     }
 
     /// `stage`'s allocations and frees, summed over the servers.
@@ -1706,36 +2257,56 @@ fn custom_five_processes_commit_and_apply_the_same_commands() {
     processes_commit_and_apply_the_same_commands("custom", 5);
 }
 
-/// Ticks the held leader stops for: over three of the longest election
-/// timeout (30 ticks), so the others elect a leader on a loaded host too,
-/// and a fraction of the client's retry delay (400 ticks).
-const HOLD_TICKS: u64 = 100;
+/// Ticks the held leader stays stopped at most: [`HOLD_TIMEOUTS`] of the
+/// longest election timeout (30 ticks). The stop ends when another server
+/// leads a later term, so this bounds a run in which none does; it stays
+/// under the client's retry delay (400 ticks), so the held requests are
+/// refused before their clients would send them again unprompted.
+const HOLD_TICKS: u64 = HOLD_TIMEOUTS * 30;
+
+/// The longest election timeouts another server has to be elected in once
+/// a leader stops (karyos#1383): three times the longest wait measured
+/// from a hold to the next leader (98 ticks, OpenRaft on a loaded and
+/// niced host; at most 56 on studiom4 beside a build, 26 for the custom
+/// core and 23 for raft-rs; the README's "Process runs on a stalled
+/// host").
+const HOLD_TIMEOUTS: u64 = 10;
 
 /// karyos#1359: a leader that stops for longer than an election with
 /// requests taken, as a loaded host stops one, is deposed, and its clients
 /// are not left waiting their retry delay. The first server of the run to
-/// take a request stops for [`HOLD_TICKS`] before it writes or sends
-/// anything of it, so the next leader's log never holds those requests.
-/// The server finds it no longer leads the term it took them in and
-/// refuses each; every client sends again at once and follows the
-/// redirect. Without the refusal the requests stay pending for ever, each
-/// client waits its whole retry delay (400 ticks, 4 s of the run's 6 s)
-/// and then sends again unprompted, and the run's commits stop for that
-/// long under a leader that has nothing to commit: the stall of the issue.
+/// take a request stops before it writes or sends anything of it, so the
+/// next leader's log never holds those requests, and stays stopped until
+/// another server leads a later term (karyos#1383: as long as an election
+/// takes on this host, where a constant was outlasted by a loaded one), at
+/// most [`HOLD_TICKS`]. The server finds it no longer leads the term it
+/// took them in and refuses each; every client sends again at once and
+/// follows the redirect. Without the refusal the requests stay pending for
+/// ever, each client waits its whole retry delay (400 ticks, 4 s of the
+/// run's 6 s) and then sends again unprompted, and the run's commits stop
+/// for that long under a leader that has nothing to commit: the stall of
+/// the issue.
 ///
-/// Judged on what the refusal guarantees, which a slow host does not
-/// change (PR #1361 review): one server held and stopped leading; it
-/// refused at least one request it had taken; and the run's end is judged
-/// by [`w1::held_judged`]. No client sent a request again having heard
+/// Judged by [`w1::held_run_judged`] on what the refusal guarantees, which
+/// a slow host does not change (PR #1361 review). The run's end first
+/// ([`w1::held_judged`]): no client sent a request again having heard
 /// nothing since it last sent it, which is what a request that waited out
 /// its retry delay leaves on the client's trail ([`w1::silent_retries`]),
 /// and no proposal a core accepted is in no log entry; no server ends
 /// with a request taken in a term it no longer leads, every server is up,
 /// and servers at the same applied index hold the same state; when every
-/// client finished, the servers agree in full.
+/// client finished, the servers agree in full. Then the fault: one server
+/// held, another led a later term within the bound, the held server
+/// stopped leading, and it refused at least one request it had taken.
+///
+/// Its liveness checks are the election (another server led within the
+/// bound; the held server was deposed). When one fails on a host the
+/// run's own servers measured as stalled, the run is inconclusive and is
+/// made once more ([`w1::settled`], karyos#1383); on a host that did not
+/// stall it fails as it did.
 ///
 /// That every client finishes within the case's 600 steps is not asserted
-/// here: the hold spends 100 of them and a host whose disk stalls spends
+/// here: the hold spends some of them and a host whose disk stalls spends
 /// more, and that bound is the smoke run's
 /// (`processes_commit_and_apply_the_same_commands`), which runs under the
 /// same refusal. A client that did not finish is accounted for instead,
@@ -1747,55 +2318,587 @@ const HOLD_TICKS: u64 = 100;
 /// leads the term it took it in. A request that no server took is neither,
 /// and nothing accounts for it: that is the limit [`w1::held_judged`]
 /// states, and a run that ends so passes and prints "held run inconclusive
-/// on recovery" with how many clients ([`w1::Held::Inconclusive`]). Nor is
-/// a wait from invocation to return bounded: it counts the
-/// time with no leader at all, when a client is refused at every tick.
+/// on recovery" with how many clients ([`w1::Held::Inconclusive`]; not the
+/// stalled host's verdict, which is never a pass). Nor is a wait from
+/// invocation to return bounded: it counts the time with no leader at
+/// all, when a client is refused at every tick.
 fn a_deposed_leader_refuses_the_requests_it_took(core: &str) {
-    use karyos_raft_eval::process::{Mark, cases};
-
-    let index = case_of(5, 32, 32);
-    let case = cases().into_iter().nth(index).unwrap();
-    let ran = run_case_held(core, index, &case, Some(HOLD_TICKS));
-    let marked = |wanted: fn(&Mark) -> bool| -> Vec<usize> {
-        ran.extras
-            .iter()
-            .take(case.servers)
-            .map(|extra| extra.marks.iter().filter(|(_, mark)| wanted(mark)).count())
-            .collect()
+    let held = Faults {
+        hold: Some(HOLD_TICKS),
+        ..Faults::default()
     };
-    let held = marked(|mark| matches!(mark, Mark::Held { .. }));
+    let (case, settled) = w1::held_settled(core, false, [held; 2])
+        .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
+    let ran = settled.ran;
+    if let Ok(w1::Held::Inconclusive(unfinished)) =
+        w1::held_judged(case.servers, &ran.unfinished, &ran.states, &ran.extras)
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stdout(),
+            "{core} {}: held run inconclusive on recovery: {unfinished} clients unfinished, nothing accounts for their requests",
+            case.name
+        );
+    }
+}
+
+/// The emulated stall of a smoke acceptance run of `case` (karyos#1383):
+/// every server stops once, from its start, for half a second past the
+/// case's steps, so that no client can finish and the clients' end is
+/// the bound's, whatever the core. The failed gates of 2026-12-06 showed
+/// passes of 293 to 747 ms over and over (terms led up to 27) on a host
+/// that slowed the clients too; the servers stopped alone that way still
+/// finish in bursts (560 ms in every 700, each server at its own phase,
+/// left raft and openraft finishing), so the stall that must leave the
+/// clients unfinished is one longer than the run, and those passes are
+/// judged as stalls by `a_stall_is_a_servers_pass_of_an_election_timeout_or_longer`.
+fn smoke_stall(case: &karyos_sim::harness::workloads::Case) -> karyos_raft_eval::process::Stall {
+    karyos_raft_eval::process::Stall {
+        ms: case.steps * karyos_raft_eval::process::TICK_MS + 500,
+        every: 0,
+        once_held: false,
+    }
+}
+
+/// karyos#1383's acceptance for the smoke runs, on `core`, with the stall
+/// injected into the run's own servers, since a busy host does not stall
+/// them on demand:
+///
+/// - a stalled first run leaves its clients unfinished, is judged
+///   inconclusive, and the second run, on a host that does not stall,
+///   passes;
+/// - stalled twice, the case fails, with both runs inconclusive;
+/// - a cluster that cannot elect (every core datagram dropped) on a host
+///   that does not stall fails at its first run: no stall is measured, so
+///   nothing is run again. Should the host itself stall during that run,
+///   the second run fails too, so the case fails either way.
+fn a_stalled_smoke_run_is_run_again_and_a_defect_still_fails(core: &str) {
+    use karyos_raft_eval::process::cases;
+
+    let index = case_of(3, 32, 32);
+    let case = cases().into_iter().nth(index).unwrap();
+    a_stalled_run_is_run_again_and_a_defect_still_fails(core, &case, |faults| {
+        w1::smoke_settled(core, index, &case, true, faults)
+    });
+}
+
+/// The acceptance of a run whose liveness is its clients finishing (a
+/// smoke run, a W1 run) on `core`, for `case` settled by `settle`: as
+/// `a_stalled_smoke_run_is_run_again_and_a_defect_still_fails` states.
+fn a_stalled_run_is_run_again_and_a_defect_still_fails(
+    core: &str,
+    case: &karyos_sim::harness::workloads::Case,
+    settle: impl Fn([Faults; 2]) -> Result<w1::Settled, w1::Unsettled>,
+) {
+    use karyos_raft_eval::process::Sever;
+
+    let stalled = Faults {
+        stall: Some(smoke_stall(case)),
+        ..Faults::default()
+    };
+    let settled = settle([stalled, Faults::default()])
+        .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
+    let first = settled
+        .first
+        .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
+    assert!(
+        first.contains("inconclusive: host stalled") && first.contains("clients unfinished"),
+        "{first}"
+    );
+    let Err(twice) = settle([stalled; 2]) else {
+        panic!("{core}: stalled twice, the case passed");
+    };
+    assert_eq!((twice.runs, twice.inconclusive), (2, 2), "{}", twice.why);
+    assert!(twice.why.contains("inconclusive twice"), "{}", twice.why);
+    let severed = Faults {
+        sever: Some(Sever::Always),
+        ..Faults::default()
+    };
+    let Err(defect) = settle([severed; 2]) else {
+        panic!("{core}: a cluster that cannot elect passed");
+    };
+    assert!(defect.why.contains("clients unfinished"), "{}", defect.why);
+    if defect.inconclusive == 0 {
+        assert_eq!(defect.runs, 1, "{}", defect.why);
+        assert!(
+            defect.why.contains("no server measured a stall"),
+            "{}",
+            defect.why
+        );
+    }
+}
+
+#[test]
+fn raft_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_smoke_run_is_run_again_and_a_defect_still_fails("raft");
+}
+
+#[test]
+fn openraft_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_smoke_run_is_run_again_and_a_defect_still_fails("openraft");
+}
+
+#[test]
+fn custom_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_smoke_run_is_run_again_and_a_defect_still_fails("custom");
+}
+
+/// karyos#1383's acceptance for W1's operating point on 3 servers (PR
+/// #1394 review), as the smoke runs': W1's runs are settled the same way,
+/// judged by the simulator's pass conditions ([`w1::w1_judged`]). On the
+/// custom core; on Linux, where W1's runs on processes are made.
+#[cfg(target_os = "linux")]
+#[test]
+fn custom_a_stalled_w1_run_is_run_again_and_a_defect_still_fails() {
+    use karyos_raft_eval::process::w1_cases;
+
+    let index = case_of(3, 256, 32);
+    let case = w1_cases().into_iter().nth(index).unwrap();
+    a_stalled_run_is_run_again_and_a_defect_still_fails("custom", &case, |faults| {
+        w1::w1_settled("custom", index, &case, true, faults)
+    });
+}
+
+/// The bound of the hold in the held acceptance runs, in ticks: short, so
+/// that the emulated stall outlasts it and the run still ends well inside
+/// the clients' retry delay.
+const SHORT_HOLD_TICKS: u64 = 100;
+
+/// karyos#1383's acceptance for the held runs, on `core`:
+///
+/// - every other server stalls from the moment the leader stops, for
+///   longer than the hold's bound ([`SHORT_HOLD_TICKS`]): none is elected
+///   in it, the run is judged inconclusive, and the second run, on a host
+///   that does not stall, passes;
+/// - stalled twice, the case fails, with both runs inconclusive;
+/// - a leader that is never deposed (every core datagram dropped from the
+///   moment it stops) on a host that does not stall fails at its first
+///   run. Should the host itself stall during that run, the second run
+///   fails too, so the case fails either way.
+fn a_stalled_held_run_is_run_again_and_a_defect_still_fails(core: &str) {
+    use karyos_raft_eval::process::{Sever, Stall};
+
+    let stalled = Faults {
+        hold: Some(SHORT_HOLD_TICKS),
+        stall: Some(Stall {
+            ms: SHORT_HOLD_TICKS * 13,
+            every: 0,
+            once_held: true,
+        }),
+        sever: None,
+    };
+    let healthy = Faults {
+        hold: Some(HOLD_TICKS),
+        ..Faults::default()
+    };
+    let (_, settled) = w1::held_settled(core, true, [stalled, healthy])
+        .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
+    let first = settled
+        .first
+        .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
+    assert!(
+        first.contains("inconclusive: host stalled")
+            && first.contains("no other server led a later term"),
+        "{first}"
+    );
+    let Err(twice) = w1::held_settled(core, true, [stalled; 2]) else {
+        panic!("{core}: stalled twice, the case passed");
+    };
+    assert_eq!((twice.runs, twice.inconclusive), (2, 2), "{}", twice.why);
+    assert!(twice.why.contains("inconclusive twice"), "{}", twice.why);
+    let severed = Faults {
+        hold: Some(SHORT_HOLD_TICKS),
+        stall: None,
+        sever: Some(Sever::OnceHeld),
+    };
+    let Err(defect) = w1::held_settled(core, true, [severed; 2]) else {
+        panic!("{core}: a leader that is never deposed passed");
+    };
+    if defect.inconclusive == 0 {
+        assert_eq!(defect.runs, 1, "{}", defect.why);
+    }
+}
+
+#[test]
+fn raft_a_stalled_held_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_held_run_is_run_again_and_a_defect_still_fails("raft");
+}
+
+#[test]
+fn openraft_a_stalled_held_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_held_run_is_run_again_and_a_defect_still_fails("openraft");
+}
+
+#[test]
+fn custom_a_stalled_held_run_is_run_again_and_a_defect_still_fails() {
+    a_stalled_held_run_is_run_again_and_a_defect_still_fails("custom");
+}
+
+/// A run with nothing in it but what its servers left, and an outcome
+/// every safety check of the simulator passed: for the tests of the
+/// verdicts, which read only that.
+fn ran_with(extras: Vec<w1::Extra>) -> w1::Ran {
+    w1::Ran {
+        outcome: Ok(karyos_sim::harness::workloads::Outcome {
+            safety: Ok(()),
+            liveness: Ok(()),
+            observations: Vec::new(),
+            history: karyos_sim::lin::History::new(),
+            trace: Vec::new(),
+            digest: 0,
+            states: Vec::new(),
+            deduplicated: 0,
+            promoted: false,
+            faults: Vec::new(),
+            waiting_on: Vec::new(),
+        }),
+        probes: Vec::new(),
+        pools: Vec::new(),
+        trace: Vec::new(),
+        stuck: Vec::new(),
+        states: Vec::new(),
+        waiting: 0,
+        unfinished: Vec::new(),
+        diagnosis: String::new(),
+        extras,
+    }
+}
+
+/// A server that kept `pauses`, each as (milliseconds, of them in disk
+/// syncs, of them held by the test).
+fn paused(pauses: &[(u64, u64, u64)]) -> w1::Extra {
+    w1::Extra {
+        pauses: pauses
+            .iter()
+            .map(|&(ms, synced, held)| karyos_raft_eval::process::Pause {
+                stamp: 1,
+                nanos: ms * 1_000_000,
+                synced: synced * 1_000_000,
+                held: held * 1_000_000,
+            })
+            .collect(),
+        ..w1::Extra::default()
+    }
+}
+
+/// A host stalled when a pass of some server's loop took the shortest
+/// election timeout or longer beside the tests' own hold, and only then:
+/// a shorter pass, the hold itself and a client process's lines are no
+/// stall (karyos#1383).
+#[test]
+fn a_stall_is_a_servers_pass_of_an_election_timeout_or_longer() {
+    use w1::{STALL_MS, stalled};
+
+    assert_eq!(STALL_MS, 150);
+    assert_eq!(stalled(&[], 0), None);
+    assert_eq!(stalled(&[paused(&[]), paused(&[(149, 0, 0)])], 2), None);
+    // The held server's own stop is no stall, whatever its length; what
+    // the pass took beside it is.
+    assert_eq!(stalled(&[paused(&[(1_018, 0, 1_000)])], 1), None);
+    assert!(stalled(&[paused(&[(1_150, 0, 1_000)])], 1).is_some());
+    // Only the servers are read: the first `servers` processes.
     assert_eq!(
-        held.iter().sum::<usize>(),
-        1,
-        "{core}: one server holds, once: {held:?}\n{}",
-        ran.diagnosis
+        stalled(&[paused(&[(60, 0, 0)]), paused(&[(900, 0, 0)])], 1),
+        None
     );
-    let server = held.iter().position(|count| *count == 1).unwrap();
-    assert!(
-        marked(|mark| matches!(mark, Mark::Deposed { .. }))[server] > 0,
-        "{core}: the held server {server} was not deposed\n{}",
-        ran.diagnosis
+    let figures = stalled(
+        &[
+            paused(&[(150, 0, 0)]),
+            paused(&[(70, 0, 0)]),
+            paused(&[(293, 0, 0), (559, 472, 0), (149, 0, 0)]),
+        ],
+        3,
+    )
+    .unwrap();
+    assert_eq!(
+        figures,
+        "server 0: 1 passes of its loop took 150 ms or longer, the longest 150.0 ms (0.0 ms of it in disk syncs); server 2: 2 passes of its loop took 150 ms or longer, the longest 559.0 ms (472.0 ms of it in disk syncs)"
     );
-    assert!(
-        marked(|mark| matches!(mark, Mark::Orphaned { .. }))[server] > 0,
-        "{core}: the held server {server} refused no request it had taken\n{}",
-        ran.diagnosis
-    );
-    match w1::held_judged(case.servers, &ran.unfinished, &ran.states, &ran.extras) {
-        Err(why) => panic!(
-            "{core} {} (retry delay {} ticks, {} client sessions unfinished): {why}\n{}",
-            case.name, case.retry_after, ran.waiting, ran.diagnosis
+}
+
+/// A case is settled in at most two runs (karyos#1383): a pass passes; a
+/// failure of anything but liveness fails at once, stalled host or not; a
+/// liveness failure fails at once on a host that did not stall; on one
+/// that did it is inconclusive and run once more, and then only a pass
+/// passes.
+#[test]
+fn an_inconclusive_run_is_run_once_more_and_is_never_a_pass() {
+    use w1::{Judged, settled};
+
+    let healthy = || ran_with(vec![paused(&[(80, 0, 0)])]);
+    let stalled = || ran_with(vec![paused(&[(559, 472, 0)])]);
+    let waited = || Judged::Waited("32 clients unfinished".to_owned());
+    let failed = || Judged::Failed("1 proposals the core accepted are in no log entry".to_owned());
+    // What each case's runs are, and what it must come to: the runs made
+    // and the inconclusive ones, `None` for a pass.
+    type Run = (fn() -> w1::Ran, fn() -> Judged);
+    type Settling = (Vec<Run>, Option<(usize, usize)>, &'static str);
+    let cases: Vec<Settling> = vec![
+        (vec![(healthy, || Judged::Passed)], None, ""),
+        // A stalled host excuses nothing of a run that passed or of one
+        // that failed safety.
+        (vec![(stalled, || Judged::Passed)], None, ""),
+        (vec![(stalled, failed)], Some((1, 0)), "in no log entry"),
+        (vec![(healthy, failed)], Some((1, 0)), "in no log entry"),
+        // Liveness on a host that did not stall: failed, as it was.
+        (
+            vec![(healthy, waited)],
+            Some((1, 0)),
+            "no server measured a stall",
         ),
-        Ok(w1::Held::Accounted) => {}
-        Ok(w1::Held::Inconclusive(unfinished)) => {
-            use std::io::Write as _;
-            let _ = writeln!(
-                std::io::stdout(),
-                "{core} {}: held run inconclusive on recovery: {unfinished} clients unfinished, nothing accounts for their requests",
-                case.name
-            );
+        // Inconclusive, then a pass.
+        (
+            vec![(stalled, waited), (healthy, || Judged::Passed)],
+            None,
+            "",
+        ),
+        // Inconclusive twice.
+        (
+            vec![(stalled, waited), (stalled, waited)],
+            Some((2, 2)),
+            "inconclusive twice",
+        ),
+        // Inconclusive, then a failure of either kind.
+        (
+            vec![(stalled, waited), (healthy, waited)],
+            Some((2, 1)),
+            "the second run failed: 32 clients unfinished",
+        ),
+        (
+            vec![(stalled, waited), (stalled, failed)],
+            Some((2, 1)),
+            "the second run failed: 1 proposals",
+        ),
+    ];
+    for (number, (runs, wanted, why)) in cases.into_iter().enumerate() {
+        let mut made = 0;
+        let result = settled("a case", true, 1, |attempt| {
+            assert_eq!(attempt, made, "case {number}");
+            made += 1;
+            let (ran, judged) = runs[attempt];
+            (ran(), judged())
+        });
+        match (result, wanted) {
+            (Ok(settled), None) => {
+                assert_eq!(made, runs.len(), "case {number}");
+                assert_eq!(settled.first.is_some(), made == 2, "case {number}");
+            }
+            (Err(unsettled), Some(wanted)) => {
+                assert_eq!(
+                    (unsettled.runs, unsettled.inconclusive),
+                    wanted,
+                    "case {number}"
+                );
+                assert_eq!(made, unsettled.runs, "case {number}");
+                assert!(
+                    unsettled.why.contains(why),
+                    "case {number}: {}",
+                    unsettled.why
+                );
+            }
+            (Ok(_), Some(_)) => panic!("case {number} passed"),
+            (Err(unsettled), None) => panic!("case {number}: {}", unsettled.why),
         }
     }
+}
+
+/// A held run is judged whole (karyos#1383): its end first, which no host
+/// excuses; then the election the hold waits for, which is its liveness.
+#[test]
+fn a_held_run_separates_the_election_from_what_no_host_excuses() {
+    use karyos_raft_eval::process::{Mark, Window, cases};
+    use w1::{Extra, Judged, held_run_judged};
+
+    let case = cases().into_iter().nth(case_of(5, 32, 32)).unwrap();
+    let orphaned = Mark::Orphaned {
+        client: 9,
+        sequence: 1,
+        term: 2,
+        taken: 5,
+    };
+    let server = |marks: &[Mark]| Extra {
+        marks: marks.iter().map(|mark| (7, *mark)).collect(),
+        windows: vec![Window::default()],
+        ..Extra::default()
+    };
+    let run = |first: &[Mark], states_up: bool| {
+        let mut ran = ran_with(vec![
+            server(first),
+            server(&[]),
+            server(&[]),
+            server(&[]),
+            server(&[]),
+        ]);
+        ran.states = (0..5).map(|id| (id, Some(130), 7, states_up)).collect();
+        ran
+    };
+    let held = |elected| Mark::Held { ticks: 40, elected };
+    let deposed = Mark::Deposed { term: 2 };
+    assert_eq!(
+        held_run_judged(&case, 300, &run(&[held(true), deposed, orphaned], true)),
+        Judged::Passed
+    );
+    // No election in the bound, and one whose loser never heard of it:
+    // liveness.
+    for marks in [&[held(false)][..], &[held(true)][..], &[][..]] {
+        assert!(
+            matches!(
+                held_run_judged(&case, 300, &run(marks, true)),
+                Judged::Waited(_)
+            ),
+            "{marks:?}"
+        );
+    }
+    // Deposed with nothing refused, two holds, and a server down whatever
+    // the election did: failed.
+    for (marks, up) in [
+        (&[held(true), deposed][..], true),
+        (&[held(true), held(true), deposed, orphaned][..], true),
+        (&[held(false)][..], false),
+        (&[held(true), deposed, orphaned][..], false),
+    ] {
+        assert!(
+            matches!(
+                held_run_judged(&case, 300, &run(marks, up)),
+                Judged::Failed(_)
+            ),
+            "{marks:?} {up}"
+        );
+    }
+    // The simulator's safety checks come first, whatever the marks say
+    // (PR #1394 review), where the processes share one clock; elsewhere
+    // they are not read, and the verdict is the marks'. An outcome the
+    // harness could not build fails everywhere.
+    for marks in [&[held(true), deposed, orphaned][..], &[held(false)][..]] {
+        let mut violated = run(marks, true);
+        violated.outcome.as_mut().unwrap().safety = Err(undecided());
+        let judged = held_run_judged(&case, 300, &violated);
+        if w1::ONE_CLOCK {
+            let Judged::Failed(why) = judged else {
+                panic!("a safety violation passed: {marks:?}");
+            };
+            assert!(why.contains("the simulator's safety checks"), "{why}");
+        } else {
+            assert_eq!(judged, held_run_judged(&case, 300, &run(marks, true)));
+        }
+        let mut unbuilt = run(marks, true);
+        unbuilt.outcome = Err(karyos_sim::harness::workloads::RunError::Count);
+        assert!(
+            matches!(held_run_judged(&case, 300, &unbuilt), Judged::Failed(_)),
+            "{marks:?}"
+        );
+    }
+}
+
+/// A violation the simulator's safety checks report, for the verdicts'
+/// tests: which one does not matter to them.
+fn undecided() -> karyos_sim::harness::check::Violation {
+    karyos_sim::harness::check::Violation::Undecided { explored: 0 }
+}
+
+/// The simulator's cross-process checks are read only where the processes
+/// share one clock (PR #1394's gate of 076a594f): Linux, the one target
+/// where `crates/karyos-sys/src/host_clock.rs` reads one
+/// `CLOCK_MONOTONIC` for every process. On any other target each process
+/// stamps from its own origin, the merged order is not the run's, and a
+/// judge that read `outcome.safety` there failed OpenRaft's smoke and held
+/// runs on studiom4 with a follower's durable entry after the leader's
+/// reply. This pins both halves, so that neither changes alone.
+#[test]
+fn the_simulators_checks_are_read_only_under_one_clock() {
+    use karyos_sim::harness::workloads::RunError;
+
+    assert_eq!(w1::ONE_CLOCK, cfg!(target_os = "linux"));
+    let mut violated = ran_with(Vec::new());
+    violated.outcome.as_mut().unwrap().safety = Err(undecided());
+    if cfg!(target_os = "linux") {
+        assert!(w1::simulated(&violated).is_err());
+    } else {
+        assert_eq!(w1::simulated(&violated), Ok(()));
+    }
+    // An outcome the harness could not build fails on every target.
+    let mut unbuilt = ran_with(Vec::new());
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(w1::simulated(&unbuilt).is_err());
+}
+
+/// A smoke run and a W1 run are judged whole (PR #1394 review): the
+/// simulator's safety checks fail either, whatever else holds; a smoke
+/// run's silent retry is its liveness, as clients unfinished are; a W1
+/// run's unfinished clients are its liveness once the servers agree.
+#[test]
+fn a_run_fails_the_simulators_safety_checks_and_waits_on_its_clients() {
+    use karyos_raft_eval::process::{Leg, Step, cases, w1_cases};
+    use karyos_sim::harness::workloads::{Liveness, RunError};
+    use w1::{Extra, Judged, smoke_judged, w1_judged};
+
+    let failed = |judged: Judged| matches!(judged, Judged::Failed(_));
+    let three = || ran_with(vec![Extra::default(), Extra::default(), Extra::default()]);
+    let agreed = |mut ran: w1::Ran| {
+        ran.states = (0..3).map(|id| (id, Some(130), 7, true)).collect();
+        ran
+    };
+    let smoke = cases().into_iter().nth(case_of(3, 32, 32)).unwrap();
+    assert_eq!(smoke_judged(&smoke, &agreed(three())), Judged::Passed);
+    // A silent retry, clients finished or not.
+    for waiting in [0, 3] {
+        let mut retried = agreed(three());
+        retried.waiting = waiting;
+        retried.extras[1].trail.push(Leg {
+            session: 9,
+            step: Step::Retried {
+                server: 0,
+                sequence: 4,
+            },
+            first: 4_000,
+            last: 4_000,
+            count: 1,
+        });
+        let Judged::Waited(why) = smoke_judged(&smoke, &retried) else {
+            panic!("a silent retry passed or failed, {waiting} clients waiting");
+        };
+        if waiting == 0 {
+            assert!(why.contains("again 1 times"), "{why}");
+        }
+        // A safety violation fails it, whatever waits, where the
+        // processes share one clock; elsewhere it is not read.
+        retried.outcome.as_mut().unwrap().safety = Err(undecided());
+        if w1::ONE_CLOCK {
+            let Judged::Failed(why) = smoke_judged(&smoke, &retried) else {
+                panic!("a safety violation passed, {waiting} clients waiting");
+            };
+            assert!(why.contains("the simulator's safety checks"), "{why}");
+        } else {
+            assert!(matches!(smoke_judged(&smoke, &retried), Judged::Waited(_)));
+        }
+    }
+    let mut unbuilt = agreed(three());
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(failed(smoke_judged(&smoke, &unbuilt)));
+    // W1: clients unfinished where the case expects every one to finish.
+    let w1 = w1_cases().into_iter().nth(case_of(3, 256, 32)).unwrap();
+    let waited = |second: (Option<u64>, u64)| {
+        let mut ran = three();
+        ran.states = vec![
+            (0, Some(130), 7, true),
+            (1, second.0, second.1, true),
+            (2, Some(130), 7, true),
+        ];
+        ran.waiting = 3;
+        ran.outcome.as_mut().unwrap().liveness = Err(Liveness::Stalled { waiting: 3 });
+        ran
+    };
+    let Judged::Waited(why) = w1_judged(&w1, &waited((Some(96), 5))) else {
+        panic!("unfinished clients behind a healthy cluster were not its liveness");
+    };
+    assert!(why.contains("3 clients unfinished"), "{why}");
+    assert!(failed(w1_judged(&w1, &waited((Some(130), 8)))));
+    let mut violated = waited((Some(96), 5));
+    violated.outcome.as_mut().unwrap().safety = Err(undecided());
+    assert!(failed(w1_judged(&w1, &violated)));
+    let mut unbuilt = waited((Some(96), 5));
+    unbuilt.outcome = Err(RunError::Count);
+    assert!(failed(w1_judged(&w1, &unbuilt)));
 }
 
 #[test]
@@ -2303,7 +3406,7 @@ fn a_stall_diagnosis_names_each_servers_longest_loop_gap_and_disk_sync() {
 /// taken all the same and counted, and no other line is taken.
 #[test]
 fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
-    use karyos_raft_eval::process::{Leg, Mark, Peer, Step, Window};
+    use karyos_raft_eval::process::{Causes, Leg, Mark, Pause, Peer, Step, Window, pauses_line};
     use karyos_raft_eval::record::Item;
     use karyos_sim::harness::node::{Observation, Op, Ret};
 
@@ -2349,6 +3452,17 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         term: 1,
         written: 4,
         committed: 2,
+        // Redirected 1, the core's refusal 2, the vote guard 1, left 1.
+        causes: Causes([1, 0, 2, 1, 0, 0, 0, 1, 0]),
+        began: 1,
+        ended: 1,
+        overruns: 3,
+    };
+    let pause = Pause {
+        stamp: 2_900_000_000,
+        nanos: 559_000_000,
+        synced: 472_000_000,
+        held: 0,
     };
     let peer = Peer {
         id: 1,
@@ -2361,7 +3475,13 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
         largest: 1_400,
     };
     for line in [
-        Mark::Held { ticks: 100 }.line(1_851_000_000),
+        Mark::Held {
+            ticks: 100,
+            elected: true,
+        }
+        .line(1_851_000_000),
+        pause.line(0),
+        pauses_line(0, 1),
         Mark::Deposed { term: 1 }.line(2_860_000_000),
         orphaned.line(2_861_000_000),
         unanswered.line(7_000_000_000),
@@ -2501,14 +3621,16 @@ fn a_stall_diagnosis_names_the_requests_the_traffic_and_the_clients_sends() {
     assert!(!out.contains("client process 3"), "{out}");
     for wanted in [
         "requests taken 2, refused by a server once it stopped leading 1, refused by a server a drive error stopped 1, accepted by a core and in no log entry 1, never answered 1, sent again by a client that had heard nothing 1; datagrams a socket refused 1, the largest sent 1400 bytes; diagnosis lines that did not read back 2",
-        "  requests: took 2, refused once it stopped leading 1, refused when a drive error stopped it 1, accepted by its core and in no log entry 1, unanswered at the end 1; stopped leading [term 1 at 1860.0]; held 100 ticks at 851.0",
+        "requests turned away 5: redirected by a follower 1, refused by a server that knew no leader 0, refused by a leading core's own refusal of the write 2, refused by the adapter's vote guard 1, refused undecided by the adapter 0, refused by a leading core with no cause noted 0, told busy 0, taken and refused once the server stopped leading 1, refused by a server a drive error had stopped 0; leaderships begun 1 and ended 1; adapter calls its work budget cut short 3",
+        "  requests: took 2, refused once it stopped leading 1, refused when a drive error stopped it 1, accepted by its core and in no log entry 1, unanswered at the end 1; stopped leading [term 1 at 1860.0]; held 100 ticks at 851.0, until another server led a later term",
+        "  passes of its loop of 50 ms or longer: 1, kept 1: [559.0 ending at 1900.0 (472.0 in disk syncs)]",
         "  in no log entry at 1863.0: client 8 request 3, taken in term 1 at 852.0",
         "  refused at 1861.0: client 5 request 1, taken in term 1 at 850.0",
         "  refused at 1862.0, stopped by a drive error: client 7 request 2, taken in term 1 at 851.5",
         "  unanswered: client 6 request 1, taken in term 1 at 850.5",
         "  server 1: datagrams sent 310 (1 refused, the largest 1400 bytes), received 295; appended up to 77, acknowledged up to 70; longest silence while followed 62.0 ending at 3013.0",
         "  windows of 200 ms, by first tick",
-        "    80: 12 (1) 10; 3 + 4; 0; 7 / 2; 2 / 1 / 5; L 1 4 2",
+        "    80: 12 (1) 10; 3 + 4; 0; 7 / 2; 2 / 1 / 5; L 1 4 2; redirected 1; core's refusal 2; vote guard 1; left 1; led: began 1 ended 1; overruns 3",
         "  2 of its diagnosis lines did not read back",
         "  on the wire:",
         "    10.0 to 840.0 session 5 refused by server 0, 84 times",
@@ -2723,27 +3845,44 @@ fn a_held_run_accounts_for_its_unfinished_clients() {
 /// (karyos#1359; karyos#1363 removed the OpenRaft adapter's allowance).
 #[test]
 fn a_smoke_run_with_a_lost_proposal_fails() {
-    use w1::judged;
+    use w1::{Judged, judged};
 
     let agreed = [(0, Some(130), 7, true), (1, Some(130), 7, true)];
     let behind = [(0, Some(130), 7, true), (1, Some(96), 5, true)];
     let diverged = [(0, Some(130), 7, true), (1, Some(130), 8, true)];
     let down = [(0, Some(130), 7, true), (1, Some(130), 7, false)];
     let idle = [(0, Some(130), 7, true), (1, None, 0, true)];
-    assert_eq!(judged(2, 0, &agreed, 0), Ok(()));
-    assert!(judged(2, 3, &agreed, 0).is_err());
-    assert!(judged(2, 0, &behind, 0).is_err());
-    assert!(judged(2, 0, &diverged, 0).is_err());
-    assert!(judged(3, 0, &agreed, 0).is_err());
+    let failed = |judged: Judged| matches!(judged, Judged::Failed(_));
+    assert_eq!(judged(2, 0, &agreed, 0), Judged::Passed);
+    assert!(failed(judged(2, 0, &behind, 0)));
+    assert!(failed(judged(2, 0, &diverged, 0)));
+    assert!(failed(judged(3, 0, &agreed, 0)));
     // One lost proposal, with everything else as a run that passes.
-    let why = judged(2, 0, &agreed, 1).unwrap_err();
+    let Judged::Failed(why) = judged(2, 0, &agreed, 1) else {
+        panic!("a lost proposal passed");
+    };
     assert!(why.contains("1 proposals the core accepted"), "{why}");
-    assert!(judged(2, 3, &behind, 4).is_err());
+    assert!(failed(judged(2, 3, &behind, 4)));
     // A server down, or one that applied nothing, fails every way.
     for lost in [0, 4] {
-        assert!(judged(2, 0, &down, lost).is_err());
-        assert!(judged(2, 0, &idle, lost).is_err());
+        assert!(failed(judged(2, 0, &down, lost)));
+        assert!(failed(judged(2, 0, &idle, lost)));
     }
+    // Clients unfinished is the one liveness failure, and only when
+    // nothing else failed (karyos#1383): a server that is behind, or that
+    // applied nothing, with clients still waiting is the same wait; a lost
+    // proposal, a server down and two states at one index are never it,
+    // however many clients wait.
+    for states in [&agreed, &behind, &idle] {
+        assert!(
+            matches!(judged(2, 3, states, 0), Judged::Waited(_)),
+            "{states:?}"
+        );
+    }
+    assert!(failed(judged(2, 3, &agreed, 1)));
+    assert!(failed(judged(2, 3, &down, 0)));
+    assert!(failed(judged(2, 3, &diverged, 0)));
+    assert!(failed(judged(3, 3, &agreed, 0)));
 }
 
 /// A process's longest wait is between an invocation and its return, per

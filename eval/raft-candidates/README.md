@@ -133,6 +133,122 @@ karyos#975 (the first two).
 | `QuorumOfVoters`, `ConfigurationNotFromLog`, `LearnerBehind`, `ConfigurationConflict` | yes, through the custom core (ADR-0121, ADR-0125): harness-side mutants of the custom core in `crates/karyos-sim/tests/membership_elections.rs`: `quorum_of_voters_catches_learners_reported_as_voters`, `configuration_from_log_catches_a_restart_under_the_bootstrap`, `learner_caught_up_catches_a_lagging_promotion` and `configuration_from_log_catches_one_entry_reported_as_two_configurations` | the raft and openraft adapters take no configuration change |
 | `StandbyEffect`, `ReplyAfterFencing`, `OldGenerationReply`, `FeedMismatch`, `VerifiedLost`, `GapMisreported`, `GenerationBack` | yes, planted in the custom core's records: `crates/karyos-sim/tests/standby_custom.rs` runs the standby, lease and promotion path (W6) on the custom core and plants each violation in the record of that run (`a_standby_reply_before_a_promotion_is_caught_on_the_core` and its siblings) | the feed and fencing are the harness's, around the core, so the cases are planted in the record rather than core-side mutants; a core-side mutant cannot change what the feed or the lease releases |
 
+## Process runs on a stalled host (karyos#1383)
+
+A host that does not run the servers for longer than an election
+timeout (another project's build, a disk that stalls a sync) can fail a
+liveness check that the cores would meet on a host that ran them. The
+real-process runs therefore measure their own stall, say so, and run a
+case once more when a liveness check failed on a run that stalled;
+every other check fails the run whatever the host did.
+
+- **What each run checks.** The simulator's safety checks first
+  (`check::all` through `workloads::outcome`: one leader a term, a
+  linearizable history, no divergent prefix, and the rest), never
+  excused, on Linux only: they read every process's records in the order
+  of their stamps, and only Linux gives the processes one clock
+  (`w1::ONE_CLOCK`); elsewhere `host_monotonic_ns` in
+  `crates/karyos-sys/src/host_clock.rs` counts from each process's own
+  origin,
+  so the smoke and held runs there are judged per server only, as
+  before. Then, by kind of run:
+  - a **smoke run** (`w1::smoke_judged`): every server up, no proposal
+    a core accepted and in no log entry, no two servers with different
+    states at the same applied index, never excused; its liveness is
+    every client finished within the case's steps, then the servers at
+    one state, and no request a client sent again having heard nothing
+    since it last sent it (a silent retry: the client waited out its
+    retry delay of 400 ticks, which a stall that long, or datagrams the
+    host dropped while a server was stopped, also gives; none of the 792
+    runs measured below had one);
+  - a **W1 run** (`w1::w1_judged`): the simulator's pass conditions
+    (`workloads::pass`), whose failure is never excused, except a
+    client unfinished where the case expects every one to finish
+    (`Failed::Liveness`), which is its liveness once the smoke run's
+    checks above hold;
+  - a **held run** (`w1::held_run_judged`): its end first, never
+    excused: every server up and the same state at the same applied
+    index, no proposal lost, no silent retry, no request left with a
+    server that no longer leads the term that took it, and one hold
+    only, whose server refused a request it had taken once deposed. Its
+    liveness is the election alone: a server took a request and was
+    held, another server led a later term within the hold's bound, and
+    the held server was deposed. A run in which no server took any
+    request has no hold, and fails that check. Its clients need not
+    finish, since the hold spends some of the steps: a request still
+    unanswered with the server that leads the term that took it is
+    accounted for, and only once the run has passed every check above is
+    a client whose last request no server took counted: it left no mark,
+    and the run passes printing "held run inconclusive on recovery" with
+    how many such clients. That is not the stalled host's verdict, which
+    is never a pass.
+- **What a run measures.** Each server keeps every pass of its loop of
+  `PAUSE_FLOOR_MS` (50 ms) or longer, with the part of it its disk syncs
+  took and the part the tests' own hold took (`process::Pause`; `pause`
+  and `pauses` lines). A run is **stalled** when a server's pass, the
+  hold left out, took `STALL_MS` or longer. The stall is read from the
+  servers' own records and from nothing else: not the host's load, not
+  the environment, so nothing a caller sets turns a failure into
+  anything else.
+- **`STALL_MS`: 150 ms**, the shortest election timeout of all three
+  cores (15 ticks: raft-rs's `ELECTION_TICKS`, OpenRaft's `ELECTION_MS`,
+  the custom core's `ELECTION_MIN`): below it no core's timer fires for
+  a pause alone. Measured for this choice (2026-12-06, the nine liveness
+  tests, every run diagnosed): on Linux hosts with no build beside
+  (flumix and xaskar, `tsc`, load 2 to 20, 297 runs) no smoke run had a
+  pass of 50 ms or longer, and the longest beside a held run's hold was
+  7.7 ms; beside another project's CI at load 61 to 148, 85 ms. On
+  studiom4 beside a looping release build and another project's CI
+  (load 13 to 104, 225 runs, none failed) 15 runs had a pass of 150 ms
+  or longer, the longest 448 ms. The four runs that failed on studiom4
+  on 2026-12-06 had passes of 293, 559, 685 and 747 ms: every one is a
+  stall at 150 ms, and a rule at the longest timeout, 300 ms, would have
+  missed the first.
+- **The verdict** (`w1::settled`). A run that fails a check that is
+  never excused fails the test at once. A liveness failure on a run that
+  did not stall fails it at once too, as before. A liveness failure on a
+  stalled run is **inconclusive: host stalled**, printed with the
+  figures, and the case is run once more inside the same test: the
+  second run must pass; a second inconclusive run, or any failure, fails
+  the test with both records. `make raft-eval` prints the count of
+  inconclusive verdicts at its end (`check.sh`).
+- **The held run's hold** (`HOLD_TICKS`). The held server stays stopped
+  until another server records that it leads a later term, and for
+  `HOLD_TICKS` at most: 300 ticks, ten of the longest election timeout,
+  under the clients' retry delay of 400. Measured from the hold to the
+  next leader: on those Linux hosts raft-rs 19 to 21 ticks, the custom
+  core 22 to 23, OpenRaft 48 to 66; on studiom4 under the load above 20
+  to 23, 19 to 26 and 49 to 56; on swarmer03 beside 96 busy loops with
+  the tests niced (OpenRaft only, karyos#1369) up to 98, where a fixed
+  hold of 100 ticks was outlasted twice in 100 runs. A run in which no
+  other server leads within the bound fails, unless its servers stalled.
+- **Which path refused a request.** Each window of a server's traffic
+  splits the requests it turned away by cause (a follower's redirect, no
+  leader known, the core's own refusal while it read as leading, the
+  OpenRaft adapter's vote guard, undecided, busy, taken and refused once
+  it stopped leading, down), and records the leaderships that began and
+  ended inside it and the adapter calls its work budget cut short; the
+  diagnosis sums them.
+- **The clock source.** Each run's evidence line and diagnosis name the
+  host's clock source (Linux; elsewhere "not named").
+- **Acceptance** (`*_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails`,
+  `*_a_stalled_held_run_is_run_again_and_a_defect_still_fails`, each
+  core, and `custom_a_stalled_w1_run_is_run_again_and_a_defect_still_fails`
+  on Linux, where W1's runs on processes are made): a stall injected
+  into the run's own servers (`RAFT_EVAL_STALL`, set only by these
+  tests) gives inconclusive then pass, or inconclusive twice and fail;
+  a cluster that cannot elect, or a leader that is never deposed
+  (`RAFT_EVAL_SEVER`), on a host that did not stall, fails at its first
+  run. The judges' unit tests show a safety violation of the simulator
+  failing each kind of run on Linux whatever else holds.
+- **Added and not changed.** Before karyos#1383 the smoke and held runs
+  did not read the simulator's safety checks, and the smoke run did not
+  count silent retries; both are judged now, the safety checks on Linux. Not changed: the 6 s bound
+  of the smoke runs, the clients' retry delay of 400 ticks, every other
+  check on a run that did not stall, and the allocation figures of the evidence lines (main and this
+  change, 8 runs of each variant a side on one host, within each other's
+  run-to-run range).
+
 ## Amendment: RUSTSEC-2026-0543 (`chrono` unmaintained), karyos#690
 
 Published after the admission record, which found no advisory in the

@@ -1845,6 +1845,365 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
     }
 }
 
+/// What `karyosd` logs when the sealing of a recording stops while it
+/// runs (karyos#1380).
+const SEALING_STOPPED: &str = "archive sealing stopped for these recordings";
+
+/// What it logs, once, when its Archive's start found stopped recordings
+/// unsealed past a loss they recorded (karyos#1380).
+const UNSEALED: &str =
+    "archive recordings are unsealed from where a loss they recorded stopped their sealing";
+
+/// Asks over the control streams for an async recording of the daemon's
+/// stream, as no tool of the repository does; returns its id.
+fn start_async_recording(client: &mut Client<karyos_client::ipc::RemoteClient>) -> u64 {
+    use karyos_archive::recorder::{Mode, OnLap};
+    use karyos_archive::segment::SyncPolicy;
+
+    const CORRELATION: u64 = (0xC3 << 32) | 1;
+    let mut requests = Requests(
+        client
+            .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
+            .unwrap(),
+    );
+    let mut responses = Responses(
+        client
+            .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
+            .unwrap(),
+    );
+    let mut out = vec![0u8; MAX_REQUEST];
+    let length = ControlMessage::StartRecording(karyos_archive::control::StartRecording {
+        correlation_id: CORRELATION,
+        stream_id: STREAM,
+        session_id: SESSION,
+        mode: Mode::Async {
+            on_lap: OnLap::Resume,
+        },
+        sync_policy: SyncPolicy::Every {
+            interval_ns: 1_000_000,
+        },
+        segment_length: 0,
+        channel: "karyos:ipc",
+    })
+    .encode(&mut out)
+    .unwrap();
+    let start = Instant::now();
+    while !requests.send(&out[..length]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "request not sent"
+        );
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut answer = vec![0u8; MAX_ANSWER];
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "no start answer");
+        let _ = client.poll();
+        if let Some(read) = responses.next(&mut answer)
+            && let Ok(ControlMessage::ControlResponse(response)) =
+                ControlMessage::decode(&answer[..read])
+            && response.correlation_id == CORRELATION
+        {
+            assert_eq!(response.code, ResponseCode::Ok, "{}", response.message);
+            return response.id;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The lines of `logged` that hold `what`.
+fn lines_with<'a>(logged: &'a str, what: &str) -> Vec<&'a str> {
+    logged.lines().filter(|line| line.contains(what)).collect()
+}
+
+/// The text of `line` between `from` and the next `to` after it.
+fn between<'a>(line: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = line.split_once(from).map_or("", |(_, rest)| rest);
+    rest.split_once(to).map_or(rest, |(found, _)| found)
+}
+
+/// karyos#1380: `karyosd` writes one warning when the sealing of a
+/// recording stops at a loss the recording recorded, naming the
+/// recording, the range left unsealed and the loss; and one warning at
+/// every later start, naming the same recording, the same start of its
+/// unsealed range and a loss that starts where that one did: a loss the
+/// recording records next to it joins it in the store, so a later line
+/// can name a longer loss than the line written when the sealing
+/// stopped. The recording is one a client asks
+/// for over the control streams in the async mode, the only kind that
+/// records a loss: its reader does not hold the publisher back, and a
+/// publisher that writes faster than the Archive reads laps it. While
+/// the recording has lost nothing no such line is written.
+/// `karyos-catalog verify` reports the same range unsealed, with the
+/// loss as its reason.
+#[test]
+fn karyosd_logs_a_recording_whose_sealing_stopped_at_a_recorded_loss() {
+    const STARTED: &str = "karyosd started";
+
+    let dir = dir("sealing-stopped");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let extra = ["--archive-seal-interval", "10ms"];
+    let log_path = dir.with_extension("first.log");
+    let mut daemon = Daemon::start(&dir, &archive, &extra, &log_path);
+    let mut client = connect(&dir);
+    let recording = start_async_recording(&mut client);
+    let mut publication = client
+        .add_exclusive_publication("karyos:ipc", StreamId::new(STREAM))
+        .unwrap();
+    // A few messages at the Archive's pace: recorded and sealed, and
+    // nothing is logged.
+    let message = [7u8; 1024];
+    let (mut sent, start) = (0u32, Instant::now());
+    while sent < 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "sent {sent}");
+        let _ = client.poll();
+        match publication.offer(&message) {
+            Ok(_) => sent += 1,
+            Err(OfferError::NotConnected | OfferError::BackPressured | OfferError::AdminAction) => {
+            }
+            Err(error) => panic!("offer: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        lines_with(&log(&log_path), SEALING_STOPPED).is_empty(),
+        "{}",
+        log(&log_path)
+    );
+    // Bursts of several terms, faster than the Archive reads, until it
+    // has recorded a loss and its sealing has stopped there.
+    until(&mut daemon, &log_path, "the stopped sealing's line", || {
+        for _ in 0..512 {
+            let _ = publication.offer(&message);
+        }
+        let _ = client.poll();
+        log(&log_path).contains(SEALING_STOPPED)
+    });
+    // The line is written once for the recording, whatever it loses next.
+    for _ in 0..20 {
+        for _ in 0..512 {
+            let _ = publication.offer(&message);
+        }
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(publication);
+    drop(client);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let logged = log(&log_path);
+    let lines = lines_with(&logged, SEALING_STOPPED);
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    assert!(lines[0].contains("recordings=1 "), "{}", lines[0]);
+    let named = format!("listed=recording {recording} [");
+    assert!(lines[0].contains(&named), "{}", lines[0]);
+    // Where its seals end, and where the loss starts: the same at every
+    // later start. Where the loss ends is not: the recording went on
+    // losing, and a loss that adjoins this one is one loss with it.
+    let sealed = between(lines[0], &named, ",").to_owned();
+    let loss = between(lines[0], ") unsealed: it recorded the loss of [", ",").to_owned();
+    assert!(sealed.parse::<u64>().is_ok(), "{}", lines[0]);
+    assert!(loss.parse::<u64>().is_ok(), "{}", lines[0]);
+    assert!(lines_with(&logged, UNSEALED).is_empty(), "{logged}");
+    let _ = std::fs::remove_file(&log_path);
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&verify.stdout).into_owned();
+    let unsealed = format!("recording {recording} [{sealed}, ");
+    let stated = format!(") unsealed unverifiable: the recording recorded the loss of [{loss}, ");
+    assert!(
+        report.lines().any(|line| line.starts_with(&unsealed)
+            && line.contains(&stated)
+            && line.ends_with(
+                "), and its sealing stopped at its last seal before that loss: no seal is \
+                 made of a range that holds one"
+            )),
+        "{unsealed}..{stated}:\n{report}{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    for run in ["second", "third"] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &extra, &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines = lines_with(&logged, UNSEALED);
+        assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+        assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
+        assert!(lines[0].contains("recordings=1 "), "{run}: {}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("{named}{sealed}, ")),
+            "{run}: {sealed}: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(&format!(") unsealed: it recorded the loss of [{loss}, ")),
+            "{run}: {loss}: {}",
+            lines[0]
+        );
+        assert!(
+            lines_with(&logged, SEALING_STOPPED).is_empty(),
+            "{run}:\n{logged}"
+        );
+        let _ = std::fs::remove_file(&log_path);
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `karyosd` logs, once, when its Archive's start sealed the tails
+/// of recordings an earlier run left open (karyos#1391).
+const SEALED_AT_RECOVERY: &str = "archive start sealed the tails of recordings";
+
+/// A recording a crash left open in `archive`, after those it holds: four
+/// writes of 4096 in two segments of 8192, the first of them sealed and
+/// the rest not, as a run that died after its last interval leaves it.
+fn crashed_unsealed(archive: &Path) -> u64 {
+    use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
+    std::fs::create_dir_all(archive).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: STREAM,
+            session_id: SESSION,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [1, 2],
+                    registration: 3,
+                    incarnation: 1,
+                },
+            },
+            required: false,
+        })
+        .unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, archive, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = IntegrityJournal::open(StdDisk, archive).unwrap().journal;
+    for index in 0..4u8 {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
+        store.append(at, &bytes).unwrap();
+        if index == 0 {
+            journal.seal_segment(id, at, &bytes, false).unwrap();
+        }
+    }
+    store.sync().unwrap();
+    id
+}
+
+/// karyos#1391: the start of `karyosd` seals the tail of a recording a
+/// crash left open, and writes one warning for it with the count of the
+/// recordings, of the seal records and of the bytes; it starts, answers
+/// a probe and stops cleanly. `karyos-catalog verify` then reports the
+/// tail under its seals, one range in each segment, marked
+/// `sealed_at_recovery`, where it reported it `unsealed` before. The next start seals nothing and writes no such
+/// line.
+#[test]
+fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
+    const STARTED: &str = "karyosd started";
+
+    let verify = |archive: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+            .arg("verify")
+            .arg(archive)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let dir = dir("sealed-at-recovery");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    for expected in 1..=2 {
+        assert_eq!(crashed_unsealed(&archive), expected);
+    }
+    let before = verify(&archive);
+    for recording in 1..=2 {
+        assert!(
+            before.contains(&format!(
+                "recording {recording} [4096, 16384) unsealed unverifiable"
+            )),
+            "{before}"
+        );
+    }
+    for (run, sealed) in [("first", true), ("second", false)] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(SEALED_AT_RECOVERY))
+            .collect();
+        if sealed {
+            assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+            assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
+            for field in ["recordings=2 ", "seals=4 ", "bytes=24576 ", "unread=0"] {
+                assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
+            }
+        } else {
+            assert!(lines.is_empty(), "{run}:\n{logged}");
+        }
+        let after = verify(&archive);
+        for recording in 1..=2 {
+            for range in ["[4096, 8192)", "[8192, 16384)"] {
+                let range = format!("recording {recording} {range} ");
+                let line = after
+                    .lines()
+                    .find(|line| line.starts_with(&range))
+                    .unwrap_or_else(|| panic!("{run}: {range}:\n{after}"));
+                assert!(line.contains(" sealed_at_recovery "), "{run}: {line}");
+                assert!(!line.contains("unsealed"), "{run}: {line}");
+            }
+        }
+        assert_eq!(
+            after.matches("sealed_at_recovery").count(),
+            4,
+            "{run}:\n{after}"
+        );
+        let _ = std::fs::remove_file(&log_path);
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Asks for the stop of `recording` over the control streams, as
 /// [`replay`] asks for a replay, and waits for the answer `Ok`.
 fn stop_recording(client: &mut Client<karyos_client::ipc::RemoteClient>, recording: u64) {
