@@ -3,9 +3,10 @@
 //! A crate on the `karyos` facade and `karyos-archive` alone names every
 //! type the conflated view's signatures name, and implements the live
 //! Gateway's [`ConflatedSource`] for a view of its own (karyos#1350).
-//! This file names no `karyos_sys` and no `karyos_client` path: it
+//! This file names no path of `karyos-sys` or `karyos-client`: it
 //! compiles only while the two crates re-export those types, and
-//! `tests/supported_paths.rs` fails if it names another Karyos crate.
+//! `crates/karyos-tools/tests/supported_paths.rs` fails if a word of it
+//! is another Karyos crate.
 //!
 //! The source here is a double: the unit level of a product's tests
 //! (owner decision D81 of 2026-12-05). A real view cannot be built from

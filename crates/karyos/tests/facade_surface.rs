@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A crate on the `karyos` facade alone names every type the facade's
-//! top-level signatures name (karyos#1357). This file names no
-//! `karyos_client`, `karyos_sys` or `karyos_protocol` path: it compiles
-//! only while the facade exports those types, and
-//! `tests/supported_paths.rs` fails if it names another Karyos crate.
+//! top-level signatures name (karyos#1357). This file names no path of
+//! `karyos-client`, `karyos-sys` or `karyos-protocol`: it compiles only
+//! while the facade exports those types, and
+//! `crates/karyos-tools/tests/supported_paths.rs` fails if a word of it
+//! is another Karyos crate.
 //!
 //! `scripts/check-facade-surface.py` keeps the list complete. This file
 //! holds the other half: that each exported name is the type the

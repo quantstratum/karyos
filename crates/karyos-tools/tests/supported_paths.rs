@@ -6,8 +6,15 @@
 //! another Karyos crate would let one pass on a surface no product can
 //! reach.
 //!
-//! A file's code is what its lines hold before a `//`: the headers name
-//! the crates they do without.
+//! Every word of a file counts, in its comments and its strings too: the
+//! check reads no Rust, so nothing a file writes hides a path from it. A
+//! header that names a crate its file does without writes the package's
+//! name, with a dash.
+//!
+//! The check is in this package because this package is not published:
+//! it reads files of two crates, which only the workspace holds together,
+//! and a test of the published `karyos` package would fail from that
+//! package's own sources.
 
 #![allow(
     clippy::unwrap_used,
@@ -24,7 +31,7 @@ const EMBEDDED: &str = "embedded";
 
 /// What one file may name.
 struct Rule {
-    /// The file, from this crate's directory.
+    /// The file, from this package's directory.
     file: &'static str,
     /// The Karyos crates it may name, as paths spell them.
     crates: &'static [&'static str],
@@ -35,41 +42,31 @@ struct Rule {
 
 const RULES: [Rule; 3] = [
     Rule {
-        file: "tests/facade_surface.rs",
+        file: "../karyos/tests/facade_surface.rs",
         crates: &["karyos"],
         embedded: true,
     },
     Rule {
-        file: "tests/conflated_surface.rs",
+        file: "../karyos/tests/conflated_surface.rs",
         crates: &["karyos", "karyos_archive"],
         embedded: false,
     },
     Rule {
-        file: "../karyos-tools/tests/karyosd_product_harness.rs",
+        file: "tests/karyosd_product_harness.rs",
         crates: &["karyos", "karyos_archive"],
         embedded: false,
     },
 ];
 
-/// The code of `source`: each line up to its comment.
-fn code(source: &str) -> String {
-    source
-        .lines()
-        .map(|line| line.split("//").next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The words of `source`: its runs of letters, digits and underscores.
+fn words(source: &str) -> impl Iterator<Item = &str> {
+    source.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
 }
 
-/// The identifiers and keywords of `code`.
-fn words(code: &str) -> impl Iterator<Item = &str> {
-    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-}
-
-/// What the code of `source` names against `rule`: every other Karyos
-/// crate, and the embedded module where the rule does not allow it.
+/// What `source` names against `rule`: every other Karyos crate, and the
+/// embedded module where the rule does not allow it.
 fn outside(source: &str, rule: &Rule) -> Vec<String> {
-    let code = code(source);
-    let mut found: Vec<String> = words(&code)
+    let mut found: Vec<String> = words(source)
         .filter(|word| {
             let a_crate = *word == "karyos" || word.starts_with("karyos_");
             (a_crate && !rule.crates.contains(word)) || (*word == EMBEDDED && !rule.embedded)
@@ -96,16 +93,15 @@ fn the_external_crate_tests_name_only_the_supported_crates() {
             "{} names paths outside the supported crates",
             rule.file
         );
-        let code = code(&source);
         for name in rule.crates {
             assert!(
-                code.contains(&format!("use {name}::")),
+                source.contains(&format!("use {name}::")),
                 "{} imports nothing of {name}",
                 rule.file
             );
         }
         assert_eq!(
-            words(&code).any(|word| word == EMBEDDED),
+            words(&source).any(|word| word == EMBEDDED),
             rule.embedded,
             "{}: the embedded module",
             rule.file
@@ -114,7 +110,8 @@ fn the_external_crate_tests_name_only_the_supported_crates() {
 }
 
 /// The check itself: it finds another crate's path and the embedded
-/// module in code, and reads past them in a comment.
+/// module wherever a file writes them, a comment and the rest of a line
+/// after a string included.
 #[test]
 fn the_check_finds_a_path_outside_the_supported_crates() {
     let rule = &RULES[1];
@@ -124,19 +121,32 @@ fn the_check_finds_a_path_outside_the_supported_crates() {
         [""; 0]
     );
     assert_eq!(found("use karyos_sys::frame::Lane;"), ["karyos_sys"]);
+    // Neither a comment nor a string hides what follows it on a line.
     assert_eq!(
-        found("let lane = karyos_client::Lane::ZERO; // not karyos_sys"),
+        found("let slashes = \"//\"; let lane = karyos_client::Lane::ZERO;"),
         ["karyos_client"]
     );
-    assert_eq!(found("//! This file names no `karyos_sys` path."), [""; 0]);
+    assert_eq!(
+        found("let lane = Lane::ZERO; /* */ // */ use karyos_protocol::cnc;"),
+        ["karyos_protocol"]
+    );
+    // A comment counts: a header writes the package's name, with a dash.
+    assert_eq!(
+        found("//! This file names no `karyos_sys` path."),
+        ["karyos_sys"]
+    );
+    assert_eq!(
+        found("//! This file names no path of `karyos-sys`."),
+        [""; 0]
+    );
     assert_eq!(
         found("fn f(_: karyos::embedded::RemoteClient) {}"),
         [EMBEDDED]
     );
     assert_eq!(found("use karyos::{Client, embedded};"), [EMBEDDED]);
-    // The daemon's name and a channel are not crates.
+    // The daemon's name, a channel and a driver's type are not crates.
     assert_eq!(
-        found("env!(\"CARGO_BIN_EXE_karyosd\"); let uri = \"karyos:ipc\";"),
+        found("env!(\"CARGO_BIN_EXE_karyosd\"); let uri = \"karyos:ipc\"; // EmbeddedDriver"),
         [""; 0]
     );
     // Where the rule allows the module, it is not found.

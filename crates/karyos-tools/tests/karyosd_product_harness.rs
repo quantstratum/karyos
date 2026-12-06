@@ -16,9 +16,10 @@
 //! Two rules a product's own harness keeps, and this file with it:
 //!
 //! - It names only `karyos` and `karyos-archive` paths, and nothing of
-//!   the facade's `embedded` module (owner decision D83). The facade's
-//!   `tests/supported_paths.rs` reads this file and fails on any other
-//!   Karyos crate.
+//!   the facade's low-level module (owner decision D83).
+//!   `tests/supported_paths.rs` of this package reads this file and
+//!   fails if a word of it is another Karyos crate or that module's
+//!   name.
 //! - `karyosd` is a process. Here it is the binary cargo built from this
 //!   tree, which stands for the signed artifact of the release under
 //!   test: a product runs the `karyosd` of the release it pins.
@@ -34,8 +35,9 @@
 //!   lists for the stream's live recording. A harness whose daemon
 //!   records nothing declares it: the Gateway records the identity it is
 //!   given.
-//! - The client's type is written without the `embedded` path, the only
-//!   one that names it: `Client<impl Connection<Terms = SharedTerms>>`
+//! - The client's type is written without the low-level module's path,
+//!   the only one that names it:
+//!   `Client<impl Connection<Terms = SharedTerms>>`
 //!   where a function returns it, as here, and a type generic over
 //!   `C: Connection<Terms = SharedTerms>` where a struct holds it.
 //!
