@@ -112,6 +112,12 @@ fn run(dir: &Path, name: &str) -> (String, String) {
     (view, logged)
 }
 
+/// How the view starts the unknown interval of a journal that could not
+/// be opened: held in memory, at the position that names it.
+fn unopened() -> String {
+    format!(r#""gap":{{"position":{}"#, u64::MAX)
+}
+
 fn lines<'a>(logged: &'a str, what: &str) -> Vec<&'a str> {
     logged.lines().filter(|line| line.contains(what)).collect()
 }
@@ -137,6 +143,12 @@ fn segments(journal: &Path) -> Vec<PathBuf> {
 /// segment, leaves no outage marker and says nothing about a journal it
 /// could not open; it chains the `Started` the dead start left, with the
 /// one warning of karyos#1367. The start after it resumes the journal.
+///
+/// The directory has the outage marker beside it, as the starts of a
+/// version before the fix left it when they could not open this journal:
+/// the start that opens it records that outage as an unknown interval
+/// with reason `journal_unavailable_at_start`, at a position in the
+/// journal, and removes the marker.
 #[test]
 fn the_agent_opens_a_journal_whose_start_died_before_its_first_segment() {
     let dir = dir("unfinished");
@@ -172,8 +184,18 @@ fn the_agent_opens_a_journal_whose_start_died_before_its_first_segment() {
     assert!(segments(&journal).is_empty());
 
     let marker = karyos_agent::journal::outage_marker(&journal);
+    std::fs::write(&marker, "5").unwrap();
     for (name, chained) in [("first", 1), ("second", 0)] {
         let (view, logged) = run(&dir, name);
+        if name == "first" {
+            assert!(
+                view.contains(r#""reason":"journal_unavailable_at_start""#),
+                "{view}"
+            );
+            // Recorded: at a position of the journal, not the one of an
+            // interval held in memory.
+            assert!(!view.contains(&unopened()), "{view}");
+        }
         assert!(lines(&logged, NOT_OPENED).is_empty(), "{name}:\n{logged}");
         assert_eq!(lines(&logged, CHAINED).len(), chained, "{name}:\n{logged}");
         assert!(view.contains(r#""recording":1"#), "{name}: {view}");
@@ -226,10 +248,14 @@ fn the_agent_says_that_its_journal_could_not_be_opened() {
             view.contains("journal recording 1 has no segment left"),
             "{name}: {view}"
         );
+        // The interval of a journal that could not be opened, held in
+        // memory at the position that names it, with its alert.
         assert!(
-            view.contains("journal_unavailable_at_start"),
+            view.contains(r#""reason":"journal_unavailable_at_start""#),
             "{name}: {view}"
         );
+        assert!(view.contains(&unopened()), "{name}: {view}");
+        assert!(view.contains(r#""kind":"journal_gap""#), "{name}: {view}");
         assert!(marker.exists(), "{name}");
         assert!(segments(&journal).is_empty(), "{name}");
     }
