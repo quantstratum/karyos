@@ -653,7 +653,11 @@ impl<const PRE_VOTE: bool, const BATCH: u64> ConsensusCore for RaftCore<PRE_VOTE
         // Dropped while it hands its leadership over, or past raft-rs's
         // own uncommitted limit: either way, not taken.
         node.propose(self.now.to_le_bytes().to_vec(), command)
-            .map_err(|_| Refused::NotLeader(NotLeader { leader }))
+            .map_err(|_| {
+                // Its cause, for a process run's diagnosis (karyos#1383).
+                crate::process::noted::refusal(crate::process::Cause::Core);
+                Refused::NotLeader(NotLeader { leader })
+            })
     }
 
     fn step(&mut self, _from: NodeId, message: Self::Message, _log: &mut LogView<'_>) {

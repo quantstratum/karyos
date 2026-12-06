@@ -106,4 +106,16 @@ fi
 "$cargo" fmt -- --check
 "$cargo" clippy --all-targets --locked -- -D warnings
 RUSTDOCFLAGS="-D warnings" "$cargo" doc --no-deps --locked
-"$cargo" test --release --locked
+# The tests' output is kept beside what it prints, to count the verdicts
+# of the real-process runs at the end (karyos#1383): a liveness failure on
+# a host the run measured as stalled is "inconclusive: host stalled" and
+# is run once more inside its test, which fails unless that second run
+# passes. The count is printed whether the tests passed or not, and a SHA
+# reply states it. A test that injects the stall itself prints another
+# line, which is not counted.
+output="$(mktemp)"
+trap 'rm -f "$output"' EXIT
+status=0
+"$cargo" test --release --locked 2>&1 | tee "$output" || status=$?
+echo "raft-eval: inconclusive verdicts (host stalled; each run once more): $(grep -c 'raft-eval verdict: inconclusive: host stalled' "$output" || true)"
+exit "$status"

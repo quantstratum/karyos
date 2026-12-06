@@ -21,7 +21,17 @@
 //!
 //! `RAFT_EVAL_HOLD=<ticks>` in its environment is a fault for the tests
 //! (`process::NodeConfig::hold`, karyos#1359): the first server of the run
-//! to take a client's request stops for that many ticks, once.
+//! to take a client's request stops, once, until another server records
+//! that it leads a later term, and for that many ticks at most
+//! (karyos#1383). `RAFT_EVAL_STALL=<ms>:<every ms>:<start|held>` and
+//! `RAFT_EVAL_SEVER=<always|held>` are the tests' other faults
+//! (`process::Stall`, `process::Sever`): an emulated stall of the host,
+//! and a cluster that cannot elect.
+//!
+//! After its `stalls` line it prints a `pause` line for each pass of its
+//! loop that took `process::PAUSE_FLOOR_MS` or longer (`process::Pause`)
+//! and a `pauses` line with how many there were (karyos#1383): what a run
+//! measures of a stalled host in its own processes.
 //!
 //! The cores are the W1 variants at its primary batch limit of 16
 //! entries: `RaftRsBatch16`, `OpenRaftBatch16` and the custom core
@@ -44,7 +54,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use karyos_raft_eval::openraft_core::OpenRaftBatch16;
-use karyos_raft_eval::process::{NodeConfig, ProcessError, Served, Wire, cases, run_server};
+use karyos_raft_eval::process::{
+    NodeConfig, ProcessError, Served, Sever, Stall, Wire, cases, pauses_line, run_server,
+};
 use karyos_raft_eval::raft_rs::RaftRsBatch16;
 use karyos_raft_eval::record;
 use karyos_sim::harness::custom::{Custom, PoolStats, pool_stats};
@@ -87,6 +99,12 @@ fn config() -> Option<(String, NodeConfig)> {
             hold: std::env::var("RAFT_EVAL_HOLD")
                 .ok()
                 .and_then(|ticks| ticks.parse().ok()),
+            stall: std::env::var("RAFT_EVAL_STALL")
+                .ok()
+                .and_then(|stall| Stall::parse(&stall)),
+            sever: std::env::var("RAFT_EVAL_SEVER")
+                .ok()
+                .and_then(|sever| Sever::parse(&sever)),
         },
     ))
 }
@@ -154,6 +172,10 @@ fn report(
         writeln!(out, "pool {id} {pool:?}")?;
     }
     writeln!(out, "{}", served.stalls.line(id))?;
+    for pause in &served.pauses {
+        writeln!(out, "{}", pause.line(id))?;
+    }
+    writeln!(out, "{}", pauses_line(id, served.paused))?;
     for (stamp, mark) in &served.marks {
         writeln!(out, "{}", mark.line(*stamp))?;
     }
