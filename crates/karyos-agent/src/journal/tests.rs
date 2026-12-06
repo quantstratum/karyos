@@ -1283,11 +1283,13 @@ fn a_death_before_the_first_segment_of_a_replacing_journal_keeps_its_unknown_int
 }
 
 /// karyos#1373: an open recording with no segment is completed only when
-/// nothing shows it held records. One that was sealed and whose segment
+/// nothing shows it had one. One that was sealed and whose segment
 /// files are gone lost them: the open fails with [`JournalError::Lost`],
-/// at every start, and creates nothing. One with a floor record, which a
-/// purge or an offload writes, is refused by the store's recovery, and
-/// nothing is created either.
+/// at every start, and creates nothing. So does one whose integrity
+/// journal holds no seal of it, only the chain record of its catalog
+/// entry: an open chains the catalog once the first segment exists, never
+/// before. One with a floor record, which a purge or an offload writes,
+/// is refused by the store's recovery, and nothing is created either.
 #[test]
 fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
     // Sealed, then its files removed.
@@ -1314,6 +1316,44 @@ fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
     assert_eq!(catalog.recordings().len(), 1);
     assert!(catalog.recordings()[0].stop.is_none());
     drop(catalog);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Chained and never sealed: the integrity journal cut back to the
+    // chain record of the recording's `Started`, which the open wrote
+    // after the segment's creation.
+    let dir = self::dir("lost-chained");
+    let journal = Journal::open(&dir, 10).unwrap();
+    let recording = journal.recording();
+    assert!(!journal.unsealed());
+    drop(journal);
+    let (records, fault) = read_records(&mut StdDisk, &dir).unwrap();
+    assert_eq!(fault, None);
+    let chained = records
+        .iter()
+        .take_while(|record| record.kind == SealKind::Catalog)
+        .count();
+    assert_eq!(chained, 1, "{records:?}");
+    assert_eq!(records[0].subject, recording);
+    assert!(records.len() > chained, "{records:?}");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(karyos_archive::integrity::journal::JOURNAL_FILE))
+        .unwrap();
+    file.set_len(u64::try_from(karyos_archive::integrity::SEAL_RECORD_LENGTH).unwrap())
+        .unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let (data, index) = first_segment(&dir, recording);
+    std::fs::remove_file(&data).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    for now in [20, 30] {
+        let refused = Journal::open(&dir, now);
+        assert!(
+            matches!(refused, Err(JournalError::Lost { recording: lost }) if lost == recording),
+            "{refused:?}"
+        );
+        assert!(!data.exists() && !index.exists());
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     // Never sealed, but with a floor record: segments below it existed.
@@ -1345,8 +1385,8 @@ fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
 }
 
 /// karyos#1373: an integrity journal that stops at a record that does not
-/// decode cannot say that a recording with no segment was never written:
-/// a seal of it may follow that record. The open then creates nothing and
+/// decode cannot say that a recording with no segment never had one: a
+/// record of it may follow that record. The open then creates nothing and
 /// says so, at every start; a record of the recording's bytes read before
 /// the damage still names it lost. A partial record at the integrity
 /// journal's end is not such damage: the unfinished recording is
