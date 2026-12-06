@@ -5494,7 +5494,9 @@ fn immutable_files(_paths: &[PathBuf]) -> Result<Vec<PathBuf>, (PathBuf, String)
 
 /// Those of `paths` that `read` says have the immutable attribute
 /// (`Some(true)`). A file no longer there has none; any other error is
-/// returned with its file, since its attribute is then unknown.
+/// returned with its file, since its attribute is then unknown. Only
+/// Linux reads the attribute; the tests hold it on every platform.
+#[cfg(any(target_os = "linux", test))]
 fn held_of(
     paths: &[PathBuf],
     mut read: impl FnMut(&Path) -> std::io::Result<Option<bool>>,
