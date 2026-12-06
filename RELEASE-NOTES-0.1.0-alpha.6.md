@@ -35,11 +35,24 @@ the Cluster. New since 0.1.0-alpha.5:
   `scripts/check-facade-surface.py`, which fails on a top-level signature
   that names a type the facade does not export.
 - `karyos::embedded` is not part of the facade's supported surface (owner
-  decision D83 of 2026-12-05). Five types that top-level signatures name
+  decision D83 of 2026-12-05). Four types that top-level signatures name
   stay exported only there, because their own API is at the level of
   `karyos-sys`: `ClientPublication`, `ClientSubscription`,
-  `ClientConductor`, `ClientConcurrentPublication` and, on Linux,
-  `RemoteClient`.
+  `ClientConductor` and `ClientConcurrentPublication`.
+- `karyos::RemoteClient` (Linux), the connection of the `Client` that
+  `Client::connect` returns, is exported at the facade's top level by its
+  name only, so that a product writes `Client<RemoteClient>` (owner
+  decision of 2026-12-06, karyos#1385). The supported use is through
+  `Client`: `RemoteClient`'s own methods are not part of the supported
+  surface, and none of the types they name is exported. The facade surface
+  check lists it as the one type exported by its name only, whose own API
+  it does not read.
+- The supported way for a product that runs against `karyosd` to record a
+  group is stated: its Gateway records every payload inline, up to
+  `karyos_archive::group::record::MAX_INLINE` (65,535 bytes), and never by
+  reference to a recording the daemon keeps (karyos#1368). What that asks
+  of the product's group settings, and what happens to a larger payload,
+  is the third limit of "Known limits".
 - The facade and `karyos-client` re-export the types a conflated view's
   signatures name, and `karyos_archive::group::gateway::live` re-exports
   `ConflationConfig` and `ValueHandler`, so a crate on the facade and
@@ -214,8 +227,8 @@ A verifier needs the release key's current public export. An export taken
 before 2026-12-06, such as the `karyos-release-key.asc` attached to the
 0.1.0-alpha.5 release, does not hold the subkey, and
 `scripts/verify-release.sh` refuses this release's signatures with it
-(`the signature does not verify`). In the current export the user id
-`jb@layerv.com` of the release key is revoked; the key itself is not.
+(`the signature does not verify`). In the current export one user id of
+the release key is revoked; the key itself is not.
 
 Verify a release directory offline as for 0.1.0-alpha.5, with
 `KARYOS_RELEASE_PUBKEY` the current export and
@@ -251,6 +264,21 @@ per segment has no seal before its first segment closes, so there the
 whole recording is unsealed. The owner decided on 2026-12-06 that a start
 will seal the bytes it recovers, under a new ADR that says what such a
 seal attests; that is not in this release.
+
+**A product's Gateway against `karyosd` records a payload inline, up to
+65,535 bytes (karyos#1368).** A product that runs against `karyosd`
+records its group through its own Gateway, which holds each payload in the
+event itself, up to `MAX_INLINE` (65,535 bytes), and never by reference to
+a recording the daemon keeps. A larger payload is recorded as unavailable,
+its length kept, under best effort capture, and strict capture ends the
+journal at it. The condition is the product's group settings: an event
+budget (`max_event` of the Gateway and of `CaptureConfig`) of at least
+65,715 bytes (65,651 for a message with no trace extension) and a capture
+ring of at least 1 MiB. With a smaller budget a message that does not fit
+is given to the service and recorded as a gap under best effort; a smaller
+ring is refused when the group starts. The documentation of `Gateway::new`
+gave a sizing 8 bytes short for a message with a trace extension (147
+where it now says 155): a budget computed from it needs those 8 bytes.
 
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
