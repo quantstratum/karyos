@@ -27,6 +27,8 @@
 # number of tests that must pass in it. `--list` prints it.
 #
 # What makes a step fail:
+# - its log was not written whole: the verdict is read from the log, so a
+#   log cut short gives none, whatever the run's status;
 # - its run fails (a test fails, the build fails, Docker refuses the
 #   profile or a capability);
 # - a step other than `workspace` prints a KARYOS-SKIP line: its tests were
@@ -53,15 +55,19 @@
 #
 # Usage: scripts/linux-gate.sh [--clean] [--only <step>]...
 #        scripts/linux-gate.sh --list
-#        scripts/linux-gate.sh --judge <step> <log> <exit status>
+#        scripts/linux-gate.sh --judge <step> <log> <exit status> [<status of the log's writer>]
 #
 # --clean removes this tree's target volume when the gate ends, whatever
 #   its result, as scripts/linux-test.sh --clean does: use it from a
 #   one-off clone.
 # --only <step> runs that step alone; repeatable, in the table's order.
 # --judge prints the verdict the gate gives a step whose run wrote <log>
-#   and ended with <exit status>; scripts/linux-gate-selftest.sh checks
-#   the rules above with it. It runs nothing.
+#   and ended with <exit status>, the log's writer with the status after
+#   it (0 when left out); scripts/linux-gate-selftest.sh checks the rules
+#   above with it. It runs nothing.
+#
+# A TERM, INT or HUP stops the gate: no further step starts, the container
+# of the step that runs is stopped, and the gate ends with no verdict.
 #
 # The gate sets the variables of its table itself and refuses to start
 # with one of them set, so that a step is the same run on every host:
@@ -162,10 +168,10 @@ skip_families() {
 }
 
 # Prints the verdict line of step $1, whose run wrote log $2 and ended
-# with status $3 (and took $4 seconds, if given). Fails when the step
-# fails.
+# with status $3 (and took $4 seconds, if given), the log's writer with
+# status $5 (0 if not given). Fails when the step fails.
 judge() {
-    local name="$1" log="$2" status="$3" wall="${4:-}"
+    local name="$1" log="$2" status="$3" wall="${4:-}" written="${5:-0}"
     local passed failed ignored skipped verdict reason
     passed="$(tally "$log" passed)"
     failed="$(tally "$log" failed)"
@@ -174,7 +180,10 @@ judge() {
     skipped="$(skip_lines "$log" | sort -u | wc -l | tr -d ' ')"
     verdict=ok
     reason=""
-    if [ "$status" != 0 ]; then
+    if [ "$written" != 0 ]; then
+        verdict=FAILED
+        reason="its log was not written whole (its writer ended with status $written, its run with status $status): a log cut short gives no verdict"
+    elif [ "$status" != 0 ]; then
         verdict=FAILED
         reason="its run ended with status $status"
     elif [ "$name" != workspace ] && [ "$skipped" != 0 ]; then
@@ -238,15 +247,15 @@ while [ $# -gt 0 ]; do
             exit 0
             ;;
         --judge)
-            if [ $# -ne 4 ] || ! step_table "$2"; then
-                echo "usage: scripts/linux-gate.sh --judge <step> <log> <exit status>" >&2
+            if [ $# -lt 4 ] || [ $# -gt 5 ] || ! step_table "$2"; then
+                echo "usage: scripts/linux-gate.sh --judge <step> <log> <exit status> [<status of the log's writer>]" >&2
                 exit 2
             fi
-            judge "$2" "$3" "$4"
+            judge "$2" "$3" "$4" "" "${5:-0}"
             exit $?
             ;;
         *)
-            echo "usage: scripts/linux-gate.sh [--clean] [--only <step>]... | --list | --judge <step> <log> <exit status>" >&2
+            echo "usage: scripts/linux-gate.sh [--clean] [--only <step>]... | --list | --judge <step> <log> <exit status> [<status of the log's writer>]" >&2
             exit 2
             ;;
     esac
@@ -268,7 +277,6 @@ for name in $steps; do
     esac
 done
 
-# shellcheck source=scripts/linux-target-volume.sh
 # shellcheck source=scripts/linux-target-volume.sh
 . "$root/scripts/linux-target-volume.sh"
 # The name scripts/linux-test.sh gives this tree's target volume.
@@ -295,17 +303,54 @@ tree_state() {
 }
 
 logs="$(mktemp -d)"
+gate_status=1
+stopped=0
+stopper=""
+
+# Runs on TERM, INT and HUP. From then on no step starts, and the container
+# of the step that runs is stopped: at once if it has one, and every two
+# seconds until the gate ends, since a step that has just started has none
+# yet. It does not depend on where the signal found the gate: one that
+# lands between two steps, or before the gate waits for a step, interrupts
+# no wait, and the step would otherwise run to its end (karyos#1401).
+stop_gate() {
+    stopped=1
+    # A gate that is stopping has nothing to learn from a second signal,
+    # and its loop must outlive one sent to the whole process group (as
+    # timeout does): ignored here, before the loop starts, it is ignored
+    # there from its first instruction.
+    trap '' TERM INT HUP
+    if [ -z "$stopper" ]; then
+        : > "$logs/stopping"
+        (
+            while [ -e "$logs/stopping" ]; do
+                docker stop "$container" || true
+                sleep 2
+            done
+        ) > /dev/null 2>&1 &
+        stopper=$!
+    fi
+}
+
 finish() {
+    # Ends stop_gate's loop, which reads a file of this directory.
     rm -rf "$logs"
+    if [ -n "$stopper" ]; then
+        wait "$stopper" 2> /dev/null || true
+    fi
+    if [ "$stopped" = 1 ]; then
+        # Once more, after the loop: a signal sent to the whole group ends
+        # the step's own processes before its container, which the loop
+        # may not have seen yet.
+        docker stop "$container" > /dev/null 2>&1 || true
+    fi
     if [ "$clean" = 1 ]; then
         karyos_target_volume_clean "$target" "$root" || gate_status=1
     fi
     exit "$gate_status"
 }
-gate_status=1
-stopped=0
 trap finish EXIT
-trap 'stopped=1' TERM INT HUP
+trap stop_gate TERM INT HUP
 
 before="$(tree_state)"
 echo "linux-gate: $before; steps:$run"
@@ -313,6 +358,10 @@ summary="$logs/summary"
 : > "$summary"
 failures=""
 for name in $run; do
+    if [ "$stopped" = 1 ]; then
+        echo "linux-gate: stopped before step $name" | tee -a "$summary"
+        break
+    fi
     step_table "$name"
     log="$logs/$name.log"
     echo "linux-gate: == $name: ${step_env[*]:-} scripts/linux-test.sh ${step_args[*]}"
@@ -321,38 +370,31 @@ for name in $run; do
         set +e
         env KARYOS_LINUX_NAME="$container" ${step_env[@]+"${step_env[@]}"} \
             "$root/scripts/linux-test.sh" "${step_args[@]}" 2>&1 | tee "$log"
-        exit "${PIPESTATUS[0]}"
+        ran=("${PIPESTATUS[@]}")
+        # The status of the log's writer, beside the run's.
+        echo "${ran[1]}" > "$log.written"
+        exit "${ran[0]}"
     ) &
     pid=$!
-    # A signal ends the wait and sets `stopped`: the gate then stops the
-    # step's container, as soon as there is one and until the step ends,
-    # and waits for the step once more.
-    stopper=""
+    # A signal ends the wait with the step still running: the gate waits
+    # again until the step itself has ended, which for a stopped gate is
+    # when stop_gate's loop has stopped its container.
     while :; do
         status=0
         wait "$pid" 2> /dev/null || status=$?
-        if [ "$stopped" = 1 ] && [ -z "$stopper" ]; then
-            (
-                while :; do
-                    docker stop "$container" > /dev/null 2>&1 || true
-                    sleep 2
-                done
-            ) &
-            stopper=$!
+        if kill -0 "$pid" 2> /dev/null; then
             continue
         fi
         break
     done
-    if [ -n "$stopper" ]; then
-        kill "$stopper" 2> /dev/null || true
-        wait "$stopper" 2> /dev/null || true
-    fi
     if [ "$stopped" = 1 ]; then
         echo "linux-gate: stopped in step $name" | tee -a "$summary"
         break
     fi
+    # Unknown when the step could not even record it.
+    written="$(cat "$log.written" 2> /dev/null || echo unknown)"
     # The step's verdict now, and again in the summary.
-    if verdict="$(judge "$name" "$log" "$status" "$(($(date +%s) - started))")"; then
+    if verdict="$(judge "$name" "$log" "$status" "$(($(date +%s) - started))" "$written")"; then
         :
     else
         failures="$failures $name"

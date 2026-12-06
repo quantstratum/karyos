@@ -7,6 +7,7 @@
 # A step that is given what its tests need (every step but `workspace`)
 # passes when its run ended with status 0, at least its floor of tests
 # passed and none said that it did not run. It fails, and says why, when
+# its log was not written whole, when
 # its run failed, when one test fewer than its floor passed (the passes of
 # every test binary of the step are added), and when a test printed a
 # KARYOS-SKIP line, also where libtest wrote the test's name before the
@@ -22,6 +23,14 @@
 # workspace run of every Linux gate before this script, argument for
 # argument. A step the table does not hold is refused, and so is a start
 # with one of the table's variables set.
+#
+# The gate's own run, on a copy of it beside a scripts/linux-test.sh and
+# with a docker, a git and a tee of this check before the real ones, so
+# that nothing of Docker runs: a step whose log's writer fails is refused
+# and the same step with its log written whole passes; a gate stopped
+# while a step runs stops that step's container, starts no further step
+# and ends with status 143 and no verdict; and a gate stopped before its
+# first step, where no wait is there to be interrupted, starts none.
 #
 # The tests' side of the contract, read from the sources: every line a test
 # writes starts `KARYOS-SKIP <family>: <test>: `, and no test says that it
@@ -139,6 +148,17 @@ for step in uring-narrow uring-denied xdp-narrow xdp-denied etf immutable; do
     refuses "$step with a failed run" "$step" 101
     says "$step with a failed run" "its run ended with status 101"
 
+    # Its floor of passes and a run that ended well, in a log that was not
+    # written whole.
+    {
+        result "$floor"
+    } > "$work/log"
+    controls=$((controls + 1))
+    if "$gate" --judge "$step" "$work/log" 0 141 > "$work/out" 2>&1; then
+        fail "$step with a log not written whole: accepted"
+    fi
+    says "$step with a log not written whole" "its log was not written whole (its writer ended with status 141"
+
     # A test that did not run, with its floor of passes.
     {
         echo "KARYOS-SKIP etf: sockets::etf::tests::a_test: veth unavailable: errno 1"
@@ -204,6 +224,121 @@ for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_
     fi
     says "a start with $name set" "$name is set"
 done
+
+# The gate's own run, on a copy of it with a step, a docker, a git and a
+# tee of this check. The step records that it started, has the gate
+# stopped where the control says so, and ends when its container is
+# stopped (or at once, or after 20 seconds).
+stub="$work/stub"
+mkdir -p "$stub/tree/scripts" "$stub/bin" "$stub/git"
+cp "$gate" "$here/linux-target-volume.sh" "$stub/tree/scripts/"
+cat > "$stub/tree/scripts/linux-test.sh" << 'EOF'
+#!/usr/bin/env bash
+echo "$KARYOS_LINUX_NAME" >> "$STUB/started"
+if [ -n "${STUB_STEP_STOPS_GATE:-}" ]; then
+    kill -TERM "$(cat "$STUB/gate.pid")"
+fi
+n=0
+while [ -z "${STUB_STEP_ENDS:-}" ] && [ ! -e "$STUB/stopped" ] && [ "$n" -lt 100 ]; do
+    sleep 0.2
+    n=$((n + 1))
+done
+# How it ended: by the stop of its container, or by itself.
+if [ -e "$STUB/stopped" ]; then
+    echo stopped > "$STUB/ended"
+else
+    echo alone > "$STUB/ended"
+fi
+echo "test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s"
+EOF
+cat > "$stub/bin/docker" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = stop ]; then
+    echo "${2:-}" >> "$STUB/stopped"
+fi
+EOF
+# The writer of a step's log fails where the control says so, after it
+# wrote the log; the gate's other uses of tee (-a) are the real one.
+cat > "$stub/bin/tee" << EOF
+#!/usr/bin/env bash
+if [ -n "\${STUB_TEE_FAILS:-}" ] && [ "\${1:-}" != -a ]; then
+    cat > "\$1"
+    exit 1
+fi
+exec "$(command -v tee)" "\$@"
+EOF
+# A git that stops the gate when the gate first asks for its head, before
+# any step.
+cat > "$stub/git/git" << 'EOF'
+#!/usr/bin/env bash
+kill -TERM "$(cat "$STUB/gate.pid")"
+exit 1
+EOF
+chmod +x "$stub/tree/scripts/linux-test.sh" "$stub/bin/docker" "$stub/bin/tee" "$stub/git/git"
+
+# stub_gate PATH-PREFIX [NAME=VALUE]...: the copy's run of two steps, its
+# output in $work/out and its status in $status. The gate's pid is written
+# before the gate starts.
+stub_gate() {
+    local path="$1"
+    shift
+    rm -f "$stub/started" "$stub/stopped" "$stub/ended" "$stub/gate.pid"
+    status=0
+    (
+        unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM
+        # shellcheck disable=SC2016 # expanded by the shell it starts
+        env STUB="$stub" PATH="$path:$PATH" "$@" sh -c 'echo $$ > "$STUB/gate.pid"; exec "$0" "$@"' \
+            "$stub/tree/scripts/linux-gate.sh" --only uring-denied --only xdp-denied
+    ) > "$work/out" 2>&1 || status=$?
+}
+
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1
+if [ "$status" != 0 ]; then
+    fail "the copy's run of two steps that pass: status $status"
+fi
+says "the copy's run of two steps that pass" "linux-gate: PASSED: uring-denied xdp-denied"
+if [ "$(wc -l < "$stub/started" | tr -d ' ')" != 2 ]; then
+    fail "the copy's run of two steps that pass: not two steps started"
+fi
+
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_TEE_FAILS=1
+if [ "$status" != 1 ]; then
+    fail "a step whose log's writer fails: status $status"
+fi
+says "a step whose log's writer fails" "its log was not written whole (its writer ended with status 1, its run with status 0)"
+says "a step whose log's writer fails" "linux-gate: FAILED: uring-denied xdp-denied"
+
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1
+if [ "$status" != 143 ]; then
+    fail "a gate stopped while a step runs: status $status"
+fi
+says "a gate stopped while a step runs" "linux-gate: stopped in step uring-denied"
+says "a gate stopped while a step runs" "linux-gate: STOPPED: no verdict"
+if [ "$(wc -l < "$stub/started" | tr -d ' ')" != 1 ]; then
+    fail "a gate stopped while a step runs: it started another step"
+fi
+if [ ! -s "$stub/stopped" ] || [ "$(sort -u "$stub/stopped")" != "$(cat "$stub/started")" ]; then
+    fail "a gate stopped while a step runs: the step's container was not the one stopped"
+fi
+# The step ended because its container was stopped while it ran, not by
+# itself with the stop coming after it.
+if [ "$(cat "$stub/ended")" != stopped ]; then
+    fail "a gate stopped while a step runs: the step ran to its own end"
+fi
+
+controls=$((controls + 1))
+stub_gate "$stub/git:$stub/bin"
+if [ "$status" != 143 ]; then
+    fail "a gate stopped before its first step: status $status"
+fi
+says "a gate stopped before its first step" "linux-gate: stopped before step uring-denied"
+says "a gate stopped before its first step" "linux-gate: STOPPED: no verdict"
+if [ -e "$stub/started" ]; then
+    fail "a gate stopped before its first step: it started a step"
+fi
 
 # The tests' side: the line's form, and no skip said through eprintln!.
 rm -f "$work/out"
