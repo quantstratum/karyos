@@ -37,17 +37,19 @@
 //! - No source places a payload by reference to a recording. The
 //!   recordings are the daemon's Archive's and the group's journal this
 //!   process's, and a recording's word comes only from the Archive of the
-//!   Gateway's own process: the payloads are recorded inline
-//!   (karyos#1368).
+//!   Gateway's own process: the payloads are recorded inline, up to
+//!   `MAX_INLINE` bytes, and a larger one is recorded unavailable. That
+//!   is the supported contract (karyos#1368), with a condition the
+//!   product sets: its group's event budget and capture ring must take a
+//!   message that large (`INLINE_EVENT`, `INLINE_RING`). The last two
+//!   tests hold both sides of it.
 //! - A source's publication incarnation is the one the daemon's Archive
 //!   lists for the stream's live recording. A harness whose daemon
 //!   records nothing declares it: the Gateway records the identity it is
 //!   given.
-//! - The client's type is written without the low-level module's path,
-//!   the only one that names it:
-//!   `Client<impl Connection<Terms = SharedTerms>>`
-//!   where a function returns it, as here, and a type generic over
-//!   `C: Connection<Terms = SharedTerms>` where a struct holds it.
+//! - The client's type is `Client<RemoteClient>`: the facade exports the
+//!   name for it, and the client is used through `Client`, since
+//!   `RemoteClient`'s own methods are not supported surface (karyos#1385).
 //!
 //! Linux only: a client attaches to a driver in another process there.
 
@@ -64,22 +66,27 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use karyos::{
-    Accepted, Client, Connection, Context, Lane, OfferError, OfferOptions, Publication,
+    Accepted, Client, Context, Lane, OfferError, OfferOptions, Publication, RemoteClient,
     SharedTerms, StreamId, Subscription,
 };
-use karyos_archive::agent::{AgentConfig, ArchiveHandle, NewGroup, StartGroup};
+use karyos_archive::agent::{AgentConfig, AgentError, ArchiveHandle, NewGroup, StartGroup};
 use karyos_archive::client::connection::{ArchiveConnection, ControlStreams};
 use karyos_archive::client::list::{ListPoll, ListedRecording, ListerConfig, RecordingLister};
 use karyos_archive::control::RecordingState;
 use karyos_archive::disk::StdDisk;
-use karyos_archive::group::capture::CaptureConfig;
-use karyos_archive::group::gateway::live::{Gateway, Port, RecordingWord, SourceIdentity};
+use karyos_archive::group::capture::{CaptureConfig, CaptureError};
+use karyos_archive::group::gateway::live::{
+    Gateway, GatewayStats, Port, RecordingWord, SourceIdentity,
+};
 use karyos_archive::group::gateway::{
     ClaimCommit, ConflatedId, DeliveryOutcome, Dispatched, Effects, Event, GatewayError,
     GroupGateway, Handler, MessagePayload, PublicationId, SubscriptionId, TimerId,
 };
 use karyos_archive::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
-use karyos_archive::group::record::{Capture, Freshness, GroupRecord, Outcome, Payload};
+use karyos_archive::group::record::{
+    Capture, EVENT_END, Freshness, GapReason, GroupRecord, MAX_INLINE, MESSAGE_EVENT, Outcome,
+    Payload,
+};
 use karyos_archive::segment::SyncPolicy;
 
 /// The two IPC streams and the conflated stream `karyosd` configures,
@@ -179,6 +186,12 @@ impl Daemon {
     /// say what to shorten. A harness under a long root gives `--dir` a
     /// short path of its own.
     fn start(root: &Root) -> Self {
+        Self::start_with_terms(root, "64k")
+    }
+
+    /// [`Daemon::start`] with terms of `term_length`: a stream's largest
+    /// message is an eighth of it.
+    fn start_with_terms(root: &Root, term_length: &str) -> Self {
         let dir = root.join("driver");
         let socket = dir.join("driver.sock");
         assert!(
@@ -209,7 +222,7 @@ impl Daemon {
             .args(["--archive-min-free", "0"])
             .args(["--record", &stream(ORDERS)])
             .args(["--record", &stream(FILLS)])
-            .args(["--term-length", "64k"])
+            .args(["--term-length", term_length])
             .args(["--startup-timeout", STARTUP_TIMEOUT])
             .args(["--shutdown-linger", SHUTDOWN_LINGER])
             .args(["--log-level", "warn"])
@@ -229,7 +242,7 @@ impl Daemon {
     /// complete, so the first attach that succeeds is the readiness. The
     /// wait ends at the daemon's exit (a missed startup deadline is
     /// status 2, with one line in its log) or at [`READY`].
-    fn attach(&mut self) -> Client<impl Connection<Terms = SharedTerms> + use<>> {
+    fn attach(&mut self) -> Client<RemoteClient> {
         let start = Instant::now();
         loop {
             let context = Context::builder().dir(&self.dir).build().unwrap();
@@ -392,8 +405,8 @@ enum Recorded {
 /// is the key, until the publication takes it. `other` is the client
 /// this wait does not use: it is polled too, so that it stays live.
 fn offer(
-    client: &mut Client<impl Connection>,
-    other: &mut Client<impl Connection>,
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     publication: &mut Publication<SharedTerms>,
     payload: &[u8],
     reserved_value: i64,
@@ -422,14 +435,30 @@ fn offer(
 /// are polled between dispatches.
 fn next_event(
     gateway: &mut impl GroupGateway,
-    client: &mut Client<impl Connection>,
-    other: &mut Client<impl Connection>,
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     service: &mut Service,
 ) -> u64 {
+    match next_delivery(gateway, client, other, service) {
+        Dispatched::Event { group_seq } => group_seq,
+        unrecorded => panic!("the event was not recorded: {unrecorded:?}"),
+    }
+}
+
+/// Dispatches until the Gateway gives the service its next event,
+/// recorded or (best effort) not, and returns what the dispatch did.
+fn next_delivery(
+    gateway: &mut impl GroupGateway,
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
+    service: &mut Service,
+) -> Dispatched {
     let start = Instant::now();
     loop {
         match gateway.dispatch(service) {
-            Ok(Dispatched::Event { group_seq }) => return group_seq,
+            Ok(delivered @ (Dispatched::Event { .. } | Dispatched::Uncaptured)) => {
+                return delivered;
+            }
             // Strict capture refuses while the capture path has no room.
             Ok(Dispatched::Idle) | Err(GatewayError::Refused(_)) => {}
             other => panic!("unexpected dispatch: {other:?}"),
@@ -451,9 +480,9 @@ fn next_event(
 /// stream names. The boot recordings start through the control path, so
 /// the listing is asked again until it holds them: the longest wait
 /// here, in which `other`, the client it does not use, is polled too.
-fn recordings<C: Connection<Terms = SharedTerms>>(
-    client: &mut Client<C>,
-    other: &mut Client<impl Connection>,
+fn recordings(
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     streams: [(i32, i32); 2],
 ) -> [ListedRecording; 2] {
     let control = ControlStreams::new(ARCHIVE_CONTROL.0, ARCHIVE_CONTROL.1);
@@ -812,4 +841,250 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         })
         .collect();
     assert_eq!(recorded, in_the_journal);
+}
+
+/// The terms of the inline limit's runs: a message one byte past
+/// `MAX_INLINE` fits an eighth of them.
+const LARGE_TERMS: &str = "1m";
+/// The event budget (`Gateway::new`'s `max_event`, the capture path's
+/// `CaptureConfig::max_event`) that records a message of `MAX_INLINE`
+/// bytes with no trace extension: its record (the envelope, the block, the
+/// payload and its length, the trace extension's empty length) and the
+/// event's end record, 65 651 bytes. A message with a trace extension
+/// needs `EXTENSION` (64) bytes more, `MESSAGE_EVENT.max_length` and the end
+/// record.
+const INLINE_EVENT: usize = 12
+    + MESSAGE_EVENT.block_length as usize
+    + 2
+    + MAX_INLINE
+    + 2
+    + 12
+    + EVENT_END.block_length as usize;
+/// The smallest capture ring that takes [`INLINE_EVENT`]: a power of two
+/// whose eighth holds the event with its 8-byte ring header, aligned to 8;
+/// half of it is refused.
+const INLINE_RING: usize = 1 << 20;
+
+/// What a product group against `karyosd` made of a payload of exactly
+/// `MAX_INLINE` bytes and one a byte longer, offered in that order.
+struct InlineRun {
+    /// The payloads the service was given, in order.
+    given: Vec<Vec<u8>>,
+    /// What each dispatch that gave one did.
+    dispatched: Vec<Dispatched>,
+    /// The position each was published at.
+    positions: Vec<u64>,
+    /// The journal's messages: `group_seq`, position, and the payload
+    /// inline or the length of one recorded unavailable.
+    recorded: Vec<(u64, u64, Result<Vec<u8>, u32>)>,
+    /// The journal's gap markers: first and last `group_seq`, and why.
+    gaps: Vec<(u64, u64, GapReason)>,
+    /// The Gateway's counts at the end.
+    stats: GatewayStats,
+}
+
+/// Runs a product against a real `karyosd` (terms of [`LARGE_TERMS`]): its
+/// own Archive, a best effort group with an event budget of `max_event`
+/// bytes and a capture ring of `ring` bytes, and a Gateway whose source
+/// is the daemon's recorded stream; offers the two payloads and reads the
+/// journal back. A capture ring of half of `ring` is refused first, so
+/// `ring` is the smallest that takes `max_event`.
+fn inline_run(name: &str, max_event: usize, ring: usize) -> InlineRun {
+    let root = Root::new(name);
+    let mut daemon = Daemon::start_with_terms(&root, LARGE_TERMS);
+
+    let groups = root.join("groups");
+    std::fs::create_dir_all(&groups).unwrap();
+    let archive_dir = root.join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    let archive = ArchiveHandle::spawn(StdDisk, &archive_dir, AgentConfig::default()).unwrap();
+    let start = |ring| {
+        let mut start = StartGroup::new(
+            GROUP,
+            groups.clone(),
+            JOURNAL,
+            CaptureConfig::new(ring, max_event, 64),
+        );
+        start.new = Some(NewGroup::new(
+            1,
+            64,
+            Capture::BestEffort,
+            b"karyosd-inline-limit".to_vec(),
+        ));
+        start
+    };
+    match archive.start_group(start(ring / 2)) {
+        Err(AgentError::Capture(CaptureError::Ring { max_event: refused })) => {
+            assert_eq!(refused, max_event);
+        }
+        other => panic!("a ring of {} bytes was not refused: {other:?}", ring / 2),
+    }
+    let sender = archive.start_group(start(ring)).unwrap();
+    let waiter = sender.waiter();
+
+    let mut reader = daemon.attach();
+    let mut writer = daemon.attach();
+    let orders = reader
+        .add_subscription("karyos:ipc", StreamId::new(ORDERS.0))
+        .unwrap();
+    let mut to_orders = writer
+        .add_exclusive_publication("karyos:ipc", StreamId::new(ORDERS.0))
+        .unwrap();
+
+    let started = Instant::now();
+    let clock = move || u64::try_from(started.elapsed().as_nanos()).unwrap();
+    let mut gateway =
+        Gateway::new(Inert, clock, sender, Capture::BestEffort, 1, max_event, 4).unwrap();
+    let [orders_recorded, _] = recordings(&mut reader, &mut writer, [ORDERS, FILLS]);
+    let orders = source(&mut gateway, orders, ORDERS, &orders_recorded);
+
+    let mut service = Service(Vec::new());
+    let mut positions = Vec::new();
+    let mut dispatched = Vec::new();
+    for payload in [vec![0x5a; MAX_INLINE], vec![0xa5; MAX_INLINE + 1]] {
+        let accepted = offer(&mut writer, &mut reader, &mut to_orders, &payload, 0);
+        positions.push(accepted.position());
+        dispatched.push(next_delivery(
+            &mut gateway,
+            &mut reader,
+            &mut writer,
+            &mut service,
+        ));
+    }
+    let given = service
+        .0
+        .iter()
+        .map(|seen| match seen {
+            Seen::Message {
+                source, payload, ..
+            } if *source == orders => payload.clone(),
+            other => panic!("not a message of the stream: {other:?}"),
+        })
+        .collect();
+    let stats = *gateway.stats();
+    // A gap marker stops the durable prefix (`group::prefix`), so with one
+    // there is nothing to wait for: the journal is read after the group's
+    // stop, which drains its capture path and syncs it.
+    if !dispatched.contains(&Dispatched::Uncaptured) {
+        let start = Instant::now();
+        while waiter.wait_durable(2, Duration::from_millis(20)).is_err() {
+            assert!(start.elapsed() < WAIT, "the group never became durable");
+            let _ = reader.poll();
+            let _ = writer.poll();
+        }
+    }
+
+    drop(gateway);
+    drop(to_orders);
+    let _ = reader.poll();
+    let _ = writer.poll();
+    drop((reader, writer));
+    let _ = archive.stop_group(GROUP).unwrap();
+    archive.shutdown().unwrap();
+    daemon.stop();
+
+    let mut journal = GroupJournal::recover(StdDisk, &groups, GROUP, JOURNAL)
+        .unwrap()
+        .journal;
+    let mut recorded = Vec::new();
+    let mut gaps = Vec::new();
+    let _ = journal
+        .walk(0, |_, _, record| {
+            match record {
+                GroupRecord::Message(event) => {
+                    let payload = match &event.payload {
+                        Payload::Inline(bytes) => Ok(bytes.to_vec()),
+                        Payload::Unavailable { length } => Err(*length),
+                        other => panic!("neither inline nor unavailable: {other:?}"),
+                    };
+                    recorded.push((event.group_seq, event.position, payload));
+                }
+                GroupRecord::Gap(gap) => gaps.push((gap.from_seq, gap.to_seq, gap.reason)),
+                _ => {}
+            }
+            true
+        })
+        .unwrap();
+    InlineRun {
+        given,
+        dispatched,
+        positions,
+        recorded,
+        gaps,
+        stats,
+    }
+}
+
+/// The documented limit of a product that runs against `karyosd`
+/// (karyos#1368; `product-acceptance-harness.md`, section 5): its
+/// Gateway's sources name no recording, since the daemon's Archive keeps
+/// them, so with an event budget of [`INLINE_EVENT`] bytes and a capture
+/// ring of [`INLINE_RING`] (a smaller ring is refused) a payload of
+/// exactly `MAX_INLINE` bytes is recorded inline and one a byte longer is
+/// recorded unavailable, its length kept, under best effort capture. The
+/// service is given both payloads whole.
+#[test]
+fn a_product_against_karyosd_records_payloads_inline_up_to_max_inline() {
+    let run = inline_run("inline", INLINE_EVENT, INLINE_RING);
+    let inline = vec![0x5a; MAX_INLINE];
+    let larger = vec![0xa5; MAX_INLINE + 1];
+    assert_eq!(run.given, [inline.clone(), larger]);
+    assert_eq!(
+        run.dispatched,
+        [
+            Dispatched::Event { group_seq: 1 },
+            Dispatched::Event { group_seq: 2 }
+        ]
+    );
+    // The journal: the first payload inline, whole; the second
+    // unavailable, its length and position kept; neither by reference.
+    assert_eq!(
+        run.recorded,
+        [
+            (1, run.positions[0], Ok(inline)),
+            (
+                2,
+                run.positions[1],
+                Err(u32::try_from(MAX_INLINE + 1).unwrap())
+            ),
+        ]
+    );
+    assert_eq!(run.gaps, []);
+    assert_eq!(run.stats, GatewayStats::default());
+}
+
+/// The other side of the limit: with an event budget a byte smaller than
+/// [`INLINE_EVENT`], a payload of `MAX_INLINE` bytes is not recorded. Under
+/// best effort capture the service is still given it, the dispatch says
+/// `Uncaptured`, the Gateway counts it, and the journal holds a gap marker
+/// for its event in place of the message; the next payload is recorded
+/// as before.
+#[test]
+fn a_product_against_karyosd_with_a_smaller_event_budget_records_a_max_inline_payload_as_a_gap() {
+    let run = inline_run("inline-short", INLINE_EVENT - 1, INLINE_RING);
+    assert_eq!(
+        run.given,
+        [vec![0x5a; MAX_INLINE], vec![0xa5; MAX_INLINE + 1]]
+    );
+    assert_eq!(
+        run.dispatched,
+        [Dispatched::Uncaptured, Dispatched::Event { group_seq: 2 }]
+    );
+    assert_eq!(run.gaps, [(1, 1, GapReason::PayloadUnavailable)]);
+    assert_eq!(
+        run.recorded,
+        [(
+            2,
+            run.positions[1],
+            Err(u32::try_from(MAX_INLINE + 1).unwrap())
+        )]
+    );
+    assert_eq!(
+        (
+            run.stats.payload_unavailable,
+            run.stats.uncaptured,
+            run.stats.gaps
+        ),
+        (1, 1, 1)
+    );
 }

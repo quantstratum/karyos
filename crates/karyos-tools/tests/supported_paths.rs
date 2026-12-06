@@ -139,6 +139,9 @@ fn the_check_finds_a_path_outside_the_supported_crates() {
         found("//! This file names no path of `karyos-sys`."),
         [""; 0]
     );
+    // The remote client's name is at the top level (karyos#1385); the
+    // embedded path is refused whatever it names.
+    assert_eq!(found("fn f(_: Client<karyos::RemoteClient>) {}"), [""; 0]);
     assert_eq!(
         found("fn f(_: karyos::embedded::RemoteClient) {}"),
         [EMBEDDED]

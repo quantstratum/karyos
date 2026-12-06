@@ -31,7 +31,9 @@ use crate::group::gateway::live::{Gateway, Port};
 use crate::group::gateway::{ClaimCommit, DeliveryOutcome, Effects, GroupGateway, PublicationId};
 use crate::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
 use crate::group::prefix::Coverage;
-use crate::group::record::{Clock, JournalHeader, MAX_RECORD, Outcome};
+use crate::group::record::{
+    Clock, EVENT_END, EXTENSION, GapReason, JournalHeader, MAX_RECORD, MESSAGE_EVENT, Outcome,
+};
 use crate::segment::SyncPolicy;
 
 struct NoRecordings;
@@ -2214,4 +2216,91 @@ fn two_images_of_one_alias_replay_as_two_sources() {
     let mut handler = |event: &Event<'_>, _: &mut dyn Effects| replayed.push(of_image(event));
     while let Ok(Dispatched::Event { .. }) = replay.dispatch(&mut handler) {}
     assert_eq!(replayed, expected);
+}
+
+/// The event budget a message of `MAX_INLINE` bytes needs, exactly
+/// (karyos#1368): its record and the event's end record, 65 715 bytes
+/// with a trace extension and 65 651 without, `Gateway::new`'s sizing.
+/// With that budget it is recorded inline, extension and all; with a byte
+/// less, best effort gives it to the handler and records a gap marker in
+/// its place, and the next message is recorded.
+#[test]
+fn the_event_budget_of_a_max_inline_message_is_exact() {
+    let end = 12 + usize::from(EVENT_END.block_length);
+    let untraced = 12 + usize::from(MESSAGE_EVENT.block_length) + 2 + MAX_INLINE + 2 + end;
+    let traced = untraced + EXTENSION;
+    assert_eq!((untraced, traced), (65_651, 65_715));
+    assert_eq!(traced, MESSAGE_EVENT.max_length as usize + end);
+    for (extension, budget) in [(None, untraced), (Some([0x7e; EXTENSION]), traced)] {
+        for (max_event, fits) in [(budget, true), (budget - 1, false)] {
+            let mut rig = rig(Capture::BestEffort, 1 << 20, max_event, 1024 * 1024);
+            let options = AppendOptions {
+                extension,
+                ..AppendOptions::default()
+            };
+            let _ = rig
+                .publication
+                .append(&vec![5u8; MAX_INLINE], options)
+                .unwrap();
+            append(&mut rig, &[6u8; 16]);
+            let mut given = Vec::new();
+            let mut handler = |event: &Event<'_>, _: &mut dyn Effects| {
+                if let Event::Message {
+                    payload: MessagePayload::Bytes(bytes),
+                    extension,
+                    ..
+                } = event
+                {
+                    given.push((bytes.len(), extension.copied()));
+                }
+            };
+            let mut dispatched = Vec::new();
+            loop {
+                match rig.gateway.dispatch(&mut handler) {
+                    Ok(Dispatched::Idle) => break,
+                    other => dispatched.push(other),
+                }
+                assert!(dispatched.len() < 8, "{dispatched:?}");
+            }
+            assert_eq!(given, [(MAX_INLINE, extension), (16, None)]);
+            let bytes = records(rig.job, &rig.disk);
+            let mut messages = Vec::new();
+            let mut gaps = Vec::new();
+            for record in decoded(&bytes) {
+                match record {
+                    GroupRecord::Message(message) => messages.push((
+                        message.group_seq,
+                        match message.payload {
+                            Payload::Inline(bytes) => bytes.len(),
+                            other => panic!("not inline: {other:?}"),
+                        },
+                        message.extension.copied(),
+                    )),
+                    GroupRecord::Gap(gap) => gaps.push((gap.from_seq, gap.to_seq, gap.reason)),
+                    _ => {}
+                }
+            }
+            if fits {
+                assert_eq!(
+                    dispatched,
+                    [
+                        Ok(Dispatched::Event { group_seq: 1 }),
+                        Ok(Dispatched::Event { group_seq: 2 })
+                    ]
+                );
+                assert_eq!(messages, [(1, MAX_INLINE, extension), (2, 16, None)]);
+                assert_eq!(gaps, []);
+            } else {
+                assert_eq!(
+                    dispatched,
+                    [
+                        Ok(Dispatched::Uncaptured),
+                        Ok(Dispatched::Event { group_seq: 2 })
+                    ]
+                );
+                assert_eq!(messages, [(2, 16, None)]);
+                assert_eq!(gaps, [(1, 1, GapReason::PayloadUnavailable)]);
+            }
+        }
+    }
 }
