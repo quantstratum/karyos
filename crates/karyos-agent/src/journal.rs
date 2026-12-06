@@ -13,7 +13,8 @@
 //!   A start that died after the recording's `Started` and before its first
 //!   segment existed left a recording with no store (karyos#1373): the next
 //!   start completes its creation and resumes it, unless the directory
-//!   shows it held records once ([`JournalError::Lost`]).
+//!   shows it held records once ([`JournalError::Lost`]) or its integrity
+//!   journal cannot say that it did not ([`JournalError::Undecided`]).
 //! - **Records.** Each operation is a request record before it is sent and
 //!   an outcome record after it ([`Kind`]); each is one DATA frame
 //!   ([`JournalRecord::encode`]).
@@ -90,11 +91,11 @@ use karyos_archive::catalog::{
     Catalog, CatalogError, NewRecording, SourceIncarnation, StreamFormat,
 };
 use karyos_archive::disk::StdDisk;
-use karyos_archive::integrity::SealKind;
 use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
 use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::verify::{Evidence, RangeBytes, RangeReport, verify};
+use karyos_archive::integrity::{Inconsistency, SealKind};
 use karyos_archive::queue::{QueueConfig, QueueError, QueueSource};
 use karyos_archive::recorder::{Mode, Recorder, RecorderError};
 use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
@@ -821,6 +822,21 @@ pub enum JournalError {
         /// The recording.
         recording: u64,
     },
+    /// The open journal recording has no segment, and the integrity
+    /// journal cannot say whether it held records: it reads up to a
+    /// record that does not decode, with no record of the recording's
+    /// bytes before it, and a seal after it cannot be ruled out. Nothing
+    /// is created (karyos#1373).
+    #[error(
+        "journal recording {recording} has no segment, and the integrity journal cannot say \
+         whether it held records: {fault}"
+    )]
+    Undecided {
+        /// The recording.
+        recording: u64,
+        /// Where the integrity journal stops being readable.
+        fault: Inconsistency,
+    },
 }
 
 /// The operations journal (see the module).
@@ -902,7 +918,8 @@ impl Journal {
     /// [`JournalError`] when the directory's catalog or the recording
     /// cannot be opened, or the unknown interval cannot be recorded;
     /// [`JournalError::Lost`] for an open recording with no segment that
-    /// held records once.
+    /// held records once, and [`JournalError::Undecided`] for one whose
+    /// integrity journal stops at a record that does not decode.
     pub fn open(dir: &Path, now: u64) -> Result<Self, JournalError> {
         Self::open_with(dir, now, JournalRetention::default())
     }
@@ -979,12 +996,11 @@ impl Journal {
                     // The start that wrote its `Started` died before its
                     // first segment existed (karyos#1373): its creation is
                     // completed here, which resumes it, empty. Not when
-                    // the directory shows it held records: then its
-                    // segments are gone, and nothing replaces them.
+                    // the directory shows it held records, or cannot say
+                    // that it did not: then its segments are gone, or may
+                    // be, and nothing replaces them.
                     Err(SegmentError::NotFound { .. }) => {
-                        if held_records(dir, id)? {
-                            return Err(JournalError::Lost { recording: id });
-                        }
+                        never_written(dir, id)?;
                         let store = SegmentStore::create(
                             StdDisk,
                             dir,
@@ -1750,22 +1766,39 @@ fn conflict_line(repair: &CatalogRepair) -> Option<String> {
     ))
 }
 
-/// Whether the directory `dir` shows that `recording`, which has no
-/// segment and no floor record, held records once (karyos#1373): a record
-/// of the integrity journal about its bytes (a seal, a purge, a copy, an
+/// Holds that `recording`, which has no segment and no floor record, was
+/// never written (karyos#1373), from the integrity journal in `dir`: it
+/// has no record about the recording's bytes (a seal, a purge, a copy, an
 /// offload, a restore; not the chain records of its catalog entries). A
 /// recording whose creation a death cut short has none: nothing was
-/// written in it, so nothing was sealed. An integrity journal read up to
-/// a record that does not decode is judged by what was read.
-fn held_records(dir: &Path, recording: u64) -> Result<bool, JournalError> {
-    let (records, _) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
-    Ok(records.iter().any(|record| {
+/// written in it, so nothing was sealed.
+///
+/// A partial record at the journal's end is not evidence: it never
+/// became a record, and the open of the integrity journal cuts it.
+///
+/// # Errors
+///
+/// [`JournalError::Lost`] when such a record exists: the recording held
+/// records, and its segments are gone. [`JournalError::Undecided`] when
+/// none was read and the integrity journal stops at a record that does
+/// not decode: what follows it is not known. The operating system's
+/// error when the integrity journal cannot be read.
+fn never_written(dir: &Path, recording: u64) -> Result<(), JournalError> {
+    let (records, fault) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
+    let held = records.iter().any(|record| {
         record.subject == recording
             && !matches!(
                 record.kind,
                 SealKind::Catalog | SealKind::Policy | SealKind::KeyRegistry
             )
-    }))
+    });
+    if held {
+        return Err(JournalError::Lost { recording });
+    }
+    match fault {
+        Some(fault) => Err(JournalError::Undecided { recording, fault }),
+        None => Ok(()),
+    }
 }
 
 /// The catalog entry of a new journal recording.

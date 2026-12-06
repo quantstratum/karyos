@@ -1343,3 +1343,91 @@ fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
     assert!(!data.exists() && !index.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// karyos#1373: an integrity journal that stops at a record that does not
+/// decode cannot say that a recording with no segment was never written:
+/// a seal of it may follow that record. The open then creates nothing and
+/// says so, at every start; a record of the recording's bytes read before
+/// the damage still names it lost. A partial record at the integrity
+/// journal's end is not such damage: the unfinished recording is
+/// completed.
+#[test]
+fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say() {
+    use std::io::Write as _;
+
+    use karyos_archive::integrity::journal::JOURNAL_FILE;
+    use karyos_archive::integrity::{Inconsistency, SEAL_RECORD_LENGTH};
+
+    let geometry = Geometry::with_default_length(TERM_LENGTH).unwrap();
+    let damage = |dir: &PathBuf, length: usize| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        file.write_all(&vec![0xA5; length]).unwrap();
+        file.sync_all().unwrap();
+    };
+
+    // The `Started` alone, and an integrity journal whose one whole
+    // record does not decode.
+    let dir = dir("undecided");
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+    drop(catalog);
+    damage(&dir, SEAL_RECORD_LENGTH);
+    let (data, index) = first_segment(&dir, recording);
+    for now in [20, 30] {
+        let refused = Journal::open(&dir, now);
+        assert!(
+            matches!(
+                refused,
+                Err(JournalError::Undecided {
+                    recording: undecided,
+                    fault: Inconsistency::Malformed { index: 0, .. },
+                }) if undecided == recording
+            ),
+            "{refused:?}"
+        );
+        assert!(!data.exists() && !index.exists());
+    }
+    let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    assert_eq!(catalog.recordings().len(), 1);
+    assert!(catalog.recordings()[0].stop.is_none());
+    drop(catalog);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A seal of the recording read before the damage: lost, as without
+    // the damage.
+    let dir = self::dir("undecided-sealed");
+    let journal = Journal::open(&dir, 10).unwrap();
+    let recording = journal.recording();
+    assert!(!journal.unsealed());
+    drop(journal);
+    damage(&dir, SEAL_RECORD_LENGTH);
+    let (data, index) = first_segment(&dir, recording);
+    std::fs::remove_file(&data).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    let refused = Journal::open(&dir, 20);
+    assert!(
+        matches!(refused, Err(JournalError::Lost { recording: lost }) if lost == recording),
+        "{refused:?}"
+    );
+    assert!(!data.exists() && !index.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A partial record at the end never became a record.
+    let dir = self::dir("undecided-partial");
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+    drop(catalog);
+    damage(&dir, SEAL_RECORD_LENGTH / 2);
+    let mut journal = Journal::open(&dir, 20).unwrap();
+    assert_eq!(journal.recording(), recording);
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 21, 3), 21)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
