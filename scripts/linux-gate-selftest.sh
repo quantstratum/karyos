@@ -16,27 +16,35 @@
 #
 # The `workspace` step passes with tests that did not run, since it is the
 # default container, and counts them by family, a line said twice once; it
-# fails when its run failed, and when no test said that it did not run:
-# that container cannot run them, so the lines are no longer written.
+# fails when its run failed, and when no test of one of the families that
+# container cannot run (io_uring, xdp, etf) said that it did not run: its
+# lines are no longer written.
 #
-# The table holds the seven steps, and the `workspace` step is the
-# workspace run of every Linux gate before this script, argument for
-# argument. A step the table does not hold is refused, and so is a start
-# with one of the table's variables set.
+# The table holds the seven steps, each with exactly the environment, the
+# arguments and the floor written here: a step asks for nothing wider than
+# its row, and the `workspace` step is the workspace run of every Linux
+# gate before this script, argument for argument. A step the table does
+# not hold is refused, and so is a start with one of the table's variables
+# set, also to nothing.
 #
 # The gate's own run, on a copy of it beside a scripts/linux-test.sh and
 # with a docker, a git and a tee of this check before the real ones, so
-# that nothing of Docker runs: a step whose log's writer fails is refused,
-# so is one that cannot record that writer's status, and the same step
-# with its log written whole passes; a gate stopped
+# that nothing of Docker runs: a step whose run fails is refused with its
+# status, a step whose log's writer fails is refused, so is one that
+# cannot record that writer's status, and the same step with its log
+# written whole passes; a tree with changed or untracked files, or with no
+# head, is refused at the start, and with --allow-dirty, or where the tree
+# changed during the run, the last line says DIRTY TREE: not a gate
+# result, with status 3 without the flag; a gate stopped
 # while a step runs stops that step's container, starts no further step
 # and ends with status 143 and no verdict; and a gate stopped before its
 # first step, where no wait is there to be interrupted, starts none.
 #
 # The tests' side of the contract, read from the sources: every line a test
-# writes starts `KARYOS-SKIP <family>: <test>: `, and no test says that it
+# writes starts `KARYOS-SKIP <family>: <test>: `, no test says that it
 # skipped through `eprintln!`, which libtest keeps to itself for a test
-# that passes.
+# that passes, and none writes the `SKIPPED ...` line of before, which the
+# gate does not count.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/.." && pwd)"
@@ -86,6 +94,28 @@ says() {
     fi
 }
 
+# says_not WHAT TEXT: the verdict does not hold TEXT.
+says_not() {
+    if grep -qF -- "$2" "$work/out"; then
+        fail "$1: the verdict says \"$2\""
+    fi
+}
+
+# holds STEP ENVIRONMENT ARGUMENTS FLOOR: the step's row of the table,
+# whole: a row asks Docker for nothing but this.
+holds() {
+    controls=$((controls + 1))
+    if [ "$(row "$1" "environment: ")" != "environment: $2" ]; then
+        fail "$1: its environment is not \"$2\" but \"$(row "$1" "environment: ")\""
+    fi
+    if [ "$(row "$1" "cargo test ")" != "cargo test $3" ]; then
+        fail "$1: its arguments are not \"$3\" but \"$(row "$1" "cargo test ")\""
+    fi
+    if [ "$(floor_of "$1")" != "$4" ]; then
+        fail "$1: its floor is not $4 but $(floor_of "$1")"
+    fi
+}
+
 # row STEP KEY: the line of the step's entry in the table that starts with
 # KEY. The table is read whole from a file: a reader that stopped early
 # would end the gate's `--list` on a closed pipe.
@@ -108,14 +138,18 @@ listed="$(grep -v '^  ' "$work/table" | tr '\n' ' ')"
 if [ "$listed" != "workspace uring-narrow uring-denied xdp-narrow xdp-denied etf immutable " ]; then
     fail "the table's steps are: $listed"
 fi
-controls=$((controls + 1))
-if [ "$(row workspace "cargo test ")" != "cargo test --workspace --all-features --locked --no-fail-fast" ]; then
-    fail "the workspace step is not the workspace run of the Linux gates before it"
-fi
-controls=$((controls + 1))
-if [ "$(row workspace "environment: ")" != "environment: none" ]; then
-    fail "the workspace step sets a variable"
-fi
+holds workspace none "--workspace --all-features --locked --no-fail-fast" 0
+holds uring-narrow "KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json" \
+    "-p karyos-io --all-features --locked uring -- --skip a_denying_seccomp_profile_is_reported_as_denied" 59
+holds uring-denied "KARYOS_URING_EXPECT_DENIED=1" \
+    "-p karyos-io --all-features --locked a_denying_seccomp_profile_is_reported_as_denied" 1
+holds xdp-narrow "KARYOS_XDP_REQUIRED=1 KARYOS_LINUX_CAPS=BPF,NET_ADMIN,NET_RAW,PERFMON,IPC_LOCK" \
+    "-p karyos-io --all-features --locked xdp -- --skip a_missing_privilege_is_reported_as_denied" 29
+holds xdp-denied "KARYOS_XDP_EXPECT_DENIED=1" \
+    "-p karyos-io --all-features --locked a_missing_privilege_is_reported_as_denied" 1
+holds etf "KARYOS_ETF_REQUIRED=1 KARYOS_LINUX_CAPS=NET_ADMIN" "-p karyos-io --all-features --locked etf" 17
+holds immutable "KARYOS_LINUX_CAPS=LINUX_IMMUTABLE" \
+    "-p karyos-archive --all-features --locked --lib -- --ignored immutable" 1
 
 for step in uring-narrow uring-denied xdp-narrow xdp-denied etf immutable; do
     floor="$(floor_of "$step")"
@@ -199,12 +233,26 @@ done
     echo "test x ... okKARYOS-SKIP io_uring: uring::tx::tests::kernel::c: io_uring unavailable"
     echo "KARYOS-SKIP host: net::subscribe::tests::d: no multicast: os error 19"
     echo "KARYOS-SKIP host: net::subscribe::tests::d: no multicast: os error 19"
+    echo "KARYOS-SKIP xdp: xdp::tests::e: XDP load denied by this environment"
     result 300 0 6
     result 12000 0 71
 } > "$work/log"
 passes "the workspace step with tests that did not run" workspace 0
-says "the workspace step with tests that did not run" "12300 passed, 0 failed, 77 ignored, 4 skipped (etf 2, host 1, io_uring 1)"
-says "the workspace step with tests that did not run" "4 tests of the workspace run did not run in the default container"
+says "the workspace step with tests that did not run" "12300 passed, 0 failed, 77 ignored, 5 skipped (etf 2, host 1, io_uring 1, xdp 1)"
+says "the workspace step with tests that did not run" "5 tests of the workspace run did not run in the default container"
+# A family the default container cannot run, with no line.
+for family in io_uring xdp etf; do
+    {
+        for other in io_uring xdp etf host; do
+            if [ "$other" != "$family" ]; then
+                echo "KARYOS-SKIP $other: a::test: it cannot run here"
+            fi
+        done
+        result 300
+    } > "$work/log"
+    refuses "the workspace step with no $family test that says it did not run" workspace 0
+    says "the workspace step with no $family test that says it did not run" "no test said that it did not run for: $family;"
+done
 {
     result 300 2
 } > "$work/log"
@@ -216,7 +264,7 @@ says "the workspace step with a failed run" "300 passed, 2 failed"
 } > "$work/log"
 refuses "the workspace step with no test that says it did not run" workspace 0
 says "the workspace step with no test that says it did not run" "0 skipped"
-says "the workspace step with no test that says it did not run" "the KARYOS-SKIP lines are no longer written"
+says "the workspace step with no test that says it did not run" "no test said that it did not run for: io_uring xdp etf;"
 
 # What the gate refuses to start with; nothing is run.
 controls=$((controls + 1))
@@ -235,12 +283,22 @@ for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_
         fail "a start with $name set: status $status"
     fi
     says "a start with $name set" "$name is set"
+    # Set to nothing is set.
+    controls=$((controls + 1))
+    status=0
+    env "$name=" "$gate" --only immutable > "$work/out" 2>&1 || status=$?
+    if [ "$status" != 2 ]; then
+        fail "a start with $name set to nothing: status $status"
+    fi
+    says "a start with $name set to nothing" "$name is set"
 done
 
 # The gate's own run, on a copy of it with a step, a docker, a git and a
 # tee of this check. The step records that it started, has the gate
 # stopped where the control says so, and ends when its container is
-# stopped (or at once, or after 20 seconds).
+# stopped (or at once, or after 20 seconds), with the status and the
+# change to the tree the control names. The git answers for a tree with
+# one head, clean unless the control says otherwise.
 stub="$work/stub"
 mkdir -p "$stub/tree/scripts" "$stub/bin" "$stub/git"
 cp "$gate" "$here/linux-target-volume.sh" "$stub/tree/scripts/"
@@ -261,7 +319,30 @@ if [ -e "$STUB/stopped" ]; then
 else
     echo alone > "$STUB/ended"
 fi
+if [ -n "${STUB_STEP_CHANGES_THE_TREE:-}" ]; then
+    echo " M crates/a/src/lib.rs" > "$STUB/porcelain"
+fi
 echo "test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s"
+exit "${STUB_STEP_STATUS:-0}"
+EOF
+cat > "$stub/bin/git" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"rev-parse HEAD")
+        if [ -n "${STUB_NO_HEAD:-}" ]; then
+            exit 128
+        fi
+        echo 0123456789abcdef0123456789abcdef01234567
+        ;;
+    *"status --porcelain")
+        if [ -n "${STUB_UNTRACKED:-}" ]; then
+            echo "?? notes.txt"
+        fi
+        if [ -e "$STUB/porcelain" ]; then
+            cat "$STUB/porcelain"
+        fi
+        ;;
+esac
 EOF
 cat > "$stub/bin/docker" << 'EOF'
 #!/usr/bin/env bash
@@ -287,27 +368,29 @@ fi
 exec "$(command -v tee)" "\$@"
 EOF
 # A git that stops the gate when the gate first asks for its head, before
-# any step.
+# any step, and then answers as the other does.
 cat > "$stub/git/git" << 'EOF'
 #!/usr/bin/env bash
 kill -TERM "$(cat "$STUB/gate.pid")"
-exit 1
+exec "$STUB/bin/git" "$@"
 EOF
-chmod +x "$stub/tree/scripts/linux-test.sh" "$stub/bin/docker" "$stub/bin/tee" "$stub/git/git"
+chmod +x "$stub/tree/scripts/linux-test.sh" "$stub/bin/docker" "$stub/bin/tee" "$stub/bin/git" "$stub/git/git"
 
-# stub_gate PATH-PREFIX [NAME=VALUE]...: the copy's run of two steps, its
-# output in $work/out and its status in $status. The gate's pid is written
-# before the gate starts.
+# stub_gate PATH-PREFIX [NAME=VALUE]...: the copy's run of two steps, with
+# the options of $stub_options before them, its output in $work/out and
+# its status in $status. The gate's pid is written before the gate starts.
+stub_options=""
 stub_gate() {
     local path="$1"
     shift
-    rm -f "$stub/started" "$stub/stopped" "$stub/ended" "$stub/gate.pid"
+    rm -f "$stub/started" "$stub/stopped" "$stub/ended" "$stub/gate.pid" "$stub/porcelain"
     status=0
     (
         unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM
         # shellcheck disable=SC2016 # expanded by the shell it starts
+        # shellcheck disable=SC2086 # one option, or none
         env STUB="$stub" PATH="$path:$PATH" "$@" sh -c 'echo $$ > "$STUB/gate.pid"; exec "$0" "$@"' \
-            "$stub/tree/scripts/linux-gate.sh" --only uring-denied --only xdp-denied
+            "$stub/tree/scripts/linux-gate.sh" $stub_options --only uring-denied --only xdp-denied
     ) > "$work/out" 2>&1 || status=$?
 }
 
@@ -320,6 +403,56 @@ says "the copy's run of two steps that pass" "linux-gate: PASSED: uring-denied x
 if [ "$(wc -l < "$stub/started" | tr -d ' ')" != 2 ]; then
     fail "the copy's run of two steps that pass: not two steps started"
 fi
+
+says_not "the copy's run of two steps that pass" "DIRTY TREE"
+
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_STEP_STATUS=101
+if [ "$status" != 1 ]; then
+    fail "a step whose run fails: status $status"
+fi
+says "a step whose run fails" "FAILED exit 101, 99 passed"
+says "a step whose run fails" "its run ended with status 101"
+says "a step whose run fails" "linux-gate: FAILED: uring-denied xdp-denied"
+
+# A gate is of a head: a tree with a changed or an untracked file, or with
+# no head, is refused before any step.
+for tree in STUB_UNTRACKED STUB_NO_HEAD; do
+    controls=$((controls + 1))
+    stub_gate "$stub/bin" STUB_STEP_ENDS=1 "$tree=1"
+    if [ "$status" != 2 ]; then
+        fail "a start on a tree that is not one clean head ($tree): status $status"
+    fi
+    says "a start on a tree that is not one clean head ($tree)" "linux-gate: REFUSED, DIRTY TREE: not a gate result"
+    if [ -e "$stub/started" ]; then
+        fail "a start on a tree that is not one clean head ($tree): it started a step"
+    fi
+done
+# A development run of it: the steps' status, and the words.
+controls=$((controls + 1))
+stub_options=--allow-dirty
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_UNTRACKED=1
+stub_options=""
+if [ "$status" != 0 ]; then
+    fail "a development run on a tree with an untracked file: status $status"
+fi
+says "a development run on a tree with an untracked file" "linux-gate: PASSED, DIRTY TREE: not a gate result: uring-denied xdp-denied"
+says_not "a development run on a tree with an untracked file" "linux-gate: PASSED: "
+# A tree that changed while the gate ran: no gate result, status 3.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_STEP_CHANGES_THE_TREE=1
+if [ "$status" != 3 ]; then
+    fail "a tree that changed during the run: status $status"
+fi
+says "a tree that changed during the run" "linux-gate: PASSED, DIRTY TREE: not a gate result: uring-denied xdp-denied"
+says_not "a tree that changed during the run" "linux-gate: PASSED: "
+# The same with a step that failed: the steps' failure, and the words.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_STEP_CHANGES_THE_TREE=1 STUB_STEP_STATUS=101
+if [ "$status" != 1 ]; then
+    fail "a failed step on a tree that changed during the run: status $status"
+fi
+says "a failed step on a tree that changed during the run" "linux-gate: FAILED, DIRTY TREE: not a gate result: uring-denied xdp-denied"
 
 controls=$((controls + 1))
 stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_TEE_FAILS=1
@@ -383,6 +516,12 @@ controls=$((controls + 1))
 quiet="$(grep -rnE --include='*.rs' 'eprintln!\([[:space:]]*"[^"]*([Ss]kip|SKIP)' "$root/crates" || true)"
 if [ -n "$quiet" ]; then
     fail "a test says that it skipped through eprintln!, which libtest keeps to itself: $quiet"
+fi
+# The form before this one, which the gate does not count.
+controls=$((controls + 1))
+older="$(grep -rnE --include='*.rs' '"SKIPPED[ :]' "$root/crates" || true)"
+if [ -n "$older" ]; then
+    fail "a test says that it skipped in a line that is not KARYOS-SKIP: $older"
 fi
 
 echo "linux-gate-selftest: ok ($controls controls)"

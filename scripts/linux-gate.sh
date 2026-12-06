@@ -6,11 +6,12 @@
 # does not give, on one target volume, with one verdict. It is the gate
 # form of scripts/linux-test.sh, which runs each step.
 #
-# Why it exists. A test that needs io_uring, CAP_BPF, the etf qdisc or
-# CAP_LINUX_IMMUTABLE cannot run in the default container, so it returns
-# early there and libtest prints "ok": in the workspace run alone, "passed"
-# included tests that never ran. The steps below give each family what it
-# needs, and require it:
+# Why it exists. A test that needs io_uring, CAP_BPF or the etf qdisc
+# cannot run in the default container, so it returns early there and
+# libtest prints "ok": in the workspace run alone, "passed" included tests
+# that never ran. The Archive's immutable copy tests, which need
+# CAP_LINUX_IMMUTABLE, are ignored there. The steps below give each family
+# what it needs, and require it:
 #
 #   workspace     the whole workspace, in the default container
 #   uring-narrow  the io_uring tests under ci/seccomp/io-uring.json
@@ -41,10 +42,10 @@
 # In the `workspace` step a skip is expected (that is the default
 # container), so the gate counts the KARYOS-SKIP lines there and prints
 # them by family: a reader of the log sees how many of the tests that
-# "passed" did not run, and that the later steps ran them. No line at all
-# fails that step: the default container cannot run those tests, so
-# silence means that the lines are no longer written, which is the state
-# this gate was made to end.
+# "passed" did not run, and that the later steps ran them. A family with
+# no line (io_uring, xdp, etf) fails that step: the default container
+# cannot run those tests, so silence means that their lines are no longer
+# written, which is the state this gate was made to end.
 #
 # A test says that it did not run with one line on standard error,
 # written directly so that libtest does not keep it to itself:
@@ -54,7 +55,7 @@
 # no sysctl, nothing installed. A host that cannot give a step what it
 # needs fails that step.
 #
-# Usage: scripts/linux-gate.sh [--clean] [--only <step>]...
+# Usage: scripts/linux-gate.sh [--clean] [--allow-dirty] [--only <step>]...
 #        scripts/linux-gate.sh --list
 #        scripts/linux-gate.sh --judge <step> <log> <exit status> [<status of the log's writer>]
 #
@@ -62,6 +63,12 @@
 #   its result, as scripts/linux-test.sh --clean does: use it from a
 #   one-off clone.
 # --only <step> runs that step alone; repeatable, in the table's order.
+# --allow-dirty is for a development run. A gate is of a head: without
+#   the flag the gate refuses to start on a tree with changed or
+#   untracked files, or with no head, and ends with status 3 where the
+#   tree is not the same clean head after the run. With it the steps run
+#   and the status is theirs, and the last line still says DIRTY TREE: not
+#   a gate result.
 # --judge prints the verdict the gate gives a step whose run wrote <log>
 #   and ended with <exit status>, the log's writer with the status after
 #   it (0 when left out); scripts/linux-gate-selftest.sh checks the rules
@@ -81,7 +88,9 @@
 # It ends with one line for the tree (head, files changed and untracked
 # before and after), one line a step and the verdict, each starting with
 # "linux-gate:", for a gate's report to quote. Exit status: 0 when every
-# step passed, 1 when one failed, 143 when the gate was stopped.
+# step passed, 1 when one failed, 2 when the gate refused to start, 3
+# when every step passed and the tree was not one clean head before and
+# after (0 with --allow-dirty), 143 when the gate was stopped.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -102,7 +111,7 @@ step_table() {
             step_env=(KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json)
             # The denial is the next step's: under this profile it does not happen.
             step_args=(-p karyos-io --all-features --locked uring -- --skip a_denying_seccomp_profile_is_reported_as_denied)
-            step_floor=56
+            step_floor=59
             step_needs="a Docker that loads ci/seccomp/io-uring.json and a kernel with io_uring enabled (kernel.io_uring_disabled=0)"
             ;;
         uring-denied)
@@ -134,7 +143,7 @@ step_table() {
             step_env=(KARYOS_LINUX_CAPS=LINUX_IMMUTABLE)
             step_args=(-p karyos-archive --all-features --locked --lib -- --ignored immutable)
             step_floor=1
-            step_needs="a Docker that grants CAP_LINUX_IMMUTABLE and a tree on a file system with the immutable attribute (ext4, xfs, btrfs)"
+            step_needs="a Docker that grants CAP_LINUX_IMMUTABLE and whose storage under the container's /tmp, where the tests write, is a file system with the immutable attribute (FS_IOC_SETFLAGS); the tree's own file system has no part in it"
             ;;
         *)
             return 1
@@ -175,12 +184,23 @@ skip_families() {
 # the step fails.
 judge() {
     local name="$1" log="$2" status="$3" wall="${4:-}" written="${5-0}"
-    local passed failed ignored skipped verdict reason
+    local passed failed ignored skipped verdict reason lines family silent
     passed="$(tally "$log" passed)"
     failed="$(tally "$log" failed)"
     ignored="$(tally "$log" ignored)"
     # A test that says it twice did not run once.
     skipped="$(skip_lines "$log" | sort -u | wc -l | tr -d ' ')"
+    # The families the default container cannot run, with no line.
+    silent=""
+    if [ "$name" = workspace ]; then
+        lines="$(skip_lines "$log")"
+        for family in io_uring xdp etf; do
+            case "$lines" in
+                *"KARYOS-SKIP $family: "*) ;;
+                *) silent="$silent $family" ;;
+            esac
+        done
+    fi
     verdict=ok
     reason=""
     case "$written" in
@@ -201,9 +221,9 @@ judge() {
     elif [ "$passed" -lt "$step_floor" ]; then
         verdict=FAILED
         reason="$passed tests passed, fewer than its floor of $step_floor"
-    elif [ "$name" = workspace ] && [ "$skipped" = 0 ]; then
+    elif [ -n "$silent" ]; then
         verdict=FAILED
-        reason="no test said that it did not run, and the default container cannot run the io_uring, AF_XDP and etf tests: the KARYOS-SKIP lines are no longer written, or no longer reach the log"
+        reason="no test said that it did not run for:$silent; the default container cannot run the io_uring, AF_XDP and etf tests, so their KARYOS-SKIP lines are no longer written, or no longer reach the log"
     fi
     printf 'linux-gate: step %-13s %-6s exit %s, %s passed' "$name" "$verdict" "$status" "$passed"
     if [ "$name" != workspace ]; then
@@ -232,11 +252,16 @@ judge() {
 }
 
 clean=""
+allow_dirty=""
 only=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --clean)
             clean=1
+            shift
+            ;;
+        --allow-dirty)
+            allow_dirty=1
             shift
             ;;
         --only)
@@ -268,7 +293,7 @@ while [ $# -gt 0 ]; do
             exit $?
             ;;
         *)
-            echo "usage: scripts/linux-gate.sh [--clean] [--only <step>]... | --list | --judge <step> <log> <exit status> [<status of the log's writer>]" >&2
+            echo "usage: scripts/linux-gate.sh [--clean] [--allow-dirty] [--only <step>]... | --list | --judge <step> <log> <exit status> [<status of the log's writer>]" >&2
             exit 2
             ;;
     esac
@@ -314,6 +339,17 @@ tree_state() {
     untracked="$(git -C "$root" status --porcelain | grep -c '^??' || true)"
     echo "head $head, $changed changed, $untracked untracked"
 }
+
+# Whether tree state $1 is a head with nothing changed and nothing
+# untracked.
+tree_clean() {
+    case "$1" in
+        "head unknown"*) return 1 ;;
+        *", 0 changed, 0 untracked") return 0 ;;
+    esac
+    return 1
+}
+not_a_gate="DIRTY TREE: not a gate result"
 
 logs="$(mktemp -d)"
 gate_status=1
@@ -366,6 +402,12 @@ trap finish EXIT
 trap stop_gate TERM INT HUP
 
 before="$(tree_state)"
+if ! tree_clean "$before" && [ "$allow_dirty" != 1 ]; then
+    echo "linux-gate: $before" >&2
+    echo "linux-gate: REFUSED, $not_a_gate: a gate is of a head, and this tree has changed or untracked files, or no head. Commit first, or pass --allow-dirty for a development run" >&2
+    gate_status=2
+    exit 2
+fi
 echo "linux-gate: $before; steps:$run"
 summary="$logs/summary"
 : > "$summary"
@@ -425,12 +467,29 @@ echo "linux-gate: before: $before"
 echo "linux-gate: after:  $after"
 echo "linux-gate: host $(uname -n), $(uname -sr) $(uname -m), image ${KARYOS_LINUX_IMAGE:-rust:1.99}"
 cat "$summary"
+# One clean head, before and after: anything else is not a gate result,
+# and the last line says so in words.
+dirty=""
+if ! tree_clean "$before" || [ "$after" != "$before" ]; then
+    dirty=1
+fi
 if [ "$stopped" = 1 ]; then
     echo "linux-gate: STOPPED: no verdict"
     gate_status=143
 elif [ -n "$failures" ]; then
-    echo "linux-gate: FAILED:$failures"
+    if [ -n "$dirty" ]; then
+        echo "linux-gate: FAILED, $not_a_gate:$failures"
+    else
+        echo "linux-gate: FAILED:$failures"
+    fi
     gate_status=1
+elif [ -n "$dirty" ]; then
+    echo "linux-gate: PASSED, $not_a_gate:$run"
+    if [ "$allow_dirty" = 1 ]; then
+        gate_status=0
+    else
+        gate_status=3
+    fi
 else
     echo "linux-gate: PASSED:$run"
     gate_status=0

@@ -134,7 +134,7 @@ scripts/linux-test.sh --clean --workspace --all-features --locked --no-fail-fast
 Docker) is the Linux gate of a head: that workspace run, then six steps
 that give the tests what Docker's default container refuses, and require
 it: the `io_uring` tests under `ci/seccomp/io-uring.json`, the AF_XDP
-tests with their five capabilities, the two checks that the default
+tests with the capabilities they need, the two checks that the default
 container denies each, the etf qdisc tests with `CAP_NET_ADMIN` and the
 Archive's immutable copy tests with `CAP_LINUX_IMMUTABLE`. A test that
 cannot run where it is says so on one line of the log,
@@ -145,7 +145,10 @@ and the tree's head and changed files. `scripts/linux-gate.sh --list`
 prints each step's environment and command, and `--only <step>` runs
 one. The gate asks Docker for the capabilities in that table and
 nothing wider, sets no sysctl and installs nothing on the host: a host
-that cannot give a step what it needs fails that step.
+that cannot give a step what it needs fails that step. A gate is of a
+head: it refuses to start on a tree with changed or untracked files,
+unless `--allow-dirty` says that the run is a development run, and its
+last line then says `DIRTY TREE: not a gate result`.
 
 CI runs on every push to `main` and every pull request, and is
 informational: a merge waits on the local gates above, not on CI

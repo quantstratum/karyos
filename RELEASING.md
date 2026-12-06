@@ -150,7 +150,7 @@ The gates the 0.1.0-alpha.2 Evidence table records, and `make loom-full`:
 | Miri, `karyos-sys` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-sys --lib --locked`, the first half of `make miri`; it may run in parallel shards of `--exact` test names, which the row then lists | macOS arm64 |
 | Miri, `karyos-ffi` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-ffi --locked`, the second half of `make miri`, per `crates/karyos-ffi/MIRI.md` | macOS arm64 |
 | The simulator sweep | `make sim` (seeds 1 to 2000) | macOS arm64 |
-| The Linux tests | `scripts/linux-test.sh --workspace --all-features --locked --no-fail-fast` | Docker, Linux |
+| The Linux tests | `scripts/linux-gate.sh --clean` (`make linux-gate`, karyos#1401): `scripts/linux-test.sh --workspace --all-features --locked --no-fail-fast`, then the six steps that need a kernel profile or a capability, each required | Docker, Linux |
 | Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Docker, Linux |
 | The network impairment suite | `scripts/netem-test.sh` | Docker with `--cap-add NET_ADMIN`, Linux |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 |
