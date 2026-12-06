@@ -52,7 +52,9 @@ use karyos_archive::integrity::trust::{
 use karyos_archive::integrity::verify::{
     Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, Residency, Verification, verify,
 };
-use karyos_archive::segment::{SegmentError, SegmentStore, SyncPolicy, recorded_geometry};
+use karyos_archive::segment::{
+    SegmentError, SegmentStore, SyncPolicy, floor_of, recorded_geometry,
+};
 
 use crate::catalog::EXIT_ERROR;
 
@@ -323,6 +325,26 @@ pub enum VerifyError {
         end: u64,
         /// The read error.
         source: SegmentError,
+    },
+    /// A sealed range lies below the floor the recording's store records
+    /// and no purge record covers it: a purge moved the floor and its
+    /// record is not chained yet.
+    #[error(
+        "{} recording {recording} [{start}, {end}): below the recording's floor {floor} with no \
+         purge record: a purge is not reconciled, and a start of the Archive reconciles it",
+        dir.display()
+    )]
+    PurgeNotReconciled {
+        /// The archive directory.
+        dir: PathBuf,
+        /// The recording.
+        recording: u64,
+        /// The range's start.
+        start: u64,
+        /// The range's end.
+        end: u64,
+        /// The floor the store records.
+        floor: u64,
     },
     /// The report could not be written.
     #[error("writing the report: {0}")]
@@ -1178,13 +1200,39 @@ impl Stores {
             }
         };
         // A seal is corrupt input: its range is checked against what the
-        // store holds before anything is allocated for it. Below the
-        // store's start the bytes are missing as they are above its end: a
-        // leading segment is gone, and no purge or offload record says why,
-        // or the range would not be read (karyos#1376). A purge whose
-        // floor moved and whose record is not chained yet reads the same:
-        // the verifier does not read the purge intents.
-        if start > end || end > store.written() || start < store.start() {
+        // store holds before anything is allocated for it.
+        if start > end || end > store.written() {
+            return RangeBytes::Missing;
+        }
+        // Below the store's start the bytes are missing as they are above
+        // its end: a leading segment is gone, and no purge or offload
+        // record says why, or the range would not be read (karyos#1376).
+        // Unless the store itself records a floor above the range: then a
+        // purge moved the floor and its record is not chained yet, which a
+        // crash can leave and the Archive's next start reconciles. That is
+        // not damage and stays an error of the command, as it was; the
+        // verifier does not read the purge intents.
+        if start < store.start() {
+            let floor = match floor_of(&mut ReadOnly(StdDisk), &self.dir, recording) {
+                Ok(floor) => floor.map(|(floor, _, _)| floor),
+                Err(error) => {
+                    let _ = self.error.get_or_insert(VerifyError::Store {
+                        dir: self.dir.clone(),
+                        recording,
+                        source: StoreError::Segment(error),
+                    });
+                    return RangeBytes::Missing;
+                }
+            };
+            if let Some(floor) = floor.filter(|floor| start < *floor) {
+                let _ = self.error.get_or_insert(VerifyError::PurgeNotReconciled {
+                    dir: self.dir.clone(),
+                    recording,
+                    start,
+                    end,
+                    floor,
+                });
+            }
             return RangeBytes::Missing;
         }
         let Some(length) = end
