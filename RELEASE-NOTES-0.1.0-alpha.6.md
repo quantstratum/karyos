@@ -304,19 +304,19 @@ files are immutable (karyos#1407).** On Linux, an Archive with a copy
 location (`--archive-copy-location`) marks the segment files of every
 recording that closes sealed as immutable, where its process holds
 `CAP_LINUX_IMMUTABLE` and the file system has the immutable flag (ext4,
-xfs, btrfs). Once such a recording has an offload record, of an offload
-that finished or of one that was cut short, the Archive cannot start
-again: at a start the reconcile of offloads opens the recording's segments
-from the offload floor up for writing, which an immutable file refuses,
-and the start fails with `Operation not permitted (os error 1)`, at every
-start. This was reproduced at main `b23f4269` through
-`ArchiveHandle::spawn` in the test container, with the capability granted.
-By reading the code, not by a run of the binary, `karyosd` then exits with
-status 2. Not affected: a process without the capability, which a default
-container drops, where no segment is marked; macOS; and an Archive with no
-offloaded recording. No release gate runs with that capability, which is
-why none saw it, and no documented deployment grants it. It is not fixed
-in this release.
+xfs, btrfs). Once such a recording has an offload record, the Archive
+cannot start again: the start fails with
+`Operation not permitted (os error 1)`, at every start. This was
+reproduced through `ArchiveHandle::spawn` in the test container, with the
+capability granted, at main `b23f4269` and not on this release's tree,
+which differs from that main in no `.rs` file. By reading the code, not by
+a run of the binary, `karyosd` then exits with status 2, and the cause is
+the reconcile of offloads at a start, which opens the recording's segments
+from the offload floor up for writing. Not affected: a process without the
+capability (a default Docker container drops it), where no segment is
+marked; macOS; and an Archive with no offloaded recording. No release gate
+runs with that capability, which is why none saw it, and no documented
+deployment grants it. It is not fixed in this release.
 
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
