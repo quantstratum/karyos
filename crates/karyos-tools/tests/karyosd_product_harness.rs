@@ -24,6 +24,13 @@
 //!   tree, which stands for the signed artifact of the release under
 //!   test: a product runs the `karyosd` of the release it pins.
 //!
+//! And one the daemon imposes: it closes a client that stays silent for
+//! its `--client-liveness-timeout`, 10 s by default, and a client is
+//! heard when it is polled. So nothing that blocks stands between an
+//! attach and a poll: the product's Archive and its group, which wait
+//! for syncs, are made before the clients attach, every wait polls them,
+//! and they leave before the group is stopped.
+//!
 //! What it does not show, the limits the document states:
 //!
 //! - No source places a payload by reference to a recording. The
@@ -84,23 +91,28 @@ const QUOTES: (i32, i32) = (5, 1);
 const QUOTES_TABLE: &str = "5:1:4:16:4k";
 
 /// `--startup-timeout`: how long the daemon's start may take before it
-/// exits with status 2.
+/// exits with status 2. It is the tightest bound here, on purpose: on a
+/// disk too slow for this test the start fails first, with the daemon's
+/// own line, and every bound below leaves more time for each sync its
+/// wait needs than this one does.
 const STARTUP_TIMEOUT: &str = "20s";
 /// How long the harness waits for the daemon to admit it: longer than
 /// [`STARTUP_TIMEOUT`], so a start that misses its deadline is seen as the
 /// daemon's exit, not as this wait's end.
 const READY: Duration = Duration::from_secs(30);
-/// The bound of every other wait.
-const WAIT: Duration = Duration::from_secs(10);
+/// The bound of every other wait. The longest is the listing's: the
+/// daemon's Archive lists its boot recordings once they have started,
+/// which waits for about as many syncs as the daemon's start did.
+const WAIT: Duration = Duration::from_secs(30);
 /// `--shutdown-linger`: how long clients have to leave after `SIGTERM`,
 /// and how long the daemon's boot recordings have to stop, past which it
-/// logs a warning and this test fails on it. As long as
-/// [`STARTUP_TIMEOUT`], so that a disk slow enough to fail the stop is
-/// one slow enough to fail the start.
-const SHUTDOWN_LINGER: &str = "20s";
+/// logs a warning and this test fails on it. Half as long again as
+/// [`STARTUP_TIMEOUT`]: that stop waits for more syncs than the start
+/// does, so a disk slow enough to fail the stop fails the start first.
+const SHUTDOWN_LINGER: &str = "30s";
 /// How long the daemon may take to exit: its shutdown linger for the
 /// recordings, then for the clients, and its Archive's stop.
-const STOP: Duration = Duration::from_secs(60);
+const STOP: Duration = Duration::from_secs(90);
 /// The longest path of a Unix socket on Linux, in bytes. The daemon
 /// binds `driver.sock` in its directory, so this bounds how long that
 /// directory's path may be.
@@ -506,6 +518,36 @@ fn source(
 fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gateway() {
     let root = Root::new("gateway");
     let mut daemon = Daemon::start(&root);
+
+    // The service's recording group: an Archive of the product's process
+    // keeps its journal, and the Gateway writes through its sender. Made
+    // before the clients attach: it waits for syncs, and a client that
+    // is not polled for the daemon's liveness timeout is closed.
+    let groups = root.join("groups");
+    std::fs::create_dir_all(&groups).unwrap();
+    let archive_dir = root.join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    let archive = ArchiveHandle::spawn(StdDisk, &archive_dir, AgentConfig::default()).unwrap();
+    let sender = archive
+        .start_group({
+            let mut start = StartGroup::new(
+                GROUP,
+                groups.clone(),
+                JOURNAL,
+                CaptureConfig::new(1 << 16, 4096, 64),
+            );
+            start.new = Some(NewGroup::new(
+                1,
+                64,
+                Capture::Strict,
+                b"karyosd-product-harness".to_vec(),
+            ));
+            start
+        })
+        .unwrap();
+    let waiter = sender.waiter();
+
+    // Step 3, readiness: the first attach that succeeds.
     let mut reader = daemon.attach();
     let mut writer = daemon.attach();
 
@@ -533,31 +575,6 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         .add_exclusive_publication("karyos:ipc", StreamId::new(QUOTES.0))
         .unwrap();
 
-    // The service's recording group: an Archive of the product's process
-    // keeps its journal, and the Gateway writes through its sender.
-    let groups = root.join("groups");
-    std::fs::create_dir_all(&groups).unwrap();
-    let archive_dir = root.join("archive");
-    std::fs::create_dir_all(&archive_dir).unwrap();
-    let archive = ArchiveHandle::spawn(StdDisk, &archive_dir, AgentConfig::default()).unwrap();
-    let sender = archive
-        .start_group({
-            let mut start = StartGroup::new(
-                GROUP,
-                groups.clone(),
-                JOURNAL,
-                CaptureConfig::new(1 << 16, 4096, 64),
-            );
-            start.new = Some(NewGroup::new(
-                1,
-                64,
-                Capture::Strict,
-                b"karyosd-product-harness".to_vec(),
-            ));
-            start
-        })
-        .unwrap();
-    let waiter = sender.waiter();
     let started = Instant::now();
     let clock = move || u64::try_from(started.elapsed().as_nanos()).unwrap();
     let mut gateway = Gateway::new(Inert, clock, sender, Capture::Strict, 1, 4096, 4).unwrap();
@@ -643,16 +660,20 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         .is_err()
     {
         assert!(start.elapsed() < WAIT, "the group never became durable");
+        let _ = reader.poll();
+        let _ = writer.poll();
     }
 
-    // Step 6, stop and cleanup: the group, then every handle and client,
-    // then the daemon, which exits 0 with nothing in its log.
-    let _ = archive.stop_group(GROUP).unwrap();
+    // Step 6, stop and cleanup: every handle and client, then the group
+    // and the product's Archive, whose stops wait for syncs and so come
+    // once the clients have left, then the daemon, which exits 0 with
+    // nothing in its log.
     drop(gateway);
     drop((to_orders, to_fills, to_quotes));
     let _ = reader.poll();
     let _ = writer.poll();
     drop((reader, writer));
+    let _ = archive.stop_group(GROUP).unwrap();
     archive.shutdown().unwrap();
     daemon.stop();
 
