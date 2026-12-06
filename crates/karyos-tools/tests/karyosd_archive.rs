@@ -961,6 +961,22 @@ fn printed_record(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// The granularity, in ns, the trace clock tests declare for the host
+/// clock (`--archive-trace-clock`) and ask of it (the time requirement):
+/// 1000, or the uncertainty this process's host clock stamps on its
+/// records where that is larger. ADR-0117 (point 2) puts a record whose
+/// own uncertainty is past the declared granularity out of session, and
+/// that uncertainty is the step the process measured once
+/// ([`karyos_trace::HostMonotonicClock::resolution`]): 10 to 30 ns where
+/// the host's clock source is `tsc`, and 0.9 to 1.9 us where it is
+/// `hpet`, either side of 1000 ns from one process to the next
+/// (karyos#1374). The traced client of these tests ([`Traced`]) is in
+/// this process, so on any clock source its records are within what is
+/// declared, as an operator's declaration for the host has to be.
+fn trace_granularity_ns() -> u64 {
+    karyos_trace::HostMonotonicClock::resolution().max(1_000)
+}
+
 /// `calibrate realtime --from monotonic --epoch boot` of the trace clock
 /// (domain 5), valid `extension_ms` past its reads, appended to `journal`;
 /// retried when a slew within the run refuses it. Returns its validity's
@@ -1061,10 +1077,17 @@ struct Traced {
 
 impl Traced {
     fn new(dir: &Path) -> Self {
+        Self::with_clock(dir, karyos_trace::HostMonotonicClock::new(1))
+    }
+
+    /// As [`Traced::new`], its agent stamping with `clock`: a clock of
+    /// domain 1 whose provenance is `HostMonotonic`, as the journal's
+    /// facts say.
+    fn with_clock<C: karyos_trace::TraceClock + 'static>(dir: &Path, clock: C) -> Self {
         use karyos_sys::record_journal::JournalLayout;
         use karyos_trace::{
-            BufferedIds, ClockProvenance, HostMonotonicClock, OsRandom, RECORD_WORDS, Sampling,
-            TraceAgent, journal::ObserverId, trace_writer,
+            BufferedIds, ClockProvenance, OsRandom, RECORD_WORDS, Sampling, TraceAgent,
+            journal::ObserverId, trace_writer,
         };
         // Once the daemon's socket answers.
         let start = Instant::now();
@@ -1132,7 +1155,7 @@ impl Traced {
         let agent = TraceAgent::new(
             Sampling::All,
             BufferedIds::new(4096, OsRandom).unwrap(),
-            HostMonotonicClock::new(1),
+            clock,
             writer,
         );
         let identity = karyos_client::PublicationIdentity {
@@ -1182,6 +1205,28 @@ impl Traced {
                 _ => std::thread::sleep(Duration::from_millis(1)),
             }
         }
+    }
+}
+
+/// The host clock of a traced client whose observations state the
+/// uncertainty a test sets, in ns, in place of the step the process
+/// measured; otherwise [`karyos_trace::HostMonotonicClock`], provenance
+/// and all.
+struct StatedUncertainty {
+    clock: karyos_trace::HostMonotonicClock,
+    uncertainty: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl karyos_trace::TraceClock for StatedUncertainty {
+    fn now(&mut self) -> karyos_trace::ObservedTime {
+        karyos_trace::ObservedTime {
+            uncertainty: self.uncertainty.load(std::sync::atomic::Ordering::Relaxed),
+            ..self.clock.now()
+        }
+    }
+
+    fn provenance(&self) -> karyos_trace::ClockProvenance {
+        self.clock.provenance()
     }
 }
 
@@ -1262,15 +1307,18 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
         journal.to_str().unwrap(),
     ];
     let record = format!("{STREAM}:{SESSION}");
+    let granularity = trace_granularity_ns();
+    let trace_clock = format!("5:boot:{granularity}");
+    let requirement = format!("5:1000000000:{granularity}");
     let mut args: Vec<&str> = vec!["--record", &record];
     args.extend(signing);
     args.extend([
         "--archive-trace-record",
         "50:1",
         "--archive-trace-clock",
-        "5:boot:1000",
+        &trace_clock,
         "--archive-time-requirement",
-        "5:1000000000:1000",
+        &requirement,
         "--archive-calibration-wait",
         "10s",
         "--archive-seal-interval",
@@ -1373,9 +1421,9 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
     // requirement for clock domain 5 (karyos#1128).
     let (code, shown) = verify(None);
     assert!(
-        shown.contains(
-            "clock domain 5: declared 1000000000:1000, applied 1000000000:1000 (recorded)"
-        ),
+        shown.contains(&format!(
+            "clock domain 5: declared 1000000000:{granularity}, applied 1000000000:{granularity} (recorded)"
+        )),
         "{shown}"
     );
     assert_eq!(code, Some(0), "{shown}");
@@ -1392,15 +1440,155 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
     assert!(shown.ends_with("time verdict: met\n"), "{shown}");
     // A stricter requirement: 1 ns of divergence.
     // The verifier's own, stricter requirement overrides it.
-    let (code, shown) = verify(Some("1:1000"));
+    let (code, shown) = verify(Some(&format!("1:{granularity}")));
     assert_eq!(code, Some(0), "{shown}");
     assert!(
-        shown.contains("declared 1000000000:1000, applied 1:1000 (--time-requirement)"),
+        shown.contains(&format!(
+            "declared 1000000000:{granularity}, applied 1:{granularity} (--time-requirement)"
+        )),
         "{shown}"
     );
     assert!(!shown.contains("looser"), "{shown}");
     assert!(shown.ends_with("time verdict: not_met\n"), "{shown}");
 
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ADR-0117 point 2, asserted on purpose on every host (karyos#1374): a
+/// record whose own uncertainty is past the declared granularity is out
+/// of session and gets no evidence, with everything else evidence needs
+/// in place. One client publishes within one calibration and one UTC
+/// reference, first with observations that state exactly the declared
+/// granularity, then with observations that state 1 ns more; the later
+/// calibration and reference reach past them all. The first records get
+/// entries of the declared clock, bounded; the others get entries of no
+/// clock, `no_evidence`, and so `karyos-catalog verify` reports their
+/// ranges and never the verdict `met`.
+#[test]
+fn a_record_past_the_declared_granularity_gets_no_evidence() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::anchor::LedgerAnchorStore;
+    use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, read_sealed};
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    let dir = dir("past-granularity");
+    let root = dir.with_extension("root");
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = root.join("archive");
+    let journal = root.join("calibrations");
+    let time_anchors = root.join("time-anchors");
+    for path in [&archive, &time_anchors] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    // The entries' anchor store must be there for verify to read it.
+    drop(LedgerAnchorStore::open(StdDisk, &time_anchors, OPERATOR).unwrap());
+    let tracking = root.join("tracking");
+    std::fs::write(
+        &tracking,
+        "A29FC87B,ntp.example,2,1700000000.0,0.000001,0,0,0,0.001,0.002,0.0001,0.0002,64,Normal\n",
+    )
+    .unwrap();
+    let record = format!("{STREAM}:{SESSION}");
+    let granularity = trace_granularity_ns();
+    let trace_clock = format!("5:boot:{granularity}");
+    let log_path = root.join("daemon.log");
+    let mut daemon = Daemon::start(
+        &dir,
+        &archive,
+        &[
+            "--record",
+            &record,
+            "--archive-time-evidence",
+            "--archive-calibration-journal",
+            journal.to_str().unwrap(),
+            "--archive-trace-record",
+            "50:1",
+            "--archive-trace-clock",
+            &trace_clock,
+            "--archive-calibration-wait",
+            "10s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+        &log_path,
+    );
+    let uncertainty = Arc::new(AtomicU64::new(granularity));
+    let mut traced = Traced::with_clock(
+        &dir,
+        StatedUncertainty {
+            clock: karyos_trace::HostMonotonicClock::new(1),
+            uncertainty: Arc::clone(&uncertainty),
+        },
+    );
+    traced.connected();
+
+    // One calibration and one UTC reference valid over every record.
+    reference_now(&journal, &tracking, 60_000);
+    let c1 = calibrate_monotonic(&journal, 5_000);
+    // Within the granularity, then 1 ns past it.
+    traced.publish(20);
+    uncertainty.store(granularity + 1, Ordering::Relaxed);
+    traced.publish(20);
+    assert!(karyos_sys::host_clock::host_monotonic_ns() < c1, "C1 ended");
+    // The later records, past every observation.
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(&journal, 5_000);
+    reference_now(&journal, &tracking, 10_000);
+    std::thread::sleep(Duration::from_millis(1_500));
+    drop(traced);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+
+    let entries = read_sealed(StdDisk, &archive).unwrap();
+    let (bounded, unbounded): (Vec<&Entry>, Vec<&Entry>) = entries
+        .iter()
+        .partition(|entry| entry.bound_max_ns != NO_BOUND);
+    // The records within the granularity: the declared clock, bounded.
+    assert!(!bounded.is_empty(), "{entries:#?}");
+    for entry in &bounded {
+        assert_eq!(entry.clock[..4], [0, 0, 0, 5], "{entries:#?}");
+        assert_eq!(entry.granularity, granularity, "{entries:#?}");
+        assert_ne!(entry.calibration, [0; 32], "{entries:#?}");
+    }
+    // The records past it: no clock, no calibration, no bound, and after
+    // the others in the recording.
+    assert!(!unbounded.is_empty(), "{entries:#?}");
+    let within_end = bounded.iter().map(|entry| entry.end).max().unwrap_or(0);
+    for entry in &unbounded {
+        assert_eq!(entry.clock, [0; 5], "{entries:#?}");
+        assert_eq!(entry.calibration, [0; 32], "{entries:#?}");
+        assert_eq!(entry.bound_min_ns, NO_BOUND, "{entries:#?}");
+        assert!(entry.start >= within_end, "{entries:#?}");
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .arg("--time-requirement")
+        .arg(format!("1000000000:{granularity}"))
+        .arg("--time-anchors")
+        .arg(format!("{}={}", hex(&OPERATOR), time_anchors.display()))
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+    for entry in &unbounded {
+        let line = format!(
+            "time recording {} [{}, {}) clock 0:0 no_evidence",
+            entry.recording, entry.start, entry.end
+        );
+        assert!(
+            shown.contains(&line),
+            "{line:?} not in\n{shown}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert!(shown.contains("time verdict: no_evidence"), "{shown}");
+    assert!(!shown.contains("time verdict: met"), "{shown}");
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1434,6 +1622,8 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     drop(LedgerAnchorStore::open(StdDisk, &time_anchors, OPERATOR).unwrap());
     let record = format!("{STREAM}:{SESSION}");
     let log_path = root.join("daemon.log");
+    let granularity = trace_granularity_ns();
+    let trace_clock = format!("5:boot:{granularity}");
     let mut daemon = Daemon::start(
         &dir,
         &archive,
@@ -1446,7 +1636,7 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
             "--archive-trace-record",
             "50:1",
             "--archive-trace-clock",
-            "5:boot:1000",
+            &trace_clock,
             "--archive-calibration-wait",
             "0s",
             "--archive-seal-interval",
@@ -1478,7 +1668,9 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
         .arg("verify")
         .arg(&archive)
-        .args(["--time-requirement", "1000000000:1000", "--time-anchors"])
+        .arg("--time-requirement")
+        .arg(format!("1000000000:{granularity}"))
+        .arg("--time-anchors")
         .arg(format!("{}={}", hex(&OPERATOR), time_anchors.display()))
         .output()
         .unwrap();
