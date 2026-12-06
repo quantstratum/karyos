@@ -494,6 +494,90 @@ fn settling_stops_what_a_crash_left_open() {
     );
 }
 
+/// karyos#1373: a death at any point between a recording's `Started` and
+/// the end of its first segment's creation leaves a directory the next
+/// start settles. Whatever survived, the recording is absent (its
+/// `Started` never became durable), stopped empty at its start with none
+/// of its files left (its creation did not complete), or recovered at its
+/// start (it did); the settle never fails, and the next recording starts
+/// and records. Every unit of the disk's work is a crash point.
+#[test]
+fn a_crash_between_a_start_and_its_first_segment_settles_at_every_point() {
+    let dir = Path::new(DIR);
+    let start_and_create = |disk: &FaultDisk| -> Option<()> {
+        let mut catalog = Catalog::open(disk.clone(), dir).ok()?.catalog;
+        let channel = channel_of(1);
+        let id = catalog.start(new_recording(1, &channel)).ok()?;
+        let _store =
+            SegmentStore::create(disk.clone(), dir, id, geometry(), SyncPolicy::PerSegment, 0)
+                .ok()?;
+        Some(())
+    };
+    let free = FaultDisk::default();
+    assert!(start_and_create(&free).is_some());
+    let mut met = std::collections::BTreeSet::new();
+    for budget in 0..=free.used() {
+        let disk = FaultDisk::with_budget(budget);
+        let _ = start_and_create(&disk);
+        for survives in [Survives::Everything, Survives::Synced, Survives::TornData] {
+            let at = format!("budget {budget}, {survives:?}");
+            let mut restarted = disk.after_crash(survives);
+            let mut catalog = Catalog::open(restarted.clone(), dir)
+                .unwrap_or_else(|error| panic!("{at}: {error}"))
+                .catalog;
+            let settled = catalog
+                .settle(77)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            match settled.as_slice() {
+                [] => {
+                    assert!(catalog.recordings().is_empty(), "{at}");
+                    let _ = met.insert("absent");
+                }
+                [one] => {
+                    assert_eq!(one.position, 0, "{at}");
+                    let prefix = format!("{:016x}-", one.id);
+                    let left = restarted
+                        .list(dir)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|name| name.starts_with(&prefix))
+                        .count();
+                    match one.reason {
+                        StopReason::Empty => {
+                            assert_eq!(left, 0, "{at}");
+                            let _ = met.insert("empty");
+                        }
+                        StopReason::Recovered => {
+                            assert_eq!(left, 2, "{at}");
+                            let _ = met.insert("recovered");
+                        }
+                        other => panic!("{at}: {other:?}"),
+                    }
+                }
+                other => panic!("{at}: {other:?}"),
+            }
+            let channel = channel_of(2);
+            let next = catalog.start(new_recording(2, &channel)).unwrap();
+            let mut store = SegmentStore::create(
+                restarted.clone(),
+                dir,
+                next,
+                geometry(),
+                SyncPolicy::PerSegment,
+                0,
+            )
+            .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(store.append(0, &[5u8; 64]).unwrap(), 64, "{at}");
+            store.sync().unwrap();
+        }
+    }
+    // The sweep met each of the three.
+    assert_eq!(
+        met.into_iter().collect::<Vec<_>>(),
+        ["absent", "empty", "recovered"]
+    );
+}
+
 /// Refusals change nothing.
 #[test]
 fn refusals_change_nothing() {

@@ -10,6 +10,12 @@
 //! - **One recording.** The directory's catalog holds the journal as one
 //!   `required` recording on channel [`CHANNEL`]. The agent resumes the open
 //!   one at start (recovering its store), or starts one when there is none.
+//!   A start that died after the recording's `Started` and before its first
+//!   segment existed left a recording with no store (karyos#1373): the next
+//!   start completes its creation and resumes it, unless the directory
+//!   shows it had a segment once ([`JournalError::Lost`]) or its
+//!   integrity journal cannot say that it had none
+//!   ([`JournalError::Undecided`]).
 //! - **Records.** Each operation is a request record before it is sent and
 //!   an outcome record after it ([`Kind`]); each is one DATA frame
 //!   ([`JournalRecord::encode`]).
@@ -90,6 +96,9 @@ use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
 use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::verify::{Evidence, RangeBytes, RangeReport, verify};
+use karyos_archive::integrity::{
+    DecodeError, Inconsistency, SEAL_RECORD_LENGTH, SealKind, verify_chain,
+};
 use karyos_archive::queue::{QueueConfig, QueueError, QueueSource};
 use karyos_archive::recorder::{Mode, Recorder, RecorderError};
 use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
@@ -802,6 +811,37 @@ pub enum JournalError {
         /// Where.
         position: u64,
     },
+    /// The open journal recording has no segment, and its directory
+    /// shows it had one: the integrity journal holds a record of it, the
+    /// chain record of its catalog entry, which an open writes only once
+    /// the first segment is created and synced, or a seal, a purge or a
+    /// copy of it. Its creation was not cut short, its segments are gone;
+    /// nothing is created in their place (karyos#1373). One with a floor
+    /// record and no segment is refused by the store's recovery itself
+    /// ([`SegmentError::FloorMissing`]).
+    #[error(
+        "journal recording {recording} has no segment left, and its directory shows it had one"
+    )]
+    Lost {
+        /// The recording.
+        recording: u64,
+    },
+    /// The open journal recording has no segment, and the integrity
+    /// journal cannot say whether it had one: its records do not chain,
+    /// so one may have been removed, or it reads up to a record that does
+    /// not decode and is not its torn tail, so one may follow; and no
+    /// record of the recording was read. Nothing is created
+    /// (karyos#1373).
+    #[error(
+        "journal recording {recording} has no segment, and the integrity journal cannot say \
+         whether it had one: {fault}"
+    )]
+    Undecided {
+        /// The recording.
+        recording: u64,
+        /// Where the integrity journal stops chaining or being readable.
+        fault: Inconsistency,
+    },
 }
 
 /// The operations journal (see the module).
@@ -872,10 +912,19 @@ impl Journal {
     /// then records an unknown interval when the last run may have lost a
     /// record.
     ///
+    /// An open recording with no segment is one whose creation a death
+    /// cut short, between its `Started` in the catalog and its first
+    /// segment (karyos#1373): the open creates its store and resumes it,
+    /// empty. A journal found empty that follows another one records the
+    /// `journal_replaced` interval the start that died would have.
+    ///
     /// # Errors
     ///
     /// [`JournalError`] when the directory's catalog or the recording
-    /// cannot be opened, or the unknown interval cannot be recorded.
+    /// cannot be opened, or the unknown interval cannot be recorded;
+    /// [`JournalError::Lost`] for an open recording with no segment that
+    /// had one once, and [`JournalError::Undecided`] for one whose
+    /// integrity journal stops at a record that does not decode.
     pub fn open(dir: &Path, now: u64) -> Result<Self, JournalError> {
         Self::open_with(dir, now, JournalRetention::default())
     }
@@ -930,17 +979,45 @@ impl Journal {
         let mut catalog = Catalog::open(StdDisk, dir)?.catalog;
         // The record this open may append is chained below (karyos#1367).
         catalog.collect_changes();
-        let open = catalog
+        let mut journals = catalog
             .recordings()
             .iter()
             .rev()
-            .find(|recording| recording.channel == CHANNEL)
-            .map(|recording| (recording.id, recording.stop.is_none(), recording.geometry));
-        let (recording, store, cut, earlier) = match open {
-            Some((id, true, geometry)) => {
-                let recovered =
-                    SegmentStore::recover(StdDisk, dir, id, geometry, SyncPolicy::PerSegment)?;
-                (id, recovered.store, recovered.cut.is_some(), false)
+            .filter(|recording| recording.channel == CHANNEL);
+        let open = journals.next().map(|recording| {
+            (
+                recording.id,
+                recording.stop.is_none(),
+                recording.geometry,
+                recording.start,
+            )
+        });
+        // Whether the directory's last journal follows another one.
+        let follows = journals.next().is_some();
+        let (recording, store, cut, replaces) = match open {
+            Some((id, true, geometry, start)) => {
+                match SegmentStore::recover(StdDisk, dir, id, geometry, SyncPolicy::PerSegment) {
+                    Ok(recovered) => (id, recovered.store, recovered.cut.is_some(), follows),
+                    // The start that wrote its `Started` died before its
+                    // first segment existed (karyos#1373): its creation is
+                    // completed here, which resumes it, empty. Not when
+                    // the directory shows it had a segment, or cannot say
+                    // that it had none: then its segments are gone, or may
+                    // be, and nothing replaces them.
+                    Err(SegmentError::NotFound { .. }) => {
+                        never_created(dir, id)?;
+                        let store = SegmentStore::create(
+                            StdDisk,
+                            dir,
+                            id,
+                            geometry,
+                            SyncPolicy::PerSegment,
+                            start,
+                        )?;
+                        (id, store, false, follows)
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             // A stopped journal is not this agent's to resume: a new one
             // starts, and what happened between them is not known.
@@ -953,6 +1030,11 @@ impl Journal {
         };
         let mut store = store;
         let scan = scan(&mut store)?;
+        // A journal that follows another one says so in its first record.
+        // One found empty has not: the start that created it, or that
+        // wrote its `Started`, died before that record was durable
+        // (karyos#1373).
+        let earlier = replaces && scan.last.is_none();
         let source = QueueSource::new(
             QueueConfig::new(store.geometry(), 0, 0, MAX_QUEUED),
             store.written(),
@@ -1687,6 +1769,69 @@ fn conflict_line(repair: &CatalogRepair) -> Option<String> {
         repair.contradicted.len(),
         repair.conflicting
     ))
+}
+
+/// Holds that the first segment of `recording`, which has no segment
+/// and no floor record, was never created (karyos#1373), from the
+/// integrity journal in `dir`: it has no record of the recording. Not
+/// the chain record of its catalog entry, since [`Journal::open`] chains
+/// the catalog only after the recording's store exists, its files and
+/// its directory synced, and a failed recovery returns before that; and
+/// not a seal, a purge, a copy, an offload or a restore of its bytes. A
+/// recording whose creation a death cut short has none of them. The
+/// subject of a policy or key registry record is not a recording.
+///
+/// The integrity journal's torn tail is not evidence, and not damage: a
+/// partial record at its end, or a last whole record that fails its
+/// checksum, never became a record, and [`IntegrityJournal::open`] cuts
+/// it. It cannot hide a record of the recording that mattered: the
+/// catalog entry is chained before anything of the recording is sealed
+/// (karyos#1367), so a torn append after it has that chain record before
+/// it, and a torn chain record is of a recording with no record yet.
+///
+/// # Errors
+///
+/// [`JournalError::Lost`] when such a record exists: the recording had
+/// its segment, and its segments are gone. [`JournalError::Undecided`]
+/// when none was read and the integrity journal's own open would refuse
+/// it: the records read do not chain (a counter left out, a link that
+/// does not hold), so a record of the recording may have been removed;
+/// or they stop at a record that does not decode and is not the torn
+/// tail, and what follows it is not known. The operating system's error
+/// when the integrity journal cannot be read.
+fn never_created(dir: &Path, recording: u64) -> Result<(), JournalError> {
+    let (records, fault) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
+    let created = records.iter().any(|record| {
+        record.subject == recording
+            && !matches!(record.kind, SealKind::Policy | SealKind::KeyRegistry)
+    });
+    if created {
+        return Err(JournalError::Lost { recording });
+    }
+    // No record of the recording in a chain that does not hold says
+    // nothing: one may have been taken out of it.
+    if let Err(fault) = verify_chain(&records) {
+        return Err(JournalError::Undecided { recording, fault });
+    }
+    match fault {
+        Some(Inconsistency::Malformed {
+            index,
+            error: DecodeError::Crc { .. },
+        }) if is_last_record(dir, index)? => Ok(()),
+        Some(fault) => Err(JournalError::Undecided { recording, fault }),
+        None => Ok(()),
+    }
+}
+
+/// Whether the whole record at `index` of the integrity journal in `dir`
+/// is its last: the one [`IntegrityJournal::open`] cuts as the torn tail
+/// when it fails its checksum.
+fn is_last_record(dir: &Path, index: u64) -> Result<bool, JournalError> {
+    let length = std::fs::metadata(IntegrityJournal::<StdDisk>::path(dir))
+        .map_err(CatalogError::Io)?
+        .len();
+    let record = u64::try_from(SEAL_RECORD_LENGTH).map_err(|_| QueueError::Exhausted)?;
+    Ok(index.checked_add(1) == length.checked_div(record))
 }
 
 /// The catalog entry of a new journal recording.
