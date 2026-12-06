@@ -65,7 +65,8 @@
 # --only <step> runs that step alone; repeatable, in the table's order.
 # --allow-dirty is for a development run. A gate is of a head: without
 #   the flag the gate refuses to start on a tree with changed or
-#   untracked files, or with no head, and ends with status 3 where the
+#   untracked files, with no head or with a state git cannot read, and
+#   ends with status 3 where the
 #   tree is not the same clean head after the run. With it the steps run
 #   and the status is theirs, and the last line still says DIRTY TREE: not
 #   a gate result.
@@ -328,15 +329,25 @@ fi
 # stops it.
 container="${KARYOS_LINUX_NAME:-karyos-linux-gate-$sum-$$}"
 
-# "head <sha>, <n> changed, <m> untracked" for the tree.
+# "head <sha>, <n> changed, <m> untracked" for the tree, from one reading
+# of it. A head or a status that cannot be read is said, never counted as
+# nothing changed.
 tree_state() {
-    local head changed untracked
+    local head status changed untracked
     if ! head="$(git -C "$root" rev-parse HEAD 2> /dev/null)"; then
         echo "head unknown (not a git tree)"
         return 0
     fi
-    changed="$(git -C "$root" status --porcelain | grep -vc '^??' || true)"
-    untracked="$(git -C "$root" status --porcelain | grep -c '^??' || true)"
+    if ! status="$(git -C "$root" status --porcelain 2> /dev/null)"; then
+        echo "head $head, tree unknown (git status failed)"
+        return 0
+    fi
+    changed=0
+    untracked=0
+    if [ -n "$status" ]; then
+        changed="$(grep -vc '^??' <<< "$status" || true)"
+        untracked="$(grep -c '^??' <<< "$status" || true)"
+    fi
     echo "head $head, $changed changed, $untracked untracked"
 }
 
@@ -404,7 +415,7 @@ trap stop_gate TERM INT HUP
 before="$(tree_state)"
 if ! tree_clean "$before" && [ "$allow_dirty" != 1 ]; then
     echo "linux-gate: $before" >&2
-    echo "linux-gate: REFUSED, $not_a_gate: a gate is of a head, and this tree has changed or untracked files, or no head. Commit first, or pass --allow-dirty for a development run" >&2
+    echo "linux-gate: REFUSED, $not_a_gate: a gate is of a head, and this tree has changed or untracked files, no head, or a state that could not be read. Commit first, or pass --allow-dirty for a development run" >&2
     gate_status=2
     exit 2
 fi

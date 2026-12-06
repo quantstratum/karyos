@@ -32,8 +32,8 @@
 # that nothing of Docker runs: a step whose run fails is refused with its
 # status, a step whose log's writer fails is refused, so is one that
 # cannot record that writer's status, and the same step with its log
-# written whole passes; a tree with changed or untracked files, or with no
-# head, is refused at the start, and with --allow-dirty, or where the tree
+# written whole passes; a tree with changed or untracked files, with no
+# head or with a state git cannot read, is refused at the start, and with --allow-dirty, or where the tree
 # changed during the run, the last line says DIRTY TREE: not a gate
 # result, with status 3 without the flag; a gate stopped
 # while a step runs stops that step's container, starts no further step
@@ -335,6 +335,9 @@ case "$*" in
         echo 0123456789abcdef0123456789abcdef01234567
         ;;
     *"status --porcelain")
+        if [ -n "${STUB_NO_STATUS:-}" ]; then
+            exit 128
+        fi
         if [ -n "${STUB_UNTRACKED:-}" ]; then
             echo "?? notes.txt"
         fi
@@ -415,9 +418,10 @@ says "a step whose run fails" "FAILED exit 101, 99 passed"
 says "a step whose run fails" "its run ended with status 101"
 says "a step whose run fails" "linux-gate: FAILED: uring-denied xdp-denied"
 
-# A gate is of a head: a tree with a changed or an untracked file, or with
-# no head, is refused before any step.
-for tree in STUB_UNTRACKED STUB_NO_HEAD; do
+# A gate is of a head: a tree with a changed or an untracked file, with no
+# head, or whose state git cannot read though its head resolves, is
+# refused before any step.
+for tree in STUB_UNTRACKED STUB_NO_HEAD STUB_NO_STATUS; do
     controls=$((controls + 1))
     stub_gate "$stub/bin" STUB_STEP_ENDS=1 "$tree=1"
     if [ "$status" != 2 ]; then
