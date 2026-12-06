@@ -124,19 +124,21 @@ fi
 # from 0.12.0 on only; this check needs no ShellCheck and runs on every
 # host.
 #
-# A grep whose output goes to /dev/null is refused as well, for another
-# reason: it is not measured to fail (status 0 every time with both greps,
-# which read their input to its end), and it is refused so that there is one
-# way to write the test, which does not rest on what a grep does when
-# nobody reads its output.
+# A grep whose output goes to /dev/null is not refused: measured the same
+# way it gives status 0 every time with both greps, which read their input
+# to its end (an older GNU grep was not measured).
 #
 # The check prints the offending lines of the files given, of those that
 # name pipefail: without it a pipeline's status is grep's own. It sees a
 # grep, egrep or fgrep that follows the bar (`|` or `|&`), also behind
-# `command`, a path, an opening brace or parenthesis, or assignments. What
-# it does not see: a grep reached any other way (a function, a variable
-# that holds its name), and an option that follows a quoted `|`, `;`, `&`
-# or `)` among the grep's arguments. Its reach has two limits as well: it
+# `command`, a path, an opening brace or parenthesis, or assignments, and
+# reads its arguments up to a `--`. What it does not see: a grep reached
+# any other way (a function, a variable that holds its name), and an
+# option that follows a quoted `|`, `;`, `&` or `)` among the grep's
+# arguments. It reads words, not shell: a word that looks like such an
+# option inside a quoted pattern, inside a command substitution among the
+# arguments, or after a `#` on the line is reported too, and the rewrite
+# is there for that line as well. Its reach has two limits: it
 # is given scripts/*.sh only (eval/raft-candidates/check.sh sets pipefail
 # too, and has no such pipe), and a file that does not name pipefail is
 # not read even when the scripts that source it set it
@@ -158,14 +160,29 @@ pipe_grep_lines() {
             if (line ~ /(^|[^|])\|&?[[:space:]]*$/ || line ~ /\\$/) { sub(/\\$/, "", line); held = line " "; next }
             held = ""
             into = "(^|[^|])\\|&?[[:space:]]*([({][[:space:]]*)?([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(command[[:space:]]+)?([^[:space:]|;&()]*/)?[ef]?grep"
-            if (line ~ (into "[[:space:]]+([^|;&)]*[[:space:]])?(-[A-Za-z]*[qmlL][A-Za-z0-9]*|--quiet|--silent|--max-count[=0-9]*|--files-without-match|--files-with-matches)([[:space:];)]|$)") ||
-                line ~ (into "[[:space:]][^|;]*[^0-9>&]&?>[[:space:]]*/dev/null"))
+            # Each grep that a bar feeds: its arguments run to the next
+            # `|`, `;`, `&` or `)`, and its options stand before a `--`.
+            rest = line
+            found = 0
+            while (match(rest, into "[[:space:]]")) {
+                rest = substr(rest, RSTART + RLENGTH - 1)
+                args = rest
+                sub(/[|;&)].*$/, "", args)
+                sub(/[[:space:]]--([[:space:]].*)?$/, "", args)
+                if (args ~ /[[:space:]](-[A-Za-z]*[qmlL][A-Za-z0-9]*|--quiet|--silent|--max-count[=0-9]*|--files-without-match|--files-with-matches)([[:space:]]|$)/)
+                    found = 1
+            }
+            if (found)
                 print FILENAME ":" FNR ": " $0
         }' "$@"
 }
 # The check sees each form it exists for and none of the forms that are
 # sound, before its verdict on scripts/ is believed. The bar of each sample
 # is put in by printf, so that this file does not hold the form itself.
+# The rule is awk, and the hosts differ in theirs (gawk, mawk, the BSD
+# one): a log says which one judged the samples and the scripts.
+awk_version="$(awk --version 2>/dev/null)" || awk_version="$(awk -W version 2>/dev/null)" || awk_version="version not known"
+echo "lint-sync: awk is $(command -v awk) (${awk_version%%$'\n'*})"
 pipe_grep_work="$(mktemp -d)"
 trap 'rm -rf "$pipe_grep_work"' EXIT
 # The samples are text for the check, not shell to expand.
@@ -182,8 +199,8 @@ printf '%s\n' \
     'first="$(producer BAR grep -m1 pattern)"' \
     'producer BAR grep -L pattern' \
     'producer BAR grep --quiet pattern' \
-    'producer BAR grep pattern >/dev/null' \
-    'producer BAR grep -E pattern &>/dev/null' \
+    'producer BAR grep -q -- -pattern' \
+    'producer BAR grep one BAR grep -q two' \
     'producer BAR grep -l pattern >"$file"' \
     'producer BAR grep --files-with-matches pattern' \
     'producer BAR grep -e pattern -q' \
@@ -205,6 +222,10 @@ printf '%s\n' \
     'producer BAR grep -c pattern' \
     'producer BAR grep -v pattern 2>/dev/null BAR sort' \
     '# producer BAR grep -q pattern' \
+    'producer BAR grep pattern >/dev/null' \
+    'producer BAR grep -E pattern &>/dev/null' \
+    'producer BAR grep -- -q' \
+    'producer BAR grep -e pattern -- -l file' \
     'producer BAR grep --line-buffered pattern file-list' \
     'producer BAR grep -c pattern && tool -l' \
     'count="$(producer BAR grep -c pattern)" -q' \
@@ -227,9 +248,7 @@ if [ -n "$pipe_grep_found" ]; then
     cat >&2 <<'EOF'
 a script under scripts/ that names pipefail tests a pipe with a grep that
 leaves at its first match (grep -q, -m, -l or -L): the producer dies of
-SIGPIPE and a match reads as "no match" (karyos#1408). Or it pipes into a
-grep whose output goes to /dev/null, which is not known to fail and is
-refused so that there is one way to write the test. Capture, then test:
+SIGPIPE and a match reads as "no match" (karyos#1408). Capture, then test:
     out="$(producer)" || fail "producer failed"
     grep -q PATTERN <<<"$out"
 or write the producer's output to a file and grep the file.
