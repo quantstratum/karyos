@@ -337,10 +337,99 @@ pub struct NodeConfig {
     /// How long it may serve without the test's stop.
     pub deadline: Duration,
     /// A fault for the tests (karyos#1359), in ticks: the first server of
-    /// the run to take a client's request stops for this long, once,
-    /// before it writes or sends anything of it: a leader that pauses
-    /// past an election with requests taken. `None` in every measured run.
+    /// the run to take a client's request stops, once, before it writes
+    /// or sends anything of it: a leader that pauses past an election with
+    /// requests taken. It stays stopped until another server of the run
+    /// records that it leads a later term ([`announce`]), and for this
+    /// long at most (karyos#1383): the stop is as long as an election
+    /// takes on the host the run is on, not a constant a loaded host
+    /// outlasts. `None` in every measured run.
     pub hold: Option<u64>,
+    /// A fault for the tests (karyos#1383): a stall of the host, emulated
+    /// in the server's own loop, which measures it as it measures the
+    /// host's ([`Pause`]). `None` in every measured run.
+    pub stall: Option<Stall>,
+    /// A fault for the tests (karyos#1383): a cluster that cannot elect,
+    /// on a host that does not stall. `None` in every measured run.
+    pub sever: Option<Sever>,
+}
+
+/// The tests' emulated host stall ([`NodeConfig::stall`]): the server
+/// sleeps `ms` in its loop, as a host that does not run it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stall {
+    /// How long each stop lasts, in milliseconds.
+    pub ms: u64,
+    /// One stop in every this many milliseconds, the first after the
+    /// server's share of one period (by its id, so the servers do not stop
+    /// together); 0 for one stop only.
+    pub every: u64,
+    /// From the server's start, or only once a server of the run holds
+    /// ([`NodeConfig::hold`]); the server that holds never stops for it.
+    pub once_held: bool,
+}
+
+impl Stall {
+    /// Reads `<ms>:<every>:<start|held>`, the node's `RAFT_EVAL_STALL`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.split(':');
+        let ms = fields.next()?.parse().ok()?;
+        let every = fields.next()?.parse().ok()?;
+        let once_held = match fields.next()? {
+            "start" => false,
+            "held" => true,
+            _ => return None,
+        };
+        fields.next().is_none().then_some(Self {
+            ms,
+            every,
+            once_held,
+        })
+    }
+
+    /// What [`Stall::parse`] reads.
+    #[must_use]
+    pub fn text(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.ms,
+            self.every,
+            if self.once_held { "held" } else { "start" }
+        )
+    }
+}
+
+/// The tests' cluster that cannot elect ([`NodeConfig::sever`]): the
+/// server drops every core datagram, read or to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sever {
+    /// From its start: no server is ever elected.
+    Always,
+    /// Once a server of the run holds ([`NodeConfig::hold`]): the leader
+    /// that stopped is never deposed.
+    OnceHeld,
+}
+
+impl Sever {
+    /// Reads `always` or `held`, the node's `RAFT_EVAL_SEVER`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "always" => Some(Self::Always),
+            "held" => Some(Self::OnceHeld),
+            _ => None,
+        }
+    }
+
+    /// What [`Sever::parse`] reads.
+    #[must_use]
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::OnceHeld => "held",
+        }
+    }
 }
 
 /// A server's state when it stopped.
@@ -373,6 +462,248 @@ pub struct Served {
     pub marks: Vec<(u64, Mark)>,
     /// Its traffic, per window and per peer.
     pub traffic: Traffic,
+    /// The passes of its loop that took [`PAUSE_FLOOR_MS`] or longer, in
+    /// order: the first [`PAUSES_ROOM`] of them.
+    pub pauses: Vec<Pause>,
+    /// How many there were.
+    pub paused: u64,
+}
+
+/// A pass of a server's loop this long or longer is kept as a [`Pause`]:
+/// one heartbeat interval of every core, 5 ticks.
+pub const PAUSE_FLOOR_MS: u64 = 5 * TICK_MS;
+
+/// Pauses a server keeps without growing; the rest are counted. Each
+/// kept pause took [`PAUSE_FLOOR_MS`] or longer, so the room holds 12.8 s
+/// of them: more than a run the verdicts judge lasts (a W1 case, its 600
+/// steps and its quiet period of 100, about 7 s), so no pass of such a
+/// run goes uncounted by the stall check.
+pub const PAUSES_ROOM: usize = 256;
+
+/// One pass of a server's loop that took [`PAUSE_FLOOR_MS`] or longer
+/// (karyos#1383): what a run measures of a stalled host in its own
+/// processes. The host did not run the process, or one call of the pass
+/// blocked; `synced` says how much of it the log's disk syncs took, and
+/// `held` how much was the tests' own stop ([`NodeConfig::hold`]), which is
+/// no stall of the host.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pause {
+    /// When the pass ended ([`record::now`]).
+    pub stamp: u64,
+    /// From the pass's start to the next one's, in nanoseconds.
+    pub nanos: u64,
+    /// Nanoseconds of it in disk syncs.
+    pub synced: u64,
+    /// Nanoseconds of it stopped by the tests' hold.
+    pub held: u64,
+}
+
+impl Pause {
+    /// The pause without the tests' hold: what the host, or the pass's
+    /// own work, took.
+    #[must_use]
+    pub const fn stalled(&self) -> u64 {
+        self.nanos.saturating_sub(self.held)
+    }
+
+    /// The line a node prints: `pause <id> <stamp> <ns> <synced ns> <held
+    /// ns>`.
+    #[must_use]
+    pub fn line(&self, id: NodeId) -> String {
+        format!(
+            "pause {id} {} {} {} {}",
+            self.stamp, self.nanos, self.synced, self.held
+        )
+    }
+
+    /// Reads [`Pause::line`] back: the node's id and the pause.
+    #[must_use]
+    pub fn parse(line: &str) -> Option<(NodeId, Self)> {
+        let [id, stamp, nanos, synced, held] = numbers::<5>(line, "pause")?;
+        let pause = Self {
+            stamp,
+            nanos,
+            synced,
+            held,
+        };
+        Some((NodeId::try_from(id).ok()?, pause))
+    }
+}
+
+/// The line a node prints after its pauses: `pauses <id> <how many>`,
+/// those past [`PAUSES_ROOM`] included.
+#[must_use]
+pub fn pauses_line(id: NodeId, paused: u64) -> String {
+    format!("pauses {id} {paused}")
+}
+
+/// Reads [`pauses_line`] back: the node's id and the count.
+#[must_use]
+pub fn pauses_of(line: &str) -> Option<(NodeId, u64)> {
+    let [id, paused] = numbers::<2>(line, "pauses")?;
+    Some((NodeId::try_from(id).ok()?, paused))
+}
+
+/// Why a server turned a client's request away (karyos#1383): each
+/// request counted in [`Window::turned`] has exactly one cause, so a run's
+/// record says which path refused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// It did not lead and named the leader: a follower's redirect.
+    Redirected,
+    /// It did not lead and knew no leader.
+    Leaderless,
+    /// Its core read as leading and refused the write itself, which its
+    /// adapter turned into `NotLeader`: OpenRaft's error for a write (a
+    /// leader whose quorum lease is not valid, karyos#1363), raft-rs's
+    /// dropped proposal.
+    Core,
+    /// The OpenRaft adapter's guard: its core was saving a vote.
+    Guard,
+    /// The OpenRaft adapter's call ended with neither OpenRaft's refusal
+    /// nor the write's own entry (`OpenRaftCore::undecided`).
+    Undecided,
+    /// Its core read as leading and answered `NotLeader`, and its adapter
+    /// noted no cause.
+    Unexplained,
+    /// Its core refused the proposal for a limit: told busy.
+    Busy,
+    /// A request it had taken, refused once it no longer led the term it
+    /// took it in, or once a drive error stopped it ([`Mark::Orphaned`],
+    /// [`Mark::Stopped`]).
+    Left,
+    /// A drive error had stopped it before the request came.
+    Down,
+}
+
+impl Cause {
+    /// Every cause, in the order of a window's line.
+    pub const ALL: [Self; 9] = [
+        Self::Redirected,
+        Self::Leaderless,
+        Self::Core,
+        Self::Guard,
+        Self::Undecided,
+        Self::Unexplained,
+        Self::Busy,
+        Self::Left,
+        Self::Down,
+    ];
+
+    /// Its place in [`Cause::ALL`].
+    const fn at(self) -> usize {
+        match self {
+            Self::Redirected => 0,
+            Self::Leaderless => 1,
+            Self::Core => 2,
+            Self::Guard => 3,
+            Self::Undecided => 4,
+            Self::Unexplained => 5,
+            Self::Busy => 6,
+            Self::Left => 7,
+            Self::Down => 8,
+        }
+    }
+
+    /// What a window's line of a diagnosis calls it.
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Redirected => "redirected",
+            Self::Leaderless => "no leader known",
+            Self::Core => "core's refusal",
+            Self::Guard => "vote guard",
+            Self::Undecided => "undecided",
+            Self::Unexplained => "unexplained",
+            Self::Busy => "busy",
+            Self::Left => "left",
+            Self::Down => "down",
+        }
+    }
+
+    /// What a diagnosis calls it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Redirected => "redirected by a follower",
+            Self::Leaderless => "refused by a server that knew no leader",
+            Self::Core => "refused by a leading core's own refusal of the write",
+            Self::Guard => "refused by the adapter's vote guard",
+            Self::Undecided => "refused undecided by the adapter",
+            Self::Unexplained => "refused by a leading core with no cause noted",
+            Self::Busy => "told busy",
+            Self::Left => "taken and refused once the server stopped leading",
+            Self::Down => "refused by a server a drive error had stopped",
+        }
+    }
+}
+
+/// Requests turned away, by [`Cause`], in the order of [`Cause::ALL`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Causes(pub [u64; 9]);
+
+impl Causes {
+    /// How many requests `cause` turned away.
+    #[must_use]
+    pub fn of(&self, cause: Cause) -> u64 {
+        self.0.get(cause.at()).copied().unwrap_or(0)
+    }
+
+    /// One more for `cause`.
+    pub fn count(&mut self, cause: Cause) {
+        if let Some(slot) = self.0.get_mut(cause.at()) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    /// All of them: what [`Window::turned`] counts.
+    #[must_use]
+    pub fn sum(&self) -> u64 {
+        self.0
+            .iter()
+            .fold(0u64, |sum, count| sum.saturating_add(*count))
+    }
+}
+
+/// What an adapter notes for the process runner's diagnosis (karyos#1383),
+/// where [`ConsensusCore`]'s answer does not say it: why it refused a
+/// proposal as `NotLeader` while its core read as leading, and each call
+/// its work budget cut short. Kept per thread, since a node process runs
+/// one core on one thread and [`run_server`] reads it there; the simulator
+/// runs several cores on a thread and reads none of it. A note is a
+/// number in a cell: noting allocates nothing.
+pub mod noted {
+    use std::cell::Cell;
+
+    use super::Cause;
+
+    thread_local! {
+        static REFUSAL: Cell<Option<Cause>> = const { Cell::new(None) };
+        static OVERRUNS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The adapter refuses the proposal of the call it is in for `cause`.
+    pub fn refusal(cause: Cause) {
+        REFUSAL.with(|noted| noted.set(Some(cause)));
+    }
+
+    /// The cause noted since the last call, taken: the runner asks after
+    /// every proposal, so a note never outlives its call.
+    #[must_use]
+    pub fn take_refusal() -> Option<Cause> {
+        REFUSAL.with(Cell::take)
+    }
+
+    /// A call of the adapter ended with work left by its budget.
+    pub fn overrun() {
+        OVERRUNS.with(|noted| noted.set(noted.get().saturating_add(1)));
+    }
+
+    /// Calls noted by [`overrun`] on this thread so far.
+    #[must_use]
+    pub fn overruns() -> u64 {
+        OVERRUNS.with(Cell::get)
+    }
 }
 
 /// A server's longest pauses in one run, so a run whose commits stopped
@@ -516,10 +847,14 @@ pub enum Mark {
         /// The term it led.
         term: u64,
     },
-    /// The tests' fault ([`NodeConfig::hold`]): it stopped for `ticks`.
+    /// The tests' fault ([`NodeConfig::hold`]): it stopped for `ticks`,
+    /// stamped when it stopped.
     Held {
-        /// How long, in ticks.
+        /// How long, in ticks, rounded up.
         ticks: u64,
+        /// Whether another server's leadership of a later term ended the
+        /// stop; `false` when the stop's bound did (karyos#1383).
+        elected: bool,
     },
 }
 
@@ -553,7 +888,9 @@ impl Mark {
                 taken,
             } => format!("mark {stamp} lost {client} {sequence} {term} {taken}"),
             Self::Deposed { term } => format!("mark {stamp} deposed {term}"),
-            Self::Held { ticks } => format!("mark {stamp} held {ticks}"),
+            Self::Held { ticks, elected } => {
+                format!("mark {stamp} held {ticks} {}", u8::from(elected))
+            }
         }
     }
 
@@ -598,8 +935,15 @@ impl Mark {
         } else if let Some([term]) = numbers::<1>(rest, "deposed") {
             Self::Deposed { term }
         } else {
-            let [ticks] = numbers::<1>(rest, "held")?;
-            Self::Held { ticks }
+            let [ticks, elected] = numbers::<2>(rest, "held")?;
+            Self::Held {
+                ticks,
+                elected: match elected {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                },
+            }
         };
         Some((stamp, mark))
     }
@@ -638,7 +982,8 @@ pub struct Window {
     pub taken: u64,
     /// Client requests answered.
     pub answered: u64,
-    /// Client requests refused, redirected or told busy.
+    /// Client requests refused, redirected or told busy: the sum of
+    /// `causes`.
     pub turned: u64,
     /// Whether it led when the window closed.
     pub leads: bool,
@@ -648,14 +993,28 @@ pub struct Window {
     pub written: u64,
     /// Its commit index then.
     pub committed: u64,
+    /// The requests of `turned`, by cause (karyos#1383).
+    pub causes: Causes,
+    /// Leaderships of its own that began in the window: with `ended`, a
+    /// change of role inside a window, which `leads` alone hides.
+    pub began: u64,
+    /// Leaderships of its own that ended in the window.
+    pub ended: u64,
+    /// Calls its adapter's work budget cut short in the window
+    /// ([`noted::overrun`]).
+    pub overruns: u64,
 }
 
 impl Window {
     /// The line a node prints: `window <id>` and the fields in order.
     #[must_use]
     pub fn line(&self, id: NodeId) -> String {
+        let causes: Vec<String> = Cause::ALL
+            .iter()
+            .map(|cause| self.causes.of(*cause).to_string())
+            .collect();
         format!(
-            "window {id} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "window {id} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             self.tick,
             self.sent,
             self.failed,
@@ -672,12 +1031,19 @@ impl Window {
             self.term,
             self.written,
             self.committed,
+            causes.join(" "),
+            self.began,
+            self.ended,
+            self.overruns,
         )
     }
 
     /// Reads [`Window::line`] back: the node's id and the window.
     #[must_use]
     pub fn parse(line: &str) -> Option<(NodeId, Self)> {
+        let all = numbers::<29>(line, "window")?;
+        let (head, rest) = all.split_first_chunk::<17>()?;
+        let (counts, tail) = rest.split_first_chunk::<9>()?;
         let [
             id,
             tick,
@@ -696,7 +1062,10 @@ impl Window {
             term,
             written,
             committed,
-        ] = numbers::<17>(line, "window")?;
+        ] = *head;
+        let [began, ended, overruns] = *tail else {
+            return None;
+        };
         let window = Self {
             tick,
             sent,
@@ -718,6 +1087,10 @@ impl Window {
             term,
             written,
             committed,
+            causes: Causes(*counts),
+            began,
+            ended,
+            overruns,
         };
         Some((NodeId::try_from(id).ok()?, window))
     }
@@ -814,6 +1187,19 @@ struct Requests {
     taken: u64,
     answered: u64,
     turned: u64,
+    /// Those turned away, by cause.
+    causes: Causes,
+    /// The server's leaderships that began and that ended.
+    began: u64,
+    ended: u64,
+}
+
+impl Requests {
+    /// One request turned away for `cause`.
+    fn turn(&mut self, cause: Cause) {
+        self.turned = self.turned.saturating_add(1);
+        self.causes.count(cause);
+    }
 }
 
 /// A server's traffic as it runs: every counter is fixed at its start, so
@@ -825,6 +1211,9 @@ struct Meter {
     open: Window,
     /// The server whose append was the last stepped, and when.
     heard: Option<(NodeId, Instant)>,
+    /// The adapter's overruns ([`noted::overruns`]) when the open window
+    /// opened.
+    overruns: u64,
 }
 
 impl Meter {
@@ -845,6 +1234,7 @@ impl Meter {
             },
             open: Window::default(),
             heard: None,
+            overruns: noted::overruns(),
         }
     }
 
@@ -878,6 +1268,12 @@ impl Meter {
         self.open.taken = taken.taken;
         self.open.answered = taken.answered;
         self.open.turned = taken.turned;
+        self.open.causes = taken.causes;
+        self.open.began = taken.began;
+        self.open.ended = taken.ended;
+        let overruns = noted::overruns();
+        self.open.overruns = overruns.saturating_sub(self.overruns);
+        self.overruns = overruns;
         (
             self.open.leads,
             self.open.term,
@@ -1121,18 +1517,44 @@ struct Passes {
     longest: (u64, u64),
     /// Nanoseconds of disk syncs in the pass of the longest gap.
     synced: u64,
+    /// The gaps of [`PAUSE_FLOOR_MS`] or longer, in the room it started
+    /// with.
+    pauses: Vec<Pause>,
+    /// How many there were.
+    paused: u64,
 }
 
 impl Passes {
+    /// With room for [`PAUSES_ROOM`] pauses, taken at the server's start:
+    /// keeping one allocates nothing.
+    fn new() -> Self {
+        Self {
+            pauses: Vec::with_capacity(PAUSES_ROOM),
+            ..Self::default()
+        }
+    }
+
     /// A pass starts at `started`, the pass before it having spent `synced`
-    /// nanoseconds in disk syncs; `stamp` is read only for a new longest.
-    fn pass(&mut self, started: Instant, synced: u64, stamp: impl FnOnce() -> u64) {
+    /// nanoseconds in disk syncs and `held` stopped by the tests' hold;
+    /// `stamp` is read only for a new longest gap or a pause.
+    fn pass(&mut self, started: Instant, synced: u64, held: u64, stamp: impl Fn() -> u64) {
         if let Some(previous) = self.last.replace(started) {
             let gap =
                 u64::try_from(started.duration_since(previous).as_nanos()).unwrap_or(u64::MAX);
             if gap > self.longest.0 {
                 self.longest = (gap, stamp());
                 self.synced = synced;
+            }
+            if gap >= PAUSE_FLOOR_MS.saturating_mul(1_000_000) {
+                self.paused = self.paused.saturating_add(1);
+                if self.pauses.len() < self.pauses.capacity() {
+                    self.pauses.push(Pause {
+                        stamp: stamp(),
+                        nanos: gap,
+                        synced,
+                        held,
+                    });
+                }
             }
         }
     }
@@ -1673,6 +2095,9 @@ struct Serving<M> {
     marks: Vec<(u64, Mark)>,
     /// Requests since its traffic's last window.
     requests: Requests,
+    /// Where it records each term it starts to lead, in a run with the
+    /// tests' hold ([`announce`]); `None` in every measured run.
+    announce: Option<PathBuf>,
 }
 
 /// A request a server took.
@@ -1784,6 +2209,7 @@ impl<M> Serving<M> {
             beats: 0,
             marks: Vec::with_capacity(MARKS_ROOM),
             requests: Requests::default(),
+            announce: None,
         }
     }
 
@@ -1814,6 +2240,7 @@ impl<M> Serving<M> {
     ) {
         let sequence = command.sequence;
         if self.stopped {
+            self.requests.turn(Cause::Down);
             self.replies.push((
                 command.client,
                 Harness::Refused {
@@ -1825,7 +2252,11 @@ impl<M> Serving<M> {
         }
         command.encode_into(&mut self.command);
         let budget = self.metered();
-        match core.propose_slice(&self.command, &mut LogView::metered(log, budget.as_ref())) {
+        let proposed =
+            core.propose_slice(&self.command, &mut LogView::metered(log, budget.as_ref()));
+        // Asked after every proposal, so a note never outlives its call.
+        let noted = noted::take_refusal();
+        match proposed {
             Ok(()) => {
                 self.pending.insert((command.client, sequence));
                 self.took(command.client, sequence, core.term());
@@ -1837,7 +2268,7 @@ impl<M> Serving<M> {
                     sequence,
                     limit,
                 });
-                self.requests.turned = self.requests.turned.saturating_add(1);
+                self.requests.turn(Cause::Busy);
                 self.replies.push((
                     command.client,
                     Harness::Busy {
@@ -1855,7 +2286,8 @@ impl<M> Serving<M> {
                     sequence,
                     to: leader,
                 });
-                self.requests.turned = self.requests.turned.saturating_add(1);
+                self.requests
+                    .turn(noted.unwrap_or_else(|| Self::unsaid(core, true)));
                 self.replies.push((
                     command.client,
                     Harness::Redirect {
@@ -1865,7 +2297,8 @@ impl<M> Serving<M> {
                 ));
             }
             Err(Refused::NotLeader(_)) => {
-                self.requests.turned = self.requests.turned.saturating_add(1);
+                self.requests
+                    .turn(noted.unwrap_or_else(|| Self::unsaid(core, false)));
                 self.replies.push((
                     command.client,
                     Harness::Refused {
@@ -1874,6 +2307,19 @@ impl<M> Serving<M> {
                     },
                 ));
             }
+        }
+    }
+
+    /// The cause of a `NotLeader` whose adapter noted none: a core that
+    /// reads as leading gave no reason; one that does not is a follower,
+    /// which `names` the leader or knows none.
+    fn unsaid<C: ConsensusCore<Message = M>>(core: &C, names: bool) -> Cause {
+        if core.leads() {
+            Cause::Unexplained
+        } else if names {
+            Cause::Redirected
+        } else {
+            Cause::Leaderless
         }
     }
 
@@ -1979,7 +2425,7 @@ impl<M> Serving<M> {
                 }
             };
             self.marks.push((record::now(), mark));
-            self.requests.turned = self.requests.turned.saturating_add(1);
+            self.requests.turn(Cause::Left);
             self.replies.push((
                 client,
                 Harness::Refused {
@@ -2190,12 +2636,19 @@ impl<M> Serving<M> {
         let leading = core.leads().then(|| core.term());
         if let Some(term) = self.leading.filter(|term| leading != Some(*term)) {
             self.marks.push((record::now(), Mark::Deposed { term }));
+            self.requests.ended = self.requests.ended.saturating_add(1);
+        }
+        if leading.is_some() && leading != self.leading {
+            self.requests.began = self.requests.began.saturating_add(1);
         }
         self.leading = leading;
         // Each term it leads, the first time, as `ServerNode` records it:
         // `check::one_leader_per_term` reads these.
         if core.leads() && self.led < Some(core.term()) {
             self.led = Some(core.term());
+            if let Some(root) = &self.announce {
+                announce(root, node, core.term());
+            }
             self.observe(Observation::Leading {
                 node,
                 term: core.term(),
@@ -2376,6 +2829,36 @@ fn first_to_hold(dir: &Path) -> bool {
     })
 }
 
+/// Whether a server of the run holds or held: `held` is there.
+fn held_by_one(dir: &Path) -> bool {
+    dir.parent().is_some_and(|root| root.join("held").exists())
+}
+
+/// Records beside the servers' log directories (`root`) that server `id`
+/// leads `term`, in a run with the tests' hold: the file `led-<term>-<id>`,
+/// which the held server waits for ([`elected_past`]). Best effort: a
+/// record that cannot be written leaves the hold to its bound.
+fn announce(root: &Path, id: NodeId, term: u64) {
+    let _ = std::fs::File::create(root.join(format!("led-{term}-{id}")));
+}
+
+/// Whether a server of the run recorded that it leads a term later than
+/// `term` ([`announce`]).
+fn elected_past(dir: &Path, term: u64) -> bool {
+    let Some(entries) = dir.parent().and_then(|root| std::fs::read_dir(root).ok()) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("led-"))
+            .and_then(|rest| rest.split_once('-'))
+            .and_then(|(led, _)| led.parse::<u64>().ok())
+            .is_some_and(|led| led > term)
+    })
+}
+
 /// Queues `message` to `to` on the runner's send outbox, counted as the
 /// encoding: what grows the outbox is the send path's (C5 v3 coverage).
 pub fn outbox_push<M>(out: &mut Vec<(NodeId, M)>, to: NodeId, message: M) {
@@ -2444,6 +2927,8 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
             stalls: Stalls::default(),
             marks: Vec::new(),
             traffic: Traffic::default(),
+            pauses: Vec::new(),
+            paused: 0,
         });
     };
     // The service prefilled to the case's bounds, the same policy for every
@@ -2451,6 +2936,11 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let bounds = workloads::service_bounds(&config.case).ok_or(ProcessError::Bounds)?;
     let mut serving: Serving<C::Message> =
         Serving::new(config.id, &bounds, config.case.limits, core.committed());
+    // A run with the tests' hold records its leaderships beside the logs:
+    // what the held server waits for.
+    serving.announce = config
+        .hold
+        .and_then(|_| config.dir.parent().map(Path::to_path_buf));
     serving.record_state(&core, &log);
     // A window per WINDOW_TICKS of the case's steps and quiet period, and
     // as many again for a run the test stops late.
@@ -2480,9 +2970,45 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
     let mut number = 0u32;
     let mut ticked: Option<u64> = None;
     let mut stop_at: Option<u64> = None;
-    let mut passes = Passes::default();
+    let mut passes = Passes::new();
+    // Nanoseconds of the last pass stopped by the tests' hold.
+    let mut held = 0u64;
+    // The tests' emulated stall: when the next stop is due, and whether
+    // this server is the one that held (it never stops for a stall that
+    // starts with the hold).
+    let peers = u64::try_from(ids.len()).unwrap_or(1).max(1);
+    let share = |every: u64| every.saturating_mul(u64::from(config.id) % peers) / peers;
+    let mut stall_due: Option<Duration> = config
+        .stall
+        .filter(|stall| !stall.once_held)
+        .map(|stall| Duration::from_millis(stall.every.saturating_add(share(stall.every))));
+    let mut stalled_once = false;
+    let mut holder = false;
+    let mut severed = config.sever == Some(Sever::Always);
     loop {
-        passes.pass(Instant::now(), in_pass.replace(0), record::now);
+        passes.pass(
+            Instant::now(),
+            in_pass.replace(0),
+            std::mem::take(&mut held),
+            record::now,
+        );
+        // The tests' faults (karyos#1383), none in a measured run.
+        if config.sever == Some(Sever::OnceHeld) && !severed {
+            severed = held_by_one(&config.dir);
+        }
+        if let Some(stall) = config.stall
+            && !holder
+        {
+            if stall.once_held && stall_due.is_none() && !stalled_once && held_by_one(&config.dir) {
+                stall_due = Some(start.elapsed());
+            }
+            if stall_due.is_some_and(|due| start.elapsed() >= due) {
+                stalled_once = true;
+                stall_due =
+                    (stall.every > 0).then(|| start.elapsed() + Duration::from_millis(stall.every));
+                std::thread::sleep(Duration::from_millis(stall.ms));
+            }
+        }
         let now = ticks_since(start);
         serving.now = now;
         meter.pass(now, &mut serving.requests, || {
@@ -2525,7 +3051,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                         stop_at = stop_at.or(Some(now));
                         continue;
                     }
-                    if serving.stopped {
+                    if serving.stopped || severed {
                         continue;
                     }
                     meter.datagram(sender(datagram));
@@ -2574,12 +3100,28 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         }
         // The tests' fault (karyos#1359): the first server of the run to
         // take a request stops here, once, with nothing of it written or
-        // sent, for longer than an election.
+        // sent, until another server records that it leads a later term,
+        // and for `ticks` at most (karyos#1383).
         if let Some(ticks) = hold.filter(|_| !serving.taken.is_empty()) {
             hold = None;
             if first_to_hold(&config.dir) {
-                serving.marks.push((record::now(), Mark::Held { ticks }));
-                std::thread::sleep(Duration::from_millis(ticks.saturating_mul(TICK_MS)));
+                holder = true;
+                let (stamp, stopped, term) = (record::now(), Instant::now(), core.term());
+                let bound = Duration::from_millis(ticks.saturating_mul(TICK_MS));
+                let mut elected = false;
+                while !elected && stopped.elapsed() < bound {
+                    std::thread::sleep(Duration::from_millis(TICK_MS));
+                    elected = elected_past(&config.dir, term);
+                }
+                let nanos = u64::try_from(stopped.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                held = nanos;
+                serving.marks.push((
+                    stamp,
+                    Mark::Held {
+                        ticks: nanos.div_ceil(TICK_MS.saturating_mul(1_000_000)),
+                        elected,
+                    },
+                ));
             }
         }
         if ticked != Some(now) && !serving.stopped {
@@ -2600,7 +3142,7 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
                 .iter()
                 .find(|(id, _)| *id == to)
                 .map(|(_, address)| *address)
-                .filter(|_| !cut(&cuts, now, config.id, to));
+                .filter(|_| !severed && !cut(&cuts, now, config.id, to));
             // A message not sent (a cut link, an unknown peer) is done with
             // all the same.
             let done = match address {
@@ -2686,6 +3228,8 @@ pub fn run_server<C: Wire>(config: &NodeConfig) -> Result<Served, ProcessError> 
         },
         marks,
         traffic: meter.traffic,
+        pauses: passes.pauses,
+        paused: passes.paused,
     })
 }
 
@@ -2718,19 +3262,140 @@ mod tests {
     #[test]
     fn the_first_loop_pass_has_no_gap_and_the_longest_gap_wins() {
         let start = Instant::now();
-        let mut passes = Passes::default();
-        passes.pass(start, 9, || 1);
+        let mut passes = Passes::new();
+        passes.pass(start, 9, 0, || 1);
         assert_eq!(passes.longest, (0, 0));
-        passes.pass(start + Duration::from_millis(5), 3_000_000, || 2);
+        passes.pass(start + Duration::from_millis(5), 3_000_000, 0, || 2);
         assert_eq!(passes.longest, (5_000_000, 2));
         // The syncs kept are those of the longest gap's pass (karyos#1359).
         assert_eq!(passes.synced, 3_000_000);
-        passes.pass(start + Duration::from_millis(6), 900_000, || 3);
+        passes.pass(start + Duration::from_millis(6), 900_000, 0, || 3);
         assert_eq!(passes.longest, (5_000_000, 2));
         assert_eq!(passes.synced, 3_000_000);
-        passes.pass(start + Duration::from_millis(16), 0, || 4);
+        passes.pass(start + Duration::from_millis(16), 0, 0, || 4);
         assert_eq!(passes.longest, (10_000_000, 4));
         assert_eq!(passes.synced, 0);
+        // None of these is a pause: each is under the floor.
+        assert!(passes.pauses.is_empty());
+        assert_eq!(passes.paused, 0);
+    }
+
+    /// A pass of the floor or longer is kept as a pause with what its
+    /// syncs and the tests' hold took of it, in the room the server began
+    /// with; past the room it is only counted (karyos#1383).
+    #[test]
+    fn a_long_pass_is_kept_as_a_pause_within_its_room() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let mut passes = Passes::new();
+        let room = passes.pauses.capacity();
+        assert_eq!(room, PAUSES_ROOM);
+        passes.pass(at(0), 0, 0, || 1);
+        passes.pass(at(PAUSE_FLOOR_MS - 1), 0, 0, || 2);
+        assert!(passes.pauses.is_empty());
+        passes.pass(at(2 * PAUSE_FLOOR_MS - 1), 7, 0, || 3);
+        // The pass with the hold: 400 ms of which the hold was 380.
+        passes.pass(at(2 * PAUSE_FLOOR_MS + 399), 0, 380_000_000, || 4);
+        assert_eq!(
+            passes.pauses,
+            vec![
+                Pause {
+                    stamp: 3,
+                    nanos: PAUSE_FLOOR_MS * 1_000_000,
+                    synced: 7,
+                    held: 0,
+                },
+                Pause {
+                    stamp: 4,
+                    nanos: 400_000_000,
+                    synced: 0,
+                    held: 380_000_000,
+                },
+            ]
+        );
+        assert_eq!(passes.pauses[1].stalled(), 20_000_000);
+        let mut now = 2 * PAUSE_FLOOR_MS + 399;
+        for _ in 0..PAUSES_ROOM {
+            now += PAUSE_FLOOR_MS;
+            passes.pass(at(now), 0, 0, || 5);
+        }
+        assert_eq!(passes.pauses.len(), PAUSES_ROOM);
+        assert_eq!(passes.pauses.capacity(), room);
+        assert_eq!(passes.paused, 2 + u64::try_from(PAUSES_ROOM).unwrap());
+    }
+
+    /// The tests' faults read back from the node's environment, and a
+    /// malformed one is none (karyos#1383).
+    #[test]
+    fn the_tests_faults_round_trip() {
+        for stall in [
+            Stall {
+                ms: 560,
+                every: 700,
+                once_held: false,
+            },
+            Stall {
+                ms: 1_300,
+                every: 0,
+                once_held: true,
+            },
+        ] {
+            assert_eq!(Stall::parse(&stall.text()), Some(stall));
+        }
+        for text in [
+            "560",
+            "560:700",
+            "560:700:soon",
+            "560:700:start:1",
+            "a:1:held",
+        ] {
+            assert_eq!(Stall::parse(text), None, "{text}");
+        }
+        for sever in [Sever::Always, Sever::OnceHeld] {
+            assert_eq!(Sever::parse(sever.text()), Some(sever));
+        }
+        assert_eq!(Sever::parse("never"), None);
+    }
+
+    /// A held server waits for a leadership of a later term recorded
+    /// beside the logs, by any server: its own term's, an earlier one's
+    /// and a file that is no record do not end its stop (karyos#1383).
+    #[test]
+    fn a_hold_ends_on_a_later_terms_leadership_only() {
+        let root =
+            std::env::temp_dir().join(format!("karyos-raft-eval-announce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("node-0");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!held_by_one(&dir));
+        assert!(first_to_hold(&dir));
+        assert!(held_by_one(&dir));
+        assert!(!elected_past(&dir, 3));
+        announce(&root, 0, 3);
+        announce(&root, 4, 2);
+        std::fs::write(root.join("led-x-1"), b"").unwrap();
+        std::fs::write(root.join("led-9"), b"").unwrap();
+        assert!(!elected_past(&dir, 3));
+        announce(&root, 2, 5);
+        assert!(elected_past(&dir, 3));
+        assert!(elected_past(&dir, 4));
+        assert!(!elected_past(&dir, 5));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An adapter's note of why it refused is taken once, and its
+    /// overruns add up (karyos#1383).
+    #[test]
+    fn an_adapters_note_is_taken_once() {
+        assert_eq!(noted::take_refusal(), None);
+        noted::refusal(Cause::Guard);
+        noted::refusal(Cause::Undecided);
+        assert_eq!(noted::take_refusal(), Some(Cause::Undecided));
+        assert_eq!(noted::take_refusal(), None);
+        let before = noted::overruns();
+        noted::overrun();
+        noted::overrun();
+        assert_eq!(noted::overruns(), before + 2);
     }
 
     /// Every diagnosis line a node or a client prints reads back as what
@@ -2764,7 +3429,14 @@ mod tests {
                 taken: 38,
             },
             Mark::Deposed { term: 3 },
-            Mark::Held { ticks: 100 },
+            Mark::Held {
+                ticks: 100,
+                elected: true,
+            },
+            Mark::Held {
+                ticks: 300,
+                elected: false,
+            },
         ];
         for mark in marks {
             let line = mark.line(42);
@@ -2790,14 +3462,37 @@ mod tests {
             term: 12,
             written: 13,
             committed: 14,
+            causes: Causes([15, 16, 17, 18, 19, 20, 21, 22, 23]),
+            began: 24,
+            ended: 25,
+            overruns: 26,
         };
         let line = window.line(2);
         assert_eq!(Window::parse(&line), Some((2, window)), "{line}");
         assert_eq!(Window::parse(&format!("{line} 1")), None);
         assert_eq!(Window::parse("window 2 40 1 2"), None);
+        // Each cause has its own place, in the order of `Cause::ALL`.
+        for (at, cause) in Cause::ALL.iter().enumerate() {
+            assert_eq!(window.causes.of(*cause), 15 + u64::try_from(at).unwrap());
+        }
+        assert_eq!(window.causes.sum(), (15..=23).sum::<u64>());
+        // The held mark says 0 or 1 for what ended it.
+        assert_eq!(Mark::parse("mark 42 held 100 2"), None);
+        assert_eq!(Mark::parse("mark 42 held 100"), None);
+        let pause = Pause {
+            stamp: 9,
+            nanos: 8,
+            synced: 7,
+            held: 6,
+        };
+        assert_eq!(Pause::parse(&pause.line(3)), Some((3, pause)));
+        assert_eq!(Pause::parse(&format!("{} 1", pause.line(3))), None);
+        assert_eq!(Pause::parse("pause 3 9 8 7"), None);
+        assert_eq!(pauses_of(&pauses_line(3, 300)), Some((3, 300)));
+        assert_eq!(pauses_of("pauses 3"), None);
         // Whether it led is 0 or 1.
         assert_eq!(
-            Window::parse("window 2 40 1 2 3 4 5 6 7 8 9 10 11 2 12 13 14"),
+            Window::parse("window 2 40 1 2 3 4 5 6 7 8 9 10 11 2 12 13 14 0 0 0 0 0 0 0 0 0 0 0 0"),
             None
         );
         let peer = Peer {
@@ -2932,7 +3627,9 @@ mod tests {
         meter.stepped(0, Kind::Other, || at(531), || 531);
         requests.taken = 3;
         requests.answered = 2;
-        requests.turned = 1;
+        requests.turn(Cause::Guard);
+        requests.began = 1;
+        noted::overrun();
         // Still the first window.
         meter.pass(WINDOW_TICKS - 1, &mut requests, || (false, 0, 0, 0));
         assert!(meter.traffic.windows.is_empty());
@@ -2956,6 +3653,10 @@ mod tests {
                 term: 4,
                 written: 9,
                 committed: 7,
+                causes: Causes([0, 0, 0, 1, 0, 0, 0, 0, 0]),
+                began: 1,
+                ended: 0,
+                overruns: 1,
             }]
         );
         // The requests were taken with the window.
