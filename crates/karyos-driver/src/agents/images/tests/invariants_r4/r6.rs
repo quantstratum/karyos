@@ -565,7 +565,10 @@ fn inv_r6_a_challenge_of_another_incarnation_binds_nothing() {
 /// the next is refused `Full`. The store then admits pairwise and channel
 /// epoch 2 and its view is applied to both agents, as the conductor does:
 /// the waiting receiver's next CHALLENGE, proved under the new current
-/// epoch, binds its new boot id.
+/// epoch, binds its new boot id. The store is conducted each round, as
+/// the conductor does: the restarts take about 11,500 rounds, and on a
+/// slow host they outlast the 10 s of freshness one reload grants
+/// (karyos#1370).
 #[test]
 fn inv_r6_a_full_boot_table_binds_again_at_the_next_file_epoch() {
     use crate::agents::roles::receive_auth::AuthReason;
@@ -579,7 +582,7 @@ fn inv_r6_a_full_boot_table_binds_again_at_the_next_file_epoch() {
     let mut rebinds = 0;
     loop {
         let last = bound_party(&rig);
-        if !restart_and_rebind(&mut rig, last) {
+        if !restart_and_rebind_conducted(&mut rig, last, &mut wire) {
             break;
         }
         rebinds += 1;
@@ -593,6 +596,7 @@ fn inv_r6_a_full_boot_table_binds_again_at_the_next_file_epoch() {
     reload_and_apply(&mut rig, &mut wire, reload_s);
     let mut bound = false;
     for _ in 0..20_000 {
+        conduct_keys(&mut rig, &mut wire);
         rig.round(true);
         if bound_party(&rig).is_some() && bound_party(&rig) != last {
             bound = true;

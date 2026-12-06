@@ -83,6 +83,46 @@ detached OpenPGP signature per archive and for `SHA256SUMS`, made by
 (karyos-deploy ADR-0022, owner decisions D63 and D64). The signing
 deferral of 0.1.0-alpha.4 ended with that release.
 
+### 0.1.0-alpha.6 (prerelease)
+
+0.1.0-alpha.6 publishes the eleven crates of 0.1.0-alpha.5. The owner
+decided on 2026-12-06 that it goes out after karyos#1376 and karyos#1377,
+with the limits of karyos#1390 and karyos#1391 stated in its release
+notes. It is gated by every gate of "Release gates" below and by the
+joint `cargo publish --dry-run` of the eleven published crates. Its
+release notes record each one as an Evidence row; no gate is excepted.
+The gates first started on tree `ccec5a59`, main `df12dc42` with this
+release's changes. karyos#1387 then merged into main (`b23f4269`), the
+release branch merged that main, and every gate was run from the start
+on that tree, `ab535d7d`: that run is the release evidence, and the
+notes keep what ran on the earlier tree as history. Three Evidence rows
+are additional to the gates below: the kernel tests of `karyos-io`'s
+`uring` module under `ci/seccomp/io-uring.json` with
+`KARYOS_URING_REQUIRED=1`, which the Linux tests skip in their default
+container, whose seccomp profile denies `io_uring`;
+`make libkaryos-release-check`; and the test hook, archive and run path
+checks made directly, because the checks of the release scripts that look
+for them can read a match as no match (karyos#1408). The artifacts of
+this release get the same direct checks before they are signed.
+
+Its versions tuple is that of 0.1.0-alpha.5, so the wire compatibility
+matrix cannot give 0.1.0-alpha.5 a column: `main` is both releases, and
+the two-build gate runs as
+`scripts/compat-test.sh <worktree of v0.1.0-alpha.5> main`. No released
+ABI manifest is added: 0.1.9 is already the released one.
+
+Its artifacts are the first signed by a signing subkey of the release
+key, `6D5A2D0BD10CC1937935A016980D76322FF3691A` (ed25519, expires
+2028-12-05), where 0.1.0-alpha.5 was signed by the primary key itself,
+`706B03A2175635DF09E065C15782A6A9361489B6`, which stays the trust root
+and the pin. A verifier needs a public export of the release key taken
+on 2026-12-06 or later: an earlier one does not hold the subkey.
+
+Its Linux artifacts are built with `LC_ALL=C` in the environment of the
+command: on a host with uutils coreutils and a UTF-8 locale
+`scripts/package-libkaryos.sh` otherwise stops at its symbol comparison
+with `comm: file 2 is not in sorted order`, exit 2 (karyos#1382).
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
@@ -115,7 +155,7 @@ The gates the 0.1.0-alpha.2 Evidence table records, and `make loom-full`:
 | The network impairment suite | `scripts/netem-test.sh` | Docker with `--cap-add NET_ADMIN`, Linux |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 |
 | The binding conformance suite | `scripts/linux-test.sh -p karyos-ffi --all-features --locked --test conformance` | Docker, Linux |
-| The wire compatibility matrix | `scripts/compat-test.sh <worktree of the previous release tag>` (R-CORE-36, karyos#732): the previous release's builds and this head's run against each other, every outcome compared with `crates/karyos-tools/compat/matrix.toml`. At a release head `main` is the release's column: `Matrix::read` refuses two columns with one tuple and the test `the_matrix_is_valid_and_main_is_this_build` pins `main` to this build, so a release cannot add a column of its own name beside `main`. The release adds the previous release's column first if the matrix lacks it (0.1.0-alpha.5 added `0.1.0-alpha.4`). The pull request that first changes main's tuple after a release first copies `main` into a column of that release's name and renames `main` to it in that release's entries, so the entries observed at the release stay with the tuple they were observed on. Run 2026-10-29 at karyos#878 head 405c84f5: `KARYOS_COMPAT_TARGET=karyos-compat-target-pr732 scripts/compat-test.sh <worktree of v0.1.0-alpha.2>`, Docker rust:1.99, aarch64, kernel 6.8, admission (only the typed IncompatibleVersion counts as a refusal, with a no-driver negative check), frame and c_abi in both directions: 0 failures | Docker, Linux |
+| The wire compatibility matrix | `scripts/compat-test.sh <worktree of the previous release tag>` (R-CORE-36, karyos#732): the previous release's builds and this head's run against each other, every outcome compared with `crates/karyos-tools/compat/matrix.toml`. At a release head `main` is the release's column: `Matrix::read` refuses two columns with one tuple and the test `the_matrix_is_valid_and_main_is_this_build` pins `main` to this build, so a release cannot add a column of its own name beside `main`. The release adds the previous release's column first if the matrix lacks it (0.1.0-alpha.5 added `0.1.0-alpha.4`). A previous release whose tuple is `main`'s cannot have a column, and the gate then names `main` as the old column (0.1.0-alpha.6 against 0.1.0-alpha.5). The pull request that first changes main's tuple after a release first copies `main` into a column of that release's name and renames `main` to it in that release's entries, so the entries observed at the release stay with the tuple they were observed on. Run 2026-10-29 at karyos#878 head 405c84f5: `KARYOS_COMPAT_TARGET=karyos-compat-target-pr732 scripts/compat-test.sh <worktree of v0.1.0-alpha.2>`, Docker rust:1.99, aarch64, kernel 6.8, admission (only the typed IncompatibleVersion counts as a refusal, with a no-driver negative check), frame and c_abi in both directions: 0 failures | Docker, Linux |
 
 `MIRI_TOOLCHAIN` is the nightly pinned in the `Makefile`; the row names
 it, with the Miri version.
@@ -163,9 +203,19 @@ item 44; karyos#700). At the release head, on each host:
    It refuses a directory holding an archive `SHA256SUMS` does not list.
    The owner runs it on the host that holds the release key, named by its
    full fingerprint in `KARYOS_RELEASE_KEY`. A user id, a short id or a
-   file is refused, and there is no fallback key. The script uses the key
+   file is refused, and there is no fallback key. From 0.1.0-alpha.6 the
+   signatures are made by the release key's signing subkey:
+   `KARYOS_RELEASE_KEY` is the subkey's fingerprint and
+   `KARYOS_RELEASE_FINGERPRINT` the primary key's, and
+   `KARYOS_RELEASE_PUBKEY` an export that holds the subkey. With the
+   primary key's fingerprint in `KARYOS_RELEASE_KEY` the script signs with
+   the primary key itself, never with a subkey. The script uses the key
    from the caller's keyring and never creates, imports or exports one.
    It then verifies every signature with `scripts/verify-release.sh`.
+   When that verification fails (an export that does not hold the
+   subkey, for one), the script exits 1 and the `.asc` files it made stay
+   in the directory: remove them before a second attempt, so that no
+   signature of a failed attempt is taken for a verified one.
 4. `scripts/verify-release.sh [DIR]` is the verify path, for the release
    check and for anyone holding a release:
    - it checks `SHA256SUMS` against the archives;
@@ -307,6 +357,7 @@ defect fix is a new `alpha.N`.
 | 2026-11-20 | main `f468d88a`, `karyos-trace` added (karyos#997) | `karyos-trace` reaches `karyos-protocol` and `karyos-sys` (both published), `thiserror` 2.0.21 and its proc macro graph (`thiserror-impl`, `syn` 3.0.8, `quote` 1.0.47, `proc-macro2` 1.0.107, `unicode-ident` 1.0.26): `cargo tree --locked -e normal,build -p karyos-trace` | Admitted: no package outside the 2026-11-19 row; the published graph gains no family |
 | 2026-11-23 | release branch for `v0.1.0-alpha.4` (main `536650a5`) | the 2026-11-19 row's packages, plus: through `karyos-protocol`, `sha2` 0.11.1, `hmac` 0.13.0 and `zeroize` 1.9.2 with their graph (`digest` 0.11.3, `block-buffer` 0.12.1, `crypto-common` 0.2.2, `hybrid-array` 0.4.15, `typenum` 1.20.1, `cpufeatures` 0.3.1, `cfg-if` 1.0.5, `libc` 0.2.190, `ctutils` 0.4.8, `cmov` 0.5.4, `subtle` 2.6.1); through `karyos-archive`, `ed25519-dalek` 3.0.0, `curve25519-dalek` 5.0.0, `ed25519` 3.0.0, `signature` 3.0.0 and the build dependencies `rustc_version` 0.4.1 and `semver` 1.0.28; all from crates.io: `cargo tree --locked -e normal,build -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-archive -p karyos-cluster -p karyos` (aarch64; on x86_64 `curve25519-dalek` adds the proc macro `curve25519-dalek-derive` 0.1.1) | Admitted: `sha2`, `hmac` and `zeroize` enter `karyos-protocol` under their R8 record, owner decision D51 (2026-11-23, quantstratum-docs#990, `karyos/reviews/dependency-admission-wire-auth-hmac.md`); `ed25519-dalek` and `sha2` enter `karyos-archive` under owner decision ACS 71206 (2026-11-12, `karyos/reviews/dependency-admission-ed25519-archival.md`, `dependency-admission-sha2.md`); each transitive crate is listed with its record in `deps/dependencies.md`, where this pull request adds `ctutils` and `cmov`, which `digest` 0.11.3 brought with the `hmac` lock and which the D51 record names as `hmac`'s constant time comparison. Licences: MIT OR Apache-2.0, Apache-2.0 OR MIT, BSD-3-Clause (`curve25519-dalek`, `subtle`) and Unicode-3.0 (`unicode-ident`). Build scripts (`libc`, `curve25519-dalek`, and those of the 2026-11-19 row) emit `cfg` flags and compile no C or C++ |
 | 2026-12-04 | release branch for `v0.1.0-alpha.5` (main `f7119f41`; main `844fb48d`, merged later for karyos#1348, changes no manifest and no lockfile; the lockfiles then moved `curve25519-dalek` and `pin-project-lite` in this branch, karyos#1345), `karyos-cluster-sim` added (karyos#748) | the 2026-11-23 row's packages, each at the same version except `curve25519-dalek`, which moves from 5.0.0 to 5.1.0 for RUSTSEC-2026-0620 (published 2026-11-29: the AVX-512 IFMA backend of 5.0.0 can return a wrong point; 5.1.0 is admitted in its place by owner decision D78 of 2026-12-04; karyos#1345), less `hmac` 0.13.0, which is now a dev dependency only (`karyos-protocol` writes its HMAC over `sha2`), plus: through `karyos-protocol`, `aes-gcm-siv` 0.12.1, `aes` 0.9.4 and `polyval` 0.7.3 with their graph (`aead` 0.6.1, `cipher` 0.5.2, `inout` 0.2.6, `cpubits` 0.1.1, `ctr` 0.10.1, `universal-hash` 0.6.1; `ctutils` 0.4.8 and `cmov` 0.5.4 now enter under `aes-gcm-siv` and `universal-hash`); `karyos-cluster-sim` reaches `karyos-archive`, `karyos-cluster` (both published) and `thiserror`, and no package of its own; all from crates.io: `cargo tree --locked -e normal,build -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos` (aarch64 macOS; with `--target x86_64-unknown-linux-gnu` or `--target aarch64-unknown-linux-gnu` the graph adds `rustix` 1.1.6, `bitflags` 2.13.2 and `linux-raw-sys` 0.12.1, locked at the same versions at `v0.1.0-alpha.4`, and on x86_64 the proc macro `curve25519-dalek-derive` 0.1.1 with `syn` 2.0.119) | Admitted: `aes-gcm-siv`, with `aes` and `polyval` declared beside it only to enable `zeroize`, enters `karyos-protocol` under its R8 record, owner decision D53 (2026-11-25, `karyos/reviews/dependency-admission-aead-gcm-siv.md`, ADR-0114), which names `aead`, `cipher`, `inout`, `cpubits`, `ctr` and `universal-hash` as the transitive crates admitted with it; `deps/dependencies.md` had the three direct rows, and this pull request adds the six transitive crates, which were missing from the record. No other package is outside the 2026-11-23 row, and `karyos-cluster-sim` adds no family. `rustix`, with `bitflags` and `linux-raw-sys`, is an ADR-0033 family on Linux (`deps/dependencies.md`). Licences: those of the 2026-11-23 row; the nine crates added are MIT OR Apache-2.0 or Apache-2.0 OR MIT. None of the nine has a build script (`deps/dependency-inventory.json`). The optional `uring` and `xdp` features of `karyos-io`, off by default, are outside this default feature graph, as in the earlier rows; their graphs are recorded in `deps/dependencies.md`: the `io-uring` and `aya` rows, and the paragraph on the eight transitive crates of `aya`, which this pull request adds. `cargo deny check` (cargo-deny 0.20.2, advisory database `8dd68b7` of 2026-12-04) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock`. Before the update it failed on advisories, at trees `9bfae167` and `df61a956`, with RUSTSEC-2026-0620 on `curve25519-dalek` 5.0.0 and with `pin-project-lite` 0.2.17, yanked on 2026-12-02 (outside the published graph: it enters under `tracing` and the HTTP stack of the unpublished crates); `cargo update -p curve25519-dalek --precise 5.1.0` and `cargo update -p pin-project-lite` (to 0.2.19) each moved that one package in both lockfiles. 5.1.0 has the licence, the dependencies and the build script of 5.0.0 |
+| 2026-12-06 | release branch for `v0.1.0-alpha.6` (main `b23f4269`) | the 2026-12-04 row's packages, each at the same version. Since `v0.1.0-alpha.5` no `Cargo.toml` and no lockfile changed but for the workspace version, and the command of that row, `cargo tree --locked -e normal,build` over the eleven published packages, lists the same packages at `v0.1.0-alpha.5` and at this tree, the workspace version apart: 39 outside the workspace on the x86_64 Linux host, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin` | Admitted: no package outside the 2026-12-04 row; the published graph gains no family. `cargo deny check` (cargo-deny 0.20.2, advisory database `7720381` of 2026-12-05) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock` |
 
 Main after `v0.1.0-alpha.3` adds the ADR-0086 wire authentication
 families (`ed25519-dalek`, `sha2` and their graph) to the published
@@ -315,6 +366,9 @@ crates; the 2026-11-23 row reviews them for `v0.1.0-alpha.4`.
 Main after `v0.1.0-alpha.4` adds the ADR-0114 encrypted profile family
 (`aes-gcm-siv` and its graph) to `karyos-protocol`; the 2026-12-04 row
 reviews it for `v0.1.0-alpha.5`.
+
+Main after `v0.1.0-alpha.5` changes no manifest and no lockfile; the
+2026-12-06 row records that for `v0.1.0-alpha.6`.
 
 ### Crate name check
 
@@ -326,6 +380,7 @@ reviews it for `v0.1.0-alpha.5`.
 | 2026-11-23 | `karyos-trace`, `karyos-codec-derive` | free before publication (404); the other eight owned only by `joaquinbejar` |
 | 2026-11-23 | the ten published crates | after the publication of `v0.1.0-alpha.4`: each crate's owners list names only `joaquinbejar`, and each answers version 0.1.0-alpha.4 (karyos#1033, ADR-0108) |
 | 2026-12-04 | the eleven published crates | `karyos-cluster-sim` free before publication: `https://crates.io/api/v1/crates/karyos-cluster-sim` answers 404 (karyos#748); the other ten owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.4 as its newest version |
+| 2026-12-06 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.5 as its newest version, with no version yanked and no 0.1.0-alpha.6 (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 13:51Z) |
 
 ## After the tag
 
