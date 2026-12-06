@@ -114,14 +114,33 @@ else
     echo 'lint-sync: shellcheck not installed: scripts/ not checked' >&2
 fi
 # No script tests a pipe with a grep that leaves at its first match
-# (karyos#1408): grep -q, -m or -L, or a grep whose output goes to
-# /dev/null, which GNU grep ends at the first match as well. The scripts
-# run under pipefail, where the producer then dies of SIGPIPE and the
-# pipeline's status says "no match" for a match: a check built on it lets
-# through what it exists to refuse. ShellCheck reports the first form as
-# SC2337, from 0.12.0 on only; this check needs no ShellCheck and runs on
-# every host. It prints the offending lines of the files given, of those
-# that name pipefail: without it a pipeline's status is grep's own.
+# (karyos#1408): grep -q, -m, -l or -L, wherever the option stands among
+# its arguments. The scripts run under pipefail, where the producer then
+# dies of SIGPIPE and the pipeline's status says "no match" for a match: a
+# check built on it lets through what it exists to refuse. Measured with a
+# producer of 3,000,000 lines and the match on the first, 20 runs each:
+# status 141 every time with GNU grep 3.12 and with the BSD grep of macOS
+# (-L with the GNU one only). ShellCheck reports the first form as SC2337,
+# from 0.12.0 on only; this check needs no ShellCheck and runs on every
+# host.
+#
+# A grep whose output goes to /dev/null is refused as well, for another
+# reason: it is not measured to fail (status 0 every time with both greps,
+# which read their input to its end), and it is refused so that there is one
+# way to write the test, which does not rest on what a grep does when
+# nobody reads its output.
+#
+# The check prints the offending lines of the files given, of those that
+# name pipefail: without it a pipeline's status is grep's own. It sees a
+# grep, egrep or fgrep that follows the bar (`|` or `|&`), also behind
+# `command`, a path, an opening brace or parenthesis, or assignments. What
+# it does not see: a grep reached any other way (a function, a variable
+# that holds its name), and an option that follows a quoted `|`, `;`, `&`
+# or `)` among the grep's arguments. Its reach has two limits as well: it
+# is given scripts/*.sh only (eval/raft-candidates/check.sh sets pipefail
+# too, and has no such pipe), and a file that does not name pipefail is
+# not read even when the scripts that source it set it
+# (scripts/linux-target-volume.sh, which has no such pipe).
 pipe_grep() {
     local file
     for file in "$@"; do
@@ -136,10 +155,10 @@ pipe_grep_lines() {
         {
             line = held $0
             # A pipe or a backslash at the end of the line: the command goes on.
-            if (line ~ /(^|[^|])\|[[:space:]]*$/ || line ~ /\\$/) { sub(/\\$/, "", line); held = line " "; next }
+            if (line ~ /(^|[^|])\|&?[[:space:]]*$/ || line ~ /\\$/) { sub(/\\$/, "", line); held = line " "; next }
             held = ""
-            into = "(^|[^|])\\|[[:space:]]*([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*grep"
-            if (line ~ (into "([[:space:]]+-[^[:space:]]+)*[[:space:]]+(-[A-Za-z]*[qmL][A-Za-z0-9]*|--quiet|--silent|--max-count[=0-9]*|--files-without-match)([[:space:]]|$)") ||
+            into = "(^|[^|])\\|&?[[:space:]]*([({][[:space:]]*)?([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*[[:space:]]+)*(command[[:space:]]+)?([^[:space:]|;&()]*/)?[ef]?grep"
+            if (line ~ (into "[[:space:]]+([^|;&)]*[[:space:]])?(-[A-Za-z]*[qmlL][A-Za-z0-9]*|--quiet|--silent|--max-count[=0-9]*|--files-without-match|--files-with-matches)([[:space:];)]|$)") ||
                 line ~ (into "[[:space:]][^|;]*[^0-9>&]&?>[[:space:]]*/dev/null"))
                 print FILENAME ":" FNR ": " $0
         }' "$@"
@@ -164,8 +183,19 @@ printf '%s\n' \
     'producer BAR grep -L pattern' \
     'producer BAR grep --quiet pattern' \
     'producer BAR grep pattern >/dev/null' \
-    'producer BAR grep -E pattern &>/dev/null' |
-    sed -e 's/BAR/|/g' -e 's/ BS$/ \\/' >"$pipe_grep_work/bad.sh"
+    'producer BAR grep -E pattern &>/dev/null' \
+    'producer BAR grep -l pattern >"$file"' \
+    'producer BAR grep --files-with-matches pattern' \
+    'producer BAR grep -e pattern -q' \
+    'if producer BAR grep pattern -q; then' \
+    'producer BAR egrep -q pattern' \
+    'producer BAR fgrep -q pattern' \
+    'producer BAR command grep -q pattern' \
+    'producer BAR /usr/bin/grep -q pattern' \
+    'producer BAR { grep -q pattern; }' \
+    'producer BAR (grep -q pattern)' \
+    'producer BARAMP grep -q pattern' |
+    sed -e 's/BARAMP/|\&/g' -e 's/BAR/|/g' -e 's/ BS$/ \\/' >"$pipe_grep_work/bad.sh"
 # shellcheck disable=SC2016
 printf '%s\n' \
     'set -euo pipefail' \
@@ -175,14 +205,19 @@ printf '%s\n' \
     'producer BAR grep -c pattern' \
     'producer BAR grep -v pattern 2>/dev/null BAR sort' \
     '# producer BAR grep -q pattern' \
+    'producer BAR grep --line-buffered pattern file-list' \
+    'producer BAR grep -c pattern && tool -l' \
+    'count="$(producer BAR grep -c pattern)" -q' \
+    'producer BAR xargs grep -l pattern' \
+    'producer BAR ripgrep -q pattern' \
     'producer BAR sort BAR uniq' |
     sed -e 's/BARBAR/||/g' -e 's/BAR/|/g' >"$pipe_grep_work/good.sh"
 # The same bad forms in a script without pipefail: none is reported.
 sed '1d' "$pipe_grep_work/bad.sh" >"$pipe_grep_work/plain.sh"
 pipe_grep_bad="$(pipe_grep "$pipe_grep_work/bad.sh")"
 pipe_grep_good="$(pipe_grep "$pipe_grep_work/good.sh" "$pipe_grep_work/plain.sh")"
-# bad.sh holds ten commands on twelve lines; each is reported once, on its last line.
-if [ "$(grep -c '' <<<"$pipe_grep_bad")" != 10 ] || [ -n "$pipe_grep_good" ]; then
+# bad.sh holds 21 commands on 23 lines; each is reported once, on its last line.
+if [ "$(grep -c '' <<<"$pipe_grep_bad")" != 21 ] || [ -n "$pipe_grep_good" ]; then
     printf 'lint-sync: the check for a grep that tests a pipe fails its self test:\nreported of the bad forms:\n%s\nreported of the sound forms:\n%s\n' "$pipe_grep_bad" "$pipe_grep_good" >&2
     status=1
 fi
@@ -191,14 +226,13 @@ if [ -n "$pipe_grep_found" ]; then
     printf '%s\n' "$pipe_grep_found" >&2
     cat >&2 <<'EOF'
 a script under scripts/ that names pipefail tests a pipe with a grep that
-leaves at its first match (grep -q, -m, -L, or output to /dev/null): the
-producer dies of SIGPIPE and a match reads as "no match" (karyos#1408).
-Capture, then test:
+leaves at its first match (grep -q, -m, -l or -L): the producer dies of
+SIGPIPE and a match reads as "no match" (karyos#1408). Or it pipes into a
+grep whose output goes to /dev/null, which is not known to fail and is
+refused so that there is one way to write the test. Capture, then test:
     out="$(producer)" || fail "producer failed"
     grep -q PATTERN <<<"$out"
-or write the producer's output to a file and grep the file. Do not swap
--q for a redirection to /dev/null: GNU grep leaves at the first match
-there too.
+or write the producer's output to a file and grep the file.
 EOF
     status=1
 fi

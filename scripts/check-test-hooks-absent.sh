@@ -68,6 +68,9 @@ check_symbols() {
     if grep -q 'karyos_test_' "$work/nm.out"; then
         fail "$library exports a karyos_test_ symbol"
     fi
+    # A listing of libkaryos names its API. This is also what refuses a
+    # stripped shared library, of which nm lists nothing and says only
+    # `no symbols`, and an archive without an object.
     grep -q 'karyos_' "$work/nm.out" ||
         fail "$nm_tool lists no karyos_ symbol in $library (status $status): not a listing of libkaryos"
     unread=
@@ -80,7 +83,6 @@ check_symbols() {
         grep -E '\.o$' "$work/members" | LC_ALL=C sort >"$work/objects" || true
         sed -n 's/^\(.*\.o\):$/\1/p' "$work/nm.out" | LC_ALL=C sort >"$work/headers"
         objects="$(wc -l <"$work/objects" | tr -d ' ')"
-        [ "$objects" -gt 0 ] || fail "$library holds no object"
         # The two lists are compared name by name: equal counts would not
         # say that the objects listed are the objects held.
         extra="$(LC_ALL=C comm -13 "$work/objects" "$work/headers")"

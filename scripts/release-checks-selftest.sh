@@ -14,7 +14,7 @@
 # 4,000 entries of long names): put the pipe back and this self test fails.
 #
 # Builds nothing of the workspace and reads none of its build. Part of
-# pre-push and of the hosted lint job; needs cc, ar, nm and tar.
+# pre-push and of the hosted lint job; needs cc, ar, nm, strip and tar.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -80,6 +80,20 @@ release_dir "$work/shared-symbol" "" karyos_test_fault "" 20000
 expect refuse "a shared library that exports the hook" "exports a karyos_test_ symbol" "$hooks" "$work/shared-symbol"
 release_dir "$work/text" "" "" "$marker" 10
 expect refuse "a library that carries the hook's text" "carries the fault hook's code" "$hooks" "$work/text"
+# A stripped shared library that exports the hook: nm lists nothing of it
+# and says `no symbols`, which is no complaint. What refuses it is that a
+# listing of libkaryos must name a karyos_ symbol.
+shared_name=libkaryos_ffi.so
+[ "$(uname -s)" != Darwin ] || shared_name=libkaryos_ffi.dylib
+release_dir "$work/stripped" "" karyos_test_fault "" 10
+strip "$work/stripped/$shared_name"
+expect refuse "a stripped shared library that exports the hook" "lists no karyos_ symbol" "$hooks" "$work/stripped"
+# A member of the static library that is not an object (ar -S, since the
+# ranlib of macOS would drop it): llvm-nm passes over it in silence.
+release_dir "$work/odd" "" "" "" 10
+echo notes >"$work/odd/build/notes.txt"
+(cd "$work/odd/build" && ar -rcS ../libkaryos_ffi.a notes.txt)
+expect refuse "a static library with a member that is not an object" "members that are not objects" "$hooks" "$work/odd"
 
 # The listing is accounted for. A stand-in nm runs the real one and then
 # leaves an object out, exits 1, or complains, as FAKE_NM says; the check
@@ -209,6 +223,13 @@ expect refuse "a libkaryos artifact that holds karyosd" "the libkaryos artifact 
 expect refuse "a karyosd artifact that holds libkaryos" "the karyosd artifact holds libkaryos" \
     "$apart" "$work/lib.tar.gz" "$work/daemon-with-lib.tar.gz"
 expect refuse "an artifact that is not there" "cannot list" "$apart" "$work/absent.tar.gz" "$work/daemon.tar.gz"
+# An archive of no entry holds nothing of the other artifact, and is no
+# artifact: each of the two is refused for it.
+tar -czf "$work/empty.tar.gz" -T /dev/null
+expect refuse "a libkaryos artifact of no entry" "empty.tar.gz lists no entry" \
+    "$apart" "$work/empty.tar.gz" "$work/daemon.tar.gz"
+expect refuse "a karyosd artifact of no entry" "empty.tar.gz lists no entry" \
+    "$apart" "$work/lib.tar.gz" "$work/empty.tar.gz"
 
 if [ "$failures" -ne 0 ]; then
     echo "release-checks-selftest: $failures failures" >&2
