@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Public facade: the SPEC §10 client API, the Archive and Cluster APIs,
-//! and `karyos::Error`.
+//! Public facade: the SPEC §10 client API and `karyos::Error`. The
+//! Archive and the Cluster are `karyos-archive`'s and `karyos-cluster`'s;
+//! this facade re-exports neither.
 //!
 //! Start at [`Client`]: a [`Context`] names the driver, and the client
 //! adds publications and subscriptions by channel URI. A [`Publication`]
@@ -52,8 +53,9 @@
 //! [`embedded`] holds the low-level API the driver, the benchmarks and
 //! the simulator use: the client conductor and the per-lane handles with
 //! their outcome enums. It is not part of this facade's supported surface
-//! (owner decision D83 of 2026-12-05). The Archive and Cluster APIs do not
-//! exist yet.
+//! (owner decision D83 of 2026-12-05). The facade re-exports no Archive or
+//! Cluster API: a product uses `karyos-archive` and `karyos-cluster`
+//! directly.
 //!
 //! # Conflated views
 //!

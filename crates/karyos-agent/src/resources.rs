@@ -12,9 +12,10 @@
 //!   not started yet, or two for one target, is unavailable with that
 //!   reason. Nothing here derives a latency or an offset to show: a clock
 //!   reads as a calibration's state, never as a number it does not
-//!   justify. The agent reads no calibration source until karyos#118
-//!   produces calibrations, so every clock reads `no_calibration` and a
-//!   clocks view legitimately shows no cross-host calibration until then.
+//!   justify. The agent reads no calibration source (`karyos-tools
+//!   calibrate` produces them, karyos#749; the agent does not read them),
+//!   so every clock reads `no_calibration` and a clocks view legitimately
+//!   shows no cross-host calibration.
 //! - **Rate limits.** A network publication's sender gate writes its
 //!   limiters into its counter cells (`network rate limiters` and the
 //!   cells after it, karyos-driver's counters table): which buckets exist,
