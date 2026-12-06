@@ -37,8 +37,10 @@
 //! - No source places a payload by reference to a recording. The
 //!   recordings are the daemon's Archive's and the group's journal this
 //!   process's, and a recording's word comes only from the Archive of the
-//!   Gateway's own process: the payloads are recorded inline
-//!   (karyos#1368).
+//!   Gateway's own process: the payloads are recorded inline, up to
+//!   `MAX_INLINE` bytes, and a larger one is recorded unavailable. That
+//!   is the supported contract (karyos#1368), and the second test holds
+//!   it.
 //! - A source's publication incarnation is the one the daemon's Archive
 //!   lists for the stream's live recording. A harness whose daemon
 //!   records nothing declares it: the Gateway records the identity it is
@@ -77,7 +79,9 @@ use karyos_archive::group::gateway::{
     GroupGateway, Handler, MessagePayload, PublicationId, SubscriptionId, TimerId,
 };
 use karyos_archive::group::journal::{GroupJournal, JournalConfig, MIN_SEGMENT_LENGTH};
-use karyos_archive::group::record::{Capture, Freshness, GroupRecord, Outcome, Payload};
+use karyos_archive::group::record::{
+    Capture, Freshness, GroupRecord, MAX_INLINE, Outcome, Payload,
+};
 use karyos_archive::segment::SyncPolicy;
 
 /// The two IPC streams and the conflated stream `karyosd` configures,
@@ -177,6 +181,12 @@ impl Daemon {
     /// say what to shorten. A harness under a long root gives `--dir` a
     /// short path of its own.
     fn start(root: &Root) -> Self {
+        Self::start_with_terms(root, "64k")
+    }
+
+    /// [`Daemon::start`] with terms of `term_length`: a stream's largest
+    /// message is an eighth of it.
+    fn start_with_terms(root: &Root, term_length: &str) -> Self {
         let dir = root.join("driver");
         let socket = dir.join("driver.sock");
         assert!(
@@ -207,7 +217,7 @@ impl Daemon {
             .args(["--archive-min-free", "0"])
             .args(["--record", &stream(ORDERS)])
             .args(["--record", &stream(FILLS)])
-            .args(["--term-length", "64k"])
+            .args(["--term-length", term_length])
             .args(["--startup-timeout", STARTUP_TIMEOUT])
             .args(["--shutdown-linger", SHUTDOWN_LINGER])
             .args(["--log-level", "warn"])
@@ -810,4 +820,129 @@ fn a_service_reads_two_streams_and_a_conflated_stream_of_karyosd_through_a_gatew
         })
         .collect();
     assert_eq!(recorded, in_the_journal);
+}
+
+/// The terms of [`a_product_against_karyosd_records_payloads_inline_up_to_max_inline`]:
+/// a message one byte past `MAX_INLINE` fits an eighth of them.
+const LARGE_TERMS: &str = "1m";
+/// Its Gateway's event buffer: the largest inline payload and its event's
+/// head and end, with room to spare (`Gateway::new`).
+const LARGE_EVENT: usize = 1 << 17;
+/// Its capture ring: an event, framed, fits an eighth of it.
+const LARGE_RING: usize = 16 * LARGE_EVENT;
+
+/// The documented limit of a product that runs against `karyosd`
+/// (karyos#1368; `product-acceptance-harness.md`, section 5): its
+/// Gateway's sources name no recording, since the daemon's Archive keeps
+/// them, so a payload of exactly `MAX_INLINE` bytes is recorded inline
+/// and one a byte longer is recorded unavailable, its length kept, under
+/// best effort capture. The service is given both payloads whole.
+#[test]
+fn a_product_against_karyosd_records_payloads_inline_up_to_max_inline() {
+    let root = Root::new("inline");
+    let mut daemon = Daemon::start_with_terms(&root, LARGE_TERMS);
+
+    let groups = root.join("groups");
+    std::fs::create_dir_all(&groups).unwrap();
+    let archive_dir = root.join("archive");
+    std::fs::create_dir_all(&archive_dir).unwrap();
+    let archive = ArchiveHandle::spawn(StdDisk, &archive_dir, AgentConfig::default()).unwrap();
+    let sender = archive
+        .start_group({
+            let mut start = StartGroup::new(
+                GROUP,
+                groups.clone(),
+                JOURNAL,
+                CaptureConfig::new(LARGE_RING, LARGE_EVENT, 64),
+            );
+            start.new = Some(NewGroup::new(
+                1,
+                64,
+                Capture::BestEffort,
+                b"karyosd-inline-limit".to_vec(),
+            ));
+            start
+        })
+        .unwrap();
+    let waiter = sender.waiter();
+
+    let mut reader = daemon.attach();
+    let mut writer = daemon.attach();
+    let orders = reader
+        .add_subscription("karyos:ipc", StreamId::new(ORDERS.0))
+        .unwrap();
+    let mut to_orders = writer
+        .add_exclusive_publication("karyos:ipc", StreamId::new(ORDERS.0))
+        .unwrap();
+
+    let started = Instant::now();
+    let clock = move || u64::try_from(started.elapsed().as_nanos()).unwrap();
+    let mut gateway =
+        Gateway::new(Inert, clock, sender, Capture::BestEffort, 1, LARGE_EVENT, 4).unwrap();
+    let [orders_recorded, _] = recordings(&mut reader, &mut writer, [ORDERS, FILLS]);
+    let orders = source(&mut gateway, orders, ORDERS, &orders_recorded);
+
+    // The largest payload recorded inline, then one byte more.
+    let inline = vec![0x5a; MAX_INLINE];
+    let larger = vec![0xa5; MAX_INLINE + 1];
+    let mut service = Service(Vec::new());
+    let mut positions = Vec::new();
+    for payload in [&inline, &larger] {
+        let accepted = offer(&mut writer, &mut reader, &mut to_orders, payload, 0);
+        positions.push(accepted.position());
+        let _ = next_event(&mut gateway, &mut reader, &mut writer, &mut service);
+    }
+    let given: Vec<&[u8]> = service
+        .0
+        .iter()
+        .map(|seen| match seen {
+            Seen::Message {
+                source, payload, ..
+            } if *source == orders => payload.as_slice(),
+            other => panic!("not a message of the stream: {other:?}"),
+        })
+        .collect();
+    assert_eq!(given, [inline.as_slice(), larger.as_slice()]);
+    let start = Instant::now();
+    while waiter.wait_durable(2, Duration::from_millis(20)).is_err() {
+        assert!(start.elapsed() < WAIT, "the group never became durable");
+        let _ = reader.poll();
+        let _ = writer.poll();
+    }
+
+    drop(gateway);
+    drop(to_orders);
+    let _ = reader.poll();
+    let _ = writer.poll();
+    drop((reader, writer));
+    let _ = archive.stop_group(GROUP).unwrap();
+    archive.shutdown().unwrap();
+    daemon.stop();
+
+    // The journal: the first payload inline, whole; the second
+    // unavailable, its length and position kept; neither by reference.
+    let mut journal = GroupJournal::recover(StdDisk, &groups, GROUP, JOURNAL)
+        .unwrap()
+        .journal;
+    let mut recorded = Vec::new();
+    let _ = journal
+        .walk(0, |_, _, record| {
+            if let GroupRecord::Message(event) = record {
+                let payload = match &event.payload {
+                    Payload::Inline(bytes) => Ok(bytes.to_vec()),
+                    Payload::Unavailable { length } => Err(*length),
+                    other => panic!("neither inline nor unavailable: {other:?}"),
+                };
+                recorded.push((event.group_seq, event.position, payload));
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        recorded,
+        [
+            (1, positions[0], Ok(inline)),
+            (2, positions[1], Err(u32::try_from(MAX_INLINE + 1).unwrap())),
+        ]
+    );
 }

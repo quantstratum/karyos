@@ -45,6 +45,13 @@ pub const VERSION_1: u16 = 1;
 /// The only capture contract version.
 pub const CONTRACT_VERSION: u16 = 1;
 /// The largest inline value: the largest variable field.
+///
+/// A message's payload is recorded by reference only to a `required`
+/// recording of the Archive in the Gateway's own process. A product that
+/// runs against `karyosd` has none: the daemon's Archive keeps the
+/// recordings, so its Gateway records every payload inline, up to this
+/// length, and a larger one as [`Payload::Unavailable`] under best effort
+/// capture, where strict capture ends the journal at it (karyos#1368).
 pub const MAX_INLINE: usize = 65_535;
 /// The longest manifest, in bytes.
 pub const MAX_MANIFEST: usize = 4096;
