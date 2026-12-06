@@ -21,10 +21,12 @@ use crate::catalog::StopReason;
 use crate::disk::StdDisk;
 use crate::recorder::{Frames, SourceError};
 
-/// Catalog records a death left out of the integrity journal (karyos#1365).
+/// A recording stopped as recovered, sealed by the start that finds it
+/// (ADR-0132; karyos#1391).
 mod recovered;
 /// A trace recording's time evidence (ADR-0117).
 mod trace;
+/// Catalog records a death left out of the integrity journal (karyos#1365).
 mod unchained;
 
 /// A source of `chunks` from `position`, sealed after them when `seal`,
@@ -2363,7 +2365,12 @@ mod groups {
     /// A recording whose store fails at its stop is not sealed to its
     /// end, and the Archive says so: one count and one event, with where
     /// its seals end, what it had written and the store as the reason
-    /// (karyos#1380).
+    /// (karyos#1380). That is for the run alone: the stop that failed
+    /// left no stop in the catalog, so the next start settles the
+    /// recording as recovered and seals what its index vouches for, here
+    /// the whole of it (ADR-0132; karyos#1391; found by the review of
+    /// karyos#1403, whose texts said a failed store stops the sealing
+    /// for good).
     #[test]
     fn sealing_that_stops_at_a_failed_store_is_reported() {
         use crate::integrity::sealer::{SealingStop, SealingStopped};
@@ -2403,7 +2410,105 @@ mod groups {
         }
         assert_eq!(events, [stopped]);
         drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 3000);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other way a store fails: while the recording goes on, at a
+    /// write. The Archive reports the recording unsealed from where its
+    /// seals end to what it had written, with the store as the reason,
+    /// and the recording leaves the active ones without a stop in the
+    /// catalog. So the next start settles it as recovered and seals what
+    /// its index vouches for, the write that passed (ADR-0132;
+    /// karyos#1391).
+    #[test]
+    fn sealing_that_stops_at_a_store_that_fails_while_it_records_is_sealed_by_the_next_start() {
+        use crate::integrity::sealer::{SealingStop, SealingStopped};
+
+        let dir = temp_dir("sealing-stopped-store-fails-recording");
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = Failing {
+            fail: Arc::clone(&fail),
+        };
+        let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let first = frames(10, 1);
+        // Per segment: nothing of it is durable, so nothing is sealed.
+        let recording = agent
+            .start(StartRecording {
+                source: Box::new(Released {
+                    position: 0,
+                    chunks: vec![first.clone(), frames(10, 2)].into(),
+                    released: Arc::clone(&released),
+                    read: 0,
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        // The first write is in its file; the second one fails.
+        let segment = dir.join(format!("{recording:016x}-{:016x}.seg", 0));
+        for _ in 0..5000 {
+            if std::fs::read(&segment).is_ok_and(|bytes| bytes.starts_with(&first)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(agent.sealing_stopped(), 0);
+        fail.store(true, Ordering::Release);
+        released.store(2, Ordering::Release);
+        for _ in 0..5000 {
+            if agent.sealing_stopped() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = SealingStopped::new(recording, 0, 960, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [stopped]);
+        drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 960);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start after a run whose store failed for `recording`, on a
+    /// store that works: the run left the recording no stop, so this
+    /// start settles it as recovered at `end` and seals it from its
+    /// start, of which nothing was sealed, in one closing seal; it lists
+    /// no recording unsealed past a loss.
+    fn the_next_start_seals_it_whole(dir: &Path, recording: u64, end: u64) {
+        use crate::integrity::SealKind;
+
+        let agent = ArchiveHandle::spawn(StdDisk, dir, sealing()).unwrap();
+        let sealed = agent.sealed_at_recovery();
+        assert_eq!(
+            (sealed.recordings, sealed.seals, sealed.bytes, sealed.unread),
+            (1, 1, end, 0)
+        );
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        agent.shutdown().unwrap();
+        let catalog = crate::catalog::Catalog::open(StdDisk, dir).unwrap().catalog;
+        let stops: Vec<(StopReason, u64)> = catalog
+            .recordings()
+            .iter()
+            .filter(|listed| listed.id == recording)
+            .filter_map(|listed| listed.stop)
+            .map(|stop| (stop.reason, stop.position))
+            .collect();
+        assert_eq!(stops, [(StopReason::Recovered, end)]);
+        drop(catalog);
+        let (records, inconsistency) =
+            crate::integrity::journal::read_records(&mut crate::disk::ReadOnly(StdDisk), dir)
+                .unwrap();
+        assert!(inconsistency.is_none(), "{inconsistency:?}");
+        let seals: Vec<(SealKind, u64, u64)> = records
+            .iter()
+            .filter(|record| {
+                record.subject == recording
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            })
+            .map(|record| (record.kind, record.start, record.end))
+            .collect();
+        assert_eq!(seals, [(SealKind::ClosedSegment, 0, end)]);
     }
 
     /// A recording whose store fails while it records leaves no stop in

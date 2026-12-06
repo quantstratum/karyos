@@ -614,8 +614,10 @@ pub enum Event {
     /// The sealing of a recording stopped short of its end: the range
     /// that was due could not be read from its store, and nothing of it
     /// past its last seal is sealed (karyos#1380). A loss the recording
-    /// recorded and a failed store stop it for good; a read that failed
-    /// while the recording goes on
+    /// recorded stops it for good. A failed store stops it for this run:
+    /// the recording has no stop in the catalog, and the next start
+    /// seals it as it finds it (ADR-0132; karyos#1391). A read that
+    /// failed while the recording goes on
     /// ([`SealingStop::ReadFailed`])
     /// is tried again at every seal interval, and the range is sealed if
     /// a later read succeeds. The recording goes on; the verifier reports
@@ -2043,11 +2045,15 @@ impl ArchiveHandle {
     /// losses the recording's store records, for which only the stores of
     /// such recordings are opened, read only and from their index files,
     /// never their data. A recording whose store
-    /// does not open is not listed here. A tail unsealed for another
-    /// reason (a store that failed while it recorded) cannot be told from
-    /// the directory and is not listed: [`ArchiveHandle::sealing_stops`]
-    /// has it while the Archive that found it runs. Always empty without
-    /// a `seal_interval`.
+    /// does not open is not listed here. A recording whose store failed
+    /// is not listed either: it has no stop, so this start settles it as
+    /// recovered and seals its tail
+    /// ([`ArchiveHandle::sealed_at_recovery`]). A tail left by a closing
+    /// seal that could not be read at a stop the run completed cannot be
+    /// told from the directory and is not listed:
+    /// [`ArchiveHandle::sealing_stops`] has it while the Archive that
+    /// found it runs, and the verifier reports it `unsealed`. Always
+    /// empty without a `seal_interval`.
     #[must_use]
     pub fn sealing_stopped_at_start(&self) -> Vec<SealingStopped> {
         self.counts

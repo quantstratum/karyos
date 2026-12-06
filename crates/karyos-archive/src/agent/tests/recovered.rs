@@ -955,3 +955,97 @@ fn a_segment_sealed_at_recovery_is_offloaded() {
     agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A recovered tail that holds a padding block, which the recorder
+/// writes in ordinary recordings: the block is checked by its 32 byte
+/// record, the one part of it the index holds a checksum of (found by
+/// the review of karyos#1403: no test reached that arm of the check).
+/// Here the record straddles a range boundary, the padding holds a whole
+/// range, and a write longer than a range follows. Intact, the tail is
+/// sealed in four ranges whose digests are the file's bytes. A byte of
+/// the fill record changed after the recording was stopped leaves it
+/// unsealed and counted `unread`. A byte of the padding past the record
+/// is under no checksum of the index: the tail is sealed as found, which
+/// is all ADR-0132 decision 2 promises.
+#[test]
+fn a_recovered_tail_with_a_padding_block_is_checked_by_its_fill_record() {
+    let run = vec![(SealKind::OpenSegment, 0, 100)];
+    let whole = vec![
+        (SealKind::OpenSegment, 0, 100),
+        (SealKind::OpenSegment, 100, 4196),
+        (SealKind::OpenSegment, 4196, 8292),
+        (SealKind::OpenSegment, 8292, 12388),
+        (SealKind::ClosedSegment, 12388, 16384),
+    ];
+    // No damage; a byte of the fill record, at [4180, 4212); a byte of
+    // its padding.
+    for (damage, sealed) in [(None, true), (Some(4200_usize), false), (Some(5000), true)] {
+        let dir = temp_dir("recovered-fill");
+        let geometry = Geometry::new(4096, 16384).unwrap();
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let id = catalog
+            .start(NewRecording {
+                stream_id: 10,
+                session_id: 3,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry,
+                policy: SyncPolicy::PerSegment,
+                format: format(),
+                required: false,
+            })
+            .unwrap();
+        let mut store =
+            SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        let first = [1_u8; 100];
+        store.append(0, &first).unwrap();
+        journal.seal_segment(id, 0, &first, false).unwrap();
+        store.append(100, &[2_u8; 4080]).unwrap();
+        assert_eq!(store.append_fill(4180, &[7_u8; 32], 6000).unwrap(), 10180);
+        store.append(10180, &[3_u8; 6204]).unwrap();
+        store.sync().unwrap();
+        drop((store, journal, catalog));
+        // Stopped as recovered by an Archive that does not seal, before
+        // any damage.
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+        agent.shutdown().unwrap();
+        let path = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+        if let Some(at) = damage {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[at] = !bytes[at];
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        let file = std::fs::read(&path).unwrap();
+        let (found, _) = start(&dir);
+        if sealed {
+            assert_eq!(
+                (found.recordings, found.seals, found.bytes, found.unread),
+                (1, 4, 16284, 0),
+                "{damage:?}"
+            );
+            assert_eq!(seals(&dir, id), whole, "{damage:?}");
+            for record in records(&dir).iter().filter(|record| {
+                record.subject == id
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            }) {
+                let range =
+                    usize::try_from(record.start).unwrap()..usize::try_from(record.end).unwrap();
+                assert_eq!(
+                    record.content,
+                    digest(&file[range]),
+                    "{damage:?} {record:?}"
+                );
+            }
+        } else {
+            assert_eq!(
+                (found.recordings, found.seals, found.bytes, found.unread),
+                (0, 0, 0, 1),
+                "{damage:?}"
+            );
+            assert_eq!(seals(&dir, id), run, "{damage:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

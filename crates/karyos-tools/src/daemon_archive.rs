@@ -1002,9 +1002,10 @@ impl DaemonArchive {
     /// ([`ArchiveHandle::sealing_stopped`]; karyos#1380): one warning for
     /// those a cycle finds, with their count and the first
     /// [`UNSEALED_LOGGED`] named with the reason: a loss the recording
-    /// recorded or a store that failed, which stop the sealing for good,
-    /// or a read that failed, which the Archive tries again and may
-    /// seal. The recordings go on.
+    /// recorded, which stops the sealing for good; a store that could
+    /// not be read, which stops it for this run, the next start sealing
+    /// a recording whose store failed as it finds it (ADR-0132); or a
+    /// read that failed, which the Archive tries again and may seal.
     fn report_sealing_stopped(&mut self) {
         let agent = self.server.agent();
         let stopped = agent.sealing_stopped();

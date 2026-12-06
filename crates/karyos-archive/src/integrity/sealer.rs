@@ -342,8 +342,10 @@ impl Sealer {
 }
 
 /// Why the sealing of a recording stopped short of its end (karyos#1380).
-/// A recorded loss and a failed store stop it for good; a read that
-/// failed while the recording goes on is tried again, and may pass.
+/// A recorded loss stops it for good. A failed store stops it for the
+/// run that found it: the next start seals the recording as it finds it
+/// (ADR-0132; karyos#1391). A read that failed while the recording goes
+/// on is tried again, and may pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SealingStop {
@@ -359,8 +361,14 @@ pub enum SealingStop {
     },
     /// The recording's store failed, or could not serve the range of
     /// its closing seal for a reason other than a recorded loss: the
-    /// recording has ended, and nothing of it past its last seal is
-    /// sealed by this Archive.
+    /// recording has ended, and this run seals nothing of it past its
+    /// last seal. What a later start does depends on which it was. A
+    /// recording whose store failed, while it recorded or at its stop,
+    /// has no stop in the catalog: the next start settles it as
+    /// recovered and seals what its index vouches for (ADR-0132;
+    /// karyos#1391). One whose stop the run completed, its closing seal
+    /// alone unread, is stopped in the catalog, and no start seals its
+    /// tail.
     Unreadable,
     /// A read of the range that was due failed, for a reason other than
     /// a recorded loss, while the recording goes on. The range stays in
@@ -375,8 +383,12 @@ pub enum SealingStop {
 
 /// A recording whose sealing stopped: when this was found, nothing of it
 /// at or after `sealed` was sealed, and the verifier reports that tail
-/// `unsealed` for as long as that holds, which is for good unless the
-/// reason is [`SealingStop::ReadFailed`] (karyos#1380).
+/// `unsealed` for as long as that holds (karyos#1380). How long that is
+/// goes by the reason: for good after a recorded loss, until a later
+/// read succeeds for [`SealingStop::ReadFailed`], and for
+/// [`SealingStop::Unreadable`] until the next start when the
+/// recording's store failed, for good when only its closing seal could
+/// not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SealingStopped {
