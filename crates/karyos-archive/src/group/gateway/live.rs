@@ -208,9 +208,12 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
     /// strict capture ends the journal at it, and best effort delivers it
     /// in a gap (above `MAX_INLINE`, its payload recorded unavailable). To
     /// record every inline payload of a source with no recording to
-    /// reference, `max_event` needs at least 147 + `MAX_INLINE` + the end
-    /// record (12 + its block): a message head with a trace extension, the
-    /// largest inline payload and its end.
+    /// reference, `max_event` needs at least `MESSAGE_EVENT.max_length` +
+    /// the end record (12 + its block), 155 + `MAX_INLINE` + 25 = 65 715
+    /// bytes: a message head with a trace extension, the largest inline
+    /// payload and its end; 64 bytes less with no trace extension. The
+    /// capture path's ring must then be at least 1 MiB (an eighth of it
+    /// holds the event).
     ///
     /// # Errors
     ///

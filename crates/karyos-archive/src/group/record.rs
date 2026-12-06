@@ -52,6 +52,17 @@ pub const CONTRACT_VERSION: u16 = 1;
 /// recordings, so its Gateway records every payload inline, up to this
 /// length, and a larger one as [`Payload::Unavailable`] under best effort
 /// capture, where strict capture ends the journal at it (karyos#1368).
+///
+/// Inline up to this length holds when the group's event budget takes the
+/// message: `max_event` of the Gateway and of its capture path at least
+/// [`MESSAGE_EVENT`]'s `max_length` and the event's end record, 65 715
+/// bytes (65 651 for a message with no trace extension), and a capture
+/// ring of at least 1 MiB, of which an eighth holds the event. Both are
+/// the product's settings, not the daemon's; the sizing is
+/// `Gateway::new`'s (`group::gateway::live`). With a smaller budget a
+/// message that does not fit is not recorded: best effort gives it to the
+/// service and records a gap marker in its place, strict capture ends the
+/// journal at it. A smaller ring is refused when the group starts.
 pub const MAX_INLINE: usize = 65_535;
 /// The longest manifest, in bytes.
 pub const MAX_MANIFEST: usize = 4096;
