@@ -44,6 +44,7 @@ pub struct CatalogRepair {
 /// Why [`chain_unchained`] stopped. The records it chained before stay
 /// chained, and the next call chains the rest.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CatalogChainError {
     /// The catalog could not be read.
     #[error(transparent)]

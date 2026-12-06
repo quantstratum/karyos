@@ -1019,6 +1019,15 @@ fn the_catalog_report_says_what_was_chained_and_what_is_contradicted() {
         lines[0]
     );
     assert!(lines[0].contains("an earlier start"), "{}", lines[0]);
+    // Its three causes: a death, a failure, an older version.
+    assert!(
+        lines[0].ends_with(
+            ": it stopped before chaining them, its integrity work failed, or a version that \
+             did not chain them wrote them"
+        ),
+        "{}",
+        lines[0]
+    );
 
     let lines = catalog_report(&CatalogRepair {
         chained: 0,

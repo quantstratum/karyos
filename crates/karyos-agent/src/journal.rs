@@ -965,8 +965,9 @@ impl Journal {
         // The catalog's records are chained before anything is sealed
         // (karyos#1367): the `Started` written above, and the ones an
         // earlier start left unchained. A failure leaves the journal
-        // unsealed, counted, never unavailable; the next start chains
-        // what is left.
+        // unsealed, counted, never unavailable, with nothing sealed: a
+        // rollover that opens the integrity journal again, or the next
+        // start, chains what is left first.
         let mut catalog_repair = CatalogRepair::default();
         if let Some(chain) = integrity.as_mut() {
             match chain_catalog(&mut catalog, chain) {
@@ -1599,7 +1600,7 @@ pub(crate) fn catalog_report(repair: &CatalogRepair) -> Vec<String> {
         lines.push(format!(
             "warning: the operations journal chained {} catalog records that an earlier start \
              left without a chain record in its integrity journal: it stopped before chaining \
-             them, or a version that did not chain them wrote them",
+             them, its integrity work failed, or a version that did not chain them wrote them",
             repair.chained
         ));
     }
