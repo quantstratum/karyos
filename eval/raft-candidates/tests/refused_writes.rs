@@ -317,16 +317,14 @@ fn a_leader_saving_a_later_vote_refuses_a_write_without_queueing_it() {
     assert_eq!(mini.applied(b"late"), (0, 0));
 }
 
-/// A proposal is accepted on its own entry, not on the log having grown
-/// in its call (the review of karyos#1369). With one poll a call, the
-/// first write is queued for OpenRaft's core and the call ends before the
-/// core runs: refused, undecided. The second call's one poll is the
+/// With one poll a call, the leader is handed `first` and then `second`.
+/// The first write is queued for OpenRaft's core and its call ends before
+/// the core runs: refused, undecided. The second call's one poll is the
 /// core's, which appends the first write's entry and nothing of the
 /// second, still to be sent: the log grew, and the second write is in no
-/// entry. Accepted on the log's growth, it was reported in the log while
-/// OpenRaft had yet to take or refuse it.
-#[test]
-fn a_proposal_is_not_accepted_on_another_writes_entry() {
+/// entry, so it is refused too. Returns the cluster with the budget back
+/// and both writes appended, and its leader.
+fn the_second_of_two_writes_at_the_budget(first: &[u8], second: &[u8]) -> (Mini, NodeId) {
     let mut mini = Mini::new();
     mini.run(100);
     let leader = mini.leader(None).unwrap();
@@ -337,9 +335,9 @@ fn a_proposal_is_not_accepted_on_another_writes_entry() {
     let (overruns, on_disk) = (mini.core(leader).overruns(), mini.logs[index].last_index());
 
     mini.cores[index].set_pump_budget(1);
-    assert_eq!(mini.propose(leader, b"first"), NO_LEADER);
+    assert_eq!(mini.propose(leader, first), NO_LEADER);
     assert_eq!(mini.core(leader).undecided(), 1);
-    assert_eq!(mini.propose(leader, b"second"), NO_LEADER);
+    assert_eq!(mini.propose(leader, second), NO_LEADER);
     assert_eq!(mini.core(leader).undecided(), 2);
     assert_eq!(mini.core(leader).overruns(), overruns + 2);
     // What the second call left for the disk: one entry, the first
@@ -350,11 +348,40 @@ fn a_proposal_is_not_accepted_on_another_writes_entry() {
     assert_eq!(mini.logs[index].last_index(), on_disk.map(|last| last + 1));
 
     // Both writes were queued and neither withdrawn: with the budget back
-    // each is appended and applied once, as the refusals allow (a client
-    // sends again, and the service deduplicates).
+    // each is appended, as the refusals allow (a client sends again, and
+    // the service deduplicates).
     mini.cores[index].set_pump_budget(PUMP_BUDGET);
     mini.run(100);
+    assert_eq!(mini.logs[index].last_index(), on_disk.map(|last| last + 2));
+    assert_eq!(mini.core(leader).undecided(), 2);
+    (mini, leader)
+}
+
+/// A proposal is accepted on its own entry, not on the log having grown
+/// in its call (the review of karyos#1369 at `4dfb7a8a`). Accepted on the
+/// log's growth, the second write was reported in the log while OpenRaft
+/// had yet to take or refuse it.
+#[test]
+fn a_proposal_is_not_accepted_on_another_writes_entry() {
+    let (mini, _) = the_second_of_two_writes_at_the_budget(b"first", b"second");
     assert_eq!(mini.applied(b"first"), (3, 3));
     assert_eq!(mini.applied(b"second"), (3, 3));
-    assert_eq!(mini.core(leader).undecided(), 2);
+}
+
+/// Nor on the entry of a write with the same bytes: each is applied once
+/// on every node, two entries.
+#[test]
+fn a_proposal_is_not_accepted_on_the_entry_of_a_write_with_its_bytes() {
+    let (mini, _) = the_second_of_two_writes_at_the_budget(b"same", b"same");
+    assert_eq!(mini.applied(b"same"), (3, 6));
+}
+
+/// Nor, empty, on another empty write's entry (the review of karyos#1369
+/// at `b2f2bc53`): two empty commands own no buffer and read at one
+/// address, so each is given a buffer of its own before it is handed to
+/// OpenRaft. Told by the address alone, the second was answered `Ok(())`
+/// with the first one's entry in the log.
+#[test]
+fn an_empty_proposal_is_not_accepted_on_another_empty_writes_entry() {
+    let _ = the_second_of_two_writes_at_the_budget(b"", b"");
 }

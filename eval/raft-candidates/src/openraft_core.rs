@@ -799,12 +799,26 @@ impl RaftNetworkV2<C> for Client {
 
 type Handle = Raft<C, StateMachine>;
 
+/// The buffer of `command`, its address and length: what tells a write's
+/// entry from every other's ([`carries`]). A command that owns no buffer
+/// (an empty one, as `Vec::new()` makes it) is given one first: without
+/// it every such command would read at the same address, and one's entry
+/// would stand for another's. The address is compared and never read
+/// through.
+fn own_buffer(command: &mut Vec<u8>) -> (*const u8, usize) {
+    if command.capacity() == 0 {
+        command.reserve_exact(1);
+    }
+    (command.as_ptr(), command.len())
+}
+
 /// Whether `entry` is the entry of the write whose command's buffer was
-/// at `buffer` (its address and length) when it was handed to OpenRaft.
-/// OpenRaft moves a write's command into its entry and the entry into the
-/// log store, so the entry of a write holds that very buffer and no other
-/// write's entry does, whatever its bytes. An empty command has no
-/// buffer: any empty command's entry stands for it, the same bytes.
+/// at `buffer` ([`own_buffer`]) when it was handed to OpenRaft. OpenRaft
+/// moves a write's command into its entry and the entry into the log
+/// store, so the entry of a write holds that very buffer and no other
+/// write's entry does, whatever its bytes, empty ones included. While
+/// the write's responder is unanswered its command is alive, queued or in
+/// its entry, so no other command's buffer is at its address.
 fn carries(entry: &OEntry, buffer: (*const u8, usize)) -> bool {
     matches!(
         &entry.payload,
@@ -974,8 +988,9 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
 
     /// Proposals refused because their call ended with neither OpenRaft's
     /// refusal nor the write's own entry in the log: OpenRaft's core did
-    /// not get to the write within the call's work budget. None is
-    /// expected; the count says when the budget decided a proposal.
+    /// not get to the write within the call's work budget, or stopped and
+    /// dropped it unanswered. None is expected; the count says when the
+    /// budget decided a proposal.
     #[must_use]
     pub fn undecided(&self) -> u64 {
         self.undecided
@@ -1105,7 +1120,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     /// `Leader` with the vote that deposes it on its way to the disk. A
     /// write queued then would be answered after the call, so it is
     /// refused before it is queued.
-    fn propose_command(&mut self, command: Vec<u8>) -> Result<(), Refused> {
+    fn propose_command(&mut self, mut command: Vec<u8>) -> Result<(), Refused> {
         let leader = self
             .metrics(|metrics| metrics.current_leader)
             .flatten()
@@ -1141,9 +1156,8 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         }
         let (responder, mut outcome) =
             ProgressResponder::<C, ClientWriteResult<C>>::complete_only();
-        // Read before the command moves into OpenRaft, compared and never
-        // read through.
-        let buffer = (command.as_ptr(), command.len());
+        // Taken before the command moves into OpenRaft.
+        let buffer = own_buffer(&mut command);
         self.executor.enter(|| {
             drop(self.executor.spawn(async move {
                 // A fatal error stops OpenRaft and drops the responder:
@@ -1158,9 +1172,15 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             Ok(Some(Err(refusal))) => return Err(refused_by(&refusal).into()),
             // Applied within the call.
             Ok(Some(Ok(_))) => return Ok(()),
-            // Not answered yet, or the responder dropped unanswered: the
-            // log view says whether this write's entry was appended.
-            Ok(None) | Err(_) => {}
+            // Not answered yet: the log view says whether this write's
+            // entry was appended.
+            Ok(None) => {}
+            // The responder was dropped unanswered, so OpenRaft stopped:
+            // nothing is taken as appended.
+            Err(_) => {
+                self.undecided = self.undecided.saturating_add(1);
+                return Err(NotLeader { leader: None }.into());
+            }
         }
         let appended = {
             let io = lock(&self.io);
@@ -1795,15 +1815,19 @@ mod tests {
 
     /// A write's entry is the one that holds its command's buffer
     /// (karyos#1363): another write's entry is not, even with the same
-    /// bytes, and neither is a blank entry.
+    /// bytes, and neither is a blank entry. An empty command is given a
+    /// buffer, so two empty commands are told apart as any two are.
     #[test]
     fn an_entry_is_a_writes_own_only_when_it_holds_its_buffer() {
         let entry = |payload| OEntry {
             log_id: log_id(1, 1),
             payload,
         };
-        let command = b"command".to_vec();
-        let buffer = (command.as_ptr(), command.len());
+        let mut command = b"command".to_vec();
+        let before = command.as_ptr();
+        let buffer = own_buffer(&mut command);
+        // A command that owns a buffer keeps it.
+        assert_eq!(buffer, (before, 7));
         let twin = entry(EntryPayload::Normal(Command(b"command".to_vec())));
         let own = entry(EntryPayload::Normal(Command(command)));
         assert!(carries(&own, buffer));
@@ -1811,15 +1835,25 @@ mod tests {
         assert!(!carries(&entry(EntryPayload::Blank), buffer));
         // A shorter view of the same buffer is another command.
         assert!(!carries(&own, (buffer.0, buffer.1 - 1)));
-        // No buffer to tell empty commands apart: the same bytes.
-        let empty = Vec::<u8>::new();
-        let nothing = (empty.as_ptr(), empty.len());
-        assert!(carries(
-            &entry(EntryPayload::Normal(Command(Vec::new()))),
-            nothing
-        ));
-        assert!(!carries(&entry(EntryPayload::Blank), nothing));
-        assert!(!carries(&own, nothing));
+
+        let (mut first, mut second) = (Vec::<u8>::new(), Vec::<u8>::new());
+        // Without a buffer of their own the two read at one address.
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        let (first_buffer, second_buffer) = (own_buffer(&mut first), own_buffer(&mut second));
+        assert_ne!(first_buffer.0, second_buffer.0);
+        assert!(first.is_empty() && second.is_empty());
+        let (first, second) = (
+            entry(EntryPayload::Normal(Command(first))),
+            entry(EntryPayload::Normal(Command(second))),
+        );
+        assert!(carries(&first, first_buffer));
+        assert!(carries(&second, second_buffer));
+        assert!(!carries(&first, second_buffer));
+        assert!(!carries(&second, first_buffer));
+        // Nor is an empty command that was given none, or a blank entry.
+        let bare = entry(EntryPayload::Normal(Command(Vec::new())));
+        assert!(!carries(&bare, first_buffer));
+        assert!(!carries(&entry(EntryPayload::Blank), first_buffer));
     }
 
     #[test]
