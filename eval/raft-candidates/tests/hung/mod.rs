@@ -13,6 +13,8 @@
 //! file of `/proc` read once; elsewhere `ps` and `sysctl` are given two
 //! seconds each, then killed.
 
+use std::process::Child;
+
 #[cfg(not(target_os = "linux"))]
 use std::io::Read as _;
 #[cfg(not(target_os = "linux"))]
@@ -41,6 +43,18 @@ pub struct Proc {
     pub wchan: String,
     /// Its command line, arguments joined by spaces.
     pub command: String,
+    /// Its threads: what Linux's limits on the user count. 1 where the
+    /// host's limits count processes.
+    pub threads: u64,
+}
+
+/// The pids of the children of `waited`, the ones a run waited on past
+/// its deadline, that still run: what [`record`] names.
+pub fn still_running(waited: &mut [Child]) -> Vec<u32> {
+    waited
+        .iter_mut()
+        .filter_map(|child| matches!(child.try_wait(), Ok(None)).then(|| child.id()))
+        .collect()
 }
 
 /// The record of `late`, the pids of one run's children still running
@@ -48,7 +62,7 @@ pub struct Proc {
 /// one line, for the failure's message.
 pub fn record(mine: &[u32], late: &[u32]) -> String {
     let procs = processes();
-    let mut said = vec![format!("host: load {}", load()), limits(procs.len())];
+    let mut said = vec![format!("host: load {}", load()), limits(&procs)];
     let named: Vec<String> = late
         .iter()
         .take(NAMED)
@@ -186,7 +200,7 @@ fn load() -> String {
 }
 
 /// The user's process count against the host's limits on it.
-fn limits(count: usize) -> String {
+fn limits(procs: &[Proc]) -> String {
     #[cfg(target_os = "linux")]
     {
         let read = |path: &str| {
@@ -202,10 +216,15 @@ fn limits(count: usize) -> String {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "-".to_owned());
+        // RLIMIT_NPROC and kernel.threads-max count tasks, threads
+        // included: the threads are set against them, the processes
+        // beside.
+        let threads: u64 = procs.iter().map(|proc| proc.threads).sum();
         format!(
-            "processes of the user {count} (max processes {per_user}, kernel.pid_max {}, kernel.threads-max {})",
-            read("/proc/sys/kernel/pid_max"),
-            read("/proc/sys/kernel/threads-max")
+            "processes of the user {}, threads {threads} (max processes {per_user}, kernel.threads-max {}, kernel.pid_max {}, each counting threads)",
+            procs.len(),
+            read("/proc/sys/kernel/threads-max"),
+            read("/proc/sys/kernel/pid_max")
         )
     }
     #[cfg(not(target_os = "linux"))]
@@ -214,7 +233,8 @@ fn limits(count: usize) -> String {
             bounded("sysctl", &["-n", name]).map_or_else(|why| why, |text| text.trim().to_owned())
         };
         format!(
-            "processes of the user {count} (kern.maxprocperuid {}, kern.maxproc {})",
+            "processes of the user {} (kern.maxprocperuid {}, kern.maxproc {})",
+            procs.len(),
             read("kern.maxprocperuid"),
             read("kern.maxproc")
         )
@@ -264,8 +284,13 @@ pub fn processes() -> Vec<Proc> {
                 .and_then(|field| field.parse::<f64>().ok())
                 .unwrap_or(0.0)
         };
-        // state is field 3 of stat, utime 14, stime 15, starttime 22.
+        // state is field 3 of stat, utime 14, stime 15, num_threads 20,
+        // starttime 22.
         let state = fields.first().copied().unwrap_or("?").to_owned();
+        let threads = fields
+            .get(17)
+            .and_then(|field| field.parse::<u64>().ok())
+            .unwrap_or(1);
         let cpu = (number(11) + number(12)) / ticks;
         let elapsed = uptime - number(19) / ticks;
         let wchan = std::fs::read_to_string(dir.join("wchan"))
@@ -289,6 +314,7 @@ pub fn processes() -> Vec<Proc> {
             cpu: format!("{cpu:.2}s"),
             wchan,
             command,
+            threads,
         });
     }
     procs
@@ -319,6 +345,7 @@ pub fn processes() -> Vec<Proc> {
                 cpu,
                 wchan,
                 command,
+                threads: 1,
             })
         })
         .collect()

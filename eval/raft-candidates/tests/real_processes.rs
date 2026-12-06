@@ -715,21 +715,12 @@ mod w1 {
         said.join(" | ")
     }
 
-    /// What the host says of the children in `waited` of a run's
-    /// `children` that still run past their deadline ([`crate::hung`]),
-    /// read before they are killed.
-    fn hung_record(
-        children: &mut [Child],
-        waited: impl std::slice::SliceIndex<[Child], Output = [Child]>,
-    ) -> String {
-        let mine: Vec<u32> = children.iter().map(Child::id).collect();
-        let late: Vec<u32> = children
-            .get_mut(waited)
-            .unwrap_or_default()
-            .iter_mut()
-            .filter_map(|child| matches!(child.try_wait(), Ok(None)).then(|| child.id()))
-            .collect();
-        crate::hung::record(&mine, &late)
+    /// Waits for every child of `waited` until `deadline`: `None` once all
+    /// exited, or else the pids of those still running
+    /// ([`crate::hung::still_running`]), read from the same children it
+    /// waited on.
+    fn wait_or_late(waited: &mut [Child], deadline: Instant) -> Option<Vec<u32>> {
+        (!wait_all(waited, deadline)).then(|| crate::hung::still_running(waited))
     }
 
     /// Waits for every child of `children`; `false` past `deadline`.
@@ -810,15 +801,16 @@ mod w1 {
             run.children.push(child);
         }
         let budget = Duration::from_millis(case.steps * TICK_MS) + SLACK;
-        let clients_done = {
+        let late_clients = {
             let (_, clients) = run.children.split_at_mut(case.servers);
-            wait_all(clients, Instant::now() + budget)
+            wait_or_late(clients, Instant::now() + budget)
         };
         // A client outlives its own wall-clock bound only if the host does
         // not run it: what the host says of it is read before it is
         // killed (karyos#1383).
-        if !clients_done {
-            let record = hung_record(&mut run.children, case.servers..);
+        if let Some(late) = late_clients {
+            let mine: Vec<u32> = run.children.iter().map(Child::id).collect();
+            let record = crate::hung::record(&mine, &late);
             panic!(
                 "the clients did not finish: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
@@ -835,12 +827,13 @@ mod w1 {
         for address in &addresses {
             stop.send_to(&[STOP], address).unwrap();
         }
-        let servers_done = wait_all(
+        let late_servers = wait_or_late(
             &mut run.children[..case.servers],
             Instant::now() + Duration::from_millis(case.quiet * TICK_MS) + SLACK,
         );
-        if !servers_done {
-            let record = hung_record(&mut run.children, 0..case.servers);
+        if let Some(late) = late_servers {
+            let mine: Vec<u32> = run.children.iter().map(Child::id).collect();
+            let record = crate::hung::record(&mine, &late);
             panic!(
                 "the servers did not stop: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
@@ -2451,28 +2444,43 @@ fn a_stalled_run_is_run_again_and_a_defect_still_fails(
     }
 }
 
-/// karyos#1383: the record of a run whose children outlived their
-/// deadline names each one still running, with its state and times, read
-/// from the host, beside the host's load and the user's process count
-/// against its limits; a child that ended is not named.
+/// karyos#1383: of the children a run waited on, the record names the
+/// ones still running and no other (PR #1411 review), each with its state
+/// and times read from the host, beside the host's load and the user's
+/// process count against its limits (on Linux, the threads those limits
+/// count).
 #[test]
 fn a_hung_runs_record_names_what_still_runs_and_the_hosts_counts() {
-    let mut late = Command::new("sleep").arg("30").spawn().unwrap();
-    let mut ended = Command::new("true").spawn().unwrap();
-    let _ = ended.wait();
-    let record = hung::record(&[late.id(), ended.id()], &[late.id()]);
-    let _ = late.kill();
-    let _ = late.wait();
+    let mut waited = [
+        Command::new("true").spawn().unwrap(),
+        Command::new("sleep").arg("30").spawn().unwrap(),
+    ];
+    let start = std::time::Instant::now();
+    while waited[0].try_wait().unwrap().is_none()
+        && start.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let late = hung::still_running(&mut waited);
+    let mine: Vec<u32> = waited.iter().map(std::process::Child::id).collect();
+    let record = hung::record(&mine, &late);
+    let _ = waited[1].kill();
+    let _ = waited[1].wait();
+    assert_eq!(late, [waited[1].id()]);
     assert!(
-        record.contains(&format!("1 unfinished: {} ", late.id())),
+        record.contains(&format!("1 unfinished: {} ", waited[1].id())),
         "{record}"
     );
     assert!(!record.contains("not listed"), "{record}");
-    for part in [
+    let mut parts = vec![
         "host: load ",
         "processes of the user ",
         "raft-eval-client processes of the user: ",
-    ] {
+    ];
+    if cfg!(target_os = "linux") {
+        parts.push(", threads ");
+    }
+    for part in parts {
         assert!(record.contains(part), "{part}: {record}");
     }
 }
@@ -2488,6 +2496,7 @@ fn a_hung_runs_record_counts_the_clients_of_other_runs() {
         cpu: "0:00.10".to_owned(),
         wchan: "-".to_owned(),
         command: command.to_owned(),
+        threads: 1,
     };
     let client = "/t/raft-eval-client";
     let procs = [
