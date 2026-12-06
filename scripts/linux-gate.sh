@@ -1,0 +1,378 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Linux gate (karyos#1401): the workspace's tests in Docker, then every
+# run that needs a kernel profile or a capability the default container
+# does not give, on one target volume, with one verdict. It is the gate
+# form of scripts/linux-test.sh, which runs each step.
+#
+# Why it exists. A test that needs io_uring, CAP_BPF, the etf qdisc or
+# CAP_LINUX_IMMUTABLE cannot run in the default container, so it returns
+# early there and libtest prints "ok": in the workspace run alone, "passed"
+# included tests that never ran. The steps below give each family what it
+# needs, and require it:
+#
+#   workspace     the whole workspace, in the default container
+#   uring-narrow  the io_uring tests under ci/seccomp/io-uring.json
+#   uring-denied  the default profile denies io_uring_setup with EPERM
+#   xdp-narrow    the AF_XDP tests with the five capabilities they need
+#   xdp-denied    without them, loading the program is denied
+#   etf           the etf qdisc tests with CAP_NET_ADMIN (CAP_NET_RAW is in
+#                 Docker's default set); needs the host kernel's sch_etf
+#   immutable     the Archive's immutable copy tests with
+#                 CAP_LINUX_IMMUTABLE
+#
+# The table is the function step_table below: each step's environment for
+# scripts/linux-test.sh, its cargo test arguments and its floor, the least
+# number of tests that must pass in it. `--list` prints it.
+#
+# What makes a step fail:
+# - its run fails (a test fails, the build fails, Docker refuses the
+#   profile or a capability);
+# - a step other than `workspace` prints a KARYOS-SKIP line: its tests were
+#   given what they need, so one that still skips names something this
+#   host lacks, and the line says what;
+# - a step other than `workspace` passes fewer tests than its floor: a
+#   filter that matches nothing, or tests renamed out of it, never reads
+#   as a pass.
+# In the `workspace` step a skip is expected (that is the default
+# container), so the gate counts the KARYOS-SKIP lines there and prints
+# them by family: a reader of the log sees how many of the tests that
+# "passed" did not run, and that the later steps ran them. No line at all
+# fails that step: the default container cannot run those tests, so
+# silence means that the lines are no longer written, which is the state
+# this gate was made to end.
+#
+# A test says that it did not run with one line on standard error,
+# written directly so that libtest does not keep it to itself:
+#   KARYOS-SKIP <family>: <test>: <reason>
+#
+# The gate asks a host for nothing wider than the table: no --privileged,
+# no sysctl, nothing installed. A host that cannot give a step what it
+# needs fails that step.
+#
+# Usage: scripts/linux-gate.sh [--clean] [--only <step>]...
+#        scripts/linux-gate.sh --list
+#        scripts/linux-gate.sh --judge <step> <log> <exit status>
+#
+# --clean removes this tree's target volume when the gate ends, whatever
+#   its result, as scripts/linux-test.sh --clean does: use it from a
+#   one-off clone.
+# --only <step> runs that step alone; repeatable, in the table's order.
+# --judge prints the verdict the gate gives a step whose run wrote <log>
+#   and ended with <exit status>; scripts/linux-gate-selftest.sh checks
+#   the rules above with it. It runs nothing.
+#
+# The gate sets the variables of its table itself and refuses to start
+# with one of them set, so that a step is the same run on every host:
+# KARYOS_LINUX_SECCOMP, KARYOS_LINUX_CAPS, KARYOS_URING_REQUIRED,
+# KARYOS_URING_EXPECT_DENIED, KARYOS_XDP_REQUIRED,
+# KARYOS_XDP_EXPECT_DENIED, KARYOS_ETF_REQUIRED and KARYOS_LINUX_CLEAN.
+# KARYOS_LINUX_IMAGE, KARYOS_LINUX_TARGET, KARYOS_LINUX_PLATFORM and
+# KARYOS_LINUX_KEEP_VOLUMES are scripts/linux-test.sh's.
+#
+# It ends with one line for the tree (head, files changed and untracked
+# before and after), one line a step and the verdict, each starting with
+# "linux-gate:", for a gate's report to quote. Exit status: 0 when every
+# step passed, 1 when one failed, 143 when the gate was stopped.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+# The steps, in the order they run.
+steps="workspace uring-narrow uring-denied xdp-narrow xdp-denied etf immutable"
+
+# Sets step_env, step_args, step_floor and step_needs for step $1.
+step_table() {
+    step_env=()
+    case "$1" in
+        workspace)
+            step_args=(--workspace --all-features --locked --no-fail-fast)
+            step_floor=0
+            step_needs="Docker's default container"
+            ;;
+        uring-narrow)
+            step_env=(KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json)
+            # The denial is the next step's: under this profile it does not happen.
+            step_args=(-p karyos-io --all-features --locked uring -- --skip a_denying_seccomp_profile_is_reported_as_denied)
+            step_floor=56
+            step_needs="a Docker that loads ci/seccomp/io-uring.json and a kernel with io_uring enabled (kernel.io_uring_disabled=0)"
+            ;;
+        uring-denied)
+            step_env=(KARYOS_URING_EXPECT_DENIED=1)
+            step_args=(-p karyos-io --all-features --locked a_denying_seccomp_profile_is_reported_as_denied)
+            step_floor=1
+            step_needs="Docker's default seccomp profile, which denies io_uring_setup with EPERM"
+            ;;
+        xdp-narrow)
+            step_env=(KARYOS_XDP_REQUIRED=1 'KARYOS_LINUX_CAPS=BPF,NET_ADMIN,NET_RAW,PERFMON,IPC_LOCK')
+            # As for io_uring: the denial is the next step's.
+            step_args=(-p karyos-io --all-features --locked xdp -- --skip a_missing_privilege_is_reported_as_denied)
+            step_floor=29
+            step_needs="a Docker that grants CAP_BPF, CAP_NET_ADMIN, CAP_NET_RAW, CAP_PERFMON and CAP_IPC_LOCK, and a kernel with AF_XDP and veth"
+            ;;
+        xdp-denied)
+            step_env=(KARYOS_XDP_EXPECT_DENIED=1)
+            step_args=(-p karyos-io --all-features --locked a_missing_privilege_is_reported_as_denied)
+            step_floor=1
+            step_needs="Docker's default capabilities, under which loading the XDP program is denied"
+            ;;
+        etf)
+            step_env=(KARYOS_ETF_REQUIRED=1 KARYOS_LINUX_CAPS=NET_ADMIN)
+            step_args=(-p karyos-io --all-features --locked etf)
+            step_floor=17
+            step_needs="a Docker that grants CAP_NET_ADMIN, a kernel with veth and the etf qdisc (sch_etf), and IPv6 on the container's loopback"
+            ;;
+        immutable)
+            step_env=(KARYOS_LINUX_CAPS=LINUX_IMMUTABLE)
+            step_args=(-p karyos-archive --all-features --locked --lib -- --ignored immutable)
+            step_floor=1
+            step_needs="a Docker that grants CAP_LINUX_IMMUTABLE and a tree on a file system with the immutable attribute (ext4, xfs, btrfs)"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# The sum of the numbers before " $2" in the "test result:" lines of log $1.
+tally() {
+    awk -v word="$2" '
+        /test result: / {
+            for (i = 2; i <= NF; i++) {
+                field = $i
+                sub(/;$/, "", field)
+                if (field == word) total += $(i - 1)
+            }
+        }
+        END { print total + 0 }
+    ' "$1"
+}
+
+# The KARYOS-SKIP lines of log $1, each from its marker on: libtest may
+# write a test's name before it on the same line.
+skip_lines() {
+    sed -n 's/.*\(KARYOS-SKIP [^ ]*: .*\)$/\1/p' "$1"
+}
+
+# "family count, ..." for the skip lines of log $1.
+skip_families() {
+    skip_lines "$1" | sort -u | sed 's/^KARYOS-SKIP \([^ ]*\): .*$/\1/' | sort | uniq -c \
+        | awk '{ printf "%s%s %s", sep, $2, $1; sep = ", " } END { print "" }'
+}
+
+# Prints the verdict line of step $1, whose run wrote log $2 and ended
+# with status $3 (and took $4 seconds, if given). Fails when the step
+# fails.
+judge() {
+    local name="$1" log="$2" status="$3" wall="${4:-}"
+    local passed failed ignored skipped verdict reason
+    passed="$(tally "$log" passed)"
+    failed="$(tally "$log" failed)"
+    ignored="$(tally "$log" ignored)"
+    # A test that says it twice did not run once.
+    skipped="$(skip_lines "$log" | sort -u | wc -l | tr -d ' ')"
+    verdict=ok
+    reason=""
+    if [ "$status" != 0 ]; then
+        verdict=FAILED
+        reason="its run ended with status $status"
+    elif [ "$name" != workspace ] && [ "$skipped" != 0 ]; then
+        verdict=FAILED
+        reason="$skipped of its tests did not run"
+    elif [ "$passed" -lt "$step_floor" ]; then
+        verdict=FAILED
+        reason="$passed tests passed, fewer than its floor of $step_floor"
+    elif [ "$name" = workspace ] && [ "$skipped" = 0 ]; then
+        verdict=FAILED
+        reason="no test said that it did not run, and the default container cannot run the io_uring, AF_XDP and etf tests: the KARYOS-SKIP lines are no longer written, or no longer reach the log"
+    fi
+    printf 'linux-gate: step %-13s %-6s exit %s, %s passed' "$name" "$verdict" "$status" "$passed"
+    if [ "$name" != workspace ]; then
+        printf ' (floor %s)' "$step_floor"
+    fi
+    printf ', %s failed, %s ignored, %s skipped' "$failed" "$ignored" "$skipped"
+    if [ "$skipped" != 0 ]; then
+        printf ' (%s)' "$(skip_families "$log")"
+    fi
+    if [ -n "$wall" ]; then
+        printf ', %ss' "$wall"
+    fi
+    printf '\n'
+    if [ "$verdict" = ok ]; then
+        if [ "$name" = workspace ] && [ "$skipped" != 0 ]; then
+            printf 'linux-gate:   %s tests of the workspace run did not run in the default container; the steps after it run them\n' "$skipped"
+        fi
+        return 0
+    fi
+    printf 'linux-gate:   %s: %s\n' "$name" "$reason"
+    if [ "$name" != workspace ]; then
+        printf 'linux-gate:   %s needs %s\n' "$name" "$step_needs"
+        skip_lines "$log" | sort -u | sed 's/^/linux-gate:   /'
+    fi
+    return 1
+}
+
+clean=""
+only=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --clean)
+            clean=1
+            shift
+            ;;
+        --only)
+            if ! step_table "${2:-}"; then
+                echo "linux-gate: no step named '${2:-}'; the steps are: $steps" >&2
+                exit 2
+            fi
+            only="$only $2"
+            shift 2
+            ;;
+        --list)
+            for name in $steps; do
+                step_table "$name"
+                printf '%s\n  environment: %s\n  cargo test %s\n  floor: %s\n  needs: %s\n' \
+                    "$name" "${step_env[*]:-none}" "${step_args[*]}" "$step_floor" "$step_needs"
+            done
+            exit 0
+            ;;
+        --judge)
+            if [ $# -ne 4 ] || ! step_table "$2"; then
+                echo "usage: scripts/linux-gate.sh --judge <step> <log> <exit status>" >&2
+                exit 2
+            fi
+            judge "$2" "$3" "$4"
+            exit $?
+            ;;
+        *)
+            echo "usage: scripts/linux-gate.sh [--clean] [--only <step>]... | --list | --judge <step> <log> <exit status>" >&2
+            exit 2
+            ;;
+    esac
+done
+
+for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED \
+    KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_LINUX_CLEAN; do
+    if [ -n "${!name+set}" ]; then
+        echo "linux-gate: $name is set; the gate sets it for each step itself: unset it" >&2
+        exit 2
+    fi
+done
+
+# The steps to run, in the table's order.
+run=""
+for name in $steps; do
+    case " $only " in
+        "  " | *" $name "*) run="$run $name" ;;
+    esac
+done
+
+# shellcheck source=scripts/linux-target-volume.sh
+# shellcheck source=scripts/linux-target-volume.sh
+. "$root/scripts/linux-target-volume.sh"
+# The name scripts/linux-test.sh gives this tree's target volume.
+tree="$(basename "$root" | tr -c 'A-Za-z0-9_.\n-' '-')"
+sum="$(printf '%s' "$root" | cksum | cut -d ' ' -f 1)"
+target="${KARYOS_LINUX_TARGET:-karyos-linux-target-$tree-$sum}"
+if [ -n "${KARYOS_LINUX_PLATFORM:-}" ]; then
+    target="$target-$(printf '%s' "$KARYOS_LINUX_PLATFORM" | tr -c 'A-Za-z0-9_.-' '-')"
+fi
+# The container of the step that runs, by name, so that a stopped gate
+# stops it.
+container="${KARYOS_LINUX_NAME:-karyos-linux-gate-$sum-$$}"
+
+# "head <sha>, <n> changed, <m> untracked" for the tree.
+tree_state() {
+    local head changed untracked
+    if ! head="$(git -C "$root" rev-parse HEAD 2> /dev/null)"; then
+        echo "head unknown (not a git tree)"
+        return 0
+    fi
+    changed="$(git -C "$root" status --porcelain | grep -vc '^??' || true)"
+    untracked="$(git -C "$root" status --porcelain | grep -c '^??' || true)"
+    echo "head $head, $changed changed, $untracked untracked"
+}
+
+logs="$(mktemp -d)"
+finish() {
+    rm -rf "$logs"
+    if [ "$clean" = 1 ]; then
+        karyos_target_volume_clean "$target" "$root" || gate_status=1
+    fi
+    exit "$gate_status"
+}
+gate_status=1
+stopped=0
+trap finish EXIT
+trap 'stopped=1' TERM INT HUP
+
+before="$(tree_state)"
+echo "linux-gate: $before; steps:$run"
+summary="$logs/summary"
+: > "$summary"
+failures=""
+for name in $run; do
+    step_table "$name"
+    log="$logs/$name.log"
+    echo "linux-gate: == $name: ${step_env[*]:-} scripts/linux-test.sh ${step_args[*]}"
+    started="$(date +%s)"
+    (
+        set +e
+        env KARYOS_LINUX_NAME="$container" ${step_env[@]+"${step_env[@]}"} \
+            "$root/scripts/linux-test.sh" "${step_args[@]}" 2>&1 | tee "$log"
+        exit "${PIPESTATUS[0]}"
+    ) &
+    pid=$!
+    # A signal ends the wait and sets `stopped`: the gate then stops the
+    # step's container, as soon as there is one and until the step ends,
+    # and waits for the step once more.
+    stopper=""
+    while :; do
+        status=0
+        wait "$pid" 2> /dev/null || status=$?
+        if [ "$stopped" = 1 ] && [ -z "$stopper" ]; then
+            (
+                while :; do
+                    docker stop "$container" > /dev/null 2>&1 || true
+                    sleep 2
+                done
+            ) &
+            stopper=$!
+            continue
+        fi
+        break
+    done
+    if [ -n "$stopper" ]; then
+        kill "$stopper" 2> /dev/null || true
+        wait "$stopper" 2> /dev/null || true
+    fi
+    if [ "$stopped" = 1 ]; then
+        echo "linux-gate: stopped in step $name" | tee -a "$summary"
+        break
+    fi
+    # The step's verdict now, and again in the summary.
+    if verdict="$(judge "$name" "$log" "$status" "$(($(date +%s) - started))")"; then
+        :
+    else
+        failures="$failures $name"
+    fi
+    printf '%s\n' "$verdict" | tee -a "$summary"
+done
+
+after="$(tree_state)"
+echo "linux-gate: ================================================================"
+echo "linux-gate: before: $before"
+echo "linux-gate: after:  $after"
+echo "linux-gate: host $(uname -n), $(uname -sr) $(uname -m), image ${KARYOS_LINUX_IMAGE:-rust:1.99}"
+cat "$summary"
+if [ "$stopped" = 1 ]; then
+    echo "linux-gate: STOPPED: no verdict"
+    gate_status=143
+elif [ -n "$failures" ]; then
+    echo "linux-gate: FAILED:$failures"
+    gate_status=1
+else
+    echo "linux-gate: PASSED:$run"
+    gate_status=0
+fi
