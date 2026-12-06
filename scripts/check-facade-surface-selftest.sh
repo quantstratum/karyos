@@ -19,7 +19,10 @@
 # name; without its export, on the signature that names it; a type listed
 # as name only that the facade does not export at its top level is a stale
 # entry; and the exception is that one name: another top-level export
-# whose methods name a type the facade does not export still fails.
+# whose methods name a type the facade does not export still fails. Its
+# API is not parsed at all: in a copy of the sources, an impl row the check
+# has no rule for passes in an impl of `RemoteClient`, is refused there
+# once its API is read, and is refused in an impl of another export.
 #
 # With a line added to the facade, the check fails on an export whose API
 # names a type the facade does not export, written flat and after a block
@@ -497,6 +500,41 @@ reported "a stale name-only entry" "\`CycleError\` is listed as exported by its 
 # The exception is that one name: another export of the same kind, the
 # connection of an in-process client, is read whole and fails.
 refused 'pub use karyos_client::ClientConductor;' "is not nameable through karyos: \`ClientConductor\` names it"
+# Its API is not parsed: a row the check has no rule for, in an impl of
+# it, passes, in a copy of the sources; read, it is refused; and the same
+# row in an impl of another export is refused.
+tree="$work/tree"
+for crate in karyos karyos-client karyos-sys karyos-protocol; do
+    mkdir -p "$tree/crates/$crate"
+    cp -R "$root/crates/$crate/src" "$tree/crates/$crate/src"
+done
+check_tree() {
+    python3 -I "$here/check-facade-surface.py" --root "$tree" "$@" >"$work/out" 2>"$work/err"
+}
+unparsed() {
+    local file="$tree/crates/karyos-client/src/$1" at
+    at=$(($(wc -l <"$file") + 3))
+    printf '%s\n' '' "impl $2 {" '    a_macro_the_check_does_not_read!();' '}' >>"$file"
+    echo "karyos-client/src/$1:$at: this check does not read"
+}
+at="$(unparsed ipc.rs RemoteClient)"
+if ! check_tree; then
+    echo "check-facade-surface-selftest: RemoteClient's API was parsed:" >&2
+    cat "$work/err" >&2
+    exit 1
+fi
+controls=$((controls + 1))
+if check_tree --read RemoteClient; then
+    echo "check-facade-surface-selftest: passed an unread row with RemoteClient's API read" >&2
+    exit 1
+fi
+reported "an unread row of RemoteClient, its API read" "$at"
+at="$(unparsed error.rs ClientError)"
+if check_tree; then
+    echo "check-facade-surface-selftest: passed an unread row of ClientError" >&2
+    exit 1
+fi
+reported "an unread row of ClientError" "$at"
 
 # A stale entry: `OfferOutcome` is exported only in `karyos::embedded` and no
 # top-level signature names it.
