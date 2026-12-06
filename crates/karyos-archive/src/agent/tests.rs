@@ -5025,6 +5025,112 @@ fn a_stopped_recording_with_one_file_of_a_segment_gone_is_reported() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// karyos#1376 review: a recording that stopped whole and loses a segment
+/// afterwards is reported at every start, whichever segment went. Its
+/// stop is above its seals and its first segment is listed, so only the
+/// walk over each segment of its sealed range finds what is gone.
+#[test]
+fn a_recording_stopped_whole_reports_a_segment_that_goes_afterwards() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+
+    /// A case: its name, the segments removed, and the ranges reported
+    /// with the counter of each one's first seal record.
+    type Case = (&'static str, &'static [u64], &'static [(u64, u64, u64)]);
+    let cases: [Case; 3] = [
+        ("middle", &[8192], &[(8192, 16384, 2)]),
+        ("last", &[16384], &[(16384, 24576, 4)]),
+        ("both", &[8192, 16384], &[(8192, 24576, 2)]),
+    ];
+    for (name, removed, reported) in cases {
+        let (dir, id) = crashed_sealed(&format!("missing-later-{name}"), 6, false);
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        catalog
+            .stop(id, 24576, 0, StopReason::Recovered, false)
+            .unwrap();
+        drop(catalog);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{name}");
+        agent.shutdown().unwrap();
+
+        for base in removed {
+            remove_segment(&dir, id, *base);
+        }
+        let expected: Vec<MissingSealed> = reported
+            .iter()
+            .map(|&(start, end, counter)| MissingSealed {
+                recording: id,
+                start,
+                end,
+                counter,
+            })
+            .collect();
+        for run in 0..2 {
+            let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+            assert_eq!(
+                agent.sealed_ranges_missing_at_start(),
+                expected,
+                "{name} {run}"
+            );
+            assert_eq!(agent.event(Duration::from_millis(50)), None, "{name} {run}");
+            assert_eq!(agent.shortened_indexes(), 0, "{name} {run}");
+            agent.shutdown().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// karyos#1376 review: the settle's check of a recording stopped empty
+/// counts segment seals only, as the start's report does. A Cluster log
+/// seal under the recording's number, whose subject may be a seal epoch,
+/// is not a loss of a recording that never wrote a byte: the start says
+/// nothing, as it does for the recording alone. The seal is written by
+/// hand.
+#[test]
+fn a_cluster_log_seal_under_an_empty_recordings_number_is_not_its_loss() {
+    use crate::catalog::{Catalog, NewRecording};
+    use crate::integrity::journal::IntegrityJournal;
+
+    let dir = temp_dir("empty-cluster-seal");
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 10,
+            session_id: 3,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry: Geometry::new(4096, 8192).unwrap(),
+            policy: SyncPolicy::PerSegment,
+            format: format(),
+            required: false,
+        })
+        .unwrap();
+    drop(catalog);
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let sealed = journal
+        .seal_cluster_log(id, 0, &[1; 8], 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sealed.subject, sealed.start, sealed.end), (id, 0, 8));
+    drop(journal);
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let stop = agent.recordings().unwrap()[0].stop.unwrap();
+        assert_eq!(
+            (stop.position, stop.reason),
+            (0, StopReason::Empty),
+            "{run}"
+        );
+        assert_eq!(agent.event(Duration::from_millis(50)), None, "{run}");
+        assert_eq!(agent.shortened_indexes(), 0, "{run}");
+        assert_eq!(agent.shortened_index_reports(), [], "{run}");
+        assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{run}");
+        agent.shutdown().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// karyos#671 review P2: the damage check runs before a recording's stop
 /// is written, so a check that fails ends the settle with the recording
 /// still open, and a later start checks it again.

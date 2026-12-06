@@ -70,7 +70,9 @@ use crate::group::journal::{GroupJournal, JournalConfig, JournalError};
 use crate::group::prefix::{CheckpointHeld, Coverage};
 use crate::group::record::{CONTRACT_VERSION, Capture, Clock, JournalHeader};
 use crate::integrity::catalog_chain::{CatalogChainError, chain_unchained};
-use crate::integrity::damage::{Held, MissingSealed, sealed_missing, shortened_below_seal};
+use crate::integrity::damage::{
+    Held, MissingSealed, emptied_below_seal, sealed_missing, shortened_below_seal,
+};
 use crate::integrity::journal::{IntegrityError, IntegrityJournal};
 use crate::integrity::ledger::{Ledger, read_entries};
 use crate::integrity::sealer::{self, SealSource, Sealer};
@@ -2382,7 +2384,7 @@ fn run<D>(
     // read once, only if one is found.
     let mut found = Vec::new();
     let mut records: Option<Vec<crate::integrity::SealRecord>> = None;
-    let settled = catalog.settle_checked(now(), |id, position, _| {
+    let settled = catalog.settle_checked(now(), |id, position, reason| {
         let Some(integrity) = integrity.as_mut() else {
             return Ok::<_, AgentError>(());
         };
@@ -2396,10 +2398,17 @@ fn run<D>(
         if records.is_none() {
             records = Some(integrity.journal.records()?);
         }
-        if let Some(damage) = records
-            .as_deref()
-            .and_then(|records| shortened_below_seal(records, id, position))
-        {
+        // A recording stopped empty has no segment: only segment seals
+        // say it lost one, as in the start's report below. A Cluster log
+        // seal under its number may be a seal epoch's (karyos#1376 review).
+        let damage = records.as_deref().and_then(|records| {
+            if reason == StopReason::Empty {
+                emptied_below_seal(records, id, position)
+            } else {
+                shortened_below_seal(records, id, position)
+            }
+        });
+        if let Some(damage) = damage {
             found.push(damage);
         }
         Ok(())

@@ -56,9 +56,35 @@ pub fn shortened_below_seal(
     recording: u64,
     written: u64,
 ) -> Option<ShortenedIndex> {
+    below_seal(records, recording, written, SealKind::is_range)
+}
+
+/// As [`shortened_below_seal`], for a recording stopped empty at `start`
+/// because the directory holds no segment of it (karyos#1376): only its
+/// segment seals count, as in [`sealed_missing`]. A recording with no
+/// segment may never have written a byte, and a [`SealKind::ClusterLog`]
+/// seal under its number may be another subject's (a seal epoch), so it
+/// is no evidence that this recording lost anything.
+#[must_use]
+pub fn emptied_below_seal(
+    records: &[SealRecord],
+    recording: u64,
+    start: u64,
+) -> Option<ShortenedIndex> {
+    below_seal(records, recording, start, |kind| {
+        matches!(kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+    })
+}
+
+fn below_seal(
+    records: &[SealRecord],
+    recording: u64,
+    written: u64,
+    counts: impl Fn(SealKind) -> bool,
+) -> Option<ShortenedIndex> {
     let mut ranges = records
         .iter()
-        .filter(|record| record.kind.is_range() && record.subject == recording);
+        .filter(|record| counts(record.kind) && record.subject == recording);
     let sealed_end = ranges.clone().map(|record| record.end).max()?;
     if sealed_end <= written {
         return None;
@@ -306,7 +332,21 @@ mod tests {
         let (mut journal, _) = chain(4);
         let sealed = journal.seal_cluster_log(9, 0, &[1; 8], 8).unwrap().unwrap();
         assert_eq!((sealed.subject, sealed.end), (9, 8));
-        assert_eq!(sealed_missing(&journal.records().unwrap(), &nine), []);
+        let records = journal.records().unwrap();
+        assert_eq!(sealed_missing(&records, &nine), []);
+        // The settle's check of a recording stopped empty agrees: a
+        // Cluster log seal under its number is not its loss, a segment
+        // seal is.
+        assert_eq!(emptied_below_seal(&records, 9, 0), None);
+        assert_eq!(
+            shortened_below_seal(&records, 9, 0).map(|damage| damage.sealed_end),
+            Some(8)
+        );
+        assert_eq!(
+            emptied_below_seal(&records, 3, 0).map(|damage| damage.lost()),
+            shortened_below_seal(&records, 3, 0).map(|damage| damage.lost())
+        );
+        assert!(emptied_below_seal(&records, 3, 0).is_some());
     }
 
     #[test]
