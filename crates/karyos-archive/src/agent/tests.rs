@@ -1074,6 +1074,92 @@ fn a_recording_whose_store_cannot_be_created_stops_empty() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// karyos#1373: an Archive whose process died between a recording's
+/// `Started` and its first segment starts again. Whatever the death left
+/// of the segment's files (the data file is created first, then the
+/// index, then the index's header is written, and each file's directory
+/// entry may or may not have survived), the start stops the recording
+/// empty at its start, removes its files, and the next recording
+/// records. The Archive never resumes a recording, so, unlike the
+/// operations journal of `karyos-agent` before that issue's fix, such a
+/// death never kept an Archive from starting.
+#[test]
+fn a_recording_whose_start_died_before_its_first_segment_is_stopped_empty() {
+    use crate::catalog::{Catalog, NewRecording};
+
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    // The header a store of recording 1 writes.
+    let scratch = temp_dir("unfinished-header");
+    let store =
+        SegmentStore::create(StdDisk, &scratch, 1, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    drop(store);
+    let header = std::fs::read(scratch.join(format!("{:016x}-{:016x}.idx", 1, 0))).unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    assert!(header.len() > 8);
+    let torn = &header[..header.len() / 2];
+    let states: [(&str, bool, Option<&[u8]>); 7] = [
+        ("nothing", false, None),
+        ("data", true, None),
+        ("index-empty", false, Some(&[])),
+        ("index-torn", false, Some(torn)),
+        ("index-whole", false, Some(&header)),
+        ("both-empty", true, Some(&[])),
+        ("both-torn", true, Some(torn)),
+    ];
+    for (name, data, index) in states {
+        let dir = temp_dir(&format!("unfinished-{name}"));
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let id = catalog
+            .start(NewRecording {
+                stream_id: 10,
+                session_id: 3,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry,
+                policy: SyncPolicy::PerSegment,
+                format: format(),
+                required: false,
+            })
+            .unwrap();
+        assert_eq!(id, 1);
+        drop(catalog);
+        if data {
+            std::fs::write(dir.join(format!("{id:016x}-{:016x}.seg", 0)), []).unwrap();
+        }
+        if let Some(bytes) = index {
+            std::fs::write(dir.join(format!("{id:016x}-{:016x}.idx", 0)), bytes).unwrap();
+        }
+
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let recordings = agent.recordings().unwrap();
+        assert_eq!(recordings.len(), 1, "{name}");
+        let stop = recordings[0].stop.unwrap();
+        assert_eq!(
+            (stop.position, stop.reason),
+            (0, StopReason::Empty),
+            "{name}"
+        );
+        let prefix = format!("{id:016x}-");
+        let left = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&prefix)
+            })
+            .count();
+        assert_eq!(left, 0, "{name}");
+        assert_eq!(agent.start(start(Chunks::default())).unwrap(), 2, "{name}");
+        agent.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// #387 re-check P3-1: a prepared replay whose sink never comes, its
 /// attach or stop lost, is dropped after the timeout: its slot is free
 /// again, and a late attach finds it gone and finishes its sink.
