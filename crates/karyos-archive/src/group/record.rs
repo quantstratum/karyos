@@ -1055,7 +1055,8 @@ pub enum GapReason {
     /// The ring to the Archive was full.
     RingFull,
     /// A payload above [`MAX_INLINE`] of a source this Archive does not
-    /// record.
+    /// record, or a message whose record does not fit the Gateway's event
+    /// budget, a payload of [`MAX_INLINE`] bytes or less included.
     PayloadUnavailable,
 }
 
