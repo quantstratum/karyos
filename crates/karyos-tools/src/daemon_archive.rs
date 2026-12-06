@@ -938,8 +938,10 @@ impl DaemonArchive {
     /// Archive started and records; each such recording is left with no
     /// stop written, and every start tries it again and writes the line
     /// for as long as one is left. A step that failed part way leaves
-    /// what a crash at that point leaves, which a later start completes. A repair made while the Archive runs takes effect at
-    /// the next start.
+    /// what a crash at that point leaves, which a later start completes.
+    /// A file whose immutable attribute a failed offload reconcile could
+    /// not put back is named. A repair made while the Archive runs takes
+    /// effect at the next start.
     ///
     /// A start that left none logs nothing. As
     /// [`Self::report_chained_at_start`], the first cycle logs it: the

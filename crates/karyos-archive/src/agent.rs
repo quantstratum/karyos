@@ -5409,7 +5409,24 @@ fn reconcile_offloads<D: Disk + Clone>(
             .collect();
         // The files below the floor that have the immutable attribute: a
         // reconcile that fails puts it back on them (karyos#1389 review).
-        let held = immutable_files(&below);
+        // Where a file's attribute cannot be read, nothing is released and
+        // the recording is not reconciled: a release would clear an
+        // attribute the put-back does not know of.
+        let held = match immutable_files(&below) {
+            Ok(held) => held,
+            Err((path, error)) => {
+                pending.push(OffloadPending {
+                    recording: id,
+                    lowest,
+                    start: end,
+                    error: format!(
+                        "the immutable attribute of {} could not be read, so nothing was released: {error}",
+                        path.display()
+                    ),
+                });
+                continue;
+            }
+        };
         let reconcile = || -> Result<(), AgentError> {
             for path in &below {
                 crate::integrity::copies::ImmutabilityBackend::release(&mut backend, path)?;
@@ -5455,18 +5472,43 @@ fn reconcile_offloads<D: Disk + Clone>(
 
 /// Those of `paths` that have the immutable attribute (Linux).
 #[cfg(target_os = "linux")]
-fn immutable_files(paths: &[PathBuf]) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .filter(|path| matches!(karyos_sys::fs::is_immutable(path), Ok(Some(true))))
-        .cloned()
-        .collect()
+fn immutable_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    held_of(paths, |path| {
+        karyos_sys::fs::is_immutable(path).map_err(|error| {
+            let kind = match &error {
+                karyos_sys::SysError::Os { errno, .. } => {
+                    std::io::Error::from_raw_os_error(*errno).kind()
+                }
+                _ => std::io::ErrorKind::Other,
+            };
+            std::io::Error::new(kind, error)
+        })
+    })
 }
 
 /// No immutable attribute off Linux.
 #[cfg(not(target_os = "linux"))]
-fn immutable_files(_paths: &[PathBuf]) -> Vec<PathBuf> {
-    Vec::new()
+fn immutable_files(_paths: &[PathBuf]) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    Ok(Vec::new())
+}
+
+/// Those of `paths` that `read` says have the immutable attribute
+/// (`Some(true)`). A file no longer there has none; any other error is
+/// returned with its file, since its attribute is then unknown.
+fn held_of(
+    paths: &[PathBuf],
+    mut read: impl FnMut(&Path) -> std::io::Result<Option<bool>>,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    let mut held = Vec::new();
+    for path in paths {
+        match read(path) {
+            Ok(Some(true)) => held.push(path.clone()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err((path.clone(), error.to_string())),
+        }
+    }
+    Ok(held)
 }
 
 /// Sets `path`'s immutable attribute: `Ok` only when it is set now.
@@ -5489,14 +5531,18 @@ fn set_immutable(_path: &Path) -> std::io::Result<()> {
 /// (karyos#1389 review). It only sets, and only on files that had the
 /// attribute before the release, so it never takes it from a file nor
 /// gives it to one that did not have it. Returns each file it could not
-/// put it back on, with the error.
+/// put it back on, with the error: a file that cannot be looked up,
+/// other than one no longer there, is one.
 fn put_back(
     held: &[PathBuf],
     mut set: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> Vec<(PathBuf, String)> {
     held.iter()
-        .filter(|path| path.exists())
-        .filter_map(|path| set(path).err().map(|error| (path.clone(), error.to_string())))
+        .filter_map(|path| match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some((path.clone(), error.to_string())),
+            Ok(_) => set(path).err().map(|error| (path.clone(), error.to_string())),
+        })
         .collect()
 }
 

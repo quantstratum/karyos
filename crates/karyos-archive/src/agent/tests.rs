@@ -8133,7 +8133,50 @@ fn a_failed_offload_reconcile_names_each_file_it_could_not_put_back() {
         )
     );
     assert_eq!(with_not_put_back("e".to_owned(), &[]), "e");
+    // A file that cannot be looked up, other than one no longer there, is
+    // named, not taken as gone: here its parent is a file.
+    let unknown = dir.join("a.seg").join("d.seg");
+    let mut set = false;
+    let not_back = put_back(std::slice::from_ref(&unknown), |_| {
+        set = true;
+        Ok(())
+    });
+    assert!(!set);
+    assert_eq!(not_back.len(), 1, "{not_back:?}");
+    assert_eq!(not_back[0].0, unknown);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389 review (the automated reviewer's P2): the snapshot of the
+/// files below the floor that have the immutable attribute. A file no
+/// longer there has none; a file whose attribute cannot be read stops the
+/// snapshot with its error, and the reconcile then releases nothing.
+#[test]
+fn the_immutable_snapshot_stops_on_an_attribute_it_cannot_read() {
+    let paths = [
+        PathBuf::from("a.seg"),
+        PathBuf::from("b.seg"),
+        PathBuf::from("c.seg"),
+        PathBuf::from("d.seg"),
+    ];
+    let read = |path: &Path| match path.to_str() {
+        Some("a.seg") => Ok(Some(true)),
+        Some("b.seg") => Ok(Some(false)),
+        Some("c.seg") => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        _ => Ok(None),
+    };
+    assert_eq!(held_of(&paths, read), Ok(vec![PathBuf::from("a.seg")]));
+    let failing = |path: &Path| {
+        if path == Path::new("b.seg") {
+            Err(std::io::Error::other("flags unreadable"))
+        } else {
+            Ok(Some(true))
+        }
+    };
+    assert_eq!(
+        held_of(&paths, failing),
+        Err((PathBuf::from("b.seg"), "flags unreadable".to_owned()))
+    );
 }
 
 /// karyos#1389 review: an offloaded recording whose offload reconcile
