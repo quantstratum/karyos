@@ -138,7 +138,10 @@ static_log="$(mktemp)"
 # every check passed.
 stage="$dest.partial.$$"
 trap 'rm -f "$static_log"; rm -rf "$stage"' EXIT
-"$cargo" rustc -p karyos-ffi --lib --release --locked --crate-type staticlib \
+# Without colour, whatever the caller's CARGO_TERM_COLOR: the note is read
+# from this output below, and a coloured line does not begin with "note:"
+# (the hosted workflow sets CARGO_TERM_COLOR=always, karyos#1382).
+"$cargo" rustc --color never -p karyos-ffi --lib --release --locked --crate-type staticlib \
     -- --print native-static-libs 2>"$static_log" ||
     { cat "$static_log" >&2; fail "the staticlib build failed"; }
 # Cargo replays the note when the staticlib is fresh.
@@ -250,19 +253,26 @@ fi
 # with its return type (the hand-written header's style, ffi-gap-analysis.md
 # §4.6). Every `karyos_name(` outside comments and typedefs must be one of
 # them, so a declaration in another style fails here.
+#
+# The lists below are sorted and compared in the C locale, each `sort` and
+# `comm` alike: `comm` needs its inputs in the order it compares by, and
+# where `sort` orders by the locale and `comm` by bytes (uutils coreutils
+# under en_US.UTF-8) the static library's list, which holds the archive's
+# member names beside its symbols, was refused as unsorted and the script
+# stopped without a message (karyos#1382).
 declared="$(grep -oE '^(const )?[a-z_0-9]+ \*?karyos_[a-z0-9_]+\(' "$header" |
-    sed -E 's/.*(karyos_[a-z0-9_]+)\($/\1/' | sort -u)"
+    sed -E 's/.*(karyos_[a-z0-9_]+)\($/\1/' | LC_ALL=C sort -u)"
 [ -n "$declared" ] || fail "no function declarations in $header"
 # The `static inline` inits (owner item 48's option A): each wraps a
 # declared `_init_sized`, and its name is also an exported symbol, the one
 # a binary built against an older header calls.
 inline="$(grep -oE '^static inline [a-z_0-9]+ \*?karyos_[a-z0-9_]+\(' "$header" |
-    sed -E 's/.*(karyos_[a-z0-9_]+)\($/\1/' | sort -u)"
-declared="$(printf '%s\n%s\n' "$declared" "$inline" | sed '/^$/d' | sort -u)"
+    sed -E 's/.*(karyos_[a-z0-9_]+)\($/\1/' | LC_ALL=C sort -u)"
+declared="$(printf '%s\n%s\n' "$declared" "$inline" | sed '/^$/d' | LC_ALL=C sort -u)"
 named="$(grep -vE '^[[:space:]]*(\*|/\*|//)|^typedef' "$header" |
-    grep -oE '\bkaryos_[a-z0-9_]+\(' | sed 's/($//' | sort -u)"
+    grep -oE '\bkaryos_[a-z0-9_]+\(' | sed 's/($//' | LC_ALL=C sort -u)"
 [ "$named" = "$declared" ] ||
-    fail "the header names functions outside one-line declarations: $(comm -13 <(echo "$declared") <(echo "$named") | tr '\n' ' ')"
+    fail "the header names functions outside one-line declarations: $(LC_ALL=C comm -13 <(echo "$declared") <(echo "$named") | tr '\n' ' ')"
 
 # The karyos_ symbols a library defines, without the platform's prefix:
 # `nm -gU` on macOS (external, defined; Mach-O prefixes `_`), `nm -D
@@ -274,14 +284,14 @@ defined() {
         nm -gU "$1" 2>/dev/null | awk '{print $NF}' | sed -n 's/^_\(karyos_.*\)$/\1/p'
     else
         nm "$2" --defined-only "$1" 2>/dev/null | awk '{print $NF}' | grep '^karyos_'
-    fi | sort -u
+    fi | LC_ALL=C sort -u
 }
 exported="$(defined "$stage/lib/$real" -D)"
 if [ "$exported" != "$declared" ]; then
     diff <(echo "$declared") <(echo "$exported") >&2 || true
     fail "the shared library exports other karyos_ symbols than the header declares (< header, > library)"
 fi
-missing="$(comm -23 <(echo "$declared") <(defined "$stage/lib/libkaryos.a" -g))"
+missing="$(LC_ALL=C comm -23 <(echo "$declared") <(defined "$stage/lib/libkaryos.a" -g))"
 [ -z "$missing" ] || fail "the static library lacks: $missing"
 
 if [ "$(uname -s)" = Linux ]; then

@@ -74,10 +74,14 @@ first=${seeds%..*} last=${seeds#*..}
 # Bad bounds would make every seed loop run zero times, leaving the log
 # alone to decide; refuse them before building anything.
 number='^[0-9]+$'
-[[ $seeds == *..* && $first =~ $number && $last =~ $number ]] && [ "$first" -le "$last" ] ||
-    { echo "upgrade-evidence: --seeds must be <first>..<last>, first <= last: $seeds" >&2; exit 2; }
-[[ $count =~ $number ]] && [ "$count" -ge 1 ] ||
-    { echo "upgrade-evidence: --count must be a positive integer: $count" >&2; exit 2; }
+if ! { [[ $seeds == *..* && $first =~ $number && $last =~ $number ]] && [ "$first" -le "$last" ]; }; then
+    echo "upgrade-evidence: --seeds must be <first>..<last>, first <= last: $seeds" >&2
+    exit 2
+fi
+if ! { [[ $count =~ $number ]] && [ "$count" -ge 1 ]; }; then
+    echo "upgrade-evidence: --count must be a positive integer: $count" >&2
+    exit 2
+fi
 [ -d "$log_dir" ] || { echo "upgrade-evidence: no log at $log_dir" >&2; exit 2; }
 
 root=$(git rev-parse --show-toplevel)
@@ -87,7 +91,11 @@ out=${out:-$root/target/upgrade-evidence/${old:0:12}-${new:0:12}}
 rm -rf "$out"
 mkdir -p "$out"
 work=$(mktemp -d "${TMPDIR:-/tmp}/karyos-upgrade-evidence.XXXXXX")
-# shellcheck disable=SC2329 # invoked by the EXIT trap below
+# Invoked by the EXIT trap below, which shellcheck does not follow: 0.11
+# reports the function as never invoked (SC2329), earlier versions report
+# each of its commands as unreachable (SC2317), which the hosted runner's
+# does (karyos#1382).
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     for side in old new; do
         [ -d "$work/$side" ] && git -C "$root" worktree remove --force "$work/$side" >/dev/null 2>&1
