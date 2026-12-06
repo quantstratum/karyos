@@ -312,11 +312,19 @@ capability granted, at main `b23f4269` and not on this release's tree,
 which differs from that main in no `.rs` file. By reading the code, not by
 a run of the binary, `karyosd` then exits with status 2, and the cause is
 the reconcile of offloads at a start, which opens the recording's segments
-from the offload floor up for writing. Not affected: a process without the
-capability (a default Docker container drops it), where no segment is
-marked; macOS; and an Archive with no offloaded recording. No release gate
-runs with that capability, which is why none saw it, and no documented
-deployment grants it. It is not fixed in this release.
+from the offload floor up for writing. What decides is the flag on the
+files, not the capability of the process that starts. A process without
+the capability, as in a default Docker container, is refused an open for
+writing of an immutable file and cannot clear the flag (run on a file in
+such a container, not through the Archive). So a data directory whose
+segments were marked by an earlier process is affected there too, and its
+files cannot be released there. Not affected: an Archive none of whose
+offloaded recordings has an immutable segment file from its offload floor
+up, which is the case where no process of that data directory ever held
+the capability or the file system has no such flag; macOS; and an Archive
+with no offloaded recording. No release gate runs with that capability,
+which is why none saw it, and no documented deployment grants it. It is
+not fixed in this release.
 
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
@@ -359,9 +367,15 @@ toolchain: Rust 1.99.0 on the hosts, with
 another in one clone of that tree, made fresh for them with no target
 directory. On studiom4 the local gate built in it first, and the later
 rows of that host reuse its target directory. In Docker each job started
-from a fresh target volume, except the netem tests, which ran in the
-volume the `io_uring` row had started fresh and built `karyos-io` in just
-before; the dry run had a target directory of its own, empty at its start.
+from a fresh target volume, except the binding conformance suite, which
+ran in the volume the netem tests had started fresh and left; the dry run
+had a target directory of its own, empty at its start. The gate of
+studiom4 has two slots, and other jobs of this work ran in the second one
+beside some rows: the Loom models of the earlier gated tree and the steps
+after them (15:16Z to 15:47Z) beside the local gate (15:19Z to 16:01Z),
+and the local gate of karyos#1402 (16:02Z to 16:45Z) beside the Loom
+models, the simulator sweep, the C library package, the error code check
+and the first 13 minutes of Miri for `karyos-sys`.
 
 The Linux tests row does not exercise `io_uring`: its container runs
 under Docker's default seccomp profile, which denies the `io_uring`
@@ -404,8 +418,10 @@ release's: the branch merged main, and every gate was run from the start
 on the tree above. No running gate was stopped. What had started on
 `ccec5a59` ran to its end and passed: on studiom4 `cargo deny check` for
 both lockfiles, the local gate (exit 0, 2883 s), the Loom models, the
-simulator sweep, the C library package and the error code check; on
-flumix the Linux tests (exit 0: 277 test suites, 7748 passed, 0 failed,
-62 ignored; 2662 s). Miri and the gates of swarmer03 had not started
+simulator sweep, the C library package, the error code check and
+`make libkaryos-release-check`, the last of them ending at 15:47Z, beside
+the local gate of the table; on flumix the Linux tests (exit 0: 277 test
+suites, 7748 passed, 0 failed, 62 ignored; 2662 s), which ended as those
+of the table started. Miri and the gates of swarmer03 had not started
 there and were withdrawn. Those runs are history, not evidence: the table
 above replaces them.
