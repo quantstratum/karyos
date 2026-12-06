@@ -1936,7 +1936,9 @@ impl ArchiveHandle {
     /// production last left it (ADR-0117, point 2; karyos#1377): empty
     /// while every record is within the declared granularity, and without
     /// a declared trace recording. A recording whose production failed
-    /// keeps the counts of the ranges produced before the failure.
+    /// keeps the count of the records whose entries were appended before
+    /// the failure, those of the failing batch included, and it is
+    /// marked final at the recording's stop as any other.
     #[must_use]
     pub fn trace_records_past_granularity(&self) -> Vec<TracePastGranularity> {
         self.trace_past_reports().read()
@@ -2068,7 +2070,7 @@ struct Active<D: Disk> {
     /// word before one of an image of the same key.
     origin: RecordedFrom,
     /// Its time evidence, when it is the declared trace recording
-    /// (ADR-0117); `None` once production failed.
+    /// (ADR-0117).
     trace: Option<TraceProduction>,
 }
 
@@ -2086,6 +2088,9 @@ struct TraceProduction {
     pending: Option<(u64, u64)>,
     /// Where its records past the declared granularity are published.
     past: Arc<TracePastState>,
+    /// Whether production failed: no further entry is produced. What was
+    /// counted stays, to be marked final at the stop (karyos#1377).
+    failed: bool,
 }
 
 impl TraceProduction {
@@ -4792,6 +4797,7 @@ where
                         next: position,
                         pending: None,
                         past: Arc::clone(&self.trace_past),
+                        failed: false,
                     });
                 self.active.push(Active {
                     id,
@@ -5441,6 +5447,9 @@ fn produce_trace<D: Disk + Clone>(
     let Some(trace) = slot.as_mut() else {
         return false;
     };
+    if trace.failed {
+        return false;
+    }
     let (Some(sealed), range) = (
         integrity.journal.sealed_end(id),
         integrity.journal.sealed_range(id),
@@ -5459,7 +5468,7 @@ fn produce_trace<D: Disk + Clone>(
         return false;
     }
     let Ok(bytes) = read_store(recorder.store_mut(), trace.next, limit) else {
-        *slot = None;
+        trace.failed = true;
         return false;
     };
     let clock = trace.declared.clock;
@@ -5497,12 +5506,34 @@ fn produce_trace<D: Disk + Clone>(
         snapshot
     };
     let mut appended = false;
+    // The end of the entries appended so far.
+    let mut produced = trace.next;
     for entry in produce_observed(id, &events, width, Some(&clock), &snapshot) {
         if admit_time_evidence(range, &entry).is_err() || evidence.store.append(&entry).is_err() {
-            *slot = None;
+            // The entries appended before the failure stay in the store:
+            // the session moves past the records they cover, so those
+            // past the granularity among them are counted and reported
+            // (karyos#1377 review). Nothing more is produced.
+            let prefix = usize::try_from(produced.saturating_sub(trace.next))
+                .ok()
+                .and_then(|length| bytes.get(..length));
+            if let Some(prefix) = prefix.filter(|_| appended) {
+                let mut partial = trace.session.clone();
+                let _ = crate::integrity::trace_evidence::fold(
+                    &mut partial,
+                    &clock,
+                    prefix,
+                    trace.next,
+                );
+                trace.session = partial;
+                trace.next = produced;
+                trace.publish_past(id, false);
+            }
+            trace.failed = true;
             return appended;
         }
         appended = true;
+        produced = entry.end;
     }
     trace.next = stop;
     trace.session = session;
