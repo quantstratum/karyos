@@ -49,7 +49,7 @@ use karyos_archive::integrity::anchor::Externality;
 use karyos_archive::integrity::copies::{
     ArrivalProfile, CopyCatalog, CopyRecord, CopyState, Enforcement,
 };
-use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
+use karyos_archive::integrity::journal::read_records;
 use karyos_archive::integrity::ledger::{Ledger, read_entries};
 use karyos_archive::integrity::retention::{
     Authorisation, HoldReport, MARKER_LENGTH, OPERATION_LENGTH, OPERATIONS_FILE, Operation,
@@ -997,11 +997,10 @@ impl Journal {
         let not_closed = Err(super::JournalError::NotClosed);
         let durable = recorder.sync()?;
         // A seal that failed is tried again over a reopened integrity
-        // journal: the close needs the predecessor sealed.
+        // journal: the close needs the predecessor sealed. The catalog's
+        // records are chained first (karyos#1367).
         if self.integrity.is_none() {
-            self.integrity = IntegrityJournal::open(StdDisk, &self.dir)
-                .ok()
-                .map(|opened| opened.journal);
+            self.reopen_integrity();
         }
         self.seal();
         let floor = self
@@ -1376,6 +1375,7 @@ pub(super) mod fault {
 
     thread_local! {
         static SEAL_FAILS: Cell<bool> = const { Cell::new(false) };
+        static CATALOG_CHAIN: Cell<CatalogChain> = const { Cell::new(CatalogChain::Runs) };
         static CLOCK_FAILS: Cell<bool> = const { Cell::new(false) };
         static FAIL: Cell<bool> = const { Cell::new(false) };
         static OFFSET: Cell<i64> = const { Cell::new(0) };
@@ -1391,6 +1391,27 @@ pub(super) mod fault {
         BeforeClose,
         /// After the close entry, before the successor's first record.
         AfterClose,
+    }
+
+    /// What an open does with the catalog records its integrity journal
+    /// lacks (karyos#1367).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum CatalogChain {
+        /// It chains them.
+        Runs,
+        /// It leaves them, as the code before karyos#1367 did.
+        Skipped,
+        /// The chaining fails.
+        Fails,
+    }
+
+    /// Sets what an open on this thread does with those records.
+    pub(crate) fn set_catalog_chain(chain: CatalogChain) {
+        CATALOG_CHAIN.with(|cell| cell.set(chain));
+    }
+
+    pub(crate) fn catalog_chain() -> CatalogChain {
+        CATALOG_CHAIN.with(Cell::get)
     }
 
     /// Makes a rollover's seal on this thread count as failed, or not.

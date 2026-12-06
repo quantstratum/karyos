@@ -52,6 +52,7 @@
 
 pub mod anchor;
 pub mod calibration_journal;
+pub mod catalog_chain;
 pub mod copies;
 pub mod damage;
 pub mod export;

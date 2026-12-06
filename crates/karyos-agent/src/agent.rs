@@ -315,6 +315,12 @@ impl Agent {
             None => (None, None),
             Some(dir) => match Journal::open_with(dir, start, config.journal_retention.clone()) {
                 Ok(mut journal) => {
+                    // What the open found between the journal directory's
+                    // catalog and its integrity journal, on standard
+                    // error, as the agent logs (karyos#1367).
+                    for line in crate::journal::catalog_report(journal.catalog_repair()) {
+                        let _ = writeln!(std::io::stderr(), "karyos-agent: {line}");
+                    }
                     // An earlier start that could not open the journal is
                     // an unknown interval, from its marker (karyos#773
                     // review); the marker goes once it is recorded.
@@ -1889,6 +1895,14 @@ impl Agent {
         if let Some(journal) = self.journal.as_mut() {
             journal.retry_hold();
             journal.verify_if_due(host_monotonic_ns());
+            // A rollover that chained the catalog's records late, or
+            // found a recording the integrity journal contradicts, is
+            // logged as the open's is (karyos#1367).
+            if let Some(repair) = journal.take_rollover_repair() {
+                for line in crate::journal::rollover_report(&repair) {
+                    let _ = writeln!(std::io::stderr(), "karyos-agent: {line}");
+                }
+            }
         }
         // The periodic sweep of the approvals past their deadline
         // (karyos#739).

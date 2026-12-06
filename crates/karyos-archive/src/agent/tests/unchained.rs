@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicU64;
 use super::*;
 use crate::catalog::{CATALOG, Catalog, NewRecording};
 use crate::disk::{Disk, ReadOnly};
+use crate::integrity::catalog_chain::CatalogRepair as Repair;
 use crate::integrity::journal::{JOURNAL_FILE, read_records};
 use crate::integrity::{Digest, SEAL_RECORD_LENGTH, SealKind, digest, verify_chain};
 
