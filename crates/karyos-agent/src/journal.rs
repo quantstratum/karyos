@@ -96,7 +96,7 @@ use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
 use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::verify::{Evidence, RangeBytes, RangeReport, verify};
-use karyos_archive::integrity::{Inconsistency, SealKind};
+use karyos_archive::integrity::{DecodeError, Inconsistency, SEAL_RECORD_LENGTH, SealKind};
 use karyos_archive::queue::{QueueConfig, QueueError, QueueSource};
 use karyos_archive::recorder::{Mode, Recorder, RecorderError};
 use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
@@ -826,9 +826,9 @@ pub enum JournalError {
     },
     /// The open journal recording has no segment, and the integrity
     /// journal cannot say whether it had one: it reads up to a record
-    /// that does not decode, with no record of the recording before it,
-    /// and one after it cannot be ruled out. Nothing is created
-    /// (karyos#1373).
+    /// that does not decode and is not its torn tail, with no record of
+    /// the recording before it, and one after it cannot be ruled out.
+    /// Nothing is created (karyos#1373).
     #[error(
         "journal recording {recording} has no segment, and the integrity journal cannot say \
          whether it had one: {fault}"
@@ -1778,16 +1778,22 @@ fn conflict_line(repair: &CatalogRepair) -> Option<String> {
 /// recording whose creation a death cut short has none of them. The
 /// subject of a policy or key registry record is not a recording.
 ///
-/// A partial record at the journal's end is not evidence: it never
-/// became a record, and the open of the integrity journal cuts it.
+/// The integrity journal's torn tail is not evidence, and not damage: a
+/// partial record at its end, or a last whole record that fails its
+/// checksum, never became a record, and [`IntegrityJournal::open`] cuts
+/// it. It cannot hide a record of the recording that mattered: the
+/// catalog entry is chained before anything of the recording is sealed
+/// (karyos#1367), so a torn append after it has that chain record before
+/// it, and a torn chain record is of a recording with no record yet.
 ///
 /// # Errors
 ///
 /// [`JournalError::Lost`] when such a record exists: the recording had
 /// its segment, and its segments are gone. [`JournalError::Undecided`]
 /// when none was read and the integrity journal stops at a record that
-/// does not decode: what follows it is not known. The operating system's
-/// error when the integrity journal cannot be read.
+/// does not decode and is not its torn tail, which is when its own open
+/// refuses it: what follows that record is not known. The operating
+/// system's error when the integrity journal cannot be read.
 fn never_created(dir: &Path, recording: u64) -> Result<(), JournalError> {
     let (records, fault) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
     let created = records.iter().any(|record| {
@@ -1798,9 +1804,24 @@ fn never_created(dir: &Path, recording: u64) -> Result<(), JournalError> {
         return Err(JournalError::Lost { recording });
     }
     match fault {
+        Some(Inconsistency::Malformed {
+            index,
+            error: DecodeError::Crc { .. },
+        }) if is_last_record(dir, index)? => Ok(()),
         Some(fault) => Err(JournalError::Undecided { recording, fault }),
         None => Ok(()),
     }
+}
+
+/// Whether the whole record at `index` of the integrity journal in `dir`
+/// is its last: the one [`IntegrityJournal::open`] cuts as the torn tail
+/// when it fails its checksum.
+fn is_last_record(dir: &Path, index: u64) -> Result<bool, JournalError> {
+    let length = std::fs::metadata(IntegrityJournal::<StdDisk>::path(dir))
+        .map_err(CatalogError::Io)?
+        .len();
+    let record = u64::try_from(SEAL_RECORD_LENGTH).map_err(|_| QueueError::Exhausted)?;
+    Ok(index.checked_add(1) == length.checked_div(record))
 }
 
 /// The catalog entry of a new journal recording.

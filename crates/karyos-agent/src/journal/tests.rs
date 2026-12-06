@@ -1384,13 +1384,126 @@ fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1373: what brings a refused journal back. Its segment files put
+/// back: the start resumes the recording with its records. The recording
+/// stopped in the catalog by another hand: the next start follows it with
+/// a new one and the `journal_replaced` interval, in the same directory;
+/// when the refusal came from an integrity journal that stops at a record
+/// that does not decode, that journal still cannot be opened, and the new
+/// recording runs unsealed.
+#[test]
+fn a_refused_journal_opens_again_once_its_directory_is_repaired() {
+    use std::io::Write as _;
+
+    use karyos_archive::catalog::StopReason;
+    use karyos_archive::integrity::SEAL_RECORD_LENGTH;
+    use karyos_archive::integrity::journal::JOURNAL_FILE;
+
+    let lost = |name: &str| {
+        let dir = dir(name);
+        let mut journal = Journal::open(&dir, 10).unwrap();
+        let recording = journal.recording();
+        let _ = journal
+            .append_durable(&request(Kind::CloseOutcome, 11, 3), 11)
+            .unwrap();
+        assert!(!journal.unsealed());
+        drop(journal);
+        (dir, recording)
+    };
+    let stop = |dir: &PathBuf, recording: u64| {
+        let mut catalog = Catalog::open(StdDisk, dir).unwrap().catalog;
+        catalog
+            .stop(recording, 0, 25, StopReason::Stopped, false)
+            .unwrap();
+    };
+
+    // The files put back.
+    let (dir, recording) = lost("repaired-files");
+    let (data, index) = first_segment(&dir, recording);
+    let (kept_data, kept_index) = (dir.join("kept.data"), dir.join("kept.index"));
+    std::fs::rename(&data, &kept_data).unwrap();
+    std::fs::rename(&index, &kept_index).unwrap();
+    assert!(matches!(
+        Journal::open(&dir, 20),
+        Err(JournalError::Lost { .. })
+    ));
+    std::fs::rename(&kept_data, &data).unwrap();
+    std::fs::rename(&kept_index, &index).unwrap();
+    let mut journal = Journal::open(&dir, 30).unwrap();
+    assert_eq!(journal.recording(), recording);
+    assert_eq!(
+        journal.gap().map(|gap| gap.reason),
+        Some(GapReason::UncleanStop)
+    );
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 31, 3), 31)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The lost recording stopped by another hand.
+    let (dir, recording) = lost("repaired-stopped");
+    let (data, index) = first_segment(&dir, recording);
+    std::fs::remove_file(&data).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    assert!(matches!(
+        Journal::open(&dir, 20),
+        Err(JournalError::Lost { .. })
+    ));
+    stop(&dir, recording);
+    let mut journal = Journal::open(&dir, 30).unwrap();
+    assert_ne!(journal.recording(), recording);
+    assert_eq!(
+        journal.gap().map(|gap| gap.reason),
+        Some(GapReason::JournalReplaced)
+    );
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 31, 3), 31)
+        .unwrap();
+    assert!(!journal.unsealed());
+    assert!(!data.exists() && !index.exists());
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The undecided recording stopped by another hand: the integrity
+    // journal still stops at its damaged record.
+    let dir = self::dir("repaired-undecided");
+    let geometry = Geometry::with_default_length(TERM_LENGTH).unwrap();
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+    drop(catalog);
+    let mut file = std::fs::File::create(dir.join(JOURNAL_FILE)).unwrap();
+    file.write_all(&[0xA5; 2 * SEAL_RECORD_LENGTH]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    assert!(matches!(
+        Journal::open(&dir, 20),
+        Err(JournalError::Undecided { .. })
+    ));
+    stop(&dir, recording);
+    let mut journal = Journal::open(&dir, 30).unwrap();
+    assert_ne!(journal.recording(), recording);
+    assert_eq!(
+        journal.gap().map(|gap| gap.reason),
+        Some(GapReason::JournalReplaced)
+    );
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 31, 3), 31)
+        .unwrap();
+    assert!(journal.unsealed());
+    drop(journal);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// karyos#1373: an integrity journal that stops at a record that does not
-/// decode cannot say that a recording with no segment never had one: a
-/// record of it may follow that record. The open then creates nothing and
-/// says so, at every start; a record of the recording's bytes read before
-/// the damage still names it lost. A partial record at the integrity
-/// journal's end is not such damage: the unfinished recording is
-/// completed.
+/// decode, with whole records after it, cannot say that a recording with
+/// no segment never had one: a record of it may follow that record. The
+/// open then creates nothing and says so, at every start; a record of the
+/// recording read before the damage still names it lost. The integrity
+/// journal's torn tail is not such damage, whether a partial record at
+/// its end or a last whole record that fails its checksum: that journal's
+/// own open cuts it, and the unfinished recording is completed.
 #[test]
 fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say() {
     use std::io::Write as _;
@@ -1409,13 +1522,13 @@ fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say(
         file.sync_all().unwrap();
     };
 
-    // The `Started` alone, and an integrity journal whose one whole
-    // record does not decode.
+    // The `Started` alone, and an integrity journal whose first record
+    // does not decode, with a whole record after it.
     let dir = dir("undecided");
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     let recording = catalog.start(new_recording(geometry, 10)).unwrap();
     drop(catalog);
-    damage(&dir, SEAL_RECORD_LENGTH);
+    damage(&dir, 2 * SEAL_RECORD_LENGTH);
     let (data, index) = first_segment(&dir, recording);
     for now in [20, 30] {
         let refused = Journal::open(&dir, now);
@@ -1444,7 +1557,7 @@ fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say(
     let recording = journal.recording();
     assert!(!journal.unsealed());
     drop(journal);
-    damage(&dir, SEAL_RECORD_LENGTH);
+    damage(&dir, 2 * SEAL_RECORD_LENGTH);
     let (data, index) = first_segment(&dir, recording);
     std::fs::remove_file(&data).unwrap();
     std::fs::remove_file(&index).unwrap();
@@ -1456,18 +1569,28 @@ fn an_unfinished_recording_is_not_created_when_the_integrity_journal_cannot_say(
     assert!(!data.exists() && !index.exists());
     let _ = std::fs::remove_dir_all(&dir);
 
-    // A partial record at the end never became a record.
-    let dir = self::dir("undecided-partial");
-    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
-    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
-    drop(catalog);
-    damage(&dir, SEAL_RECORD_LENGTH / 2);
-    let mut journal = Journal::open(&dir, 20).unwrap();
-    assert_eq!(journal.recording(), recording);
-    let _ = journal
-        .append_durable(&request(Kind::CloseOutcome, 21, 3), 21)
-        .unwrap();
-    assert!(!journal.unsealed());
-    drop(journal);
-    let _ = std::fs::remove_dir_all(&dir);
+    // The torn tail never became a record: a partial record at the end,
+    // a last whole record that fails its checksum, and both.
+    for (name, length) in [
+        ("undecided-partial", SEAL_RECORD_LENGTH / 2),
+        ("undecided-torn", SEAL_RECORD_LENGTH),
+        (
+            "undecided-torn-partial",
+            SEAL_RECORD_LENGTH + SEAL_RECORD_LENGTH / 2,
+        ),
+    ] {
+        let dir = self::dir(name);
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+        drop(catalog);
+        damage(&dir, length);
+        let mut journal = Journal::open(&dir, 20).unwrap();
+        assert_eq!(journal.recording(), recording, "{name}");
+        let _ = journal
+            .append_durable(&request(Kind::CloseOutcome, 21, 3), 21)
+            .unwrap();
+        assert!(!journal.unsealed(), "{name}");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
