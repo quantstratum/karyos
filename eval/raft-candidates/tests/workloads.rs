@@ -136,12 +136,11 @@ fn a_seed_reproduces_its_run<C: ConsensusCore>() {
 /// W2's skeleton under the declared limits (karyos#679), the same cases
 /// and limits for both cores: the queue's burst is refused with a typed
 /// `Backpressure(Queue)` and nothing else is; every case keeps safety; and
-/// each case passes, or fails with the typed reason this function is told
-/// to expect for that core (`short`: the slow-follower cases whose leader
-/// did not commit the required entries while the follower was cut off).
+/// each case passes. A paused follower that did not fall far enough
+/// behind would be a typed `NotBehind`, never a pass, and fails here.
 /// `metered`: the core's catch-up reads go through the harness's metered
 /// `LogView`, so its log-read burst passes or fails on the bytes charged.
-fn w2<C: ConsensusCore>(short: &[&str], metered: bool) {
+fn w2<C: ConsensusCore>(metered: bool) {
     let w2 = W2::skeleton();
     let cases = w2.cases().unwrap();
     assert_eq!(cases.len(), 5);
@@ -175,34 +174,8 @@ fn w2<C: ConsensusCore>(short: &[&str], metered: bool) {
         if !metered && case.name.contains("log-read burst") {
             continue;
         }
-        let result = workloads::pass(case, &outcome);
-        // A paused follower that did not fall far enough behind is a typed
-        // `NotBehind`, reported and never a pass; with the run's seeded
-        // timing it may fall behind and pass instead (karyos#691).
-        if short.iter().any(|name| case.name.contains(name)) {
-            assert!(
-                matches!(result, Err(Failed::NotBehind { .. }) | Ok(None)),
-                "{}: {result:?}",
-                case.name
-            );
-        } else {
-            assert_eq!(result, Ok(None), "{}", case.name);
-        }
+        assert_eq!(workloads::pass(case, &outcome), Ok(None), "{}", case.name);
     }
-}
-
-fn w2_raft<C: ConsensusCore>() {
-    w2::<C>(&[], true);
-}
-
-/// OpenRaft commits fewer entries than W2 requires while the follower is
-/// cut off (787 of 1,000 and 842 of 1,024 at seed 1): the case cannot
-/// establish its slow follower, a typed failure, not a pass. Its log-read
-/// burst is judged on the metered bytes since karyos#1040 and fails the
-/// same way: the 1,024-entry lag is never reached, so the burst is never
-/// read.
-fn w2_openraft<C: ConsensusCore>() {
-    w2::<C>(&["slow follower", "log-read burst"], true);
 }
 
 /// The byte cap reached before the entry cap (karyos#963 review): 256 B
@@ -371,7 +344,7 @@ candidate!(openraft_candidate, OpenRaft);
 /// the metered log, none short.
 #[test]
 fn custom_w2_honours_its_limits() {
-    w2::<Custom>(&[], true);
+    w2::<Custom>(true);
 }
 
 /// The refusals a run's observations name.
@@ -463,10 +436,18 @@ fn custom_w5_passes_or_is_not_demonstrated() {
 
 #[test]
 fn raft_w2_honours_its_limits() {
-    w2_raft::<RaftRs>();
+    w2::<RaftRs>(true);
 }
 
+/// Every W2 case passes for OpenRaft as for `raft`, its log-read burst
+/// judged on the metered bytes (karyos#1040). The slow-follower and
+/// log-read cases were expected to end typed `NotBehind` until
+/// karyos#1363: the adapter dropped the writes OpenRaft refused under a
+/// just elected leader, each client waited out its retry delay, and the
+/// leader committed fewer entries than the case requires while the
+/// follower was cut off. That was the adapter's defect, not OpenRaft's
+/// catch-up.
 #[test]
-fn openraft_w2_honours_its_limits_and_reports_a_short_gap() {
-    w2_openraft::<OpenRaft>();
+fn openraft_w2_honours_its_limits() {
+    w2::<OpenRaft>(true);
 }
