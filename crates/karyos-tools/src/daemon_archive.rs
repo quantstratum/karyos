@@ -956,7 +956,9 @@ impl DaemonArchive {
             "archive recordings the start could not settle or reconcile: each is left with \
              no stop written, and refused where its state is unknown; a step that failed \
              part way leaves what a crash at that point leaves, which a later start \
-             completes; the Archive started and records, every start tries each again and \
+             completes; a file whose immutable attribute could not be put back is named \
+             and stays without it until a start reconciles its recording; the Archive \
+             started and records, every start tries each again and \
              reports this, and a repair takes effect at the next start"
         );
     }

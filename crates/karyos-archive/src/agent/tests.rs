@@ -6874,10 +6874,9 @@ fn purge_config(retain_for_ns: u64) -> AgentConfig {
 /// replica's verification does; false when the local copy took the
 /// immutable attribute, which this host's process may not release.
 fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
-    use crate::integrity::copies::{CopyCatalog, CopyRecord, CopyState, Enforcement};
+    use crate::integrity::copies::{CopyCatalog, Enforcement};
     let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
-    let records = journal.records().unwrap();
-    let mut copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
+    let copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
     if copies
         .current()
         .unwrap()
@@ -6886,6 +6885,18 @@ fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
     {
         return false;
     }
+    drop(copies);
+    drop(journal);
+    record_elsewhere(dir, id, end);
+    true
+}
+
+/// Records a verified copy of `[0, end)` of `id` at another location.
+fn record_elsewhere(dir: &Path, id: u64, end: u64) {
+    use crate::integrity::copies::{CopyCatalog, CopyRecord, CopyState, Enforcement};
+    let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+    let records = journal.records().unwrap();
+    let mut copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
     copies
         .record(
             CopyRecord {
@@ -6903,7 +6914,6 @@ fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
             &mut journal,
         )
         .unwrap();
-    true
 }
 
 /// The segment data files in `dir`, each with its length.
@@ -7748,6 +7758,17 @@ fn a_new_recording_of_the_stream_of_one_left_open_records() {
 /// the second is read, so a seal ends where the segment does, as an
 /// offload of it needs.
 fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
+    let (dir, id, end) = two_segments_recorded(name);
+    if !copy_elsewhere(&dir, id, end) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return None;
+    }
+    Some((dir, id, end))
+}
+
+/// [`two_segments_copied`] without the copy elsewhere, whatever the
+/// enforcement of its local copy.
+fn two_segments_recorded(name: &str) -> (PathBuf, u64, u64) {
     let dir = temp_dir(name);
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     // 84 frames of 96 and one of 128: 8192 bytes.
@@ -7801,11 +7822,7 @@ fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
     let recorded = crate::catalog::list(StdDisk, &dir).unwrap().recordings;
     assert_eq!(recorded[0].stop.map(|stop| stop.position), Some(end));
     assert!(dir.join(format!("{id:016x}-{:016x}.seg", 8192)).exists());
-    if !copy_elsewhere(&dir, id, end) {
-        std::fs::remove_dir_all(&dir).unwrap();
-        return None;
-    }
-    Some((dir, id, end))
+    (dir, id, end)
 }
 
 /// karyos#1389, the crash state S1 of an offload: its offload record of
@@ -8084,4 +8101,129 @@ fn an_unsettled_recording_says_whether_its_recovery_had_begun_changing_its_files
         changed.error
     );
     assert!(changed.error.contains("had begun changing its files"), "{}", changed.error);
+}
+
+/// karyos#1389 review: the immutable attribute a failed offload reconcile
+/// released is put back only on the files that had it and are still
+/// there; a file it could not be put back on is named in the error.
+#[test]
+fn a_failed_offload_reconcile_names_each_file_it_could_not_put_back() {
+    let dir = temp_dir("put-back");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (kept, refused, gone) = (dir.join("a.seg"), dir.join("b.seg"), dir.join("c.seg"));
+    std::fs::write(&kept, b"a").unwrap();
+    std::fs::write(&refused, b"b").unwrap();
+    let mut asked = Vec::new();
+    let not_back = put_back(&[kept.clone(), refused.clone(), gone], |path| {
+        asked.push(path.to_path_buf());
+        if path == refused.as_path() {
+            Err(std::io::Error::other("refused"))
+        } else {
+            Ok(())
+        }
+    });
+    // A file no longer there is not asked for.
+    assert_eq!(asked, [kept, refused.clone()]);
+    assert_eq!(not_back, [(refused.clone(), "refused".to_owned())]);
+    assert_eq!(
+        with_not_put_back("the store failed".to_owned(), &not_back),
+        format!(
+            "the store failed; the immutable attribute of {} could not be put back: refused",
+            refused.display()
+        )
+    );
+    assert_eq!(with_not_put_back("e".to_owned(), &[]), "e");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389 review: an offloaded recording whose offload reconcile
+/// fails at start (one file of its segment above the floor gone), whose
+/// segment file below the floor had the immutable attribute, or did not.
+/// The start releases the attributes below the floor before the reconcile
+/// and, when the reconcile fails, puts each back on the files that had it.
+/// The second start needs the segment above the floor released by hand
+/// until karyos#1407 is fixed. Run with `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE scripts/linux-test.sh -p
+/// karyos-archive --lib -- --ignored failed_offload_reconcile_puts`; it
+/// fails, rather than skips, without the capability or on a file system
+/// with no immutable flag, as `immutable_segments_are_released_only_by_a_purge`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+fn a_failed_offload_reconcile_puts_the_immutable_attribute_back() {
+    use crate::integrity::copies::{CopyCatalog, Enforcement, ImmutableAttribute};
+
+    // Releases whatever is still immutable and removes the directories,
+    // whether the test passes or fails.
+    struct Cleanup(Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let _ = ImmutableAttribute.release(&entry.path());
+                    }
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let immutable = |path: &Path| karyos_sys::fs::is_immutable(path).unwrap() == Some(true);
+
+    for had in [true, false] {
+        let (dir, id, end) = two_segments_recorded(&format!("offload-immutable-{had}"));
+        let aside = dir.with_extension("aside");
+        let _cleanup = Cleanup(vec![dir.clone(), aside.clone()]);
+        {
+            let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+            let copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
+            assert!(
+                copies.current().unwrap().iter().any(|copy| copy.recording == id
+                    && copy.enforcement == Enforcement::ImmutableAttribute),
+                "the local copy is not immutable: the process needs CAP_LINUX_IMMUTABLE and {} on a filesystem with the immutable flag",
+                dir.display()
+            );
+        }
+        record_elsewhere(&dir, id, end);
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+        drop(journal);
+        let below = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+        let above = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+        assert!(immutable(&below) && immutable(&above), "{had}");
+        if !had {
+            ImmutableAttribute.release(&below).unwrap();
+        }
+        // The store does not open: the index above the floor is aside.
+        let index = format!("{id:016x}-{:016x}.idx", 8192);
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        let named = agent.recordings_unrecovered_at_start();
+        agent.shutdown().unwrap();
+        assert_eq!(named.len(), 1, "{had}: {named:?}");
+        assert_eq!(
+            (named[0].recording, named[0].cause),
+            (id, UnrecoveredCause::OffloadReconcile),
+            "{had}"
+        );
+        assert!(!named[0].error.contains("could not be put back"), "{had}: {named:?}");
+        // Condition 2, the put-back never takes the attribute from a file
+        // nor gives it to one that did not have it: the file below the
+        // floor has it again exactly when it had it before the start.
+        assert_eq!(immutable(&below), had, "{had}: below the floor");
+        // The file above the floor is not released at all.
+        assert!(immutable(&above), "{had}: above the floor");
+        // Condition 1, the put-back never turns a recording that would
+        // have reconciled into one that does not: with the index back, the
+        // next start, finding the attribute put back below the floor,
+        // reconciles it. The segment above the floor is released by hand
+        // first: the reconcile's recovery opens it for writing, which its
+        // attribute refuses whatever this start did (karyos#1407).
+        std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+        ImmutableAttribute.release(&above).unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(agent.recordings_unrecovered_at_start(), [], "{had}");
+        agent.shutdown().unwrap();
+        assert!(!below.exists(), "{had}: the offloaded segment is removed");
+    }
 }

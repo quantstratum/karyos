@@ -5397,19 +5397,22 @@ fn reconcile_offloads<D: Disk + Clone>(
             .unwrap_or(recording.start);
         let floor_base = recording.geometry.base_of(end);
         let prefix = format!("{id:016x}-");
-        let reconcile = || -> Result<(), AgentError> {
-            for name in &names {
-                let below = name
-                    .strip_prefix(&prefix)
+        let below: Vec<PathBuf> = names
+            .iter()
+            .filter(|name| {
+                name.strip_prefix(&prefix)
                     .and_then(|rest| rest.strip_suffix(".seg"))
                     .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                    .is_some_and(|base| base < floor_base);
-                if below {
-                    crate::integrity::copies::ImmutabilityBackend::release(
-                        &mut backend,
-                        &dir.join(name),
-                    )?;
-                }
+                    .is_some_and(|base| base < floor_base)
+            })
+            .map(|name| dir.join(name))
+            .collect();
+        // The files below the floor that have the immutable attribute: a
+        // reconcile that fails puts it back on them (karyos#1389 review).
+        let held = immutable_files(&below);
+        let reconcile = || -> Result<(), AgentError> {
+            for path in &below {
+                crate::integrity::copies::ImmutabilityBackend::release(&mut backend, path)?;
             }
             if let Some((copies, local)) = integrity.copies.as_mut() {
                 let mut store = SegmentStore::recover(
@@ -5438,15 +5441,78 @@ fn reconcile_offloads<D: Disk + Clone>(
             Ok(())
         };
         if let Err(error) = reconcile() {
+            let not_back = put_back(&held, set_immutable);
             pending.push(OffloadPending {
                 recording: id,
                 lowest,
                 start: end,
-                error: error.to_string(),
+                error: with_not_put_back(error.to_string(), &not_back),
             });
         }
     }
     Ok(pending)
+}
+
+/// Those of `paths` that have the immutable attribute (Linux).
+#[cfg(target_os = "linux")]
+fn immutable_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter(|path| matches!(karyos_sys::fs::is_immutable(path), Ok(Some(true))))
+        .cloned()
+        .collect()
+}
+
+/// No immutable attribute off Linux.
+#[cfg(not(target_os = "linux"))]
+fn immutable_files(_paths: &[PathBuf]) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Sets `path`'s immutable attribute: `Ok` only when it is set now.
+#[cfg(target_os = "linux")]
+fn set_immutable(path: &Path) -> std::io::Result<()> {
+    match karyos_sys::fs::set_immutable(path, true).map_err(std::io::Error::other)? {
+        karyos_sys::fs::Immutability::Applied => Ok(()),
+        other => Err(std::io::Error::other(format!("{other:?}"))),
+    }
+}
+
+/// No immutable attribute off Linux: nothing to set.
+#[cfg(not(target_os = "linux"))]
+fn set_immutable(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Puts the immutable attribute back, with `set`, on each of `held` that
+/// is still there: the files a reconcile that failed released
+/// (karyos#1389 review). It only sets, and only on files that had the
+/// attribute before the release, so it never takes it from a file nor
+/// gives it to one that did not have it. Returns each file it could not
+/// put it back on, with the error.
+fn put_back(
+    held: &[PathBuf],
+    mut set: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Vec<(PathBuf, String)> {
+    held.iter()
+        .filter(|path| path.exists())
+        .filter_map(|path| set(path).err().map(|error| (path.clone(), error.to_string())))
+        .collect()
+}
+
+/// A failed reconcile's `error`, naming each file whose immutable
+/// attribute could not be put back: it stays without it until a start
+/// reconciles the recording.
+fn with_not_put_back(mut error: String, not_back: &[(PathBuf, String)]) -> String {
+    use std::fmt::Write as _;
+    for (path, why) in not_back {
+        let _ = write!(
+            error,
+            "; the immutable attribute of {} could not be put back: {why}",
+            path.display()
+        );
+    }
+    error
 }
 
 impl<D: Disk> Integrity<D> {
