@@ -194,6 +194,10 @@ item 44; karyos#700). At the release head, on each host:
    the primary key itself, never with a subkey. The script uses the key
    from the caller's keyring and never creates, imports or exports one.
    It then verifies every signature with `scripts/verify-release.sh`.
+   When that verification fails (an export that does not hold the
+   subkey, for one), the script exits 1 and the `.asc` files it made stay
+   in the directory: remove them before a second attempt, so that no
+   signature of a failed attempt is taken for a verified one.
 4. `scripts/verify-release.sh [DIR]` is the verify path, for the release
    check and for anyone holding a release:
    - it checks `SHA256SUMS` against the archives;
