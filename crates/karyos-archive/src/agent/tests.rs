@@ -7958,6 +7958,62 @@ mod sealing_stops {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A read of the range that is due fails while the recording goes
+    /// on, and every read after it fails too, the one of its closing
+    /// seal included, so no seal is made in between (the second review
+    /// of karyos#1403, its fourth finding). The read that failed is
+    /// reported once, as tried again, however many intervals read it
+    /// again; the stop is then reported as well, as a store that could
+    /// not be read: the report of the read does not hide the end of the
+    /// recording's sealing. Its tail stays unsealed.
+    #[test]
+    fn a_read_that_fails_until_the_stop_is_reported_as_tried_again_and_then_as_unreadable() {
+        let dir = temp_dir("sealing-read-failed-to-the-stop");
+        let disk = super::recovered::ReadsFail::default();
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let id = agent
+            .start(StartRecording {
+                policy: SyncPolicy::Every { interval_ns: 1 },
+                source: Box::new(Stepped {
+                    position: 0,
+                    given: 0,
+                    allowed: Arc::clone(&allowed),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        until("the first chunk was not sealed", || {
+            segment_seals(&dir, id).last().map(|seal| seal.2) == Some(960)
+        });
+        // Every read of the recording's data fails from here on.
+        disk.fail_next(1 << 32);
+        let _ = allowed.fetch_add(1, Ordering::AcqRel);
+        until("the read that failed was not reported", || {
+            agent.sealing_stopped() == 1
+        });
+        let retried = SealingStopped::new(id, 960, 1920, SealingStop::ReadFailed);
+        assert_eq!(agent.sealing_stops(), [retried]);
+        assert_eq!(stopped_event(&agent), retried);
+        // Read again at every interval, and failing each time: once.
+        let left = disk.left();
+        until("the range was not read again", || disk.left() + 3 <= left);
+        assert_eq!(agent.sealing_stopped(), 1);
+        let ended = agent.stop(id).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (1920, false));
+        until("the stop for good was not reported", || {
+            agent.sealing_stopped() == 2
+        });
+        let unreadable = SealingStopped::new(id, 960, 1920, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [retried, unreadable]);
+        assert_eq!(stopped_event(&agent), unreadable);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(agent.sealing_stopped(), 2);
+        agent.shutdown().unwrap();
+        assert_eq!(segment_seals(&dir, id).last().map(|seal| seal.2), Some(960));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The controls: a required recording and an async one that loses
     /// nothing report no stopped sealing, by no count, event or list,
     /// while they record, at their stop, or at a later start.

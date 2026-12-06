@@ -621,7 +621,10 @@ pub enum Event {
     /// a later read succeeds. The recording goes on; the verifier reports
     /// its tail `unsealed` until a seal covers it. Sent once for a
     /// recording, while it records or at its stop, and once more for a
-    /// failure that follows a seal made after a read that failed;
+    /// failure that follows a seal made after a read that failed, and
+    /// for the stop for good of a recording reported for a read that
+    /// failed (a recorded loss, a failed store, a closing seal that
+    /// could not be read);
     /// [`ArchiveHandle::sealing_stops`] holds them whatever the event
     /// queue dropped, and [`ArchiveHandle::sealing_stopped_at_start`]
     /// what every later start finds.
@@ -1999,7 +2002,8 @@ impl ArchiveHandle {
     /// Archive ran: each counted once, when a range of it that was due
     /// could not be read from its store (karyos#1380), and once more
     /// when that happens again after a read that failed was followed by
-    /// a seal. A recording is
+    /// a seal, or when a recording counted for a read that failed then
+    /// stops for good. A recording is
     /// counted after it is kept for [`ArchiveHandle::sealing_stops`]: read
     /// this first and the stops second, and the first `n` kept stops are
     /// the `n` counted. Always 0 without a `seal_interval`.
@@ -2914,9 +2918,14 @@ struct Integrity<D: Disk> {
     /// The recordings whose sealing stopped, found since the agent last
     /// reported them (karyos#1380).
     stops: Vec<SealingStopped>,
-    /// The active recordings already found so: each is reported once,
-    /// though its range comes due again at every interval.
+    /// The active recordings already found so for good, by a recorded
+    /// loss or a failed store: each is reported once, though its range
+    /// comes due again at every interval.
     stopped: std::collections::BTreeSet<u64>,
+    /// The active recordings reported for a read that failed
+    /// ([`SealingStop::ReadFailed`]) and not sealed since: each is
+    /// reported so once, and its stop for good is reported still.
+    retried: std::collections::BTreeSet<u64>,
     /// Set by the first failure: the journal is left as it is and nothing
     /// more is sealed, so the recorders never wait on it. The verifier
     /// then reports the unsealed tail.
@@ -2991,6 +3000,7 @@ impl<D: Disk> Integrity<D> {
             tracked: std::collections::BTreeSet::new(),
             stops: Vec::new(),
             stopped: std::collections::BTreeSet::new(),
+            retried: std::collections::BTreeSet::new(),
             failed: false,
         })
     }
@@ -3078,7 +3088,7 @@ impl<D: Disk> Integrity<D> {
                 // after it is reported anew.
                 (Ok(appended), _) => {
                     if appended > 0 {
-                        self.stopped.remove(&id);
+                        self.retried.remove(&id);
                     }
                 }
                 (Err(_), Some(stopped)) => {
@@ -3109,18 +3119,32 @@ impl<D: Disk> Integrity<D> {
                 SealingStop::Unreadable,
             ));
         }
-        self.stopped.remove(&id);
+        self.ended(id);
     }
 
     /// Notes that a recording's sealing stopped, once for a recording: it
     /// is tracked again by its next durable write, and a range that holds
     /// a recorded loss fails the same at every interval. A read that
-    /// failed for another reason may succeed then: the seal it makes
-    /// takes the recording out of those noted ([`Integrity::seal`]).
+    /// failed for another reason may succeed then: it is noted once
+    /// while no seal is made, and the seal it makes takes the recording
+    /// out of those noted so ([`Integrity::seal`]). The two are noted
+    /// apart: a stop for good is noted for a recording whose read was
+    /// noted as failed, and not the other way round.
     fn note_stopped(&mut self, stopped: SealingStopped) {
-        if self.stopped.insert(stopped.recording) {
+        let id = stopped.recording;
+        let noted = match stopped.reason {
+            SealingStop::ReadFailed => !self.stopped.contains(&id) && self.retried.insert(id),
+            _ => self.stopped.insert(id),
+        };
+        if noted {
             self.stops.push(stopped);
         }
+    }
+
+    /// Forgets what was noted of `id`, which is no longer active.
+    fn ended(&mut self, id: u64) {
+        self.stopped.remove(&id);
+        self.retried.remove(&id);
     }
 }
 
@@ -4149,6 +4173,9 @@ where
         }
         integrity
             .stopped
+            .retain(|id| active.iter().any(|recording| recording.id == *id));
+        integrity
+            .retried
             .retain(|id| active.iter().any(|recording| recording.id == *id));
         for recording in &self.active {
             let store = recording.recorder.store();
@@ -6001,12 +6028,13 @@ fn seal_last<D: Disk>(
     integrity.untrack(id);
     // The closing seal that a recorded loss or a failed store refuses is
     // the last thing the recording's sealing says: noted unless its
-    // sealing duty already did, and the recording leaves the set of those
-    // found so (karyos#1380).
+    // sealing duty already noted a stop for good, a read it noted as
+    // tried again being no such stop, and the recording leaves the sets
+    // of those found so (karyos#1380).
     if let Some(stopped) = unread {
         integrity.note_stopped(stopped);
     }
-    integrity.stopped.remove(&id);
+    integrity.ended(id);
     sealed.is_ok() || unread.is_some()
 }
 

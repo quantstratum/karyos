@@ -367,7 +367,9 @@ pub enum SealingStop {
     /// the backlog and is read again at the next seal interval: when a
     /// later read succeeds it is sealed, and the sealing goes on. It is
     /// reported once for as long as no seal is made; after a seal, a
-    /// later failure is reported again.
+    /// later failure is reported again. When the range is never read,
+    /// because the recording's store fails or its closing seal cannot be
+    /// read either, that end is reported too, with its own reason.
     ReadFailed,
 }
 
