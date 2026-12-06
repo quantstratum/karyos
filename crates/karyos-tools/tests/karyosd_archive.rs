@@ -2539,9 +2539,12 @@ fn karyosd_starts_past_an_open_recording_whose_floor_segment_is_gone() {
                 "{listing:?}"
             );
             assert!(
-                listing.recordings.iter().any(|recorded| recorded.recording_id != id
-                    && recorded.stream_id == STREAM
-                    && matches!(recorded.state, RecordingState::Recording { .. })),
+                listing
+                    .recordings
+                    .iter()
+                    .any(|recorded| recorded.recording_id != id
+                        && recorded.stream_id == STREAM
+                        && matches!(recorded.state, RecordingState::Recording { .. })),
                 "{listing:?}"
             );
         },

@@ -2797,7 +2797,12 @@ fn run<D>(
     };
     // A recording whose store does not recover stays open, with no stop,
     // and the next start tries it again (karyos#1384).
-    unrecovered.extend(settlement.unrecovered.into_iter().map(Unrecovered::unsettled));
+    unrecovered.extend(
+        settlement
+            .unrecovered
+            .into_iter()
+            .map(Unrecovered::unsettled),
+    );
     if let Ok(mut reports) = outbox.counts.shortened_reports.lock() {
         reports.extend(found.iter().copied());
     }
@@ -5344,7 +5349,9 @@ where
         // Its segment files below a raised floor may still be there, which
         // a replay would serve (karyos#1389).
         if self.offload_pending.contains_key(&id) {
-            return Err(AgentError::Replay(ReplayError::Segment(SegmentError::Failed)));
+            return Err(AgentError::Replay(ReplayError::Segment(
+                SegmentError::Failed,
+            )));
         }
         let described = described(recording, &self.active);
         let from = prepare.position;
@@ -5819,7 +5826,9 @@ fn put_back(
         .filter_map(|path| match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => Some((path.clone(), error.to_string())),
-            Ok(_) => set(path).err().map(|error| (path.clone(), error.to_string())),
+            Ok(_) => set(path)
+                .err()
+                .map(|error| (path.clone(), error.to_string())),
         })
         .collect()
 }

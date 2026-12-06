@@ -5120,8 +5120,11 @@ fn an_open_recording_whose_store_refuses_recovery_is_left_open() {
     for base in [0, 8192, 16384] {
         for extension in ["seg", "idx"] {
             let what = format!("{base} {extension}");
-            let (dir, id) =
-                crashed_sealed(&format!("unrecovered-half-open-{base}-{extension}"), 6, false);
+            let (dir, id) = crashed_sealed(
+                &format!("unrecovered-half-open-{base}-{extension}"),
+                6,
+                false,
+            );
             std::fs::remove_file(dir.join(format!("{id:016x}-{base:016x}.{extension}"))).unwrap();
             let _ = left_open(&dir, id, &what);
             std::fs::remove_dir_all(&dir).unwrap();
@@ -5162,21 +5165,19 @@ fn left_open(dir: &Path, id: u64, what: &str) -> String {
         .find(|recording| recording.id == id)
         .unwrap();
     let before = recording_files(dir, id);
-    let error = SegmentStore::recover(
-        StdDisk,
-        dir,
-        id,
-        recording.geometry,
-        recording.policy,
-    )
-    .unwrap_err()
-    .to_string();
+    let error = SegmentStore::recover(StdDisk, dir, id, recording.geometry, recording.policy)
+        .unwrap_err()
+        .to_string();
     for run in 0..2 {
         let agent = ArchiveHandle::spawn(StdDisk, dir, sealing())
             .unwrap_or_else(|error| panic!("{what} {run}: {error:?}"));
         assert_eq!(
             agent.recordings_unrecovered_at_start(),
-            [Unrecovered::new(id, UnrecoveredCause::Settle, error.clone())],
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::Settle,
+                error.clone()
+            )],
             "{what} {run}"
         );
         let listed = agent.recordings().unwrap();
@@ -7791,7 +7792,11 @@ fn two_open_recordings_that_do_not_recover_around_one_that_does() {
     for run in 0..2 {
         let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
         assert_eq!(agent.recordings_unrecovered_at_start(), expected, "{run}");
-        assert_eq!(stop(&agent, healthy), Some((StopReason::Recovered, 8192)), "{run}");
+        assert_eq!(
+            stop(&agent, healthy),
+            Some((StopReason::Recovered, 8192)),
+            "{run}"
+        );
         assert_eq!(stop(&agent, first), None, "{run}");
         assert_eq!(stop(&agent, third), None, "{run}");
         agent.shutdown().unwrap();
@@ -7858,7 +7863,11 @@ fn an_open_recording_moved_aside_stops_empty_and_its_seals_are_reported_missing(
         let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
         assert_eq!(agent.recordings_unrecovered_at_start(), [], "{run}");
         let stop = agent.recordings().unwrap()[0].stop.unwrap();
-        assert_eq!((stop.reason, stop.position), (StopReason::Empty, 0), "{run}");
+        assert_eq!(
+            (stop.reason, stop.position),
+            (StopReason::Empty, 0),
+            "{run}"
+        );
         assert_eq!(
             agent.sealed_ranges_missing_at_start(),
             [MissingSealed {
@@ -8023,7 +8032,11 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     assert_eq!(
         agent.recordings_unrecovered_at_start(),
-        [Unrecovered::new(id, UnrecoveredCause::OffloadReconcile, error)]
+        [Unrecovered::new(
+            id,
+            UnrecoveredCause::OffloadReconcile,
+            error
+        )]
     );
     // The repair, while the agent runs.
     std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
@@ -8036,7 +8049,9 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
     assert!(
         matches!(
             replay,
-            Err(AgentError::Replay(crate::replay::ReplayError::Segment(SegmentError::Failed)))
+            Err(AgentError::Replay(crate::replay::ReplayError::Segment(
+                SegmentError::Failed
+            )))
         ),
         "{replay:?}"
     );
@@ -8243,16 +8258,29 @@ fn an_unsettled_recording_says_whether_its_recovery_had_begun_changing_its_files
     };
     assert_eq!(
         Unrecovered::unsettled(unsettled(false)),
-        Unrecovered::new(3, UnrecoveredCause::Settle, SegmentError::Failed.to_string())
+        Unrecovered::new(
+            3,
+            UnrecoveredCause::Settle,
+            SegmentError::Failed.to_string()
+        )
     );
     let changed = Unrecovered::unsettled(unsettled(true));
-    assert_eq!((changed.recording, changed.cause), (3, UnrecoveredCause::Settle));
+    assert_eq!(
+        (changed.recording, changed.cause),
+        (3, UnrecoveredCause::Settle)
+    );
     assert!(
-        changed.error.starts_with(&format!("{} (", SegmentError::Failed)),
+        changed
+            .error
+            .starts_with(&format!("{} (", SegmentError::Failed)),
         "{}",
         changed.error
     );
-    assert!(changed.error.contains("had begun changing its files"), "{}", changed.error);
+    assert!(
+        changed.error.contains("had begun changing its files"),
+        "{}",
+        changed.error
+    );
 }
 
 /// karyos#1389 review: the immutable attribute a failed offload reconcile
@@ -8372,8 +8400,12 @@ fn a_failed_offload_reconcile_puts_the_immutable_attribute_back() {
             let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
             let copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
             assert!(
-                copies.current().unwrap().iter().any(|copy| copy.recording == id
-                    && copy.enforcement == Enforcement::ImmutableAttribute),
+                copies
+                    .current()
+                    .unwrap()
+                    .iter()
+                    .any(|copy| copy.recording == id
+                        && copy.enforcement == Enforcement::ImmutableAttribute),
                 "the local copy is not immutable: the process needs CAP_LINUX_IMMUTABLE and {} on a filesystem with the immutable flag",
                 dir.display()
             );
@@ -8401,7 +8433,10 @@ fn a_failed_offload_reconcile_puts_the_immutable_attribute_back() {
             (id, UnrecoveredCause::OffloadReconcile),
             "{had}"
         );
-        assert!(!named[0].error.contains("could not be put back"), "{had}: {named:?}");
+        assert!(
+            !named[0].error.contains("could not be put back"),
+            "{had}: {named:?}"
+        );
         // Condition 2, the put-back never takes the attribute from a file
         // nor gives it to one that did not have it: the file below the
         // floor has it again exactly when it had it before the start.

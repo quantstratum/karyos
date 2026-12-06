@@ -374,8 +374,7 @@ impl<D: Disk + Clone> State<D> {
                     unrecovered.push(super::Unrecovered {
                         recording: id,
                         cause: super::UnrecoveredCause::PurgeReconcile,
-                        error: crate::segment::SegmentError::NotFound { recording: id }
-                            .to_string(),
+                        error: crate::segment::SegmentError::NotFound { recording: id }.to_string(),
                     });
                     continue;
                 }

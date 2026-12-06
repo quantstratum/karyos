@@ -576,7 +576,10 @@ fn a_recovery_cut_short_at_any_point_is_named_and_completed_by_the_next_settle()
             disk.crash_after(units);
             match catalog.settle(77) {
                 Ok(settlement) => {
-                    assert!(settlement.settled.is_empty(), "{state} {units}: {settlement:?}");
+                    assert!(
+                        settlement.settled.is_empty(),
+                        "{state} {units}: {settlement:?}"
+                    );
                     let [one] = settlement.unrecovered.as_slice() else {
                         panic!("{state} {units}: {settlement:?}");
                     };

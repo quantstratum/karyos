@@ -1621,8 +1621,14 @@ fn a_store_that_does_not_open_is_named_and_the_others_are_verified() {
     assert_eq!(reported(&out, other), others, "{out}");
     let (status, json, err) = full(&archive, true);
     assert_eq!(status, EXIT_ERROR, "{json}{err}");
-    assert!(!json.contains(&format!("{{\"recording\":{RECORDING},")), "{json}");
-    assert!(json.contains(&format!("{{\"recording\":{other},")), "{json}");
+    assert!(
+        !json.contains(&format!("{{\"recording\":{RECORDING},")),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!("{{\"recording\":{other},")),
+        "{json}"
+    );
     // With the time report asked for, whose trace scan reads every sealed
     // recording: the same, and the time report after it (review).
     let mut argv: Vec<OsString> = vec![
@@ -1642,12 +1648,18 @@ fn a_store_that_does_not_open_is_named_and_the_others_are_verified() {
         }
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = run_verify(argv.clone(), &mut out, &mut err);
-        let (out, err) = (String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap());
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
         assert_eq!(status, EXIT_ERROR, "{json} {out}{err}");
         assert_eq!(err.lines().count(), 1, "{json} {err}");
         assert!(err.contains(&format!("recording {RECORDING}: ")), "{err}");
         if json {
-            assert!(!out.contains(&format!("{{\"recording\":{RECORDING},")), "{out}");
+            assert!(
+                !out.contains(&format!("{{\"recording\":{RECORDING},")),
+                "{out}"
+            );
             assert!(out.contains(&format!("{{\"recording\":{other},")), "{out}");
             assert!(!out.contains("\"time\":\"not_evaluated\""), "{out}");
         } else {

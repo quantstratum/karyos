@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use karyos_client::probe::{ProbeError, ProbeReason, ProbeState, probe};
 use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, MAX_PROBES_PER_STEP, SystemClock};
 use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION, probe as wire, refusal};
-use karyos_sys::ipc::{self, Recv, Sent};
 use karyos_sys::error::SysError;
+use karyos_sys::ipc::{self, Recv, Sent};
 use karyos_sys::term_bytes::SharedTerms;
 
 type IpcDriver = EmbeddedDriver<SharedTerms>;
@@ -336,7 +336,11 @@ fn a_probe_answer_not_sent_yet_is_sent_at_a_later_step() {
         // The answer and its first retry fail; the second retry is sent.
         driver.fail_next_probe_answers([first, second]);
         let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
-        assert_eq!(answer.map(|answer| answer.state), Ok(ProbeState::Starting), "{name}");
+        assert_eq!(
+            answer.map(|answer| answer.state),
+            Ok(ProbeState::Starting),
+            "{name}"
+        );
     }
     // Nothing is owed any more: the next probe is answered at once.
     let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
@@ -370,8 +374,15 @@ fn a_probe_answer_owed_is_bounded_by_the_hello_timeout() {
     // gives no way to show it anything else once its hello is read.
     let begun = Instant::now();
     let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
-    assert!(matches!(answer, Err(ProbeError::Incompatible)), "{answer:?}");
-    assert!(begun.elapsed() >= Duration::from_millis(300), "{:?}", begun.elapsed());
+    assert!(
+        matches!(answer, Err(ProbeError::Incompatible)),
+        "{answer:?}"
+    );
+    assert!(
+        begun.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        begun.elapsed()
+    );
     assert_eq!(driver.owed_probe_answers(), 0);
     // A gone probe (`EPIPE`): dropped at once, as before.
     drop(driver);
@@ -379,8 +390,15 @@ fn a_probe_answer_owed_is_bounded_by_the_hello_timeout() {
     driver.fail_next_probe_answers([failed(Errno::PIPE)]);
     let begun = Instant::now();
     let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
-    assert!(matches!(answer, Err(ProbeError::Incompatible)), "{answer:?}");
-    assert!(begun.elapsed() < Duration::from_secs(1), "{:?}", begun.elapsed());
+    assert!(
+        matches!(answer, Err(ProbeError::Incompatible)),
+        "{answer:?}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        begun.elapsed()
+    );
     assert_eq!(driver.owed_probe_answers(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }

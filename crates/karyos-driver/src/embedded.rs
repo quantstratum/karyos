@@ -2760,9 +2760,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     #[doc(hidden)]
     pub fn fail_next_probe_answers(
         &mut self,
-        outcomes: impl IntoIterator<
-            Item = Result<karyos_sys::ipc::Sent, karyos_sys::error::SysError>,
-        >,
+        outcomes: impl IntoIterator<Item = Result<karyos_sys::ipc::Sent, karyos_sys::error::SysError>>,
     ) {
         if let Some(admission) = self.admission.as_mut() {
             admission.fail_next_probe_answers(outcomes);
