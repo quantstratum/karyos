@@ -199,9 +199,14 @@ Archive:
                                     this boot and time namespace, so its observations get
                                     time evidence (ADR-0117): the clock [0,0,0,domain,epoch],
                                     the epoch derived from the boot id and the time
-                                    namespace (a literal epoch is refused); needs
-                                    --archive-trace-record, --archive-time-evidence and
-                                    --archive-calibration-journal
+                                    namespace (a literal epoch is refused); the granularity
+                                    must be at least the resolution the host clock measures
+                                    in every process that stamps the records, each by its
+                                    own measurement: the clients, and karyosd itself for its
+                                    network journals (--trace-network); a record that states
+                                    a larger uncertainty is out of session and gets no time
+                                    evidence; needs --archive-trace-record,
+                                    --archive-time-evidence and --archive-calibration-journal
   --archive-calibration-wait <duration>
                                     how long a sealed range of the trace recording waits for
                                     the calibration journal to publish past it, at a stop too;
