@@ -50,7 +50,7 @@ use karyos_archive::integrity::trust::{
     TrustRoot,
 };
 use karyos_archive::integrity::verify::{
-    Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, Residency, Verification, verify,
+    Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, RangeReport, Residency, Verification, verify,
 };
 use karyos_archive::segment::{
     SegmentError, SegmentStore, SyncPolicy, floor_of, recorded_geometry,
@@ -1290,6 +1290,47 @@ struct Checked {
     /// The locations the trust file names as this directory's: its
     /// Archive and its `local` stores; empty without a trust file.
     local: BTreeSet<[u8; 32]>,
+    /// The unsealed ranges that hold a loss their recording recorded
+    /// (karyos#1380).
+    losses: Vec<UnsealedLoss>,
+}
+
+/// An unsealed range that holds a loss its recording recorded: the
+/// reason it is unsealed, read from the recording's store and from
+/// nothing else (karyos#1380). A seal's range is read whole from the
+/// store, which serves nothing across a recorded loss, so the Archive
+/// seals nothing of the recording from its last seal before the loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsealedLoss {
+    /// The recording.
+    pub recording: u64,
+    /// The unsealed range's start.
+    pub start: u64,
+    /// The first loss the range holds, `[from, to)`.
+    pub loss: (u64, u64),
+}
+
+impl UnsealedLoss {
+    /// The loss `range` holds, if it is an unsealed range with one in
+    /// `losses`.
+    fn of(losses: &[Self], range: &RangeReport) -> Option<(u64, u64)> {
+        if range.outcome != Outcome::Unsealed {
+            return None;
+        }
+        losses
+            .iter()
+            .find(|loss| loss.recording == range.recording && loss.start == range.start)
+            .map(|loss| loss.loss)
+    }
+
+    /// What the report states of an unsealed range that holds the loss
+    /// `[from, to)`.
+    fn statement((from, to): (u64, u64)) -> String {
+        format!(
+            "the recording recorded the loss of [{from}, {to}), and its sealing stopped at \
+             its last seal before that loss: no seal is made of a range that holds one"
+        )
+    }
 }
 
 impl Checked {
@@ -1420,6 +1461,26 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
     let verification = verify(&evidence, |recording, start, end| {
         stores.read(recording, start, end)
     });
+    // Why an unsealed range is unsealed, where the recording's store
+    // says: the first loss it recorded inside the range (karyos#1380).
+    let mut losses = Vec::new();
+    for range in &verification.ranges {
+        if range.outcome != Outcome::Unsealed {
+            continue;
+        }
+        if let Some(store) = stores.store(range.recording)?
+            && let Some(&loss) = store
+                .gaps()
+                .iter()
+                .find(|(from, to)| *to > range.start && *from < range.end)
+        {
+            losses.push(UnsealedLoss {
+                recording: range.recording,
+                start: range.start,
+                loss,
+            });
+        }
+    }
     match stores.error {
         Some(error) => Err(error),
         None => {
@@ -1434,6 +1495,7 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
                 verification,
                 records,
                 local,
+                losses,
             })
         }
     }
@@ -1453,7 +1515,7 @@ fn custody_name(custody: Option<Custody>) -> &'static str {
 
 /// The report as text: one line per range, then the coverage.
 #[must_use]
-pub fn text(verification: &Verification) -> String {
+pub fn text(verification: &Verification, losses: &[UnsealedLoss]) -> String {
     let mut out = String::new();
     for range in &verification.ranges {
         let _ = write!(
@@ -1485,6 +1547,8 @@ pub fn text(verification: &Verification) -> String {
         }
         if let Some(statement) = range.outcome.statement() {
             let _ = write!(out, ": {statement}");
+        } else if let Some(loss) = UnsealedLoss::of(losses, range) {
+            let _ = write!(out, ": {}", UnsealedLoss::statement(loss));
         }
         out.push('\n');
     }
@@ -1519,7 +1583,7 @@ pub fn text(verification: &Verification) -> String {
 /// The report as one JSON object, with integrity and time in separate
 /// fields.
 #[must_use]
-pub fn json(verification: &Verification) -> String {
+pub fn json(verification: &Verification, losses: &[UnsealedLoss]) -> String {
     let mut out = String::from("{\"integrity\":[");
     for (index, range) in verification.ranges.iter().enumerate() {
         if index > 0 {
@@ -1535,6 +1599,8 @@ pub fn json(verification: &Verification) -> String {
         let statement = range
             .outcome
             .statement()
+            .map(str::to_owned)
+            .or_else(|| UnsealedLoss::of(losses, range).map(UnsealedLoss::statement))
             .map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         let _ = write!(
             out,
@@ -1863,14 +1929,14 @@ pub fn run_verify(
     match checked(&parsed, Chain::Integrity).and_then(|checked| {
         let time = time_report(&parsed)?;
         let copies = copies_report(&parsed, checked.accepted(), &checked.local)?;
-        Ok((checked.verification, time, copies))
+        Ok((checked.verification, checked.losses, time, copies))
     }) {
-        Ok((verification, time, copies)) => {
+        Ok((verification, losses, time, copies)) => {
             let report = match (&time, parsed.json) {
-                (None, true) => json(&verification),
-                (None, false) => text(&verification),
+                (None, true) => json(&verification, &losses),
+                (None, false) => text(&verification, &losses),
                 (Some(time), true) => {
-                    let integrity = json(&verification);
+                    let integrity = json(&verification, &losses);
                     let field = "\"time\":\"not_evaluated\"";
                     match integrity.rfind(field) {
                         Some(at) => format!(
@@ -1885,7 +1951,7 @@ pub fn run_verify(
                     }
                 }
                 (Some(time), false) => {
-                    let integrity = text(&verification);
+                    let integrity = text(&verification, &losses);
                     let head = integrity
                         .strip_suffix("time evidence: not evaluated by the integrity verifier\n")
                         .unwrap_or(&integrity);

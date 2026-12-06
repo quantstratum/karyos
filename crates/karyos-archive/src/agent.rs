@@ -75,7 +75,7 @@ use crate::integrity::damage::{
 };
 use crate::integrity::journal::{IntegrityError, IntegrityJournal};
 use crate::integrity::ledger::{Ledger, read_entries};
-use crate::integrity::sealer::{self, SealSource, Sealer};
+use crate::integrity::sealer::{self, SealSource, Sealer, SealingStop, SealingStopped};
 use crate::integrity::signing::{
     HeadSigner, HeadSigning, Offered, SignerUnavailable, SigningConfig,
 };
@@ -609,6 +609,16 @@ pub enum Event {
     /// at every start, with the sealed ranges gone below a recording's
     /// end, which this event cannot name.
     IndexShortened(crate::integrity::damage::ShortenedIndex),
+    /// The sealing of a recording stopped short of its end: the range
+    /// that was due could not be read from its store, which a loss the
+    /// recording recorded or a failed store causes, and nothing of it
+    /// past its last seal is sealed (karyos#1380). The recording goes on;
+    /// the verifier reports its tail `unsealed`. Sent once for a
+    /// recording, while it records or at its stop;
+    /// [`ArchiveHandle::sealing_stops`] holds them whatever the event
+    /// queue dropped, and [`ArchiveHandle::sealing_stopped_at_start`]
+    /// what every later start finds.
+    SealingStopped(SealingStopped),
 }
 
 /// A replay that ended by itself; its target was told with
@@ -1122,6 +1132,10 @@ pub struct ArchiveHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+/// How many recordings whose sealing stopped
+/// [`ArchiveHandle::sealing_stops`] keeps whole; the count goes on.
+pub const SEALING_STOPS_KEPT: usize = 1024;
+
 /// The agent's counters, each sticky at `u64::MAX` rather than wrapping.
 #[derive(Debug, Default)]
 struct Counts {
@@ -1154,6 +1168,15 @@ struct Counts {
     /// The sealed ranges this start found missing from the directory
     /// (karyos#1376).
     missing_at_start: std::sync::Mutex<Vec<MissingSealed>>,
+    /// Recordings whose sealing stopped while this Archive ran
+    /// (karyos#1380).
+    sealing_stopped: AtomicU64,
+    /// The first [`SEALING_STOPS_KEPT`] of them, kept whole for
+    /// [`ArchiveHandle::sealing_stops`].
+    sealing_stops: std::sync::Mutex<Vec<SealingStopped>>,
+    /// The stopped recordings this start found unsealed past a recorded
+    /// loss (karyos#1380).
+    unsealed_at_start: std::sync::Mutex<Vec<SealingStopped>>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
 }
@@ -1866,6 +1889,59 @@ impl ArchiveHandle {
             .unwrap_or_default()
     }
 
+    /// Recordings whose sealing stopped short of their end while this
+    /// Archive ran: each counted once, when a range of it that was due
+    /// could not be read from its store (karyos#1380). A recording is
+    /// counted after it is kept for [`ArchiveHandle::sealing_stops`]: read
+    /// this first and the stops second, and the first `n` kept stops are
+    /// the `n` counted. Always 0 without a `seal_interval`.
+    #[must_use]
+    pub fn sealing_stopped(&self) -> u64 {
+        self.counts.sealing_stopped.load(Ordering::Relaxed)
+    }
+
+    /// Those recordings, in the order found, with where their sealed
+    /// ranges end and why, whatever the event queue dropped: the first
+    /// [`SEALING_STOPS_KEPT`] of them, of which
+    /// [`ArchiveHandle::sealing_stopped`] is the count (karyos#1380).
+    ///
+    /// Only an asynchronous recording records a loss
+    /// ([`Mode::Async`]); a required one never does. One found at a
+    /// recording's stop by a shutdown is not here: the handle is gone by
+    /// then, and the next start lists it.
+    #[must_use]
+    pub fn sealing_stops(&self) -> Vec<SealingStopped> {
+        self.counts
+            .sealing_stops
+            .lock()
+            .map(|stops| stops.clone())
+            .unwrap_or_default()
+    }
+
+    /// The stopped recordings this start found with a recorded loss at or
+    /// past the end of their sealed ranges and below their stop: their
+    /// sealing stopped at that loss, and nothing past their last seal is
+    /// sealed. Each with where its seals end, its stop, and the loss, in
+    /// catalog order (karyos#1380).
+    ///
+    /// Read from what the directory holds, at every start: the catalog's
+    /// mark of a recording with a loss, the journal's sealed end, and the
+    /// losses the recording's store records, for which only the stores of
+    /// such recordings are opened, read only. A recording whose store
+    /// does not open is not listed here. A tail unsealed for another
+    /// reason (a store that failed while it recorded) cannot be told from
+    /// the directory and is not listed: [`ArchiveHandle::sealing_stops`]
+    /// has it while the Archive that found it runs. Always empty without
+    /// a `seal_interval`.
+    #[must_use]
+    pub fn sealing_stopped_at_start(&self) -> Vec<SealingStopped> {
+        self.counts
+            .unsealed_at_start
+            .lock()
+            .map(|unsealed| unsealed.clone())
+            .unwrap_or_default()
+    }
+
     /// The sealed ranges this start found missing from the directory, by
     /// recording and then by position, each run of adjoining ranges once:
     /// bytes the integrity journal seals for a recording of the catalog
@@ -2490,6 +2566,15 @@ fn run<D>(
             }
         }
     }
+    // The stopped recordings whose seals end at a loss they recorded:
+    // reported at every start, and never a condition of it (karyos#1380).
+    if let Some(integrity) = state.integrity.as_ref() {
+        let unsealed =
+            unsealed_past_a_loss(&state.disk, &state.dir, &state.catalog, &integrity.journal);
+        if let Ok(mut reported) = outbox.counts.unsealed_at_start.lock() {
+            *reported = unsealed;
+        }
+    }
     if let Some((mut book, policy)) = book
         && let Some(integrity) = state.integrity.as_mut()
     {
@@ -2526,6 +2611,7 @@ fn run<D>(
         // Control path work, after the recorders: sealing reads what they
         // made durable.
         worked |= state.integrity_duty(now());
+        state.report_sealing_stops(outbox);
         // Sealed ranges to the replicas that asked (ADR-0091; karyos#1113).
         #[cfg(not(test))]
         {
@@ -2632,6 +2718,12 @@ struct Integrity<D: Disk> {
     journal: IntegrityJournal<D>,
     sealer: Sealer,
     tracked: std::collections::BTreeSet<u64>,
+    /// The recordings whose sealing stopped, found since the agent last
+    /// reported them (karyos#1380).
+    stops: Vec<SealingStopped>,
+    /// The active recordings already found so: each is reported once,
+    /// though its range comes due again at every interval.
+    stopped: std::collections::BTreeSet<u64>,
     /// Set by the first failure: the journal is left as it is and nothing
     /// more is sealed, so the recorders never wait on it. The verifier
     /// then reports the unsealed tail.
@@ -2704,6 +2796,8 @@ impl<D: Disk> Integrity<D> {
             journal,
             sealer: Sealer::new(interval),
             tracked: std::collections::BTreeSet::new(),
+            stops: Vec::new(),
+            stopped: std::collections::BTreeSet::new(),
             failed: false,
         })
     }
@@ -2763,11 +2857,12 @@ impl<D: Disk> Integrity<D> {
     /// Seals what is due, one recording at a time from its own store. A
     /// range its store cannot serve (a recorded gap, a failed store) stops
     /// that recording's sealing only, leaving its unsealed tail for the
-    /// verifier; a failure of the journal itself returns false.
+    /// verifier, and is noted for the agent to report (karyos#1380); a
+    /// failure of the journal itself returns false.
     fn seal(&mut self, active: &mut [Active<D>], now: u64) -> bool {
         let ids: Vec<u64> = self.tracked.iter().copied().collect();
         for id in ids {
-            let mut unreadable = false;
+            let mut unread = None;
             let sealed = sealer::run_recording(
                 &mut self.sealer,
                 &mut self.journal,
@@ -2775,14 +2870,19 @@ impl<D: Disk> Integrity<D> {
                 id,
                 |id, start, end| {
                     let read = read_range(active, id, start, end);
-                    unreadable = read.is_err();
+                    if let Err(error) = &read {
+                        unread = Some(unread_range(id, start, end, error));
+                    }
                     read
                 },
             );
-            match sealed {
-                Ok(_) => {}
-                Err(_) if unreadable => self.untrack(id),
-                Err(_) => return false,
+            match (sealed, unread) {
+                (Ok(_), _) => {}
+                (Err(_), Some(stopped)) => {
+                    self.untrack(id);
+                    self.note_stopped(stopped);
+                }
+                (Err(_), None) => return false,
             }
         }
         true
@@ -2792,6 +2892,30 @@ impl<D: Disk> Integrity<D> {
     fn untrack(&mut self, id: u64) {
         self.tracked.remove(&id);
         let _ = self.sealer.untrack(id);
+    }
+
+    /// Notes that the store of `id` failed with `written` in it: its
+    /// sealing stops where its seals end, when that is below `written`.
+    fn store_failed(&mut self, id: u64, start: u64, written: u64) {
+        let sealed = self.journal.sealed_end(id).unwrap_or(start);
+        if sealed < written {
+            self.note_stopped(SealingStopped::new(
+                id,
+                sealed,
+                written,
+                SealingStop::Unreadable,
+            ));
+        }
+        self.stopped.remove(&id);
+    }
+
+    /// Notes that a recording's sealing stopped, once for a recording: it
+    /// is tracked again by its next durable write, and its range fails
+    /// the same at every interval.
+    fn note_stopped(&mut self, stopped: SealingStopped) {
+        if self.stopped.insert(stopped.recording) {
+            self.stops.push(stopped);
+        }
     }
 }
 
@@ -3818,6 +3942,9 @@ where
         for id in gone {
             integrity.untrack(id);
         }
+        integrity
+            .stopped
+            .retain(|id| active.iter().any(|recording| recording.id == *id));
         for recording in &self.active {
             let store = recording.recorder.store();
             ok &= integrity.written(recording.id, store.start(), store.durable(), now);
@@ -3877,6 +4004,26 @@ where
         !changes.is_empty() || integrity.journal.head() != before
     }
 
+    /// Reports the recordings whose sealing stopped since the last call,
+    /// found by the sealing duty or at a recording's stop: kept for the
+    /// handle, counted and sent as events (karyos#1380). Kept before it
+    /// is counted: a reader of the count that then reads the kept stops
+    /// finds every one it counted, up to what is kept.
+    fn report_sealing_stops(&mut self, outbox: &Outbox) {
+        let Some(integrity) = self.integrity.as_mut() else {
+            return;
+        };
+        for stopped in integrity.stops.drain(..) {
+            if let Ok(mut stops) = outbox.counts.sealing_stops.lock()
+                && stops.len() < SEALING_STOPS_KEPT
+            {
+                stops.push(stopped);
+            }
+            count(&outbox.counts.sealing_stopped);
+            outbox.send(Event::SealingStopped(stopped));
+        }
+    }
+
     fn duty(&mut self, outbox: &Outbox, now: u64) -> bool {
         let mut worked = false;
         let mut index = 0;
@@ -3925,11 +4072,26 @@ where
                                 now,
                             )
                         }
-                        None => Event::Failed {
-                            id: recording.id,
-                            failure: Failure::Store,
-                            position: recording.recorder.store().written(),
-                        },
+                        None => {
+                            let store = recording.recorder.store();
+                            // Its sealing stops with it (karyos#1380).
+                            if let Some(integrity) = self
+                                .integrity
+                                .as_mut()
+                                .filter(|integrity| !integrity.failed)
+                            {
+                                integrity.store_failed(
+                                    recording.id,
+                                    store.start(),
+                                    store.written(),
+                                );
+                            }
+                            Event::Failed {
+                                id: recording.id,
+                                failure: Failure::Store,
+                                position: store.written(),
+                            }
+                        }
                     }
                 }
             };
@@ -5571,6 +5733,8 @@ fn seal_last<D: Disk>(
         // The store's own failure, not the journal's: the range stays
         // unsealed and the close reports the failure.
         integrity.untrack(id);
+        let store = recorder.store();
+        integrity.store_failed(id, store.start(), store.written());
         return true;
     };
     let start = recorder.store().start();
@@ -5580,7 +5744,7 @@ fn seal_last<D: Disk>(
         return false;
     }
     let store = recorder.store_mut();
-    let mut unreadable = false;
+    let mut unread = None;
     let sealed = sealer::run_recording(
         &mut integrity.sealer,
         &mut integrity.journal,
@@ -5588,12 +5752,88 @@ fn seal_last<D: Disk>(
         id,
         |_, start, end| {
             let read = read_store(store, start, end);
-            unreadable = read.is_err();
+            if let Err(error) = &read {
+                unread = Some(unread_range(id, start, end, error));
+            }
             read
         },
     );
     integrity.untrack(id);
-    sealed.is_ok() || unreadable
+    // The closing seal that a recorded loss or a failed store refuses is
+    // the last thing the recording's sealing says: noted unless its
+    // sealing duty already did, and the recording leaves the set of those
+    // found so (karyos#1380).
+    if let Some(stopped) = unread {
+        integrity.note_stopped(stopped);
+    }
+    integrity.stopped.remove(&id);
+    sealed.is_ok() || unread.is_some()
+}
+
+/// What a read of `[start, end)` of `recording` that failed says of its
+/// sealing: the loss the store names, or a range it could not serve.
+fn unread_range(recording: u64, start: u64, end: u64, error: &std::io::Error) -> SealingStopped {
+    let reason = match error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<SegmentError>())
+    {
+        Some(SegmentError::Gap { from, to }) => SealingStop::RecordedLoss {
+            from: *from,
+            to: *to,
+        },
+        _ => SealingStop::Unreadable,
+    };
+    SealingStopped::new(recording, start, end, reason)
+}
+
+/// The stopped recordings whose sealed ranges end below their stop at a
+/// loss they recorded: what [`ArchiveHandle::sealing_stopped_at_start`]
+/// reports (karyos#1380).
+///
+/// A candidate is a recording the catalog stopped with a loss and whose
+/// seals, where the journal says they end, stop below its stop. Only a
+/// candidate's store is opened, read only, for the losses it records: the
+/// seal that was due began where the seals end, so the first loss ending
+/// past that point is the one its read met. A store that does not open
+/// lists nothing here.
+fn unsealed_past_a_loss<D: Disk + Clone>(
+    disk: &D,
+    dir: &Path,
+    catalog: &Catalog<D>,
+    journal: &IntegrityJournal<D>,
+) -> Vec<SealingStopped> {
+    let mut found = Vec::new();
+    for recording in catalog.recordings() {
+        let Some(stop) = recording.stop.filter(|stop| stop.incomplete) else {
+            continue;
+        };
+        let sealed = journal.sealed_end(recording.id).unwrap_or(recording.start);
+        if sealed >= stop.position {
+            continue;
+        }
+        let Ok(store) = SegmentStore::open_verified(
+            disk.clone(),
+            dir,
+            recording.id,
+            recording.geometry,
+            SyncPolicy::None,
+        ) else {
+            continue;
+        };
+        if let Some(&(from, to)) = store
+            .gaps()
+            .iter()
+            .find(|(from, to)| *to > sealed && *from < stop.position)
+        {
+            found.push(SealingStopped {
+                recording: recording.id,
+                sealed,
+                end: stop.position,
+                reason: SealingStop::RecordedLoss { from, to },
+            });
+        }
+    }
+    found
 }
 
 /// `recording` and where it ends now.

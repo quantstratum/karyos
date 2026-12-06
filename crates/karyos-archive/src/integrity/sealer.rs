@@ -341,6 +341,58 @@ impl Sealer {
     }
 }
 
+/// Why the sealing of a recording stopped short of its end (karyos#1380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SealingStop {
+    /// The range that was due holds a loss the recording recorded,
+    /// `[from, to)`: a seal's range is read whole from the recording's
+    /// store, which serves nothing across a recorded loss. The loss
+    /// stays, so nothing of the recording past its last seal is sealed.
+    RecordedLoss {
+        /// The loss's start.
+        from: u64,
+        /// Its end.
+        to: u64,
+    },
+    /// The recording's store failed, or could not serve the range for a
+    /// reason other than a recorded loss.
+    Unreadable,
+}
+
+/// A recording whose sealing stopped: nothing of it at or after `sealed`
+/// is sealed, and the verifier reports that tail `unsealed`
+/// (karyos#1380).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SealingStopped {
+    /// The recording.
+    pub recording: u64,
+    /// Where its sealed ranges end: where the range that could not be
+    /// sealed starts, which is the recording's start when nothing of it
+    /// is sealed.
+    pub sealed: u64,
+    /// Where the recording ended when this was found: the end of the
+    /// range that was due, or its stop at a start. A recording still
+    /// written grows past it.
+    pub end: u64,
+    /// Why.
+    pub reason: SealingStop,
+}
+
+impl SealingStopped {
+    /// `recording`, unsealed over `[sealed, end)` for `reason`.
+    #[must_use]
+    pub const fn new(recording: u64, sealed: u64, end: u64, reason: SealingStop) -> Self {
+        Self {
+            recording,
+            sealed,
+            end,
+            reason,
+        }
+    }
+}
+
 /// Seals every range due at `now_ns`: `read` returns the bytes of
 /// `[start, end)` of a recording, and each range's seal is appended to
 /// `journal`. Stops at the first failure, which leaves the failed range

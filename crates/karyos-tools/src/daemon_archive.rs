@@ -50,6 +50,7 @@ use karyos_archive::control::{
     self, ControlMessage, ControlResponse, ResponseCode, StartRecording, StopRecording,
 };
 use karyos_archive::disk::StdDisk;
+use karyos_archive::integrity::sealer::{SealingStop, SealingStopped};
 use karyos_archive::recorder::Mode;
 use karyos_archive::server::{
     ArchiveHost, ControlServer, HostRecording, HostRefusal, MAX_REQUEST, RequestSource,
@@ -563,6 +564,12 @@ pub struct DaemonArchive {
     /// The sealed ranges the agent's start found missing from the archive
     /// directory, still to log; none once logged (karyos#1376).
     missing_at_start: Vec<karyos_archive::integrity::damage::MissingSealed>,
+    /// The stopped recordings the agent's start found unsealed past a loss
+    /// they recorded, still to log; none once logged (karyos#1380).
+    unsealed_at_start: Vec<SealingStopped>,
+    /// The recordings whose sealing stopped while this Archive ran, as
+    /// last logged: a growth is logged (karyos#1380).
+    sealing_stopped: u64,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -733,6 +740,7 @@ impl DaemonArchive {
             agent.recordings_in_conflict_at_start(),
         );
         let missing_at_start = agent.sealed_ranges_missing_at_start();
+        let unsealed_at_start = agent.sealing_stopped_at_start();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -749,6 +757,8 @@ impl DaemonArchive {
             chained_at_start,
             conflict_at_start,
             missing_at_start,
+            unsealed_at_start,
+            sealing_stopped: 0,
             trace,
             trace_wait: options
                 .trace
@@ -813,6 +823,8 @@ impl DaemonArchive {
         self.report_signing();
         self.report_chained_at_start();
         self.report_missing_at_start();
+        self.report_unsealed_at_start();
+        self.report_sealing_stopped();
         // A request served counts as work, so the idle strategy does not
         // back off while requests arrive.
         work.map(|work| {
@@ -905,6 +917,64 @@ impl DaemonArchive {
              gone or the recordings stop below them; the Archive started and records, \
              `karyos-catalog verify` checks the directory, and every start reports this"
         );
+    }
+
+    /// Logs, once, the stopped recordings the agent's start found with
+    /// their sealed ranges ending at a loss they recorded
+    /// ([`ArchiveHandle::sealing_stopped_at_start`]; karyos#1380): one
+    /// warning, whatever their number, with their count and the first
+    /// [`UNSEALED_LOGGED`] named, each as `recording R [sealed, end)
+    /// unsealed: it recorded the loss of [from, to)`. The handle holds
+    /// them all. Every start writes the line for as long as such a
+    /// recording is in the catalog: nothing seals those bytes later.
+    ///
+    /// A start that found none logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_unsealed_at_start(&mut self) {
+        let unsealed = std::mem::take(&mut self.unsealed_at_start);
+        if unsealed.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            recordings = unsealed.len(),
+            listed = %sealing_stops_logged(&unsealed),
+            "archive recordings are unsealed from where a loss they recorded stopped their \
+             sealing: no seal covers these ranges, which `karyos-catalog verify` reports \
+             `unsealed`; the Archive started and records, and every start reports this"
+        );
+    }
+
+    /// Logs the recordings whose sealing stopped since the last cycle
+    /// ([`ArchiveHandle::sealing_stopped`]; karyos#1380): one warning for
+    /// those a cycle finds, with their count and the first
+    /// [`UNSEALED_LOGGED`] named with the reason, a loss the recording
+    /// recorded or a store that could not be read. The recordings go on;
+    /// nothing of them past their last seal is sealed.
+    fn report_sealing_stopped(&mut self) {
+        let agent = self.server.agent();
+        let stopped = agent.sealing_stopped();
+        if stopped <= self.sealing_stopped {
+            return;
+        }
+        // The count was read first: every stop it counts is kept by now,
+        // and one kept since is the next cycle's, with its count.
+        let stops = agent.sealing_stops();
+        let logged = usize::try_from(self.sealing_stopped).unwrap_or(usize::MAX);
+        let counted = usize::try_from(stopped)
+            .unwrap_or(usize::MAX)
+            .min(stops.len());
+        // Past what the handle keeps, the count alone is logged.
+        let new = stops.get(logged..counted).unwrap_or_default();
+        tracing::warn!(
+            recordings = stopped.saturating_sub(self.sealing_stopped),
+            listed = %sealing_stops_logged(new),
+            "archive sealing stopped for these recordings: the range that was due could \
+             not be read from the recording's store, and nothing of the recording past \
+             its last seal is sealed; the recording goes on, and `karyos-catalog verify` \
+             reports the range `unsealed`"
+        );
+        self.sealing_stopped = stopped;
     }
 
     /// Logs the head signing's alarm when it changes: records uncovered
@@ -1091,6 +1161,38 @@ const MISSING_LOGGED: usize = 8;
 /// A missing sealed range: its recording, start, end and first seal
 /// record.
 type MissingRange = (u64, u64, u64, u64);
+
+/// The recordings one line of stopped sealing names at most
+/// (karyos#1380).
+const UNSEALED_LOGGED: usize = 8;
+
+/// What a line of stopped sealing says of `stops`: the first
+/// [`UNSEALED_LOGGED`] of them, each as `recording R [sealed, end)
+/// unsealed: ` and its reason, `it recorded the loss of [from, to)` or
+/// `its store could not be read`.
+fn sealing_stops_logged(stops: &[SealingStopped]) -> String {
+    use std::fmt::Write as _;
+
+    let mut listed = String::new();
+    for (index, stopped) in stops.iter().take(UNSEALED_LOGGED).enumerate() {
+        if index > 0 {
+            listed.push_str("; ");
+        }
+        // Writing to a `String` does not fail.
+        let _ = write!(
+            listed,
+            "recording {} [{}, {}) unsealed: ",
+            stopped.recording, stopped.sealed, stopped.end
+        );
+        let _ = match stopped.reason {
+            SealingStop::RecordedLoss { from, to } => {
+                write!(listed, "it recorded the loss of [{from}, {to})")
+            }
+            _ => write!(listed, "its store could not be read"),
+        };
+    }
+    listed
+}
 
 /// What the line of missing sealed ranges says of `missing`, which is in
 /// order of recording: how many recordings they are of, and the first
@@ -1550,6 +1652,32 @@ mod tests {
         assert_eq!(named[7], "recording 7 [0, 8) seal record 70");
         let (recordings, listed) = missing_logged(&ranges[..8]);
         assert_eq!((recordings, listed.split("; ").count()), (7, 8));
+    }
+
+    /// A line of stopped sealing names each recording with its unsealed
+    /// range and its reason, [`UNSEALED_LOGGED`] at most, in the order
+    /// given (karyos#1380).
+    #[test]
+    fn a_line_of_stopped_sealing_names_at_most_its_cap_with_each_reason() {
+        fn stopped(recording: u64, reason: SealingStop) -> SealingStopped {
+            SealingStopped::new(recording, 4096, 8192, reason)
+        }
+        assert_eq!(UNSEALED_LOGGED, 8);
+        assert_eq!(sealing_stops_logged(&[]), String::new());
+        let loss = SealingStop::RecordedLoss {
+            from: 4160,
+            to: 5120,
+        };
+        assert_eq!(
+            sealing_stops_logged(&[stopped(3, loss), stopped(5, SealingStop::Unreadable)]),
+            "recording 3 [4096, 8192) unsealed: it recorded the loss of [4160, 5120); \
+             recording 5 [4096, 8192) unsealed: its store could not be read"
+        );
+        let many: Vec<SealingStopped> = (1..=11).map(|id| stopped(id, loss)).collect();
+        let listed = sealing_stops_logged(&many);
+        let named: Vec<&str> = listed.split("; ").collect();
+        assert_eq!(named.len(), 8, "{listed}");
+        assert!(named[7].starts_with("recording 8 "), "{listed}");
     }
 
     /// An unreadable archive directory refuses the recording, never
