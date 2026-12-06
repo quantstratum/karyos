@@ -52,13 +52,10 @@ fn recv_one(socket: &mut PortableSocket, buffer: &mut [u8]) -> RecvResult {
     }
 }
 
-/// Records a skipped case with its reason (section 9).
-#[expect(
-    clippy::print_stderr,
-    reason = "section 9 records every skip with its reason in the test log"
-)]
+/// Records a skipped case with its reason (section 9), on a line that a
+/// log of the run holds (karyos#1401).
 fn skip(reason: &str) {
-    eprintln!("skip: {reason}");
+    crate::test_skip::skipped("host", reason);
 }
 
 const SENT_ONE: SendResult = SendResult::Sent {

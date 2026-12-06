@@ -460,10 +460,6 @@ impl RxHandler for Counting {
 /// by the program to the socket and arrives through the RX ring. Needs `CAP_NET_RAW`, `CAP_NET_ADMIN`,
 /// `CAP_BPF`; skipped where missing unless `KARYOS_XDP_REQUIRED` is set.
 #[cfg(all(feature = "xdp", target_os = "linux"))]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped kernel test says why on the test output"
-)]
 mod kernel {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
@@ -509,7 +505,7 @@ mod kernel {
         let xsk = match OsXsk::open(ifindex, 0, sizes) {
             Ok(xsk) => xsk,
             Err(error) if !required() => {
-                eprintln!("AF_XDP unavailable here ({error}); skipped");
+                crate::test_skip::skipped("xdp", format_args!("AF_XDP unavailable: {error}"));
                 return;
             }
             Err(error) => panic!("open: {error}"),
@@ -517,7 +513,7 @@ mod kernel {
         let mut attachment = match XdpAttachment::attach(ifindex, AttachMode::Generic, &[local]) {
             Ok(attachment) => attachment,
             Err(error) if !required() => {
-                eprintln!("XDP attach unavailable here ({error}); skipped");
+                crate::test_skip::skipped("xdp", format_args!("XDP attach unavailable: {error}"));
                 return;
             }
             Err(error) => panic!("attach: {error}"),
@@ -705,7 +701,7 @@ mod kernel {
             if required() {
                 panic!("veth setup failed with errno {errno}");
             }
-            eprintln!("veth setup unavailable here (errno {errno}); skipped");
+            crate::test_skip::skipped("xdp", format_args!("veth setup unavailable: errno {errno}"));
             return;
         }
         let kx0 = rustix::net::netdevice::name_to_index(
@@ -784,7 +780,10 @@ mod kernel {
             && operation != "xsk_bind"
             && !required()
         {
-            eprintln!("AF_XDP unavailable here ({operation}, errno {errno}); skipped");
+            crate::test_skip::skipped(
+                "xdp",
+                format_args!("AF_XDP unavailable: {operation}, errno {errno}"),
+            );
             return;
         }
         for choice in [XdpChoice::AfXdp, XdpChoice::AfXdpOrSockets] {
@@ -805,10 +804,16 @@ mod kernel {
 
     /// Under Docker's default capabilities (no `CAP_BPF`, no
     /// `CAP_NET_ADMIN`; the default job of CI) loading the program is
-    /// denied with `EPERM`, reported as a denial, never as absence.
+    /// denied with `EPERM`, reported as a denial, never as absence. Without
+    /// `KARYOS_XDP_EXPECT_DENIED` the test checks nothing, and says so: the
+    /// `xdp-denied` step of `scripts/linux-gate.sh` sets it.
     #[test]
     fn a_missing_privilege_is_reported_as_denied() {
         if std::env::var_os("KARYOS_XDP_EXPECT_DENIED").is_none() {
+            crate::test_skip::skipped(
+                "xdp",
+                "KARYOS_XDP_EXPECT_DENIED is not set: the denial is not checked",
+            );
             return;
         }
         let attached = XdpAttachment::attach(1, AttachMode::Generic, &[]);

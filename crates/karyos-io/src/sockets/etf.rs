@@ -156,8 +156,4 @@ impl EtfSocket {
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped kernel test says why on the test output"
-)]
 mod tests;

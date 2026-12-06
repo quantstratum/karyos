@@ -53,13 +53,10 @@ fn recv_one(socket: &mut LinuxSocket, buffer: &mut [u8]) -> RecvResult {
     }
 }
 
-/// Records a skipped case with its reason (section 9).
-#[expect(
-    clippy::print_stderr,
-    reason = "section 9 records every skip with its reason in the test log"
-)]
+/// Records a skipped case with its reason (section 9), on a line that a
+/// log of the run holds (karyos#1401).
 pub(crate) fn skip(reason: &str) {
-    eprintln!("skip: {reason}");
+    crate::test_skip::skipped("host", reason);
 }
 
 /// The hand typed errno values of `ops.rs` equal `rustix`'s on Linux.

@@ -122,6 +122,7 @@ fn state(raw: u64) -> String {
         6 => Some("probe_failed".to_owned()),
         7 => Some("below_request".to_owned()),
         8 => Some("unverified".to_owned()),
+        9 => Some("inconclusive".to_owned()),
         other => Some(format!("reason_{other}")),
     };
     match (reason, detail) {
@@ -188,6 +189,13 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    /// A probe that could not conclude is named, with no detail
+    /// (karyos#1401).
+    #[test]
+    fn an_inconclusive_probe_is_named() {
+        assert_eq!(state(2 | 9 << 8), "fallback(inconclusive)");
     }
 
     /// Codes this version does not know are shown by number, and a gauge it

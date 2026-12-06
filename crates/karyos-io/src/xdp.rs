@@ -132,10 +132,6 @@ mod tests {
     /// `KARYOS_XDP_REQUIRED` is set.
     #[cfg(all(feature = "xdp", target_os = "linux"))]
     #[test]
-    #[expect(
-        clippy::print_stderr,
-        reason = "a skipped kernel test says why on the test output"
-    )]
     fn the_object_passes_the_kernel_verifier() {
         match load() {
             Ok(ebpf) => {
@@ -146,7 +142,10 @@ mod tests {
                 if std::env::var_os("KARYOS_XDP_REQUIRED").is_none()
                     && environment_denied(&error) =>
             {
-                eprintln!("XDP load denied by this environment ({error}); skipped");
+                crate::test_skip::skipped(
+                    "xdp",
+                    format_args!("XDP load denied by this environment: {error}"),
+                );
             }
             Err(error) => panic!("load: {error}"),
         }

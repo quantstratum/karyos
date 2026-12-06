@@ -2479,7 +2479,7 @@ fn multicast_joins() -> bool {
             socket.join_multicast_v4(&Ipv4Addr::new(239, 8, 99, 1), &Ipv4Addr::UNSPECIFIED)
         });
     if let Err(error) = &joined {
-        eprintln!("SKIP: no multicast ({error})");
+        crate::test_ports::skipped("host", format_args!("no multicast: {error}"));
     }
     joined.is_ok()
 }

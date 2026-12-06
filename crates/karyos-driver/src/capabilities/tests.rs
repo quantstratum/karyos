@@ -108,6 +108,12 @@ fn a_state_packs_its_code_reason_and_detail() {
         state_code(CapabilityState::Fallback(Reason::Unverified)),
         2 | 8 << 8
     );
+    // A probe that could not conclude has a code of its own and no detail
+    // (karyos#1401).
+    assert_eq!(
+        state_code(CapabilityState::Fallback(Reason::Inconclusive)),
+        2 | 9 << 8
+    );
 }
 
 /// An endpoint gets its gauges when it appears, keyed by its instance;
