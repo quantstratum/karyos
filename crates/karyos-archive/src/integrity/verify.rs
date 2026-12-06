@@ -737,7 +737,7 @@ impl Scrub {
 /// `O((ranges + purges) log ranges)` however many purges a recording has.
 /// The offload, restore and copy records of a chain's accepted prefix,
 /// by recording, for [`Residency`].
-struct Offloads<'a> {
+pub(super) struct Offloads<'a> {
     /// Offload and restore records, in chain order, with their positions.
     events: std::collections::BTreeMap<u64, Vec<(usize, &'a SealRecord)>>,
     /// The positions of copy records, in order.
@@ -745,7 +745,7 @@ struct Offloads<'a> {
 }
 
 impl<'a> Offloads<'a> {
-    fn of(records: &'a [SealRecord], in_prefix: &impl Fn(u64) -> bool) -> Self {
+    pub(super) fn of(records: &'a [SealRecord], in_prefix: &impl Fn(u64) -> bool) -> Self {
         let mut events: std::collections::BTreeMap<u64, Vec<(usize, &SealRecord)>> =
             std::collections::BTreeMap::new();
         let mut copies: std::collections::BTreeMap<u64, Vec<usize>> =
@@ -772,7 +772,7 @@ impl<'a> Offloads<'a> {
     /// remotely: the last offload or restore record after it covering its
     /// range is an offload, and a copy record of the recording is chained
     /// between the range and that offload.
-    fn covering(&self, position: usize, record: &SealRecord) -> Option<&'a SealRecord> {
+    pub(super) fn covering(&self, position: usize, record: &SealRecord) -> Option<&'a SealRecord> {
         let last = self
             .events
             .get(&record.subject)?
@@ -795,7 +795,7 @@ impl<'a> Offloads<'a> {
     }
 }
 
-fn purges_by_range<'a>(
+pub(super) fn purges_by_range<'a>(
     records: &'a [SealRecord],
     in_prefix: &impl Fn(u64) -> bool,
 ) -> std::collections::BTreeMap<usize, &'a SealRecord> {

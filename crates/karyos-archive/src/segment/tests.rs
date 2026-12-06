@@ -2401,3 +2401,36 @@ fn a_restore_whose_lost_ranges_would_exceed_the_bound_is_refused() {
     assert_eq!(store.gaps.len(), MAX_GAPS);
     assert_eq!(store.gaps.first(), Some(&(40, 80)));
 }
+
+/// karyos#1376: a segment is listed when both its files are, under the
+/// names a store gives them; anything else in the directory is not one.
+#[test]
+fn a_listing_holds_the_segments_whose_two_files_are_listed() {
+    let names: Vec<String> = [
+        "0000000000000003-0000000000002000.seg",
+        "0000000000000003-0000000000002000.idx",
+        "0000000000000003-0000000000000000.idx",
+        "0000000000000003-0000000000000000.seg",
+        // One file of the two.
+        "0000000000000003-0000000000004000.seg",
+        "0000000000000003-0000000000006000.idx",
+        "000000000000000a-0000000000000000.seg",
+        "000000000000000a-0000000000000000.idx",
+        // Not a store's names.
+        "0000000000000003.floor",
+        "0000000000000003-0000000000002000.seg.restoring",
+        "3-2000.seg",
+        "3-2000.idx",
+        "000000000000000g-0000000000000000.seg",
+        "000000000000000g-0000000000000000.idx",
+        "catalog.kyc",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let listed = listed_segments(&names);
+    assert_eq!(
+        listed.into_iter().collect::<Vec<_>>(),
+        [(3, vec![0, 0x2000]), (10, vec![0])]
+    );
+}
