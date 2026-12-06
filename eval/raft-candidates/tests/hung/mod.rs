@@ -106,10 +106,16 @@ fn peers(command: &str) -> &str {
         .unwrap_or("")
 }
 
-/// Runs `program` with `args` for at most [`ANSWER`]: its standard
-/// output, or why there is none.
+/// Runs `program` with `args`: its standard output, read whole within
+/// [`ANSWER`] of the start, or why there is none. Nothing here waits past
+/// that: the exit is polled and the output received against the same
+/// deadline, and a program still running then is killed and reaped off
+/// this thread, as is the reader of an output a descendant keeps open.
+/// An exit that is not a success, a poll or a read that fails, are
+/// answers too.
 #[cfg(not(target_os = "linux"))]
-fn bounded(program: &str, args: &[&str]) -> Result<String, String> {
+pub fn bounded(program: &str, args: &[&str]) -> Result<String, String> {
+    let deadline = Instant::now() + ANSWER;
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -117,26 +123,49 @@ fn bounded(program: &str, args: &[&str]) -> Result<String, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("{program}: no output"))?;
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let start = Instant::now();
-    while matches!(child.try_wait(), Ok(None)) && start.elapsed() < ANSWER {
-        std::thread::sleep(Duration::from_millis(10));
+    let (sender, received) = std::sync::mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        // Detached: it ends when the output closes, whenever that is.
+        let _ = std::thread::spawn(move || {
+            let mut text = String::new();
+            let read = stdout.read_to_string(&mut text).map(|_| text);
+            let _ = sender.send(read);
+        });
     }
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = reader.join();
-        return Err(format!("{program}: no answer in {} s", ANSWER.as_secs()));
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => break Err(format!("{program}: no answer in {} s", ANSWER.as_secs())),
+            Err(error) => break Err(format!("{program}: {error}")),
+        }
+    };
+    let status = match exited {
+        Ok(status) => status,
+        Err(why) => {
+            let _ = child.kill();
+            let _ = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Err(why);
+        }
+    };
+    if !status.success() {
+        return Err(format!("{program}: {status}"));
     }
-    reader.join().map_err(|_| format!("{program}: unread"))
+    match received.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(error)) => Err(format!("{program}: {error}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "{program}: its output still open after {} s",
+            ANSWER.as_secs()
+        )),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(format!("{program}: no output"))
+        }
+    }
 }
 
 /// The host's load averages over 1, 5 and 15 minutes.

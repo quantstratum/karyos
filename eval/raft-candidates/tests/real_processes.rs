@@ -2504,6 +2504,36 @@ fn a_hung_runs_record_counts_the_clients_of_other_runs() {
     );
 }
 
+/// karyos#1383 (PR #1411 review): the record's commands answer within
+/// their bound whatever they do: one that does not exit, one whose
+/// output a descendant keeps open, one that fails. On the hosts where the
+/// record runs commands; Linux reads `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_records_commands_answer_within_their_bound() {
+    for (args, why) in [
+        (["-c", "sleep 30"], "no answer in 2 s"),
+        (["-c", "sleep 5 &"], "its output still open after 2 s"),
+        (["-c", "exit 3"], "exit status: 3"),
+    ] {
+        let start = std::time::Instant::now();
+        let answer = hung::bounded("sh", &args);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "{args:?}: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            answer.as_ref().is_err_and(|error| error.contains(why)),
+            "{args:?}: {answer:?}"
+        );
+    }
+    assert_eq!(
+        hung::bounded("sh", &["-c", "echo answered"]).as_deref(),
+        Ok("answered\n")
+    );
+}
+
 #[test]
 fn raft_a_stalled_smoke_run_is_run_again_and_a_defect_still_fails() {
     a_stalled_smoke_run_is_run_again_and_a_defect_still_fails("raft");
