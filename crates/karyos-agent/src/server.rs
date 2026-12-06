@@ -104,8 +104,9 @@
 //!   and uncertainties, and the calibrations the agent can see, each with
 //!   its validity range. A clock without a valid calibration reads
 //!   `{"state":"unavailable","reason":R}`, never a number, and no latency
-//!   is derived. No calibration producer exists until karyos#118: until
-//!   it lands, every clock reads `no_calibration` and `calibrations` is
+//!   is derived. The agent reads no calibration source (`karyos-tools
+//!   calibrate` produces calibrations, karyos#749, and the agent does not
+//!   read them): every clock reads `no_calibration` and `calibrations` is
 //!   empty with `"calibrations_unavailable":"no_producer"`, so a clocks
 //!   view legitimately shows no cross-host calibration. `rate-limits DIR`
 //!   answers [`json::rate_limits`]: per network publication, the rate

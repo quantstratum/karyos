@@ -1752,8 +1752,8 @@ fn join_version(out: &mut Out<'_>, version: &crate::registry::Version) {
 /// "uncertainty","calibration"}`, its calibration `{"state":"valid",
 /// "count":N}` or `{"state":"unavailable","reason":R}`, never a number a
 /// calibration does not justify. `calibrations_unavailable` says why the
-/// list is empty when the agent has no source of them (`"no_producer"`
-/// until karyos#118).
+/// list is empty when the agent has no source of them (`"no_producer"`,
+/// today: the agent reads no calibration source).
 #[must_use]
 pub fn clocks(read: &ClocksRead) -> String {
     let mut text = String::new();
