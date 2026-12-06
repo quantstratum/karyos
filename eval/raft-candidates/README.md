@@ -137,15 +137,20 @@ karyos#975 (the first two).
 
 The real-process tests judge a run's liveness on whatever host runs
 them: a smoke run's is that every client finished within the case's
-steps; a held run's is the election alone (another server led a later
-term within the hold's bound, and the held server was deposed). A held
-run does not require its clients to finish, since the hold spends some
-of the steps: a client it leaves unfinished is accounted for by the
-safety checks instead (its request was left by a server that stopped
-leading, lost by a core, sent again after a silence, or is with the
-server that still leads the term that took it), and a run in which no
-server took the request passes as "held run inconclusive on recovery"
-with how many clients, which is not the stalled host's verdict. A host that does not run the servers for longer than an
+steps; a held run's is the election alone: a server took a request and
+was held, another server led a later term within the hold's bound, and
+the held server was deposed. A run in which no server took any request
+has no hold, and fails that check as a liveness failure. A held run
+does not require its clients to finish, since the hold spends some of
+the steps. Its safety checks fail it for a request left with a server
+that no longer leads the term that took it, a proposal a core accepted
+and lost, or a request sent again after a silence; a request still
+unanswered with the server that leads the term that took it is
+accounted for. Only once a held run has passed its safety and election
+checks is a client that is neither counted: its last request no server
+took, it left no mark, and the run passes printing "held run
+inconclusive on recovery" with how many such clients. That is not the
+stalled host's verdict, which is never a pass. A host that does not run the servers for longer than an
 election timeout (another project's build, a disk that stalls a sync)
 can fail a liveness check that the cores would meet on a host that ran
 them. The runs therefore measure their own stall and say so:
@@ -175,8 +180,8 @@ them. The runs therefore measure their own stall and say so:
   excused: one leader a term, the same state at the same applied index,
   no proposal accepted and in no log entry, no silent retry, no request
   left with a server that no longer leads its term. A liveness failure
-  (a smoke run's unfinished client; a held run's missing election or
-  deposition) on a run that did not stall fails as before. A liveness failure on a
+  (a smoke run's unfinished client; a held run with no hold, no election
+  within the bound or no deposition) on a run that did not stall fails as before. A liveness failure on a
   stalled run is **inconclusive: host stalled**, printed with the
   figures, and the case is run once more inside the same test: the
   second run must pass; a second inconclusive run, or any failure, fails
