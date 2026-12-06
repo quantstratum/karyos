@@ -142,10 +142,16 @@ real-process runs therefore measure their own stall, say so, and run a
 case once more when a liveness check failed on a run that stalled;
 every other check fails the run whatever the host did.
 
-- **What each run checks.** The simulator's safety checks first, on
-  every run (`check::all` through `workloads::outcome`: one leader a
-  term, a linearizable history, no divergent prefix, and the rest), and
-  never excused; then, by kind of run:
+- **What each run checks.** The simulator's safety checks first
+  (`check::all` through `workloads::outcome`: one leader a term, a
+  linearizable history, no divergent prefix, and the rest), never
+  excused, on Linux only: they read every process's records in the order
+  of their stamps, and only Linux gives the processes one clock
+  (`w1::ONE_CLOCK`); elsewhere `host_monotonic_ns` in
+  `crates/karyos-sys/src/host_clock.rs` counts from each process's own
+  origin,
+  so the smoke and held runs there are judged per server only, as
+  before. Then, by kind of run:
   - a **smoke run** (`w1::smoke_judged`): every server up, no proposal
     a core accepted and in no log entry, no two servers with different
     states at the same applied index, never excused; its liveness is
@@ -234,10 +240,10 @@ every other check fails the run whatever the host did.
   a cluster that cannot elect, or a leader that is never deposed
   (`RAFT_EVAL_SEVER`), on a host that did not stall, fails at its first
   run. The judges' unit tests show a safety violation of the simulator
-  failing each kind of run whatever else holds.
+  failing each kind of run on Linux whatever else holds.
 - **Added and not changed.** Before karyos#1383 the smoke and held runs
   did not read the simulator's safety checks, and the smoke run did not
-  count silent retries; both are judged now. Not changed: the 6 s bound
+  count silent retries; both are judged now, the safety checks on Linux. Not changed: the 6 s bound
   of the smoke runs, the clients' retry delay of 400 ticks, every other
   check on a run that did not stall, and the allocation figures of the evidence lines (main and this
   change, 8 runs of each variant a side on one host, within each other's
