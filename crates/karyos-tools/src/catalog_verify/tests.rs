@@ -1180,10 +1180,10 @@ fn a_recovered_tail_longer_than_the_bound_is_sealed_in_several_ranges() {
 /// contradicts: a byte of the tail changed before the start that seals
 /// it leaves its range without a seal, and the start counts the
 /// recording unread, at that start and at the next. The range before it
-/// is sealed and marked. The verifier reports no range for the damaged
-/// bytes, before that start or after it: its view of the recording ends
-/// at the first write that does not match its checksum, and it reports
-/// what that view holds (ADR-0132; karyos#1391).
+/// is sealed and marked. The verifier reports the damaged bytes, before
+/// that start and after it, as an unsealed range of their own, from the
+/// end of what it could read to the stop the catalog records
+/// (ADR-0132; karyos#1391, karyos#1404).
 #[test]
 fn a_tail_its_index_contradicts_is_left_unsealed_and_reported() {
     use karyos_archive::agent::{AgentConfig, ArchiveHandle};
@@ -1204,27 +1204,190 @@ fn a_tail_its_index_contradicts_is_left_unsealed_and_reported() {
     bytes[10] = !bytes[10];
     std::fs::write(&path, &bytes).unwrap();
 
+    let damaged = format!(
+        "recording {id} [8192, 12288) unsealed unverifiable: the recording's files hold no \
+         readable data past 8192, and the catalog records its stop at 12288: these bytes are \
+         in no seal and cannot be checked"
+    );
     let (_, before, _) = run_verify_on(&dir);
     let lines = lines_of(&before, id);
-    assert_eq!(lines.len(), 2, "{before}");
+    assert_eq!(lines.len(), 3, "{before}");
     assert_eq!(
         lines[1],
         format!("recording {id} [4096, 8192) unsealed unverifiable")
     );
+    assert_eq!(lines[2], damaged);
     assert_eq!(start_sealing(&dir), (1, 1, 4096, 1));
     let (status, out, err) = run_verify_on(&dir);
     assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
     let lines = lines_of(&out, id);
-    assert_eq!(lines.len(), 2, "{out}");
+    assert_eq!(lines.len(), 3, "{out}");
     assert!(!lines[0].contains("sealed_at_recovery"), "{out}");
     let sealed = format!("recording {id} [4096, 8192) inconsistent seal=");
     assert!(lines[1].starts_with(&sealed), "{out}");
     assert!(lines[1].contains(" sealed_at_recovery reasons="), "{out}");
-    // The damaged range has no seal, so no range of the report ends past
-    // the last write that matches.
-    assert!(!out.contains("12288"), "{out}");
+    // The damaged range has no seal, so no mark, and reads as before.
+    assert_eq!(lines[2], damaged);
     assert_eq!(start_sealing(&dir), (0, 0, 0, 1));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1404: the report names every byte the catalog says a stopped
+/// recording recorded. The verifier reads a recording up to its first
+/// write that fails the checksum of its index, or to the end of its
+/// files; what lies between there and the recorded stop was in no line
+/// of the report. It is now an `unsealed` range of its own that says
+/// where the readable data ends and where the catalog's stop is, in the
+/// text report and in the `statement` of the JSON one, by the existing
+/// fields; like every unsealed range it changes no exit status. Here:
+/// a byte changed in an unsealed tail after the stop, a last segment cut
+/// short, and one whose files are gone. A sealed range the verifier no
+/// longer reaches is `inconsistent` with `shortened_index`, as it was,
+/// and only the bytes past the last seal get the new range. A recording
+/// whose files hold all of it gets none.
+#[test]
+fn verify_names_the_bytes_between_what_it_could_read_and_the_recorded_stop() {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+
+    /// What is done to a recording's files after its stop.
+    type Damage = fn(&Path, u64);
+
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    // The case; the writes its run sealed, of three; the damage; where
+    // the readable data then ends; where the new range starts.
+    let cases: [(&str, u8, Damage, u64, u64); 4] = [
+        (
+            "flipped",
+            1,
+            |dir, id| {
+                let path = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[10] = !bytes[10];
+                std::fs::write(&path, &bytes).unwrap();
+            },
+            8192,
+            8192,
+        ),
+        (
+            "cut",
+            1,
+            |dir, id| {
+                let path = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+                let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+                file.set_len(100).unwrap();
+            },
+            8192,
+            8192,
+        ),
+        (
+            "gone",
+            1,
+            |dir, id| {
+                for extension in ["seg", "idx"] {
+                    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.{extension}", 8192)))
+                        .unwrap();
+                }
+            },
+            8192,
+            8192,
+        ),
+        (
+            "sealed",
+            2,
+            |dir, id| {
+                let path = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes[10] = !bytes[10];
+                std::fs::write(&path, &bytes).unwrap();
+            },
+            0,
+            8192,
+        ),
+    ];
+    for (name, sealed, damage, readable, from) in cases {
+        let dir = std::env::temp_dir().join(format!(
+            "karyos-verify-unread-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = crashed_unsealed(&dir, geometry, 4096, 3, sealed);
+        // Stopped as recovered, at 12288, by an Archive that does not seal.
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+        agent.shutdown().unwrap();
+        // Whole: every byte is in a range, and none is the new one.
+        let (whole_status, whole, err) = run_verify_on(&dir);
+        assert_ne!(whole_status, EXIT_ERROR, "{name}: {err}");
+        assert!(!whole.contains("no readable data"), "{name}: {whole}");
+        let last = lines_of(&whole, id).pop().unwrap();
+        assert_eq!(
+            last,
+            format!(
+                "recording {id} [{}, 12288) unsealed unverifiable",
+                u64::from(sealed) * 4096
+            ),
+            "{name}"
+        );
+
+        damage(&dir, id);
+        let statement = format!(
+            "the recording's files hold no readable data past {readable}, and the catalog \
+             records its stop at 12288: these bytes are in no seal and cannot be checked"
+        );
+        let (status, out, err) = run_verify_on(&dir);
+        // An unsealed range changes no exit status: it is what the
+        // evidence makes it, here as before the damage unless a sealed
+        // range is now missing too, which is `inconsistent`.
+        let expected = if name == "sealed" {
+            EXIT_INCONSISTENT
+        } else {
+            whole_status
+        };
+        assert_eq!(status, expected, "{name}: {out}{err}");
+        let lines = lines_of(&out, id);
+        assert_eq!(
+            lines.last().unwrap(),
+            &format!("recording {id} [{from}, 12288) unsealed unverifiable: {statement}"),
+            "{name}: {out}"
+        );
+        assert_eq!(out.matches("no readable data").count(), 1, "{name}: {out}");
+        // Every byte up to the stop is in exactly one range, in order.
+        let mut at = 0;
+        for line in &lines {
+            let range = line.split(['[', ')']).nth(1).unwrap();
+            let (start, end) = range.split_once(", ").unwrap();
+            assert_eq!(start.parse::<u64>().unwrap(), at, "{name}: {out}");
+            at = end.parse().unwrap();
+        }
+        assert_eq!(at, 12288, "{name}: {out}");
+        if name == "sealed" {
+            // The sealed ranges the verifier no longer reaches are
+            // missing, as they were before this report.
+            assert_eq!(lines.len(), 3, "{out}");
+            for line in &lines[..2] {
+                assert!(line.contains(" inconsistent seal="), "{out}");
+                assert!(line.contains("shortened_index"), "{out}");
+            }
+        } else {
+            assert_eq!(lines.len(), 3, "{name}: {out}");
+            assert_eq!(
+                lines[1],
+                format!("recording {id} [4096, 8192) unsealed unverifiable"),
+                "{name}"
+            );
+        }
+        // The JSON report: the same range, its reason in `statement`.
+        let (json_status, json_out, err) = run(&[&dir], &["--json"]);
+        assert_eq!(json_status, status, "{name}: {err}");
+        let object = format!(
+            "{{\"recording\":{id},\"start\":{from},\"end\":12288,\"seal\":null,\
+             \"outcome\":\"unsealed\",\"reasons\":[],\"first_inconsistent\":null,\
+             \"unverifiable\":true,\"statement\":\"{statement}\",\"residency\":\"local\",\
+             \"offload_record\":null,\"sealed_at_recovery\":false}}"
+        );
+        assert!(json_out.contains(&object), "{name}: {json_out}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Seals made at recovery are verified like any other under the trust of

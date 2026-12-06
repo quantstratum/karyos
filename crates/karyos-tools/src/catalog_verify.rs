@@ -1434,6 +1434,10 @@ pub struct Annotations {
     /// seal attests the bytes as that start found them. A recording
     /// whose stop record no chain record matches has none here.
     pub sealed_at_recovery: BTreeSet<u64>,
+    /// The ranges, each reported as an unsealed range of its own, between
+    /// what could be read of a stopped recording and the stop the catalog
+    /// records of it (karyos#1404).
+    pub unread: Vec<UnreadTail>,
 }
 
 impl Annotations {
@@ -1513,6 +1517,55 @@ impl UnsealedLoss {
         format!(
             "the recording recorded the loss of [{from}, {to}), and its sealing stopped at \
              its last seal before that loss: no seal is made of a range that holds one"
+        )
+    }
+}
+
+/// The bytes of a stopped recording that the catalog says were recorded
+/// and that the verifier could not read: from the end of what its files
+/// hold in a readable state, or from the end of the recording's last
+/// reported range when that is higher, to the stop the catalog records
+/// (karyos#1404). The verifier reads a recording up to its first write
+/// that fails the checksum of its index, or to the end of its files, so a
+/// tail damaged, cut or removed after the stop is past what it reads. No
+/// seal covers these bytes, or they would be in a sealed range, reported
+/// as missing: they are reported as one more `unsealed` range with this
+/// reason, and like every unsealed range they change no exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadTail {
+    /// The recording.
+    pub recording: u64,
+    /// The range's start.
+    pub start: u64,
+    /// Where the readable data of the recording ends.
+    pub readable: u64,
+    /// The stop the catalog records: the range's end.
+    pub stop: u64,
+}
+
+impl UnreadTail {
+    /// The tail `range` is, if it is the range reported for one of
+    /// `tails`.
+    fn of(tails: &[Self], range: &RangeReport) -> Option<Self> {
+        if range.outcome != Outcome::Unsealed {
+            return None;
+        }
+        tails
+            .iter()
+            .find(|tail| {
+                tail.recording == range.recording
+                    && tail.start == range.start
+                    && tail.stop == range.end
+            })
+            .copied()
+    }
+
+    /// What the report states of the range.
+    fn statement(self) -> String {
+        format!(
+            "the recording's files hold no readable data past {}, and the catalog records \
+             its stop at {}: these bytes are in no seal and cannot be checked",
+            self.readable, self.stop
         )
     }
 }
@@ -1642,7 +1695,7 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         externality: &externality,
         written: &written,
     };
-    let verification = verify(&evidence, |recording, start, end| {
+    let mut verification = verify(&evidence, |recording, start, end| {
         stores.read(recording, start, end)
     });
     // Why an unsealed range is unsealed, where the recording's store
@@ -1665,6 +1718,46 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
             });
         }
     }
+    // What the catalog says a stopped recording recorded and its files no
+    // longer hold in a readable state: a range of its own, so the report
+    // names every byte up to the recorded stop (karyos#1404).
+    let mut unread = Vec::new();
+    for recording in &listing.recordings {
+        let Some(stop) = recording.stop.as_ref() else {
+            continue;
+        };
+        let readable = stores
+            .store(recording.id)?
+            .map_or(recording.start, |store| store.written());
+        let reported = verification
+            .ranges
+            .iter()
+            .filter(|range| range.recording == recording.id)
+            .map(|range| range.end)
+            .max()
+            .unwrap_or(recording.start);
+        let start = readable.max(reported);
+        if stop.position > start {
+            unread.push(UnreadTail {
+                recording: recording.id,
+                start,
+                readable,
+                stop: stop.position,
+            });
+        }
+    }
+    for tail in &unread {
+        verification.ranges.push(RangeReport {
+            recording: tail.recording,
+            start: tail.start,
+            end: tail.stop,
+            counter: None,
+            outcome: Outcome::Unsealed,
+            reasons: Vec::new(),
+            first_inconsistent: None,
+            residency: Residency::Local,
+        });
+    }
     match stores.error {
         Some(error) => Err(error),
         None => {
@@ -1677,6 +1770,7 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
             };
             let annotations = Annotations {
                 losses,
+                unread,
                 sealed_at_recovery: sealed_at_recovery(&records, &listing.stops),
             };
             Ok(Checked {
@@ -1740,6 +1834,8 @@ pub fn text(verification: &Verification, annotations: &Annotations) -> String {
             let _ = write!(out, ": {statement}");
         } else if let Some(loss) = UnsealedLoss::of(&annotations.losses, range) {
             let _ = write!(out, ": {}", UnsealedLoss::statement(loss));
+        } else if let Some(tail) = UnreadTail::of(&annotations.unread, range) {
+            let _ = write!(out, ": {}", tail.statement());
         }
         out.push('\n');
     }
@@ -1792,6 +1888,7 @@ pub fn json(verification: &Verification, annotations: &Annotations) -> String {
             .statement()
             .map(str::to_owned)
             .or_else(|| UnsealedLoss::of(&annotations.losses, range).map(UnsealedLoss::statement))
+            .or_else(|| UnreadTail::of(&annotations.unread, range).map(UnreadTail::statement))
             .map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         let _ = write!(
             out,
