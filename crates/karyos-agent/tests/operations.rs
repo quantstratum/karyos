@@ -15,10 +15,12 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -28,6 +30,8 @@ use karyos_agent::{Agent, AgentConfig};
 use karyos_driver::guards::Requester;
 use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, SystemClock};
 use karyos_sys::term_bytes::SharedTerms;
+
+use common::Spawned;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -383,23 +387,25 @@ fn a_close_with_the_journal_down_goes_ahead_into_an_unknown_interval() {
 
 /// The `karyos-agent` binary serving `dir`'s driver and journal, with this
 /// uid as a risk officer.
-fn spawn_agent(dir: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
-        .arg("--api-dir")
-        .arg(dir.join("api"))
-        .arg("--driver")
-        .arg(dir.join("driver"))
-        .arg("--journal")
-        .arg(dir.join("journal"))
-        .arg("--role")
-        .arg(format!("{}=risk-officer", own()))
-        .arg("--refresh-ms")
-        .arg("10")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap()
+fn spawn_agent(dir: &Path) -> Spawned {
+    Spawned(
+        Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
+            .arg("--api-dir")
+            .arg(dir.join("api"))
+            .arg("--driver")
+            .arg(dir.join("driver"))
+            .arg("--journal")
+            .arg(dir.join("journal"))
+            .arg("--role")
+            .arg(format!("{}=risk-officer", own()))
+            .arg("--refresh-ms")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 /// An agent host that fails during a close leaves an unknown interval. The
