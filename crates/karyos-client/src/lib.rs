@@ -67,8 +67,22 @@ pub use counter::{ClientCounterHandle, CounterKind, CounterReleases, TracePointH
 pub use error::ClientError;
 pub use generation::{GenerationLink, LinkStatus, Next, Successor};
 pub use guarded::{ConsumedCell, GuardBinding, HeapWords, SharedWords};
+/// Why an attach failed, the payload of [`ClientError::Attach`], and the
+/// connection of a client of a driver in another process, the `C` of the
+/// [`Client`] that [`Client::connect`] returns (karyos#1357).
+#[cfg(target_os = "linux")]
+pub use ipc::{AttachError, RemoteClient};
 pub use journal::{ClientJournal, FetchableJournal};
+/// A driver's refusal code ([`ClientError::Refused`]) and the code this
+/// client does not know (`ErrorCode::Unknown`; karyos#1357).
+pub use karyos_protocol::cnc::{ErrorCode, UnknownCode};
 pub use karyos_protocol::cnc::{NetworkAdmission, StreamId, SubscriberRole};
+/// The error of a trace extension that does not decode
+/// (`TraceExtension::decode`; karyos#1357).
+pub use karyos_protocol::error::ProtocolError;
+/// A message's decoded trace context, as [`MessageInfo::trace`] returns
+/// it (karyos#1357).
+pub use karyos_protocol::frame::TraceExtension;
 
 /// The admission protocol version this client announces in its `Hello`
 /// (karyos#752, R-CORE-33): a driver of another version refuses the attach
@@ -77,6 +91,8 @@ pub use karyos_protocol::cnc::{NetworkAdmission, StreamId, SubscriberRole};
 /// purpose; it is asserted equal at compile time.
 pub const PROTOCOL_VERSION: u64 = 7;
 const _: () = assert!(PROTOCOL_VERSION == karyos_protocol::admission::VERSION);
+/// The borrowed roles `PublicationRoles::roles` returns (karyos#1357).
+pub use karyos_protocol::roles::Roles;
 pub use karyos_protocol::roles::{PublicationRoles, ReceiverIdentity, Strategy};
 /// The publication identity a replay and a live merge name (merge module).
 pub use karyos_protocol::trace_hook::PublicationIdentity;
@@ -96,17 +112,43 @@ pub use karyos_sys::conflation::PollReport as ConflatedPollReport;
 /// The error of a client counter's update
 /// ([`ClientCounterHandle::increment`]; karyos#1350).
 pub use karyos_sys::counters::CounterError;
+/// The errors a [`ClientError::Sys`] carries, and the layout error among
+/// them, which `Lane::try_new` also returns (karyos#1357).
+pub use karyos_sys::error::{LayoutError, SysError};
 pub use karyos_sys::frame::Lane;
 pub use karyos_sys::freshness::Freshness;
 /// A conflated view's published terminal invalidation: what
 /// [`ViewClosed::of`] takes and a [`ConflatedPollReport`] carries
 /// (karyos#1350).
 pub use karyos_sys::freshness::Terminal as ViewTerminal;
+/// Why a receiver gave up a range of a network image: the payload of
+/// `SkipReason::LocalGap` (karyos#1357).
+pub use karyos_sys::local_gap::GapReason;
 /// The shape of a conflation table that its publications check, as
 /// [`ConflationConfig::shape`] returns it (karyos#1350).
 pub use karyos_sys::log_buffer::ConflationShape;
 /// Why a stream sealed, as a retired image's end reports it ([`ImageEnd`]).
 pub use karyos_sys::log_buffer::SealReason;
+/// Why a subscription skipped a range, as a [`Skipped`] reports it
+/// (karyos#1357).
+pub use karyos_sys::log_buffer::SkipReason;
+/// A delivery outcome record's kind, exported under a name that says what
+/// it is the kind of (karyos#1357).
+pub use karyos_sys::outcome_ring::Kind as OutcomeKind;
+/// The outcome ring's errors, the payload of [`ClientError::Outcomes`]
+/// (karyos#1357).
+pub use karyos_sys::outcome_ring::OutcomeError;
+/// A delivery outcome as [`Publication::poll_outcomes_on`] hands it to its
+/// handler, exported under a name that says what it records
+/// (karyos#1357).
+pub use karyos_sys::outcome_ring::Record as OutcomeRecord;
+/// The schedule ring's errors, a payload of [`SysError`] (karyos#1357).
+pub use karyos_sys::schedule_ring::ScheduleError;
+/// The term storage of a handle, the `T` of a [`Publication`] and a
+/// [`Subscription`]: [`HeapTerms`] in process, [`SharedTerms`] for a
+/// client of a driver in another process, and the sealed trait both
+/// implement (karyos#1357).
+pub use karyos_sys::term_bytes::{HeapTerms, SharedTerms, TermBytes};
 pub use loss::{LOSS_REPORT_QUEUE, LossReports};
 pub use merge::{
     LiveMerge, MergeError, MergeFailed, MergePoll, Replay, ReplayProvider, ReplayRejoin,

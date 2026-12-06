@@ -51,7 +51,9 @@
 //!
 //! [`embedded`] holds the low-level API the driver, the benchmarks and
 //! the simulator use: the client conductor and the per-lane handles with
-//! their outcome enums. The Archive and Cluster APIs do not exist yet.
+//! their outcome enums. It is not part of this facade's supported surface
+//! (owner decision D83 of 2026-12-05). The Archive and Cluster APIs do not
+//! exist yet.
 //!
 //! # Conflated views
 //!
@@ -70,6 +72,39 @@
 //! One type is not: [`ConflatedSubscription::new`] takes the driver's
 //! table reader, which the facade does not export. A view on the facade
 //! comes from a client of a driver that conflates the stream.
+//!
+//! # Every type a signature names
+//!
+//! A crate that depends on this facade alone can write every type that a
+//! signature of an item exported here names, the type above excepted
+//! (karyos#1357): what a poll reports ([`Skipped`] with its
+//! [`SkipReason`], [`RejoinOutcome`], [`JoinLoss`]), a rejoin over an
+//! Archive's replays ([`ReplayProvider`], [`Replay`],
+//! [`RejoiningSubscription`], [`MergeError`]), a delivery outcome
+//! ([`OutcomeRecord`]), a trace context ([`TraceExtension`]) and the
+//! payloads of [`ClientError`] ([`SysError`], [`OutcomeError`],
+//! [`ErrorCode`]; on Linux `AttachError`). So is the term storage of a
+//! handle, the `T` of a [`Publication`] and a [`Subscription`]:
+//! [`HeapTerms`] in process, [`SharedTerms`] for a client of a driver in
+//! another process, and the sealed [`TermBytes`] both implement. Generic
+//! code writes it as `C::Terms` of its [`Connection`].
+//! `scripts/check-facade-surface.py`, which `make pre-push` runs, fails
+//! when a signature names a type that is not exported.
+//!
+//! Five of those types are exported only in [`embedded`], which is not
+//! part of the supported surface, because their own API is at the level
+//! of `karyos-sys` (it names the log buffer and other types this facade
+//! does not export): the per-lane handles that [`Publication`],
+//! [`Subscription`] and [`Replay`] name ([`embedded::ClientPublication`],
+//! [`embedded::ClientSubscription`]), the connection of an in-process
+//! [`Client`] ([`embedded::ClientConductor`]), the concurrent publication
+//! of [`Client::add_concurrent_publication`]
+//! ([`embedded::ClientConcurrentPublication`]) and the connection of a
+//! client of a driver in another process, the `C` of the [`Client`] that
+//! `Client::connect` returns (`embedded::RemoteClient`, on Linux). They
+//! can be written; their own API is not supported. The check lists the
+//! five and fails on a signature that names any other type of that
+//! module.
 //!
 //! # Versions
 //!
@@ -155,29 +190,46 @@ pub mod alloc_count {
 /// such as `0.1.0-alpha.2` (R-CORE-33, karyos#752).
 pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Why an attach failed: the payload of [`ClientError::Attach`].
+#[cfg(target_os = "linux")]
+pub use karyos_client::AttachError;
 pub use karyos_client::PROTOCOL_VERSION;
 pub use karyos_client::{
-    Accepted, Claim, Client, ClientCounterHandle, ClientError, ConflatedBudget, ConflatedLimits,
-    ConflatedOptions, ConflatedPollReport, ConflatedSubscription, ConflatedValue, ConflationConfig,
-    ConflationError, ConflationShape, Connection, Context, ContextBuilder, CounterError,
-    CounterKind, Freshness, IdleStrategy, ImageChange, ImageEnd, ImageStop, Lane, MessageInfo,
-    MessageLength, MessageLimit, NetworkAdmission, OfferError, OfferOptions, Overrun, PollError,
-    PollSummary, Publication, PublicationRoles, ReaderCounts, ReceiverIdentity, RejoinPolicy,
-    SealReason, Secondary, SnapshotFailed, SnapshotSource, Strategy, StreamId, SubscriberRole,
-    Subscription, SubscriptionError, SubscriptionOptions, SubscriptionPoll, ViewClosed,
-    ViewTerminal,
+    Aborted, Accepted, Claim, Client, ClientCounterHandle, ClientError, ConductorError,
+    ConflatedBudget, ConflatedLimits, ConflatedOptions, ConflatedPollReport, ConflatedSubscription,
+    ConflatedValue, ConflationConfig, ConflationError, ConflationShape, Connection, Context,
+    ContextBuilder, CounterError, CounterKind, ErrorCode, Freshness, GapReason, HeapTerms,
+    IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss, Lane, LayoutError, MergeError,
+    MessageInfo, MessageLength, MessageLimit, NetworkAdmission, NotRejoinable, OfferError,
+    OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, Overrun, PollError, PollSummary,
+    ProtocolError, Publication, PublicationIdentity, PublicationRoles, ReaderCounts,
+    ReceiverIdentity, RejoinOutcome, RejoinPolicy, RejoiningSubscription, Replay,
+    ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
+    ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, SealReason, Secondary,
+    SecondaryOutcome, SharedTerms, SkipReason, Skipped, SnapshotFailed, SnapshotSource, Strategy,
+    StreamId, SubscriberRole, Subscription, SubscriptionError, SubscriptionOptions,
+    SubscriptionPoll, SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
+    ViewClosed, ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with
 /// their outcome enums, for embedded use and the tools built on them.
+///
+/// Not part of the supported surface of this facade (owner decision D83 of
+/// 2026-12-05). `Aborted`, `ConductorError` and `Overrun` are also
+/// exported at the top level, which is their supported path.
 pub mod embedded {
+    /// The connection of a client of a driver in another process: the
+    /// `C` of the `Client` that `Client::connect` returns.
+    #[cfg(target_os = "linux")]
+    pub use karyos_client::RemoteClient;
     pub use karyos_client::{
-        Aborted, ClaimOutcome, ClientClaim, ClientConductor, ClientPublication, ClientSubscription,
-        CommitOutcome, Completion, ConductorError, ConductorPoll, OfferOutcome, Outcome, Overrun,
+        Aborted, ClaimOutcome, ClientClaim, ClientConcurrentClaim, ClientConcurrentPublication,
+        ClientConductor, ClientPublication, ClientSubscription, CommitOutcome, Completion,
+        ConcurrentClaimOutcome, ConcurrentOfferOutcome, ConductorError, ConductorPoll,
+        OfferOutcome, Outcome, Overrun,
     };
 }
-
-use embedded::ConductorError;
 
 /// Every error of the public Karyos API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
