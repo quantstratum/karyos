@@ -28,6 +28,12 @@ compiled crate:
    of 2026-12-05). A type it alone exports can be written, but a checked
    signature may name one only if it is listed below with its reason; an
    entry that no signature names any more is refused too.
+6. A type the facade exports at its top level by its name only is listed
+   below with its reason (owner decision of 2026-12-06, karyos#1385): its
+   name must resolve to a definition, and its own API is not read, since
+   it is not part of the supported surface. Any other top-level type is
+   read as point 3 says; an entry the facade does not export at its top
+   level is refused.
 
 What it cannot read it refuses, so that nothing passes unread: a `pub use`
 of the facade or of `karyos-client`'s root that is not `path::Name`,
@@ -71,10 +77,12 @@ not part of the supported surface, and `karyos::alloc_count` because it is
 a test aid behind a feature.
 
 Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
-[--listed NAME] (for the selftest: `--without NAME` drops NAME from what the
-facade exports, `--facade FILE` reads FILE as the facade's `lib.rs`, and
-`--listed NAME` adds NAME to the types listed as nameable only through
-`karyos::embedded`.)
+[--listed NAME] [--name-only NAME] [--read NAME] (for the selftest:
+`--without NAME` drops NAME from what the facade exports, `--facade FILE`
+reads FILE as the facade's `lib.rs`, `--listed NAME` adds NAME to the types
+listed as nameable only through `karyos::embedded`, `--name-only NAME` adds
+NAME to the types exported by their name only, and `--read NAME` takes NAME
+out of them, so that its API is read.)
 """
 
 import pathlib
@@ -104,7 +112,7 @@ EXCEPTIONS = {
 }
 
 # Types a checked signature names that only `karyos::embedded` exports,
-# each with the signatures that name it. One reason holds for all five:
+# each with the signatures that name it. One reason holds for all four:
 # their own API is at the level of `karyos-sys` (it names the log buffer,
 # stream keys, generation links, trace hooks), so at the top level they
 # would bring that closure into the supported surface. The type can be
@@ -114,7 +122,17 @@ THROUGH_EMBEDDED = {
     "ClientPublication": "the per-lane handles `Publication::from_handles` takes",
     "ClientSubscription": "what `Subscription::from` and `Replay::new` take and `ReplayTargetSubscriber::subscribe` returns",
     "ClientConcurrentPublication": "what `Client::add_concurrent_publication` returns",
-    "RemoteClient": "the connection of the `Client` that `Client::connect` returns (Linux)",
+}
+
+# Types the facade exports at its top level by their name only, each with
+# the reason: the name is supported, so a signature or a binding can write
+# it, and its own API (its impls) is not read, since it is not part of the
+# supported surface. An entry is a decision of the owner, not a way to
+# silence the check: any other top-level type's API is read whole.
+NAME_ONLY = {
+    "RemoteClient": "the connection of the `Client` that `Client::connect` returns (Linux), "
+    "written as `Client<RemoteClient>` and used through `Client`; its own methods name the "
+    "conductor's and the protocol's types (owner decision of 2026-12-06, karyos#1385)",
 }
 
 CRATES = {
@@ -766,6 +784,8 @@ def main():
     without = args[args.index("--without") + 1] if "--without" in args else None
     facade_file = pathlib.Path(args[args.index("--facade") + 1]) if "--facade" in args else None
     entries = set(THROUGH_EMBEDDED) | ({args[args.index("--listed") + 1]} if "--listed" in args else set())
+    name_only = set(NAME_ONLY) | ({args[args.index("--name-only") + 1]} if "--name-only" in args else set())
+    name_only -= {args[args.index("--read") + 1]} if "--read" in args else set()
     facade_text = strip_comments(
         (facade_file or root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"), "karyos/src/lib.rs"
     )
@@ -816,8 +836,17 @@ def main():
         found = resolve(crates, crate_name, module, defined_as)
         if found is None:
             fail(f"cannot find the definition of `{name}` ({source}::{defined_as})")
+        # Exported by its name only: the name resolved; its API is not read.
+        if name in name_only:
+            continue
         for where, names in found:
             used_by += [(name, used, where) for used in names]
+    exported = {name for _, _, name in top}
+    for name in sorted(name_only - exported):
+        fail(
+            f"`{name}` is listed as exported by its name only, but the facade does not export it"
+            " at its top level: remove it from NAME_ONLY"
+        )
     missing, unlisted, listed = {}, {}, set()
     for name, used, where in sorted(used_by):
         if used in nameable or used in STD or used in EXCEPTIONS:
@@ -849,7 +878,8 @@ def main():
             )
     print(
         f"check-facade-surface: {len(checked)} top-level names checked, all they name is nameable"
-        f" ({len(listed)} only through karyos::embedded, each listed)"
+        f" ({len(listed)} only through karyos::embedded, each listed; {len(name_only)} exported"
+        " by its name only, its API not read)"
     )
 
 

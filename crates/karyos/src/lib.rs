@@ -93,16 +93,13 @@
 //!
 //! Not supported for it: [`embedded`], and a driver in the product's
 //! process. A harness writes the type of the client `Client::connect`
-//! returns without [`embedded`]: generic over
-//! `C: Connection<Terms = SharedTerms>` where a struct holds it, and
-//! `Client<impl Connection<Terms = SharedTerms>>` where a function
-//! returns it.
+//! returns as `Client<RemoteClient>` (on Linux; karyos#1385).
 //!
 //! # Every type a signature names
 //!
 //! A crate that depends on this facade alone can write every type that a
-//! signature of an item exported here names, the type above excepted
-//! (karyos#1357): what a poll reports ([`Skipped`] with its
+//! signature of an item exported here names (karyos#1357): what a poll
+//! reports ([`Skipped`] with its
 //! [`SkipReason`], [`RejoinOutcome`], [`JoinLoss`]), a rejoin over an
 //! Archive's replays ([`ReplayProvider`], [`Replay`],
 //! [`RejoiningSubscription`], [`MergeError`]), a delivery outcome
@@ -116,20 +113,27 @@
 //! `scripts/check-facade-surface.py`, which `make pre-push` runs, fails
 //! when a signature names a type that is not exported.
 //!
-//! Five of those types are exported only in [`embedded`], which is not
+//! Four of those types are exported only in [`embedded`], which is not
 //! part of the supported surface, because their own API is at the level
 //! of `karyos-sys` (it names the log buffer and other types this facade
 //! does not export): the per-lane handles that [`Publication`],
 //! [`Subscription`] and [`Replay`] name ([`embedded::ClientPublication`],
 //! [`embedded::ClientSubscription`]), the connection of an in-process
-//! [`Client`] ([`embedded::ClientConductor`]), the concurrent publication
-//! of [`Client::add_concurrent_publication`]
-//! ([`embedded::ClientConcurrentPublication`]) and the connection of a
-//! client of a driver in another process, the `C` of the [`Client`] that
-//! `Client::connect` returns (`embedded::RemoteClient`, on Linux). They
-//! can be written; their own API is not supported. The check lists the
-//! five and fails on a signature that names any other type of that
-//! module.
+//! [`Client`] ([`embedded::ClientConductor`]) and the concurrent
+//! publication of [`Client::add_concurrent_publication`]
+//! ([`embedded::ClientConcurrentPublication`]). They can be written;
+//! their own API is not supported. The check lists the four and fails on
+//! a signature that names any other type of that module.
+//!
+//! One type is exported at the top level by its name only: the
+//! connection of a client of a driver in another process, the `C` of the
+//! [`Client`] that `Client::connect` returns (`RemoteClient`, on Linux;
+//! owner decision of 2026-12-06, karyos#1385). Its name is supported, so
+//! that `Client<RemoteClient>` can be written; it is used through
+//! [`Client`], and its own methods are not part of the supported surface
+//! (they name the conductor's and the protocol's types, which this facade
+//! does not export). The check names it as the one type whose own API it
+//! does not read.
 //!
 //! # Versions
 //!
@@ -219,6 +223,16 @@ pub const CORE_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[cfg(target_os = "linux")]
 pub use karyos_client::AttachError;
 pub use karyos_client::PROTOCOL_VERSION;
+/// The connection of a client of a driver in another process: the `C` of
+/// the [`Client`] that `Client::connect` returns, so that a product
+/// writes `Client<RemoteClient>` (on Linux; karyos#1385).
+///
+/// Exported by its name only: the supported use is through [`Client`].
+/// Its own methods are not part of the supported surface; they name the
+/// conductor's and the protocol's types, which this facade does not
+/// export.
+#[cfg(target_os = "linux")]
+pub use karyos_client::RemoteClient;
 pub use karyos_client::{
     Aborted, Accepted, Claim, Client, ClientCounterHandle, ClientError, ConductorError,
     ConflatedBudget, ConflatedLimits, ConflatedOptions, ConflatedPollReport, ConflatedSubscription,
@@ -244,10 +258,6 @@ pub use karyos_client::{
 /// 2026-12-05). `Aborted`, `ConductorError` and `Overrun` are also
 /// exported at the top level, which is their supported path.
 pub mod embedded {
-    /// The connection of a client of a driver in another process: the
-    /// `C` of the `Client` that `Client::connect` returns.
-    #[cfg(target_os = "linux")]
-    pub use karyos_client::RemoteClient;
     pub use karyos_client::{
         Aborted, ClaimOutcome, ClientClaim, ClientConcurrentClaim, ClientConcurrentPublication,
         ClientConductor, ClientPublication, ClientSubscription, CommitOutcome, Completion,

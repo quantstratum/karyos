@@ -1,0 +1,3 @@
+### Added
+
+- `karyos::RemoteClient` (Linux), the connection of the `Client` that `Client::connect` returns, is exported at the facade's top level by its name only, so that a product writes `Client<RemoteClient>` in place of a generic spelling (owner decision of 2026-12-06, karyos#1385). The supported use is through `Client`; `RemoteClient`'s own methods are not part of the supported surface, and none of the types they name is exported. `scripts/check-facade-surface.py` lists it as the one type exported by its name only, whose API it does not read, with controls that read it whole, withdraw it, list a stale entry and export another type of its kind. It leaves `karyos::embedded`, where it was added after 0.1.0-alpha.5 and no release had it.

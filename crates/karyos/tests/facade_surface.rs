@@ -357,14 +357,8 @@ fn outcomes_and_reports_through_the_facade<T: TermBytes>(
 )]
 fn a_remote_client_through_the_facade(
     context: karyos::Context,
-) -> Result<
-    (
-        Client<karyos::embedded::RemoteClient>,
-        Subscription<SharedTerms>,
-    ),
-    ClientError,
-> {
-    let mut client: Client<karyos::embedded::RemoteClient> = Client::connect(context)?;
+) -> Result<(Client<karyos::RemoteClient>, Subscription<SharedTerms>), ClientError> {
+    let mut client: Client<karyos::RemoteClient> = Client::connect(context)?;
     let subscription: Subscription<SharedTerms> =
         client.add_subscription("karyos:ipc", StreamId::new(2001))?;
     Ok((client, subscription))

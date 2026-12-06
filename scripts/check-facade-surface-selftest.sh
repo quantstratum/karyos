@@ -14,6 +14,13 @@
 # script lists the type with its reason, and on a listed type that no
 # signature names (a stale entry).
 #
+# `RemoteClient` is exported at the top level by its name only
+# (karyos#1385): with its API read, the check fails on what its methods
+# name; without its export, on the signature that names it; a type listed
+# as name only that the facade does not export at its top level is a stale
+# entry; and the exception is that one name: another top-level export
+# whose methods name a type the facade does not export still fails.
+#
 # With a line added to the facade, the check fails on an export whose API
 # names a type the facade does not export, written flat and after a block
 # comment that touches its keywords; on an item of the facade's own that
@@ -471,6 +478,25 @@ accepted "read a member that is not public" "$(printf '%s\n' \
     '        self.also' \
     '    }' \
     '}')"
+
+# The one type exported by its name only: its methods name the
+# conductor's and the protocol's types, which its API, once read, shows.
+if check --read RemoteClient; then
+    echo "check-facade-surface-selftest: passed with RemoteClient's API read" >&2
+    exit 1
+fi
+reported "RemoteClient's API read" "\`StreamKey\` is not nameable through karyos: \`RemoteClient\` names it"
+# Its name is checked as exported: `Client<RemoteClient>`'s impl names it.
+withdrawn RemoteClient RemoteClient
+# A type listed as name only that the facade does not export.
+if check --name-only CycleError; then
+    echo "check-facade-surface-selftest: passed with a name-only entry the facade does not export" >&2
+    exit 1
+fi
+reported "a stale name-only entry" "\`CycleError\` is listed as exported by its name only, but the facade"
+# The exception is that one name: another export of the same kind, the
+# connection of an in-process client, is read whole and fails.
+refused 'pub use karyos_client::ClientConductor;' "is not nameable through karyos: \`ClientConductor\` names it"
 
 # A stale entry: `OfferOutcome` is exported only in `karyos::embedded` and no
 # top-level signature names it.

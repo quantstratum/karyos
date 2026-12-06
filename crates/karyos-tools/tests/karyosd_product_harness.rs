@@ -43,11 +43,9 @@
 //!   lists for the stream's live recording. A harness whose daemon
 //!   records nothing declares it: the Gateway records the identity it is
 //!   given.
-//! - The client's type is written without the low-level module's path,
-//!   the only one that names it:
-//!   `Client<impl Connection<Terms = SharedTerms>>`
-//!   where a function returns it, as here, and a type generic over
-//!   `C: Connection<Terms = SharedTerms>` where a struct holds it.
+//! - The client's type is `Client<RemoteClient>`: the facade exports the
+//!   name for it, and the client is used through `Client`, since
+//!   `RemoteClient`'s own methods are not supported surface (karyos#1385).
 //!
 //! Linux only: a client attaches to a driver in another process there.
 
@@ -64,7 +62,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use karyos::{
-    Accepted, Client, Connection, Context, Lane, OfferError, OfferOptions, Publication,
+    Accepted, Client, Context, Lane, OfferError, OfferOptions, Publication, RemoteClient,
     SharedTerms, StreamId, Subscription,
 };
 use karyos_archive::agent::{AgentConfig, ArchiveHandle, NewGroup, StartGroup};
@@ -229,7 +227,7 @@ impl Daemon {
     /// complete, so the first attach that succeeds is the readiness. The
     /// wait ends at the daemon's exit (a missed startup deadline is
     /// status 2, with one line in its log) or at [`READY`].
-    fn attach(&mut self) -> Client<impl Connection<Terms = SharedTerms> + use<>> {
+    fn attach(&mut self) -> Client<RemoteClient> {
         let start = Instant::now();
         loop {
             let context = Context::builder().dir(&self.dir).build().unwrap();
@@ -392,8 +390,8 @@ enum Recorded {
 /// is the key, until the publication takes it. `other` is the client
 /// this wait does not use: it is polled too, so that it stays live.
 fn offer(
-    client: &mut Client<impl Connection>,
-    other: &mut Client<impl Connection>,
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     publication: &mut Publication<SharedTerms>,
     payload: &[u8],
     reserved_value: i64,
@@ -422,8 +420,8 @@ fn offer(
 /// are polled between dispatches.
 fn next_event(
     gateway: &mut impl GroupGateway,
-    client: &mut Client<impl Connection>,
-    other: &mut Client<impl Connection>,
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     service: &mut Service,
 ) -> u64 {
     let start = Instant::now();
@@ -451,9 +449,9 @@ fn next_event(
 /// stream names. The boot recordings start through the control path, so
 /// the listing is asked again until it holds them: the longest wait
 /// here, in which `other`, the client it does not use, is polled too.
-fn recordings<C: Connection<Terms = SharedTerms>>(
-    client: &mut Client<C>,
-    other: &mut Client<impl Connection>,
+fn recordings(
+    client: &mut Client<RemoteClient>,
+    other: &mut Client<RemoteClient>,
     streams: [(i32, i32); 2],
 ) -> [ListedRecording; 2] {
     let control = ControlStreams::new(ARCHIVE_CONTROL.0, ARCHIVE_CONTROL.1);
