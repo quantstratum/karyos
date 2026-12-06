@@ -407,6 +407,70 @@ fn a_report_that_cannot_be_written_is_an_error() {
     );
 }
 
+/// karyos#1376: the sealed ranges of a segment that is gone are
+/// `inconsistent` with `shortened_index`, whichever segment went, and the
+/// ranges still held are reported beside them. A leading segment was a
+/// read below the store's start, which failed the whole command with no
+/// range reported.
+#[test]
+fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
+    // Sealed ranges of 4096, two to a segment of 8192, no trust: a range
+    // that is read is `untrusted_evidence`, one that is missing is
+    // `shortened_index`. With a middle segment gone the store ends before
+    // it, as recovery would leave it, so what follows is missing too: the
+    // ranges the Archive's start reports.
+    /// A case: its name, the segments removed, and whether each range is
+    /// missing.
+    type Case = (&'static str, &'static [u64], &'static [bool]);
+    let cases: [Case; 5] = [
+        ("none", &[], &[false; 4]),
+        ("first", &[0], &[true, true, false, false]),
+        ("last", &[8192], &[false, false, true, true]),
+        ("all", &[0, 8192], &[true; 4]),
+        ("middle", &[8192], &[false, false, true, true, true, true]),
+    ];
+    for (name, removed, missing) in cases {
+        let dir =
+            std::env::temp_dir().join(format!("karyos-verify-gone-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(4096, 8192).unwrap();
+        let mut store =
+            SegmentStore::create(StdDisk, &dir, 1, geometry, SyncPolicy::PerSegment, 0).unwrap();
+        let mut journal = open_journal(&dir);
+        for index in 0..missing.len() {
+            let bytes = vec![u8::try_from(index).unwrap() + 1; 4096];
+            let at = u64::try_from(index).unwrap() * 4096;
+            store.append(at, &bytes).unwrap();
+            journal.seal_segment(1, at, &bytes, false).unwrap();
+        }
+        store.sync().unwrap();
+        drop(store);
+        drop(journal);
+        for base in removed {
+            for extension in ["seg", "idx"] {
+                std::fs::remove_file(dir.join(format!("{:016x}-{base:016x}.{extension}", 1)))
+                    .unwrap();
+            }
+        }
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_INCONSISTENT, "{name}: {out}{err}");
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("recording 1 ["))
+            .collect();
+        assert_eq!(lines.len(), missing.len(), "{name}: {out}");
+        for (index, (line, &gone)) in lines.iter().zip(missing).enumerate() {
+            let range = format!("[{}, {})", index * 4096, (index + 1) * 4096);
+            assert!(line.contains(&range), "{name}: {line}");
+            assert!(line.contains("inconsistent"), "{name}: {line}");
+            assert_eq!(line.contains("shortened_index"), gone, "{name}: {line}");
+            assert_eq!(line.contains("untrusted_evidence"), !gone, "{name}: {line}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 #[test]
 fn a_store_that_cannot_be_opened_is_an_error_not_a_shortened_index() {
     use std::os::unix::fs::PermissionsExt as _;
