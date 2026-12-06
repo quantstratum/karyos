@@ -299,34 +299,45 @@ kernel that parks sends. `io_uring` itself works on such a host. The fix,
 a probe that sets its own send buffer, is karyos#1393 and is not in this
 release.
 
-**An Archive with an offloaded recording cannot start where its segment
-files are immutable (karyos#1407).** On Linux, an Archive with a copy
-location (`--archive-copy-location`) marks the segment files of every
-recording that closes sealed as immutable, where its process holds
-`CAP_LINUX_IMMUTABLE` and the file system has the immutable flag (ext4,
-xfs, btrfs). Once such a recording has an offload record, the Archive
-cannot start again: the start fails with
-`Operation not permitted (os error 1)`, at every start. This was
-reproduced through `ArchiveHandle::spawn` in the test container, with the
-capability granted, at main `b23f4269` and not on this release's tree,
-which differs from that main in no `.rs` file. By reading the code, not by
-a run of the binary, `karyosd` then exits with status 2, and the cause is
-the reconcile of offloads at a start, which opens the recording's segments
-from the offload floor up for writing. What decides is the flag on the
-files, not the capability of the process that starts. A process without
-the capability, as in a default Docker container, is refused an open for
-writing of an immutable file and cannot clear the flag (run on a file in
-such a container, not through the Archive). So a data directory whose
-segments were marked by an earlier process is affected there too, and its
-files cannot be released there. Not affected: an Archive none of whose
-offloaded recordings has an immutable segment file from its offload floor
-up, which is the case where no process of that data directory ever held
-the capability or the file system has no such flag; macOS; and an Archive
-with no offloaded recording. No release gate runs with that capability,
-which is why none saw it, and no documented deployment grants it. By
-reading, with nothing run on those tags, the same reconcile is in
-0.1.0-alpha.4 and 0.1.0-alpha.5, so the limit is not new in this release.
-It is not fixed in this release.
+**Offload fails where segment files are immutable (karyos#1407).** On
+Linux, an Archive with a copy location (`--archive-copy-location`) marks
+the segment files of every recording that closes sealed as immutable,
+where its process holds `CAP_LINUX_IMMUTABLE` and the file system has the
+immutable flag (ext4, xfs, btrfs). There the offline offload of such a
+recording does not work: it fails with
+`Operation not permitted (os error 1)` and uploads nothing; by reading, it
+chains nothing. That was run at main `b23f4269`, in the test container
+with the capability granted, through `Offline::offload`, the call
+`karyos-tiering offload` makes, with a stub object store; the tool's
+binary was not run, and nothing was run on this release's tree, which
+differs from that main in no `.rs` file. A second case was made by hand:
+an offload record on a recording whose segment files are immutable ends
+every start of the Archive. The start fails with the same error, run
+through `ArchiveHandle::spawn` with the record chained directly by the
+test; by reading the code, not by a run of the binary, `karyosd` then
+exits with status 2. By reading, no path of the product produces that
+state: the flag is set when the recording closes sealed, the only offload
+is the offline tool, which fails as above, and a restore writes files
+without the flag, so it takes an intervention by hand on the flag. Both
+cases have one root, by reading: `SegmentStore::recover` opens segment
+files for writing, in the tool and in the reconcile of offloads at a
+start. What decides is the flag on the files, not the capability of the
+process that runs. A process without the capability, as in a default
+Docker container, is refused an open for writing of an immutable file and
+cannot clear the flag (run on a file in such a container, not through the
+Archive). So a data directory whose segments were marked by an earlier
+process is affected there too, and its files cannot be released there.
+That holds for immutable files below a recording's offload floor as well:
+by reading, the reconcile releases those first, before it opens the
+others, and fails where the process cannot clear the flag. Not affected: a
+data directory none of whose segment files is immutable, below or above a
+floor, which is the case where no process of that data directory ever held
+the capability or the file system has no such flag; and macOS. No release
+gate runs with that capability, which is why none saw it, and no
+documented deployment grants it. By reading, with nothing run on those
+tags, the same reconcile is in 0.1.0-alpha.4 and 0.1.0-alpha.5, so that
+part of the limit is not new in this release; the tool was not compared at
+those tags. It is not fixed in this release.
 
 **Three checks of the release scripts cannot be relied on
 (karyos#1408).** `scripts/check-test-hooks-absent.sh`, which
@@ -434,7 +445,7 @@ read a match as no match.
 | The release key's public export | `gpg --show-keys` on the export of 2026-12-06 in a throwaway keyring, GnuPG 2.5.24; nothing imported, no secret key touched | studiom4 | n/a | sha256 `735952037492d973e0d8779adaf40cfff153c76b64ce5d846c7ea20485ef7e18`: the release key `706B03A2175635DF09E065C15782A6A9361489B6` (RSA 4096) with the signing subkey `6D5A2D0BD10CC1937935A016980D76322FF3691A` (ed25519, created 2026-12-06, expires 2028-12-05); two user ids, one revoked; no secret key packet. The reviewer of karyos#1400 read the same file in a keyring of its own with the same result, and found no signing subkey in the `karyos-release-key.asc` attached to the 0.1.0-alpha.5 release |
 | The `io_uring` kernel tests (additional) | `env KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json scripts/linux-test.sh --clean -p karyos-io --features uring --locked uring`, the command of the hosted job "io_uring (narrow seccomp profile)" with `--clean` | swarmer03, Docker `rust:1.99` under `ci/seccomp/io-uring.json`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 47 passed, 0 failed, 0 ignored, the 10 `kernel` tests of `uring::rx` and `uring::tx` among them, `a_send_on_a_full_buffer_parks_and_is_cancelled` included (that host's `net.core.wmem_default` is 212,992; karyos#1395); 24 s |
 | The release artifact check (additional) | `make libkaryos-release-check`: `scripts/release-libkaryos.sh` into `target/release-artifacts`, then `scripts/conformance-package.sh` on the library archive; it signs and publishes nothing. On Linux with `LC_ALL=C` in the command's environment (karyos#1382) | studiom4, macOS 27.2.1 arm64; swarmer03, Docker `rust:1.99` (GNU coreutils 9.7), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0 on each: the library archive, the daemon archive and `SHA256SUMS` for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu`; the conformance suite against the packaged library, ABI 0.1.9: 12 passed, 0 failed on macOS and 16 passed, 0 failed on Linux; 26 s and 225 s. That image's `comm` is GNU's, where the failure of karyos#1382 (uutils coreutils with a UTF-8 locale) does not arise, so this row does not show that `LC_ALL=C` avoids it. These archives are not the release's, which are built at the tag |
-| The test hook, archive and run path checks, made directly (additional; karyos#1408) | For each library, `nm -g <library>` captured whole, then `grep -c karyos_test_`, with what `nm` writes on standard error kept and counted; for each archive, `tar -tzf <archive>` captured whole, then `grep -c` of the other artifact's name (`karyosd` for the library archive, `libkaryos` for the daemon archive); for each shared library, `otool -l <library>` on macOS or `readelf -d <library>` on Linux captured whole, then `grep -c` of `cmd LC_RPATH`, or of `(RPATH)` and `(RUNPATH)`; beside each, the count of something that is present (`karyos_` symbols, the archive's own name, the load commands, the `SONAME` and `NEEDED` entries), as a control that the input was read. Run on the archives of a second `make libkaryos-release-check` on the gated tree (exit 0; 22 s and 218 s; on Linux with `LC_ALL=C`), which are the archives of the row above by their sha256, and on the libraries unpacked from the library archive | studiom4, macOS 27.2.1 arm64 (llvm-nm, bsdtar 3.5.3); swarmer03, Docker `rust:1.99` (GNU nm 2.44, GNU tar 1.35), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Every count that must be 0 is 0. macOS: the library archive (sha256 `18b9b81ed361f5023178d6ef91163e35972397242e736629ebc71fd39c6b23c2`) has 94 entries, none with `karyosd`; the daemon archive (sha256 `19afdfedb65eb9bdd243684377932a3aa75a225ff3ac30d3f233452b38bedaa5`) has 5, none with `libkaryos`; `libkaryos.a` has 23,252 symbol lines, 17,533 with `karyos_`, none with `karyos_test_`; `libkaryos.0.1.dylib` has 167, 79 with `karyos_`, none with `karyos_test_`, and 16 load commands, none an `LC_RPATH`. Linux: the library archive (sha256 `3460268404cdeadf7b9c56412734a73d9060810edc101914462015b6df70c483`) has 95 entries, none with `karyosd`; the daemon archive (sha256 `9f740243728c9d8d49644021b11e713c5edff3ff0c99cddbad1e12410bd5b88c`) has 5, none with `libkaryos`; `libkaryos.a` has 30,804 symbol lines, 19,961 with `karyos_`, none with `karyos_test_`; `libkaryos.so.0.1.9` has 162, 79 with `karyos_`, none with `karyos_test_`, and one `SONAME`, three `NEEDED` and no `RPATH` or `RUNPATH`. The hook's panic text is in none of the four libraries, by a count over each file's bytes. The symbol count does not cover the whole of the macOS static library: `nm -g` (Apple's, LLVM 21) exits 1 on it with 38 lines on standard error, 7 for members with no symbols and 31 for members it cannot read at all (`Unknown attribute kind` 24 times, `Not an int attribute` 7 times, on objects the Rust toolchain's LLVM 23 produced). Those 31 are the Rust distribution's own crates (`compiler_builtins` 22, and one each of `std`, `core`, `alloc`, `addr2line`, `gimli`, `memchr`, `miniz_oxide`, `object` and `rustc_demangle`), none of the 128 members built from this repository among the 550, and the count of the hook's panic text covers them, being over the file. On the three other libraries `nm -g` exits 0 with nothing on standard error. These are the archives of the release artifact check on the gated tree, not the release's, which get the same direct checks before they are signed |
+| The test hook, archive and run path checks, made directly (additional; karyos#1408) | For each library, `nm -g <library>` captured whole, then `grep -c karyos_test_`, with what `nm` writes on standard error kept and counted; for each archive, `tar -tzf <archive>` captured whole, then `grep -c` of the other artifact's name (`karyosd` for the library archive, `libkaryos` for the daemon archive); for each shared library, `otool -l <library>` on macOS or `readelf -d <library>` on Linux captured whole, then `grep -c` of `cmd LC_RPATH`, or of `(RPATH)` and `(RUNPATH)`; beside each, the count of something that is present (`karyos_` symbols, the archive's own name, the load commands, the `SONAME` and `NEEDED` entries), as a control that the input was read. Run on the archives of a second `make libkaryos-release-check` on the gated tree (exit 0; 22 s and 218 s; on Linux with `LC_ALL=C`), which are the archives of the row above by their sha256, and on the libraries unpacked from the library archive | studiom4, macOS 27.2.1 arm64 (the `llvm-nm` of Homebrew LLVM 23.1.6, bsdtar 3.5.3); swarmer03, Docker `rust:1.99` (GNU nm 2.44, GNU tar 1.35), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Every count that must be 0 is 0. macOS: the library archive (sha256 `18b9b81ed361f5023178d6ef91163e35972397242e736629ebc71fd39c6b23c2`) has 94 entries, none with `karyosd`; the daemon archive (sha256 `19afdfedb65eb9bdd243684377932a3aa75a225ff3ac30d3f233452b38bedaa5`) has 5, none with `libkaryos`; `libkaryos.a` has 25,710 symbol lines over its 550 members, 17,533 with `karyos_`, none with `karyos_test_`; `libkaryos.0.1.dylib` has 167, 79 with `karyos_`, none with `karyos_test_`, and 16 load commands, none an `LC_RPATH`. Linux: the library archive (sha256 `3460268404cdeadf7b9c56412734a73d9060810edc101914462015b6df70c483`) has 95 entries, none with `karyosd`; the daemon archive (sha256 `9f740243728c9d8d49644021b11e713c5edff3ff0c99cddbad1e12410bd5b88c`) has 5, none with `libkaryos`; `libkaryos.a` has 30,804 symbol lines, 19,961 with `karyos_`, none with `karyos_test_`; `libkaryos.so.0.1.9` has 162, 79 with `karyos_`, none with `karyos_test_`, and one `SONAME`, three `NEEDED` and no `RPATH` or `RUNPATH`. The hook's panic text is in none of the four libraries, by a count over each file's bytes. The macOS static library is read with the `llvm-nm` of LLVM 23, because the system `nm` (Apple's, LLVM 21) does not read the whole of it: it exits 1 with 38 lines on standard error, 7 for members with no symbols and 31 for members it cannot read at all (`Unknown attribute kind` 24 times, `Not an int attribute` 7 times, on objects the Rust toolchain's LLVM 23 produced), and lists 23,252 lines. Those 31 are the Rust distribution's own crates (`compiler_builtins` 22, and one each of `std`, `core`, `alloc`, `addr2line`, `gimli`, `memchr`, `miniz_oxide`, `object` and `rustc_demangle`), none of the 128 members built from this repository; with the system `nm` too the count of `karyos_test_` is 0, over the members it reads. The `llvm-nm` of LLVM 23 exits 0 on that library with only the 7 `no symbols` lines on standard error. On the three other libraries `nm -g` exits 0 with nothing on standard error. The direct checks keep and count what `nm` writes on standard error. These are the archives of the release artifact check on the gated tree, not the release's, which get the same direct checks before they are signed |
 
 ### The earlier gated tree
 
