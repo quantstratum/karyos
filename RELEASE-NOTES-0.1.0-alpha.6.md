@@ -323,8 +323,29 @@ offloaded recordings has an immutable segment file from its offload floor
 up, which is the case where no process of that data directory ever held
 the capability or the file system has no such flag; macOS; and an Archive
 with no offloaded recording. No release gate runs with that capability,
-which is why none saw it, and no documented deployment grants it. It is
-not fixed in this release.
+which is why none saw it, and no documented deployment grants it. By
+reading, with nothing run on those tags, the same reconcile is in
+0.1.0-alpha.4 and 0.1.0-alpha.5, so the limit is not new in this release.
+It is not fixed in this release.
+
+**Two checks of the release scripts cannot be relied on
+(karyos#1408).** `scripts/check-test-hooks-absent.sh`, which
+`make pre-push` runs, looks for an exported `karyos_test_` symbol in the
+release libraries, and `scripts/release-libkaryos.sh`, which builds the
+release archives, checks that neither archive holds the other. Each does
+it with a pipe into `grep -q` under `pipefail`: when `grep` leaves at its
+first match while the producer still writes, the producer dies of the
+closed pipe, the pipeline's status is 141, and a match reads as no match.
+On Linux, on the real library and archive with a stand-in pattern that is
+present, that happened in 300 of 300 runs; macOS was not measured, and no
+artifact with the defect itself was built. So the pass of those two
+checks in the rows of "Evidence" shows nothing by itself. The other check
+of `check-test-hooks-absent.sh`, which reads the hook's panic text from
+the library file, is not a pipe and is not affected. The scripts are
+unchanged in this release. In their place the absence was checked
+directly, with commands that read their input to the end: the row "The
+test hook and archive checks, made directly" of "Evidence". The archives
+of the release get the same direct checks before they are signed.
 
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
@@ -350,8 +371,8 @@ head of karyos#1400 before the commit that adds this section): main
 records of this release and the signing subkey cases of the signing
 selftest. The release head differs from that tree only in documentation,
 in two files: this file (the paragraph on `LC_ALL=C` in "libkaryos and
-karyosd", the limits of karyos#1395 and karyos#1407 in "Known limits",
-and this section)
+karyosd", the limits of karyos#1395, karyos#1407 and karyos#1408 in
+"Known limits", and this section)
 and `RELEASING.md` (the result of `cargo deny check` in the 2026-12-06
 row of the admission review, and in its part on 0.1.0-alpha.6 the record
 of the earlier gated tree and of the additional rows, and the paragraph on
@@ -370,12 +391,10 @@ rows of that host reuse its target directory. In Docker each job started
 from a fresh target volume, except the binding conformance suite, which
 ran in the volume the netem tests had started fresh and left; the dry run
 had a target directory of its own, empty at its start. The gate of
-studiom4 has two slots, and other jobs of this work ran in the second one
-beside some rows: the Loom models of the earlier gated tree and the steps
-after them (15:16Z to 15:47Z) beside the local gate (15:19Z to 16:01Z),
-and the local gate of karyos#1402 (16:02Z to 16:45Z) beside the Loom
-models, the simulator sweep, the C library package, the error code check
-and the first 13 minutes of Miri for `karyos-sys`.
+studiom4 has two slots, and the second was in use by other jobs for nearly
+the whole time of that host's rows, the steps of the earlier gated tree
+and the local gates of karyos#1402, karyos#1403 and karyos#1405 among
+them.
 
 The Linux tests row does not exercise `io_uring`: its container runs
 under Docker's default seccomp profile, which denies the `io_uring`
@@ -383,8 +402,11 @@ system calls, and the kernel tests of `karyos-io`'s `uring` module return
 early on the denial, so their `ok` in that log is a skip. The row "The
 `io_uring` kernel tests" runs them under `ci/seccomp/io-uring.json` with
 `KARYOS_URING_REQUIRED=1`, which fails a test where `io_uring` is denied
-instead of skipping it. That row and the last one are additional to the
-gates of `RELEASING.md`, which lists no gate that runs those tests.
+instead of skipping it. That row and the two after it are additional to
+the gates of `RELEASING.md`, which lists no gate that runs those tests.
+The last row was run after the others, on artifacts built again from the
+gated tree, when karyos#1408 showed that two checks of the release scripts
+cannot fail.
 
 | Check | Command | Platform | Head | Result |
 | --- | --- | --- | --- | --- |
@@ -407,6 +429,7 @@ gates of `RELEASING.md`, which lists no gate that runs those tests.
 | The release key's public export | `gpg --show-keys` on the export of 2026-12-06 in a throwaway keyring, GnuPG 2.5.24; nothing imported, no secret key touched | studiom4 | n/a | sha256 `735952037492d973e0d8779adaf40cfff153c76b64ce5d846c7ea20485ef7e18`: the release key `706B03A2175635DF09E065C15782A6A9361489B6` (RSA 4096) with the signing subkey `6D5A2D0BD10CC1937935A016980D76322FF3691A` (ed25519, created 2026-12-06, expires 2028-12-05); two user ids, one revoked; no secret key packet. The reviewer of karyos#1400 read the same file in a keyring of its own with the same result, and found no signing subkey in the `karyos-release-key.asc` attached to the 0.1.0-alpha.5 release |
 | The `io_uring` kernel tests (additional) | `env KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json scripts/linux-test.sh --clean -p karyos-io --features uring --locked uring`, the command of the hosted job "io_uring (narrow seccomp profile)" with `--clean` | swarmer03, Docker `rust:1.99` under `ci/seccomp/io-uring.json`, kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0: 47 passed, 0 failed, 0 ignored, the 10 `kernel` tests of `uring::rx` and `uring::tx` among them, `a_send_on_a_full_buffer_parks_and_is_cancelled` included (that host's `net.core.wmem_default` is 212,992; karyos#1395); 24 s |
 | The release artifact check (additional) | `make libkaryos-release-check`: `scripts/release-libkaryos.sh` into `target/release-artifacts`, then `scripts/conformance-package.sh` on the library archive; it signs and publishes nothing. On Linux with `LC_ALL=C` in the command's environment (karyos#1382) | studiom4, macOS 27.2.1 arm64; swarmer03, Docker `rust:1.99` (GNU coreutils 9.7), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Exit 0 on each: the library archive, the daemon archive and `SHA256SUMS` for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu`; the conformance suite against the packaged library, ABI 0.1.9: 12 passed, 0 failed on macOS and 16 passed, 0 failed on Linux; 26 s and 225 s. That image's `comm` is GNU's, where the failure of karyos#1382 (uutils coreutils with a UTF-8 locale) does not arise, so this row does not show that `LC_ALL=C` avoids it. These archives are not the release's, which are built at the tag |
+| The test hook and archive checks, made directly (additional; karyos#1408) | For each library, `nm -g <library>` captured whole, then `grep -c karyos_test_`; for each archive, `tar -tzf <archive>` captured whole, then `grep -c` of the other artifact's name (`karyosd` for the library archive, `libkaryos` for the daemon archive); beside each, the count of a pattern that is present (`karyos_`, the archive's own name), as a control that the input was read. Run on the archives of a second `make libkaryos-release-check` on the gated tree (exit 0; 22 s and 218 s; on Linux with `LC_ALL=C`), which are the archives of the row above by their sha256, and on the libraries unpacked from the library archive | studiom4, macOS 27.2.1 arm64 (llvm-nm, bsdtar 3.5.3); swarmer03, Docker `rust:1.99` (GNU nm 2.44, GNU tar 1.35), kernel 7.0.0-44-generic x86_64 | tree `ab535d7d` | Every count that must be 0 is 0. macOS: the library archive (sha256 `18b9b81ed361f5023178d6ef91163e35972397242e736629ebc71fd39c6b23c2`) has 94 entries, none with `karyosd`; the daemon archive (sha256 `19afdfedb65eb9bdd243684377932a3aa75a225ff3ac30d3f233452b38bedaa5`) has 5, none with `libkaryos`; `libkaryos.a` has 23,252 symbol lines, 17,533 with `karyos_`, none with `karyos_test_`; `libkaryos.0.1.dylib` has 167, 79 with `karyos_`, none with `karyos_test_`. Linux: the library archive (sha256 `3460268404cdeadf7b9c56412734a73d9060810edc101914462015b6df70c483`) has 95 entries, none with `karyosd`; the daemon archive (sha256 `9f740243728c9d8d49644021b11e713c5edff3ff0c99cddbad1e12410bd5b88c`) has 5, none with `libkaryos`; `libkaryos.a` has 30,804 symbol lines, 19,961 with `karyos_`, none with `karyos_test_`; `libkaryos.so.0.1.9` has 162, 79 with `karyos_`, none with `karyos_test_`. The hook's panic text is in none of the four libraries. On macOS `nm -g` exits 1 on the static library, with a `no symbols` line on standard error for each of 38 members, and prints its symbols all the same; it exits 0 on the three other libraries. These are the archives of the release artifact check on the gated tree, not the release's, which get the same direct checks before they are signed |
 
 ### The earlier gated tree
 

@@ -95,11 +95,15 @@ The gates first started on tree `ccec5a59`, main `df12dc42` with this
 release's changes. karyos#1387 then merged into main (`b23f4269`), the
 release branch merged that main, and every gate was run from the start
 on that tree, `ab535d7d`: that run is the release evidence, and the
-notes keep what ran on the earlier tree as history. Two Evidence rows are
-additional to the gates below: the kernel tests of `karyos-io`'s `uring`
-module under `ci/seccomp/io-uring.json` with `KARYOS_URING_REQUIRED=1`,
-which the Linux tests skip in their default container, whose seccomp
-profile denies `io_uring`; and `make libkaryos-release-check`.
+notes keep what ran on the earlier tree as history. Three Evidence rows
+are additional to the gates below: the kernel tests of `karyos-io`'s
+`uring` module under `ci/seccomp/io-uring.json` with
+`KARYOS_URING_REQUIRED=1`, which the Linux tests skip in their default
+container, whose seccomp profile denies `io_uring`;
+`make libkaryos-release-check`; and the test hook and archive checks made
+directly, because the two checks of the release scripts that look for
+them cannot fail (karyos#1408). The artifacts of this release get the
+same direct checks before they are signed.
 
 Its versions tuple is that of 0.1.0-alpha.5, so the wire compatibility
 matrix cannot give 0.1.0-alpha.5 a column: `main` is both releases, and
