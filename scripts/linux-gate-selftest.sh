@@ -7,8 +7,8 @@
 # A step that is given what its tests need (every step but `workspace`)
 # passes when its run ended with status 0, at least its floor of tests
 # passed and none said that it did not run. It fails, and says why, when
-# its log was not written whole, when
-# its run failed, when one test fewer than its floor passed (the passes of
+# its log was not written whole or the status of the log's writer was not
+# recorded (an empty one is not 0), when its run failed, when one test fewer than its floor passed (the passes of
 # every test binary of the step are added), and when a test printed a
 # KARYOS-SKIP line, also where libtest wrote the test's name before the
 # line. A failure names what the step needs from the host and repeats the
@@ -26,8 +26,9 @@
 #
 # The gate's own run, on a copy of it beside a scripts/linux-test.sh and
 # with a docker, a git and a tee of this check before the real ones, so
-# that nothing of Docker runs: a step whose log's writer fails is refused
-# and the same step with its log written whole passes; a gate stopped
+# that nothing of Docker runs: a step whose log's writer fails is refused,
+# so is one that cannot record that writer's status, and the same step
+# with its log written whole passes; a gate stopped
 # while a step runs stops that step's container, starts no further step
 # and ends with status 143 and no verdict; and a gate stopped before its
 # first step, where no wait is there to be interrupted, starts none.
@@ -159,6 +160,17 @@ for step in uring-narrow uring-denied xdp-narrow xdp-denied etf immutable; do
     fi
     says "$step with a log not written whole" "its log was not written whole (its writer ended with status 141"
 
+    # The same, with the status of the log's writer not recorded: empty,
+    # or not a number. Only a status left out altogether is 0, as in the
+    # controls above.
+    for written in "" unknown "0 0"; do
+        controls=$((controls + 1))
+        if "$gate" --judge "$step" "$work/log" 0 "$written" > "$work/out" 2>&1; then
+            fail "$step with the status '$written' for its log's writer: accepted"
+        fi
+        says "$step with the status '$written' for its log's writer" "the status of its log's writer was not recorded"
+    done
+
     # A test that did not run, with its floor of passes.
     {
         echo "KARYOS-SKIP etf: sockets::etf::tests::a_test: veth unavailable: errno 1"
@@ -258,12 +270,19 @@ if [ "${1:-}" = stop ]; then
 fi
 EOF
 # The writer of a step's log fails where the control says so, after it
-# wrote the log; the gate's other uses of tee (-a) are the real one.
+# wrote the log, or leaves a directory where the gate records the writer's
+# status, so that the status cannot be recorded; the gate's other uses of
+# tee (-a) are the real one.
 cat > "$stub/bin/tee" << EOF
 #!/usr/bin/env bash
 if [ -n "\${STUB_TEE_FAILS:-}" ] && [ "\${1:-}" != -a ]; then
     cat > "\$1"
     exit 1
+fi
+if [ -n "\${STUB_STATUS_UNWRITABLE:-}" ] && [ "\${1:-}" != -a ]; then
+    cat > "\$1"
+    mkdir "\$1.written"
+    exit 0
 fi
 exec "$(command -v tee)" "\$@"
 EOF
@@ -309,6 +328,15 @@ if [ "$status" != 1 ]; then
 fi
 says "a step whose log's writer fails" "its log was not written whole (its writer ended with status 1, its run with status 0)"
 says "a step whose log's writer fails" "linux-gate: FAILED: uring-denied xdp-denied"
+
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_STATUS_UNWRITABLE=1
+if [ "$status" != 1 ]; then
+    fail "a step that cannot record its log writer's status: status $status"
+fi
+says "a step that cannot record its log writer's status" "FAILED exit 125, 99 passed"
+says "a step that cannot record its log writer's status" "the status of its log's writer was not recorded (its run ended with status 125)"
+says "a step that cannot record its log writer's status" "linux-gate: FAILED: uring-denied xdp-denied"
 
 controls=$((controls + 1))
 stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1

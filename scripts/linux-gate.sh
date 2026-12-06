@@ -27,8 +27,9 @@
 # number of tests that must pass in it. `--list` prints it.
 #
 # What makes a step fail:
-# - its log was not written whole: the verdict is read from the log, so a
-#   log cut short gives none, whatever the run's status;
+# - its log was not written whole, or the status of the log's writer was
+#   not recorded: the verdict is read from the log, so a log that is or
+#   may be cut short gives none, whatever the run's status;
 # - its run fails (a test fails, the build fails, Docker refuses the
 #   profile or a capability);
 # - a step other than `workspace` prints a KARYOS-SKIP line: its tests were
@@ -169,9 +170,11 @@ skip_families() {
 
 # Prints the verdict line of step $1, whose run wrote log $2 and ended
 # with status $3 (and took $4 seconds, if given), the log's writer with
-# status $5 (0 if not given). Fails when the step fails.
+# status $5: 0 only where $5 is not given at all, which the gate's own run
+# never does. An empty $5 is a status that was not recorded. Fails when
+# the step fails.
 judge() {
-    local name="$1" log="$2" status="$3" wall="${4:-}" written="${5:-0}"
+    local name="$1" log="$2" status="$3" wall="${4:-}" written="${5-0}"
     local passed failed ignored skipped verdict reason
     passed="$(tally "$log" passed)"
     failed="$(tally "$log" failed)"
@@ -180,7 +183,13 @@ judge() {
     skipped="$(skip_lines "$log" | sort -u | wc -l | tr -d ' ')"
     verdict=ok
     reason=""
-    if [ "$written" != 0 ]; then
+    case "$written" in
+        '' | *[!0-9]*) written="not recorded" ;;
+    esac
+    if [ "$written" = "not recorded" ]; then
+        verdict=FAILED
+        reason="the status of its log's writer was not recorded (its run ended with status $status): a log that may be cut short gives no verdict"
+    elif [ "$written" != 0 ]; then
         verdict=FAILED
         reason="its log was not written whole (its writer ended with status $written, its run with status $status): a log cut short gives no verdict"
     elif [ "$status" != 0 ]; then
@@ -251,7 +260,11 @@ while [ $# -gt 0 ]; do
                 echo "usage: scripts/linux-gate.sh --judge <step> <log> <exit status> [<status of the log's writer>]" >&2
                 exit 2
             fi
-            judge "$2" "$3" "$4" "" "${5:-0}"
+            if [ $# -eq 5 ]; then
+                judge "$2" "$3" "$4" "" "$5"
+            else
+                judge "$2" "$3" "$4"
+            fi
             exit $?
             ;;
         *)
@@ -371,8 +384,11 @@ for name in $run; do
         env KARYOS_LINUX_NAME="$container" ${step_env[@]+"${step_env[@]}"} \
             "$root/scripts/linux-test.sh" "${step_args[@]}" 2>&1 | tee "$log"
         ran=("${PIPESTATUS[@]}")
-        # The status of the log's writer, beside the run's.
-        echo "${ran[1]}" > "$log.written"
+        # The status of the log's writer, beside the run's. If it cannot
+        # be recorded the step fails by that alone.
+        if ! echo "${ran[1]}" > "$log.written"; then
+            exit 125
+        fi
         exit "${ran[0]}"
     ) &
     pid=$!
@@ -391,8 +407,9 @@ for name in $run; do
         echo "linux-gate: stopped in step $name" | tee -a "$summary"
         break
     fi
-    # Unknown when the step could not even record it.
-    written="$(cat "$log.written" 2> /dev/null || echo unknown)"
+    # Empty or unreadable when the step could not record it: judge takes
+    # neither for 0.
+    written="$(cat "$log.written" 2> /dev/null || true)"
     # The step's verdict now, and again in the summary.
     if verdict="$(judge "$name" "$log" "$status" "$(($(date +%s) - started))" "$written")"; then
         :
