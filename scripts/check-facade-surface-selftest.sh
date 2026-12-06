@@ -22,7 +22,8 @@
 # whose methods name a type the facade does not export still fails. Its
 # API is not parsed at all: in a copy of the sources, an impl row the check
 # has no rule for passes in an impl of `RemoteClient`, is refused there
-# once its API is read, and is refused in an impl of another export.
+# once its API is read, and is refused in an impl of another export; and
+# its name must still resolve: with its definition gone, the check fails.
 #
 # With a line added to the facade, the check fails on an export whose API
 # names a type the facade does not export, written flat and after a block
@@ -535,6 +536,18 @@ if check_tree; then
     exit 1
 fi
 reported "an unread row of ClientError" "$at"
+# Exported by its name only, it must still be defined: with its
+# definition renamed away, the check cannot find it (the row added to
+# ClientError taken out first).
+cp "$root/crates/karyos-client/src/error.rs" "$tree/crates/karyos-client/src/error.rs"
+sed 's/^pub struct RemoteClient {/pub struct RemoteClientGone {/' "$root/crates/karyos-client/src/ipc.rs" \
+    >"$tree/crates/karyos-client/src/ipc.rs"
+grep -q '^pub struct RemoteClientGone {' "$tree/crates/karyos-client/src/ipc.rs"
+if check_tree; then
+    echo "check-facade-surface-selftest: passed with RemoteClient's definition gone" >&2
+    exit 1
+fi
+reported "RemoteClient's definition gone" "cannot find the definition of \`RemoteClient\`"
 
 # A stale entry: `OfferOutcome` is exported only in `karyos::embedded` and no
 # top-level signature names it.
