@@ -494,6 +494,96 @@ fn settling_stops_what_a_crash_left_open() {
     );
 }
 
+/// karyos#1384 review: a settle whose recovery a fault cuts short at any
+/// unit of its work. A recording a crash left open, its last write's index
+/// entry outliving its data, so its recovery truncates. Wherever the fault
+/// falls, the settle names the recording with `changed` once the recovery
+/// had begun changing its files, or fails writing the stop; a settle that
+/// names it unchanged left every file as it was. Whatever then survives,
+/// the next settle recovers it where a settle with no fault does.
+#[test]
+fn a_recovery_cut_short_at_any_point_is_named_and_completed_by_the_next_settle() {
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let mut catalog = Catalog::open(disk.clone(), dir).unwrap().catalog;
+    let channel = channel_of(1);
+    let id = catalog.start(new_recording(1, &channel)).unwrap();
+    let mut store =
+        SegmentStore::create(disk.clone(), dir, id, geometry(), SyncPolicy::PerSegment, 0)
+            .unwrap();
+    store.append(0, &[5u8; 40]).unwrap();
+    store.sync().unwrap();
+    store.append(40, &[6u8; 16]).unwrap();
+    drop(store);
+    drop(catalog);
+    let crashed = disk.after_crash(Survives::TornData);
+    // With no fault: recovered at 40, past the write whose data is gone.
+    let free = crashed.after_crash(Survives::Everything);
+    let mut catalog = Catalog::open(free.clone(), dir).unwrap().catalog;
+    let opened = free.used();
+    let settled = catalog.settle(77).unwrap();
+    assert!(settled.unrecovered.is_empty(), "{settled:?}");
+    assert_eq!(
+        settled.settled,
+        [Settled {
+            id,
+            position: 40,
+            reason: StopReason::Recovered
+        }]
+    );
+    let cost = free.used() - opened;
+    let mut met = std::collections::BTreeSet::new();
+    for units in 0..cost {
+        let disk = crashed.after_crash(Survives::Everything);
+        let mut catalog = Catalog::open(disk.clone(), dir).unwrap().catalog;
+        let before = disk.after_crash(Survives::Everything).snapshot();
+        disk.crash_after(units);
+        match catalog.settle(77) {
+            Ok(settlement) => {
+                assert!(settlement.settled.is_empty(), "{units}: {settlement:?}");
+                let [one] = settlement.unrecovered.as_slice() else {
+                    panic!("{units}: {settlement:?}");
+                };
+                assert_eq!(one.id, id, "{units}");
+                if one.changed {
+                    let _ = met.insert("changed");
+                } else {
+                    assert_eq!(
+                        disk.after_crash(Survives::Everything).snapshot(),
+                        before,
+                        "{units}"
+                    );
+                    let _ = met.insert("unchanged");
+                }
+            }
+            Err(_) => {
+                let _ = met.insert("stop not written");
+            }
+        }
+        for survives in [Survives::Everything, Survives::Synced, Survives::TornData] {
+            let at = format!("{units}, {survives:?}");
+            let restarted = disk.after_crash(survives);
+            let mut catalog = Catalog::open(restarted, dir)
+                .unwrap_or_else(|error| panic!("{at}: {error}"))
+                .catalog;
+            let settled = catalog
+                .settle(78)
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert!(settled.unrecovered.is_empty(), "{at}: {settled:?}");
+            assert_eq!(
+                catalog
+                    .get(id)
+                    .and_then(|recording| recording.stop)
+                    .map(|stop| (stop.position, stop.reason)),
+                Some((40, StopReason::Recovered)),
+                "{at}"
+            );
+        }
+    }
+    assert!(met.contains("changed"), "{met:?}");
+    assert!(met.contains("stop not written"), "{met:?}");
+}
+
 /// karyos#1373: a death at any point between a recording's `Started` and
 /// the end of its first segment's creation leaves a directory the next
 /// start settles. Whatever survived, the recording is absent (its

@@ -1167,8 +1167,10 @@ struct Counts {
 /// A recording the agent's start could not bring to the state its start
 /// leaves every other recording in, and tries again at every start
 /// (karyos#1384, karyos#1389): the Archive started and records, and the
-/// recording waits, with every file of its own as it is, until a start
-/// finds its cause gone.
+/// recording waits, with no stop written, until a start finds its cause
+/// gone. Its files are as they were, unless its error says a recovery
+/// failed once it had begun changing them: they then hold what a crash at
+/// that point leaves, which a later start's recovery completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Unrecovered {
@@ -1181,6 +1183,26 @@ pub struct Unrecovered {
 }
 
 impl Unrecovered {
+    /// The entry of a recording the settle left open: its store's error,
+    /// and, for a recovery that failed once it had begun changing the
+    /// files, that it had (karyos#1384 review).
+    fn unsettled(unsettled: crate::catalog::Unsettled) -> Self {
+        let error = if unsettled.changed {
+            format!(
+                "{} (its recovery had begun changing its files, which hold what a crash at \
+                 that point leaves: the next start's recovery completes them)",
+                unsettled.error
+            )
+        } else {
+            unsettled.error.to_string()
+        };
+        Self {
+            recording: unsettled.id,
+            cause: UnrecoveredCause::Settle,
+            error,
+        }
+    }
+
     /// An entry for `recording`, which the start could not `cause`, with
     /// its `error`.
     #[must_use]
@@ -2642,16 +2664,7 @@ fn run<D>(
     };
     // A recording whose store does not recover stays open, with no stop,
     // and the next start tries it again (karyos#1384).
-    unrecovered.extend(
-        settlement
-            .unrecovered
-            .into_iter()
-            .map(|(recording, error)| Unrecovered {
-                recording,
-                cause: UnrecoveredCause::Settle,
-                error: error.to_string(),
-            }),
-    );
+    unrecovered.extend(settlement.unrecovered.into_iter().map(Unrecovered::unsettled));
     if let Ok(mut reports) = outbox.counts.shortened_reports.lock() {
         reports.extend(found.iter().copied());
     }

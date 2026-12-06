@@ -547,6 +547,20 @@ pub struct Recovered<D: Disk> {
     pub dropped_segments: u32,
 }
 
+/// Why [`SegmentStore::recover_reporting`] failed (karyos#1384 review).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RecoverFailure {
+    /// The error, as [`SegmentStore::recover`] returns it.
+    pub error: SegmentError,
+    /// Whether the recovery had begun changing the recording's files: a
+    /// removal or a truncation was tried. They then hold what a crash at
+    /// that point leaves, which a later recovery completes. False for
+    /// every refusal of [`SegmentStore::verify`] and for an error reading
+    /// the files: the files are as they were.
+    pub changed: bool,
+}
+
 /// The open segment.
 #[derive(Debug)]
 struct Open<F> {
@@ -2285,11 +2299,44 @@ impl<D: Disk> SegmentStore<D> {
     /// [`SegmentStore::verify`], which remove nothing, and the operating
     /// system's errors.
     pub fn recover(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Recovered<D>, SegmentError> {
+        Self::recover_reporting(disk, dir, recording, geometry, policy)
+            .map_err(|failure| failure.error)
+    }
+
+    /// [`SegmentStore::recover`], telling a failure that came once it had
+    /// begun changing the recording's files from one that changed nothing
+    /// ([`RecoverFailure::changed`]; karyos#1384 review).
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentStore::recover`].
+    pub fn recover_reporting(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Recovered<D>, RecoverFailure> {
+        let mut changed = false;
+        Self::recover_marking(disk, dir, recording, geometry, policy, &mut changed)
+            .map_err(|error| RecoverFailure { error, changed })
+    }
+
+    /// [`SegmentStore::recover`], setting `changed` before its first
+    /// removal or truncation.
+    fn recover_marking(
         mut disk: D,
         dir: &Path,
         recording: u64,
         geometry: Geometry,
         policy: SyncPolicy,
+        changed: &mut bool,
     ) -> Result<Recovered<D>, SegmentError> {
         let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Write)?;
         // A purge's floor record not renamed yet: the purge never began.
@@ -2308,6 +2355,7 @@ impl<D: Disk> SegmentStore<D> {
             .collect();
         stale.sort();
         for name in &stale {
+            *changed = true;
             disk.remove(&dir.join(name))?;
         }
         if !stale.is_empty() {
@@ -2316,9 +2364,11 @@ impl<D: Disk> SegmentStore<D> {
         if let (Some(kept), Some((_, index))) = (plan.kept, &files)
             && let Some(length) = kept.index_length
         {
+            *changed = true;
             disk.set_len(index, length)?;
         }
         for dropped in &plan.dropped {
+            *changed = true;
             remove_segment(&mut disk, dir, recording, dropped.base)?;
         }
         let (Some(kept), Some((data, index))) = (plan.kept, files) else {
@@ -2327,6 +2377,7 @@ impl<D: Disk> SegmentStore<D> {
         // What lies beyond the kept writes is never read; dropping it keeps
         // the file's length at its written end.
         if let Some(length) = kept.data_length {
+            *changed = true;
             disk.set_len(&data, length)?;
         }
         disk.sync(&data)?;

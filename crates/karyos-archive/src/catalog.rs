@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crc32c::crc32c;
 use crate::disk::Disk;
-use crate::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
+use crate::segment::{Geometry, RecoverFailure, SegmentError, SegmentStore, SyncPolicy};
 
 /// The catalog's file name in its directory.
 pub const CATALOG: &str = "catalog.kyc";
@@ -361,10 +361,25 @@ pub struct Settled {
 pub struct Settlement {
     /// The recordings it stopped, in id order.
     pub settled: Vec<Settled>,
-    /// The recordings it left open, in id order, each with its store's
-    /// recovery error: no stop is written for them, every file of theirs
-    /// stays as it is, and the next settle tries them again.
-    pub unrecovered: Vec<(u64, SegmentError)>,
+    /// The recordings it left open, in id order: no stop is written for
+    /// them, and the next settle tries them again.
+    pub unrecovered: Vec<Unsettled>,
+}
+
+/// A recording [`Catalog::settle`] left open, its store not recovered
+/// (karyos#1384).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Unsettled {
+    /// The recording.
+    pub id: u64,
+    /// Its store's recovery error.
+    pub error: SegmentError,
+    /// Whether the recovery had begun changing its files when it failed
+    /// ([`RecoverFailure::changed`]): they then hold what a crash at that
+    /// point leaves, which the next settle's recovery completes. False:
+    /// every file of it is as it was.
+    pub changed: bool,
 }
 
 /// The catalog of one archive directory.
@@ -1089,10 +1104,12 @@ impl<D: Disk + Clone> Catalog<D> {
     /// Stops every recording a crash left open: at its segment store's
     /// recovered written position, or at its start when its store never
     /// came to exist, with the reason recorded. A recording whose store
-    /// does not recover is left open, unchanged, and named with its error
+    /// does not recover is left open and named with its error
     /// ([`Settlement::unrecovered`]): no stop says what happened to it,
     /// and its cause may pass (a file the process may not read), so a
-    /// later settle tries it again (karyos#1384).
+    /// later settle tries it again (karyos#1384). Its files are as they
+    /// were, unless the recovery failed once it had begun changing them
+    /// ([`Unsettled::changed`]).
     ///
     /// # Errors
     ///
@@ -1131,19 +1148,23 @@ impl<D: Disk + Clone> Catalog<D> {
         let mut settled = Vec::with_capacity(open.len());
         let mut unrecovered = Vec::new();
         for (id, start, geometry, policy) in open {
-            let (position, reason, incomplete) =
-                match SegmentStore::recover(self.disk.clone(), &self.dir, id, geometry, policy) {
-                    Ok(recovered) => (
-                        recovered.store.written(),
-                        StopReason::Recovered,
-                        !recovered.store.gaps().is_empty(),
-                    ),
-                    Err(SegmentError::NotFound { .. }) => (start, StopReason::Empty, false),
-                    Err(error) => {
-                        unrecovered.push((id, error));
-                        continue;
-                    }
-                };
+            let recovered =
+                SegmentStore::recover_reporting(self.disk.clone(), &self.dir, id, geometry, policy);
+            let (position, reason, incomplete) = match recovered {
+                Ok(recovered) => (
+                    recovered.store.written(),
+                    StopReason::Recovered,
+                    !recovered.store.gaps().is_empty(),
+                ),
+                Err(RecoverFailure {
+                    error: SegmentError::NotFound { .. },
+                    ..
+                }) => (start, StopReason::Empty, false),
+                Err(RecoverFailure { error, changed }) => {
+                    unrecovered.push(Unsettled { id, error, changed });
+                    continue;
+                }
+            };
             check(id, position, reason)?;
             self.stop(id, position, now_ns, reason, incomplete)?;
             settled.push(Settled {

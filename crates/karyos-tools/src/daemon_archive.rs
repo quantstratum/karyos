@@ -935,9 +935,10 @@ impl DaemonArchive {
     /// the recordings and the first [`UNRECOVERED_LOGGED`] named, each as
     /// `recording R <cause>: <error>`, the cause being `settle`, `offload
     /// reconcile` or `purge reconcile`. The handle holds them all. The
-    /// Archive started and records; each such recording is left as it is,
-    /// and every start tries it again and writes the line for as long as
-    /// one is left. A repair made while the Archive runs takes effect at
+    /// Archive started and records; each such recording is left with no
+    /// stop written, and every start tries it again and writes the line
+    /// for as long as one is left. A step that failed part way leaves
+    /// what a crash at that point leaves, which a later start completes. A repair made while the Archive runs takes effect at
     /// the next start.
     ///
     /// A start that left none logs nothing. As
@@ -952,10 +953,11 @@ impl DaemonArchive {
         tracing::error!(
             recordings,
             listed = %listed,
-            "archive recordings the start could not settle or reconcile: each is left as \
-             it is, with its files untouched, and refused where its state is unknown; the \
-             Archive started and records, every start tries each again and reports this, \
-             and a repair takes effect at the next start"
+            "archive recordings the start could not settle or reconcile: each is left with \
+             no stop written, and refused where its state is unknown; a step that failed \
+             part way leaves what a crash at that point leaves, which a later start \
+             completes; the Archive started and records, every start tries each again and \
+             reports this, and a repair takes effect at the next start"
         );
     }
 

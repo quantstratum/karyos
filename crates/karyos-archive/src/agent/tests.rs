@@ -8061,3 +8061,27 @@ fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
     std::fs::remove_dir_all(&aside).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// karyos#1384 review: a recording the settle left open is named with its
+/// store's error, and, once its recovery had begun changing its files,
+/// with that too: they then hold what a crash at that point leaves.
+#[test]
+fn an_unsettled_recording_says_whether_its_recovery_had_begun_changing_its_files() {
+    let unsettled = |changed| crate::catalog::Unsettled {
+        id: 3,
+        error: SegmentError::Failed,
+        changed,
+    };
+    assert_eq!(
+        Unrecovered::unsettled(unsettled(false)),
+        Unrecovered::new(3, UnrecoveredCause::Settle, SegmentError::Failed.to_string())
+    );
+    let changed = Unrecovered::unsettled(unsettled(true));
+    assert_eq!((changed.recording, changed.cause), (3, UnrecoveredCause::Settle));
+    assert!(
+        changed.error.starts_with(&format!("{} (", SegmentError::Failed)),
+        "{}",
+        changed.error
+    );
+    assert!(changed.error.contains("had begun changing its files"), "{}", changed.error);
+}
