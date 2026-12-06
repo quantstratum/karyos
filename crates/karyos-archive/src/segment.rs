@@ -956,6 +956,42 @@ fn bases(recording: u64, names: &[String]) -> Vec<u64> {
     bases
 }
 
+/// The segments the directory listing `names` holds whole, by recording:
+/// the bases whose data file and index file are both listed, in ascending
+/// order. A listing only: nothing is opened, so a file's content is not
+/// checked (karyos#1376).
+#[must_use]
+pub fn listed_segments(names: &[String]) -> std::collections::BTreeMap<u64, Vec<u64>> {
+    let mut data = std::collections::BTreeSet::new();
+    let mut index = std::collections::BTreeSet::new();
+    for name in names {
+        let (stem, into) = if let Some(stem) = name.strip_suffix(".seg") {
+            (stem, &mut data)
+        } else if let Some(stem) = name.strip_suffix(".idx") {
+            (stem, &mut index)
+        } else {
+            continue;
+        };
+        let Some((recording, base)) = stem.split_once('-') else {
+            continue;
+        };
+        if recording.len() != 16 || base.len() != 16 {
+            continue;
+        }
+        if let (Ok(recording), Ok(base)) = (
+            u64::from_str_radix(recording, 16),
+            u64::from_str_radix(base, 16),
+        ) {
+            let _ = into.insert((recording, base));
+        }
+    }
+    let mut listed: std::collections::BTreeMap<u64, Vec<u64>> = std::collections::BTreeMap::new();
+    for &(recording, base) in data.intersection(&index) {
+        listed.entry(recording).or_default().push(base);
+    }
+    listed
+}
+
 /// The offset of index entry `entry`.
 fn entry_offset(entry: u64) -> Option<u64> {
     entry.checked_mul(ENTRY)?.checked_add(HEADER)

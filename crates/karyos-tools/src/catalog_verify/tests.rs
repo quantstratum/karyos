@@ -407,6 +407,324 @@ fn a_report_that_cannot_be_written_is_an_error() {
     );
 }
 
+/// karyos#1376: the sealed ranges of a segment that is gone are
+/// `inconsistent` with `shortened_index`, whichever segment went, and the
+/// ranges still held are reported beside them. A leading segment was a
+/// read below the store's start, which failed the whole command with no
+/// range reported.
+#[test]
+fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
+    // Sealed ranges of 4096, two to a segment of 8192, no trust: a range
+    // that is read is `untrusted_evidence`, one that is missing is
+    // `shortened_index`. With a middle segment gone the store ends before
+    // it, as recovery would leave it, so what follows is missing too: the
+    // ranges the Archive's start reports.
+    /// A case: its name, the segments removed, and whether each range is
+    /// missing.
+    type Case = (&'static str, &'static [u64], &'static [bool]);
+    let cases: [Case; 5] = [
+        ("none", &[], &[false; 4]),
+        ("first", &[0], &[true, true, false, false]),
+        ("last", &[8192], &[false, false, true, true]),
+        ("all", &[0, 8192], &[true; 4]),
+        ("middle", &[8192], &[false, false, true, true, true, true]),
+    ];
+    for (name, removed, missing) in cases {
+        let dir =
+            std::env::temp_dir().join(format!("karyos-verify-gone-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(4096, 8192).unwrap();
+        let mut store =
+            SegmentStore::create(StdDisk, &dir, 1, geometry, SyncPolicy::PerSegment, 0).unwrap();
+        let mut journal = open_journal(&dir);
+        for index in 0..missing.len() {
+            let bytes = vec![u8::try_from(index).unwrap() + 1; 4096];
+            let at = u64::try_from(index).unwrap() * 4096;
+            store.append(at, &bytes).unwrap();
+            journal.seal_segment(1, at, &bytes, false).unwrap();
+        }
+        store.sync().unwrap();
+        drop(store);
+        drop(journal);
+        for base in removed {
+            for extension in ["seg", "idx"] {
+                std::fs::remove_file(dir.join(format!("{:016x}-{base:016x}.{extension}", 1)))
+                    .unwrap();
+            }
+        }
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_INCONSISTENT, "{name}: {out}{err}");
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|line| line.starts_with("recording 1 ["))
+            .collect();
+        assert_eq!(lines.len(), missing.len(), "{name}: {out}");
+        for (index, (line, &gone)) in lines.iter().zip(missing).enumerate() {
+            let range = format!("[{}, {})", index * 4096, (index + 1) * 4096);
+            assert!(line.contains(&range), "{name}: {line}");
+            assert!(line.contains("inconsistent"), "{name}: {line}");
+            assert_eq!(line.contains("shortened_index"), gone, "{name}: {line}");
+            assert_eq!(line.contains("untrusted_evidence"), !gone, "{name}: {line}");
+        }
+        // One file of a segment's two gone is another thing: the store
+        // cannot be opened, which is an error of the command, as before.
+        for extension in ["seg", "idx"] {
+            let path = dir.join(format!("{:016x}-{:016x}.{extension}", 1, 0));
+            if !path.exists() {
+                continue;
+            }
+            let kept = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (status, out, err) = run(&[&dir], &[]);
+            assert_eq!(status, EXIT_ERROR, "{name} {extension}: {out}{err}");
+            assert!(out.is_empty(), "{name} {extension}: {out}");
+            assert!(err.contains("recording 1"), "{name} {extension}: {err}");
+            std::fs::write(&path, kept).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// What the verifier prints of a sealed range below a floor its store
+/// records, with no purge or offload record over it (karyos#1376).
+const BELOW_FLOOR: &str = "recording 1 [0, 4096): below the floor 8192 its store records, and no \
+                           purge or offload record covers it: a start of the Archive completes a \
+                           purge whose intent is outstanding and passes its recheck; this command \
+                           does not read the intents";
+
+/// An archive directory whose recording 1, stopped at 24576 and sealed in
+/// six ranges over three segments, has its floor at 8192 and no purge
+/// record: what a purge leaves between moving the floor and chaining its
+/// record. With `intent`, the purge's intent is in the operations
+/// journal, as the Archive journals it before it moves a floor; with
+/// `copy`, a verified copy of the recording is recorded at another
+/// location, which the recheck of an intent asks for.
+fn floor_moved_without_a_purge_record(name: &str, intent: bool, copy: bool) -> PathBuf {
+    use karyos_archive::catalog::{
+        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::integrity::copies::{
+        ArrivalProfile, CopyCatalog, CopyRecord, CopyState, Enforcement,
+    };
+    use karyos_archive::integrity::ledger::Ledger;
+    use karyos_archive::integrity::retention::{
+        OPERATION_LENGTH, OPERATIONS_FILE, Operation, OperationsJournal, PurgeSource, seals_digest,
+    };
+
+    let dir = std::env::temp_dir().join(format!("karyos-verify-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 0,
+            session_id: 0,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [0, 0],
+                    registration: 0,
+                    incarnation: 0,
+                },
+            },
+            required: false,
+        })
+        .unwrap();
+    assert_eq!(id, 1);
+    let mut store =
+        SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = open_journal(&dir);
+    for index in 0..6u8 {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
+        store.append(at, &bytes).unwrap();
+        journal.seal_segment(id, at, &bytes, false).unwrap();
+    }
+    store.sync().unwrap();
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    if copy {
+        let records = journal.records().unwrap();
+        let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
+        copies
+            .record(
+                CopyRecord {
+                    sequence: 0,
+                    recording: id,
+                    start: 0,
+                    end: 24576,
+                    location: [6; 32],
+                    digest: seals_digest(&records, id, 0, 24576),
+                    retain_until_ns: 0,
+                    state: CopyState::Verified,
+                    enforcement: Enforcement::Unsupported,
+                    profile: ArrivalProfile::Local,
+                },
+                &mut journal,
+            )
+            .unwrap();
+    }
+    drop(journal);
+    if intent {
+        let mut operations =
+            Ledger::<StdDisk, OPERATION_LENGTH>::open(StdDisk, &dir, OPERATIONS_FILE).unwrap();
+        OperationsJournal::append(
+            &mut operations,
+            &Operation::PurgeIntent {
+                id: 1,
+                recording: id,
+                before: 8192,
+                operator: 9,
+                closed_ns: 1,
+                source: PurgeSource::Operator,
+                from: 0,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+    assert!(dir.join(format!("{id:016x}.floor")).exists());
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+    dir
+}
+
+/// Starts the Archive on `dir` with a retention policy and a copy
+/// location, as an Archive that purges runs, and returns the sealed
+/// ranges its start reports missing, as (recording, start, end, counter).
+fn start_of_a_purging_archive(dir: &Path) -> Vec<(u64, u64, u64, u64)> {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+    use karyos_archive::integrity::retention::{PurgeMode, RetentionPolicy};
+
+    let config = AgentConfig::default()
+        .with_seal_interval(Some(std::time::Duration::from_millis(1)))
+        .with_copy_location(Some([5; 32]))
+        .with_retention_policy(Some(RetentionPolicy {
+            policy: 1,
+            version: 1,
+            retain_for_ns: 0,
+            min_copies: std::num::NonZeroU32::MIN,
+            storage_tier: 0,
+            purge: PurgeMode::Manual,
+        }));
+    let agent = ArchiveHandle::spawn(StdDisk, dir, config).unwrap();
+    let missing = agent
+        .sealed_ranges_missing_at_start()
+        .iter()
+        .map(|lost| (lost.recording, lost.start, lost.end, lost.counter))
+        .collect();
+    agent.shutdown().unwrap();
+    missing
+}
+
+/// The purge records of the integrity journal in `dir`.
+fn purge_records(dir: &Path) -> usize {
+    open_journal(dir)
+        .records()
+        .unwrap()
+        .iter()
+        .filter(|record| record.kind == karyos_archive::integrity::SealKind::Purge)
+        .count()
+}
+
+/// karyos#1376 review: a purge whose floor moved and whose purge record
+/// is not chained yet, which a crash between the two leaves, is not a
+/// leading segment that is gone. The store records the floor, so the
+/// sealed ranges below it are not reported `inconsistent`: the command
+/// fails, as it did, and says what it sees and what a start does for a
+/// purge that is pending. The verifier does not read the purge intents.
+/// Here the intent passes its recheck: the start of the Archive chains
+/// its purge record, and the command then reports every range and none
+/// as a shortened index: the ranges below the floor are under a purge
+/// record, which this run, having no trust file, reports
+/// `unauthenticated_purge`.
+#[test]
+fn verify_fails_on_a_purge_still_to_reconcile_and_reports_it_purged_after_a_start() {
+    let dir = floor_moved_without_a_purge_record("purging", true, true);
+    let (status, out, err) = run(&[&dir], &[]);
+    assert_eq!(status, EXIT_ERROR, "{out}{err}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains(BELOW_FLOOR), "{err}");
+
+    assert_eq!(start_of_a_purging_archive(&dir), []);
+    assert_eq!(purge_records(&dir), 1);
+
+    let (status, out, err) = run(&[&dir], &[]);
+    assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
+    assert!(err.is_empty(), "{err}");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("recording 1 ["))
+        .collect();
+    assert_eq!(lines.len(), 6, "{out}");
+    for (index, line) in lines.iter().enumerate() {
+        let range = format!("[{}, {})", index * 4096, (index + 1) * 4096);
+        assert!(line.contains(&range), "{line}");
+        assert!(!line.contains("shortened_index"), "{line}");
+        assert_eq!(line.contains("unauthenticated_purge"), index < 2, "{line}");
+        // No trust file: every range is untrusted evidence, which is the
+        // status 1 of this run.
+        assert!(line.contains("untrusted_evidence"), "{line}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376 review: an intent that fails its recheck stays outstanding
+/// (here no verified copy is elsewhere, so it is below the policy's
+/// minimum of copies), and no start chains its purge record. The
+/// verifier fails with the same line before and after each start, which
+/// is why that line promises a start's reconciliation only for an intent
+/// that passes its recheck. The start reports nothing for the ranges
+/// below the floor: the outstanding intent excuses them.
+#[test]
+fn verify_keeps_failing_on_a_purge_whose_intent_fails_its_recheck() {
+    let dir = floor_moved_without_a_purge_record("purging-below-copies", true, false);
+    for pass in 0..3 {
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_ERROR, "{pass}: {out}{err}");
+        assert!(out.is_empty(), "{pass}: {out}");
+        assert!(err.contains(BELOW_FLOOR), "{pass}: {err}");
+        assert_eq!(start_of_a_purging_archive(&dir), [], "{pass}");
+        assert_eq!(purge_records(&dir), 0, "{pass}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376 review: a floor that no purge intent explains reads the
+/// same to the verifier, which does not read the intents, and a start
+/// has nothing to complete: the command fails with the same line before
+/// and after each start. The start, having no intent to excuse them,
+/// lists the ranges below the floor as missing. The state is made by
+/// hand: the Archive journals a purge's intent before it moves a floor.
+#[test]
+fn verify_keeps_failing_below_a_floor_that_no_purge_intent_explains() {
+    let dir = floor_moved_without_a_purge_record("floor-alone", false, true);
+    for pass in 0..3 {
+        let (status, out, err) = run(&[&dir], &[]);
+        assert_eq!(status, EXIT_ERROR, "{pass}: {out}{err}");
+        assert!(out.is_empty(), "{pass}: {out}");
+        assert!(err.contains(BELOW_FLOOR), "{pass}: {err}");
+        assert_eq!(
+            start_of_a_purging_archive(&dir),
+            [(1, 0, 8192, 0)],
+            "{pass}"
+        );
+        assert_eq!(purge_records(&dir), 0, "{pass}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_store_that_cannot_be_opened_is_an_error_not_a_shortened_index() {
     use std::os::unix::fs::PermissionsExt as _;
