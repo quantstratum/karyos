@@ -934,6 +934,9 @@ fn a_catalog_that_cannot_be_chained_leaves_the_journal_open_and_unsealed() {
     assert!(journal.unsealed());
     drop(journal);
     assert_eq!(catalog_chain(&dir), [(STARTED, recording, 0)]);
+    // Nothing is sealed before the catalog's records are chained.
+    let (seals, _) = karyos_archive::integrity::journal::read_records(&mut StdDisk, &dir).unwrap();
+    assert!(seals.is_empty(), "{seals:?}");
 
     let mut journal = Journal::open(&dir, 20).unwrap();
     assert_eq!(journal.catalog_repair(), &chained_only(1));

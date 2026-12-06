@@ -38,12 +38,14 @@
 //!   change (SPEC.md §8.4), and the directory's catalog holds the
 //!   `Started` of each journal recording: [`Journal::open`] chains the
 //!   `Started` it writes, as the Archive chains any catalog change, and
-//!   before it every record of the catalog its integrity journal lacks
+//!   then every record of the catalog its integrity journal lacks
 //!   ([`chain_unchained`]): one a death left between the catalog and the
 //!   chain, and those of a directory written before this was done
 //!   ([`Journal::catalog_repair`] counts them). It is not a condition of the
 //!   start: when it fails, the journal goes on unsealed, as after a failed
-//!   seal, and the next start chains what is left. A recording the
+//!   seal, and nothing is sealed until the catalog's records are chained:
+//!   at the rollover that opens the integrity journal again, or at the
+//!   next start. A recording the
 //!   integrity journal contradicts is reported and its records are not
 //!   chained ([`Journal::catalog_repair`]).
 //! - **Verification** (karyos#702). [`Journal::verify`] runs the Archive's
@@ -1072,8 +1074,10 @@ impl Journal {
     /// left so ([`chain_unchained`]). The integrity journal is append
     /// only, so a recording named once is named at every open. All zero
     /// and empty when the integrity journal could not be opened or the
-    /// chaining failed: [`Journal::failed_seals`] counts that, and the
-    /// next open chains what is left.
+    /// chaining failed: [`Journal::failed_seals`] counts that, nothing is
+    /// sealed meanwhile, and the catalog's records are chained when the
+    /// integrity journal is opened again, at a rollover of this run, which
+    /// adds what it chained here, or at the next open.
     #[must_use]
     pub const fn catalog_repair(&self) -> &CatalogRepair {
         &self.catalog_repair
@@ -1330,6 +1334,36 @@ impl Journal {
             }
         }
         result
+    }
+
+    /// Opens the integrity journal again after it was lost (it could not
+    /// be opened, the catalog's records could not be chained, or a seal
+    /// failed), for a rollover, which needs its segment sealed. The
+    /// catalog's records it lacks are chained before any seal
+    /// (karyos#1367), as at the open: while that fails the integrity
+    /// journal stays lost and nothing is sealed. What the repair did is
+    /// added to [`Journal::catalog_repair`].
+    fn reopen_integrity(&mut self) {
+        let Ok(opened) = IntegrityJournal::open(StdDisk, &self.dir) else {
+            return;
+        };
+        let mut integrity = opened.journal;
+        let Ok(opened) = Catalog::open(StdDisk, &self.dir) else {
+            return;
+        };
+        let mut catalog = opened.catalog;
+        match chain_catalog(&mut catalog, &mut integrity) {
+            Some(Ok(repair)) => {
+                self.catalog_repair = CatalogRepair {
+                    chained: self.catalog_repair.chained.saturating_add(repair.chained),
+                    conflicting: repair.conflicting,
+                    contradicted: repair.contradicted,
+                };
+            }
+            Some(Err(())) => return,
+            None => {}
+        }
+        self.integrity = Some(integrity);
     }
 
     /// Seals the recording from where its seals end to its durable end.

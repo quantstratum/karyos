@@ -1169,3 +1169,66 @@ fn a_history_cursor_below_the_floor_is_refused_with_it() {
     assert_eq!((page.floor, page.records[0].position), (SEG, SEG));
     cleanup(&[&dir, &copy]);
 }
+
+/// karyos#1367: a rollover that opens the integrity journal again chains
+/// the catalog's records before it seals. The open could not chain them,
+/// so the journal runs unsealed. While the chaining still fails, the
+/// rollover cannot close its segment and nothing is sealed; once it
+/// works, the rollover chains the journal's `Started` first, then seals
+/// and closes, and later appends are sealed.
+#[test]
+fn a_rollover_chains_the_catalog_before_it_seals_again() {
+    use karyos_archive::integrity::SealKind;
+    use karyos_archive::integrity::journal::read_records;
+    let dir = dir("catalog-rollover");
+    fault::set_catalog_chain(fault::CatalogChain::Fails);
+    let mut journal = Journal::open_small(&dir, 1, settings(Some(expired()), None)).unwrap();
+    let recording = journal.recording();
+    assert_eq!(journal.failed_seals(), 1);
+    let clock = Clock::step(0);
+    let mut record = JournalRecord::new(Kind::CloseRequest, 10);
+    record.reason = b"drill".to_vec();
+    let mut big = record.clone();
+    big.reason = vec![b'x'; super::super::MAX_REASON];
+    while room(&journal) >= frame_length(&big) {
+        let _ = journal.append(&record, 10).unwrap();
+    }
+
+    let refused = journal.append(&big, 11);
+    assert!(
+        matches!(refused, Err(crate::journal::JournalError::NotClosed)),
+        "{refused:?}"
+    );
+    assert!(journal.unsealed());
+    assert_eq!(journal.catalog_repair().chained, 0);
+    let (seals, _) = read_records(&mut StdDisk, &dir).unwrap();
+    assert!(seals.is_empty(), "{seals:?}");
+
+    fault::set_catalog_chain(fault::CatalogChain::Runs);
+    let position = journal.append(&big, 12).unwrap();
+    assert_eq!(position, SEG);
+    assert_eq!(journal.catalog_repair().chained, 1);
+    let _ = journal
+        .append_durable(&JournalRecord::new(Kind::CloseOutcome, 13), 13)
+        .unwrap();
+    // The failure stays counted for the run, as a failed seal does.
+    assert_eq!(journal.failed_seals(), 1);
+    drop(clock);
+    drop(journal);
+    let (seals, damage) = read_records(&mut StdDisk, &dir).unwrap();
+    assert_eq!(damage, None);
+    // The catalog's record first, once, then the seals.
+    assert_eq!(
+        (seals[0].kind, seals[0].subject),
+        (SealKind::Catalog, recording)
+    );
+    assert_eq!(
+        seals
+            .iter()
+            .filter(|seal| seal.kind == SealKind::Catalog && seal.subject == recording)
+            .count(),
+        1
+    );
+    assert!(seals.len() > 1);
+    cleanup(&[&dir]);
+}

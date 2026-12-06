@@ -49,7 +49,7 @@ use karyos_archive::integrity::anchor::Externality;
 use karyos_archive::integrity::copies::{
     ArrivalProfile, CopyCatalog, CopyRecord, CopyState, Enforcement,
 };
-use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
+use karyos_archive::integrity::journal::read_records;
 use karyos_archive::integrity::ledger::{Ledger, read_entries};
 use karyos_archive::integrity::retention::{
     Authorisation, HoldReport, MARKER_LENGTH, OPERATION_LENGTH, OPERATIONS_FILE, Operation,
@@ -997,11 +997,10 @@ impl Journal {
         let not_closed = Err(super::JournalError::NotClosed);
         let durable = recorder.sync()?;
         // A seal that failed is tried again over a reopened integrity
-        // journal: the close needs the predecessor sealed.
+        // journal: the close needs the predecessor sealed. The catalog's
+        // records are chained first (karyos#1367).
         if self.integrity.is_none() {
-            self.integrity = IntegrityJournal::open(StdDisk, &self.dir)
-                .ok()
-                .map(|opened| opened.journal);
+            self.reopen_integrity();
         }
         self.seal();
         let floor = self
