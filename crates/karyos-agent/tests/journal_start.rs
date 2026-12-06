@@ -6,7 +6,9 @@
 //! segment left a recording with no store: the next start completes its
 //! creation and opens it. A journal that cannot be opened is never
 //! silent: every start that leaves it unavailable says so on standard
-//! error, and the view shows why.
+//! error, and the view shows why. An operator leaves a journal refused
+//! at every start by moving its directory aside: the next start opens a
+//! new journal and records the outage.
 
 #![cfg(target_os = "linux")]
 // Test helpers outside #[test] functions are not covered by clippy.toml's
@@ -259,5 +261,102 @@ fn the_agent_says_that_its_journal_could_not_be_opened() {
         assert!(marker.exists(), "{name}");
         assert!(segments(&journal).is_empty(), "{name}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The way out of a journal refused at every start, as an operator does
+/// it by hand: the agent stopped, the journal directory moved aside,
+/// whole, and the agent started. That start creates the directory and a
+/// new journal in it, recording 1 of a new catalog, and records the
+/// outage from the marker the first refused start left beside the
+/// directory: an unknown interval with reason
+/// `journal_unavailable_at_start`, at a position of the journal, from
+/// that first refused start. It follows no journal, so it records no
+/// replacement. The marker goes, nothing says the journal could not be
+/// opened, and the directory moved aside keeps what it held.
+#[test]
+fn a_refused_journal_is_left_by_moving_its_directory_aside() {
+    let dir = dir("aside");
+    let journal = dir.join("journal");
+    let (view, logged) = run(&dir, "first");
+    assert!(lines(&logged, NOT_OPENED).is_empty(), "{logged}");
+    assert!(view.contains(r#""unavailable":false"#), "{view}");
+    for file in segments(&journal) {
+        std::fs::remove_file(file).unwrap();
+    }
+
+    // Refused at two starts; the marker keeps the first one's time.
+    let marker = karyos_agent::journal::outage_marker(&journal);
+    let mut since = None;
+    for name in ["second", "third"] {
+        let (view, logged) = run(&dir, name);
+        assert_eq!(lines(&logged, NOT_OPENED).len(), 1, "{name}:\n{logged}");
+        assert!(view.contains(r#""unavailable":true"#), "{name}: {view}");
+        let marked = std::fs::read_to_string(&marker).unwrap();
+        assert_eq!(*since.get_or_insert(marked.clone()), marked, "{name}");
+    }
+    let since = since.unwrap();
+    let since = since.trim();
+    assert!(since.parse::<u64>().is_ok_and(|since| since > 0), "{since}");
+
+    // The directory moved aside, whole.
+    let aside = dir.join("journal.aside");
+    std::fs::rename(&journal, &aside).unwrap();
+    let kept: Vec<_> = {
+        let mut kept: Vec<_> = std::fs::read_dir(&aside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        kept.sort();
+        kept
+    };
+    assert!(
+        kept.iter()
+            .any(|name| name == karyos_archive::catalog::CATALOG)
+            && kept
+                .iter()
+                .any(|name| name == karyos_archive::integrity::journal::JOURNAL_FILE),
+        "{kept:?}"
+    );
+
+    let (view, logged) = run(&dir, "fourth");
+    assert!(lines(&logged, NOT_OPENED).is_empty(), "{logged}");
+    assert!(lines(&logged, CHAINED).is_empty(), "{logged}");
+    assert!(view.contains(r#""unavailable":false"#), "{view}");
+    assert!(view.contains(r#""recording":1"#), "{view}");
+    // The outage, recorded: from the first refused start, at a position
+    // of the new journal.
+    assert!(
+        view.contains(r#""reason":"journal_unavailable_at_start""#),
+        "{view}"
+    );
+    assert!(!view.contains(&unopened()), "{view}");
+    assert!(
+        view.contains(&format!(r#""from":{since},"to":"#)),
+        "{since}: {view}"
+    );
+    assert!(!view.contains("journal_replaced"), "{view}");
+    assert!(!marker.exists());
+    assert_eq!(segments(&journal).len(), 2);
+    let catalog = Catalog::open(StdDisk, &journal).unwrap().catalog;
+    assert_eq!(catalog.recordings().len(), 1);
+    drop(catalog);
+
+    // The start after it resumes the new journal, and the directory
+    // moved aside holds what it held.
+    let (view, logged) = run(&dir, "fifth");
+    assert!(lines(&logged, NOT_OPENED).is_empty(), "{logged}");
+    assert!(view.contains(r#""unavailable":false"#), "{view}");
+    assert!(view.contains(r#""recording":1"#), "{view}");
+    assert!(!marker.exists());
+    let after: Vec<_> = {
+        let mut after: Vec<_> = std::fs::read_dir(&aside)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        after.sort();
+        after
+    };
+    assert_eq!(after, kept);
     let _ = std::fs::remove_dir_all(&dir);
 }
