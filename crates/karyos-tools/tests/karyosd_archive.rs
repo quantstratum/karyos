@@ -1703,19 +1703,46 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
 
 /// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
 /// orchestrator's exec probe does (R-CORE-35): its line and exit status.
-fn probe(dir: &Path) -> (String, Option<i32>) {
+/// A probe's outcome: its line and exit status, which compare with a
+/// `(line, status)` pair, and its standard error, which a failed
+/// comparison prints with them, beside the daemon's log the assertions
+/// print (karyos#1388).
+struct Probed {
+    line: String,
+    status: Option<i32>,
+    stderr: String,
+}
+
+impl PartialEq<(String, Option<i32>)> for Probed {
+    fn eq(&self, (line, status): &(String, Option<i32>)) -> bool {
+        self.line == *line && self.status == *status
+    }
+}
+
+impl std::fmt::Debug for Probed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "({:?}, {:?}), the probe's standard error: {:?}",
+            self.line, self.status, self.stderr
+        )
+    }
+}
+
+fn probe(dir: &Path) -> Probed {
     let output = Command::new(env!("CARGO_BIN_EXE_karyos-tools"))
         .args(["probe", "--dir"])
         .arg(dir)
         .args(["--timeout", "1000"])
         .output()
         .unwrap();
-    (
-        String::from_utf8_lossy(&output.stdout)
+    Probed {
+        line: String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .to_owned(),
-        output.status.code(),
-    )
+        status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
 /// Waits until `seen` holds: for as long as `daemon` runs, and at most
@@ -2575,7 +2602,8 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         "the client that waited for the start: {answer:?}\n{text}"
     );
     client.join().unwrap();
-    assert_eq!(probe(&dir).1, Some(3), "{text}");
+    let probed = probe(&dir);
+    assert_eq!(probed.status, Some(3), "{probed:?}\n{text}");
 
     // The same directories start again: this start is let go.
     let second_log = root.join("second.log");
