@@ -73,6 +73,31 @@
 //! table reader, which the facade does not export. A view on the facade
 //! comes from a client of a driver that conflates the stream.
 //!
+//! # Testing a product on the real path
+//!
+//! A product tests what it does with a conflated view at two levels
+//! (owner decision D81 of 2026-12-05, karyos#1350). At the unit level it
+//! implements `karyos-archive`'s `ConflatedSource` for a double of its
+//! own, as `tests/conflated_surface.rs` of this crate does. At the
+//! acceptance level it runs the `karyosd` of the release it pins as a
+//! child process and attaches with `Client::connect`: the daemon
+//! conflates a stream given `--conflation`, an ordinary publication
+//! writes it, each offer naming its key with
+//! [`OfferOptions::with_reserved_value`], and
+//! [`Client::add_conflated_subscription`] gives the view.
+//! `quantstratum-docs: karyos/design/product-acceptance-harness.md` has
+//! the steps (directories, start, readiness, stop) and the limits, and
+//! `crates/karyos-tools/tests/karyosd_product_harness.rs` follows them
+//! with two IPC streams, one conflated stream and a recording group
+//! Gateway.
+//!
+//! Not supported for it: [`embedded`], and a driver in the product's
+//! process. A harness writes the type of the client `Client::connect`
+//! returns without [`embedded`]: generic over
+//! `C: Connection<Terms = SharedTerms>` where a struct holds it, and
+//! `Client<impl Connection<Terms = SharedTerms>>` where a function
+//! returns it.
+//!
 //! # Every type a signature names
 //!
 //! A crate that depends on this facade alone can write every type that a
