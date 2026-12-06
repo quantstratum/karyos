@@ -159,6 +159,9 @@ pub fn serial() -> MutexGuard<'static, ()> {
 
 use w1::*;
 
+// What the host says of a run whose children outlived their deadline.
+mod hung;
+
 // The W2 byte case's oracle, shared with `tests/w2_bytes.rs`.
 #[cfg(target_os = "linux")]
 #[path = "v2/oracle.rs"]
@@ -712,6 +715,23 @@ mod w1 {
         said.join(" | ")
     }
 
+    /// What the host says of the children in `waited` of a run's
+    /// `children` that still run past their deadline ([`crate::hung`]),
+    /// read before they are killed.
+    fn hung_record(
+        children: &mut [Child],
+        waited: impl std::slice::SliceIndex<[Child], Output = [Child]>,
+    ) -> String {
+        let mine: Vec<u32> = children.iter().map(Child::id).collect();
+        let late: Vec<u32> = children
+            .get_mut(waited)
+            .unwrap_or_default()
+            .iter_mut()
+            .filter_map(|child| matches!(child.try_wait(), Ok(None)).then(|| child.id()))
+            .collect();
+        crate::hung::record(&mine, &late)
+    }
+
     /// Waits for every child of `children`; `false` past `deadline`.
     fn wait_all(children: &mut [Child], deadline: Instant) -> bool {
         loop {
@@ -794,11 +814,13 @@ mod w1 {
             let (_, clients) = run.children.split_at_mut(case.servers);
             wait_all(clients, Instant::now() + budget)
         };
-        // A server that failed (a port taken) leaves the clients waiting:
-        // its error is reported below either way.
+        // A client outlives its own wall-clock bound only if the host does
+        // not run it: what the host says of it is read before it is
+        // killed (karyos#1383).
         if !clients_done {
+            let record = hung_record(&mut run.children, case.servers..);
             panic!(
-                "the clients did not finish: {}",
+                "the clients did not finish: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
             );
         }
@@ -818,8 +840,9 @@ mod w1 {
             Instant::now() + Duration::from_millis(case.quiet * TICK_MS) + SLACK,
         );
         if !servers_done {
+            let record = hung_record(&mut run.children, 0..case.servers);
             panic!(
-                "the servers did not stop: {}",
+                "the servers did not stop: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
             );
         }
@@ -2426,6 +2449,59 @@ fn a_stalled_run_is_run_again_and_a_defect_still_fails(
             defect.why
         );
     }
+}
+
+/// karyos#1383: the record of a run whose children outlived their
+/// deadline names each one still running, with its state and times, read
+/// from the host, beside the host's load and the user's process count
+/// against its limits; a child that ended is not named.
+#[test]
+fn a_hung_runs_record_names_what_still_runs_and_the_hosts_counts() {
+    let mut late = Command::new("sleep").arg("30").spawn().unwrap();
+    let mut ended = Command::new("true").spawn().unwrap();
+    let _ = ended.wait();
+    let record = hung::record(&[late.id(), ended.id()], &[late.id()]);
+    let _ = late.kill();
+    let _ = late.wait();
+    assert!(
+        record.contains(&format!("1 unfinished: {} ", late.id())),
+        "{record}"
+    );
+    assert!(!record.contains("not listed"), "{record}");
+    for part in [
+        "host: load ",
+        "processes of the user ",
+        "raft-eval-client processes of the user: ",
+    ] {
+        assert!(record.contains(part), "{part}: {record}");
+    }
+}
+
+/// karyos#1383: the record tells a run's own clients from those of other
+/// runs, one other run per set of peers.
+#[test]
+fn a_hung_runs_record_counts_the_clients_of_other_runs() {
+    let proc = |pid: u32, command: &str| hung::Proc {
+        pid,
+        state: "S".to_owned(),
+        elapsed: "1:06".to_owned(),
+        cpu: "0:00.10".to_owned(),
+        wchan: "-".to_owned(),
+        command: command.to_owned(),
+    };
+    let client = "/t/raft-eval-client";
+    let procs = [
+        proc(1, &format!("{client} 4 0 0=127.0.0.1:1 1=127.0.0.1:2")),
+        proc(2, &format!("{client} 4 1 0=127.0.0.1:1 1=127.0.0.1:2")),
+        proc(3, &format!("{client} 4 0 0=127.0.0.1:3 1=127.0.0.1:4")),
+        proc(4, &format!("{client} 4 1 0=127.0.0.1:3 1=127.0.0.1:4")),
+        proc(5, &format!("{client} 9 0 0=127.0.0.1:5 1=127.0.0.1:6")),
+        proc(6, "/t/raft-eval-node raft 0"),
+    ];
+    assert_eq!(
+        hung::clients(&procs, &[1, 2, 6]),
+        "raft-eval-client processes of the user: 5 (2 of this run, 3 of 2 other runs)"
+    );
 }
 
 #[test]
