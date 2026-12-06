@@ -334,6 +334,15 @@ impl Agent {
                     (Some(journal), None)
                 }
                 Err(error) => {
+                    // Never silent (karyos#1373): the view shows it, and
+                    // so does standard error, as the agent logs.
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "karyos-agent: error: the operations journal in {} could not be opened: \
+                         {error}; the agent runs with its journal unavailable until a start \
+                         opens it",
+                        dir.display()
+                    );
                     // Best effort: a marker that cannot be written leaves
                     // the outage in memory only, for this run.
                     let marker = crate::journal::outage_marker(dir);

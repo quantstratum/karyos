@@ -10,6 +10,10 @@
 //! - **One recording.** The directory's catalog holds the journal as one
 //!   `required` recording on channel [`CHANNEL`]. The agent resumes the open
 //!   one at start (recovering its store), or starts one when there is none.
+//!   A start that died after the recording's `Started` and before its first
+//!   segment existed left a recording with no store (karyos#1373): the next
+//!   start completes its creation and resumes it, unless the directory
+//!   shows it held records once ([`JournalError::Lost`]).
 //! - **Records.** Each operation is a request record before it is sent and
 //!   an outcome record after it ([`Kind`]); each is one DATA frame
 //!   ([`JournalRecord::encode`]).
@@ -86,6 +90,7 @@ use karyos_archive::catalog::{
     Catalog, CatalogError, NewRecording, SourceIncarnation, StreamFormat,
 };
 use karyos_archive::disk::StdDisk;
+use karyos_archive::integrity::SealKind;
 use karyos_archive::integrity::anchor::{Anchor, AnchorEvidence};
 use karyos_archive::integrity::catalog_chain::{CatalogRepair, chain_unchained};
 use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
@@ -802,6 +807,20 @@ pub enum JournalError {
         /// Where.
         position: u64,
     },
+    /// The open journal recording has no segment, and its directory
+    /// shows it held records once: a seal, a purge or a copy of it in the
+    /// integrity journal. Its creation was not cut short, its segments
+    /// are gone; nothing is created in their place (karyos#1373). One
+    /// with a floor record and no segment is refused by the store's
+    /// recovery itself ([`SegmentError::FloorMissing`]).
+    #[error(
+        "journal recording {recording} has no segment left, and its directory shows it held \
+         records"
+    )]
+    Lost {
+        /// The recording.
+        recording: u64,
+    },
 }
 
 /// The operations journal (see the module).
@@ -872,10 +891,18 @@ impl Journal {
     /// then records an unknown interval when the last run may have lost a
     /// record.
     ///
+    /// An open recording with no segment is one whose creation a death
+    /// cut short, between its `Started` in the catalog and its first
+    /// segment (karyos#1373): the open creates its store and resumes it,
+    /// empty. A journal found empty that follows another one records the
+    /// `journal_replaced` interval the start that died would have.
+    ///
     /// # Errors
     ///
     /// [`JournalError`] when the directory's catalog or the recording
-    /// cannot be opened, or the unknown interval cannot be recorded.
+    /// cannot be opened, or the unknown interval cannot be recorded;
+    /// [`JournalError::Lost`] for an open recording with no segment that
+    /// held records once.
     pub fn open(dir: &Path, now: u64) -> Result<Self, JournalError> {
         Self::open_with(dir, now, JournalRetention::default())
     }
@@ -930,17 +957,46 @@ impl Journal {
         let mut catalog = Catalog::open(StdDisk, dir)?.catalog;
         // The record this open may append is chained below (karyos#1367).
         catalog.collect_changes();
-        let open = catalog
+        let mut journals = catalog
             .recordings()
             .iter()
             .rev()
-            .find(|recording| recording.channel == CHANNEL)
-            .map(|recording| (recording.id, recording.stop.is_none(), recording.geometry));
-        let (recording, store, cut, earlier) = match open {
-            Some((id, true, geometry)) => {
-                let recovered =
-                    SegmentStore::recover(StdDisk, dir, id, geometry, SyncPolicy::PerSegment)?;
-                (id, recovered.store, recovered.cut.is_some(), false)
+            .filter(|recording| recording.channel == CHANNEL);
+        let open = journals.next().map(|recording| {
+            (
+                recording.id,
+                recording.stop.is_none(),
+                recording.geometry,
+                recording.start,
+            )
+        });
+        // Whether the directory's last journal follows another one.
+        let follows = journals.next().is_some();
+        let (recording, store, cut, replaces) = match open {
+            Some((id, true, geometry, start)) => {
+                match SegmentStore::recover(StdDisk, dir, id, geometry, SyncPolicy::PerSegment) {
+                    Ok(recovered) => (id, recovered.store, recovered.cut.is_some(), follows),
+                    // The start that wrote its `Started` died before its
+                    // first segment existed (karyos#1373): its creation is
+                    // completed here, which resumes it, empty. Not when
+                    // the directory shows it held records: then its
+                    // segments are gone, and nothing replaces them.
+                    Err(SegmentError::NotFound { .. }) => {
+                        if held_records(dir, id)? {
+                            return Err(JournalError::Lost { recording: id });
+                        }
+                        let store = SegmentStore::create(
+                            StdDisk,
+                            dir,
+                            id,
+                            geometry,
+                            SyncPolicy::PerSegment,
+                            start,
+                        )?;
+                        (id, store, false, follows)
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
             // A stopped journal is not this agent's to resume: a new one
             // starts, and what happened between them is not known.
@@ -953,6 +1009,11 @@ impl Journal {
         };
         let mut store = store;
         let scan = scan(&mut store)?;
+        // A journal that follows another one says so in its first record.
+        // One found empty has not: the start that created it, or that
+        // wrote its `Started`, died before that record was durable
+        // (karyos#1373).
+        let earlier = replaces && scan.last.is_none();
         let source = QueueSource::new(
             QueueConfig::new(store.geometry(), 0, 0, MAX_QUEUED),
             store.written(),
@@ -1687,6 +1748,24 @@ fn conflict_line(repair: &CatalogRepair) -> Option<String> {
         repair.contradicted.len(),
         repair.conflicting
     ))
+}
+
+/// Whether the directory `dir` shows that `recording`, which has no
+/// segment and no floor record, held records once (karyos#1373): a record
+/// of the integrity journal about its bytes (a seal, a purge, a copy, an
+/// offload, a restore; not the chain records of its catalog entries). A
+/// recording whose creation a death cut short has none: nothing was
+/// written in it, so nothing was sealed. An integrity journal read up to
+/// a record that does not decode is judged by what was read.
+fn held_records(dir: &Path, recording: u64) -> Result<bool, JournalError> {
+    let (records, _) = read_records(&mut StdDisk, dir).map_err(CatalogError::Io)?;
+    Ok(records.iter().any(|record| {
+        record.subject == recording
+            && !matches!(
+                record.kind,
+                SealKind::Catalog | SealKind::Policy | SealKind::KeyRegistry
+            )
+    }))
 }
 
 /// The catalog entry of a new journal recording.

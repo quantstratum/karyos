@@ -1089,3 +1089,257 @@ fn the_catalog_report_says_what_was_chained_and_what_is_contradicted() {
     );
     assert_eq!(late[1], lines[1]);
 }
+
+/// What a death can leave of a recording's first segment, between the
+/// catalog's `Started` and the end of [`SegmentStore::create`]
+/// (karyos#1373): that creates the data file, then the index file, writes
+/// the index's header, syncs both files and then the directory, so each
+/// file's entry may or may not have survived, and the index may be empty,
+/// hold a part of its header, or all of it.
+#[derive(Clone, Copy, Debug)]
+enum Unfinished {
+    Nothing,
+    Data,
+    IndexEmpty,
+    IndexTorn,
+    IndexWhole,
+    BothEmpty,
+    BothTorn,
+    /// Both files and the whole header: the creation completed, and the
+    /// death came after it.
+    Created,
+}
+
+const UNFINISHED: [Unfinished; 8] = [
+    Unfinished::Nothing,
+    Unfinished::Data,
+    Unfinished::IndexEmpty,
+    Unfinished::IndexTorn,
+    Unfinished::IndexWhole,
+    Unfinished::BothEmpty,
+    Unfinished::BothTorn,
+    Unfinished::Created,
+];
+
+/// The names of the first segment's data and index files.
+fn first_segment(dir: &std::path::Path, recording: u64) -> (PathBuf, PathBuf) {
+    (
+        dir.join(format!("{recording:016x}-{:016x}.seg", 0)),
+        dir.join(format!("{recording:016x}-{:016x}.idx", 0)),
+    )
+}
+
+/// Leaves in `dir` what `state` names of `recording`'s first segment.
+/// The header is the one a store of the same recording writes, taken
+/// from one created in `scratch`.
+fn leave(
+    dir: &std::path::Path,
+    scratch: &std::path::Path,
+    recording: u64,
+    geometry: Geometry,
+    state: Unfinished,
+) {
+    let _ = std::fs::remove_dir_all(scratch);
+    std::fs::create_dir_all(scratch).unwrap();
+    let store = SegmentStore::create(
+        StdDisk,
+        scratch,
+        recording,
+        geometry,
+        SyncPolicy::PerSegment,
+        0,
+    )
+    .unwrap();
+    drop(store);
+    let header = std::fs::read(first_segment(scratch, recording).1).unwrap();
+    let _ = std::fs::remove_dir_all(scratch);
+    assert!(header.len() > 8);
+    let (data, index) = first_segment(dir, recording);
+    let (data_left, index_left): (bool, Option<&[u8]>) = match state {
+        Unfinished::Nothing => (false, None),
+        Unfinished::Data => (true, None),
+        Unfinished::IndexEmpty => (false, Some(&[])),
+        Unfinished::IndexTorn => (false, Some(&header[..header.len() / 2])),
+        Unfinished::IndexWhole => (false, Some(&header)),
+        Unfinished::BothEmpty => (true, Some(&[])),
+        Unfinished::BothTorn => (true, Some(&header[..header.len() / 2])),
+        Unfinished::Created => (true, Some(&header)),
+    };
+    if data_left {
+        std::fs::write(data, []).unwrap();
+    }
+    if let Some(bytes) = index_left {
+        std::fs::write(index, bytes).unwrap();
+    }
+}
+
+/// karyos#1373: a start that dies after the journal recording's
+/// `Started` is in the catalog and before its first segment exists
+/// leaves a journal the next start opens. For each state such a death
+/// can leave, the open resumes that recording, with no unknown interval
+/// (nothing was written in it, and no journal precedes it), appends
+/// durably, seals, and chains the `Started` the dead start left; the
+/// catalog still holds one recording, and the start after it resumes it.
+#[test]
+fn a_death_before_the_first_segment_leaves_a_journal_the_next_start_opens() {
+    for state in UNFINISHED {
+        let dir = dir(&format!("unfinished-{state:?}"));
+        let scratch = self::dir(&format!("unfinished-{state:?}-scratch"));
+        let geometry = Geometry::with_default_length(TERM_LENGTH).unwrap();
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+        drop(catalog);
+        leave(&dir, &scratch, recording, geometry, state);
+
+        let mut journal =
+            Journal::open(&dir, 20).unwrap_or_else(|error| panic!("{state:?}: {error}"));
+        assert_eq!(journal.recording(), recording, "{state:?}");
+        assert_eq!(journal.gap(), None, "{state:?}");
+        assert_eq!(journal.catalog_repair(), &chained_only(1), "{state:?}");
+        let _ = journal
+            .append_durable(&request(Kind::CloseOutcome, 22, 3), 22)
+            .unwrap();
+        assert!(!journal.unsealed(), "{state:?}");
+        assert!(!journal.unavailable(), "{state:?}");
+        drop(journal);
+        assert_eq!(catalog_chain(&dir), [(STARTED, recording, 1)], "{state:?}");
+        let (data, index) = first_segment(&dir, recording);
+        assert!(data.exists() && index.exists(), "{state:?}");
+
+        let journal = Journal::open(&dir, 30).unwrap();
+        assert_eq!(journal.recording(), recording, "{state:?}");
+        // What the first open wrote is read back: its last record is not
+        // a clean stop.
+        assert_eq!(
+            journal.gap().map(|gap| gap.reason),
+            Some(GapReason::UncleanStop),
+            "{state:?}"
+        );
+        drop(journal);
+        let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        assert_eq!(catalog.recordings().len(), 1, "{state:?}");
+        drop(catalog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// karyos#1373: the same death at a start after a stopped journal. The
+/// journal that replaces the stopped one is opened by the next start,
+/// which records the `journal_replaced` interval the dead start would
+/// have: also when the death came after the first segment was created
+/// and before that record was durable. No third journal is started, and
+/// the start after it does not record the replacement again.
+#[test]
+fn a_death_before_the_first_segment_of_a_replacing_journal_keeps_its_unknown_interval() {
+    for state in UNFINISHED {
+        let dir = dir(&format!("unfinished-replacing-{state:?}"));
+        let scratch = self::dir(&format!("unfinished-replacing-{state:?}-scratch"));
+        let mut journal = Journal::open(&dir, 10).unwrap();
+        let first = journal.recording();
+        let _ = journal
+            .append_durable(&request(Kind::CloseOutcome, 11, 3), 11)
+            .unwrap();
+        drop(journal);
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        catalog
+            .stop(
+                first,
+                0,
+                12,
+                karyos_archive::catalog::StopReason::Stopped,
+                false,
+            )
+            .unwrap();
+        let geometry = catalog.recordings()[0].geometry;
+        // The start that dies: the new journal's `Started`, and no more.
+        let second = catalog.start(new_recording(geometry, 40)).unwrap();
+        drop(catalog);
+        assert_ne!(second, first);
+        leave(&dir, &scratch, second, geometry, state);
+
+        let journal = Journal::open(&dir, 50).unwrap_or_else(|error| panic!("{state:?}: {error}"));
+        assert_eq!(journal.recording(), second, "{state:?}");
+        let gap = journal.gap().unwrap();
+        assert_eq!(
+            (gap.reason, gap.position, gap.from, gap.to),
+            (GapReason::JournalReplaced, 0, 0, 50),
+            "{state:?}"
+        );
+        drop(journal);
+
+        let journal = Journal::open(&dir, 60).unwrap();
+        assert_eq!(journal.recording(), second, "{state:?}");
+        assert_eq!(
+            journal.gap().map(|gap| gap.reason),
+            Some(GapReason::UncleanStop),
+            "{state:?}"
+        );
+        drop(journal);
+        let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        assert_eq!(catalog.recordings().len(), 2, "{state:?}");
+        drop(catalog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// karyos#1373: an open recording with no segment is completed only when
+/// nothing shows it held records. One that was sealed and whose segment
+/// files are gone lost them: the open fails with [`JournalError::Lost`],
+/// at every start, and creates nothing. One with a floor record, which a
+/// purge or an offload writes, is refused by the store's recovery, and
+/// nothing is created either.
+#[test]
+fn a_recording_that_held_records_and_has_no_segment_is_not_created_again() {
+    // Sealed, then its files removed.
+    let dir = dir("lost-sealed");
+    let mut journal = Journal::open(&dir, 10).unwrap();
+    let recording = journal.recording();
+    let _ = journal
+        .append_durable(&request(Kind::CloseOutcome, 11, 3), 11)
+        .unwrap();
+    assert!(!journal.unsealed());
+    drop(journal);
+    let (data, index) = first_segment(&dir, recording);
+    std::fs::remove_file(&data).unwrap();
+    std::fs::remove_file(&index).unwrap();
+    for now in [20, 30] {
+        let refused = Journal::open(&dir, now);
+        assert!(
+            matches!(refused, Err(JournalError::Lost { recording: lost }) if lost == recording),
+            "{refused:?}"
+        );
+        assert!(!data.exists() && !index.exists());
+    }
+    let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    assert_eq!(catalog.recordings().len(), 1);
+    assert!(catalog.recordings()[0].stop.is_none());
+    drop(catalog);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Never sealed, but with a floor record: segments below it existed.
+    let dir = self::dir("lost-floor");
+    let geometry = Geometry::with_default_length(TERM_LENGTH).unwrap();
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let recording = catalog.start(new_recording(geometry, 10)).unwrap();
+    drop(catalog);
+    let term = u64::from(TERM_LENGTH);
+    assert!(
+        karyos_archive::segment::raise_floor(&mut StdDisk, &dir, recording, term, term).unwrap()
+    );
+    let refused = Journal::open(&dir, 20);
+    assert!(
+        matches!(
+            refused,
+            Err(JournalError::Segment(SegmentError::FloorMissing { .. }))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        karyos_archive::segment::floor_of(&mut StdDisk, &dir, recording)
+            .unwrap()
+            .is_some()
+    );
+    let (data, index) = first_segment(&dir, recording);
+    assert!(!data.exists() && !index.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
