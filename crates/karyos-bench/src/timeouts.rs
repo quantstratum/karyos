@@ -423,12 +423,38 @@ mod tests {
         assert!((load.mean - 2.0).abs() < f64::EPSILON);
     }
 
+    /// What the probe guarantees on any host, however loaded (karyos#1382:
+    /// a count of ticks in wall time is the host's, and a hosted runner at
+    /// load 5 gave 8 where 10 were asserted). It ticks: at least one sample,
+    /// the one floor here, which no host can miss, since the first sleep
+    /// starts before the run is over. It never ticks faster than its
+    /// period: at most `run / tick` samples, each sleep lasting a tick or
+    /// longer, and a cadence of a tick or longer. Its counts agree: the
+    /// samples of the tail, at the cadence it reports, cover the run. And
+    /// its tail is ordered.
     #[test]
     fn a_pause_probe_reports_its_tick_and_its_load() {
-        let report = pause(Duration::from_millis(200), Duration::from_millis(5));
+        let (run, tick) = (Duration::from_millis(200), Duration::from_millis(5));
+        let report = pause(run, tick);
         assert_eq!(report.probe, "pause");
         assert_eq!(report.period_us, 5_000);
-        assert!(report.tail.count >= 10, "{report:?}");
+        assert!(report.tail.count >= 1, "{report:?}");
+        assert!(report.tail.count <= 40, "{report:?}");
+        assert!(report.cadence_us >= report.period_us, "{report:?}");
+        // The cadence is the run's length over the samples, rounded down.
+        let covered = report
+            .cadence_us
+            .saturating_add(1)
+            .saturating_mul(report.tail.count);
+        assert!(u128::from(covered) > run.as_micros(), "{report:?}");
+        let tail = &report.tail;
+        assert!(
+            tail.p50_us <= tail.p99_us
+                && tail.p99_us <= tail.p999_us
+                && tail.p999_us <= tail.max_us,
+            "{report:?}"
+        );
+        assert_eq!(report.lost, 0, "{report:?}");
         let line = report.json();
         assert!(
             line.starts_with("{\"probe\":\"pause\",\"host\":\""),
