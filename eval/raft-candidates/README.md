@@ -79,8 +79,8 @@ candidate (the parameters are plan issue 062's to freeze).
 | W2 queue burst | refused with typed `Backpressure(Queue)`, nothing else refused; passes | the same; passes |
 | W2 in-flight burst, nominal | pass | pass |
 | W2 in-flight caps under delayed acknowledgements | **not strict**: raft-rs frees a full window's slot when a heartbeat answer arrives (its recovery from lost acknowledgements), so a second append can leave before the first is acknowledged, past both caps; pinned by `window::a_heartbeat_answer_frees_a_full_window_slot`; left to the candidate, since holding it in the adapter would stall a follower whose acknowledgements were lost (karyos#975) | **not strict across RPC timeouts**: one append in flight per follower while it is answered (its sequential stream), but the adapter fails an RPC after `RPC_TIMEOUT` ticks and OpenRaft then sends the next append while the first may still be in flight or unacknowledged; documented, not tested (karyos#975) |
-| W2 slow follower | pass | **fail, typed**: `NotBehind`: the leader commits 787 of the 1,000 entries required while the follower is cut off, so the case cannot establish its slow follower |
-| W2 log-read burst | **pass** on the metered bytes (karyos#975): the follower catches up under the 64 KiB per-duty budget, appends the budget cannot cover held back and resent by raft-rs | **fail, typed `NotBehind`** (karyos#1040): judged on the metered bytes, but the run commits only 842 of the 1,024 entries required while the follower is cut off, so the lag the burst reads back is never established |
+| W2 slow follower | pass | pass. The typed `NotBehind` this row gave before karyos#1363 was the adapter dropping the writes OpenRaft refused under a just elected leader, not OpenRaft's catch-up; the recorded figures and what they rested on are in quantstratum-docs: karyos/evaluations/c5-raft-comparison-v1-report.md, the note of 2026-12-06 |
+| W2 log-read burst | **pass** on the metered bytes (karyos#975): the follower catches up under the 64 KiB per-duty budget, appends the budget cannot cover held back and resent by raft-rs | **pass** on the metered bytes (karyos#1040). The typed `NotBehind` this row gave before karyos#1363 had the slow follower's cause, the adapter dropping refused writes (the same note) |
 | W2 log-read limit | **honoured through the harness's metered log** (karyos#975): each append's logged entries are read back through it and charged | **honoured through the harness's metered log** (karyos#1040): each append's logged entries are read back through it and charged; an append the budget cannot cover is lost and its RPC retried after the timeout |
 | W2 in-flight bytes | not reached at 256 B payloads by W2 v1 (`W2::IN_FLIGHT_BYTES`). Neither candidate meters a follower's bytes in flight, so the adapter keeps the cap by entry size: a command over `in_flight_bytes / in_flight_entries` is refused with typed `Backpressure(InFlightBytes)`, even within the cap; asserted with 256 B values against 8 entries and 1 KiB | the same |
 | W5 snapshot cases | `NotYet`: no compaction or install through the core; refused as `Unsupported`, follow-up plan issue 065 | the same |
@@ -107,8 +107,9 @@ above: the in-flight caps are **strict on neither candidate**: not on
 `raft` 0.7.0 under acknowledgements delayed past a heartbeat (pinned by a
 test), and not on OpenRaft across an RPC timeout (pinned by `tests/in_flight.rs`, karyos#1040); log
 reads are metered through the harness for both (karyos#975,
-karyos#1040); the log-read burst passes for raft-rs and fails typed
-`NotBehind` for OpenRaft, which never builds the lag; the byte cap is kept by entry size in both (a command over its
+karyos#1040); the log-read burst passes for both (the typed `NotBehind`
+given for OpenRaft before karyos#1363 was its adapter dropping the writes
+OpenRaft refused: quantstratum-docs: karyos/evaluations/c5-raft-comparison-v1-report.md, the note of 2026-12-06); the byte cap is kept by entry size in both (a command over its
 share is refused even within the cap). Tracked in
 karyos#975 (the first two).
 
