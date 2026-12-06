@@ -200,15 +200,21 @@ fn micros(duration: Duration) -> u32 {
     u32::try_from(duration.as_micros()).unwrap_or(u32::MAX)
 }
 
-/// Sleeps `tick` again and again for `run`; each wake's overshoot past
-/// `tick` is a sample, and the load is sampled once a second.
+/// Sleeps `tick` again and again for `run`, once at least; each wake's
+/// overshoot past `tick` is a sample, and the load is sampled once a
+/// second.
+///
+/// The window is tested after a tick, never before the first: a thread
+/// the host holds for `run` or longer between the start and its first
+/// sleep still reports one sample, the stall itself in its cadence, in
+/// place of a report of nothing (karyos#1382).
 #[must_use]
 pub fn pause(run: Duration, tick: Duration) -> Report {
     let mut samples = Vec::new();
     let mut loads = Vec::new();
     let start = Instant::now();
     let mut next_load = start;
-    while start.elapsed() < run {
+    loop {
         if Instant::now() >= next_load {
             loads.extend(load_average());
             next_load += Duration::from_secs(1);
@@ -216,6 +222,9 @@ pub fn pause(run: Duration, tick: Duration) -> Report {
         let before = Instant::now();
         std::thread::sleep(tick);
         samples.push(micros(before.elapsed().saturating_sub(tick)));
+        if start.elapsed() >= run {
+            break;
+        }
     }
     Report {
         probe: "pause",
@@ -426,12 +435,12 @@ mod tests {
     /// What the probe guarantees on any host, however loaded (karyos#1382:
     /// a count of ticks in wall time is the host's, and a hosted runner at
     /// load 5 gave 8 where 10 were asserted). It ticks: at least one sample,
-    /// the one floor here, which no host can miss, since the first sleep
-    /// starts before the run is over. It never ticks faster than its
-    /// period: at most `run / tick` samples, each sleep lasting a tick or
-    /// longer, and a cadence of a tick or longer. Its counts agree: the
-    /// samples of the tail, at the cadence it reports, cover the run. And
-    /// its tail is ordered.
+    /// the one floor here, which no host can miss, since the probe tests
+    /// its window after a tick and never before the first. It never ticks
+    /// faster than its period: at most `run / tick` samples, each sleep
+    /// lasting a tick or longer, and a cadence of a tick or longer. Its
+    /// counts agree: the samples of the tail, at the cadence it reports,
+    /// cover the run. And its tail is ordered.
     #[test]
     fn a_pause_probe_reports_its_tick_and_its_load() {
         let (run, tick) = (Duration::from_millis(200), Duration::from_millis(5));
