@@ -2549,3 +2549,180 @@ fn verify_names_the_records_past_the_declared_granularity() {
     assert!(out.ends_with("time verdict: no_evidence\n"), "{out}");
     let _ = std::fs::remove_dir_all(&archive.root);
 }
+
+/// An archive whose recording 7 is a trace recording that declares domain
+/// 5 at 1000 ns, sealed whole: its self message and its journal's facts,
+/// then `covered`, all under one entry of no clock, then `after`, which
+/// no entry covers. Returns it with the entry's end and the recording's.
+fn past_archive(
+    name: &str,
+    covered: &[karyos_trace::stream::StreamMessage],
+    after: &[karyos_trace::stream::StreamMessage],
+) -> (Archive, u64, u64) {
+    use karyos_archive::integrity::time::{Source, SyncState};
+    use karyos_archive::integrity::time_evidence::{Entry, EntryStore, NO_BOUND, entries_dir};
+    use karyos_trace::stream::{DriverSelf, JournalFacts, StreamMessage};
+
+    let root = std::env::temp_dir().join(format!("karyos-verify-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = Archive { root };
+    let dir = archive.dir();
+    std::fs::create_dir_all(entries_dir(&dir)).unwrap();
+    std::fs::create_dir_all(archive.anchors()).unwrap();
+    let mut bytes = trace_frame(&StreamMessage::DriverSelf(DriverSelf {
+        namespace: 1,
+        namespace_inode: 9,
+        clock: [0, 0, 0, 5, 77],
+        granularity: 1000,
+    }));
+    bytes.extend(trace_frame(&StreamMessage::Facts(JournalFacts {
+        journal: 7,
+        generation: 1,
+        kind: 2,
+        time_namespace: 1,
+        provenance: karyos_trace::ClockProvenance::HostMonotonic.word(),
+    })));
+    for message in covered {
+        bytes.extend(trace_frame(message));
+    }
+    let entry_end = bytes.len() as u64;
+    for message in after {
+        bytes.extend(trace_frame(message));
+    }
+    let length = bytes.len() as u64;
+    let mut recording = SegmentStore::create(
+        StdDisk,
+        &dir,
+        7,
+        Geometry::new(4096, 8192).unwrap(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    recording.append(0, &bytes).unwrap();
+    recording.sync().unwrap();
+    drop(recording);
+    let mut sealed = open_journal(&dir);
+    sealed.seal_segment(7, 0, &bytes, false).unwrap();
+    drop(sealed);
+    // The entry the Archive gives such records: no clock, no bound.
+    let unbounded = Entry {
+        source: Source::NotStated,
+        sync_state: SyncState::NotStated,
+        clock: [0; 5],
+        recording: 7,
+        start: 0,
+        end: entry_end,
+        min_time: 5000,
+        max_time: 6000,
+        granularity: 0,
+        bound_min_ns: NO_BOUND,
+        bound_max_ns: NO_BOUND,
+        calibration: [0; 32],
+        utc_reference: [0; 32],
+        tick_fs: 0,
+    };
+    let mut store = EntryStore::open(StdDisk, &dir).unwrap();
+    store.append(&unbounded).unwrap();
+    drop(store);
+    sign_time_evidence(&archive, &entries_dir(&dir), 1);
+    (archive, entry_end, length)
+}
+
+/// karyos#1377 review: the count explains the entries, so verify reads
+/// only the bytes they cover. A recording sealed whole whose production
+/// stopped after its first entry (the Archive appends a batch's entries
+/// one at a time): two records past the granularity under that entry,
+/// then one within it and one more past it, stating 3000 ns, that no
+/// entry covers. verify counts the two, the largest 1956 ns, as the
+/// Archive did, and reports the rest of the seal uncovered.
+#[test]
+fn verify_counts_only_the_records_its_entries_cover() {
+    let (archive, covered, length) = past_archive(
+        "covered",
+        &[trace_record(5_000, 1001), trace_record(6_000, 1956)],
+        &[trace_record(7_000, 1000), trace_record(8_000, 3000)],
+    );
+    assert!(covered < length);
+    let (_, out, err) = time_run(&archive, &["--time-requirement", "1000:1000"]);
+    assert_eq!(err, "", "{out}");
+    assert!(
+        out.contains(&format!(
+            "time recording 7 [0, {covered}) clock 0:0 no_evidence"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "time recording 7 [{covered}, {length}) uncovered no_evidence"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "time recording 7 clock domain 5: 2 records state an uncertainty past the \
+             declared granularity of 1000 ns, the largest 1956 ns: out of session, no_evidence"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("3 records"), "{out}");
+    assert!(!out.contains("largest 3000 ns"), "{out}");
+    assert!(
+        out.ends_with("time verdict: no_evidence (2 records past the declared granularity)\n"),
+        "{out}"
+    );
+    let (_, out, _) = time_run(&archive, &["--time-requirement", "1000:1000", "--json"]);
+    assert!(
+        out.contains(
+            "\"past_granularity\":[{\"recording\":7,\"domain\":5,\"granularity\":1000,\"records\":2,\"largest\":1956}]"
+        ),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&archive.root);
+}
+
+/// karyos#1377 review: a recording with a loss and a record past the
+/// granularity has both reasons in the verdict line, the losses first,
+/// and each on its own line.
+#[test]
+fn verify_names_both_reasons_in_the_verdict() {
+    use karyos_trace::stream::{StreamLoss, StreamMessage};
+
+    let (archive, covered, length) = past_archive(
+        "both-reasons",
+        &[
+            trace_record(5_000, 1001),
+            StreamMessage::Loss(StreamLoss {
+                journal: 7,
+                first: 3,
+                last: 4,
+            }),
+        ],
+        &[],
+    );
+    assert_eq!(covered, length);
+    let (_, out, err) = time_run(&archive, &["--time-requirement", "1000:1000"]);
+    assert_eq!(err, "", "{out}");
+    assert!(
+        out.contains(&format!(
+            "time recording 7 [0, {length}) loss journal 7 sequences [3, 4] no_evidence"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "time recording 7 clock domain 5: 1 records state an uncertainty past the \
+             declared granularity of 1000 ns, the largest 1001 ns: out of session, no_evidence"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("uncovered"), "{out}");
+    assert!(
+        out.ends_with(
+            "time verdict: no_evidence (capture incomplete: 1 losses; 1 records past the \
+             declared granularity)\n"
+        ),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&archive.root);
+}
