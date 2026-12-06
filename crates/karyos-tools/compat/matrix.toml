@@ -41,6 +41,10 @@ config = 1
 # At the 0.1.0-alpha.5 release head `main` is that release: a tuple has one
 # column (`Matrix::read` refuses a second), so 0.1.0-alpha.5 gets a column
 # of its own name when main's tuple first differs from it.
+# 0.1.0-alpha.6 has the tuple of 0.1.0-alpha.5, so `main` is both releases:
+# its two-build gate ran against v0.1.0-alpha.5 with `main` as the old
+# column (RELEASE-NOTES-0.1.0-alpha.6.md, Evidence), and the column copied
+# from `main` when its tuple first differs is the column of both.
 [[column]]
 name = "main"
 [column.versions]
