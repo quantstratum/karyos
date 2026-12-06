@@ -1953,9 +1953,10 @@ fn distinct(refused: &[karyos_sim::harness::core::Limit]) -> Vec<karyos_sim::har
 ///   their result to report;
 /// - every case passes `workloads::pass`, but a slow follower's or a
 ///   log-read burst's leader may commit fewer entries than the case
-///   requires while the follower is cut off: the typed
-///   `Failed::NotBehind` the simulator expects of OpenRaft, here of any
-///   core whose real throughput falls short, reported, never a pass;
+///   requires while the follower is cut off: a typed
+///   `Failed::NotBehind`, which the simulator's W2 tests accept of no
+///   core, allowed here of any core whose real throughput falls short,
+///   reported, never a pass;
 /// - the custom core's byte case keeps every follower's unacknowledged
 ///   payload bytes at or under 262,144 and reaches 229,376 at least once
 ///   (the v2 oracle, from the appends the servers sent and the
