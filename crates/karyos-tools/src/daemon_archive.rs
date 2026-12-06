@@ -560,6 +560,9 @@ pub struct DaemonArchive {
     /// journal, and their catalog records it left unchained, still to
     /// log; 0 and none once logged (karyos#1365).
     conflict_at_start: (u64, Vec<u64>),
+    /// The sealed ranges the agent's start found missing from the archive
+    /// directory, still to log; none once logged (karyos#1376).
+    missing_at_start: Vec<karyos_archive::integrity::damage::MissingSealed>,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -729,6 +732,7 @@ impl DaemonArchive {
             agent.catalog_records_in_conflict_at_start(),
             agent.recordings_in_conflict_at_start(),
         );
+        let missing_at_start = agent.sealed_ranges_missing_at_start();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -744,6 +748,7 @@ impl DaemonArchive {
             signing_alarm: false,
             chained_at_start,
             conflict_at_start,
+            missing_at_start,
             trace,
             trace_wait: options
                 .trace
@@ -807,6 +812,7 @@ impl DaemonArchive {
         }
         self.report_signing();
         self.report_chained_at_start();
+        self.report_missing_at_start();
         // A request served counts as work, so the idle strategy does not
         // back off while requests arrive.
         work.map(|work| {
@@ -863,6 +869,42 @@ impl DaemonArchive {
                  and every start reports this"
             );
         }
+    }
+
+    /// Logs, once, the sealed ranges the agent's start found missing from
+    /// the archive directory
+    /// ([`ArchiveHandle::sealed_ranges_missing_at_start`]; karyos#1376):
+    /// one error, whatever their number, with the count of the ranges, the
+    /// count of their recordings, and the first [`MISSING_LOGGED`] ranges
+    /// named, each as `recording R [start, end) seal record C`, the first
+    /// seal record of the range. The handle holds them all. The Archive
+    /// started and records; the line is the report, and every start writes
+    /// it for as long as a range is missing. It covers a recording
+    /// recovered below its seals, which the agent also reports once as an
+    /// event that nothing here reads.
+    ///
+    /// A start that found none logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_missing_at_start(&mut self) {
+        let missing = std::mem::take(&mut self.missing_at_start);
+        if missing.is_empty() {
+            return;
+        }
+        let ranges: Vec<MissingRange> = missing
+            .iter()
+            .map(|lost| (lost.recording, lost.start, lost.end, lost.counter))
+            .collect();
+        let (recordings, listed) = missing_logged(&ranges);
+        tracing::error!(
+            ranges = ranges.len(),
+            recordings,
+            listed = %listed,
+            "archive recordings have sealed bytes their directory no longer holds: the \
+             integrity journal seals these ranges, and the recordings' segment files are \
+             gone or the recordings stop below them; the Archive started and records, \
+             `karyos-catalog verify` checks the directory, and every start reports this"
+        );
     }
 
     /// Logs the head signing's alarm when it changes: records uncovered
@@ -1042,6 +1084,42 @@ fn start_agent(
 
 /// The recordings one conflict line lists at most (karyos#1365).
 const CONFLICTS_LOGGED: usize = 32;
+
+/// The missing sealed ranges one line names at most (karyos#1376).
+const MISSING_LOGGED: usize = 8;
+
+/// A missing sealed range: its recording, start, end and first seal
+/// record.
+type MissingRange = (u64, u64, u64, u64);
+
+/// What the line of missing sealed ranges says of `missing`, which is in
+/// order of recording: how many recordings they are of, and the first
+/// [`MISSING_LOGGED`] of them, each as `recording R [start, end) seal
+/// record C`.
+fn missing_logged(missing: &[MissingRange]) -> (usize, String) {
+    use std::fmt::Write as _;
+
+    let mut recordings = 0_usize;
+    let mut last = None;
+    let mut listed = String::new();
+    for (index, &(recording, start, end, counter)) in missing.iter().enumerate() {
+        if last != Some(recording) {
+            recordings = recordings.saturating_add(1);
+            last = Some(recording);
+        }
+        if index < MISSING_LOGGED {
+            if index > 0 {
+                listed.push_str("; ");
+            }
+            // Writing to a `String` does not fail.
+            let _ = write!(
+                listed,
+                "recording {recording} [{start}, {end}) seal record {counter}"
+            );
+        }
+    }
+    (recordings, listed)
+}
 
 /// The recordings a conflict line lists: the first [`CONFLICTS_LOGGED`].
 fn conflicts_logged(recordings: &[u64]) -> &[u64] {
@@ -1447,6 +1525,31 @@ mod tests {
         assert_eq!(conflicts_logged(&recordings[..33]), &recordings[..32]);
         assert_eq!(conflicts_logged(&recordings[..3]), [1, 2, 3]);
         assert!(conflicts_logged(&[]).is_empty());
+    }
+
+    /// The line of missing sealed ranges counts their recordings and
+    /// names the first ranges, [`MISSING_LOGGED`] at most, in the order
+    /// given (karyos#1376).
+    #[test]
+    fn a_missing_line_counts_recordings_and_names_at_most_its_cap_of_ranges() {
+        assert_eq!(MISSING_LOGGED, 8);
+        assert_eq!(missing_logged(&[]), (0, String::new()));
+        assert_eq!(
+            missing_logged(&[(3, 0, 8192, 5)]),
+            (1, "recording 3 [0, 8192) seal record 5".to_owned())
+        );
+        // Two ranges of recording 1, then one of each of 2 to 11.
+        let mut ranges: Vec<MissingRange> = vec![(1, 0, 16, 0), (1, 32, 48, 4)];
+        ranges.extend((2..=11).map(|recording| (recording, 0, 8, recording * 10)));
+        let (recordings, listed) = missing_logged(&ranges);
+        assert_eq!(recordings, 11);
+        let named: Vec<&str> = listed.split("; ").collect();
+        assert_eq!(named.len(), 8, "{listed}");
+        assert_eq!(named[0], "recording 1 [0, 16) seal record 0");
+        assert_eq!(named[1], "recording 1 [32, 48) seal record 4");
+        assert_eq!(named[7], "recording 7 [0, 8) seal record 70");
+        let (recordings, listed) = missing_logged(&ranges[..8]);
+        assert_eq!((recordings, listed.split("; ").count()), (7, 8));
     }
 
     /// An unreadable archive directory refuses the recording, never

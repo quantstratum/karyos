@@ -1782,6 +1782,311 @@ fn unchained_catalog(archive: &Path, streams: &[i32], stopped: u64) {
     }
 }
 
+/// What `karyosd` logs when its Archive's start found sealed ranges
+/// missing from the directory (karyos#1376).
+const MISSING: &str = "archive recordings have sealed bytes their directory no longer holds";
+
+/// A recording a crash left open in `archive`, after those it holds:
+/// four writes of 4096, each sealed by the next four seal records, in
+/// two segments of 8192.
+fn crashed_sealed(archive: &Path) -> u64 {
+    use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
+    std::fs::create_dir_all(archive).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: STREAM,
+            session_id: SESSION,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [1, 2],
+                    registration: 3,
+                    incarnation: 1,
+                },
+            },
+            required: false,
+        })
+        .unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, archive, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = IntegrityJournal::open(StdDisk, archive).unwrap().journal;
+    for index in 0..4u8 {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
+        store.append(at, &bytes).unwrap();
+        journal.seal_segment(id, at, &bytes, false).unwrap();
+    }
+    store.sync().unwrap();
+    id
+}
+
+/// karyos#1376: `karyosd` writes one error line for the sealed ranges its
+/// Archive's start found missing from the directory, with their count,
+/// the count of their recordings and the first ranges named (recording,
+/// range, first seal record), at every start and not only at the one that
+/// settles the recording; it starts, answers a probe and stops cleanly
+/// all the same. Whichever segment went: all of them (the recording is
+/// stopped empty), the last (the Archive's shortened index, which
+/// `karyosd` did not log either), or the first, which the recording's end
+/// does not show. A recording held whole logs nothing. Ten recordings
+/// with every file gone are one line still, naming eight.
+#[test]
+fn karyosd_logs_the_sealed_ranges_its_archive_no_longer_holds() {
+    const STARTED: &str = "karyosd started";
+
+    /// A case: its name, its recordings, the segments removed from each,
+    /// and what the line holds; `None` for no line.
+    type Case = (
+        &'static str,
+        u64,
+        &'static [u64],
+        Option<&'static [&'static str]>,
+    );
+    let cases: [Case; 5] = [
+        (
+            "all",
+            1,
+            &[0, 8192],
+            Some(&[
+                "ranges=1 ",
+                "recordings=1 ",
+                "listed=recording 1 [0, 16384) seal record 0",
+            ]),
+        ),
+        (
+            "last",
+            1,
+            &[8192],
+            Some(&[
+                "ranges=1 ",
+                "recordings=1 ",
+                "listed=recording 1 [8192, 16384) seal record 2",
+            ]),
+        ),
+        (
+            "first",
+            1,
+            &[0],
+            Some(&[
+                "ranges=1 ",
+                "recordings=1 ",
+                "listed=recording 1 [0, 8192) seal record 0",
+            ]),
+        ),
+        ("none", 1, &[], None),
+        (
+            "many",
+            10,
+            &[0, 8192],
+            Some(&[
+                "ranges=10 ",
+                "recordings=10 ",
+                "listed=recording 1 [0, 16384) seal record 0; recording 2 [0, 16384) seal record 4; ",
+                "; recording 8 [0, 16384) seal record 28",
+            ]),
+        ),
+    ];
+    for (name, recordings, removed, fields) in cases {
+        let dir = dir(&format!("missing-{name}"));
+        let archive = dir.with_extension("archive");
+        let _ = std::fs::remove_dir_all(&archive);
+        for expected in 1..=recordings {
+            let id = crashed_sealed(&archive);
+            assert_eq!(id, expected);
+            for base in removed {
+                for extension in ["seg", "idx"] {
+                    std::fs::remove_file(
+                        archive.join(format!("{id:016x}-{base:016x}.{extension}")),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        for run in ["first", "second"] {
+            let log_path = dir.with_extension(format!("{run}.log"));
+            let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+            until(&mut daemon, &log_path, "the start line", || {
+                log(&log_path).contains(STARTED)
+            });
+            assert_eq!(
+                probe(&dir),
+                ("ready".to_owned(), Some(0)),
+                "{name} {run}:\n{}",
+                log(&log_path)
+            );
+            assert!(daemon.stop().success(), "{name} {run}:\n{}", log(&log_path));
+            let logged = log(&log_path);
+            let lines: Vec<&str> = logged
+                .lines()
+                .filter(|line| line.contains(MISSING))
+                .collect();
+            match fields {
+                Some(fields) => {
+                    assert_eq!(lines.len(), 1, "{name} {run}:\n{logged}");
+                    assert!(lines[0].contains("ERROR"), "{name} {run}: {}", lines[0]);
+                    for field in fields {
+                        assert!(
+                            lines[0].contains(field),
+                            "{name} {run}: {field}: {}",
+                            lines[0]
+                        );
+                    }
+                    assert!(!lines[0].contains("recording 9 ["), "{name}: {}", lines[0]);
+                }
+                None => assert!(lines.is_empty(), "{name} {run}:\n{logged}"),
+            }
+            let _ = std::fs::remove_file(&log_path);
+        }
+        let _ = std::fs::remove_dir_all(&archive);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A start that is refused, as it was before karyos#1376 and stated here
+/// by a run: a recording a crash left open whose floor record names a
+/// segment that is gone. The Archive's start recovers an open recording
+/// through its store, and a store that refuses ends the start
+/// (`SegmentError::FloorMissing` here; a store that has lost one file of
+/// a segment's two refuses too, which the next test holds):
+/// `karyosd` prints one line on standard error and exits with status 2,
+/// a startup error, at every start, and writes nothing about the
+/// recording. With the recording's floor record
+/// removed by hand, which is not an operation of any tool, the next start
+/// finds no segment, stops the recording empty and reports everything it
+/// sealed as missing, as for any recording whose files are gone. The
+/// Archive's purge never gives an open recording a floor, so the state is
+/// made by hand.
+#[test]
+fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
+    let dir = dir("floor-gone");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    let id = crashed_sealed(&archive);
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store = SegmentStore::recover(StdDisk, &archive, id, geometry, SyncPolicy::PerSegment)
+        .unwrap()
+        .store;
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+    for extension in ["seg", "idx"] {
+        std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.{extension}", 8192))).unwrap();
+    }
+    let floor = archive.join(format!("{id:016x}.floor"));
+    assert!(floor.exists());
+
+    does_not_start(
+        &dir,
+        &archive,
+        "karyosd: archive agent did not start: Catalog(Segment(FloorMissing { floor: 8192 }))",
+    );
+    assert!(floor.exists());
+
+    std::fs::remove_file(&floor).unwrap();
+    starts_and_logs_missing(
+        &dir,
+        &archive,
+        "listed=recording 1 [0, 16384) seal record 0",
+    );
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same refusal by another error of the store (karyos#1376): a
+/// recording a crash left open that has lost one file of a segment's two,
+/// here the index of its first segment. `karyosd` prints one line and
+/// exits with status 2 at every start. With the segment's other file
+/// removed by hand too, which gives up the bytes it held, the segment is
+/// gone whole: the next start recovers the recording, starts and reports
+/// the segment's ranges, at every start.
+#[test]
+fn karyosd_does_not_start_on_an_open_recording_with_one_file_of_a_segment_gone() {
+    let dir = dir("half-gone");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    let id = crashed_sealed(&archive);
+    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.idx", 0))).unwrap();
+    does_not_start(
+        &dir,
+        &archive,
+        "karyosd: archive agent did not start: \
+         Catalog(Segment(BadHeader { base: 0, problem: Incomplete }))",
+    );
+
+    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
+    starts_and_logs_missing(&dir, &archive, "listed=recording 1 [0, 8192) seal record 0");
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts `karyosd` twice on `archive`: each start exits with status 2,
+/// a startup error, having printed `line` and nothing else.
+fn does_not_start(dir: &Path, archive: &Path, line: &str) {
+    for run in ["first", "second"] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{run}: karyosd did not exit:\n{}",
+                log(&log_path)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let logged = log(&log_path);
+        assert_eq!(status.code(), Some(2), "{run}:\n{logged}");
+        assert_eq!(logged.trim_end(), line, "{run}");
+        let _ = std::fs::remove_file(&log_path);
+    }
+}
+
+/// Starts `karyosd` twice on `archive`: each start is ready, stops
+/// cleanly and writes one line for the missing sealed ranges, which
+/// holds `listed`.
+fn starts_and_logs_missing(dir: &Path, archive: &Path, listed: &str) {
+    for run in ["third", "fourth"] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains("karyosd started")
+        });
+        assert_eq!(
+            probe(dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(MISSING))
+            .collect();
+        assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+        assert!(lines[0].contains(listed), "{run}: {}", lines[0]);
+        let _ = std::fs::remove_file(&log_path);
+    }
+}
+
 /// A `karyosd` whose start is held open for as long as a test needs, with
 /// no timing: its trust file is a FIFO, the Archive's start reads it
 /// before it opens its catalog, and that read ends when [`release`] has

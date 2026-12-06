@@ -70,7 +70,9 @@ use crate::group::journal::{GroupJournal, JournalConfig, JournalError};
 use crate::group::prefix::{CheckpointHeld, Coverage};
 use crate::group::record::{CONTRACT_VERSION, Capture, Clock, JournalHeader};
 use crate::integrity::catalog_chain::{CatalogChainError, chain_unchained};
-use crate::integrity::damage::shortened_below_seal;
+use crate::integrity::damage::{
+    Held, MissingSealed, emptied_below_seal, sealed_missing, shortened_below_seal,
+};
 use crate::integrity::journal::{IntegrityError, IntegrityJournal};
 use crate::integrity::ledger::{Ledger, read_entries};
 use crate::integrity::sealer::{self, SealSource, Sealer};
@@ -599,7 +601,13 @@ pub enum Event {
     /// At start, a recording a crash left open recovered below what its
     /// seals cover: media damage shortened its index, and the range
     /// `[written, sealed_end)` is lost (A10; karyos#671). The verifier
-    /// reports it `inconsistent` with `shortened_index`.
+    /// reports it `inconsistent` with `shortened_index`. A recording
+    /// stopped empty because none of its segment files is left is
+    /// reported too, from its start (karyos#1376). Sent once, by the
+    /// start that settles the recording;
+    /// [`ArchiveHandle::sealed_ranges_missing_at_start`] holds the range
+    /// at every start, with the sealed ranges gone below a recording's
+    /// end, which this event cannot name.
     IndexShortened(crate::integrity::damage::ShortenedIndex),
 }
 
@@ -1143,6 +1151,9 @@ struct Counts {
     /// [`ArchiveHandle::shortened_index_reports`]: the event queue may
     /// drop some before a caller can read it (karyos#671 review).
     shortened_reports: std::sync::Mutex<Vec<crate::integrity::damage::ShortenedIndex>>,
+    /// The sealed ranges this start found missing from the directory
+    /// (karyos#1376).
+    missing_at_start: std::sync::Mutex<Vec<MissingSealed>>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
 }
@@ -1855,6 +1866,44 @@ impl ArchiveHandle {
             .unwrap_or_default()
     }
 
+    /// The sealed ranges this start found missing from the directory, by
+    /// recording and then by position, each run of adjoining ranges once:
+    /// bytes the integrity journal seals for a recording of the catalog
+    /// that the directory no longer holds. A range is held when it ends at
+    /// or below the position the recording is stopped at and the
+    /// directory lists the data and index files of its segments; one a
+    /// purge record covers, one an offload record holds remotely, and one
+    /// below a purge still to reconcile are not expected there. So this
+    /// names a recording stopped empty because all its files are gone,
+    /// one recovered below its seals (the range of
+    /// [`ArchiveHandle::shortened_index_reports`]), and one whose leading
+    /// or middle segment is gone, which its end does not show.
+    ///
+    /// The start goes on whatever it finds, and records. Every start
+    /// reads the catalog, the journal and the directory's listing again,
+    /// so a range is listed at every start for as long as it is missing,
+    /// not only at the one that settles its recording. The check opens no
+    /// segment: what the listed files contain is the verifier's to check
+    /// (`karyos-catalog verify`). The verifier reports the ranges of a
+    /// segment that is gone whole `inconsistent` with `shortened_index`;
+    /// on a segment that has lost one file of its two it cannot open the
+    /// recording's store and fails, naming the segment. Only segment
+    /// seals count, never those of a Cluster log. Always empty without a
+    /// `seal_interval` (karyos#1376).
+    ///
+    /// What the start does not survive is not here: a recording a crash
+    /// left open is recovered by its store before this check runs, and a
+    /// store that refuses (a floor record whose segment is gone, one file
+    /// of a segment's two gone) ends the start with its error, as before.
+    #[must_use]
+    pub fn sealed_ranges_missing_at_start(&self) -> Vec<MissingSealed> {
+        self.counts
+            .missing_at_start
+            .lock()
+            .map(|missing| missing.clone())
+            .unwrap_or_default()
+    }
+
     /// Recording events dropped because their queue was full.
     #[must_use]
     pub fn dropped_events(&self) -> u64 {
@@ -2326,33 +2375,40 @@ fn run<D>(
     }
     // A recording a crash left open recovered at A2's rule; one whose
     // recovered end falls below its seals lost sealed bytes to media
-    // damage, which the seal chain shows (karyos#671). The check runs
-    // before each stop is written, so a seal read that fails ends the
-    // start with that recording still open: a later start checks it again
-    // (karyos#671 review). Candidates come from the sealed ends the
-    // journal already keeps; the records are read once, only if one is
-    // found.
+    // damage, which the seal chain shows (karyos#671). So did one stopped
+    // empty because no segment of it is left: its seals start where it
+    // does (karyos#1376). The check runs before each stop is written, so a
+    // seal read that fails ends the start with that recording still open:
+    // a later start checks it again (karyos#671 review). Candidates come
+    // from the sealed ends the journal already keeps; the records are
+    // read once, only if one is found.
     let mut found = Vec::new();
     let mut records: Option<Vec<crate::integrity::SealRecord>> = None;
     let settled = catalog.settle_checked(now(), |id, position, reason| {
         let Some(integrity) = integrity.as_mut() else {
             return Ok::<_, AgentError>(());
         };
-        if reason != StopReason::Recovered
-            || !integrity
-                .journal
-                .sealed_end(id)
-                .is_some_and(|end| end > position)
+        if !integrity
+            .journal
+            .sealed_end(id)
+            .is_some_and(|end| end > position)
         {
             return Ok(());
         }
         if records.is_none() {
             records = Some(integrity.journal.records()?);
         }
-        if let Some(damage) = records
-            .as_deref()
-            .and_then(|records| shortened_below_seal(records, id, position))
-        {
+        // A recording stopped empty has no segment: only segment seals
+        // say it lost one, as in the start's report below. A Cluster log
+        // seal under its number may be a seal epoch's (karyos#1376 review).
+        let damage = records.as_deref().and_then(|records| {
+            if reason == StopReason::Empty {
+                emptied_below_seal(records, id, position)
+            } else {
+                shortened_below_seal(records, id, position)
+            }
+        });
+        if let Some(damage) = damage {
             found.push(damage);
         }
         Ok(())
@@ -2411,6 +2467,29 @@ fn run<D>(
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
     state.reconcile_purges();
+    // Every recording's seals against its stop and the files the
+    // directory lists, after the settle and the purges, which both change
+    // them: reported, and never a condition of the start (karyos#1376).
+    if let Some(integrity) = state.integrity.as_mut() {
+        let purging = state.retention.outstanding();
+        match sealed_missing_at_start(
+            &mut state.disk,
+            &state.dir,
+            &state.catalog,
+            &mut integrity.journal,
+            &purging,
+        ) {
+            Ok(missing) => {
+                if let Ok(mut reported) = outbox.counts.missing_at_start.lock() {
+                    *reported = missing;
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
+    }
     if let Some((mut book, policy)) = book
         && let Some(integrity) = state.integrity.as_mut()
     {
@@ -4918,6 +4997,69 @@ fn local_enforcement(
         }
     }
     enforcement
+}
+
+/// The sealed ranges of the catalog's recordings that the directory no
+/// longer holds, at start (karyos#1376; [`sealed_missing`]): each stopped
+/// recording's seals against its stop and against the segment files
+/// `dir` lists. `purging` are the purges still to reconcile, whose
+/// segments may be gone before their purge record is chained.
+///
+/// One listing of the directory, and nothing opened. Candidates come
+/// from the sealed range the journal already keeps for each recording;
+/// the seal records are read once, only if one is found, which a purged
+/// or an offloaded recording always is.
+fn sealed_missing_at_start<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    catalog: &Catalog<D>,
+    journal: &mut IntegrityJournal<D>,
+    purging: &[crate::integrity::retention::PurgeRequest],
+) -> Result<Vec<MissingSealed>, AgentError> {
+    let listed = crate::segment::listed_segments(&disk.list(dir)?);
+    let mut held = std::collections::BTreeMap::new();
+    for recording in catalog.recordings() {
+        let (Some(stop), Some((low, end))) = (recording.stop, journal.sealed_range(recording.id))
+        else {
+            continue;
+        };
+        let bases = listed
+            .get(&recording.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let segment_length = recording.geometry.segment_length();
+        // Whole: stopped at or above its seals, with every segment of the
+        // sealed range listed.
+        let mut whole = end <= stop.position;
+        let mut base = recording.geometry.base_of(low);
+        while whole && base < end {
+            whole = bases.binary_search(&base).is_ok();
+            base = base.saturating_add(segment_length);
+        }
+        if whole {
+            continue;
+        }
+        let purging_below = purging
+            .iter()
+            .filter(|request| request.recording == recording.id)
+            .map(|request| request.before)
+            .max()
+            .unwrap_or(0);
+        let _ = held.insert(
+            recording.id,
+            Held {
+                end: stop.position,
+                segment_length,
+                bases: bases.to_vec(),
+                purging_below,
+            },
+        );
+    }
+    if held.is_empty() {
+        return Ok(Vec::new());
+    }
+    let records = journal.records()?;
+    Ok(sealed_missing(&records, &held))
 }
 
 /// Finishes, at start, every offload of a tiered Archive a crash cut

@@ -1156,6 +1156,16 @@ fn a_recording_whose_start_died_before_its_first_segment_is_stopped_empty() {
         assert_eq!(left, 0, "{name}");
         assert_eq!(agent.start(start(Chunks::default())).unwrap(), 2, "{name}");
         agent.shutdown().unwrap();
+        // With sealing too: a recording that never sealed a byte has
+        // nothing missing, at this start or the next (karyos#1376).
+        for run in 0..2 {
+            let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing())
+                .unwrap_or_else(|error| panic!("{name} {run}: {error}"));
+            assert_eq!(agent.event(Duration::from_millis(50)), None, "{name}");
+            assert_eq!(agent.shortened_indexes(), 0, "{name} {run}");
+            assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{name} {run}");
+            agent.shutdown().unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
@@ -4497,6 +4507,12 @@ fn a_failed_source_still_seals_its_last_range() {
 /// this is a real directory; the `FaultDisk` injection is in
 /// `integrity::damage`'s tests. Returns the directory and the recording.
 fn crashed_sealed_recording(name: &str) -> (PathBuf, u64) {
+    crashed_sealed(name, 2, false)
+}
+
+/// [`crashed_sealed_recording`] with `writes` writes, in segments of two,
+/// `required` or not.
+fn crashed_sealed(name: &str, writes: u8, required: bool) -> (PathBuf, u64) {
     use crate::catalog::{Catalog, NewRecording};
     use crate::integrity::journal::IntegrityJournal;
 
@@ -4515,15 +4531,15 @@ fn crashed_sealed_recording(name: &str) -> (PathBuf, u64) {
             geometry,
             policy: SyncPolicy::PerSegment,
             format: format(),
-            required: false,
+            required,
         })
         .unwrap();
     let mut store =
         SegmentStore::create(disk, dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
     let mut journal = IntegrityJournal::open(disk, dir).unwrap().journal;
-    for (index, fill) in [1u8, 2].into_iter().enumerate() {
-        let bytes = vec![fill; 4096];
-        let at = index as u64 * 4096;
+    for index in 0..writes {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
         store.append(at, &bytes).unwrap();
         journal.seal_segment(id, at, &bytes, false).unwrap();
     }
@@ -4574,6 +4590,21 @@ fn an_index_shortened_below_its_seals_is_reported_at_restart() {
             counter: 1,
         }]
     );
+    // And in the start's whole report, at this start and the next: its
+    // segment's files are both there, so the stop alone shows it
+    // (karyos#1376).
+    let missing = [crate::integrity::damage::MissingSealed {
+        recording: id,
+        start: 4096,
+        end: 8192,
+        counter: 1,
+    }];
+    assert_eq!(agent.sealed_ranges_missing_at_start(), missing);
+    agent.shutdown().unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.event(Duration::from_millis(100)), None);
+    assert_eq!(agent.shortened_indexes(), 0);
+    assert_eq!(agent.sealed_ranges_missing_at_start(), missing);
     agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -4593,6 +4624,510 @@ fn a_recovered_recording_within_its_seals_is_not_reported() {
     assert_eq!(agent.event(Duration::from_millis(200)), None);
     assert_eq!(agent.shortened_indexes(), 0);
     agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Removes the segment of `recording` at `base` from `dir`: both files.
+fn remove_segment(dir: &Path, recording: u64, base: u64) {
+    std::fs::remove_file(dir.join(format!("{recording:016x}-{base:016x}.seg"))).unwrap();
+    std::fs::remove_file(dir.join(format!("{recording:016x}-{base:016x}.idx"))).unwrap();
+}
+
+/// A signing configuration for the archive `dir`; with `register`, its
+/// archival key is registered in the directory first, as an operator does
+/// once before the Archive runs (as in
+/// `a_signing_agent_records_trusted_heads_covering_the_chain`).
+fn registered_signing(dir: &Path, register: bool) -> ArchiveSigning {
+    use crate::integrity::journal::IntegrityJournal;
+    use crate::integrity::ledger::Ledger;
+    use crate::integrity::signing::{BacklogPolicy, SigningConfig};
+    use crate::integrity::test_key::TestKey;
+    use crate::integrity::trust::{
+        Algorithm, Custody, KEYS_FILE, KeyRegistry, REGISTRY_ENTRY_LENGTH, RegistryAction,
+        RegistryEntry, TrustRoot, key_id,
+    };
+
+    let archive = [7u8; 32];
+    let authority = TestKey::from_seed([1; 32]);
+    let archival = TestKey::from_seed([9; 32]);
+    let trust = TrustRoot {
+        archive_id: archive,
+        authorities: vec![authority.public()],
+    };
+    if register {
+        let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+        let mut keys = Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(StdDisk, dir, KEYS_FILE).unwrap();
+        // Effective from the journal's next record: the directory already
+        // holds seals.
+        let effective = journal.records().unwrap().len() as u64;
+        let mut entry = RegistryEntry {
+            action: RegistryAction::Register,
+            algorithm: Algorithm::Ed25519,
+            custody: Custody::Declared,
+            sequence: 0,
+            key_id: key_id(&archival.public()),
+            public: archival.public(),
+            effective,
+            evidence: [0; 32],
+            endorsement: [0; 64],
+        };
+        entry.endorsement = authority.sign_bytes(&entry.endorsement_bytes(&archive));
+        KeyRegistry::new(trust.clone())
+            .append(&entry, &mut journal, &mut keys)
+            .unwrap();
+    }
+    ArchiveSigning {
+        trust,
+        journal_id: 1,
+        time_evidence_journal_id: Some(2),
+        config: SigningConfig::new(Some(60_000_000_000), BacklogPolicy::Coalesce).unwrap(),
+        signer: Box::new(archival),
+    }
+}
+
+/// karyos#1376: sealed bytes of a recording a crash left open that are
+/// gone from the directory are reported by the start, and by every start
+/// after it, whichever segment went: all of them (the recording is
+/// stopped empty), the last, the first (its end shows nothing) or a
+/// middle one. The start goes on and records. A recording held whole
+/// reports nothing. The same with a `required` recording and with head
+/// signing on.
+#[test]
+fn sealed_bytes_gone_from_the_directory_are_reported_at_every_start() {
+    use crate::integrity::damage::{MissingSealed, ShortenedIndex};
+
+    /// What a case expects: the stop, the shortened index of the event,
+    /// and the missing range, as `(start, end, counter)`.
+    type Expected = (
+        (u64, StopReason),
+        Option<(u64, u64, u64)>,
+        Option<(u64, u64, u64)>,
+    );
+    // Writes of 4096 sealed one by one, counters from 0, in segments of
+    // 8192.
+    let cases: [(&str, u8, &[u64], Expected); 6] = [
+        (
+            "all",
+            4,
+            &[0, 8192],
+            (
+                (0, StopReason::Empty),
+                Some((0, 16384, 0)),
+                Some((0, 16384, 0)),
+            ),
+        ),
+        (
+            "only",
+            2,
+            &[0],
+            (
+                (0, StopReason::Empty),
+                Some((0, 8192, 0)),
+                Some((0, 8192, 0)),
+            ),
+        ),
+        (
+            "last",
+            4,
+            &[8192],
+            (
+                (8192, StopReason::Recovered),
+                Some((8192, 16384, 2)),
+                Some((8192, 16384, 2)),
+            ),
+        ),
+        (
+            "first",
+            4,
+            &[0],
+            ((16384, StopReason::Recovered), None, Some((0, 8192, 0))),
+        ),
+        (
+            "middle",
+            6,
+            &[8192],
+            (
+                (8192, StopReason::Recovered),
+                Some((8192, 24576, 2)),
+                Some((8192, 24576, 2)),
+            ),
+        ),
+        ("none", 4, &[], ((16384, StopReason::Recovered), None, None)),
+    ];
+    for (required, signed) in [(false, false), (true, false), (false, true)] {
+        for (name, writes, removed, (stop, shortened, missing)) in cases {
+            let label = format!("{name} required={required} signed={signed}");
+            let (dir, id) = crashed_sealed(
+                &format!("missing-{name}-{required}-{signed}"),
+                writes,
+                required,
+            );
+            for &base in removed {
+                remove_segment(&dir, id, base);
+            }
+            let shortened = shortened.map(|(written, sealed_end, counter)| ShortenedIndex {
+                recording: id,
+                written,
+                sealed_end,
+                counter,
+            });
+            let missing: Vec<MissingSealed> = missing
+                .map(|(start, end, counter)| MissingSealed {
+                    recording: id,
+                    start,
+                    end,
+                    counter,
+                })
+                .into_iter()
+                .collect();
+            for run in 0..3 {
+                let spawned = if signed {
+                    // The key is registered once; a later start finds it.
+                    let signing = registered_signing(&dir, run == 0);
+                    ArchiveHandle::spawn_signing(StdDisk, &dir, sealing(), signing)
+                } else {
+                    ArchiveHandle::spawn(StdDisk, &dir, sealing())
+                };
+                let agent = spawned.unwrap_or_else(|error| panic!("{label} {run}: {error}"));
+                // The event and its count: at the start that settles.
+                let settling = if run == 0 { shortened } else { None };
+                let wait = Duration::from_millis(if settling.is_some() { 5_000 } else { 100 });
+                assert_eq!(
+                    agent.event(wait),
+                    settling.map(Event::IndexShortened),
+                    "{label} {run}"
+                );
+                assert_eq!(
+                    agent.shortened_index_reports(),
+                    settling.into_iter().collect::<Vec<_>>(),
+                    "{label} {run}"
+                );
+                assert_eq!(
+                    agent.shortened_indexes(),
+                    u64::from(settling.is_some()),
+                    "{label} {run}"
+                );
+                // The whole report: at every start.
+                assert_eq!(
+                    agent.sealed_ranges_missing_at_start(),
+                    missing,
+                    "{label} {run}"
+                );
+                assert_eq!(agent.recordings_in_conflict_at_start(), [], "{label} {run}");
+                let recordings = agent.recordings().unwrap();
+                let first = recordings[0].stop.unwrap();
+                assert_eq!((first.position, first.reason), stop, "{label} {run}");
+                // The start is not refused, and the Archive records.
+                let next = agent.start(start(Chunks::default())).unwrap();
+                assert_eq!(next, id + 1 + run, "{label} {run}");
+                agent.shutdown().unwrap();
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// karyos#1376: a range a purge record covers is not expected in the
+/// directory, so a purged recording is not reported; and its segments
+/// that are gone above the purge are, by the listing alone: the start
+/// opens no store, so the floor's own segment being gone, which a store
+/// refuses to open ([`crate::segment::SegmentError::FloorMissing`]), does
+/// not keep the Archive from starting.
+#[test]
+fn a_purged_recording_reports_only_what_is_gone_above_its_purge() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+    use crate::integrity::journal::IntegrityJournal;
+
+    let (dir, id) = crashed_sealed("missing-purged", 6, false);
+    // The recording stopped, then purged below its second segment, as the
+    // agent's purge leaves it: the purge record, the floor, the files.
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
+        .unwrap()
+        .store;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    journal.record_purge(id, 0, 8192, [7; 32]).unwrap();
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+    drop(journal);
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    agent.shutdown().unwrap();
+
+    // The last segment gone, then the floor's own.
+    for (base, missing) in [(16384, (16384, 24576, 4)), (8192, (8192, 24576, 2))] {
+        remove_segment(&dir, id, base);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(
+            agent.sealed_ranges_missing_at_start(),
+            [MissingSealed {
+                recording: id,
+                start: missing.0,
+                end: missing.1,
+                counter: missing.2,
+            }]
+        );
+        agent.start(start(Chunks::default())).unwrap();
+        agent.shutdown().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376: a purge a crash cut after its deletion and before its
+/// purge record, which this start cannot reconcile (it has no copy
+/// catalog), leaves its intent outstanding: the segments it removed are
+/// not reported as missing, and what is gone above it is.
+#[test]
+fn a_purge_still_to_reconcile_is_not_reported_as_missing() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+
+    let (dir, id) = crashed_sealed("missing-purging", 6, false);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    journal_intent(&dir, 1, id, 8192);
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
+        .unwrap()
+        .store;
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    agent.shutdown().unwrap();
+    let purges = IntegrityJournal::open(StdDisk, &dir)
+        .unwrap()
+        .journal
+        .records()
+        .unwrap()
+        .iter()
+        .filter(|record| record.kind == crate::integrity::SealKind::Purge)
+        .count();
+    assert_eq!(purges, 0, "the purge is still to reconcile");
+
+    remove_segment(&dir, id, 16384);
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(
+        agent.sealed_ranges_missing_at_start(),
+        [MissingSealed {
+            recording: id,
+            start: 16384,
+            end: 24576,
+            counter: 4,
+        }]
+    );
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The limit of "the start is never refused" (karyos#1376): a recording
+/// a crash left open is recovered by its store, and a store that refuses
+/// to recover still ends the start, as before, with the store's own
+/// error; it is the settle's, not the report's. Two such stores: one
+/// whose floor record names a segment that is gone (the agent's purge
+/// never gives an open recording a floor, since it asks for a stop with
+/// a close time, so the state is made by hand), and one that has lost
+/// one file of a segment's two, whichever segment and whichever file.
+#[test]
+fn an_open_recording_whose_store_refuses_recovery_still_ends_the_start() {
+    let (dir, id) = crashed_sealed("missing-floor-open", 4, false);
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
+        .unwrap()
+        .store;
+    assert_eq!(store.purge_before(8192).unwrap(), 8192);
+    drop(store);
+    remove_segment(&dir, id, 8192);
+    for run in 0..2 {
+        let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AgentError::Catalog(CatalogError::Segment(SegmentError::FloorMissing {
+                    floor: 8192
+                }))
+            ),
+            "{run}: {error:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for base in [0, 8192, 16384] {
+        for extension in ["seg", "idx"] {
+            let (dir, id) =
+                crashed_sealed(&format!("missing-half-open-{base}-{extension}"), 6, false);
+            std::fs::remove_file(dir.join(format!("{id:016x}-{base:016x}.{extension}"))).unwrap();
+            for run in 0..2 {
+                let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        AgentError::Catalog(CatalogError::Segment(SegmentError::BadHeader {
+                            base: at,
+                            ..
+                        })) if at == base
+                    ),
+                    "{base} {extension} {run}: {error:?}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// karyos#1376: a stopped recording is not recovered at a start, so one
+/// that has lost one file of a segment's two is reported and the start
+/// goes on: a segment is held when both its files are listed.
+#[test]
+fn a_stopped_recording_with_one_file_of_a_segment_gone_is_reported() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+
+    let (dir, id) = crashed_sealed("missing-half-stopped", 6, false);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    let missing = |start, end, counter| MissingSealed {
+        recording: id,
+        start,
+        end,
+        counter,
+    };
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(
+        agent.sealed_ranges_missing_at_start(),
+        [missing(0, 8192, 0)]
+    );
+    agent.shutdown().unwrap();
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.idx", 16384))).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(
+        agent.sealed_ranges_missing_at_start(),
+        [missing(0, 8192, 0), missing(16384, 24576, 4)]
+    );
+    assert_eq!(agent.start(start(Chunks::default())).unwrap(), id + 1);
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1376 review: a recording that stopped whole and loses a segment
+/// afterwards is reported at every start, whichever segment went. Its
+/// stop is above its seals and its first segment is listed, so only the
+/// walk over each segment of its sealed range finds what is gone.
+#[test]
+fn a_recording_stopped_whole_reports_a_segment_that_goes_afterwards() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+
+    /// A case: its name, the segments removed, and the ranges reported
+    /// with the counter of each one's first seal record.
+    type Case = (&'static str, &'static [u64], &'static [(u64, u64, u64)]);
+    let cases: [Case; 3] = [
+        ("middle", &[8192], &[(8192, 16384, 2)]),
+        ("last", &[16384], &[(16384, 24576, 4)]),
+        ("both", &[8192, 16384], &[(8192, 24576, 2)]),
+    ];
+    for (name, removed, reported) in cases {
+        let (dir, id) = crashed_sealed(&format!("missing-later-{name}"), 6, false);
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        catalog
+            .stop(id, 24576, 0, StopReason::Recovered, false)
+            .unwrap();
+        drop(catalog);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{name}");
+        agent.shutdown().unwrap();
+
+        for base in removed {
+            remove_segment(&dir, id, *base);
+        }
+        let expected: Vec<MissingSealed> = reported
+            .iter()
+            .map(|&(start, end, counter)| MissingSealed {
+                recording: id,
+                start,
+                end,
+                counter,
+            })
+            .collect();
+        for run in 0..2 {
+            let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+            assert_eq!(
+                agent.sealed_ranges_missing_at_start(),
+                expected,
+                "{name} {run}"
+            );
+            assert_eq!(agent.event(Duration::from_millis(50)), None, "{name} {run}");
+            assert_eq!(agent.shortened_indexes(), 0, "{name} {run}");
+            agent.shutdown().unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// karyos#1376 review: the settle's check of a recording stopped empty
+/// counts segment seals only, as the start's report does. A Cluster log
+/// seal under the recording's number, whose subject may be a seal epoch,
+/// is not a loss of a recording that never wrote a byte: the start says
+/// nothing, as it does for the recording alone. The seal is written by
+/// hand.
+#[test]
+fn a_cluster_log_seal_under_an_empty_recordings_number_is_not_its_loss() {
+    use crate::catalog::{Catalog, NewRecording};
+    use crate::integrity::journal::IntegrityJournal;
+
+    let dir = temp_dir("empty-cluster-seal");
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 10,
+            session_id: 3,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry: Geometry::new(4096, 8192).unwrap(),
+            policy: SyncPolicy::PerSegment,
+            format: format(),
+            required: false,
+        })
+        .unwrap();
+    drop(catalog);
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let sealed = journal
+        .seal_cluster_log(id, 0, &[1; 8], 8)
+        .unwrap()
+        .unwrap();
+    assert_eq!((sealed.subject, sealed.start, sealed.end), (id, 0, 8));
+    drop(journal);
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let stop = agent.recordings().unwrap()[0].stop.unwrap();
+        assert_eq!(
+            (stop.position, stop.reason),
+            (0, StopReason::Empty),
+            "{run}"
+        );
+        assert_eq!(agent.event(Duration::from_millis(50)), None, "{run}");
+        assert_eq!(agent.shortened_indexes(), 0, "{run}");
+        assert_eq!(agent.shortened_index_reports(), [], "{run}");
+        assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{run}");
+        agent.shutdown().unwrap();
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
