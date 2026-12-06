@@ -1552,16 +1552,41 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     reference_now(&journal, &tracking, 10_000);
     std::thread::sleep(Duration::from_millis(1_500));
     drop(traced);
+    // karyos#1377: the trace recording is stopped over the control
+    // streams while karyosd runs. A record is reported when its entry is
+    // produced, so once its range is sealed; karyosd's trace recording is
+    // durable per segment of 128 MiB, about 466,000 records of 288 bytes,
+    // and a shorter one has its only seal at its stop (karyos#1390): this
+    // stop is one. Both lines are waited for before the daemon's own
+    // stop, so they come from the reading in the daemon's cycle; the
+    // reading at its shutdown, which writes the same lines for a
+    // recording the daemon's stop ends, cannot stand in for it here.
+    let mut control = connect(&dir);
+    let listing = list(&mut control);
+    let trace_recording = listing
+        .recordings
+        .iter()
+        .find(|recorded| recorded.stream_id == 50)
+        .map(|recorded| recorded.recording_id)
+        .unwrap_or_else(|| panic!("{listing:?}"));
+    stop_recording(&mut control, trace_recording);
+    until(
+        &mut daemon,
+        &log_path,
+        "the totals of the stopped trace recording",
+        || log(&log_path).contains(PAST_TOTALS),
+    );
+    let running = log(&log_path);
+    assert!(
+        running.find(PAST_FIRST) < running.find(PAST_TOTALS),
+        "{running}"
+    );
+    drop(control);
     assert!(daemon.stop().success(), "{}", log(&log_path));
 
-    // karyos#1377: karyosd says so twice and no more, whatever the 20
-    // records: the first of them with what it states, then the
-    // recording's totals. Both at the stop, and no test waits for the
-    // first line while the daemon runs: a record is reported when its
-    // entry is produced, so once its range is sealed, and karyosd's trace
-    // recording is durable per segment of 128 MiB, about 466,000 records
-    // of 288 bytes; a shorter one has its only seal at its stop
-    // (karyos#1390).
+    // karyosd says so twice and no more, whatever the 20 records: the
+    // first of them with what it states, then the recording's totals;
+    // the daemon's own stop writes neither again.
     let text = log(&log_path);
     let lines =
         |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
@@ -1793,12 +1818,59 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
     }
 }
 
+/// Asks for the stop of `recording` over the control streams, as
+/// [`replay`] asks for a replay, and waits for the answer `Ok`.
+fn stop_recording(client: &mut Client<karyos_client::ipc::RemoteClient>, recording: u64) {
+    const CORRELATION: u64 = (0xC3 << 32) | 1;
+    let mut requests = Requests(
+        client
+            .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
+            .unwrap(),
+    );
+    let mut responses = Responses(
+        client
+            .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
+            .unwrap(),
+    );
+    let mut out = vec![0u8; MAX_REQUEST];
+    let length = ControlMessage::StopRecording(karyos_archive::control::StopRecording {
+        correlation_id: CORRELATION,
+        recording_id: recording,
+    })
+    .encode(&mut out)
+    .unwrap();
+    let start = Instant::now();
+    while !requests.send(&out[..length]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "request not sent"
+        );
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut answer = vec![0u8; MAX_ANSWER];
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "no stop answer");
+        let _ = client.poll();
+        if let Some(read) = responses.next(&mut answer)
+            && let Ok(ControlMessage::ControlResponse(response)) =
+                ControlMessage::decode(&answer[..read])
+            && response.correlation_id == CORRELATION
+        {
+            assert_eq!(response.code, ResponseCode::Ok, "{}", response.message);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// What `karyosd` logs, once per recording, when the first of its trace
 /// records states an uncertainty past the declared granularity
 /// (karyos#1377).
 const PAST_FIRST: &str = "trace record past the declared granularity";
 
-/// And with the recording's totals of such records, once, at its stop.
+/// And with the recording's totals of such records, once, at its stop:
+/// the daemon's own, or one asked for over the control streams.
 const PAST_TOTALS: &str = "trace records past the declared granularity, totals";
 
 /// What `karyosd` logs, once, when its Archive's start chained catalog

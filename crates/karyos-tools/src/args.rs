@@ -209,7 +209,9 @@ Archive:
                                     recording and then of the recording's totals, when their
                                     entries are produced, which is once their segment of
                                     128 MiB is sealed (about 466,000 records) or, for most
-                                    runs, at the recording's stop (karyos#1390); needs
+                                    runs, at the recording's stop, the daemon's own or one
+                                    asked for over the Archive's control streams
+                                    (karyos#1390); needs
                                     --archive-trace-record, --archive-time-evidence and
                                     --archive-calibration-journal
   --archive-calibration-wait <duration>

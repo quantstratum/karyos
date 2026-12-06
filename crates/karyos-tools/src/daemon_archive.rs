@@ -964,8 +964,12 @@ impl DaemonArchive {
     /// segment and its segments are 128 MiB, about 466,000 records of 288
     /// bytes: that is at the close of the record's segment or, for most
     /// runs, at the recording's stop, where both lines are written, in
-    /// this order (karyos#1390 asks for it sooner). A cycle that finds
-    /// the reports unchanged reads one atomic.
+    /// this order (karyos#1390 asks for it sooner). A stop asked for
+    /// over the control streams is such a stop: this reading, in the
+    /// daemon's cycle, then writes both lines while the daemon runs,
+    /// and the reading at the daemon's shutdown writes those of the
+    /// recordings its own stop ended. A cycle that finds the reports
+    /// unchanged reads one atomic.
     fn report_trace_past(&mut self) {
         let changes = self.trace_past.changes();
         if changes == self.trace_past_seen {
