@@ -380,6 +380,24 @@ pub struct SealingStopped {
     pub reason: SealingStop,
 }
 
+/// What a start sealed at recovery: the tails of the recordings a crash
+/// left open, which no run sealed (ADR-0132; karyos#1391). Such a seal
+/// attests the bytes as the start found them, not as they were written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SealedAtRecovery {
+    /// The recordings a seal was made for.
+    pub recordings: u64,
+    /// The seal records made.
+    pub seals: u64,
+    /// The bytes they cover.
+    pub bytes: u64,
+    /// The recordings left with an unsealed tail: their store did not
+    /// open or did not serve it, or a range of it did not match the
+    /// checksums the recording's index holds of its writes.
+    pub unread: u64,
+}
+
 impl SealingStopped {
     /// `recording`, unsealed over `[sealed, end)` for `reason`.
     #[must_use]

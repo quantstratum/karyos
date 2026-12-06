@@ -1896,6 +1896,195 @@ fn open_verified_opens_only_for_reading_and_reads_what_recover_keeps() {
     assert_eq!(seen, kept);
 }
 
+/// A disk that counts the bytes read through it; everything goes to the
+/// disk it wraps.
+struct CountingReads<D>(D, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl<D: Disk> Disk for CountingReads<D> {
+    type File = D::File;
+
+    fn create(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.0.create(path)
+    }
+
+    fn open(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.0.open(path)
+    }
+
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.0.open_read(path)
+    }
+
+    fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_at(file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let _ = self.1.fetch_add(
+            u64::try_from(buf.len()).unwrap(),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+        self.0.read_at(file, offset, buf)
+    }
+
+    fn len(&mut self, file: &Self::File) -> io::Result<u64> {
+        self.0.len(file)
+    }
+
+    fn set_len(&mut self, file: &Self::File, len: u64) -> io::Result<()> {
+        self.0.set_len(file, len)
+    }
+
+    fn sync(&mut self, file: &Self::File) -> io::Result<()> {
+        self.0.sync(file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        self.0.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        self.0.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.0.rename(from, to)
+    }
+}
+
+/// karyos#1380, karyos#1391: `open_indexed` opens what `open_verified`
+/// opens, from the index alone: the same start, end and recorded loss
+/// and the same bytes, without reading the data to open, and changing
+/// nothing. So damage inside a data file, which `open_verified` cuts the
+/// recording at, is not seen by that open, and a read returns the bytes
+/// as the file holds them; `matches_index` is the check of a range read:
+/// it holds for whole writes, parts of one and ranges over two segments,
+/// and fails for a changed byte, in the buffer or in the file, of any
+/// write the range touches. A data file too short for an entry is cut
+/// at, by its length.
+#[test]
+fn open_indexed_opens_from_the_index_alone() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stream(9000);
+    {
+        let mut store = SegmentStore::create(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::PerSegment,
+            0,
+        )
+        .unwrap();
+        store.append(0, &bytes[..3000]).unwrap();
+        store.append_gap(3000, 5000).unwrap();
+        store.append(5000, &bytes[3000..]).unwrap();
+        store.close().unwrap();
+    }
+    // The store, and the bytes read to open it.
+    let open = |indexed: bool| {
+        let read = Arc::new(AtomicU64::new(0));
+        let counting = CountingReads(crate::disk::ReadOnly(disk.clone()), Arc::clone(&read));
+        let store = if indexed {
+            SegmentStore::open_indexed(counting, dir, RECORDING, geometry, SyncPolicy::None)
+        } else {
+            SegmentStore::open_verified(counting, dir, RECORDING, geometry, SyncPolicy::None)
+        }
+        .unwrap();
+        (store, read.load(Ordering::Acquire))
+    };
+    let view = |store: &SegmentStore<CountingReads<crate::disk::ReadOnly<FaultDisk>>>| {
+        (store.start(), store.written(), store.gaps().to_vec())
+    };
+    let before = disk.snapshot();
+    {
+        let (verified, verified_cost) = open(false);
+        let (mut indexed, indexed_cost) = open(true);
+        assert_eq!(view(&indexed), (0, 11000, vec![(3000, 5000)]));
+        assert_eq!(view(&indexed), view(&verified));
+        // The verified open read every data byte, the indexed one none.
+        assert!(verified_cost >= 9000, "{verified_cost}");
+        assert!(indexed_cost < 1000, "{indexed_cost}");
+        let mut seen = vec![0u8; 6000];
+        indexed.read(5000, &mut seen).unwrap();
+        assert_eq!(seen, bytes[3000..]);
+        // Whole writes, a part of one, and a range over both segments.
+        assert!(indexed.matches_index(5000, &seen).unwrap());
+        assert!(indexed.matches_index(0, &bytes[..3000]).unwrap());
+        assert!(indexed.matches_index(5500, &seen[500..1500]).unwrap());
+        assert!(indexed.matches_index(8000, &seen[3000..3400]).unwrap());
+        assert!(indexed.matches_index(9000, &seen[4000..4001]).unwrap());
+        // One byte of the buffer changed, in a whole write and in a part.
+        let mut changed = seen.clone();
+        changed[3300] = !changed[3300];
+        assert!(!indexed.matches_index(5000, &changed).unwrap());
+        assert!(!indexed.matches_index(8000, &changed[3000..3400]).unwrap());
+        assert!(indexed.matches_index(5000, &changed[..3000]).unwrap());
+        // Nothing is written across the recorded loss, or past the end.
+        assert!(matches!(
+            indexed.matches_index(2000, &seen[..2000]),
+            Ok(false)
+        ));
+        assert!(matches!(
+            indexed.matches_index(10000, &seen[..2000]),
+            Err(SegmentError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            indexed.read(2000, &mut seen),
+            Err(SegmentError::Gap {
+                from: 3000,
+                to: 5000
+            })
+        ));
+        assert!(indexed.append(11000, b"x").is_err());
+    }
+    assert_eq!(disk.snapshot(), before);
+
+    // One data byte of the last segment changed: the verified open ends
+    // the recording before the write that holds it; the indexed one does
+    // not see it and reads the byte as the file holds it.
+    let mut raw = disk.clone();
+    let data = raw.open(&dir.join(data_name(RECORDING, 8192))).unwrap();
+    let mut byte = [0u8; 1];
+    raw.read_at(&data, 10, &mut byte).unwrap();
+    raw.write_at(&data, 10, &[!byte[0]]).unwrap();
+    raw.sync(&data).unwrap();
+    {
+        let (verified, _) = open(false);
+        let (mut indexed, _) = open(true);
+        assert_eq!(verified.written(), 8192);
+        assert_eq!(indexed.written(), 11000);
+        let mut seen = vec![0u8; 2808];
+        indexed.read(8192, &mut seen).unwrap();
+        assert_eq!(seen[10], !byte[0]);
+        assert_eq!(seen[..10], bytes[6192..6202]);
+        assert_eq!(seen[11..], bytes[6203..]);
+        // The check of the range finds it, for the whole write and for
+        // a part of it that does not hold the changed byte; the writes
+        // of the segment before still match.
+        assert!(!indexed.matches_index(8192, &seen).unwrap());
+        assert!(!indexed.matches_index(9000, &seen[808..908]).unwrap());
+        let mut before = vec![0u8; 3192];
+        indexed.read(5000, &mut before).unwrap();
+        assert!(indexed.matches_index(5000, &before).unwrap());
+    }
+
+    // The data file shorter than its entry: both end the recording there.
+    raw.set_len(&data, 100).unwrap();
+    raw.sync(&data).unwrap();
+    assert_eq!(open(false).0.written(), 8192);
+    assert_eq!(open(true).0.written(), 8192);
+}
+
 /// #437: a plan counts the index entries it drops past its cut, a torn
 /// one too: none when nothing is cut, one for a torn last entry, and
 /// every later whole entry when an earlier write's data fails.

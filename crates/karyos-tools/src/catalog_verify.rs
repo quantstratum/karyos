@@ -36,7 +36,6 @@ use std::path::PathBuf;
 
 use karyos_archive::catalog::{CatalogError, list};
 use karyos_archive::disk::{Disk as _, ReadOnly, StdDisk};
-use karyos_archive::integrity::SealRecord;
 use karyos_archive::integrity::anchor::{ANCHOR_FILE, ANCHOR_LENGTH, Externality, StoredAnchors};
 use karyos_archive::integrity::copies::{
     COPIES_FILE, COPY_RECORD_LENGTH, CopyRecord, CopyState, Enforcement, replay_current,
@@ -52,6 +51,7 @@ use karyos_archive::integrity::trust::{
 use karyos_archive::integrity::verify::{
     Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, RangeReport, Residency, Verification, verify,
 };
+use karyos_archive::integrity::{SealKind, SealRecord};
 use karyos_archive::segment::{
     SegmentError, SegmentStore, SyncPolicy, floor_of, recorded_geometry,
 };
@@ -1290,9 +1290,68 @@ struct Checked {
     /// The locations the trust file names as this directory's: its
     /// Archive and its `local` stores; empty without a trust file.
     local: BTreeSet<[u8; 32]>,
+    /// What the report adds to the verification from the directory.
+    annotations: Annotations,
+}
+
+/// What the report says of a range beside its verification, each read
+/// from the directory and none changing an outcome or the exit status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Annotations {
     /// The unsealed ranges that hold a loss their recording recorded
     /// (karyos#1380).
-    losses: Vec<UnsealedLoss>,
+    pub losses: Vec<UnsealedLoss>,
+    /// The counters of the segment seals made at recovery: those of a
+    /// recording that the chain holds after the chain record of that
+    /// recording's stop (ADR-0132; karyos#1391). A run seals a recording
+    /// before it stops it, its closing seal included; only the start
+    /// that recovers a recording seals it after its stop, and such a
+    /// seal attests the bytes as that start found them. A recording
+    /// whose stop record no chain record matches has none here.
+    pub sealed_at_recovery: BTreeSet<u64>,
+}
+
+impl Annotations {
+    /// Whether `range` is under a seal made at recovery.
+    fn at_recovery(&self, range: &RangeReport) -> bool {
+        range
+            .counter
+            .is_some_and(|counter| self.sealed_at_recovery.contains(&counter))
+    }
+}
+
+/// The counters of the segment seals in `records` that follow, in the
+/// chain, the chain record of their recording's stop: the catalog record
+/// of that recording over the bytes of one of `stops`.
+fn sealed_at_recovery(
+    records: &[SealRecord],
+    stops: &[karyos_archive::catalog::StopRecord],
+) -> BTreeSet<u64> {
+    let stop_bytes: BTreeSet<(u64, karyos_archive::integrity::Digest)> = stops
+        .iter()
+        .map(|stop| {
+            (
+                stop.recording,
+                karyos_archive::integrity::digest(&stop.bytes),
+            )
+        })
+        .collect();
+    let mut stopped = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    for record in records {
+        match record.kind {
+            SealKind::Catalog if stop_bytes.contains(&(record.subject, record.content)) => {
+                let _ = stopped.insert(record.subject);
+            }
+            SealKind::OpenSegment | SealKind::ClosedSegment
+                if stopped.contains(&record.subject) =>
+            {
+                let _ = found.insert(record.counter);
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// An unsealed range that holds a loss its recording recorded: the
@@ -1491,11 +1550,15 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
             } else {
                 BTreeSet::new()
             };
+            let annotations = Annotations {
+                losses,
+                sealed_at_recovery: sealed_at_recovery(&records, &listing.stops),
+            };
             Ok(Checked {
                 verification,
                 records,
                 local,
-                losses,
+                annotations,
             })
         }
     }
@@ -1515,7 +1578,7 @@ fn custody_name(custody: Option<Custody>) -> &'static str {
 
 /// The report as text: one line per range, then the coverage.
 #[must_use]
-pub fn text(verification: &Verification, losses: &[UnsealedLoss]) -> String {
+pub fn text(verification: &Verification, annotations: &Annotations) -> String {
     let mut out = String::new();
     for range in &verification.ranges {
         let _ = write!(
@@ -1528,6 +1591,9 @@ pub fn text(verification: &Verification, losses: &[UnsealedLoss]) -> String {
         );
         if let Some(counter) = range.counter {
             let _ = write!(out, " seal={counter}");
+        }
+        if annotations.at_recovery(range) {
+            out.push_str(" sealed_at_recovery");
         }
         if !range.reasons.is_empty() {
             let reasons: Vec<&str> = range.reasons.iter().map(|reason| reason.name()).collect();
@@ -1547,7 +1613,7 @@ pub fn text(verification: &Verification, losses: &[UnsealedLoss]) -> String {
         }
         if let Some(statement) = range.outcome.statement() {
             let _ = write!(out, ": {statement}");
-        } else if let Some(loss) = UnsealedLoss::of(losses, range) {
+        } else if let Some(loss) = UnsealedLoss::of(&annotations.losses, range) {
             let _ = write!(out, ": {}", UnsealedLoss::statement(loss));
         }
         out.push('\n');
@@ -1583,7 +1649,7 @@ pub fn text(verification: &Verification, losses: &[UnsealedLoss]) -> String {
 /// The report as one JSON object, with integrity and time in separate
 /// fields.
 #[must_use]
-pub fn json(verification: &Verification, losses: &[UnsealedLoss]) -> String {
+pub fn json(verification: &Verification, annotations: &Annotations) -> String {
     let mut out = String::from("{\"integrity\":[");
     for (index, range) in verification.ranges.iter().enumerate() {
         if index > 0 {
@@ -1600,11 +1666,11 @@ pub fn json(verification: &Verification, losses: &[UnsealedLoss]) -> String {
             .outcome
             .statement()
             .map(str::to_owned)
-            .or_else(|| UnsealedLoss::of(losses, range).map(UnsealedLoss::statement))
+            .or_else(|| UnsealedLoss::of(&annotations.losses, range).map(UnsealedLoss::statement))
             .map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         let _ = write!(
             out,
-            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{}}}",
+            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{},\"sealed_at_recovery\":{}}}",
             range.recording,
             range.start,
             range.end,
@@ -1618,7 +1684,8 @@ pub fn json(verification: &Verification, losses: &[UnsealedLoss]) -> String {
             option(match range.residency {
                 Residency::Offloaded { record } => Some(record),
                 _ => None,
-            })
+            }),
+            annotations.at_recovery(range)
         );
     }
     let evidence: Vec<String> = verification
@@ -1929,7 +1996,7 @@ pub fn run_verify(
     match checked(&parsed, Chain::Integrity).and_then(|checked| {
         let time = time_report(&parsed)?;
         let copies = copies_report(&parsed, checked.accepted(), &checked.local)?;
-        Ok((checked.verification, checked.losses, time, copies))
+        Ok((checked.verification, checked.annotations, time, copies))
     }) {
         Ok((verification, losses, time, copies)) => {
             let report = match (&time, parsed.json) {

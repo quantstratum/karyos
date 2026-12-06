@@ -889,6 +889,485 @@ fn verify_names_the_recorded_loss_that_left_a_range_unsealed() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A recording a crash left open in `dir`: `writes` writes of `length`
+/// bytes each, the first `sealed` of them sealed, as a run that died
+/// after its last interval leaves it (karyos#1391). Returns its id.
+fn crashed_unsealed(dir: &Path, geometry: Geometry, length: usize, writes: u8, sealed: u8) -> u64 {
+    use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
+
+    let mut catalog = Catalog::open(StdDisk, dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 0,
+            session_id: 0,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [0, 0],
+                    registration: 0,
+                    incarnation: 0,
+                },
+            },
+            required: false,
+        })
+        .unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = open_journal(dir);
+    for index in 0..writes {
+        let bytes = vec![index + 1; length];
+        let at = u64::from(index) * length as u64;
+        store.append(at, &bytes).unwrap();
+        if index < sealed {
+            journal.seal_segment(id, at, &bytes, false).unwrap();
+        }
+    }
+    store.sync().unwrap();
+    id
+}
+
+/// Starts a sealing Archive on `dir` and returns what it sealed at
+/// recovery: recordings, seal records, bytes, recordings left unread.
+fn start_sealing(dir: &Path) -> (u64, u64, u64, u64) {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+
+    let config =
+        AgentConfig::default().with_seal_interval(Some(std::time::Duration::from_millis(1)));
+    let agent = ArchiveHandle::spawn(StdDisk, dir, config).unwrap();
+    let sealed = agent.sealed_at_recovery();
+    agent.shutdown().unwrap();
+    (sealed.recordings, sealed.seals, sealed.bytes, sealed.unread)
+}
+
+/// Chunks from position 0, then nothing; `drained` once read.
+struct Chunks {
+    position: u64,
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    drained: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl karyos_archive::recorder::FrameSource for Chunks {
+    fn position(&self) -> u64 {
+        self.position
+    }
+
+    fn read(
+        &mut self,
+        out: &mut [u8],
+    ) -> Result<karyos_archive::recorder::Frames, karyos_archive::recorder::SourceError> {
+        use karyos_archive::recorder::Frames;
+
+        let Some(chunk) = self.chunks.pop_front() else {
+            self.drained
+                .store(true, std::sync::atomic::Ordering::Release);
+            return Ok(Frames::Pending);
+        };
+        let position = self.position;
+        out[..chunk.len()].copy_from_slice(&chunk);
+        self.position += chunk.len() as u64;
+        Ok(Frames::Copied {
+            position,
+            len: chunk.len(),
+            next: self.position,
+        })
+    }
+
+    fn consumed(&mut self, _position: u64) -> Result<(), karyos_archive::recorder::SourceError> {
+        Ok(())
+    }
+
+    fn resume(&mut self, to: u64) -> Result<u64, karyos_archive::recorder::SourceError> {
+        self.position = to;
+        Ok(to)
+    }
+}
+
+/// The lines of `out` about `recording`.
+fn lines_of(out: &str, recording: u64) -> Vec<String> {
+    let prefix = format!("recording {recording} [");
+    out.lines()
+        .filter(|line| line.starts_with(&prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// ADR-0132, karyos#1391: the report marks a range `sealed_at_recovery`
+/// when its seal follows the chain record of its recording's stop, and
+/// no other. Both sides, each made by the Archive itself: a recording a
+/// run recorded, sealed and stopped in order, whose seals, the closing
+/// one included, are all before its stop record and carry no mark, before
+/// and after later starts; and a recording a crash left open with one
+/// seal of its run, whose tail the next start seals after stopping it,
+/// one range in each of its two segments: those ranges carry the mark,
+/// the run's seal of the same recording does not. The mark changes no outcome, reason or exit status, and the
+/// JSON carries it as the last key of every range.
+#[test]
+fn verify_marks_the_seals_made_at_recovery_and_no_seal_of_a_run() {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle, StartRecording};
+    use karyos_archive::catalog::{SourceIncarnation, StreamFormat};
+    use karyos_archive::integrity::SealKind;
+    use karyos_archive::recorder::Mode;
+
+    let dir = std::env::temp_dir().join(format!("karyos-verify-recovery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+
+    // The run: recorded, sealed and stopped in order.
+    let config =
+        AgentConfig::default().with_seal_interval(Some(std::time::Duration::from_millis(1)));
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, config).unwrap();
+    let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded = agent
+        .start(StartRecording::new(
+            10,
+            3,
+            b"karyos:ipc".to_vec(),
+            geometry,
+            SyncPolicy::PerSegment,
+            Mode::Required,
+            StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [1, 2],
+                    registration: 3,
+                    incarnation: 1,
+                },
+            },
+            Box::new(Chunks {
+                position: 0,
+                chunks: vec![vec![1u8; 3000], vec![2u8; 3000], vec![3u8; 3000]].into(),
+                drained: std::sync::Arc::clone(&drained),
+            }),
+        ))
+        .unwrap();
+    let waited = std::time::Instant::now();
+    while !drained.load(std::sync::atomic::Ordering::Acquire) {
+        assert!(waited.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(agent.stop(recorded).unwrap().position, 9000);
+    agent.shutdown().unwrap();
+    // Its last seal closes it, and its stop record is chained after it.
+    let records = open_journal(&dir).records().unwrap();
+    let of_run: Vec<SealKind> = records
+        .iter()
+        .filter(|record| record.subject == recorded)
+        .map(|record| record.kind)
+        .collect();
+    assert_eq!(
+        of_run[of_run.len() - 2..],
+        [SealKind::ClosedSegment, SealKind::Catalog],
+        "{of_run:?}"
+    );
+
+    // The crash: one seal of its run, two writes after it.
+    let crashed = crashed_unsealed(&dir, geometry, 4096, 3, 1);
+    let (status, before, err) = run_verify_on(&dir);
+    assert_eq!(status, EXIT_INCONSISTENT, "{before}{err}");
+    assert!(!before.contains("sealed_at_recovery"), "{before}");
+    assert_eq!(
+        lines_of(&before, crashed)[1],
+        format!("recording {crashed} [4096, 12288) unsealed unverifiable")
+    );
+
+    assert_eq!(start_sealing(&dir), (1, 2, 8192, 0));
+    for pass in 0..2 {
+        let (status, out, err) = run_verify_on(&dir);
+        assert_eq!(status, EXIT_INCONSISTENT, "{pass}: {out}{err}");
+        // The run's recording reads as before, line for line.
+        assert_eq!(
+            lines_of(&out, recorded),
+            lines_of(&before, recorded),
+            "{pass}"
+        );
+        let lines = lines_of(&out, crashed);
+        assert_eq!(lines.len(), 3, "{pass}: {out}");
+        // The run's seal of the crashed recording: as before.
+        assert_eq!(lines[0], lines_of(&before, crashed)[0], "{pass}");
+        for (line, range) in lines[1..].iter().zip(["[4096, 8192)", "[8192, 12288)"]) {
+            let marked = format!("recording {crashed} {range} inconsistent seal=");
+            assert!(line.starts_with(&marked), "{pass}: {line}");
+            assert!(
+                line.contains(
+                    " sealed_at_recovery reasons=untrusted_evidence,missing_evidence \
+                     first_inconsistent="
+                ),
+                "{pass}: {line}"
+            );
+        }
+        assert_eq!(
+            out.matches("sealed_at_recovery").count(),
+            2,
+            "{pass}: {out}"
+        );
+
+        let (status, json_out, err) = run(&[&dir], &["--json"]);
+        assert_eq!(status, EXIT_INCONSISTENT, "{pass}: {json_out}{err}");
+        let ranges = json_out.matches("{\"recording\":").count();
+        assert_eq!(
+            json_out.matches(",\"sealed_at_recovery\":false}").count(),
+            ranges - 2,
+            "{pass}: {json_out}"
+        );
+        assert_eq!(
+            json_out.matches(",\"sealed_at_recovery\":true}").count(),
+            2,
+            "{pass}: {json_out}"
+        );
+        let object = json_out
+            .split("{\"recording\":")
+            .find(|object| object.starts_with(&format!("{crashed},\"start\":4096,")))
+            .unwrap();
+        assert!(
+            object.contains("\"sealed_at_recovery\":true}"),
+            "{pass}: {object}"
+        );
+        // A later start seals nothing more and changes nothing here.
+        assert_eq!(start_sealing(&dir), (0, 0, 0, 0), "{pass}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The verification of `dir` with no trust file: status, text, errors.
+fn run_verify_on(dir: &Path) -> (u8, String, String) {
+    run(&[dir], &[])
+}
+
+/// A tail longer than the bound of one seal made at recovery (16 MiB)
+/// takes several: here 17 MiB, sealed as [0, 16 MiB) and a closing
+/// [16 MiB, 17 MiB), both marked, both holding the digest of the bytes
+/// on disk (karyos#1391).
+#[test]
+fn a_recovered_tail_longer_than_the_bound_is_sealed_in_several_ranges() {
+    const MIB: u64 = 1 << 20;
+    let dir = std::env::temp_dir().join(format!(
+        "karyos-verify-recovery-long-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // One segment of 32 MiB: only the bound cuts the tail.
+    let geometry = Geometry::new(1 << 20, 32 << 20).unwrap();
+    let id = crashed_unsealed(&dir, geometry, 1 << 20, 17, 0);
+    assert_eq!(start_sealing(&dir), (1, 2, 17 * MIB, 0));
+    let (status, out, err) = run_verify_on(&dir);
+    assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
+    let lines = lines_of(&out, id);
+    assert_eq!(lines.len(), 2, "{out}");
+    for (line, (start, end)) in lines.iter().zip([(0, 16 * MIB), (16 * MIB, 17 * MIB)]) {
+        let range = format!("recording {id} [{start}, {end}) inconsistent seal=");
+        assert!(line.starts_with(&range), "{line}");
+        assert!(line.contains(" sealed_at_recovery reasons="), "{line}");
+        // The digests hold: untrusted for want of a trust file, no more.
+        assert!(!line.contains("corruption"), "{line}");
+        assert!(!line.contains("shortened_index"), "{line}");
+    }
+    assert_eq!(start_sealing(&dir), (0, 0, 0, 0));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// No seal made at recovery attests bytes the recording's index
+/// contradicts: a byte of the tail changed before the start that seals
+/// it leaves its range without a seal, and the start counts the
+/// recording unread, at that start and at the next. The range before it
+/// is sealed and marked. The verifier reports no range for the damaged
+/// bytes, before that start or after it: its view of the recording ends
+/// at the first write that does not match its checksum, and it reports
+/// what that view holds (ADR-0132; karyos#1391).
+#[test]
+fn a_tail_its_index_contradicts_is_left_unsealed_and_reported() {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+
+    let dir = std::env::temp_dir().join(format!(
+        "karyos-verify-recovery-damaged-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let id = crashed_unsealed(&dir, geometry, 4096, 3, 1);
+    // Stopped as recovered by an Archive that does not seal.
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+    agent.shutdown().unwrap();
+    let path = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[10] = !bytes[10];
+    std::fs::write(&path, &bytes).unwrap();
+
+    let (_, before, _) = run_verify_on(&dir);
+    let lines = lines_of(&before, id);
+    assert_eq!(lines.len(), 2, "{before}");
+    assert_eq!(
+        lines[1],
+        format!("recording {id} [4096, 8192) unsealed unverifiable")
+    );
+    assert_eq!(start_sealing(&dir), (1, 1, 4096, 1));
+    let (status, out, err) = run_verify_on(&dir);
+    assert_eq!(status, EXIT_INCONSISTENT, "{out}{err}");
+    let lines = lines_of(&out, id);
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(!lines[0].contains("sealed_at_recovery"), "{out}");
+    let sealed = format!("recording {id} [4096, 8192) inconsistent seal=");
+    assert!(lines[1].starts_with(&sealed), "{out}");
+    assert!(lines[1].contains(" sealed_at_recovery reasons="), "{out}");
+    // The damaged range has no seal, so no range of the report ends past
+    // the last write that matches.
+    assert!(!out.contains("12288"), "{out}");
+    assert_eq!(start_sealing(&dir), (0, 0, 0, 1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Seals made at recovery are verified like any other under the trust of
+/// the deployment: a signed head over them and an anchor make the first
+/// `verified` and leave the last `beyond_anchor`, each with its mark,
+/// and the status is 0. The mark is the only thing that tells them from
+/// a run's seals, which is why the report carries it (ADR-0132;
+/// karyos#1391).
+#[test]
+fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
+    let root = std::env::temp_dir().join(format!(
+        "karyos-verify-recovery-trust-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let archive = Archive { root };
+    let dir = archive.dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(archive.anchors()).unwrap();
+    // The key registry first, as in a deployment's directory.
+    let authority = TestKey::from_seed([1; 32]);
+    let mut signer = TestKey::from_seed(SIGNER_SEED);
+    let mut entry = RegistryEntry {
+        action: RegistryAction::Register,
+        algorithm: Algorithm::Ed25519,
+        custody: Custody::NoSeparation,
+        sequence: 0,
+        key_id: signer.key_id(),
+        public: signer.public(),
+        effective: 0,
+        evidence: [0; 32],
+        endorsement: [0; 64],
+    };
+    entry.endorsement = authority.sign_bytes(&entry.endorsement_bytes(&ARCHIVE));
+    let trust = TrustRoot {
+        archive_id: ARCHIVE,
+        authorities: vec![authority.public()],
+    };
+    {
+        let mut journal = open_journal(&dir);
+        let mut keys = Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(StdDisk, &dir, KEYS_FILE).unwrap();
+        KeyRegistry::new(trust)
+            .append(&entry, &mut journal, &mut keys)
+            .unwrap();
+    }
+    // Two crashes: one with a seal of its run, one with none.
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let first = crashed_unsealed(&dir, geometry, 4096, 3, 1);
+    let second = crashed_unsealed(&dir, geometry, 4096, 2, 0);
+    assert_eq!(start_sealing(&dir), (2, 3, 8192 + 8192, 0));
+
+    let mut journal = open_journal(&dir);
+    let records = journal.records().unwrap();
+    drop(journal);
+    // Every segment seal but the first, which is the run's: the two of
+    // the first recording's tail, one in each segment, and the second
+    // recording's.
+    let recovery: Vec<u64> = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.kind,
+                karyos_archive::integrity::SealKind::OpenSegment
+                    | karyos_archive::integrity::SealKind::ClosedSegment
+            )
+        })
+        .skip(1)
+        .map(|record| record.counter)
+        .collect();
+    assert_eq!(recovery.len(), 3, "{records:?}");
+    let mut head = |counter: u64| {
+        let record = records
+            .iter()
+            .find(|record| record.counter == counter)
+            .unwrap();
+        let head = ChainHead {
+            archive_id: ARCHIVE,
+            journal_id: 0,
+            counter: record.counter,
+            digest: record.digest(),
+        };
+        SignedHead {
+            head,
+            key_id: signer.key_id(),
+            custody: Custody::NoSeparation,
+            signature: signer.sign(&head).unwrap(),
+        }
+    };
+    let mut heads = Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, &dir, HEADS_FILE).unwrap();
+    heads.append(head(recovery[2]).encode()).unwrap();
+    let mut anchors = LedgerAnchorStore::open(StdDisk, &archive.anchors(), OPERATOR).unwrap();
+    publish_due(
+        &mut anchors,
+        None,
+        Some(&head(recovery[1])),
+        std::num::NonZeroU64::new(1).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    std::fs::write(
+        archive.trust(),
+        format!(
+            "# test trust\narchive {}\nauthority {}\njournal 0\n",
+            hex(&ARCHIVE),
+            hex(&authority.public())
+        ),
+    )
+    .unwrap();
+
+    let (status, out, err) = full(&archive, false);
+    assert_eq!((status, err.as_str()), (0, ""), "{out}");
+    let of_first = lines_of(&out, first);
+    assert_eq!(of_first.len(), 3, "{out}");
+    // The run's seal: verified, unmarked.
+    assert!(
+        of_first[0].starts_with(&format!(
+            "recording {first} [0, 4096) verified seal=1: tamper"
+        )),
+        "{out}"
+    );
+    for (line, (range, counter)) in of_first[1..].iter().zip([
+        ("[4096, 8192)", recovery[0]),
+        ("[8192, 12288)", recovery[1]),
+    ]) {
+        assert_eq!(
+            *line,
+            format!(
+                "recording {first} {range} verified seal={counter} sealed_at_recovery: {}",
+                karyos_archive::integrity::verify::VERIFIED_STATEMENT
+            )
+        );
+    }
+    assert_eq!(
+        lines_of(&out, second),
+        [format!(
+            "recording {second} [0, 8192) beyond_anchor seal={} sealed_at_recovery \
+             reasons=no_anchor unverifiable",
+            recovery[2]
+        )]
+    );
+    drop(archive);
+}
+
 #[test]
 fn a_store_that_cannot_be_opened_is_an_error_not_a_shortened_index() {
     use std::os::unix::fs::PermissionsExt as _;

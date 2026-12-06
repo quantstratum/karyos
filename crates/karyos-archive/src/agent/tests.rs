@@ -21,9 +21,10 @@ use crate::catalog::StopReason;
 use crate::disk::StdDisk;
 use crate::recorder::{Frames, SourceError};
 
+/// Catalog records a death left out of the integrity journal (karyos#1365).
+mod recovered;
 /// A trace recording's time evidence (ADR-0117).
 mod trace;
-/// Catalog records a death left out of the integrity journal (karyos#1365).
 mod unchained;
 
 /// A source of `chunks` from `position`, sealed after them when `seal`,

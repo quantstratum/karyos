@@ -50,7 +50,7 @@ use karyos_archive::control::{
     self, ControlMessage, ControlResponse, ResponseCode, StartRecording, StopRecording,
 };
 use karyos_archive::disk::StdDisk;
-use karyos_archive::integrity::sealer::{SealingStop, SealingStopped};
+use karyos_archive::integrity::sealer::{SealedAtRecovery, SealingStop, SealingStopped};
 use karyos_archive::recorder::Mode;
 use karyos_archive::server::{
     ArchiveHost, ControlServer, HostRecording, HostRefusal, MAX_REQUEST, RequestSource,
@@ -570,6 +570,9 @@ pub struct DaemonArchive {
     /// The recordings whose sealing stopped while this Archive ran, as
     /// last logged: a growth is logged (karyos#1380).
     sealing_stopped: u64,
+    /// What the agent's start sealed at recovery, still to log; nothing
+    /// once logged (karyos#1391).
+    sealed_at_recovery: SealedAtRecovery,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -741,6 +744,7 @@ impl DaemonArchive {
         );
         let missing_at_start = agent.sealed_ranges_missing_at_start();
         let unsealed_at_start = agent.sealing_stopped_at_start();
+        let sealed_at_recovery = agent.sealed_at_recovery();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -759,6 +763,7 @@ impl DaemonArchive {
             missing_at_start,
             unsealed_at_start,
             sealing_stopped: 0,
+            sealed_at_recovery,
             trace,
             trace_wait: options
                 .trace
@@ -823,6 +828,7 @@ impl DaemonArchive {
         self.report_signing();
         self.report_chained_at_start();
         self.report_missing_at_start();
+        self.report_sealed_at_recovery();
         self.report_unsealed_at_start();
         self.report_sealing_stopped();
         // A request served counts as work, so the idle strategy does not
@@ -916,6 +922,38 @@ impl DaemonArchive {
              integrity journal seals these ranges, and the recordings' segment files are \
              gone or the recordings stop below them; the Archive started and records, \
              `karyos-catalog verify` checks the directory, and every start reports this"
+        );
+    }
+
+    /// Logs, once, what the agent's start sealed at recovery
+    /// ([`ArchiveHandle::sealed_at_recovery`]; ADR-0132, karyos#1391):
+    /// one warning with the count of the recordings whose tail it sealed,
+    /// of the seal records it made and of the bytes they cover, and the
+    /// count of the recordings left with an unsealed tail: the directory
+    /// did not serve it, or its bytes do not match the checksums the
+    /// recording's index holds of them. An earlier run ended without an orderly stop
+    /// and left those tails with no seal; the seals made now attest the
+    /// bytes as this start found them.
+    ///
+    /// A start that sealed nothing and left nothing logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_sealed_at_recovery(&mut self) {
+        let sealed = std::mem::take(&mut self.sealed_at_recovery);
+        if sealed.seals == 0 && sealed.unread == 0 {
+            return;
+        }
+        tracing::warn!(
+            recordings = sealed.recordings,
+            seals = sealed.seals,
+            bytes = sealed.bytes,
+            unread = sealed.unread,
+            "archive start sealed the tails of recordings that an earlier run left open \
+             and unsealed: these seals attest the bytes as this start found them, not as \
+             they were written, and `karyos-catalog verify` marks their ranges \
+             `sealed_at_recovery`; `unread` counts the recordings left with an unsealed \
+             tail, which the directory did not serve or whose bytes do not match the \
+             checksums of the recording's index"
         );
     }
 
