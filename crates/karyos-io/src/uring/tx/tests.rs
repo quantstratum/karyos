@@ -733,6 +733,30 @@ mod kernel {
         assert_eq!(tx.retained(), Retained::default());
     }
 
+    /// The probe fills its sender whatever the host's default send
+    /// buffer (karyos#1395): it asks for a buffer of its own, and the fill
+    /// ends within the probe's bound, which a default buffer does not.
+    /// No `io_uring` call is made here, so no host skips it.
+    #[test]
+    fn the_parking_probe_fills_its_sender_whatever_the_hosts_default_buffer() {
+        let pair = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::DGRAM,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        );
+        let Ok((sender, _receiver)) = pair else {
+            panic!("socketpair: {pair:?}");
+        };
+        let before = rustix::net::sockopt::socket_send_buffer_size(&sender);
+        let filled = crate::uring::ring::fill(&sender);
+        let after = rustix::net::sockopt::socket_send_buffer_size(&sender);
+        assert!(
+            matches!(filled, Ok(taken) if taken > 0),
+            "{filled:?}: the buffer was {before:?} and is {after:?}"
+        );
+    }
+
     #[test]
     fn a_send_on_a_full_buffer_parks_and_is_cancelled() {
         let state = probe_send_parking();
