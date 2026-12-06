@@ -460,7 +460,7 @@ fn settling_stops_what_a_crash_left_open() {
     let restarted = disk.after_crash(Survives::Synced);
     let mut catalog = Catalog::open(restarted.clone(), dir).unwrap().catalog;
     catalog.set_utc(|| CLOSED);
-    let settled = catalog.settle(77).unwrap();
+    let settled = catalog.settle(77).unwrap().settled;
     assert_eq!(
         settled,
         [
@@ -528,7 +528,8 @@ fn a_crash_between_a_start_and_its_first_segment_settles_at_every_point() {
             let settled = catalog
                 .settle(77)
                 .unwrap_or_else(|error| panic!("{at}: {error}"));
-            match settled.as_slice() {
+            assert!(settled.unrecovered.is_empty(), "{at}: {settled:?}");
+            match settled.settled.as_slice() {
                 [] => {
                     assert!(catalog.recordings().is_empty(), "{at}");
                     let _ = met.insert("absent");
@@ -688,7 +689,7 @@ fn lapped_and_incomplete_stops_are_kept() {
     let restarted = disk.after_crash(Survives::Synced);
     let mut catalog = Catalog::open(restarted.clone(), dir).unwrap().catalog;
     let settled = catalog.settle(8).unwrap();
-    assert_eq!(settled.len(), 1);
+    assert_eq!(settled.settled.len(), 1);
     let reopened = Catalog::open(restarted, dir).unwrap().catalog;
     let first = reopened.get(lapped).unwrap().stop.unwrap();
     assert_eq!((first.reason, first.incomplete), (StopReason::Lapped, true));
@@ -1100,7 +1101,7 @@ fn test_adr_0093_close_times_never_go_backwards() {
     let mut catalog = Catalog::open(disk.clone(), dir).unwrap().catalog;
     catalog.set_utc(|| 1_763_598_000_000_000_000);
     let settled = catalog.settle(3).unwrap();
-    assert_eq!(settled.len(), 1);
+    assert_eq!(settled.settled.len(), 1);
     assert_eq!(closed(&catalog, third), Some(1_763_600_000_000_000_000));
     catalog.compact().unwrap();
     let catalog = Catalog::open(disk, dir).unwrap().catalog;

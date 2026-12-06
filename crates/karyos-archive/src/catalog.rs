@@ -354,6 +354,19 @@ pub struct Settled {
     pub reason: StopReason,
 }
 
+/// What [`Catalog::settle`] did with the recordings a crash left open
+/// (karyos#1384).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Settlement {
+    /// The recordings it stopped, in id order.
+    pub settled: Vec<Settled>,
+    /// The recordings it left open, in id order, each with its store's
+    /// recovery error: no stop is written for them, every file of theirs
+    /// stays as it is, and the next settle tries them again.
+    pub unrecovered: Vec<(u64, SegmentError)>,
+}
+
 /// The catalog of one archive directory.
 #[derive(Debug)]
 pub struct Catalog<D: Disk> {
@@ -1075,13 +1088,16 @@ impl<D: Disk> Catalog<D> {
 impl<D: Disk + Clone> Catalog<D> {
     /// Stops every recording a crash left open: at its segment store's
     /// recovered written position, or at its start when its store never
-    /// came to exist, with the reason recorded.
+    /// came to exist, with the reason recorded. A recording whose store
+    /// does not recover is left open, unchanged, and named with its error
+    /// ([`Settlement::unrecovered`]): no stop says what happened to it,
+    /// and its cause may pass (a file the process may not read), so a
+    /// later settle tries it again (karyos#1384).
     ///
     /// # Errors
     ///
-    /// A store's recovery error other than its absence, and the catalog's
-    /// write errors.
-    pub fn settle(&mut self, now_ns: u64) -> Result<Vec<Settled>, CatalogError> {
+    /// The catalog's write errors.
+    pub fn settle(&mut self, now_ns: u64) -> Result<Settlement, CatalogError> {
         self.settle_checked(now_ns, |_, _, _| Ok(()))
     }
 
@@ -1098,7 +1114,7 @@ impl<D: Disk + Clone> Catalog<D> {
         &mut self,
         now_ns: u64,
         mut check: impl FnMut(u64, u64, StopReason) -> Result<(), E>,
-    ) -> Result<Vec<Settled>, E> {
+    ) -> Result<Settlement, E> {
         let open: Vec<(u64, u64, Geometry, SyncPolicy)> = self
             .recordings
             .iter()
@@ -1113,6 +1129,7 @@ impl<D: Disk + Clone> Catalog<D> {
             })
             .collect();
         let mut settled = Vec::with_capacity(open.len());
+        let mut unrecovered = Vec::new();
         for (id, start, geometry, policy) in open {
             let (position, reason, incomplete) =
                 match SegmentStore::recover(self.disk.clone(), &self.dir, id, geometry, policy) {
@@ -1122,7 +1139,10 @@ impl<D: Disk + Clone> Catalog<D> {
                         !recovered.store.gaps().is_empty(),
                     ),
                     Err(SegmentError::NotFound { .. }) => (start, StopReason::Empty, false),
-                    Err(error) => return Err(CatalogError::from(error).into()),
+                    Err(error) => {
+                        unrecovered.push((id, error));
+                        continue;
+                    }
                 };
             check(id, position, reason)?;
             self.stop(id, position, now_ns, reason, incomplete)?;
@@ -1132,7 +1152,10 @@ impl<D: Disk + Clone> Catalog<D> {
                 reason,
             });
         }
-        Ok(settled)
+        Ok(Settlement {
+            settled,
+            unrecovered,
+        })
     }
 }
 

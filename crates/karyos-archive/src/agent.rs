@@ -1154,8 +1154,60 @@ struct Counts {
     /// The sealed ranges this start found missing from the directory
     /// (karyos#1376).
     missing_at_start: std::sync::Mutex<Vec<MissingSealed>>,
+    /// The recordings this start could not bring to their settled state
+    /// (karyos#1384).
+    unrecovered_at_start: std::sync::Mutex<Vec<Unrecovered>>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
+}
+
+/// A recording the agent's start could not bring to the state its start
+/// leaves every other recording in, and tries again at every start
+/// (karyos#1384): the Archive started and records, and the
+/// recording waits, with every file of its own as it is, until a start
+/// finds its cause gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unrecovered {
+    /// The recording.
+    pub recording: u64,
+    /// What the start could not do for it.
+    pub cause: UnrecoveredCause,
+    /// The error that stopped it, as the store or the step reported it.
+    pub error: String,
+}
+
+impl Unrecovered {
+    /// An entry for `recording`, which the start could not `cause`, with
+    /// its `error`.
+    #[must_use]
+    pub const fn new(recording: u64, cause: UnrecoveredCause, error: String) -> Self {
+        Self {
+            recording,
+            cause,
+            error,
+        }
+    }
+}
+
+/// What the agent's start could not do for an [`Unrecovered`] recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum UnrecoveredCause {
+    /// A recording a crash left open whose store does not recover: no stop
+    /// is written for it, so it stays open in the catalog, and nothing
+    /// records it (karyos#1384).
+    Settle,
+}
+
+impl UnrecoveredCause {
+    /// The cause's word in a report: `settle`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Settle => "settle",
+        }
+    }
 }
 
 /// The coverage lag of the running Archive's head signing, as its last
@@ -1904,6 +1956,21 @@ impl ArchiveHandle {
             .unwrap_or_default()
     }
 
+    /// The recordings this start could not bring to their settled state,
+    /// in order of recording, then of cause (karyos#1384): a recording a
+    /// crash left open whose store does not recover. The start went on
+    /// past each, and every start tries each
+    /// again: a repair of its cause takes effect at the next start, not in
+    /// this run. Empty when there is none.
+    #[must_use]
+    pub fn recordings_unrecovered_at_start(&self) -> Vec<Unrecovered> {
+        self.counts
+            .unrecovered_at_start
+            .lock()
+            .map(|unrecovered| unrecovered.clone())
+            .unwrap_or_default()
+    }
+
     /// Recording events dropped because their queue was full.
     #[must_use]
     pub fn dropped_events(&self) -> u64 {
@@ -2348,6 +2415,7 @@ fn run<D>(
         let _ = ready.send(Err(error));
         return;
     }
+    let mut unrecovered: Vec<Unrecovered> = Vec::new();
     // The configured retention policy is chained in the integrity journal
     // when its terms changed (SPEC.md 8.4; karyos#1123), but only after
     // the purges a crash cut short are reconciled: they are rechecked, and
@@ -2414,10 +2482,25 @@ fn run<D>(
         Ok(())
     });
     drop(records);
-    if let Err(error) = settled {
-        let _ = ready.send(Err(error));
-        return;
-    }
+    let settlement = match settled {
+        Ok(settlement) => settlement,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    // A recording whose store does not recover stays open, with no stop,
+    // and the next start tries it again (karyos#1384).
+    unrecovered.extend(
+        settlement
+            .unrecovered
+            .into_iter()
+            .map(|(recording, error)| Unrecovered {
+                recording,
+                cause: UnrecoveredCause::Settle,
+                error: error.to_string(),
+            }),
+    );
     if let Ok(mut reports) = outbox.counts.shortened_reports.lock() {
         reports.extend(found.iter().copied());
     }
@@ -2467,6 +2550,10 @@ fn run<D>(
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
     state.reconcile_purges();
+    unrecovered.sort_by_key(|one| (one.recording, one.cause));
+    if let Ok(mut reported) = outbox.counts.unrecovered_at_start.lock() {
+        *reported = unrecovered;
+    }
     // Every recording's seals against its stop and the files the
     // directory lists, after the settle and the purges, which both change
     // them: reported, and never a condition of the start (karyos#1376).
