@@ -21,6 +21,9 @@ use crate::catalog::StopReason;
 use crate::disk::StdDisk;
 use crate::recorder::{Frames, SourceError};
 
+/// A recording stopped as recovered, sealed by the start that finds it
+/// (ADR-0132; karyos#1391).
+mod recovered;
 /// A trace recording's time evidence (ADR-0117).
 mod trace;
 /// Catalog records a death left out of the integrity journal (karyos#1365).
@@ -2357,6 +2360,155 @@ mod groups {
         ));
         drop(agent);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A recording whose store fails at its stop is not sealed to its
+    /// end, and the Archive says so: one count and one event, with where
+    /// its seals end, what it had written and the store as the reason
+    /// (karyos#1380). That is for the run alone: the stop that failed
+    /// left no stop in the catalog, so the next start settles the
+    /// recording as recovered and seals what its index vouches for, here
+    /// the whole of it (ADR-0132; karyos#1391; found by the review of
+    /// karyos#1403, whose texts said a failed store stops the sealing
+    /// for good).
+    #[test]
+    fn sealing_that_stops_at_a_failed_store_is_reported() {
+        use crate::integrity::sealer::{SealingStop, SealingStopped};
+
+        let dir = temp_dir("sealing-stopped-failed-store");
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = Failing {
+            fail: Arc::clone(&fail),
+        };
+        let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
+        let drained = Arc::new(AtomicBool::new(false));
+        // Per segment: nothing of it is durable, so nothing is sealed.
+        let recording = agent.start(start(chunks(3000, false, &drained))).unwrap();
+        wait(&drained);
+        assert_eq!(agent.sealing_stopped(), 0);
+        fail.store(true, Ordering::Release);
+        assert!(agent.stop(recording).is_err());
+        for _ in 0..5000 {
+            if agent.sealing_stopped() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = SealingStopped::new(recording, 0, 3000, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stopped(), 1);
+        assert_eq!(agent.sealing_stops(), [stopped]);
+        let mut events = Vec::new();
+        for _ in 0..5000 {
+            match agent.try_event() {
+                Some(Event::SealingStopped(event)) => {
+                    events.push(event);
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(events, [stopped]);
+        drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 3000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other way a store fails: while the recording goes on, at a
+    /// write. The Archive reports the recording unsealed from where its
+    /// seals end to what it had written, with the store as the reason,
+    /// and the recording leaves the active ones without a stop in the
+    /// catalog. So the next start settles it as recovered and seals what
+    /// its index vouches for, the write that passed (ADR-0132;
+    /// karyos#1391).
+    #[test]
+    fn sealing_that_stops_at_a_store_that_fails_while_it_records_is_sealed_by_the_next_start() {
+        use crate::integrity::sealer::{SealingStop, SealingStopped};
+
+        let dir = temp_dir("sealing-stopped-store-fails-recording");
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = Failing {
+            fail: Arc::clone(&fail),
+        };
+        let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let first = frames(10, 1);
+        // Per segment: nothing of it is durable, so nothing is sealed.
+        let recording = agent
+            .start(StartRecording {
+                source: Box::new(Released {
+                    position: 0,
+                    chunks: vec![first.clone(), frames(10, 2)].into(),
+                    released: Arc::clone(&released),
+                    read: 0,
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        // The first write is in its file; the second one fails.
+        let segment = dir.join(format!("{recording:016x}-{:016x}.seg", 0));
+        for _ in 0..5000 {
+            if std::fs::read(&segment).is_ok_and(|bytes| bytes.starts_with(&first)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(agent.sealing_stopped(), 0);
+        fail.store(true, Ordering::Release);
+        released.store(2, Ordering::Release);
+        for _ in 0..5000 {
+            if agent.sealing_stopped() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = SealingStopped::new(recording, 0, 960, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [stopped]);
+        drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 960);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start after a run whose store failed for `recording`, on a
+    /// store that works: the run left the recording no stop, so this
+    /// start settles it as recovered at `end` and seals it from its
+    /// start, of which nothing was sealed, in one closing seal; it lists
+    /// no recording unsealed past a loss.
+    fn the_next_start_seals_it_whole(dir: &Path, recording: u64, end: u64) {
+        use crate::integrity::SealKind;
+
+        let agent = ArchiveHandle::spawn(StdDisk, dir, sealing()).unwrap();
+        let sealed = agent.sealed_at_recovery();
+        assert_eq!(
+            (sealed.recordings, sealed.seals, sealed.bytes, sealed.unread),
+            (1, 1, end, 0)
+        );
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        agent.shutdown().unwrap();
+        let catalog = crate::catalog::Catalog::open(StdDisk, dir).unwrap().catalog;
+        let stops: Vec<(StopReason, u64)> = catalog
+            .recordings()
+            .iter()
+            .filter(|listed| listed.id == recording)
+            .filter_map(|listed| listed.stop)
+            .map(|stop| (stop.reason, stop.position))
+            .collect();
+        assert_eq!(stops, [(StopReason::Recovered, end)]);
+        drop(catalog);
+        let (records, inconsistency) =
+            crate::integrity::journal::read_records(&mut crate::disk::ReadOnly(StdDisk), dir)
+                .unwrap();
+        assert!(inconsistency.is_none(), "{inconsistency:?}");
+        let seals: Vec<(SealKind, u64, u64)> = records
+            .iter()
+            .filter(|record| {
+                record.subject == recording
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            })
+            .map(|record| (record.kind, record.start, record.end))
+            .collect();
+        assert_eq!(seals, [(SealKind::ClosedSegment, 0, end)]);
     }
 
     /// A recording whose store fails while it records leaves no stop in
@@ -7530,4 +7682,494 @@ fn a_clean_shutdown_signs_the_last_heads() {
         );
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The sealing of a recording that stops short of its end is reported
+/// (karyos#1380).
+mod sealing_stops {
+    use super::*;
+    use crate::disk::ReadOnly;
+    use crate::integrity::SealKind;
+    use crate::integrity::journal::read_records;
+    use crate::integrity::sealer::{SealingStop, SealingStopped};
+    use crate::recorder::OnLap;
+
+    /// What the recording loses.
+    const LOSS: (u64, u64) = (960, 1920);
+
+    /// Where it ends.
+    const END: u64 = 4800;
+
+    /// A source that gives 960 bytes of frames, waits for `gate`, reports
+    /// the next 960 bytes lost, and gives 2,880 bytes more.
+    struct Lossy {
+        position: u64,
+        step: u8,
+        gate: Arc<AtomicBool>,
+        drained: Arc<AtomicBool>,
+    }
+
+    impl FrameSource for Lossy {
+        fn position(&self) -> u64 {
+            self.position
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> Result<Frames, SourceError> {
+            match self.step {
+                0 | 2 | 3 | 4 => {
+                    let chunk = frames(10, self.step + 1);
+                    let position = self.position;
+                    out[..chunk.len()].copy_from_slice(&chunk);
+                    self.position += chunk.len() as u64;
+                    self.step += 1;
+                    Ok(Frames::Copied {
+                        position,
+                        len: chunk.len(),
+                        next: self.position,
+                    })
+                }
+                1 => {
+                    if !self.gate.load(Ordering::Acquire) {
+                        return Ok(Frames::Pending);
+                    }
+                    self.step = 2;
+                    Ok(Frames::Lost {
+                        from: self.position,
+                        to: self.position + (LOSS.1 - LOSS.0),
+                    })
+                }
+                _ => {
+                    self.drained.store(true, Ordering::Release);
+                    Ok(Frames::Pending)
+                }
+            }
+        }
+
+        fn consumed(&mut self, _position: u64) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn resume(&mut self, to: u64) -> Result<u64, SourceError> {
+            self.position = to;
+            Ok(to)
+        }
+    }
+
+    /// Waits until `met`, at most five seconds.
+    fn until(what: &str, mut met: impl FnMut() -> bool) {
+        for _ in 0..5000 {
+            if met() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{what}");
+    }
+
+    /// The segment seals of `id` in the journal of `dir`, read as a
+    /// verifier reads them, beside a running Archive too.
+    fn segment_seals(dir: &Path, id: u64) -> Vec<(SealKind, u64, u64)> {
+        read_records(&mut ReadOnly(StdDisk), dir)
+            .unwrap()
+            .0
+            .iter()
+            .filter(|record| {
+                record.subject == id
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            })
+            .map(|record| (record.kind, record.start, record.end))
+            .collect()
+    }
+
+    /// The first `SealingStopped` event, waiting for it.
+    fn stopped_event(agent: &ArchiveHandle) -> SealingStopped {
+        for _ in 0..5000 {
+            match agent.try_event() {
+                Some(Event::SealingStopped(stopped)) => return stopped,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        panic!("no event of a stopped sealing");
+    }
+
+    /// An async recording under `policy` that records [`LOSS`] beside a
+    /// required recording and an async one that lose nothing: the
+    /// Archive reports the lossy one alone, once, unsealed from
+    /// `sealed`, with the loss, by a count, an event and its list, and
+    /// every later start reports it from the directory.
+    fn a_recorded_loss_stops_the_sealing(name: &str, policy: SyncPolicy, sealed: u64) {
+        let dir = temp_dir(name);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
+        let lossy = agent
+            .start(StartRecording {
+                mode: Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+                policy,
+                source: Box::new(Lossy {
+                    position: 0,
+                    step: 0,
+                    gate: Arc::clone(&gate),
+                    drained: Arc::clone(&drained),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        let required_drained = Arc::new(AtomicBool::new(false));
+        let required = agent
+            .start(StartRecording {
+                stream_id: 11,
+                policy,
+                ..start(Chunks {
+                    chunks: vec![frames(10, 9), frames(10, 8)].into(),
+                    drained: Arc::clone(&required_drained),
+                    ..Chunks::default()
+                })
+            })
+            .unwrap();
+        let whole_drained = Arc::new(AtomicBool::new(false));
+        let whole = agent
+            .start(StartRecording {
+                stream_id: 12,
+                mode: Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+                policy,
+                ..start(Chunks {
+                    chunks: vec![frames(10, 7), frames(10, 6)].into(),
+                    drained: Arc::clone(&whole_drained),
+                    ..Chunks::default()
+                })
+            })
+            .unwrap();
+        wait(&required_drained);
+        wait(&whole_drained);
+        if sealed > 0 {
+            // What it wrote before the loss is durable, and sealed.
+            until("the bytes before the loss were not sealed", || {
+                segment_seals(&dir, lossy).last() == Some(&(SealKind::OpenSegment, 0, sealed))
+            });
+        }
+        assert_eq!(agent.sealing_stopped(), 0);
+        gate.store(true, Ordering::Release);
+        wait(&drained);
+        if sealed > 0 {
+            // The range due after the loss holds it: reported while the
+            // recording goes on, and once, though the range comes due
+            // again at every interval.
+            until("the stopped sealing was not counted", || {
+                agent.sealing_stopped() == 1
+            });
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            // Nothing of it is durable before its stop, so nothing was
+            // due: its closing seal is the one refused.
+            assert_eq!(agent.sealing_stopped(), 0);
+        }
+        let ended = agent.stop(lossy).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (END, true));
+        agent.stop(required).unwrap();
+        agent.stop(whole).unwrap();
+        until("the stopped sealing was not counted", || {
+            agent.sealing_stopped() == 1
+        });
+        let stops = agent.sealing_stops();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        let stopped = stops[0];
+        assert_eq!(
+            (stopped.recording, stopped.sealed, stopped.reason),
+            (
+                lossy,
+                sealed,
+                SealingStop::RecordedLoss {
+                    from: LOSS.0,
+                    to: LOSS.1
+                }
+            )
+        );
+        // The end of the range that was due: the stop for a closing
+        // seal, and at least the loss's end for one of the sealing duty.
+        if sealed == 0 {
+            assert_eq!(stopped.end, END);
+        } else {
+            assert!((LOSS.1..=END).contains(&stopped.end), "{stopped:?}");
+        }
+        assert_eq!(stopped_event(&agent), stopped);
+        assert_eq!(agent.sealing_stopped(), 1);
+        agent.shutdown().unwrap();
+        // The journal: the lossy recording's seals end where the report
+        // says, and the two others are sealed to their ends.
+        let before: Vec<(SealKind, u64, u64)> = if sealed > 0 {
+            vec![(SealKind::OpenSegment, 0, sealed)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(segment_seals(&dir, lossy), before);
+        for id in [required, whole] {
+            let seals = segment_seals(&dir, id);
+            assert_eq!(
+                seals.last().map(|seal| (seal.0, seal.2)),
+                Some((SealKind::ClosedSegment, 1920)),
+                "recording {id}: {seals:?}"
+            );
+        }
+        // Every later start reads the same from the directory.
+        let at_start = SealingStopped::new(
+            lossy,
+            sealed,
+            END,
+            SealingStop::RecordedLoss {
+                from: LOSS.0,
+                to: LOSS.1,
+            },
+        );
+        for _ in 0..2 {
+            let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+            assert_eq!(agent.sealing_stopped_at_start(), [at_start]);
+            // Nothing stopped while this one ran.
+            assert_eq!(agent.sealing_stopped(), 0);
+            assert!(agent.sealing_stops().is_empty());
+            assert!(agent.sealed_ranges_missing_at_start().is_empty());
+            agent.shutdown().unwrap();
+        }
+        assert_eq!(segment_seals(&dir, lossy), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Under `PerSegment` nothing of the recording is durable before the
+    /// loss, so no seal of it exists: its closing seal is refused, and it
+    /// is reported unsealed from its start.
+    #[test]
+    fn sealing_that_stops_at_a_recorded_loss_is_reported_from_the_recordings_start() {
+        a_recorded_loss_stops_the_sealing("sealing-stopped-per-segment", SyncPolicy::PerSegment, 0);
+    }
+
+    /// Under `Every` what it wrote before the loss is durable and sealed:
+    /// it is reported unsealed from that seal's end, while it records.
+    #[test]
+    fn sealing_that_stops_at_a_recorded_loss_is_reported_from_the_last_seal_before_it() {
+        a_recorded_loss_stops_the_sealing(
+            "sealing-stopped-every",
+            SyncPolicy::Every { interval_ns: 1 },
+            LOSS.0,
+        );
+    }
+
+    /// A source that gives one more chunk of 960 bytes each time
+    /// `allowed` grows.
+    struct Stepped {
+        position: u64,
+        given: u64,
+        allowed: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl FrameSource for Stepped {
+        fn position(&self) -> u64 {
+            self.position
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> Result<Frames, SourceError> {
+            if self.given >= self.allowed.load(Ordering::Acquire) {
+                return Ok(Frames::Pending);
+            }
+            self.given += 1;
+            let chunk = frames(10, u8::try_from(self.given).unwrap());
+            let position = self.position;
+            out[..chunk.len()].copy_from_slice(&chunk);
+            self.position += chunk.len() as u64;
+            Ok(Frames::Copied {
+                position,
+                len: chunk.len(),
+                next: self.position,
+            })
+        }
+
+        fn consumed(&mut self, _position: u64) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn resume(&mut self, to: u64) -> Result<u64, SourceError> {
+            self.position = to;
+            Ok(to)
+        }
+    }
+
+    /// A read of the range that is due fails once, for a reason that is
+    /// not a recorded loss, while the recording goes on (the second
+    /// review of karyos#1403, its third finding). It is reported, once,
+    /// as a read that failed and is tried again, not as a store that
+    /// could not be read; the next interval reads the range again and
+    /// seals it. The sealing went on, so a second failure, after that
+    /// seal, is reported anew: the first report does not hide it. The
+    /// recording ends sealed whole, and a later start lists nothing.
+    #[test]
+    fn a_read_that_fails_once_is_tried_again_and_a_later_failure_is_reported_anew() {
+        let dir = temp_dir("sealing-read-failed");
+        let disk = super::recovered::ReadsFail::default();
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let id = agent
+            .start(StartRecording {
+                policy: SyncPolicy::Every { interval_ns: 1 },
+                source: Box::new(Stepped {
+                    position: 0,
+                    given: 0,
+                    allowed: Arc::clone(&allowed),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        let sealed_to = |end: u64| segment_seals(&dir, id).last().map(|seal| seal.2) == Some(end);
+        until("the first chunk was not sealed", || sealed_to(960));
+        assert_eq!(agent.sealing_stopped(), 0);
+        for (round, end) in [(1_u64, 1920_u64), (2, 2880)] {
+            // The next read of the recording's data fails, once: that of
+            // the range the next chunk makes due.
+            disk.fail_next(1);
+            let _ = allowed.fetch_add(1, Ordering::AcqRel);
+            until("the read that failed was not reported", || {
+                agent.sealing_stopped() == round
+            });
+            let stopped = SealingStopped::new(id, end - 960, end, SealingStop::ReadFailed);
+            assert_eq!(agent.sealing_stops().last(), Some(&stopped), "{round}");
+            assert_eq!(stopped_event(&agent), stopped, "{round}");
+            assert_eq!(disk.left(), 0, "{round}");
+            // The next interval reads the range again, and seals it.
+            until("the range was not sealed by a later read", || {
+                sealed_to(end)
+            });
+            // Once: the reads that followed did not fail.
+            assert_eq!(agent.sealing_stopped(), round);
+        }
+        let ended = agent.stop(id).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (2880, false));
+        assert_eq!(agent.sealing_stopped(), 2);
+        agent.shutdown().unwrap();
+        // Sealed whole: its seals adjoin from its start to its stop.
+        let mut at = 0;
+        for (_, start, end) in segment_seals(&dir, id) {
+            assert_eq!(start, at);
+            at = end;
+        }
+        assert_eq!(at, 2880);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        assert_eq!(agent.sealed_at_recovery(), Default::default());
+        agent.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A read of the range that is due fails while the recording goes
+    /// on, and every read after it fails too, the one of its closing
+    /// seal included, so no seal is made in between (the second review
+    /// of karyos#1403, its fourth finding). The read that failed is
+    /// reported once, as tried again, however many intervals read it
+    /// again; the stop is then reported as well, as a store that could
+    /// not be read: the report of the read does not hide the end of the
+    /// recording's sealing. Its tail stays unsealed.
+    #[test]
+    fn a_read_that_fails_until_the_stop_is_reported_as_tried_again_and_then_as_unreadable() {
+        let dir = temp_dir("sealing-read-failed-to-the-stop");
+        let disk = super::recovered::ReadsFail::default();
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let id = agent
+            .start(StartRecording {
+                policy: SyncPolicy::Every { interval_ns: 1 },
+                source: Box::new(Stepped {
+                    position: 0,
+                    given: 0,
+                    allowed: Arc::clone(&allowed),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        until("the first chunk was not sealed", || {
+            segment_seals(&dir, id).last().map(|seal| seal.2) == Some(960)
+        });
+        // Every read of the recording's data fails from here on.
+        disk.fail_next(1 << 32);
+        let _ = allowed.fetch_add(1, Ordering::AcqRel);
+        until("the read that failed was not reported", || {
+            agent.sealing_stopped() == 1
+        });
+        let retried = SealingStopped::new(id, 960, 1920, SealingStop::ReadFailed);
+        assert_eq!(agent.sealing_stops(), [retried]);
+        assert_eq!(stopped_event(&agent), retried);
+        // Read again at every interval, and failing each time: once.
+        let left = disk.left();
+        until("the range was not read again", || disk.left() + 3 <= left);
+        assert_eq!(agent.sealing_stopped(), 1);
+        let ended = agent.stop(id).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (1920, false));
+        until("the stop for good was not reported", || {
+            agent.sealing_stopped() == 2
+        });
+        let unreadable = SealingStopped::new(id, 960, 1920, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [retried, unreadable]);
+        assert_eq!(stopped_event(&agent), unreadable);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(agent.sealing_stopped(), 2);
+        agent.shutdown().unwrap();
+        assert_eq!(segment_seals(&dir, id).last().map(|seal| seal.2), Some(960));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The controls: a required recording and an async one that loses
+    /// nothing report no stopped sealing, by no count, event or list,
+    /// while they record, at their stop, or at a later start.
+    #[test]
+    fn recordings_that_lose_nothing_report_no_stopped_sealing() {
+        let dir = temp_dir("sealing-stopped-controls");
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let mut ids = Vec::new();
+        for (stream_id, mode) in [
+            (11, Mode::Required),
+            (
+                12,
+                Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+            ),
+        ] {
+            let drained = Arc::new(AtomicBool::new(false));
+            let id = agent
+                .start(StartRecording {
+                    stream_id,
+                    mode,
+                    policy: SyncPolicy::Every { interval_ns: 1 },
+                    ..start(Chunks {
+                        chunks: vec![frames(10, 9), frames(10, 8)].into(),
+                        drained: Arc::clone(&drained),
+                        ..Chunks::default()
+                    })
+                })
+                .unwrap();
+            wait(&drained);
+            ids.push(id);
+        }
+        for &id in &ids {
+            until("the recording was not sealed", || {
+                segment_seals(&dir, id).last().map(|seal| seal.2) == Some(1920)
+            });
+            agent.stop(id).unwrap();
+        }
+        // A cycle after the stops, which is when one would be reported.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(agent.sealing_stopped(), 0);
+        assert!(agent.sealing_stops().is_empty());
+        while let Some(event) = agent.try_event() {
+            assert!(!matches!(event, Event::SealingStopped(_)), "{event:?}");
+        }
+        agent.shutdown().unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        agent.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
