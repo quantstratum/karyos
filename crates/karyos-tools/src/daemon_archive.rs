@@ -903,7 +903,7 @@ impl DaemonArchive {
             "archive recordings have sealed bytes their directory no longer holds: the \
              integrity journal seals these ranges, and the recordings' segment files are \
              gone or the recordings stop below them; the Archive started and records, \
-             `karyos-catalog verify` reports each range, and every start reports this"
+             `karyos-catalog verify` checks the directory, and every start reports this"
         );
     }
 

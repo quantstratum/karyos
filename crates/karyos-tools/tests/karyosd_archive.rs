@@ -1760,13 +1760,15 @@ fn karyosd_logs_the_sealed_ranges_its_archive_no_longer_holds() {
     }
 }
 
-/// The one start of this family that is refused, as it was before
-/// karyos#1376 and stated here by a run: a recording a crash left open
-/// whose floor record names a segment that is gone. The Archive's start
-/// recovers an open recording through its store, and the store refuses
-/// (`SegmentError::FloorMissing`): `karyosd` prints one line on standard
-/// error and exits with status 2, a startup error, at every start, and
-/// writes nothing about the recording. With the recording's floor record
+/// A start that is refused, as it was before karyos#1376 and stated here
+/// by a run: a recording a crash left open whose floor record names a
+/// segment that is gone. The Archive's start recovers an open recording
+/// through its store, and a store that refuses ends the start
+/// (`SegmentError::FloorMissing` here; a store that has lost one file of
+/// a segment's two refuses too, which the next test holds):
+/// `karyosd` prints one line on standard error and exits with status 2,
+/// a startup error, at every start, and writes nothing about the
+/// recording. With the recording's floor record
 /// removed by hand, which is not an operation of any tool, the next start
 /// finds no segment, stops the recording empty and reports everything it
 /// sealed as missing, as for any recording whose files are gone. The
@@ -1793,9 +1795,56 @@ fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
     let floor = archive.join(format!("{id:016x}.floor"));
     assert!(floor.exists());
 
+    does_not_start(
+        &dir,
+        &archive,
+        "karyosd: archive agent did not start: Catalog(Segment(FloorMissing { floor: 8192 }))",
+    );
+    assert!(floor.exists());
+
+    std::fs::remove_file(&floor).unwrap();
+    starts_and_logs_missing(
+        &dir,
+        &archive,
+        "listed=recording 1 [0, 16384) seal record 0",
+    );
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same refusal by another error of the store (karyos#1376): a
+/// recording a crash left open that has lost one file of a segment's two,
+/// here the index of its first segment. `karyosd` prints one line and
+/// exits with status 2 at every start. With the segment's other file
+/// removed by hand too, which gives up the bytes it held, the segment is
+/// gone whole: the next start recovers the recording, starts and reports
+/// the segment's ranges, at every start.
+#[test]
+fn karyosd_does_not_start_on_an_open_recording_with_one_file_of_a_segment_gone() {
+    let dir = dir("half-gone");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    let id = crashed_sealed(&archive);
+    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.idx", 0))).unwrap();
+    does_not_start(
+        &dir,
+        &archive,
+        "karyosd: archive agent did not start: \
+         Catalog(Segment(BadHeader { base: 0, problem: Incomplete }))",
+    );
+
+    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
+    starts_and_logs_missing(&dir, &archive, "listed=recording 1 [0, 8192) seal record 0");
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts `karyosd` twice on `archive`: each start exits with status 2,
+/// a startup error, having printed `line` and nothing else.
+fn does_not_start(dir: &Path, archive: &Path, line: &str) {
     for run in ["first", "second"] {
         let log_path = dir.with_extension(format!("{run}.log"));
-        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
         let start = Instant::now();
         let status = loop {
             if let Some(status) = daemon.0.try_wait().unwrap() {
@@ -1810,25 +1859,23 @@ fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
         };
         let logged = log(&log_path);
         assert_eq!(status.code(), Some(2), "{run}:\n{logged}");
-        assert_eq!(
-            logged.trim_end(),
-            "karyosd: archive agent did not start: \
-             Catalog(Segment(FloorMissing { floor: 8192 }))",
-            "{run}"
-        );
-        assert!(floor.exists(), "{run}");
+        assert_eq!(logged.trim_end(), line, "{run}");
         let _ = std::fs::remove_file(&log_path);
     }
+}
 
-    std::fs::remove_file(&floor).unwrap();
+/// Starts `karyosd` twice on `archive`: each start is ready, stops
+/// cleanly and writes one line for the missing sealed ranges, which
+/// holds `listed`.
+fn starts_and_logs_missing(dir: &Path, archive: &Path, listed: &str) {
     for run in ["third", "fourth"] {
         let log_path = dir.with_extension(format!("{run}.log"));
-        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
         until(&mut daemon, &log_path, "the start line", || {
             log(&log_path).contains("karyosd started")
         });
         assert_eq!(
-            probe(&dir),
+            probe(dir),
             ("ready".to_owned(), Some(0)),
             "{run}:\n{}",
             log(&log_path)
@@ -1840,15 +1887,9 @@ fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
             .filter(|line| line.contains(MISSING))
             .collect();
         assert_eq!(lines.len(), 1, "{run}:\n{logged}");
-        assert!(
-            lines[0].contains("listed=recording 1 [0, 16384) seal record 0"),
-            "{run}: {}",
-            lines[0]
-        );
+        assert!(lines[0].contains(listed), "{run}: {}", lines[0]);
         let _ = std::fs::remove_file(&log_path);
     }
-    let _ = std::fs::remove_dir_all(&archive);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A `karyosd` whose start is held open for as long as a test needs, with

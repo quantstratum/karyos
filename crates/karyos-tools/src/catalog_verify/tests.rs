@@ -467,6 +467,21 @@ fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
             assert_eq!(line.contains("shortened_index"), gone, "{name}: {line}");
             assert_eq!(line.contains("untrusted_evidence"), !gone, "{name}: {line}");
         }
+        // One file of a segment's two gone is another thing: the store
+        // cannot be opened, which is an error of the command, as before.
+        for extension in ["seg", "idx"] {
+            let path = dir.join(format!("{:016x}-{:016x}.{extension}", 1, 0));
+            if !path.exists() {
+                continue;
+            }
+            let kept = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let (status, out, err) = run(&[&dir], &[]);
+            assert_eq!(status, EXIT_ERROR, "{name} {extension}: {out}{err}");
+            assert!(out.is_empty(), "{name} {extension}: {out}");
+            assert!(err.contains("recording 1"), "{name} {extension}: {err}");
+            std::fs::write(&path, kept).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
