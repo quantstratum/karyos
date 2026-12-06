@@ -94,6 +94,7 @@ use openraft::{
 use openraft_rt::WatchReceiver;
 
 use crate::executor::{Executor, SimRuntime};
+use crate::process::{Cause, noted};
 use crate::variant::Variant;
 use openraft_rt::AsyncRuntime as _;
 
@@ -1120,6 +1121,11 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     /// `Leader` with the vote that deposes it on its way to the disk. A
     /// write queued then would be answered after the call, so it is
     /// refused before it is queued.
+    ///
+    /// Each refusal made here while the core reads as leading notes its
+    /// cause for a process run's diagnosis ([`noted::refusal`],
+    /// karyos#1383): the guard, OpenRaft's own refusal, or undecided. The
+    /// answer to the harness is the same `NotLeader` either way.
     fn propose_command(&mut self, mut command: Vec<u8>) -> Result<(), Refused> {
         let leader = self
             .metrics(|metrics| metrics.current_leader)
@@ -1139,6 +1145,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             )
         };
         if saving_vote {
+            noted::refusal(Cause::Guard);
             return Err(NotLeader { leader: None }.into());
         }
         if let Some(limits) = self.limits {
@@ -1169,7 +1176,10 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         });
         self.pump();
         match outcome.try_recv() {
-            Ok(Some(Err(refusal))) => return Err(refused_by(&refusal).into()),
+            Ok(Some(Err(refusal))) => {
+                noted::refusal(Cause::Core);
+                return Err(refused_by(&refusal).into());
+            }
             // Applied within the call.
             Ok(Some(Ok(_))) => return Ok(()),
             // Not answered yet: the log view says whether this write's
@@ -1179,6 +1189,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             // nothing is taken as appended.
             Err(_) => {
                 self.undecided = self.undecided.saturating_add(1);
+                noted::refusal(Cause::Undecided);
                 return Err(NotLeader { leader: None }.into());
             }
         }
@@ -1189,6 +1200,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
         };
         if !appended {
             self.undecided = self.undecided.saturating_add(1);
+            noted::refusal(Cause::Undecided);
             return Err(NotLeader { leader: None }.into());
         }
         Ok(())
@@ -1197,6 +1209,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
     fn pump(&mut self) {
         if self.executor.pump(self.budget).left > 0 {
             self.overruns = self.overruns.saturating_add(1);
+            noted::overrun();
         }
     }
 
