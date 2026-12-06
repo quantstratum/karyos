@@ -6041,8 +6041,10 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// A write longer than a range, which may be as long as a segment, is
 /// read once more, from its file and in pieces of bounded size, when the
 /// first range of it is read, and no range of it is sealed unless the
-/// whole write matches: the memory a start uses is one range, whatever
-/// the writes are.
+/// whole write matches. Each later range of it is sealed only when its
+/// bytes are those that read held: a read that differs is refused then,
+/// before its seal, not when the write ends. The memory a start uses is
+/// one range, whatever the writes are.
 ///
 /// # Errors
 ///

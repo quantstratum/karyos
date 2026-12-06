@@ -449,6 +449,195 @@ fn a_write_longer_than_a_range_is_sealed_whole_or_not_at_all() {
     }
 }
 
+/// The operating system's files, with one read that differs: a read of
+/// 4096 bytes at offset 4096 of a segment's data file comes back with a
+/// byte changed, every time, while every other read, the one of the
+/// whole write among them, gives what the file holds.
+#[derive(Debug, Clone, Default)]
+struct OneReadDiffers(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+#[derive(Debug)]
+struct MarkedFile {
+    file: std::fs::File,
+    data: bool,
+}
+
+impl OneReadDiffers {
+    fn file(file: std::fs::File, path: &Path) -> MarkedFile {
+        let data = path.extension().is_some_and(|extension| extension == "seg");
+        MarkedFile { file, data }
+    }
+
+    /// The reads that differed so far.
+    fn differed(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Disk for OneReadDiffers {
+    type File = MarkedFile;
+
+    fn modified(&mut self, path: &Path) -> std::io::Result<u64> {
+        StdDisk.modified(path)
+    }
+
+    fn create(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(Self::file(StdDisk.create(path)?, path))
+    }
+
+    fn create_new(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(Self::file(StdDisk.create_new(path)?, path))
+    }
+
+    fn open(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(Self::file(StdDisk.open(path)?, path))
+    }
+
+    fn open_read(&mut self, path: &Path) -> std::io::Result<MarkedFile> {
+        Ok(Self::file(StdDisk.open_read(path)?, path))
+    }
+
+    fn write_at(&mut self, file: &MarkedFile, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        StdDisk.write_at(&file.file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &MarkedFile, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        StdDisk.read_at(&file.file, offset, buf)?;
+        if file.data && offset == 4096 && buf.len() == 4096 {
+            buf[10] = !buf[10];
+            let _ = self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn len(&mut self, file: &MarkedFile) -> std::io::Result<u64> {
+        StdDisk.len(&file.file)
+    }
+
+    fn set_len(&mut self, file: &MarkedFile, len: u64) -> std::io::Result<()> {
+        StdDisk.set_len(&file.file, len)
+    }
+
+    fn sync(&mut self, file: &MarkedFile) -> std::io::Result<()> {
+        StdDisk.sync(&file.file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        StdDisk.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> std::io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> std::io::Result<()> {
+        StdDisk.remove(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &MarkedFile) -> std::io::Result<()> {
+        StdDisk.lock(&file.file)
+    }
+}
+
+/// A range of a long write is sealed only when its bytes are those the
+/// check of the whole write read (the second review of karyos#1403, its
+/// second finding). One write fills a segment of four ranges; the check
+/// of the whole write, made when its first range is read, passes; the
+/// read of its second range then comes back different. That range is
+/// refused before its seal, not when the write ends: the first range is
+/// sealed, and neither the second nor any after it, the two whose bytes
+/// read as written among them. The next start, with the same read, meets
+/// the write at that range and seals nothing more. A start whose reads
+/// all give what the file holds seals the rest.
+#[test]
+fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
+    let dir = temp_dir("recovered-read-differs");
+    let geometry = Geometry::new(4096, 16384).unwrap();
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 10,
+            session_id: 3,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: format(),
+            required: false,
+        })
+        .unwrap();
+    drop(catalog);
+    let mut store =
+        SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let long: Vec<u8> = (0..16384u32).map(|index| index.to_le_bytes()[0]).collect();
+    store.append(0, &long).unwrap();
+    store.sync().unwrap();
+    drop(store);
+    // Stopped as recovered by an Archive that does not seal.
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+    agent.shutdown().unwrap();
+    assert_eq!(seals(&dir, id), Vec::new());
+
+    let disk = OneReadDiffers::default();
+    let first = vec![(SealKind::OpenSegment, 0, 4096)];
+    for pass in 0..2 {
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let found = agent.sealed_at_recovery();
+        agent.shutdown().unwrap();
+        let expected = SealedAtRecovery {
+            recordings: 1 - pass,
+            seals: 1 - pass,
+            bytes: 4096 * (1 - pass),
+            unread: 1,
+        };
+        assert_eq!(found, expected, "{pass}");
+        assert_eq!(seals(&dir, id), first, "{pass}");
+        // One read differed in each start: that of the second range.
+        assert_eq!(disk.differed(), pass + 1, "{pass}");
+    }
+    let sealed_first = records(&dir)
+        .into_iter()
+        .find(|record| record.subject == id && record.kind == SealKind::OpenSegment)
+        .unwrap();
+    assert_eq!(sealed_first.content, digest(&long[..4096]));
+
+    assert_eq!(
+        start(&dir),
+        (
+            SealedAtRecovery {
+                recordings: 1,
+                seals: 3,
+                bytes: 3 * 4096,
+                unread: 0,
+            },
+            Vec::new()
+        )
+    );
+    let rest: Vec<_> = records(&dir)
+        .into_iter()
+        .filter(|record| {
+            record.subject == id
+                && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+        })
+        .map(|record| (record.kind, record.start, record.content))
+        .collect();
+    assert_eq!(
+        rest,
+        vec![
+            (SealKind::OpenSegment, 0, digest(&long[..4096])),
+            (SealKind::OpenSegment, 4096, digest(&long[4096..8192])),
+            (SealKind::OpenSegment, 8192, digest(&long[8192..12288])),
+            (SealKind::ClosedSegment, 12288, digest(&long[12288..])),
+        ]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A recording sealed at recovery replicates like any other stopped
 /// recording: its bytes in order, each range's seal after its bytes, the
 /// run's and those made at recovery alike, to its end. A replica that

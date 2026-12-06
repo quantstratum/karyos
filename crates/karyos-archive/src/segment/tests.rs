@@ -1971,8 +1971,9 @@ impl<D: Disk> Disk for CountingReads<D> {
 /// range; a walk that starts inside it, as a start resumed after a cut
 /// does, costs the same. A byte of it changed in its file refuses the
 /// first range that meets it, wherever the byte is; a byte changed only
-/// in what a range holds refuses that range when it is the first to meet
-/// the write, and the range that holds the write's end otherwise.
+/// in what a range holds, as a later read that differs from the one that
+/// checked the write gives, refuses that range itself, first of the
+/// write or not, and never a later one in its place.
 #[test]
 fn a_write_longer_than_the_ranges_is_checked_once_in_bounded_pieces() {
     use std::sync::Arc;
@@ -2057,17 +2058,22 @@ fn a_write_longer_than_the_ranges_is_checked_once_in_bounded_pieces() {
         assert!(cost < walked + long + 20_000, "{from}: {cost}");
         assert!(longest.load(Ordering::Acquire) <= 64 << 10, "{from}");
     }
-    // A byte changed in a range's bytes only: the first range, which
-    // meets the write, is refused at once; a later one is found by the
-    // range that holds the write's end.
-    let (mut store, ..) = open();
-    let mut expected = vec![true; ranges];
-    expected[0] = false;
-    assert_eq!(walk(&mut store, 0, Some(20_000)), expected);
-    let (mut store, ..) = open();
-    let mut expected = vec![true; ranges];
-    expected[ranges - 1] = false;
-    assert_eq!(walk(&mut store, 0, Some(130_000)), expected);
+    // A byte changed in a range's bytes only, which is what a later
+    // read that differs from the checked one gives: that range is
+    // refused, whether it is the first of the write, one in its middle
+    // or its last, and the others match.
+    for (position, refused) in [(20_000, 0), (130_000, 3), (300_500, ranges - 1)] {
+        let (mut store, read, _) = open();
+        let mut expected = vec![true; ranges];
+        expected[refused] = false;
+        assert_eq!(walk(&mut store, 0, Some(position)), expected, "{position}");
+        // The range after a refused one meets the write anew: the write
+        // is read once more for it, and not once a range.
+        let cost = read.load(Ordering::Acquire);
+        let long = u64::try_from(WRITE).unwrap();
+        let again = if refused + 1 < ranges { 2 } else { 1 };
+        assert!(cost < total + again * long + 20_000, "{position}: {cost}");
+    }
     // A byte changed in the file, near the write's end: no range of the
     // write matches, from the first that meets it.
     let name = data_name(RECORDING, 0);

@@ -103,6 +103,7 @@ mod tests;
 
 pub mod replay;
 
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -275,17 +276,26 @@ const FILL_RECORD_LEN: u32 = 32;
 /// checks from its file: a write may be as long as its segment.
 const CHECK_PIECE: usize = 64 << 10;
 
+/// The ranges of one write whose checksums [`SegmentStore::matches_index`]
+/// keeps from the read that checked the write: past them the write is
+/// checked from its file again. 16 KiB of checksums at most.
+const CHECK_RANGES: usize = 4096;
+
 /// A write longer than the range [`SegmentStore::matches_index`] met it
-/// in: checked whole from its file then, and the checksum, so far, of
-/// its bytes as the ranges hold them, which the range that holds its end
-/// completes.
-#[derive(Debug, Clone, Copy)]
+/// in: checked whole from its file then, in one read of it that also
+/// took the checksum of each range that follows, so a later range is
+/// matched against the bytes that read held and against nothing weaker.
+#[derive(Debug)]
 struct Spanning {
     /// Where the write starts.
     start: u64,
-    /// Up to where its bytes are in `crc`.
-    fed: u64,
-    crc: Crc32c,
+    /// Where its next range starts.
+    next: u64,
+    /// The length of a range: of each but the write's last, which is
+    /// what is left.
+    length: usize,
+    /// The checksums of the ranges from `next` on, in order.
+    ranges: VecDeque<u32>,
 }
 
 /// The lost ranges a store records at most; a gap past them is refused
@@ -2315,14 +2325,18 @@ impl<D: Disk> SegmentStore<D> {
     /// A write the range holds only a part of, which may be as long as a
     /// segment, is checked whole from its file, read in pieces of at most
     /// 64 KiB, and `bytes` must agree with the file where they hold it.
-    /// That is done once for a write when the ranges are given in order,
-    /// each starting where the one before ended: the later ranges of the
-    /// write are not read again, their bytes are added to a checksum of
-    /// the write as the ranges hold it, and the range that holds the
-    /// write's end is refused when that checksum is not the entry's. So
-    /// each byte is read once for the check beside the caller's own read,
-    /// whatever the length of a write, and the memory used does not grow
-    /// with it.
+    /// That read also takes the checksum of each range of the write that
+    /// follows, of the length of `bytes`. So when the ranges are given in
+    /// order, each of that length and starting where the one before
+    /// ended, the write is read once for the check: a later range of it
+    /// is matched against the checksum that read took of its bytes, and
+    /// is refused when what it holds differs from what that read held.
+    /// No range matches on the strength of a check still to come. Each
+    /// byte is read once for the check beside the caller's own read,
+    /// whatever the length of a write, and the memory used is 4 bytes a
+    /// range of the write, for at most 4096 ranges: past them, or for a
+    /// range of another length or out of order, the write is checked
+    /// from its file again.
     ///
     /// # Errors
     ///
@@ -2457,64 +2471,90 @@ impl<D: Disk> SegmentStore<D> {
             .zip(usize::try_from(to.saturating_sub(position)).ok())
             .and_then(|(from, to)| bytes.get(from..to))
             .ok_or(SegmentError::PositionOverflow)?;
-        let continued = self
-            .spanning
-            .take()
-            .filter(|spanning| spanning.start == entry.start && spanning.fed == from);
-        let mut spanning = match continued {
-            Some(spanning) => spanning,
-            None => match self.spanning_checked(entry, stored_end, from, part)? {
-                Some(spanning) => spanning,
-                None => return Ok(false),
-            },
-        };
-        spanning.crc.update(part);
-        spanning.fed = to;
-        if to < stored_end {
-            self.spanning = Some(spanning);
+        // A later range of a write already checked whole: the range the
+        // check expected next, matched against the checksum that read
+        // took of it. What it holds is what was checked, or it is refused.
+        if let Some(mut spanning) = self.spanning.take()
+            && spanning.start == entry.start
+            && spanning.next == from
+            && (part.len() == spanning.length || (to == stored_end && part.len() < spanning.length))
+            && let Some(expected) = spanning.ranges.pop_front()
+        {
+            if crc32c(part) != expected {
+                return Ok(false);
+            }
+            if to < stored_end {
+                spanning.next = to;
+                self.spanning = Some(spanning);
+            }
             return Ok(true);
         }
-        Ok(spanning.crc.finish() == entry.data_crc)
+        let checked = self.spanning_checked(entry, stored_end, from, part, bytes.len())?;
+        let matched = checked.is_some();
+        self.spanning = checked.filter(|_| to < stored_end);
+        Ok(matched)
     }
 
     /// Checks from its file the write of `entry`, which ends at
     /// `stored_end`, in pieces of at most [`CHECK_PIECE`]: its checksum
     /// is the entry's, and where it holds `part`, read at `from`, the two
-    /// agree. Returns the checksum of the write up to `from`, for the
-    /// ranges to go on from; `None` when the write does not match.
+    /// agree. The same read takes the checksum of each range of `length`
+    /// bytes of the write after `part`, the last one shorter, which is
+    /// what is returned for the ranges that follow; `None` when the write
+    /// does not match.
     fn spanning_checked(
         &mut self,
         entry: Entry,
         stored_end: u64,
         from: u64,
         part: &[u8],
+        length: usize,
     ) -> Result<Option<Spanning>, SegmentError> {
+        let length = length.max(1);
+        let to = from.saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
         let mut whole = Crc32c::new();
-        let mut before = Crc32c::new();
         let mut agree = true;
+        let mut ranges = VecDeque::new();
+        let (mut range, mut left) = (Crc32c::new(), length);
         let mut piece = vec![0u8; CHECK_PIECE];
         let mut at = entry.start;
         while at < stored_end {
             let take = usize::try_from(stored_end.saturating_sub(at))
-                .map_or(CHECK_PIECE, |left| left.min(CHECK_PIECE));
+                .map_or(CHECK_PIECE, |rest| rest.min(CHECK_PIECE));
             let read = piece.get_mut(..take).unwrap_or_default();
             self.read(at, read)?;
             whole.update(read);
-            // What of this piece is before `from`, and what is in `part`.
+            // What of this piece is before `from`, what is in `part`, and
+            // what is after it, in the ranges that follow.
             let head = usize::try_from(from.saturating_sub(at)).map_or(take, |head| head.min(take));
-            before.update(read.get(..head).unwrap_or_default());
             let skipped = usize::try_from(at.saturating_sub(from)).unwrap_or(usize::MAX);
             let shared = part.get(skipped..).unwrap_or_default();
             let ours = read.get(head..).unwrap_or_default();
             let both = shared.len().min(ours.len());
             agree &= shared.get(..both) == ours.get(..both);
+            let tail = usize::try_from(to.saturating_sub(at)).map_or(take, |skip| skip.min(take));
+            let mut after = read.get(tail..).unwrap_or_default();
+            while !after.is_empty() && ranges.len() < CHECK_RANGES {
+                let (now, later) = after.split_at(left.min(after.len()));
+                range.update(now);
+                left = left.saturating_sub(now.len());
+                after = later;
+                if left == 0 {
+                    ranges.push_back(range.finish());
+                    (range, left) = (Crc32c::new(), length);
+                }
+            }
             at = at.saturating_add(u64::try_from(take).unwrap_or(u64::MAX));
+        }
+        if left < length && ranges.len() < CHECK_RANGES {
+            ranges.push_back(range.finish());
         }
         Ok(
             (agree && whole.finish() == entry.data_crc).then_some(Spanning {
                 start: entry.start,
-                fed: from,
-                crc: before,
+                next: to,
+                length,
+                ranges,
             }),
         )
     }
