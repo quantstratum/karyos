@@ -616,7 +616,7 @@ pub enum Event {
     /// past its last seal is sealed (karyos#1380). A loss the recording
     /// recorded and a failed store stop it for good; a read that failed
     /// while the recording goes on
-    /// ([`SealingStop::ReadFailed`](crate::integrity::sealer::SealingStop::ReadFailed))
+    /// ([`SealingStop::ReadFailed`])
     /// is tried again at every seal interval, and the range is sealed if
     /// a later read succeeds. The recording goes on; the verifier reports
     /// its tail `unsealed` until a seal covers it. Sent once for a
