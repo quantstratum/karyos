@@ -1882,10 +1882,17 @@ impl ArchiveHandle {
     /// so a range is listed at every start for as long as it is missing,
     /// not only at the one that settles its recording. The check opens no
     /// segment: what the listed files contain is the verifier's to check
-    /// (`karyos-catalog verify`), which reports these ranges
-    /// `inconsistent` with `shortened_index`. Only segment seals count,
-    /// never those of a Cluster log. Always empty without a
+    /// (`karyos-catalog verify`). The verifier reports the ranges of a
+    /// segment that is gone whole `inconsistent` with `shortened_index`;
+    /// on a segment that has lost one file of its two it cannot open the
+    /// recording's store and fails, naming the segment. Only segment
+    /// seals count, never those of a Cluster log. Always empty without a
     /// `seal_interval` (karyos#1376).
+    ///
+    /// What the start does not survive is not here: a recording a crash
+    /// left open is recovered by its store before this check runs, and a
+    /// store that refuses (a floor record whose segment is gone, one file
+    /// of a segment's two gone) ends the start with its error, as before.
     #[must_use]
     pub fn sealed_ranges_missing_at_start(&self) -> Vec<MissingSealed> {
         self.counts

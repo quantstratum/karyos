@@ -119,9 +119,10 @@ impl Held {
 /// files contain is the verifier's to check, not this function's. A range
 /// a later purge record covers, or one an offload record holds remotely,
 /// is not expected in the directory: the rule is the verifier's
-/// ([`super::verify::verify`]), so what is reported here is what the
-/// verifier reports `inconsistent` with `shortened_index`, read from the
-/// directory's listing alone. Only segment seals count
+/// ([`super::verify::verify`]), so a range reported here is one the
+/// verifier would read from the directory, and reports `inconsistent`
+/// with `shortened_index` when it finds no bytes for it. This function
+/// decides from the directory's listing alone. Only segment seals count
 /// ([`SealKind::OpenSegment`], [`SealKind::ClosedSegment`]): the subject
 /// of a [`SealKind::ClusterLog`] seal may be a seal epoch, not a
 /// recording.

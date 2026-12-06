@@ -4933,13 +4933,15 @@ fn a_purge_still_to_reconcile_is_not_reported_as_missing() {
 }
 
 /// The limit of "the start is never refused" (karyos#1376): a recording
-/// a crash left open is recovered by its store, and a store whose floor
-/// record names a segment that is gone refuses to open. That start still
-/// fails, as before, with the store's own error; it is the settle's, not
-/// the report's. The agent's purge never gives an open recording a floor
-/// (it asks for a stop with a close time), so the state is made by hand.
+/// a crash left open is recovered by its store, and a store that refuses
+/// to recover still ends the start, as before, with the store's own
+/// error; it is the settle's, not the report's. Two such stores: one
+/// whose floor record names a segment that is gone (the agent's purge
+/// never gives an open recording a floor, since it asks for a stop with
+/// a close time, so the state is made by hand), and one that has lost
+/// one file of a segment's two, whichever segment and whichever file.
 #[test]
-fn an_open_recording_whose_floor_segment_is_gone_still_ends_the_start() {
+fn an_open_recording_whose_store_refuses_recovery_still_ends_the_start() {
     let (dir, id) = crashed_sealed("missing-floor-open", 4, false);
     let geometry = Geometry::new(4096, 8192).unwrap();
     let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
@@ -4948,16 +4950,78 @@ fn an_open_recording_whose_floor_segment_is_gone_still_ends_the_start() {
     assert_eq!(store.purge_before(8192).unwrap(), 8192);
     drop(store);
     remove_segment(&dir, id, 8192);
-    let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
-    assert!(
-        matches!(
-            error,
-            AgentError::Catalog(CatalogError::Segment(SegmentError::FloorMissing {
-                floor: 8192
-            }))
-        ),
-        "{error:?}"
+    for run in 0..2 {
+        let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                AgentError::Catalog(CatalogError::Segment(SegmentError::FloorMissing {
+                    floor: 8192
+                }))
+            ),
+            "{run}: {error:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    for base in [0, 8192, 16384] {
+        for extension in ["seg", "idx"] {
+            let (dir, id) =
+                crashed_sealed(&format!("missing-half-open-{base}-{extension}"), 6, false);
+            std::fs::remove_file(dir.join(format!("{id:016x}-{base:016x}.{extension}"))).unwrap();
+            for run in 0..2 {
+                let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        AgentError::Catalog(CatalogError::Segment(SegmentError::BadHeader {
+                            base: at,
+                            ..
+                        })) if at == base
+                    ),
+                    "{base} {extension} {run}: {error:?}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// karyos#1376: a stopped recording is not recovered at a start, so one
+/// that has lost one file of a segment's two is reported and the start
+/// goes on: a segment is held when both its files are listed.
+#[test]
+fn a_stopped_recording_with_one_file_of_a_segment_gone_is_reported() {
+    use crate::catalog::Catalog;
+    use crate::integrity::damage::MissingSealed;
+
+    let (dir, id) = crashed_sealed("missing-half-stopped", 6, false);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    let missing = |start, end, counter| MissingSealed {
+        recording: id,
+        start,
+        end,
+        counter,
+    };
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(
+        agent.sealed_ranges_missing_at_start(),
+        [missing(0, 8192, 0)]
     );
+    agent.shutdown().unwrap();
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.idx", 16384))).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(
+        agent.sealed_ranges_missing_at_start(),
+        [missing(0, 8192, 0), missing(16384, 24576, 4)]
+    );
+    assert_eq!(agent.start(start(Chunks::default())).unwrap(), id + 1);
+    agent.shutdown().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
