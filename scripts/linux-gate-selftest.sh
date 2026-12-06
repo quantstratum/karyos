@@ -35,7 +35,8 @@
 # written whole passes; a tree with changed or untracked files, with no
 # head or with a state git cannot read, is refused at the start, and with --allow-dirty, or where the tree
 # changed during the run, the last line says DIRTY TREE: not a gate
-# result, with status 3 without the flag; a gate stopped
+# result, with status 3 without the flag; on a tree of a real git whose
+# checkout hides untracked files, an untracked file is still counted; a gate stopped
 # while a step runs stops that step's container, starts no further step
 # and ends with status 143 and no verdict; and a gate stopped before its
 # first step, where no wait is there to be interrupted, starts none.
@@ -334,7 +335,7 @@ case "$*" in
         fi
         echo 0123456789abcdef0123456789abcdef01234567
         ;;
-    *"status --porcelain")
+    *"status --porcelain"*)
         if [ -n "${STUB_NO_STATUS:-}" ]; then
             exit 128
         fi
@@ -379,21 +380,23 @@ exec "$STUB/bin/git" "$@"
 EOF
 chmod +x "$stub/tree/scripts/linux-test.sh" "$stub/bin/docker" "$stub/bin/tee" "$stub/bin/git" "$stub/git/git"
 
-# stub_gate PATH-PREFIX [NAME=VALUE]...: the copy's run of two steps, with
-# the options of $stub_options before them, its output in $work/out and
-# its status in $status. The gate's pid is written before the gate starts.
+# stub_gate PATH-PREFIX [NAME=VALUE]...: the run of two steps of the copy
+# in $stub_tree, with the options of $stub_options before them, its output
+# in $work/out and its status in $status. The gate's pid is written before
+# the gate starts.
 stub_options=""
+stub_tree="$stub/tree"
 stub_gate() {
     local path="$1"
     shift
     rm -f "$stub/started" "$stub/stopped" "$stub/ended" "$stub/gate.pid" "$stub/porcelain"
     status=0
     (
-        unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM
+        unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
         # shellcheck disable=SC2016 # expanded by the shell it starts
         # shellcheck disable=SC2086 # one option, or none
         env STUB="$stub" PATH="$path:$PATH" "$@" sh -c 'echo $$ > "$STUB/gate.pid"; exec "$0" "$@"' \
-            "$stub/tree/scripts/linux-gate.sh" $stub_options --only uring-denied --only xdp-denied
+            "$stub_tree/scripts/linux-gate.sh" $stub_options --only uring-denied --only xdp-denied
     ) > "$work/out" 2>&1 || status=$?
 }
 
@@ -457,6 +460,42 @@ if [ "$status" != 1 ]; then
     fail "a failed step on a tree that changed during the run: status $status"
 fi
 says "a failed step on a tree that changed during the run" "linux-gate: FAILED, DIRTY TREE: not a gate result: uring-denied xdp-denied"
+
+# The same on a tree of a real git, whose checkout hides untracked files
+# from a plain status (status.showUntrackedFiles=no): the gate asks for
+# them by name, so the clean tree passes and one untracked file is
+# counted and refused.
+repo="$stub/repo"
+mkdir -p "$repo/scripts" "$stub/nogit"
+cp "$stub/tree/scripts/linux-gate.sh" "$stub/tree/scripts/linux-test.sh" "$stub/tree/scripts/linux-target-volume.sh" "$repo/scripts/"
+cp "$stub/bin/docker" "$stub/bin/tee" "$stub/nogit/"
+if ! (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+    cd "$repo"
+    git init -q .
+    git add scripts
+    git -c user.name=selftest -c user.email=selftest@example.invalid -c commit.gpgsign=false commit -q -m tree
+    git config status.showUntrackedFiles no
+) > "$work/out" 2>&1; then
+    fail "the tree of a real git could not be made"
+fi
+stub_tree="$repo"
+controls=$((controls + 1))
+stub_gate "$stub/nogit" STUB_STEP_ENDS=1
+if [ "$status" != 0 ]; then
+    fail "a clean tree of a real git: status $status"
+fi
+says "a clean tree of a real git" ", 0 changed, 0 untracked; steps: uring-denied xdp-denied"
+says "a clean tree of a real git" "linux-gate: PASSED: uring-denied xdp-denied"
+controls=$((controls + 1))
+: > "$repo/notes.txt"
+stub_gate "$stub/nogit" STUB_STEP_ENDS=1
+if [ "$status" != 2 ]; then
+    fail "an untracked file in a checkout that hides untracked files: status $status"
+fi
+says "an untracked file in a checkout that hides untracked files" ", 0 changed, 1 untracked"
+says "an untracked file in a checkout that hides untracked files" "linux-gate: REFUSED, DIRTY TREE: not a gate result"
+stub_tree="$stub/tree"
 
 controls=$((controls + 1))
 stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_TEE_FAILS=1

@@ -338,7 +338,9 @@ tree_state() {
         echo "head unknown (not a git tree)"
         return 0
     fi
-    if ! status="$(git -C "$root" status --porcelain 2> /dev/null)"; then
+    # Untracked files are asked for by name: a checkout may hide them from
+    # a plain status (status.showUntrackedFiles=no).
+    if ! status="$(git -C "$root" status --porcelain --untracked-files=normal 2> /dev/null)"; then
         echo "head $head, tree unknown (git status failed)"
         return 0
     fi
