@@ -299,6 +299,25 @@ kernel that parks sends. `io_uring` itself works on such a host. The fix,
 a probe that sets its own send buffer, is karyos#1393 and is not in this
 release.
 
+**An Archive with an offloaded recording cannot start where its segment
+files are immutable (karyos#1407).** On Linux, an Archive with a copy
+location (`--archive-copy-location`) marks the segment files of every
+recording that closes sealed as immutable, where its process holds
+`CAP_LINUX_IMMUTABLE` and the file system has the immutable flag (ext4,
+xfs, btrfs). Once such a recording has an offload record, of an offload
+that finished or of one that was cut short, the Archive cannot start
+again: at a start the reconcile of offloads opens the recording's segments
+from the offload floor up for writing, which an immutable file refuses,
+and the start fails with `Operation not permitted (os error 1)`, at every
+start. This was reproduced at main `b23f4269` through
+`ArchiveHandle::spawn` in the test container, with the capability granted.
+By reading the code, not by a run of the binary, `karyosd` then exits with
+status 2. Not affected: a process without the capability, which a default
+container drops, where no segment is marked; macOS; and an Archive with no
+offloaded recording. No release gate runs with that capability, which is
+why none saw it, and no documented deployment grants it. It is not fixed
+in this release.
+
 **Accepted residual: authenticated multicast (owner decision D65).**
 Unchanged from 0.1.0-alpha.5: on an authenticated multicast channel an
 image's sender is the `publisher_id` its `group` key names, and before
@@ -323,15 +342,16 @@ head of karyos#1400 before the commit that adds this section): main
 records of this release and the signing subkey cases of the signing
 selftest. The release head differs from that tree only in documentation,
 in two files: this file (the paragraph on `LC_ALL=C` in "libkaryos and
-karyosd", the limit of karyos#1395 in "Known limits", and this section)
+karyosd", the limits of karyos#1395 and karyos#1407 in "Known limits",
+and this section)
 and `RELEASING.md` (the result of `cargo deny check` in the 2026-12-06
 row of the admission review, and in its part on 0.1.0-alpha.6 the record
 of the earlier gated tree and of the additional rows, and the paragraph on
 `LC_ALL=C` for the Linux artifacts). No crate compiles or packages either,
 and no gate reads them: `make fmt-check`, `make lint-sync`,
 `make deps-check` and `CHANGELOG_RELEASE=1 make changelog-check` pass on
-the release head. Every row of the table is for that tree; none is
-historical. Each job ran under its host's gate lock with its timeout
+the release head, `make lint-sync` with ShellCheck 0.11.0. Every row of
+the table is for that tree; none is historical. Each job ran under its host's gate lock with its timeout
 inside the lock, at the pinned toolchain: Rust 1.99.0 on the hosts, with
 `RUSTUP_AUTO_INSTALL=0`, and in the `rust:1.99` image, which installs
 1.99.0 from `rust-toolchain.toml`. The jobs of a host ran one after
