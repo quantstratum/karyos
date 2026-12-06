@@ -572,12 +572,93 @@ mod tests {
         path
     }
 
+    /// The helpers a test starts, by the files they write their pids to:
+    /// each one still running when the guard drops, a panic's unwind
+    /// included, is killed with the process group it leads (karyos#1406).
+    /// A helper the test ended itself, or whose pid file is not written
+    /// yet, is left alone. A test binary that is killed runs no drop: the
+    /// helpers' own bounds cover that case ([`HELPER_ROUNDS`]).
+    struct Helpers(Vec<PathBuf>);
+
+    impl Helpers {
+        fn new(pid_files: &[&std::path::Path]) -> Self {
+            Self(pid_files.iter().map(|path| path.to_path_buf()).collect())
+        }
+    }
+
+    impl Drop for Helpers {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let Ok(pid) = std::fs::read_to_string(path) else {
+                    continue;
+                };
+                let pid = pid.trim();
+                if !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) && !ended(pid) {
+                    end(pid);
+                }
+            }
+        }
+    }
+
+    /// Kills process `pid` and the process group it leads, if it leads
+    /// one. The shell's own `kill` takes a negative pid for the group on
+    /// every host.
+    fn end(pid: &str) {
+        let _ = Command::new("sh")
+            .args(["-c", "kill -s KILL -- \"-$0\"; kill -s KILL \"$0\"", pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    /// The rounds of 0.05 s a helper waits for its `go` file before it
+    /// gives up: about two minutes, far above the ten-second waits of the
+    /// test that writes the file (karyos#1406). A helper whose test binary
+    /// is killed, so no guard ends it, still ends by this bound. A check of
+    /// its parent would not do: the helper is there to outlive its parent
+    /// ([`a_program_left_by_an_exit_is_not_ended_by_it`]).
+    const HELPER_ROUNDS: u32 = 2400;
+
+    /// karyos#1406: a helper registered with [`Helpers`] is gone once a
+    /// test body that panics has unwound.
+    #[test]
+    fn a_helper_is_ended_when_its_test_panics() {
+        let dir = dir("guarded");
+        let pid = dir.join("pid");
+        let program = script(
+            &dir,
+            "helper",
+            &format!("echo $$ > {}\nexec sleep 60", pid.display()),
+        );
+        let mut child = Command::new(&program)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            let _helpers = Helpers::new(&[&pid]);
+            let _ = wait_for(&pid);
+            panic!("the test body fails");
+        });
+        assert!(unwound.is_err());
+        let helper = std::fs::read_to_string(&pid).unwrap().trim().to_owned();
+        let start = Instant::now();
+        while !ended(&helper) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ended(&helper), "the helper outlived its test");
+        let _ = child.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// karyos#966 review P2: a request for another head ends the program
     /// still running for the first, killed and reaped, before the next.
     #[test]
     fn a_request_for_another_head_ends_the_running_program() {
         let dir = dir("replaced");
         let pid = dir.join("pid");
+        let _helpers = Helpers::new(&[&pid]);
         let program = script(
             &dir,
             "slow",
@@ -674,11 +755,12 @@ mod tests {
     fn a_program_left_by_an_exit_is_not_ended_by_it() {
         let dir = dir("left");
         let go = dir.join("go");
+        let _helpers = Helpers::new(&[&dir.join("answering.pid"), &dir.join("silent.pid")]);
         script(
             &dir,
             "answering",
             &format!(
-                "read input\necho $$ > {}\nwhile [ ! -e {} ]; do sleep 0.05; done\necho {}",
+                "read input\necho $$ > {}\nrounds=0\nwhile [ ! -e {} ]; do\n[ $rounds -lt {HELPER_ROUNDS} ] || exit 1\nrounds=$((rounds + 1))\nsleep 0.05\ndone\necho {}",
                 dir.join("answering.pid").display(),
                 go.display(),
                 "ab".repeat(SIGNATURE_LENGTH)
@@ -823,6 +905,7 @@ mod tests {
     fn a_wrapper_whose_child_holds_the_output_is_ended_with_its_group() {
         let dir = dir("group");
         let pid = dir.join("pid");
+        let _helpers = Helpers::new(&[&pid]);
         let other = ChainHead {
             counter: 4,
             ..head()
@@ -867,6 +950,7 @@ mod tests {
         let dir = dir("escaped");
         let pid = dir.join("pid");
         let escaped = dir.join("escaped");
+        let _helpers = Helpers::new(&[&pid, &escaped]);
         let other = ChainHead {
             counter: 4,
             ..head()
