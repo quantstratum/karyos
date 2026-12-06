@@ -1071,4 +1071,21 @@ fn the_catalog_report_says_what_was_chained_and_what_is_contradicted() {
         "{}",
         lines[1]
     );
+
+    // A rollover's repair: its own warning, the same error.
+    assert!(rollover_report(&chained_only(0)).is_empty());
+    let late = rollover_report(&CatalogRepair {
+        chained: 5,
+        conflicting: 7,
+        contradicted: many,
+    });
+    assert_eq!(late.len(), 2);
+    assert!(
+        late[0].starts_with(
+            "warning: the operations journal chained 5 catalog records late, at a rollover: "
+        ),
+        "{}",
+        late[0]
+    );
+    assert_eq!(late[1], lines[1]);
 }

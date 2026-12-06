@@ -1895,6 +1895,14 @@ impl Agent {
         if let Some(journal) = self.journal.as_mut() {
             journal.retry_hold();
             journal.verify_if_due(host_monotonic_ns());
+            // A rollover that chained the catalog's records late, or
+            // found a recording the integrity journal contradicts, is
+            // logged as the open's is (karyos#1367).
+            if let Some(repair) = journal.take_rollover_repair() {
+                for line in crate::journal::rollover_report(&repair) {
+                    let _ = writeln!(std::io::stderr(), "karyos-agent: {line}");
+                }
+            }
         }
         // The periodic sweep of the approvals past their deadline
         // (karyos#739).

@@ -1175,7 +1175,8 @@ fn a_history_cursor_below_the_floor_is_refused_with_it() {
 /// so the journal runs unsealed. While the chaining still fails, the
 /// rollover cannot close its segment and nothing is sealed; once it
 /// works, the rollover chains the journal's `Started` first, then seals
-/// and closes, and later appends are sealed.
+/// and closes, and later appends are sealed. What it chained is reported
+/// once, with the line an agent logs.
 #[test]
 fn a_rollover_chains_the_catalog_before_it_seals_again() {
     use karyos_archive::integrity::SealKind;
@@ -1200,14 +1201,31 @@ fn a_rollover_chains_the_catalog_before_it_seals_again() {
         "{refused:?}"
     );
     assert!(journal.unsealed());
-    assert_eq!(journal.catalog_repair().chained, 0);
+    assert_eq!(journal.take_rollover_repair(), None);
     let (seals, _) = read_records(&mut StdDisk, &dir).unwrap();
     assert!(seals.is_empty(), "{seals:?}");
 
     fault::set_catalog_chain(fault::CatalogChain::Runs);
     let position = journal.append(&big, 12).unwrap();
     assert_eq!(position, SEG);
-    assert_eq!(journal.catalog_repair().chained, 1);
+    // The rollover's repair is reported once, for the agent to log; the
+    // open's report stays the open's.
+    let repair = journal.take_rollover_repair().unwrap();
+    assert_eq!(
+        (repair.chained, repair.conflicting, &repair.contradicted),
+        (1, 0, &Vec::new())
+    );
+    let lines = crate::journal::rollover_report(&repair);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "warning: the operations journal chained 1 catalog records late, at a rollover: "
+        ),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(journal.take_rollover_repair(), None);
+    assert_eq!(journal.catalog_repair().chained, 0);
     let _ = journal
         .append_durable(&JournalRecord::new(Kind::CloseOutcome, 13), 13)
         .unwrap();
@@ -1231,4 +1249,66 @@ fn a_rollover_chains_the_catalog_before_it_seals_again() {
     );
     assert!(seals.len() > 1);
     cleanup(&[&dir]);
+}
+
+/// karyos#1367: a rollover that opens the integrity journal again
+/// reports a recording the integrity journal contradicts, as an open
+/// does. The journal's `Started` is chained, then replaced in the catalog
+/// by one that differs in its `required` flag; the next open cannot chain,
+/// so it reports nothing, and the rollover that can names the recording
+/// and leaves its record unchained.
+#[test]
+fn a_rollover_reports_a_recording_the_integrity_journal_contradicts() {
+    use karyos_archive::catalog::{CATALOG, Catalog};
+    let dir = dir("catalog-rollover-conflict");
+    let journal = Journal::open_small(&dir, 1, settings(Some(expired()), None)).unwrap();
+    let recording = journal.recording();
+    drop(journal);
+    let other = self::dir("catalog-rollover-conflict-other");
+    let geometry = Catalog::open(StdDisk, &dir).unwrap().catalog.recordings()[0].geometry;
+    let mut catalog = Catalog::open(StdDisk, &other).unwrap().catalog;
+    let mut changed = super::super::new_recording(geometry, 1);
+    changed.required = false;
+    assert_eq!(catalog.start(changed).unwrap(), recording);
+    drop(catalog);
+    let mine = std::fs::read(dir.join(CATALOG)).unwrap();
+    let theirs = std::fs::read(other.join(CATALOG)).unwrap();
+    assert_eq!(mine.len(), theirs.len());
+    assert_ne!(mine, theirs);
+    std::fs::write(dir.join(CATALOG), &theirs).unwrap();
+
+    fault::set_catalog_chain(fault::CatalogChain::Fails);
+    let mut journal = Journal::open_small(&dir, 2, settings(Some(expired()), None)).unwrap();
+    assert_eq!(journal.recording(), recording);
+    assert_eq!(journal.failed_seals(), 1);
+    assert!(journal.catalog_repair().contradicted.is_empty());
+    let clock = Clock::step(0);
+    let mut record = JournalRecord::new(Kind::CloseRequest, 10);
+    record.reason = b"drill".to_vec();
+    let mut big = record.clone();
+    big.reason = vec![b'x'; super::super::MAX_REASON];
+    while room(&journal) >= frame_length(&big) {
+        let _ = journal.append(&record, 10).unwrap();
+    }
+    fault::set_catalog_chain(fault::CatalogChain::Runs);
+    assert_eq!(journal.append(&big, 12).unwrap(), SEG);
+    let repair = journal.take_rollover_repair().unwrap();
+    assert_eq!(
+        (repair.chained, repair.conflicting, &repair.contradicted),
+        (0, 1, &vec![recording])
+    );
+    let lines = crate::journal::rollover_report(&repair);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!(
+            "error: the operations journal's catalog and its integrity journal disagree about \
+             1 recordings, [{recording}]: "
+        )),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(journal.take_rollover_repair(), None);
+    drop(clock);
+    drop(journal);
+    cleanup(&[&dir, &other]);
 }

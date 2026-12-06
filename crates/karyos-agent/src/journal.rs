@@ -44,8 +44,9 @@
 //!   ([`Journal::catalog_repair`] counts them). It is not a condition of the
 //!   start: when it fails, the journal goes on unsealed, as after a failed
 //!   seal, and nothing is sealed until the catalog's records are chained:
-//!   at the rollover that opens the integrity journal again, or at the
-//!   next start. A recording the
+//!   at the rollover that opens the integrity journal again
+//!   ([`Journal::take_rollover_repair`]), or at the next start. A
+//!   recording the
 //!   integrity journal contradicts is reported and its records are not
 //!   chained ([`Journal::catalog_repair`]).
 //! - **Verification** (karyos#702). [`Journal::verify`] runs the Archive's
@@ -819,6 +820,8 @@ pub struct Journal {
     /// What this open found between the catalog and the integrity
     /// journal (karyos#1367).
     catalog_repair: CatalogRepair,
+    /// What a rollover's repair of the same did, until it is taken.
+    rollover_repair: Option<CatalogRepair>,
     /// The bytes of one seal, reused.
     seal_buf: Vec<u8>,
     /// The most bytes one seal reads.
@@ -987,6 +990,7 @@ impl Journal {
             gap: scan.gap,
             failed_seals,
             catalog_repair,
+            rollover_repair: None,
             integrity,
             seal_buf: Vec::new(),
             seal_chunk,
@@ -1077,11 +1081,24 @@ impl Journal {
     /// and empty when the integrity journal could not be opened or the
     /// chaining failed: [`Journal::failed_seals`] counts that, nothing is
     /// sealed meanwhile, and the catalog's records are chained when the
-    /// integrity journal is opened again, at a rollover of this run, which
-    /// adds what it chained here, or at the next open.
+    /// integrity journal is opened again: at a rollover of this run, which
+    /// reports what it did through [`Journal::take_rollover_repair`], or
+    /// at the next open.
     #[must_use]
     pub const fn catalog_repair(&self) -> &CatalogRepair {
         &self.catalog_repair
+    }
+
+    /// What a rollover of this run found between the directory's catalog
+    /// and its integrity journal when it opened the integrity journal
+    /// again, once (karyos#1367): the catalog records it chained, late
+    /// (this run's own `Started` among them when the open could not chain
+    /// it), and the recordings the integrity journal contradicts, as
+    /// [`Journal::catalog_repair`] gives them for the open. `None` when no
+    /// rollover since the last call chained a record or found a
+    /// contradicted recording. An agent logs it as it logs the open's.
+    pub const fn take_rollover_repair(&mut self) -> Option<CatalogRepair> {
+        self.rollover_repair.take()
     }
 
     /// Whether a part of the recording has no seal (karyos#702): a seal
@@ -1342,8 +1359,9 @@ impl Journal {
     /// failed), for a rollover, which needs its segment sealed. The
     /// catalog's records it lacks are chained before any seal
     /// (karyos#1367), as at the open: while that fails the integrity
-    /// journal stays lost and nothing is sealed. What the repair did is
-    /// added to [`Journal::catalog_repair`].
+    /// journal stays lost and nothing is sealed. A repair that chained a
+    /// record or found a contradicted recording is kept for
+    /// [`Journal::take_rollover_repair`].
     fn reopen_integrity(&mut self) {
         let Ok(opened) = IntegrityJournal::open(StdDisk, &self.dir) else {
             return;
@@ -1355,11 +1373,19 @@ impl Journal {
         let mut catalog = opened.catalog;
         match chain_catalog(&mut catalog, &mut integrity) {
             Some(Ok(repair)) => {
-                self.catalog_repair = CatalogRepair {
-                    chained: self.catalog_repair.chained.saturating_add(repair.chained),
-                    conflicting: repair.conflicting,
-                    contradicted: repair.contradicted,
-                };
+                if repair.chained > 0 || !repair.contradicted.is_empty() {
+                    // One not taken yet keeps its count; the journal is
+                    // append only, so the later list holds the earlier.
+                    let earlier = self
+                        .rollover_repair
+                        .as_ref()
+                        .map_or(0, |earlier| earlier.chained);
+                    self.rollover_repair = Some(CatalogRepair {
+                        chained: earlier.saturating_add(repair.chained),
+                        conflicting: repair.conflicting,
+                        contradicted: repair.contradicted,
+                    });
+                }
             }
             Some(Err(())) => return,
             None => {}
@@ -1586,7 +1612,8 @@ fn chain_catalog(
     Some(chain_unchained(catalog, integrity).map_err(|_| ()))
 }
 
-/// The most recordings one line of [`catalog_report`] lists.
+/// The most recordings one line of [`catalog_report`] or
+/// [`rollover_report`] lists.
 #[cfg_attr(
     not(target_os = "linux"),
     allow(dead_code, reason = "the agent that logs the report is Linux only")
@@ -1612,21 +1639,54 @@ pub(crate) fn catalog_report(repair: &CatalogRepair) -> Vec<String> {
             repair.chained
         ));
     }
-    if !repair.contradicted.is_empty() {
-        let listed = repair
-            .contradicted
-            .get(..CONFLICTS_LISTED)
-            .unwrap_or(&repair.contradicted);
+    lines.extend(conflict_line(repair));
+    lines
+}
+
+/// What an agent logs of [`Journal::take_rollover_repair`], one line each
+/// (karyos#1367): a warning with the records the rollover chained, and
+/// the error of [`catalog_report`] with the recordings the integrity
+/// journal contradicts.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the agent that logs the report is Linux only")
+)]
+pub(crate) fn rollover_report(repair: &CatalogRepair) -> Vec<String> {
+    let mut lines = Vec::new();
+    if repair.chained > 0 {
         lines.push(format!(
-            "error: the operations journal's catalog and its integrity journal disagree about \
-             {} recordings, {listed:?}: the integrity journal chains catalog records of them \
-             that the catalog does not hold; {} of their catalog records found without a chain \
-             record were left unchained, and every start reports this",
-            repair.contradicted.len(),
-            repair.conflicting
+            "warning: the operations journal chained {} catalog records late, at a rollover: \
+             when it was opened its integrity journal could not be opened or its catalog \
+             could not be chained, and this run sealed nothing before the rollover",
+            repair.chained
         ));
     }
+    lines.extend(conflict_line(repair));
     lines
+}
+
+/// The error line of a repair that found recordings the integrity journal
+/// contradicts, at most [`CONFLICTS_LISTED`] of them listed.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "the agent that logs the report is Linux only")
+)]
+fn conflict_line(repair: &CatalogRepair) -> Option<String> {
+    if repair.contradicted.is_empty() {
+        return None;
+    }
+    let listed = repair
+        .contradicted
+        .get(..CONFLICTS_LISTED)
+        .unwrap_or(&repair.contradicted);
+    Some(format!(
+        "error: the operations journal's catalog and its integrity journal disagree about {} \
+         recordings, {listed:?}: the integrity journal chains catalog records of them that the \
+         catalog does not hold; {} of their catalog records found without a chain record were \
+         left unchained, and every start reports this",
+        repair.contradicted.len(),
+        repair.conflicting
+    ))
 }
 
 /// The catalog entry of a new journal recording.
