@@ -92,9 +92,19 @@ const STARTUP_TIMEOUT: &str = "20s";
 const READY: Duration = Duration::from_secs(30);
 /// The bound of every other wait.
 const WAIT: Duration = Duration::from_secs(10);
-/// How long the daemon may take to exit: its shutdown linger, and its
-/// Archive's stop.
-const STOP: Duration = Duration::from_secs(40);
+/// `--shutdown-linger`: how long clients have to leave after `SIGTERM`,
+/// and how long the daemon's boot recordings have to stop, past which it
+/// logs a warning and this test fails on it. As long as
+/// [`STARTUP_TIMEOUT`], so that a disk slow enough to fail the stop is
+/// one slow enough to fail the start.
+const SHUTDOWN_LINGER: &str = "20s";
+/// How long the daemon may take to exit: its shutdown linger for the
+/// recordings, then for the clients, and its Archive's stop.
+const STOP: Duration = Duration::from_secs(60);
+/// The longest path of a Unix socket on Linux, in bytes. The daemon
+/// binds `driver.sock` in its directory, so this bounds how long that
+/// directory's path may be.
+const SOCKET_PATH_MAX: usize = 107;
 
 /// The request and response streams of the daemon's Archive.
 const ARCHIVE_CONTROL: (i32, i32) = (100, 101);
@@ -105,15 +115,14 @@ const JOURNAL: JournalConfig =
 
 /// Step 1, directories: one fresh directory per test, removed when the
 /// test ends however it ends. The daemon's directory, the product's
-/// Archive and its group journals each get their own below it.
+/// Archive and its group journals each get their own below it. Its name
+/// is short: the daemon's directory holds a socket, whose path has a
+/// length limit ([`SOCKET_PATH_MAX`]).
 struct Root(PathBuf);
 
 impl Root {
     fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "karyosd-product-harness-{name}-{}",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("karyosd-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
@@ -151,8 +160,21 @@ impl Daemon {
     /// Archive that records the two IPC streams from boot, the startup
     /// deadline and the shutdown linger. Its log goes to a file the
     /// failures below quote.
+    ///
+    /// The daemon's directory is checked first: one whose socket path is
+    /// too long fails the daemon's start with an OS error that does not
+    /// say what to shorten. A harness under a long root gives `--dir` a
+    /// short path of its own.
     fn start(root: &Root) -> Self {
         let dir = root.join("driver");
+        let socket = dir.join("driver.sock");
+        assert!(
+            socket.as_os_str().len() <= SOCKET_PATH_MAX,
+            "{} is {} bytes, more than the {SOCKET_PATH_MAX} a socket path may have: \
+             a shorter temporary directory (TMPDIR), or a shorter --dir",
+            socket.display(),
+            socket.as_os_str().len()
+        );
         let log = root.join("karyosd.log");
         let archive = root.join("karyosd-archive");
         std::fs::create_dir_all(&archive).unwrap();
@@ -176,7 +198,7 @@ impl Daemon {
             .args(["--record", &stream(FILLS)])
             .args(["--term-length", "64k"])
             .args(["--startup-timeout", STARTUP_TIMEOUT])
-            .args(["--shutdown-linger", "5s"])
+            .args(["--shutdown-linger", SHUTDOWN_LINGER])
             .args(["--log-level", "warn"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -217,7 +239,9 @@ impl Daemon {
 
     /// Step 6, stop: `SIGTERM` once every client has left (the system
     /// `kill` tool, so the harness needs no dependency), then the exit,
-    /// which is status 0 for an orderly shutdown.
+    /// which is status 0 for an orderly shutdown. The daemon stops its
+    /// boot recordings within [`SHUTDOWN_LINGER`] and warns past it, and
+    /// a warning fails the test: the log is expected empty.
     fn stop(mut self) {
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
