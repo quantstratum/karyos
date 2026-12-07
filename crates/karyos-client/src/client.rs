@@ -2973,7 +2973,8 @@ impl<T: TermBytes> Images<T> {
     /// meanwhile, and what is behind
     /// it follows in order, up to the next retirement that still waits,
     /// which becomes the front and keeps waiting. The order is kept; the
-    /// position is what is given up (karyos#1419). The retirement's
+    /// position, if it has not come, is what is given up (karyos#1419).
+    /// The retirement's
     /// handle goes to the client's bin, as at a close.
     fn release_front(
         changes: &mut std::collections::VecDeque<ImageChange>,
