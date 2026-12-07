@@ -163,12 +163,18 @@ pub struct AgentConfig {
     /// How long the agent's start may have run when it stops sealing the
     /// tails of the recordings stopped as recovered (karyos#1420;
     /// [`ArchiveHandle::sealed_at_recovery`]). The sealing asks before it
-    /// opens each recording, while it reads the recording's index files to
-    /// open it, and before it reads each range: once that
-    /// long has passed it seals nothing more, counts what it leaves
+    /// opens each recording, while it reads the recording's index files
+    /// to open it, and before it reads each range: once that long has
+    /// passed it seals nothing more, counts what it leaves
     /// ([`SealedAtRecovery::left_recordings`]) and the start goes on. What
-    /// is left stays unsealed, and later starts seal it, each within its
-    /// own. It is counted from the start of the agent's thread, so what
+    /// is left stays unsealed, and later starts go on from where its seals
+    /// end, each within its own budget. A start makes progress only if its
+    /// budget leaves time to open a recording and seal a range of it: an
+    /// open cut by the budget is not resumed, so a recording whose index
+    /// files alone take longer to read than the budget leaves is left
+    /// again, unsealed, by every start with that budget, until a start
+    /// with a longer one (for `karyosd`, a larger `--startup-timeout`)
+    /// opens it. It is counted from the start of the agent's thread, so what
     /// the start does before the sealing spends it too, and a start that
     /// has already run that long seals nothing. A range begun is
     /// finished, so the sealing can run past its time by one range (at
@@ -6464,7 +6470,11 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// read, and once it has said so nothing more is opened, read or sealed:
 /// the recordings left, and at most how many bytes of them, are counted
 /// ([`SealedAtRecovery::left_recordings`]), and they stay unsealed until
-/// a later start goes on from where the journal says their seals end. A
+/// a later start goes on from where the journal says their seals end. An
+/// open the budget cuts is not resumed: the next start reads the
+/// recording's index files again from the first, so a recording whose
+/// index files alone outlast the time a start leaves for them is left by
+/// every start with that time. A
 /// range begun is finished, so the sealing can run past its time by one
 /// range and, when that range is the first of a write longer than a
 /// range, by one more read of that whole write (up to a segment). A

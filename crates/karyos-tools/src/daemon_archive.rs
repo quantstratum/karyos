@@ -1006,10 +1006,14 @@ impl DaemonArchive {
     /// bytes as this start found them.
     ///
     /// A start whose time for the sealing was over before it had sealed
-    /// them all (`ArchiveOptions::recovery_seal_budget`; karyos#1420) went on without
-    /// the rest: the line then counts the recordings it left and at most
-    /// their bytes (`left_recordings`, `left_bytes`), which stay unsealed
-    /// until the next start goes on with them.
+    /// them all (`ArchiveOptions::recovery_seal_budget`; karyos#1420) went
+    /// on without the rest: the line then counts the recordings it left
+    /// and at most their bytes (`left_recordings`, `left_bytes`), which
+    /// stay unsealed until the next start goes on with them. That start
+    /// makes progress only if its time leaves room to open a recording and
+    /// seal a range of it: a recording whose index files alone take longer
+    /// to read is left by every start with the same `--startup-timeout`,
+    /// and counted each time, until a start with a larger one.
     ///
     /// A start that sealed nothing and left nothing logs nothing. As
     /// [`Self::report_chained_at_start`], the first cycle logs it: the
