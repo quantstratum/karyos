@@ -44,13 +44,11 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
-    /// Sends `SIGTERM` (no libc: the system `kill` tool).
-    fn terminate(&self) {
-        let status = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    /// Sends `SIGTERM`, only while `karyosd` is unreaped (karyos#1425):
+    /// it must still run.
+    fn terminate(&mut self) {
+        let exited = karyos_sys::test_signal::signal(&mut self.0, "TERM").unwrap();
+        assert_eq!(exited, None, "karyosd exited before SIGTERM");
     }
 
     /// Waits at most `limit` for the exit.
@@ -269,6 +267,70 @@ fn karyosd_guard_guards_a_stream() {
     assert!(
         plain.guard().is_none(),
         "a plain stream's publication guarded"
+    );
+    drop((publication, plain, client));
+    daemon.terminate();
+    let status = daemon.wait(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `--guard`'s rate (karyos#1429) limits each publication of the guarded
+/// stream: with a burst of two at one message a second, two offers are
+/// accepted and the third, at once, answers `RateLimited`; the stream of
+/// a guard without a rate takes all three.
+#[test]
+fn karyosd_guard_rate_limits_a_stream() {
+    use karyos_client::OfferOutcome;
+
+    let dir = dir("guard-rate");
+    let limited = StreamKey {
+        stream_id: 4,
+        session_id: 1,
+    };
+    let unlimited = StreamKey {
+        stream_id: 5,
+        session_id: 1,
+    };
+    let mut daemon = start_with(
+        &dir,
+        "5s",
+        &[
+            "--stream",
+            "4:1",
+            "--stream",
+            "5:1",
+            "--guard",
+            "orders:4:1:4:1:2",
+            "--guard",
+            "orders:5:1:4",
+        ],
+    );
+    let mut client = attach_when_ready(&dir);
+    type Publication = karyos_client::ClientPublication<karyos_sys::term_bytes::SharedTerms>;
+    fn offers(publication: &mut Publication) -> [OfferOutcome; 3] {
+        [b"a", b"b", b"c"].map(|value| publication.offer(value).unwrap())
+    }
+    let mut publication = publication_of(&mut client, limited);
+    let outcomes = offers(&mut publication);
+    assert!(
+        matches!(
+            outcomes,
+            [
+                OfferOutcome::Accepted { .. },
+                OfferOutcome::Accepted { .. },
+                OfferOutcome::RateLimited
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    let mut plain = publication_of(&mut client, unlimited);
+    let outcomes = offers(&mut plain);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, OfferOutcome::Accepted { .. })),
+        "{outcomes:?}"
     );
     drop((publication, plain, client));
     daemon.terminate();

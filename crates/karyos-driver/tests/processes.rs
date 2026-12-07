@@ -205,13 +205,11 @@ fn serve_until(driver: &mut IpcDriver, mut done: impl FnMut(&IpcDriver) -> bool)
     }
 }
 
-/// Sends a signal by name with the system `kill` tool (no libc).
-fn signal(child: &Child, name: &str) {
-    let status = Command::new("kill")
-        .args([format!("-{name}"), child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+/// Sends `SIG<name>` to `child`, which must still run: only an unreaped
+/// child is signalled (karyos#1425).
+fn signal(child: &mut Child, name: &str) {
+    let exited = karyos_sys::test_signal::signal(child, name).unwrap();
+    assert_eq!(exited, None, "the child exited before SIG{name}");
 }
 
 /// Tells the child to continue past its next wait.
@@ -572,7 +570,7 @@ fn test_ipc_data_a_stopped_writer_holding_a_claim_is_aborted_at_the_deadline() {
         .unwrap();
     let (mut child, reports) = spawn("claim-wait-commit", &dir);
     serve_until_report(&mut driver, &reports, "claimed");
-    signal(&child.0, "STOP");
+    signal(&mut child.0, "STOP");
     // The reader gets the message before the claim, then the claimed block
     // aborted by the deadline, while the writer stays stopped.
     let (received, mut aborted) = read_local(&mut driver, &mut subscription, 1);
@@ -587,7 +585,7 @@ fn test_ipc_data_a_stopped_writer_holding_a_claim_is_aborted_at_the_deadline() {
             .aborted
             .is_some();
     }
-    signal(&child.0, "CONT");
+    signal(&mut child.0, "CONT");
     release(&mut child.0);
     serve_until_report(&mut driver, &reports, "commit aborted");
     serve_until(&mut driver, |driver| driver.clients() == 0);
@@ -796,7 +794,7 @@ fn test_ipc_data_a_stopped_required_subscriber_back_pressures_the_publisher() {
     let stream = add_stream(&mut driver);
     let (mut child, reports) = spawn("subscribe-stop-read", &dir);
     serve_until_report(&mut driver, &reports, "subscribed");
-    signal(&child.0, "STOP");
+    signal(&mut child.0, "STOP");
     let mut publication = driver.publication(stream).unwrap();
     let payload = [7u8; 1000];
     let mut accepted = 0u32;
@@ -814,7 +812,7 @@ fn test_ipc_data_a_stopped_required_subscriber_back_pressures_the_publisher() {
         }
     }
     assert!(accepted > 0);
-    signal(&child.0, "CONT");
+    signal(&mut child.0, "CONT");
     release(&mut child.0);
     serve_until_report(&mut driver, &reports, "read some");
     serve_until(&mut driver, |driver| driver.clients() == 0);
@@ -851,7 +849,7 @@ fn stopped_required_subscriber(policy: LossPolicy, ending: Ending) {
     let stream = add_stream_with_policy(&mut driver, policy);
     let (mut child, reports) = spawn("subscribe-until-revoked", &dir);
     serve_until_report(&mut driver, &reports, "subscribed");
-    signal(&child.0, "STOP");
+    signal(&mut child.0, "STOP");
     serve_until(&mut driver, |driver| {
         counter(driver, "clients timed out") == 1
     });
@@ -883,7 +881,7 @@ fn stopped_required_subscriber(policy: LossPolicy, ending: Ending) {
     }
     match ending {
         Ending::Resumed => {
-            signal(&child.0, "CONT");
+            signal(&mut child.0, "CONT");
             serve_until_report(&mut driver, &reports, "revoked and disconnected");
             assert!(child.0.wait().unwrap().success());
         }
@@ -985,13 +983,13 @@ fn test_ipc_client_stopped_keeps_its_slot_and_resumes() {
     let mut driver = driver(&dir);
     let (mut child, reports) = spawn("round-trip-wait-round-trip", &dir);
     serve_until_report(&mut driver, &reports, "refused unknown stream");
-    signal(&child.0, "STOP");
+    signal(&mut child.0, "STOP");
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(300) {
         let _ = driver.do_work().unwrap();
         assert_eq!(driver.clients(), 1, "a stopped client was released");
     }
-    signal(&child.0, "CONT");
+    signal(&mut child.0, "CONT");
     release(&mut child.0);
     serve_until_report(&mut driver, &reports, "refused unknown stream");
     serve_until(&mut driver, |driver| driver.clients() == 0);

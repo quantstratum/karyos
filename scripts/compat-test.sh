@@ -88,14 +88,15 @@ CARGO_TARGET_DIR=/target/new cargo build -q --release --locked \
 compat=/target/new/release/karyos-tools
 probe() { "/target/probe-$1/release/compat-probe" "${@:2}"; }
 
-pids=()
-cleanup() { for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done; }
-trap cleanup EXIT
+# Nothing here signals the daemons it starts (karyos#1425): bash reaps a
+# background job as soon as it ends, so a `$!` kept for later can be
+# another process's by then. This script is the container's main process,
+# so when it exits the kernel ends every process left in the container's
+# pid namespace, the daemons with them.
 start() { # <side>
     # The admission directory must be private to this uid.
     rm -rf "/tmp/d-$1" && mkdir -m 700 "/tmp/d-$1"
     "/target/$1/release/karyosd" --dir "/tmp/d-$1" --network on >"/tmp/karyosd-$1.log" 2>&1 &
-    pids+=($!)
     for _ in $(seq 100); do
         # Captured, then tested: a pipe into `grep -q` can read a match
         # as absent under pipefail (karyos#1408).

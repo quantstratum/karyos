@@ -67,8 +67,14 @@ the analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
 rule; `karyos-cluster-sim` is the public simulation surface of the Cluster.
 The facade's `karyos::embedded` module is excepted: it gives the driver's
 in-process handles and is not part of the supported surface (owner
-decision D83 of 2026-12-05). Every other crate is internal and unstable in
-alpha, with no compatibility promise.
+decision D83 of 2026-12-05). Behind two features that are off by default,
+the facade also exports the Archive's client (`karyos::archive`, feature
+`archive`) and the Cluster's client (`karyos::cluster`, feature
+`cluster`), the APIs the C ABI's Archive and Cluster client calls wrap, for
+a product or a language binding on the facade alone (karyos#1427).
+`karyos::archive` is supported as `karyos-archive`'s client surface is;
+`karyos::cluster` is alpha, with no compatibility promise yet. Every other
+crate is internal and unstable in alpha, with no compatibility promise.
 
 The release notes list what is new since 0.1.0-alpha.5, what changes for
 an operator, the compatibility with it, the known limits and the evidence
@@ -167,7 +173,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-tiering` | The Archive's object storage client (S3 over TLS 1.3) and the `karyos-tiering` binary, offline tiering of an Archive directory | Implemented |
 | `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
 | `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
-| `karyos` | Public facade | Re-exports the client API only; no Archive or Cluster API |
+| `karyos` | Public facade | Re-exports the client API, with the clocks of timed publications (`karyos::schedule`); behind the `archive` and `cluster` features, off by default, the Archive's client (supported, as `karyos-archive`'s client surface is) and the Cluster's client (alpha, no compatibility promise yet); never the Archive's server side or the Cluster's node |
 | `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.9: clients, publications, subscriptions, the Archive's client and the Cluster client |
 | `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |

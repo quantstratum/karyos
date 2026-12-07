@@ -41,6 +41,23 @@ remote driver: op.remote.conflated op.remote.outcomes
 driver readiness: driver.readiness.invoker driver.readiness.threaded
 # Not a §13 row: an embedded driver's network over the C ABI (karyos#735).
 embedded network: op.embedded.network
+# Not §13 rows of their own: the phase 2 rows the bindings' B2 gates
+# require (karyos#1429), each covered by a scenario marked since B2. The
+# released network scenarios keep their marks: a binding pinned to a
+# released core reads those files.
+network channels: op.network.channel
+# A network publication's lanes, and delivery on lane 0. A client's network
+# subscription reads lane 0 of each image, so delivery on lanes 1 to 3 is
+# not reached through a binding until the aggregate subscriber is exposed
+# (karyos#1433).
+lanes: op.network.lanes
+# A guarded publication's rate limit, on the runner's karyosd. A closed
+# guard's `gated` is not covered through a binding: no op closes a guard,
+# and karyosd opens each guard at start, closing it being an operator's
+# action; src/abi/tests/outcomes.rs and tests/outcomes.rs cover it over
+# the C ABI.
+guarded publications: op.network.guarded
+scheduled publications: op.network.scheduled
 # Not a §13 row: the stream cap over the C ABI (karyos#818).
 stream cap: op.stream.cap
 # Not a §13 row of its own: the Cluster client of SPEC.md §9 over the C ABI

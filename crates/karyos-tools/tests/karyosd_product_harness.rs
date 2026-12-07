@@ -264,11 +264,23 @@ impl Daemon {
     }
 
     /// Step 6, stop: `SIGTERM` once every client has left (the system
-    /// `kill` tool, so the harness needs no dependency), then the exit,
+    /// `kill` tool, so the harness needs no dependency, and only to a
+    /// `karyosd` still unreaped, which must still run), then the exit,
     /// which is status 0 for an orderly shutdown. The daemon stops its
     /// boot recordings within [`SHUTDOWN_LINGER`] and warns past it, and
     /// a warning fails the test: the log is expected empty.
     fn stop(mut self) {
+        // A test signals only a child it has not reaped, whose pid is
+        // still its own (CONTRIBUTING.md, "Tests that start processes").
+        // Read here rather than through the workspace's shared helper,
+        // which this file may not name.
+        let exited = self.child.try_wait().unwrap();
+        assert_eq!(
+            exited,
+            None,
+            "karyosd exited before SIGTERM\n{}",
+            self.log()
+        );
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
