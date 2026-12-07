@@ -166,7 +166,9 @@ Archive:
                                     less free space [1g]
   --archive-seal-interval <duration>
                                     seal each recorded byte in the integrity journal within
-                                    this time [1s]
+                                    this time, once it is durable; the trace recording
+                                    (--archive-trace-record) is made durable at this
+                                    interval too [1s]
   --archive-anchor-interval <duration>
                                     the anchor interval (SPEC 8.4, X14): required with
                                     --archive, no default; the signing's coverage-lag
@@ -206,18 +208,23 @@ Archive:
                                     network journals (--trace-network); a record that states
                                     a larger uncertainty is out of session and gets no time
                                     evidence: karyosd warns of the first such record of a
-                                    recording and then of the recording's totals, when their
-                                    entries are produced, which is once their segment of
-                                    128 MiB is sealed (about 466,000 records) or, for most
-                                    runs, at the recording's stop, the daemon's own or one
-                                    asked for over the Archive's control streams
-                                    (karyos#1390); needs
+                                    recording when its entry is produced, which is while it
+                                    runs, once the record is sealed (within about two seal
+                                    intervals) and the calibration journal has published
+                                    past it or --archive-calibration-wait has passed, and of
+                                    the recording's totals at its stop, the daemon's own or
+                                    one asked for over the Archive's control streams; needs
                                     --archive-trace-record, --archive-time-evidence and
                                     --archive-calibration-journal
   --archive-calibration-wait <duration>
                                     how long a sealed range of the trace recording waits for
                                     the calibration journal to publish past it, at a stop too;
-                                    past it the range is no_evidence (ADR-0117 point 7);
+                                    past it the range is no_evidence (ADR-0117 point 7). The
+                                    ranges are sealed and produced while karyosd runs, so
+                                    the wait must be longer than the interval between the
+                                    journal's records, calibrations and UTC references
+                                    alike: karyosd warns at its start when the journal
+                                    holds no calibration of the trace clock newer than it;
                                     needs --archive-trace-clock [10s]
   --archive-time-requirement <domain>:<divergence-ns>:<granularity-ns>
                                     the operator's time requirement for the clocks of this
@@ -471,7 +478,10 @@ pub struct TraceRecordOption {
     /// none, and the recording gets no entries.
     pub clock: Option<TraceClockOption>,
     /// How long a sealed range of it waits for the calibration journal
-    /// (`--archive-calibration-wait`), at a stop too.
+    /// (`--archive-calibration-wait`), at a stop too. The recording is
+    /// durable at each seal interval and its ranges are sealed and
+    /// produced while the daemon runs (karyos#1390), so this must be
+    /// longer than the interval between the journal's records.
     pub calibration_wait: Duration,
 }
 

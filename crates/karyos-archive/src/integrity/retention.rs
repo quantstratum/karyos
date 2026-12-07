@@ -1492,8 +1492,14 @@ impl<J: OperationsJournal, D: Disk> Retention<J, D> {
     }
 
     /// The cutoff's boundaries, checked before any floor advances: it
-    /// must start a write in the store and fall outside every sealed
-    /// range. An index or journal that cannot be read refuses.
+    /// must start a write in the store, be sealed, be one the store can
+    /// purge to, and fall outside every sealed range. An index or journal
+    /// that cannot be read refuses.
+    ///
+    /// In that order (karyos#1398): a write start past the durable
+    /// position, which only a store under no sync has after a segment
+    /// finished unsynced, is refused `not_sealed`, its reason (the seals
+    /// cover durable bytes only), and not `not_a_write_start`.
     fn boundaries<D2: Disk>(
         request: &PurgeRequest,
         store: &mut SegmentStore<D2>,
@@ -1502,14 +1508,14 @@ impl<J: OperationsJournal, D: Disk> Retention<J, D> {
         // A recovered store reports nothing durable until it syncs, and
         // the primitive purges only below the durable position.
         store.sync().map_err(|_| PurgeRefusal::JournalUnavailable)?;
-        if !store.can_purge_to(request.before)
-            || !store
-                .is_write_start(request.before)
-                .map_err(|_| PurgeRefusal::JournalUnavailable)?
+        let not_a_write_start = PurgeRefusal::NotAWriteStart {
+            before: request.before,
+        };
+        if !store
+            .is_write_start(request.before)
+            .map_err(|_| PurgeRefusal::JournalUnavailable)?
         {
-            return Err(PurgeRefusal::NotAWriteStart {
-                before: request.before,
-            });
+            return Err(not_a_write_start);
         }
         // The seals must reach the cutoff: purged bytes the chain never
         // sealed could neither be accounted for nor sealed later.
@@ -1521,6 +1527,12 @@ impl<J: OperationsJournal, D: Disk> Retention<J, D> {
                 before: request.before,
                 sealed,
             });
+        }
+        // Past the seals' check, which bounds the cutoff by the durable
+        // position, the store refuses no write start it can reach; its
+        // check stays, so nothing it would refuse is journalled.
+        if !store.can_purge_to(request.before) {
+            return Err(not_a_write_start);
         }
         Self::cutoff_on_a_seal(request, journal)
     }

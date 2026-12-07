@@ -2,7 +2,7 @@
 
 # karyos
 
-Public facade: re-exports the client, Archive and Cluster APIs and defines karyos::Error.
+Public facade: re-exports the client API and defines karyos::Error.
 
 This crate is part of the supported alpha API. Alpha releases may still break APIs, wire formats and shared-memory layouts.
 

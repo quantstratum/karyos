@@ -230,6 +230,7 @@ sbe-graph-check:
 facade-surface-check:
 	python3 scripts/check-facade-surface.py
 	scripts/check-facade-surface-selftest.sh
+	CARGO="$(CARGO)" scripts/check-facade-graph.sh
 
 # No Raft candidate and not the evaluation crate in any shipped graph, and
 # no Tokio outside karyos-control's (cargo tree, every target, default and every feature; with
