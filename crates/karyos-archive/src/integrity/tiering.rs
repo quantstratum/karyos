@@ -428,23 +428,40 @@ pub fn reconcile_floors<S: Disk>(
     records: &[SealRecord],
 ) -> Result<Vec<u64>, SegmentError> {
     let mut raised = Vec::new();
-    for (recording, mut offloads) in offloaded(records) {
-        // A restore whose record a crash cut short lowered the start onto
-        // its offload's: that one is local again, never raised over.
-        if let Some((start, _, true)) = crate::segment::floor_of(disk, dir, recording)? {
-            offloads.retain(|offload| offload.start < start);
-        }
-        let (Some(lowest), Some(end)) = (
-            offloads.iter().map(|offload| offload.start).min(),
-            offloads.iter().map(|offload| offload.end).max(),
-        ) else {
-            continue;
-        };
-        if crate::segment::raise_floor(disk, dir, recording, end, lowest)? {
+    for (recording, offloads) in offloaded(records) {
+        if reconcile_floor(disk, dir, recording, offloads)? {
             raised.push(recording);
         }
     }
     Ok(raised)
+}
+
+/// [`reconcile_floors`] for one recording and its offload records, as
+/// [`offloaded`] gives them: whether its start was raised (karyos#1389:
+/// the agent reconciles each recording alone, so one that fails does not
+/// stop the others).
+///
+/// # Errors
+///
+/// The floor record's read or write error.
+pub fn reconcile_floor<S: Disk>(
+    disk: &mut S,
+    dir: &Path,
+    recording: u64,
+    mut offloads: Vec<SealRecord>,
+) -> Result<bool, SegmentError> {
+    // A restore whose record a crash cut short lowered the start onto its
+    // offload's: that one is local again, never raised over.
+    if let Some((start, _, true)) = crate::segment::floor_of(disk, dir, recording)? {
+        offloads.retain(|offload| offload.start < start);
+    }
+    let (Some(lowest), Some(end)) = (
+        offloads.iter().map(|offload| offload.start).min(),
+        offloads.iter().map(|offload| offload.end).max(),
+    ) else {
+        return Ok(false);
+    };
+    crate::segment::raise_floor(disk, dir, recording, end, lowest)
 }
 
 impl Tiering {

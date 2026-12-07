@@ -11,8 +11,9 @@
 //! `quantstratum-docs: karyos/design/trace-sampling.md`; and the report
 //! (`report`) over journal sources (`source`), the in-process collector or
 //! a tool's reader of the driver's trace mirror, as designed in
-//! `quantstratum-docs: karyos/design/trace-tool.md`. Seals for long-running
-//! journals, clock calibration and histograms do not exist yet.
+//! `quantstratum-docs: karyos/design/trace-tool.md`; and clock calibration
+//! ([`clocks`], [`calibrate`]) and latency histograms ([`histogram`]).
+//! Seals for long-running journals do not exist yet.
 //!
 //! # Support
 //!

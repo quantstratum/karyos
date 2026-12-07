@@ -36,7 +36,6 @@ use std::path::PathBuf;
 
 use karyos_archive::catalog::{CatalogError, list};
 use karyos_archive::disk::{Disk as _, ReadOnly, StdDisk};
-use karyos_archive::integrity::SealRecord;
 use karyos_archive::integrity::anchor::{ANCHOR_FILE, ANCHOR_LENGTH, Externality, StoredAnchors};
 use karyos_archive::integrity::copies::{
     COPIES_FILE, COPY_RECORD_LENGTH, CopyRecord, CopyState, Enforcement, replay_current,
@@ -50,8 +49,9 @@ use karyos_archive::integrity::trust::{
     TrustRoot,
 };
 use karyos_archive::integrity::verify::{
-    Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, Residency, Verification, verify,
+    Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, RangeReport, Residency, Verification, verify,
 };
+use karyos_archive::integrity::{SealKind, SealRecord};
 use karyos_archive::segment::{
     SegmentError, SegmentStore, SyncPolicy, floor_of, recorded_geometry,
 };
@@ -119,8 +119,13 @@ Usage: karyos-catalog verify <dir> [--trust FILE] [--anchors HEX=DIR]...
   --json         one JSON object instead of text
   -h, --help     print this text
 
+A recording whose segment store does not open is named on standard
+error with its error, and none of its ranges is reported; every other
+recording is.
+
 Exit status: 0 nothing inconsistent; 1 a range, the journal or the copy
-catalog inconsistent; 2 an error, or a report that could not be written.
+catalog inconsistent; 2 an error, a recording whose store does not open,
+or a report that could not be written.
 ";
 
 /// A parsed `verify` command line.
@@ -567,6 +572,17 @@ pub struct RecordsPast {
 ///
 /// As [`run_checks`], for the entries' directory, and a malformed entry.
 pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError> {
+    time_report_past(args, &BTreeSet::new())
+}
+
+/// [`time_report`], past the recordings in `unopened`, whose store does
+/// not open: their bytes are not read, as bytes the store no longer
+/// serves are not, and the integrity report's caller names each
+/// (karyos#1384).
+fn time_report_past(
+    args: &VerifyArgs,
+    unopened: &BTreeSet<u64>,
+) -> Result<Option<TimeReport>, VerifyError> {
     // A requirement is declared by the flag, or carried by a recording
     // (read below); without the flag the entries' anchors still decide.
     if args.time_requirement.is_none() && args.time_anchors.is_empty() {
@@ -593,7 +609,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
             },
             Chain::TimeEvidence,
         )?
-        .verification;
+        .verified()?;
         checked
             .ranges
             .iter()
@@ -604,7 +620,7 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
             .collect()
     };
     let mut gaps = coverage(&args.dir, &dir, &entries)?;
-    let (mut losses, carried, mut past) = trace_reading(&args.dir, &entries)?;
+    let (mut losses, carried, mut past) = trace_reading(&args.dir, &entries, unopened)?;
     // A recording that carries a requirement and has no entry: its sealed
     // ranges are uncovered, `no_evidence`, never silent.
     for (recording, start, end) in sealed_ranges(&args.dir, &dir)? {
@@ -722,14 +738,17 @@ pub fn time_report(args: &VerifyArgs) -> Result<Option<TimeReport>, VerifyError>
 /// from a second walk, against the clock the recording's first message
 /// declares, of the bytes `entries` cover for that recording and of no
 /// others: a sealed range without an entry (a production that stopped
-/// part way) is reported uncovered, and its records are not counted.
+/// part way) is reported uncovered, and its records are not counted. The
+/// stores of `unopened` are not opened: their bytes are read as gone.
 ///
 /// # Errors
 ///
-/// The journal's read error, and a store that cannot be opened.
+/// The journal's read error, and a store, not in `unopened`, that cannot
+/// be opened.
 fn trace_reading(
     archive: &std::path::Path,
     entries: &[time_evidence::Entry],
+    unopened: &BTreeSet<u64>,
 ) -> Result<(Vec<RangeLoss>, Carried, Vec<RecordsPast>), VerifyError> {
     use karyos_archive::integrity::time_producer::EventClock;
     use karyos_archive::integrity::trace_evidence::{TraceSession, fold};
@@ -753,6 +772,7 @@ fn trace_reading(
     let mut stores = Stores {
         dir: archive.to_path_buf(),
         open: BTreeMap::new(),
+        unopened: unopened.clone(),
         error: None,
     };
     // No clock: only the losses are read.
@@ -1273,6 +1293,9 @@ pub fn parse_trust_journals(
 struct Stores {
     dir: PathBuf,
     open: BTreeMap<u64, Option<SegmentStore<ReadOnly<StdDisk>>>>,
+    /// The recordings whose store does not open, whose ranges are not
+    /// read (karyos#1384).
+    unopened: BTreeSet<u64>,
     /// The first read error, which fails the command.
     error: Option<VerifyError>,
 }
@@ -1322,6 +1345,9 @@ impl Stores {
     }
 
     fn read(&mut self, recording: u64, start: u64, end: u64) -> RangeBytes {
+        if self.unopened.contains(&recording) {
+            return RangeBytes::Missing;
+        }
         let store = match self.store(recording) {
             Ok(Some(store)) => store,
             Ok(None) => return RangeBytes::Missing,
@@ -1403,7 +1429,7 @@ impl Stores {
 /// An I/O error, a malformed trust file, or a store that cannot be
 /// opened or read.
 pub fn run_checks(args: &VerifyArgs) -> Result<Verification, VerifyError> {
-    checked(args, Chain::Integrity).map(|checked| checked.verification)
+    checked(args, Chain::Integrity).and_then(Checked::verified)
 }
 
 /// A verification and the journal snapshot it checked, from which the
@@ -1415,9 +1441,176 @@ struct Checked {
     /// The locations the trust file names as this directory's: its
     /// Archive and its `local` stores; empty without a trust file.
     local: BTreeSet<[u8; 32]>,
+    /// Each recording's store that does not open, in order of recording,
+    /// as its error: none of its ranges is in the verification
+    /// (karyos#1384).
+    unopened: Vec<VerifyError>,
+    /// What the report adds to the verification from the directory.
+    annotations: Annotations,
+}
+
+/// What the report says of a range beside its verification, each read
+/// from the directory and none changing an outcome or the exit status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Annotations {
+    /// The unsealed ranges that hold a loss their recording recorded
+    /// (karyos#1380).
+    pub losses: Vec<UnsealedLoss>,
+    /// The counters of the segment seals made at recovery: those of a
+    /// recording that the chain holds after the chain record of that
+    /// recording's stop (ADR-0132; karyos#1391). A run seals a recording
+    /// before it stops it, its closing seal included; only the start
+    /// that recovers a recording seals it after its stop, and such a
+    /// seal attests the bytes as that start found them. A recording
+    /// whose stop record no chain record matches has none here.
+    pub sealed_at_recovery: BTreeSet<u64>,
+    /// The ranges, each reported as an unsealed range of its own, between
+    /// what could be read of a stopped recording and the stop the catalog
+    /// records of it (karyos#1404).
+    pub unread: Vec<UnreadTail>,
+}
+
+impl Annotations {
+    /// Whether `range` is under a seal made at recovery.
+    fn at_recovery(&self, range: &RangeReport) -> bool {
+        range
+            .counter
+            .is_some_and(|counter| self.sealed_at_recovery.contains(&counter))
+    }
+}
+
+/// The counters of the segment seals in `records` that follow, in the
+/// chain, the chain record of their recording's stop: the catalog record
+/// of that recording over the bytes of one of `stops`.
+fn sealed_at_recovery(
+    records: &[SealRecord],
+    stops: &[karyos_archive::catalog::StopRecord],
+) -> BTreeSet<u64> {
+    let stop_bytes: BTreeSet<(u64, karyos_archive::integrity::Digest)> = stops
+        .iter()
+        .map(|stop| {
+            (
+                stop.recording,
+                karyos_archive::integrity::digest(&stop.bytes),
+            )
+        })
+        .collect();
+    let mut stopped = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    for record in records {
+        match record.kind {
+            SealKind::Catalog if stop_bytes.contains(&(record.subject, record.content)) => {
+                let _ = stopped.insert(record.subject);
+            }
+            SealKind::OpenSegment | SealKind::ClosedSegment
+                if stopped.contains(&record.subject) =>
+            {
+                let _ = found.insert(record.counter);
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// An unsealed range that holds a loss its recording recorded: the
+/// reason it is unsealed, read from the recording's store and from
+/// nothing else (karyos#1380). A seal's range is read whole from the
+/// store, which serves nothing across a recorded loss, so the Archive
+/// seals nothing of the recording from its last seal before the loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsealedLoss {
+    /// The recording.
+    pub recording: u64,
+    /// The unsealed range's start.
+    pub start: u64,
+    /// The first loss the range holds, `[from, to)`.
+    pub loss: (u64, u64),
+}
+
+impl UnsealedLoss {
+    /// The loss `range` holds, if it is an unsealed range with one in
+    /// `losses`.
+    fn of(losses: &[Self], range: &RangeReport) -> Option<(u64, u64)> {
+        if range.outcome != Outcome::Unsealed {
+            return None;
+        }
+        losses
+            .iter()
+            .find(|loss| loss.recording == range.recording && loss.start == range.start)
+            .map(|loss| loss.loss)
+    }
+
+    /// What the report states of an unsealed range that holds the loss
+    /// `[from, to)`.
+    fn statement((from, to): (u64, u64)) -> String {
+        format!(
+            "the recording recorded the loss of [{from}, {to}), and its sealing stopped at \
+             its last seal before that loss: no seal is made of a range that holds one"
+        )
+    }
+}
+
+/// The bytes of a stopped recording that the catalog says were recorded
+/// and that the verifier could not read: from the end of what its files
+/// hold in a readable state, or from the end of the recording's last
+/// reported range when that is higher, to the stop the catalog records
+/// (karyos#1404). The verifier reads a recording up to its first write
+/// that fails the checksum of its index, or to the end of its files, so a
+/// tail damaged, cut or removed after the stop is past what it reads. No
+/// seal covers these bytes, or they would be in a sealed range, reported
+/// as missing: they are reported as one more `unsealed` range with this
+/// reason, and like every unsealed range they change no exit status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadTail {
+    /// The recording.
+    pub recording: u64,
+    /// The range's start.
+    pub start: u64,
+    /// Where the readable data of the recording ends.
+    pub readable: u64,
+    /// The stop the catalog records: the range's end.
+    pub stop: u64,
+}
+
+impl UnreadTail {
+    /// The tail `range` is, if it is the range reported for one of
+    /// `tails`.
+    fn of(tails: &[Self], range: &RangeReport) -> Option<Self> {
+        if range.outcome != Outcome::Unsealed {
+            return None;
+        }
+        tails
+            .iter()
+            .find(|tail| {
+                tail.recording == range.recording
+                    && tail.start == range.start
+                    && tail.stop == range.end
+            })
+            .copied()
+    }
+
+    /// What the report states of the range.
+    fn statement(self) -> String {
+        format!(
+            "the recording's files hold no readable data past {}, and the catalog records \
+             its stop at {}: these bytes are in no seal and cannot be checked",
+            self.readable, self.stop
+        )
+    }
 }
 
 impl Checked {
+    /// The verification, or the first store that did not open: the error
+    /// a caller that reports no recording alone gets, as before
+    /// karyos#1384.
+    fn verified(self) -> Result<Verification, VerifyError> {
+        match self.unopened.into_iter().next() {
+            Some(error) => Err(error),
+            None => Ok(self.verification),
+        }
+    }
+
     /// The records of the accepted prefix: those before the journal's
     /// first inconsistent record.
     fn accepted(&self) -> &[SealRecord] {
@@ -1521,14 +1714,22 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
     let mut stores = Stores {
         dir: dir.clone(),
         open: BTreeMap::new(),
+        unopened: BTreeSet::new(),
         error: None,
     };
     let mut written: Vec<(u64, u64)> = Vec::new();
+    // A store that does not open is that recording's error, and the
+    // others are verified (karyos#1384).
+    let mut unopened = Vec::new();
     for &recording in &recordings {
-        if let Some(store) = stores.store(recording)? {
-            written.push((recording, store.written()));
+        match stores.store(recording) {
+            Ok(Some(store)) => written.push((recording, store.written())),
+            Ok(None) => {}
+            Err(error @ VerifyError::Store { .. }) => unopened.push((recording, error)),
+            Err(error) => return Err(error),
         }
     }
+    stores.unopened = unopened.iter().map(|(recording, _)| *recording).collect();
     let evidence = Evidence {
         records: &records,
         journal_fault,
@@ -1542,9 +1743,77 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         externality: &externality,
         written: &written,
     };
-    let verification = verify(&evidence, |recording, start, end| {
+    let mut verification = verify(&evidence, |recording, start, end| {
         stores.read(recording, start, end)
     });
+    verification
+        .ranges
+        .retain(|range| !stores.unopened.contains(&range.recording));
+    // Why an unsealed range is unsealed, where the recording's store
+    // says: the first loss it recorded inside the range (karyos#1380).
+    let mut losses = Vec::new();
+    for range in &verification.ranges {
+        if range.outcome != Outcome::Unsealed {
+            continue;
+        }
+        if let Some(store) = stores.store(range.recording)?
+            && let Some(&loss) = store
+                .gaps()
+                .iter()
+                .find(|(from, to)| *to > range.start && *from < range.end)
+        {
+            losses.push(UnsealedLoss {
+                recording: range.recording,
+                start: range.start,
+                loss,
+            });
+        }
+    }
+    // What the catalog says a stopped recording recorded and its files no
+    // longer hold in a readable state: a range of its own, so the report
+    // names every byte up to the recorded stop (karyos#1404).
+    let mut unread = Vec::new();
+    for recording in &listing.recordings {
+        // A store that does not open reports no range of its
+        // recording (karyos#1384).
+        if stores.unopened.contains(&recording.id) {
+            continue;
+        }
+        let Some(stop) = recording.stop.as_ref() else {
+            continue;
+        };
+        let readable = stores
+            .store(recording.id)?
+            .map_or(recording.start, |store| store.written());
+        let reported = verification
+            .ranges
+            .iter()
+            .filter(|range| range.recording == recording.id)
+            .map(|range| range.end)
+            .max()
+            .unwrap_or(recording.start);
+        let start = readable.max(reported);
+        if stop.position > start {
+            unread.push(UnreadTail {
+                recording: recording.id,
+                start,
+                readable,
+                stop: stop.position,
+            });
+        }
+    }
+    for tail in &unread {
+        verification.ranges.push(RangeReport {
+            recording: tail.recording,
+            start: tail.start,
+            end: tail.stop,
+            counter: None,
+            outcome: Outcome::Unsealed,
+            reasons: Vec::new(),
+            first_inconsistent: None,
+            residency: Residency::Local,
+        });
+    }
     match stores.error {
         Some(error) => Err(error),
         None => {
@@ -1555,10 +1824,17 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
             } else {
                 BTreeSet::new()
             };
+            let annotations = Annotations {
+                losses,
+                unread,
+                sealed_at_recovery: sealed_at_recovery(&records, &listing.stops),
+            };
             Ok(Checked {
                 verification,
                 records,
                 local,
+                unopened: unopened.into_iter().map(|(_, error)| error).collect(),
+                annotations,
             })
         }
     }
@@ -1578,7 +1854,7 @@ fn custody_name(custody: Option<Custody>) -> &'static str {
 
 /// The report as text: one line per range, then the coverage.
 #[must_use]
-pub fn text(verification: &Verification) -> String {
+pub fn text(verification: &Verification, annotations: &Annotations) -> String {
     let mut out = String::new();
     for range in &verification.ranges {
         let _ = write!(
@@ -1591,6 +1867,9 @@ pub fn text(verification: &Verification) -> String {
         );
         if let Some(counter) = range.counter {
             let _ = write!(out, " seal={counter}");
+        }
+        if annotations.at_recovery(range) {
+            out.push_str(" sealed_at_recovery");
         }
         if !range.reasons.is_empty() {
             let reasons: Vec<&str> = range.reasons.iter().map(|reason| reason.name()).collect();
@@ -1610,6 +1889,10 @@ pub fn text(verification: &Verification) -> String {
         }
         if let Some(statement) = range.outcome.statement() {
             let _ = write!(out, ": {statement}");
+        } else if let Some(loss) = UnsealedLoss::of(&annotations.losses, range) {
+            let _ = write!(out, ": {}", UnsealedLoss::statement(loss));
+        } else if let Some(tail) = UnreadTail::of(&annotations.unread, range) {
+            let _ = write!(out, ": {}", tail.statement());
         }
         out.push('\n');
     }
@@ -1644,7 +1927,7 @@ pub fn text(verification: &Verification) -> String {
 /// The report as one JSON object, with integrity and time in separate
 /// fields.
 #[must_use]
-pub fn json(verification: &Verification) -> String {
+pub fn json(verification: &Verification, annotations: &Annotations) -> String {
     let mut out = String::from("{\"integrity\":[");
     for (index, range) in verification.ranges.iter().enumerate() {
         if index > 0 {
@@ -1660,10 +1943,13 @@ pub fn json(verification: &Verification) -> String {
         let statement = range
             .outcome
             .statement()
+            .map(str::to_owned)
+            .or_else(|| UnsealedLoss::of(&annotations.losses, range).map(UnsealedLoss::statement))
+            .or_else(|| UnreadTail::of(&annotations.unread, range).map(UnreadTail::statement))
             .map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
         let _ = write!(
             out,
-            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{}}}",
+            "{{\"recording\":{},\"start\":{},\"end\":{},\"seal\":{},\"outcome\":\"{}\",\"reasons\":[{}],\"first_inconsistent\":{},\"unverifiable\":{},\"statement\":{},\"residency\":\"{}\",\"offload_record\":{},\"sealed_at_recovery\":{}}}",
             range.recording,
             range.start,
             range.end,
@@ -1677,7 +1963,8 @@ pub fn json(verification: &Verification) -> String {
             option(match range.residency {
                 Residency::Offloaded { record } => Some(record),
                 _ => None,
-            })
+            }),
+            annotations.at_recovery(range)
         );
     }
     let evidence: Vec<String> = verification
@@ -1829,6 +2116,7 @@ pub fn copies_report(
             let mut stores = Stores {
                 dir: dir.clone(),
                 open: BTreeMap::new(),
+                unopened: BTreeSet::new(),
                 error: None,
             };
             let copies = copies
@@ -1986,16 +2274,32 @@ pub fn run_verify(
         Err(error) => return report_error(stderr, &VerifyError::Usage(error)),
     };
     match checked(&parsed, Chain::Integrity).and_then(|checked| {
-        let time = time_report(&parsed)?;
+        // The time report goes on past the stores the integrity check
+        // could not open, as that check does (karyos#1384).
+        let unopened: BTreeSet<u64> = checked
+            .unopened
+            .iter()
+            .filter_map(|error| match error {
+                VerifyError::Store { recording, .. } => Some(*recording),
+                _ => None,
+            })
+            .collect();
+        let time = time_report_past(&parsed, &unopened)?;
         let copies = copies_report(&parsed, checked.accepted(), &checked.local)?;
-        Ok((checked.verification, time, copies))
+        Ok((
+            checked.verification,
+            checked.annotations,
+            time,
+            copies,
+            checked.unopened,
+        ))
     }) {
-        Ok((verification, time, copies)) => {
+        Ok((verification, losses, time, copies, unopened)) => {
             let report = match (&time, parsed.json) {
-                (None, true) => json(&verification),
-                (None, false) => text(&verification),
+                (None, true) => json(&verification, &losses),
+                (None, false) => text(&verification, &losses),
                 (Some(time), true) => {
-                    let integrity = json(&verification);
+                    let integrity = json(&verification, &losses);
                     let field = "\"time\":\"not_evaluated\"";
                     match integrity.rfind(field) {
                         Some(at) => format!(
@@ -2010,7 +2314,7 @@ pub fn run_verify(
                     }
                 }
                 (Some(time), false) => {
-                    let integrity = text(&verification);
+                    let integrity = text(&verification, &losses);
                     let head = integrity
                         .strip_suffix("time evidence: not evaluated by the integrity verifier\n")
                         .unwrap_or(&integrity);
@@ -2027,7 +2331,15 @@ pub fn run_verify(
             {
                 return report_error(stderr, &VerifyError::ReportWrite(error));
             }
-            if verification.journal_break.is_some()
+            // Each recording whose store does not open, which the report
+            // leaves out: the command could not verify it (karyos#1384).
+            let mut status = None;
+            for error in &unopened {
+                status = Some(report_error(stderr, error));
+            }
+            if let Some(status) = status {
+                status
+            } else if verification.journal_break.is_some()
                 || copies.first_inconsistent.is_some()
                 || copies
                     .copies

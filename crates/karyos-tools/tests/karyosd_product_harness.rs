@@ -1070,7 +1070,7 @@ fn a_product_against_karyosd_with_a_smaller_event_budget_records_a_max_inline_pa
         run.dispatched,
         [Dispatched::Uncaptured, Dispatched::Event { group_seq: 2 }]
     );
-    assert_eq!(run.gaps, [(1, 1, GapReason::PayloadUnavailable)]);
+    assert_eq!(run.gaps, [(1, 1, GapReason::BudgetExceeded)]);
     assert_eq!(
         run.recorded,
         [(
@@ -1081,10 +1081,11 @@ fn a_product_against_karyosd_with_a_smaller_event_budget_records_a_max_inline_pa
     );
     assert_eq!(
         (
+            run.stats.budget_exceeded,
             run.stats.payload_unavailable,
             run.stats.uncaptured,
             run.stats.gaps
         ),
-        (1, 1, 1)
+        (1, 0, 1, 1)
     );
 }

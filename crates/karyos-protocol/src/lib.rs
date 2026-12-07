@@ -16,8 +16,8 @@
 //! `quantstratum-docs: karyos/design/measurement-harness.md` §5.2);
 //! and the persistent deficit round robin of priority lanes (`lanes`,
 //! `quantstratum-docs: karyos/design/aggregate-lanes.md`); and channel URI
-//! parsing (`channel`, SPEC.md §5). Concurrent shared-memory access does not
-//! exist yet.
+//! parsing (`channel`, SPEC.md §5). Concurrent shared-memory access is not
+//! here: it is `karyos-sys`'s (`log_buffer`, `term_bytes`).
 //!
 //! Internal to the Karyos workspace and unstable in alpha, with no
 //! compatibility promise. The supported API is the `karyos` facade,

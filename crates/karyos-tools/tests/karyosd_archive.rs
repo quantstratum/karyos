@@ -1322,8 +1322,10 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
         &trace_clock,
         "--archive-time-requirement",
         &requirement,
+        // Longer than this test's feed takes to publish past a range: the
+        // ranges are produced while the daemon runs (karyos#1390).
         "--archive-calibration-wait",
-        "10s",
+        "30s",
         "--archive-seal-interval",
         "200ms",
     ]);
@@ -1521,8 +1523,11 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
             "50:1",
             "--archive-trace-clock",
             &trace_clock,
+            // Longer than this test's feed takes to publish past a range:
+            // the ranges are produced while the daemon runs
+            // (karyos#1390).
             "--archive-calibration-wait",
-            "10s",
+            "30s",
             "--archive-seal-interval",
             "200ms",
         ],
@@ -1554,13 +1559,13 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     drop(traced);
     // karyos#1377: the trace recording is stopped over the control
     // streams while karyosd runs. A record is reported when its entry is
-    // produced, so once its range is sealed; karyosd's trace recording is
-    // durable per segment of 128 MiB, about 466,000 records of 288 bytes,
-    // and a shorter one has its only seal at its stop (karyos#1390): this
-    // stop is one. Both lines are waited for before the daemon's own
-    // stop, so they come from the reading in the daemon's cycle; the
-    // reading at its shutdown, which writes the same lines for a
-    // recording the daemon's stop ends, cannot stand in for it here.
+    // produced, so once its range is sealed and the journal has published
+    // past it: the first line while the recording runs (karyos#1390), the
+    // totals at its stop, and this stop is one. Both lines are waited for
+    // before the daemon's own stop, so they come from the reading in the
+    // daemon's cycle; the reading at its shutdown, which writes the
+    // totals of a recording the daemon's stop ends, cannot stand in for
+    // it here.
     let mut control = connect(&dir);
     let listing = list(&mut control);
     let trace_recording = listing
@@ -1677,6 +1682,514 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What `karyosd` logs, once, when its start found no calibration of the
+/// declared trace clock newer than the calibration wait in the
+/// calibration journal (karyos#1390).
+const STALE_FEED: &str =
+    "the calibration journal held no calibration of the trace clock newer than";
+
+/// The bytes of the files under `path`, 0 when it does not exist.
+fn bytes_under(path: &Path) -> u64 {
+    let mut bytes = 0;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(read) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => pending.push(entry.path()),
+                Ok(meta) => bytes += meta.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    bytes
+}
+
+/// A `karyosd` with a trace recording, a declared trace clock (domain 5)
+/// and a calibration journal, as the tests of karyos#1390 start it: its
+/// directories under `root`, which is made new.
+struct TraceClocked {
+    dir: PathBuf,
+    root: PathBuf,
+    archive: PathBuf,
+    journal: PathBuf,
+    tracking: PathBuf,
+    time_anchors: PathBuf,
+    granularity: u64,
+    /// The daemon's arguments past [`Daemon::start`]'s own.
+    args: Vec<String>,
+}
+
+impl TraceClocked {
+    /// The directories of the test `name` and the arguments, with `extra`
+    /// after them.
+    fn new(name: &str, extra: &[&str]) -> Self {
+        use karyos_archive::disk::StdDisk;
+        use karyos_archive::integrity::anchor::LedgerAnchorStore;
+
+        let dir = dir(name);
+        let root = dir.with_extension("root");
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("archive");
+        let journal = root.join("calibrations");
+        let time_anchors = root.join("time-anchors");
+        for path in [&archive, &time_anchors] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // The entries' anchor store must be there for verify to read it.
+        drop(LedgerAnchorStore::open(StdDisk, &time_anchors, OPERATOR).unwrap());
+        let tracking = root.join("tracking");
+        std::fs::write(
+            &tracking,
+            "A29FC87B,ntp.example,2,1700000000.0,0.000001,0,0,0,0.001,0.002,0.0001,0.0002,64,Normal\n",
+        )
+        .unwrap();
+        let granularity = trace_granularity_ns();
+        let mut args: Vec<String> = [
+            "--record",
+            &format!("{STREAM}:{SESSION}"),
+            "--archive-time-evidence",
+            "--archive-calibration-journal",
+            journal.to_str().unwrap(),
+            "--archive-trace-record",
+            "50:1",
+            "--archive-trace-clock",
+            &format!("5:boot:{granularity}"),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        Self {
+            dir,
+            root,
+            archive,
+            journal,
+            tracking,
+            time_anchors,
+            granularity,
+            args,
+        }
+    }
+
+    /// Starts the daemon on the driver directory `dir`, its log in `log`.
+    fn start(&self, dir: &Path, log: &Path) -> Daemon {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        Daemon::start(dir, &self.archive, &args, log)
+    }
+
+    /// `karyos-catalog verify --time-requirement` of the archive, as
+    /// anyone runs it: its standard output.
+    fn verify(&self) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+            .arg("verify")
+            .arg(&self.archive)
+            .arg("--time-requirement")
+            .arg(format!("1000000000:{}", self.granularity))
+            .arg("--time-anchors")
+            .arg(format!(
+                "{}={}",
+                hex(&OPERATOR),
+                self.time_anchors.display()
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// The id of the trace recording of the running daemon.
+    fn trace_recording(&self) -> u64 {
+        let mut control = connect(&self.dir);
+        let listing = list(&mut control);
+        listing
+            .recordings
+            .iter()
+            .find(|recorded| recorded.stream_id == 50)
+            .map(|recorded| recorded.recording_id)
+            .unwrap_or_else(|| panic!("{listing:?}"))
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// karyos#1390: the trace recording gets its time evidence, and the
+/// first warning of a record past the declared granularity
+/// (karyos#1377), while `karyosd` runs. Its trace recording is durable at
+/// each seal interval, so its records are sealed within about two of
+/// them, and their entries are produced once the calibration journal has
+/// published past them. One client publishes within one calibration and
+/// one UTC reference, observations that state the declared granularity
+/// and then observations that state 1 ns more; the later calibration and
+/// reference follow. The entries reach the time evidence store and the
+/// warning the log before anything stops the recording or the daemon;
+/// the totals, which follow a stop, are not there yet. When the trace
+/// recording was durable per segment of 128 MiB, a run of this size had
+/// neither before its stop, and a daemon that was killed had none at
+/// all.
+#[test]
+fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, entries_dir, read_sealed};
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    // The wait is longer than this test's feed takes to publish past a
+    // range, on a host however slow.
+    let run = TraceClocked::new(
+        "evidence-while-running",
+        &[
+            "--archive-calibration-wait",
+            "30s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+    );
+    let (archive, journal, tracking) = (&run.archive, &run.journal, &run.tracking);
+    let log_path = run.root.join("daemon.log");
+    let granularity = run.granularity;
+    let mut daemon = run.start(&run.dir, &log_path);
+    let uncertainty = Arc::new(AtomicU64::new(granularity));
+    let mut traced = Traced::with_clock(
+        &run.dir,
+        StatedUncertainty {
+            clock: karyos_trace::HostMonotonicClock::new(1),
+            uncertainty: Arc::clone(&uncertainty),
+        },
+    );
+    traced.connected();
+
+    // One calibration and one UTC reference valid over every record.
+    reference_now(journal, tracking, 60_000);
+    let c1 = calibrate_monotonic(journal, 5_000);
+    let evidence = entries_dir(archive);
+    let before = bytes_under(&evidence);
+    // Within the granularity, then 1 ns past it.
+    traced.publish(20);
+    uncertainty.store(granularity + 1, Ordering::Relaxed);
+    traced.publish(20);
+    assert!(karyos_sys::host_clock::host_monotonic_ns() < c1, "C1 ended");
+    // The later records, past every observation.
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(journal, 5_000);
+    reference_now(journal, tracking, 10_000);
+
+    // While the daemon runs and the recording is active: the entries in
+    // the store, and the first line.
+    until(
+        &mut daemon,
+        &log_path,
+        "time evidence entries of the trace recording while karyosd runs",
+        || bytes_under(&evidence) > before,
+    );
+    until(
+        &mut daemon,
+        &log_path,
+        "the first record past the granularity while karyosd runs",
+        || log(&log_path).contains(PAST_FIRST),
+    );
+    let running = log(&log_path);
+    assert!(!running.contains(PAST_TOTALS), "{running}");
+    // No calibration journal existed when this daemon started, and its
+    // first cycle said so, once.
+    assert_eq!(
+        running
+            .lines()
+            .filter(|line| line.contains(STALE_FEED))
+            .count(),
+        1,
+        "{running}"
+    );
+    let active = run.trace_recording();
+    drop(traced);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+
+    // Once each, whatever the 20 records; the totals at the daemon's stop.
+    let text = log(&log_path);
+    let lines =
+        |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
+    let (first, totals) = (lines(PAST_FIRST), lines(PAST_TOTALS));
+    assert_eq!((first.len(), totals.len()), (1, 1), "{text}");
+    for line in [first[0], totals[0]] {
+        assert!(line.contains(&format!("recording={active} ")), "{text}");
+    }
+    assert!(totals[0].contains("records=20 "), "{text}");
+    // The records within the granularity have entries of the declared
+    // clock, bounded; the others entries of no clock.
+    let entries = read_sealed(StdDisk, archive).unwrap();
+    let (bounded, unbounded): (Vec<&Entry>, Vec<&Entry>) = entries
+        .iter()
+        .partition(|entry| entry.bound_max_ns != NO_BOUND);
+    assert!(!bounded.is_empty() && !unbounded.is_empty(), "{entries:#?}");
+    for entry in &bounded {
+        assert_eq!(entry.recording, active, "{entries:#?}");
+        assert_eq!(entry.clock[..4], [0, 0, 0, 5], "{entries:#?}");
+    }
+    run.remove();
+}
+
+/// karyos#1390, with the recovery seals of karyos#1391: what a kill
+/// leaves of the trace recording once it has seals, and what the next
+/// start makes of it. Three batches: the first has its later calibration
+/// and reference, so its entries are produced while the daemon runs; the
+/// second is sealed and waits for a calibration that never comes; the
+/// third is written just before `SIGKILL`.
+///
+/// After the kill `karyos-catalog verify --time-requirement` reports the
+/// first batch by its entries and the second `uncovered no_evidence`:
+/// sealed without entries, and never backfilled (ADR-0117 point 9). The
+/// next start seals whatever the kill left unsealed, as that start found
+/// it, and produces nothing for the earlier run: verify then reports the
+/// same entries, and every byte of the recording past them `uncovered
+/// no_evidence`, none of it `unsealed`. The daemon carries the
+/// operator's time requirement, as a recording must for verify to name
+/// its uncovered ranges.
+#[test]
+fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    let granularity = trace_granularity_ns();
+    let run = TraceClocked::new(
+        "evidence-after-a-kill",
+        &[
+            "--archive-time-requirement",
+            &format!("5:1000000000:{granularity}"),
+            "--archive-calibration-wait",
+            "30s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+    );
+    let (archive, journal, tracking) = (&run.archive, &run.journal, &run.tracking);
+    let log_path = run.root.join("first.log");
+    let mut daemon = run.start(&run.dir, &log_path);
+    let mut traced = Traced::new(&run.dir);
+    traced.connected();
+
+    // The first batch, within one calibration, then the later records.
+    reference_now(journal, tracking, 60_000);
+    let c1 = calibrate_monotonic(journal, 5_000);
+    let evidence = karyos_archive::integrity::time_evidence::entries_dir(archive);
+    let before = bytes_under(&evidence);
+    traced.publish(20);
+    assert!(karyos_sys::host_clock::host_monotonic_ns() < c1, "C1 ended");
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(journal, 5_000);
+    reference_now(journal, tracking, 10_000);
+    until(
+        &mut daemon,
+        &log_path,
+        "the entries of the first batch while karyosd runs",
+        || bytes_under(&evidence) > before,
+    );
+    let recording = run.trace_recording();
+    // The second batch: sealed while the daemon runs, each seal one more
+    // record of the integrity journal, and no calibration after it.
+    let sealed = |archive: &Path| {
+        std::fs::metadata(archive.join("integrity.journal")).map_or(0, |meta| meta.len())
+    };
+    let seals = sealed(archive);
+    traced.publish(20);
+    until(&mut daemon, &log_path, "a seal of the second batch", || {
+        sealed(archive) > seals
+    });
+    // What the mirror still holds of it is sealed in the intervals that
+    // follow; then the third batch and the kill.
+    std::thread::sleep(Duration::from_millis(1_000));
+    let produced = bytes_under(&evidence);
+    traced.publish(20);
+    std::thread::sleep(Duration::from_millis(20));
+    daemon.0.kill().unwrap();
+    let _ = daemon.0.wait().unwrap();
+    drop(traced);
+    // No entry was produced for the second batch or the third.
+    assert_eq!(bytes_under(&evidence), produced);
+
+    // `[start, end)` of each line of `shown` that begins with `prefix`
+    // and holds `mark`.
+    let ranges = |shown: &str, prefix: &str, mark: &str| -> Vec<(u64, u64)> {
+        shown
+            .lines()
+            .filter(|line| line.starts_with(prefix) && line.contains(mark))
+            .map(|line| {
+                let inside = line
+                    .split_once('[')
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map(|(inside, _)| inside)
+                    .unwrap_or_else(|| panic!("{line}"));
+                let (start, end) = inside.split_once(", ").unwrap_or_else(|| panic!("{line}"));
+                (start.parse().unwrap(), end.parse().unwrap())
+            })
+            .collect()
+    };
+    let time = format!("time recording {recording} [");
+    let integrity = format!("recording {recording} [");
+
+    let killed = run.verify();
+    // The first batch: entries of the declared clock, from the
+    // recording's first byte.
+    let entries = ranges(&killed, &time, " clock 5:");
+    assert!(!entries.is_empty(), "{killed}");
+    assert_eq!(entries[0].0, 0, "{killed}");
+    let covered = entries.iter().map(|(_, end)| *end).max().unwrap_or(0);
+    // The second: sealed, without entries, from where the entries end.
+    let uncovered = ranges(&killed, &time, " uncovered no_evidence");
+    assert_eq!(uncovered.len(), 1, "{killed}");
+    assert_eq!(uncovered[0].0, covered, "{killed}");
+    let sealed_end = ranges(&killed, &integrity, " seal=")
+        .iter()
+        .map(|(_, end)| *end)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(uncovered[0].1, sealed_end, "{killed}");
+
+    // The next start, on a driver directory of its own.
+    let second = dir("evidence-after-a-kill-second");
+    let second_log = run.root.join("second.log");
+    let mut daemon = run.start(&second, &second_log);
+    until(&mut daemon, &second_log, "the start line", || {
+        log(&second_log).contains("karyosd started")
+    });
+    // The first cycle logs what the start sealed.
+    until(&mut daemon, &second_log, "the recovery seals", || {
+        log(&second_log).contains(SEALED_AT_RECOVERY)
+    });
+    assert!(daemon.stop().success(), "{}", log(&second_log));
+
+    let restarted = run.verify();
+    // The entries are the same, and nothing was produced for the earlier
+    // run's recording.
+    assert_eq!(
+        ranges(&restarted, &time, " clock 5:"),
+        entries,
+        "{restarted}"
+    );
+    // Every byte past them is under a seal, none `unsealed`, and is
+    // reported uncovered to the recording's end.
+    assert!(
+        ranges(&restarted, &integrity, " unsealed").is_empty(),
+        "{restarted}"
+    );
+    let end = ranges(&restarted, &integrity, " seal=")
+        .iter()
+        .map(|(_, end)| *end)
+        .max()
+        .unwrap_or(0);
+    assert!(end >= sealed_end, "{restarted}");
+    assert_eq!(
+        ranges(&restarted, &time, " uncovered no_evidence"),
+        [(covered, end)],
+        "{restarted}"
+    );
+    let _ = std::fs::remove_dir_all(&second);
+    run.remove();
+}
+
+/// What the calibration journal holds when a `karyosd` of
+/// [`karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration`]
+/// starts.
+enum StartJournal {
+    /// Never made.
+    Absent,
+    /// One calibration of the trace clock, 300 ms before the start.
+    Calibrated,
+    /// A committed position file of the wrong length, which no read of
+    /// the journal decodes.
+    Damaged,
+}
+
+/// karyos#1390: `karyosd` warns once, in its first cycle, when its start
+/// found no calibration of the declared trace clock newer than the
+/// calibration wait in the calibration journal: none at all, one whose
+/// validity began longer ago, or a journal that could not be read, which
+/// proves nothing either and whose error the line names. With one that
+/// recent it writes no such line.
+#[test]
+fn karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration() {
+    use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    // (the calibration wait, the journal before the start, what the
+    // line says of the newest calibration)
+    let starts = [
+        ("30s", StartJournal::Absent, Some("newest_calibration=none")),
+        ("30s", StartJournal::Calibrated, None),
+        ("100ms", StartJournal::Calibrated, Some(" ms ago")),
+        (
+            "30s",
+            StartJournal::Damaged,
+            Some("newest_calibration=the journal could not be read: Damaged("),
+        ),
+    ];
+    for (index, (wait, journal, newest)) in starts.into_iter().enumerate() {
+        let run = TraceClocked::new(
+            &format!("stale-feed-{index}"),
+            &["--archive-calibration-wait", wait],
+        );
+        match journal {
+            StartJournal::Absent => {}
+            StartJournal::Calibrated => {
+                let _ = calibrate_monotonic(&run.journal, 5_000);
+                // Past the short wait, well within the long one.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            StartJournal::Damaged => {
+                std::fs::create_dir_all(&run.journal).unwrap();
+                std::fs::write(run.journal.join(DURABLE_FILE), [0_u8; 3]).unwrap();
+            }
+        }
+        let log_path = run.root.join("daemon.log");
+        let mut daemon = run.start(&run.dir, &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains("karyosd started")
+        });
+        assert_eq!(
+            probe(&run.dir),
+            ("ready".to_owned(), Some(0)),
+            "{}",
+            log(&log_path)
+        );
+        if newest.is_some() {
+            until(&mut daemon, &log_path, "the line of the stale feed", || {
+                log(&log_path).contains(STALE_FEED)
+            });
+        }
+        assert!(daemon.stop().success(), "{}", log(&log_path));
+        let text = log(&log_path);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(STALE_FEED))
+            .collect();
+        match newest {
+            Some(newest) => {
+                assert_eq!(lines.len(), 1, "{index}:\n{text}");
+                for field in ["WARN", "clock_domain=5 ", newest] {
+                    assert!(lines[0].contains(field), "{index}: {field}: {}", lines[0]);
+                }
+                let wait_ms = if wait == "30s" { 30_000 } else { 100 };
+                assert!(
+                    lines[0].contains(&format!("calibration_wait_ms={wait_ms} ")),
+                    "{index}: {}",
+                    lines[0]
+                );
+            }
+            None => assert!(lines.is_empty(), "{index}:\n{text}"),
+        }
+        run.remove();
+    }
+}
+
 /// ADR-0117 point 5, end to end: a real ring overwrite. karyosd's trace
 /// mirror holds two records while the driver drains a traced client's
 /// burst into it, so the ring overwrites records before the publisher
@@ -1784,19 +2297,46 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
 
 /// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
 /// orchestrator's exec probe does (R-CORE-35): its line and exit status.
-fn probe(dir: &Path) -> (String, Option<i32>) {
+/// A probe's outcome: its line and exit status, which compare with a
+/// `(line, status)` pair, and its standard error, which a failed
+/// comparison prints with them, beside the daemon's log the assertions
+/// print (karyos#1388).
+struct Probed {
+    line: String,
+    status: Option<i32>,
+    stderr: String,
+}
+
+impl PartialEq<(String, Option<i32>)> for Probed {
+    fn eq(&self, (line, status): &(String, Option<i32>)) -> bool {
+        self.line == *line && self.status == *status
+    }
+}
+
+impl std::fmt::Debug for Probed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "({:?}, {:?}), the probe's standard error: {:?}",
+            self.line, self.status, self.stderr
+        )
+    }
+}
+
+fn probe(dir: &Path) -> Probed {
     let output = Command::new(env!("CARGO_BIN_EXE_karyos-tools"))
         .args(["probe", "--dir"])
         .arg(dir)
         .args(["--timeout", "1000"])
         .output()
         .unwrap();
-    (
-        String::from_utf8_lossy(&output.stdout)
+    Probed {
+        line: String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .to_owned(),
-        output.status.code(),
-    )
+        status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
 /// Waits until `seen` holds: for as long as `daemon` runs, and at most
@@ -1816,6 +2356,365 @@ fn until(daemon: &mut Daemon, log_path: &Path, what: &str, mut seen: impl FnMut(
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// What `karyosd` logs when the sealing of a recording stops while it
+/// runs (karyos#1380).
+const SEALING_STOPPED: &str = "archive sealing stopped for these recordings";
+
+/// What it logs, once, when its Archive's start found stopped recordings
+/// unsealed past a loss they recorded (karyos#1380).
+const UNSEALED: &str =
+    "archive recordings are unsealed from where a loss they recorded stopped their sealing";
+
+/// Asks over the control streams for an async recording of the daemon's
+/// stream, as no tool of the repository does; returns its id.
+fn start_async_recording(client: &mut Client<karyos_client::ipc::RemoteClient>) -> u64 {
+    use karyos_archive::recorder::{Mode, OnLap};
+    use karyos_archive::segment::SyncPolicy;
+
+    const CORRELATION: u64 = (0xC3 << 32) | 1;
+    let mut requests = Requests(
+        client
+            .add_concurrent_publication("karyos:ipc", StreamId::new(REQUESTS))
+            .unwrap(),
+    );
+    let mut responses = Responses(
+        client
+            .add_subscription("karyos:ipc", StreamId::new(RESPONSES))
+            .unwrap(),
+    );
+    let mut out = vec![0u8; MAX_REQUEST];
+    let length = ControlMessage::StartRecording(karyos_archive::control::StartRecording {
+        correlation_id: CORRELATION,
+        stream_id: STREAM,
+        session_id: SESSION,
+        mode: Mode::Async {
+            on_lap: OnLap::Resume,
+        },
+        sync_policy: SyncPolicy::Every {
+            interval_ns: 1_000_000,
+        },
+        segment_length: 0,
+        channel: "karyos:ipc",
+    })
+    .encode(&mut out)
+    .unwrap();
+    let start = Instant::now();
+    while !requests.send(&out[..length]) {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "request not sent"
+        );
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut answer = vec![0u8; MAX_ANSWER];
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "no start answer");
+        let _ = client.poll();
+        if let Some(read) = responses.next(&mut answer)
+            && let Ok(ControlMessage::ControlResponse(response)) =
+                ControlMessage::decode(&answer[..read])
+            && response.correlation_id == CORRELATION
+        {
+            assert_eq!(response.code, ResponseCode::Ok, "{}", response.message);
+            return response.id;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The lines of `logged` that hold `what`.
+fn lines_with<'a>(logged: &'a str, what: &str) -> Vec<&'a str> {
+    logged.lines().filter(|line| line.contains(what)).collect()
+}
+
+/// The text of `line` between `from` and the next `to` after it.
+fn between<'a>(line: &'a str, from: &str, to: &str) -> &'a str {
+    let rest = line.split_once(from).map_or("", |(_, rest)| rest);
+    rest.split_once(to).map_or(rest, |(found, _)| found)
+}
+
+/// karyos#1380: `karyosd` writes one warning when the sealing of a
+/// recording stops at a loss the recording recorded, naming the
+/// recording, the range left unsealed and the loss; and one warning at
+/// every later start, naming the same recording, the same start of its
+/// unsealed range and a loss that starts where that one did: a loss the
+/// recording records next to it joins it in the store, so a later line
+/// can name a longer loss than the line written when the sealing
+/// stopped. The recording is one a client asks
+/// for over the control streams in the async mode, the only kind that
+/// records a loss: its reader does not hold the publisher back, and a
+/// publisher that writes faster than the Archive reads laps it. While
+/// the recording has lost nothing no such line is written.
+/// `karyos-catalog verify` reports the same range unsealed, with the
+/// loss as its reason.
+#[test]
+fn karyosd_logs_a_recording_whose_sealing_stopped_at_a_recorded_loss() {
+    const STARTED: &str = "karyosd started";
+
+    let dir = dir("sealing-stopped");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let extra = ["--archive-seal-interval", "10ms"];
+    let log_path = dir.with_extension("first.log");
+    let mut daemon = Daemon::start(&dir, &archive, &extra, &log_path);
+    let mut client = connect(&dir);
+    let recording = start_async_recording(&mut client);
+    let mut publication = client
+        .add_exclusive_publication("karyos:ipc", StreamId::new(STREAM))
+        .unwrap();
+    // A few messages at the Archive's pace: recorded and sealed, and
+    // nothing is logged.
+    let message = [7u8; 1024];
+    let (mut sent, start) = (0u32, Instant::now());
+    while sent < 4 {
+        assert!(start.elapsed() < Duration::from_secs(10), "sent {sent}");
+        let _ = client.poll();
+        match publication.offer(&message) {
+            Ok(_) => sent += 1,
+            Err(OfferError::NotConnected | OfferError::BackPressured | OfferError::AdminAction) => {
+            }
+            Err(error) => panic!("offer: {error}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        lines_with(&log(&log_path), SEALING_STOPPED).is_empty(),
+        "{}",
+        log(&log_path)
+    );
+    // Bursts of several terms, faster than the Archive reads, until it
+    // has recorded a loss and its sealing has stopped there.
+    until(&mut daemon, &log_path, "the stopped sealing's line", || {
+        for _ in 0..512 {
+            let _ = publication.offer(&message);
+        }
+        let _ = client.poll();
+        log(&log_path).contains(SEALING_STOPPED)
+    });
+    // The line is written once for the recording, whatever it loses next.
+    for _ in 0..20 {
+        for _ in 0..512 {
+            let _ = publication.offer(&message);
+        }
+        let _ = client.poll();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(publication);
+    drop(client);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let logged = log(&log_path);
+    let lines = lines_with(&logged, SEALING_STOPPED);
+    assert_eq!(lines.len(), 1, "{logged}");
+    assert!(lines[0].contains("WARN"), "{}", lines[0]);
+    assert!(lines[0].contains("recordings=1 "), "{}", lines[0]);
+    let named = format!("listed=recording {recording} [");
+    assert!(lines[0].contains(&named), "{}", lines[0]);
+    // Where its seals end, and where the loss starts: the same at every
+    // later start. Where the loss ends is not: the recording went on
+    // losing, and a loss that adjoins this one is one loss with it.
+    let sealed = between(lines[0], &named, ",").to_owned();
+    let loss = between(lines[0], ") unsealed: it recorded the loss of [", ",").to_owned();
+    assert!(sealed.parse::<u64>().is_ok(), "{}", lines[0]);
+    assert!(loss.parse::<u64>().is_ok(), "{}", lines[0]);
+    assert!(lines_with(&logged, UNSEALED).is_empty(), "{logged}");
+    let _ = std::fs::remove_file(&log_path);
+
+    let verify = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&verify.stdout).into_owned();
+    let unsealed = format!("recording {recording} [{sealed}, ");
+    let stated = format!(") unsealed unverifiable: the recording recorded the loss of [{loss}, ");
+    assert!(
+        report.lines().any(|line| line.starts_with(&unsealed)
+            && line.contains(&stated)
+            && line.ends_with(
+                "), and its sealing stopped at its last seal before that loss: no seal is \
+                 made of a range that holds one"
+            )),
+        "{unsealed}..{stated}:\n{report}{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    for run in ["second", "third"] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &extra, &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines = lines_with(&logged, UNSEALED);
+        assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+        assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
+        assert!(lines[0].contains("recordings=1 "), "{run}: {}", lines[0]);
+        assert!(
+            lines[0].contains(&format!("{named}{sealed}, ")),
+            "{run}: {sealed}: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains(&format!(") unsealed: it recorded the loss of [{loss}, ")),
+            "{run}: {loss}: {}",
+            lines[0]
+        );
+        assert!(
+            lines_with(&logged, SEALING_STOPPED).is_empty(),
+            "{run}:\n{logged}"
+        );
+        let _ = std::fs::remove_file(&log_path);
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `karyosd` logs, once, when its Archive's start sealed the tails
+/// of recordings an earlier run left open (karyos#1391).
+const SEALED_AT_RECOVERY: &str = "archive start sealed the tails of recordings";
+
+/// A recording a crash left open in `archive`, after those it holds: four
+/// writes of 4096 in two segments of 8192, the first of them sealed and
+/// the rest not, as a run that died after its last interval leaves it.
+fn crashed_unsealed(archive: &Path) -> u64 {
+    use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
+    std::fs::create_dir_all(archive).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut catalog = Catalog::open(StdDisk, archive).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: STREAM,
+            session_id: SESSION,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: StreamFormat {
+                lane: karyos_sys::frame::Lane::ZERO,
+                initial_term_id: 0,
+                mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                source: SourceIncarnation {
+                    driver: [1, 2],
+                    registration: 3,
+                    incarnation: 1,
+                },
+            },
+            required: false,
+        })
+        .unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, archive, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    let mut journal = IntegrityJournal::open(StdDisk, archive).unwrap().journal;
+    for index in 0..4u8 {
+        let bytes = vec![index + 1; 4096];
+        let at = u64::from(index) * 4096;
+        store.append(at, &bytes).unwrap();
+        if index == 0 {
+            journal.seal_segment(id, at, &bytes, false).unwrap();
+        }
+    }
+    store.sync().unwrap();
+    id
+}
+
+/// karyos#1391: the start of `karyosd` seals the tail of a recording a
+/// crash left open, and writes one warning for it with the count of the
+/// recordings, of the seal records and of the bytes; it starts, answers
+/// a probe and stops cleanly. `karyos-catalog verify` then reports the
+/// tail under its seals, one range in each segment, marked
+/// `sealed_at_recovery`, where it reported it `unsealed` before. The next start seals nothing and writes no such
+/// line.
+#[test]
+fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
+    const STARTED: &str = "karyosd started";
+
+    let verify = |archive: &Path| {
+        let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+            .arg("verify")
+            .arg(archive)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let dir = dir("sealed-at-recovery");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    for expected in 1..=2 {
+        assert_eq!(crashed_unsealed(&archive), expected);
+    }
+    let before = verify(&archive);
+    for recording in 1..=2 {
+        assert!(
+            before.contains(&format!(
+                "recording {recording} [4096, 16384) unsealed unverifiable"
+            )),
+            "{before}"
+        );
+    }
+    for (run, sealed) in [("first", true), ("second", false)] {
+        let log_path = dir.with_extension(format!("{run}.log"));
+        let mut daemon = Daemon::start(&dir, &archive, &[], &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains(STARTED)
+        });
+        assert_eq!(
+            probe(&dir),
+            ("ready".to_owned(), Some(0)),
+            "{run}:\n{}",
+            log(&log_path)
+        );
+        assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+        let logged = log(&log_path);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(SEALED_AT_RECOVERY))
+            .collect();
+        if sealed {
+            assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+            assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
+            for field in ["recordings=2 ", "seals=4 ", "bytes=24576 ", "unread=0"] {
+                assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
+            }
+        } else {
+            assert!(lines.is_empty(), "{run}:\n{logged}");
+        }
+        let after = verify(&archive);
+        for recording in 1..=2 {
+            for range in ["[4096, 8192)", "[8192, 16384)"] {
+                let range = format!("recording {recording} {range} ");
+                let line = after
+                    .lines()
+                    .find(|line| line.starts_with(&range))
+                    .unwrap_or_else(|| panic!("{run}: {range}:\n{after}"));
+                assert!(line.contains(" sealed_at_recovery "), "{run}: {line}");
+                assert!(!line.contains("unsealed"), "{run}: {line}");
+            }
+        }
+        assert_eq!(
+            after.matches("sealed_at_recovery").count(),
+            4,
+            "{run}:\n{after}"
+        );
+        let _ = std::fs::remove_file(&log_path);
+    }
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Asks for the stop of `recording` over the control streams, as
@@ -2091,24 +2990,31 @@ fn karyosd_logs_the_sealed_ranges_its_archive_no_longer_holds() {
     }
 }
 
-/// A start that is refused, as it was before karyos#1376 and stated here
-/// by a run: a recording a crash left open whose floor record names a
-/// segment that is gone. The Archive's start recovers an open recording
-/// through its store, and a store that refuses ends the start
-/// (`SegmentError::FloorMissing` here; a store that has lost one file of
-/// a segment's two refuses too, which the next test holds):
-/// `karyosd` prints one line on standard error and exits with status 2,
-/// a startup error, at every start, and writes nothing about the
-/// recording. With the recording's floor record
-/// removed by hand, which is not an operation of any tool, the next start
-/// finds no segment, stops the recording empty and reports everything it
-/// sealed as missing, as for any recording whose files are gone. The
-/// Archive's purge never gives an open recording a floor, so the state is
-/// made by hand.
+/// What `karyosd` logs when its Archive's start left recordings it could
+/// not settle or reconcile (karyos#1384, karyos#1389).
+const UNRECOVERED: &str = "archive recordings the start could not settle or reconcile";
+
+/// karyos#1384 (it refused to start at karyos#1376): a recording a crash
+/// left open whose floor record names a segment that is gone. The Archive
+/// recovers an open recording through its store, and this store refuses
+/// (`SegmentError::FloorMissing`). `karyosd` starts all the same, at every
+/// start: it is ready, writes one error line naming the recording with
+/// the store's error, and no line of missing sealed ranges, since the
+/// recording is not stopped. It lists the recording as recording, with
+/// nothing written past its start, beside the recording it makes at boot
+/// of the same stream. The floor record and the files are left as they
+/// are.
+///
+/// The operator's way out by giving the recording up: its files moved
+/// aside whole, out of the archive directory. The next start finds no
+/// segment of it, stops it empty and reports everything it sealed as
+/// missing, as for any recording whose files are gone, and names nothing
+/// it could not settle. The Archive's purge never gives an open recording
+/// a floor, so the state is made by hand.
 #[test]
-fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
+fn karyosd_starts_past_an_open_recording_whose_floor_segment_is_gone() {
     use karyos_archive::disk::StdDisk;
-    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+    use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
 
     let dir = dir("floor-gone");
     let archive = dir.with_extension("archive");
@@ -2125,74 +3031,222 @@ fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
     }
     let floor = archive.join(format!("{id:016x}.floor"));
     assert!(floor.exists());
+    let error = SegmentError::FloorMissing { floor: 8192 }.to_string();
 
-    does_not_start(
+    let record = format!("{STREAM}:{SESSION}");
+    starts_and_logs_unrecovered(
         &dir,
         &archive,
-        "karyosd: archive agent did not start: Catalog(Segment(FloorMissing { floor: 8192 }))",
+        &["--record", &record],
+        &format!("listed=recording 1 settle: {error}"),
+        |client| {
+            let listing = list(client);
+            let open = listing
+                .recordings
+                .iter()
+                .find(|recorded| recorded.recording_id == id)
+                .unwrap();
+            assert_eq!((open.stream_id, open.start), (STREAM, 0), "{listing:?}");
+            assert!(
+                matches!(open.state, RecordingState::Recording { written: 0, .. }),
+                "{listing:?}"
+            );
+            assert!(
+                listing
+                    .recordings
+                    .iter()
+                    .any(|recorded| recorded.recording_id != id
+                        && recorded.stream_id == STREAM
+                        && matches!(recorded.state, RecordingState::Recording { .. })),
+                "{listing:?}"
+            );
+        },
     );
     assert!(floor.exists());
 
-    std::fs::remove_file(&floor).unwrap();
+    let aside = dir.with_extension("aside");
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::create_dir_all(&aside).unwrap();
+    let prefix = format!("{id:016x}");
+    for entry in std::fs::read_dir(&archive).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            std::fs::rename(archive.join(&name), aside.join(&name)).unwrap();
+        }
+    }
     starts_and_logs_missing(
         &dir,
         &archive,
         "listed=recording 1 [0, 16384) seal record 0",
     );
+    assert!(aside.join(format!("{id:016x}.floor")).exists());
+    let _ = std::fs::remove_dir_all(&aside);
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same refusal by another error of the store (karyos#1376): a
-/// recording a crash left open that has lost one file of a segment's two,
-/// here the index of its first segment. `karyosd` prints one line and
-/// exits with status 2 at every start. With the segment's other file
-/// removed by hand too, which gives up the bytes it held, the segment is
-/// gone whole: the next start recovers the recording, starts and reports
-/// the segment's ranges, at every start.
+/// karyos#1384 (it refused to start at karyos#1376): a recording a crash
+/// left open that has lost one file of a segment's two, here the index of
+/// its first segment (`BadHeader` with `Incomplete`). `karyosd` starts at
+/// every start, writes the one error line naming it with the store's
+/// error, and reports nothing missing; `karyos-catalog verify` names it on
+/// standard error, reports none of its ranges and exits 2. The operator's
+/// way out by
+/// repairing it: the index put back, from a copy. The next start settles
+/// the recording `Recovered` at its end and writes no line.
 #[test]
-fn karyosd_does_not_start_on_an_open_recording_with_one_file_of_a_segment_gone() {
+fn karyosd_starts_past_an_open_recording_with_one_file_of_a_segment_gone() {
+    use karyos_archive::catalog::StopReason;
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
     let dir = dir("half-gone");
     let archive = dir.with_extension("archive");
     let _ = std::fs::remove_dir_all(&archive);
     let id = crashed_sealed(&archive);
-    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.idx", 0))).unwrap();
-    does_not_start(
+    let index = archive.join(format!("{id:016x}-{:016x}.idx", 0));
+    let copy = dir.with_extension("idx");
+    std::fs::rename(&index, &copy).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let error = SegmentStore::recover(StdDisk, &archive, id, geometry, SyncPolicy::PerSegment)
+        .unwrap_err()
+        .to_string();
+    starts_and_logs_unrecovered(
         &dir,
         &archive,
-        "karyosd: archive agent did not start: \
-         Catalog(Segment(BadHeader { base: 0, problem: Incomplete }))",
+        &[],
+        &format!("listed=recording 1 settle: {error}"),
+        |_| {},
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    assert!(err.contains(&format!("recording {id}: ")), "{err}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(&format!("recording {id} [")),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
-    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
-    starts_and_logs_missing(&dir, &archive, "listed=recording 1 [0, 8192) seal record 0");
+    std::fs::rename(&copy, &index).unwrap();
+    starts_and_logs_nothing(&dir, &archive, |client| {
+        let listing = list(client);
+        let settled = listing
+            .recordings
+            .iter()
+            .find(|recorded| recorded.recording_id == id)
+            .unwrap();
+        assert!(
+            matches!(&settled.state, RecordingState::Stopped(stop)
+                if stop.position == 16384 && stop.reason == StopReason::Recovered),
+            "{listing:?}"
+        );
+    });
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Starts `karyosd` twice on `archive`: each start exits with status 2,
-/// a startup error, having printed `line` and nothing else.
-fn does_not_start(dir: &Path, archive: &Path, line: &str) {
-    for run in ["first", "second"] {
-        let log_path = dir.with_extension(format!("{run}.log"));
-        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = daemon.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "{run}: karyosd did not exit:\n{}",
-                log(&log_path)
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let logged = log(&log_path);
-        assert_eq!(status.code(), Some(2), "{run}:\n{logged}");
-        assert_eq!(logged.trim_end(), line, "{run}");
-        let _ = std::fs::remove_file(&log_path);
+/// karyos#1384: a recording a crash left open whose last index the
+/// process may not read (`EACCES`). `karyosd` starts, and its one error
+/// line names the recording with the operating system's error; with the
+/// permission given back, the next start settles it and writes no line.
+/// A process that permissions do not bind (root in a container) cannot
+/// be denied this way, and the test ends there.
+#[test]
+fn karyosd_starts_past_an_open_recording_it_may_not_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = dir("unreadable");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    let id = crashed_sealed(&archive);
+    let index = archive.join(format!("{id:016x}-{:016x}.idx", 8192));
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&index).is_ok() {
+        let _ = std::fs::remove_dir_all(&archive);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
     }
+    starts_and_logs_unrecovered(&dir, &archive, &[], "Permission denied", |_| {});
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+    starts_and_logs_nothing(&dir, &archive, |_| {});
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts `karyosd` twice on `archive`, with `extra` arguments: each
+/// start is ready, runs `check` with a client, stops cleanly and writes
+/// one error line for the
+/// recordings its start could not settle or reconcile, which holds
+/// `listed` and counts one recording, and no line of missing sealed
+/// ranges.
+fn starts_and_logs_unrecovered(
+    dir: &Path,
+    archive: &Path,
+    extra: &[&str],
+    listed: &str,
+    mut check: impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) {
+    for run in ["first", "second"] {
+        let logged = started(dir, archive, extra, run, &mut check);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(UNRECOVERED))
+            .collect();
+        assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+        assert!(lines[0].contains("ERROR"), "{run}: {}", lines[0]);
+        assert!(lines[0].contains("recordings=1 "), "{run}: {}", lines[0]);
+        assert!(lines[0].contains(listed), "{run}: {listed}: {}", lines[0]);
+        assert!(!logged.contains(MISSING), "{run}:\n{logged}");
+    }
+}
+
+/// Starts `karyosd` on `archive`: it is ready, runs `check` with a
+/// client, stops cleanly, and writes no line of recordings it could not
+/// settle and none of missing sealed ranges.
+fn starts_and_logs_nothing(
+    dir: &Path,
+    archive: &Path,
+    mut check: impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) {
+    let logged = started(dir, archive, &[], "repaired", &mut check);
+    assert!(!logged.contains(UNRECOVERED), "{logged}");
+    assert!(!logged.contains(MISSING), "{logged}");
+}
+
+/// Starts `karyosd` on `archive` as `run`, with `extra` arguments, waits
+/// for its start line and a
+/// ready probe, runs `check` with a client, stops it cleanly and returns
+/// its log.
+fn started(
+    dir: &Path,
+    archive: &Path,
+    extra: &[&str],
+    run: &str,
+    check: &mut impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) -> String {
+    let log_path = dir.with_extension(format!("{run}.log"));
+    let mut daemon = Daemon::start(dir, archive, extra, &log_path);
+    until(&mut daemon, &log_path, "the start line", || {
+        log(&log_path).contains("karyosd started")
+    });
+    assert_eq!(
+        probe(dir),
+        ("ready".to_owned(), Some(0)),
+        "{run}:\n{}",
+        log(&log_path)
+    );
+    let mut client = connect(dir);
+    check(&mut client);
+    drop(client);
+    assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+    let logged = log(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    logged
 }
 
 /// Starts `karyosd` twice on `archive`: each start is ready, stops
@@ -2219,6 +3273,7 @@ fn starts_and_logs_missing(dir: &Path, archive: &Path, listed: &str) {
             .collect();
         assert_eq!(lines.len(), 1, "{run}:\n{logged}");
         assert!(lines[0].contains(listed), "{run}: {}", lines[0]);
+        assert!(!logged.contains(UNRECOVERED), "{run}:\n{logged}");
         let _ = std::fs::remove_file(&log_path);
     }
 }
@@ -2711,7 +3766,8 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         "the client that waited for the start: {answer:?}\n{text}"
     );
     client.join().unwrap();
-    assert_eq!(probe(&dir).1, Some(3), "{text}");
+    let probed = probe(&dir);
+    assert_eq!(probed.status, Some(3), "{probed:?}\n{text}");
 
     // The same directories start again: this start is let go.
     let second_log = root.join("second.log");
@@ -3050,8 +4106,11 @@ fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
             "50:1",
             "--archive-trace-clock",
             &trace_clock,
+            // Longer than this test's feed takes to publish past a range:
+            // the ranges are produced while the daemon runs
+            // (karyos#1390).
             "--archive-calibration-wait",
-            "10s",
+            "30s",
             "--archive-seal-interval",
             "200ms",
         ],

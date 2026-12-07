@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use karyos_client::probe::{ProbeError, ProbeReason, ProbeState, probe};
 use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, MAX_PROBES_PER_STEP, SystemClock};
 use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION, probe as wire, refusal};
+use karyos_sys::error::SysError;
 use karyos_sys::ipc::{self, Recv, Sent};
 use karyos_sys::term_bytes::SharedTerms;
 
@@ -27,6 +28,12 @@ fn dir(name: &str) -> PathBuf {
 }
 
 fn driver(dir: &Path, max_clients: usize, max_tools: usize) -> IpcDriver {
+    driver_with(dir, max_clients, max_tools, 5_000_000_000)
+}
+
+/// [`driver`] whose connections have `hello_timeout` ns to say their first
+/// datagram, which also bounds an owed probe answer (karyos#1388).
+fn driver_with(dir: &Path, max_clients: usize, max_tools: usize, hello_timeout: u64) -> IpcDriver {
     EmbeddedDriver::with_ipc(
         DriverConfig {
             max_clients,
@@ -35,7 +42,7 @@ fn driver(dir: &Path, max_clients: usize, max_tools: usize) -> IpcDriver {
         IpcConfig {
             dir: dir.to_path_buf(),
             max_pending_hellos: 8,
-            hello_timeout: 5_000_000_000,
+            hello_timeout,
             max_outbound_per_client: 8,
             fetch_deadline: 5_000_000_000,
             max_exports_per_client: 16,
@@ -301,4 +308,160 @@ fn probes_do_not_move_the_offer_latency() {
             );
         }
     }
+}
+
+/// A send that failed with `errno`, as [`ipc::send`] reports it.
+fn failed(errno: rustix::io::Errno) -> Result<Sent, SysError> {
+    Err(SysError::Os {
+        operation: "sendmsg",
+        errno: errno.raw_os_error(),
+    })
+}
+
+/// karyos#1388: a probe's answer whose send fails for a reason that passes
+/// (a full send buffer, a kernel without memory) is owed, not dropped with
+/// its connection: the probe gets it at a later step. Dropping it showed
+/// the probe an orderly close with no answer, which it reports as an
+/// incompatible driver.
+#[test]
+fn a_probe_answer_not_sent_yet_is_sent_at_a_later_step() {
+    use rustix::io::Errno;
+    let dir = dir("owed");
+    let mut driver = driver(&dir, 4, 4);
+    for (name, first, second) in [
+        ("full", Ok(Sent::WouldBlock), Ok(Sent::WouldBlock)),
+        ("no buffers", failed(Errno::NOBUFS), failed(Errno::NOBUFS)),
+        ("no memory", failed(Errno::NOMEM), Ok(Sent::WouldBlock)),
+    ] {
+        // The answer and its first retry fail; the second retry is sent.
+        driver.fail_next_probe_answers([first, second]);
+        let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
+        assert_eq!(
+            answer.map(|answer| answer.state),
+            Ok(ProbeState::Starting),
+            "{name}"
+        );
+    }
+    // Nothing is owed any more: the next probe is answered at once.
+    let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
+    assert_eq!(answer.map(|answer| answer.state), Ok(ProbeState::Starting));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1388: an answer owed is tried again for `hello_timeout`, its
+/// connection kept open meanwhile, so a probe whose own timeout is shorter
+/// reads no answer in time; past it the connection ends, and a probe that
+/// waits longer reads the close. A send that fails for good (`EPIPE`, the
+/// probe gone) ends its connection at once, as before.
+#[test]
+fn a_probe_answer_owed_is_bounded_by_the_hello_timeout() {
+    use rustix::io::Errno;
+    let dir = dir("owed-bound");
+    let mut driver = driver_with(&dir, 4, 4, 300_000_000);
+    driver.fail_next_probe_answers(core::iter::repeat_with(|| Ok(Sent::WouldBlock)).take(1 << 20));
+    // A probe that waits less than the deadline reads no answer in time,
+    // exit 3, while its answer is still owed.
+    let answer = serving(&mut driver, || probe(&dir, Duration::from_millis(100)));
+    assert!(matches!(answer, Err(ProbeError::Timeout)), "{answer:?}");
+    assert_eq!(driver.owed_probe_answers(), 1);
+    // Past the deadline on the driver's clock the entry is freed.
+    let begun = Instant::now();
+    while driver.owed_probe_answers() > 0 {
+        let _ = driver.do_work().unwrap();
+        assert!(begun.elapsed() < Duration::from_secs(5), "never freed");
+    }
+    // One that waits longer than the deadline reads the close: the kernel
+    // gives no way to show it anything else once its hello is read.
+    let begun = Instant::now();
+    let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
+    assert!(
+        matches!(answer, Err(ProbeError::Incompatible)),
+        "{answer:?}"
+    );
+    assert!(
+        begun.elapsed() >= Duration::from_millis(300),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(driver.owed_probe_answers(), 0);
+    // A gone probe (`EPIPE`): dropped at once, as before.
+    drop(driver);
+    let mut driver = driver_with(&dir, 4, 4, 5_000_000_000);
+    driver.fail_next_probe_answers([failed(Errno::PIPE)]);
+    let begun = Instant::now();
+    let answer = serving(&mut driver, || probe(&dir, Duration::from_secs(5)));
+    assert!(
+        matches!(answer, Err(ProbeError::Incompatible)),
+        "{answer:?}"
+    );
+    assert!(
+        begun.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        begun.elapsed()
+    );
+    assert_eq!(driver.owed_probe_answers(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1388 review: an owed answer ends at its deadline even when the
+/// new probes of every step take all its slots, so it never keeps a place
+/// among the owed past the deadline: its probe reads the close, and every
+/// new probe is answered meanwhile.
+#[test]
+fn an_owed_probe_answer_ends_at_its_deadline_while_new_probes_take_every_slot() {
+    let dir = dir("owed-busy");
+    let mut driver = driver_with(&dir, 4, 4, 300_000_000);
+    // The answer and its retry in the same step fail; no later send does.
+    driver.fail_next_probe_answers([Ok(Sent::WouldBlock), Ok(Sent::WouldBlock)]);
+    let owed = sent(&dir, &probe_hello());
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.owed_probe_answers(), 1);
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(450) {
+        let busy: Vec<OwnedFd> = (0..MAX_PROBES_PER_STEP)
+            .map(|_| sent(&dir, &probe_hello()))
+            .collect();
+        let _ = driver.do_work().unwrap();
+        for (nth, probe) in busy.iter().enumerate() {
+            let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+            let got = ipc::recv(probe.as_fd(), &mut buffer).unwrap();
+            assert!(matches!(got, Recv::Message(_)), "probe {nth}: {got:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(driver.owed_probe_answers(), 0);
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let got = ipc::recv(owed.as_fd(), &mut buffer).unwrap();
+    assert!(matches!(got, Recv::PeerClosed), "{got:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1388: the answers owed are at most `max_pending_hellos` (8
+/// here). The answer of a probe past that bound whose send fails is
+/// dropped with its connection, as every failed answer was before: that
+/// probe reads the close. Four probes a step, so that none is refused
+/// `LIMIT`.
+#[test]
+fn the_probe_answers_owed_are_bounded_by_the_pending_hellos() {
+    let dir = dir("owed-many");
+    let mut driver = driver(&dir, 4, 4);
+    driver.fail_next_probe_answers(core::iter::repeat_with(|| Ok(Sent::WouldBlock)).take(1 << 20));
+    let mut probes = Vec::new();
+    for batch in [4, 4, 2] {
+        for _ in 0..batch {
+            probes.push(sent(&dir, &probe_hello()));
+        }
+        let _ = driver.do_work().unwrap();
+    }
+    assert_eq!(driver.owed_probe_answers(), 8);
+    for (nth, probe) in probes.iter().enumerate() {
+        let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+        let got = ipc::recv(probe.as_fd(), &mut buffer).unwrap();
+        if nth < 8 {
+            assert!(matches!(got, Recv::WouldBlock), "probe {nth}: {got:?}");
+        } else {
+            assert!(matches!(got, Recv::PeerClosed), "probe {nth}: {got:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

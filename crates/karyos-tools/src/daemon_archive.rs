@@ -50,6 +50,7 @@ use karyos_archive::control::{
     self, ControlMessage, ControlResponse, ResponseCode, StartRecording, StopRecording,
 };
 use karyos_archive::disk::StdDisk;
+use karyos_archive::integrity::sealer::{SealedAtRecovery, SealingStop, SealingStopped};
 use karyos_archive::recorder::Mode;
 use karyos_archive::server::{
     ArchiveHost, ControlServer, HostRecording, HostRefusal, MAX_REQUEST, RequestSource,
@@ -563,6 +564,22 @@ pub struct DaemonArchive {
     /// The sealed ranges the agent's start found missing from the archive
     /// directory, still to log; none once logged (karyos#1376).
     missing_at_start: Vec<karyos_archive::integrity::damage::MissingSealed>,
+    /// The recordings the agent's start could not bring to their settled
+    /// state, still to log; none once logged (karyos#1384, karyos#1389).
+    unrecovered_at_start: Vec<karyos_archive::agent::Unrecovered>,
+    /// The stopped recordings the agent's start found unsealed past a loss
+    /// they recorded, still to log; none once logged (karyos#1380).
+    unsealed_at_start: Vec<SealingStopped>,
+    /// The recordings whose sealing stopped while this Archive ran, as
+    /// last logged: a growth is logged (karyos#1380).
+    sealing_stopped: u64,
+    /// What the agent's start sealed at recovery, still to log; nothing
+    /// once logged (karyos#1391).
+    sealed_at_recovery: SealedAtRecovery,
+    /// What the start found in the calibration journal for the declared
+    /// trace clock, when that is nothing newer than the calibration wait,
+    /// still to log; `None` once logged (karyos#1390).
+    stale_trace_feed: Option<StaleTraceFeed>,
     /// The trace mirror's publisher (`--archive-trace-record`, ADR-0117).
     trace: Option<DaemonTrace>,
     /// How long the trace recording's stop may wait for the calibration
@@ -729,7 +746,7 @@ impl DaemonArchive {
         };
         // The agent's start waits for the disk and for the agent, on its
         // own thread; the driver stays here and is served meanwhile.
-        let agent = {
+        let (agent, stale_trace_feed) = {
             let options = options.clone();
             serving_while(&mut driver, &mut serve, move || {
                 start_agent(&options, declared)
@@ -742,6 +759,9 @@ impl DaemonArchive {
             agent.recordings_in_conflict_at_start(),
         );
         let missing_at_start = agent.sealed_ranges_missing_at_start();
+        let unrecovered_at_start = agent.recordings_unrecovered_at_start();
+        let unsealed_at_start = agent.sealing_stopped_at_start();
+        let sealed_at_recovery = agent.sealed_at_recovery();
         let host = DaemonHost {
             inner: DriverHost::new(driver),
             dir: options.dir.clone(),
@@ -758,6 +778,11 @@ impl DaemonArchive {
             chained_at_start,
             conflict_at_start,
             missing_at_start,
+            unrecovered_at_start,
+            unsealed_at_start,
+            sealing_stopped: 0,
+            sealed_at_recovery,
+            stale_trace_feed,
             trace,
             trace_wait: options
                 .trace
@@ -774,7 +799,7 @@ impl DaemonArchive {
             let record = RecordOption {
                 stream_id: trace.stream_id,
                 session_id: trace.session_id,
-                sync: karyos_archive::segment::SyncPolicy::PerSegment,
+                sync: trace_sync(options.seal_interval),
             };
             archive.requester.ask(Asked::Start(record), "karyos:ipc");
         }
@@ -828,6 +853,11 @@ impl DaemonArchive {
         self.report_signing();
         self.report_chained_at_start();
         self.report_missing_at_start();
+        self.report_sealed_at_recovery();
+        self.report_stale_trace_feed();
+        self.report_unsealed_at_start();
+        self.report_unrecovered_at_start();
+        self.report_sealing_stopped();
         // A request served counts as work, so the idle strategy does not
         // back off while requests arrive.
         work.map(|work| {
@@ -922,6 +952,137 @@ impl DaemonArchive {
         );
     }
 
+    /// Logs, once, the recordings the agent's start could not bring to
+    /// their settled state
+    /// ([`ArchiveHandle::recordings_unrecovered_at_start`]; karyos#1384,
+    /// karyos#1389): one error, whatever their number, with the count of
+    /// the recordings and the first [`UNRECOVERED_LOGGED`] named, each as
+    /// `recording R <cause>: <error>`, the cause being `settle`, `offload
+    /// reconcile` or `purge reconcile`. The handle holds them all. The
+    /// Archive started and records; each such recording is left with no
+    /// stop written, and every start tries it again and writes the line
+    /// for as long as one is left. A step that failed part way leaves
+    /// what a crash at that point leaves, which a later start completes.
+    /// A file whose immutable attribute a failed offload reconcile could
+    /// not put back is named. A repair made while the Archive runs takes
+    /// effect at the next start.
+    ///
+    /// A start that left none logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_unrecovered_at_start(&mut self) {
+        let unrecovered = std::mem::take(&mut self.unrecovered_at_start);
+        if unrecovered.is_empty() {
+            return;
+        }
+        let (recordings, listed) = unrecovered_logged(&unrecovered);
+        tracing::error!(
+            recordings,
+            listed = %listed,
+            "archive recordings the start could not settle or reconcile: each is left with \
+             no stop written, and refused where its state is unknown; a step that failed \
+             part way leaves what a crash at that point leaves, which a later start \
+             completes; a file whose immutable attribute could not be put back is named \
+             and stays without it until a start reconciles its recording; the Archive \
+             started and records, every start tries each again and \
+             reports this, and a repair takes effect at the next start"
+        );
+    }
+
+    /// Logs, once, what the agent's start sealed at recovery
+    /// ([`ArchiveHandle::sealed_at_recovery`]; ADR-0132, karyos#1391):
+    /// one warning with the count of the recordings whose tail it sealed,
+    /// of the seal records it made and of the bytes they cover, and the
+    /// count of the recordings left with an unsealed tail: the directory
+    /// did not serve it, or its bytes do not match the checksums the
+    /// recording's index holds of them. An earlier run ended without an orderly stop
+    /// and left those tails with no seal; the seals made now attest the
+    /// bytes as this start found them.
+    ///
+    /// A start that sealed nothing and left nothing logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_sealed_at_recovery(&mut self) {
+        let sealed = std::mem::take(&mut self.sealed_at_recovery);
+        if sealed.seals == 0 && sealed.unread == 0 {
+            return;
+        }
+        tracing::warn!(
+            recordings = sealed.recordings,
+            seals = sealed.seals,
+            bytes = sealed.bytes,
+            unread = sealed.unread,
+            "archive start sealed the tails of recordings that an earlier run left open \
+             and unsealed: these seals attest the bytes as this start found them, not as \
+             they were written, and `karyos-catalog verify` marks their ranges \
+             `sealed_at_recovery`; `unread` counts the recordings left with an unsealed \
+             tail, which the directory did not serve or whose bytes do not match the \
+             checksums of the recording's index"
+        );
+    }
+
+    /// Logs, once, the stopped recordings the agent's start found with
+    /// their sealed ranges ending at a loss they recorded
+    /// ([`ArchiveHandle::sealing_stopped_at_start`]; karyos#1380): one
+    /// warning, whatever their number, with their count and the first
+    /// [`UNSEALED_LOGGED`] named, each as `recording R [sealed, end)
+    /// unsealed: it recorded the loss of [from, to)`. The handle holds
+    /// them all. Every start writes the line for as long as such a
+    /// recording is in the catalog: nothing seals those bytes later.
+    ///
+    /// A start that found none logs nothing. As
+    /// [`Self::report_chained_at_start`], the first cycle logs it: the
+    /// start cannot.
+    fn report_unsealed_at_start(&mut self) {
+        let unsealed = std::mem::take(&mut self.unsealed_at_start);
+        if unsealed.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            recordings = unsealed.len(),
+            listed = %sealing_stops_logged(&unsealed),
+            "archive recordings are unsealed from where a loss they recorded stopped their \
+             sealing: no seal covers these ranges, which `karyos-catalog verify` reports \
+             `unsealed`; the Archive started and records, and every start reports this"
+        );
+    }
+
+    /// Logs the recordings whose sealing stopped since the last cycle
+    /// ([`ArchiveHandle::sealing_stopped`]; karyos#1380): one warning for
+    /// those a cycle finds, with their count and the first
+    /// [`UNSEALED_LOGGED`] named with the reason: a loss the recording
+    /// recorded, which stops the sealing for good; a store that could
+    /// not be read, which stops it for this run, the next start sealing
+    /// a recording whose store failed as it finds it (ADR-0132); or a
+    /// read that failed, which the Archive tries again and may seal.
+    fn report_sealing_stopped(&mut self) {
+        let agent = self.server.agent();
+        let stopped = agent.sealing_stopped();
+        if stopped <= self.sealing_stopped {
+            return;
+        }
+        // The count was read first: every stop it counts is kept by now,
+        // and one kept since is the next cycle's, with its count.
+        let stops = agent.sealing_stops();
+        let logged = usize::try_from(self.sealing_stopped).unwrap_or(usize::MAX);
+        let counted = usize::try_from(stopped)
+            .unwrap_or(usize::MAX)
+            .min(stops.len());
+        // Past what the handle keeps, the count alone is logged.
+        let new = stops.get(logged..counted).unwrap_or_default();
+        tracing::warn!(
+            recordings = stopped.saturating_sub(self.sealing_stopped),
+            listed = %sealing_stops_logged(new),
+            "archive sealing stopped for these recordings: the range that was due could \
+             not be read from the recording's store, and nothing of the recording past \
+             its last seal is sealed; the recording goes on, and `karyos-catalog verify` \
+             reports the range `unsealed`. A recorded loss stops the sealing for good; a \
+             read that failed is tried again at every seal interval, and the range is \
+             sealed if a later read succeeds"
+        );
+        self.sealing_stopped = stopped;
+    }
+
     /// Logs the head signing's alarm when it changes: records uncovered
     /// past `--archive-anchor-interval` are a warning with the coverage
     /// lag, and their coverage again is logged too (karyos#1031).
@@ -949,6 +1110,37 @@ impl DaemonArchive {
         }
     }
 
+    /// Logs, once, that the start found no calibration of the declared
+    /// trace clock newer than the calibration wait in the calibration
+    /// journal ([`stale_trace_feed`]; karyos#1390): one warning with the
+    /// clock's domain, the wait and the newest calibration it found, how
+    /// long ago its validity began, `none`, or that the journal could not
+    /// be read. The trace recording's entries are produced while the
+    /// daemon runs, each sealed range waiting at most the calibration wait
+    /// for the journal to publish past its records, so a journal fed less
+    /// often than the wait gives `no_evidence`; the line names that rule.
+    /// It says what the journal held at the start and nothing of later:
+    /// a producer that starts after the daemon gets the line too.
+    ///
+    /// A start that found such a calibration, or declares no trace clock,
+    /// logs nothing. As [`Self::report_chained_at_start`], the first cycle
+    /// logs it: the start cannot.
+    fn report_stale_trace_feed(&mut self) {
+        let Some(stale) = self.stale_trace_feed.take() else {
+            return;
+        };
+        tracing::warn!(
+            clock_domain = stale.domain,
+            calibration_wait_ms = stale.wait_ms,
+            newest_calibration = %stale.newest,
+            "the calibration journal held no calibration of the trace clock newer than \
+             --archive-calibration-wait when karyosd started: each sealed range of the trace \
+             recording waits that long for a calibration and a UTC reference made after its \
+             records and is then written no_evidence, so the wait must be longer than the \
+             interval between the journal's records"
+        );
+    }
+
     /// Logs the trace records that only their own uncertainty put out of
     /// session (ADR-0117, point 2; karyos#1377), as the agent reports
     /// them ([`ArchiveHandle::trace_records_past_granularity`]): each
@@ -960,16 +1152,16 @@ impl DaemonArchive {
     /// the recording's totals once it stopped. Never a line per record,
     /// and nothing for a recording whose records are all in session. A
     /// record is reported when its entry is produced, so once the range
-    /// that holds it is sealed. The trace recording is durable per
-    /// segment and its segments are 128 MiB, about 466,000 records of 288
-    /// bytes: that is at the close of the record's segment or, for most
-    /// runs, at the recording's stop, where both lines are written, in
-    /// this order (karyos#1390 asks for it sooner). A stop asked for
-    /// over the control streams is such a stop: this reading, in the
-    /// daemon's cycle, then writes both lines while the daemon runs,
-    /// and the reading at the daemon's shutdown writes those of the
-    /// recordings its own stop ended. A cycle that finds the reports
-    /// unchanged reads one atomic.
+    /// that holds it is sealed and the calibration journal has published
+    /// past it, or the calibration wait has passed. The trace recording
+    /// is durable at each seal interval ([`trace_sync`]; karyos#1390), so
+    /// its records are sealed while the daemon runs, within about two
+    /// seal intervals, and the first line is written then, by this
+    /// reading in the daemon's cycle. The totals follow the recording's
+    /// stop: one asked for over the control streams, which this reading
+    /// writes while the daemon runs, or the daemon's own, whose
+    /// recordings' totals the reading at its shutdown writes. A cycle
+    /// that finds the reports unchanged reads one atomic.
     fn report_trace_past(&mut self) {
         let changes = self.trace_past.changes();
         if changes == self.trace_past_seen {
@@ -1082,7 +1274,9 @@ impl DaemonArchive {
 /// calibration source and the trace recording it starts next, `declared`
 /// its clock. Everything here waits for the disk or for the agent, and
 /// nothing needs the driver: [`DaemonArchive::start`] runs it on a thread
-/// of its own.
+/// of its own. With the agent it returns what the calibration journal
+/// held for the declared clock, when that is nothing newer than the
+/// calibration wait ([`stale_trace_feed`]).
 ///
 /// # Errors
 ///
@@ -1090,7 +1284,7 @@ impl DaemonArchive {
 fn start_agent(
     options: &ArchiveOptions,
     declared: Option<karyos_archive::integrity::time_producer::EventClock>,
-) -> Result<ArchiveHandle, ArchiveStartError> {
+) -> Result<(ArchiveHandle, Option<StaleTraceFeed>), ArchiveStartError> {
     if options.time_evidence {
         let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
         std::fs::create_dir_all(&entries)
@@ -1128,7 +1322,134 @@ fn start_agent(
             ))
             .map_err(|error| ArchiveStartError::Agent(format!("--archive-trace-clock: {error}")))?;
     }
-    Ok(agent)
+    Ok((agent, stale_trace_feed(options, declared.as_ref())))
+}
+
+/// The trace recording's sync policy (karyos#1390): durable at each seal
+/// interval. The Archive seals what is durable, and a seal is what gives
+/// a range its time evidence entries and, with them, the warnings of the
+/// records past the declared granularity (karyos#1377). A recording that
+/// is durable per segment has neither before its first segment of 128 MiB
+/// ends or it stops; durable at each `seal_interval`, a trace record is
+/// sealed within about two of them while the daemon runs. The interval
+/// is the seal interval: the trace recording has no option of its own
+/// for it. A zero `seal_interval`, which `--archive-seal-interval`
+/// refuses, would be one nanosecond here: the control path refuses an
+/// interval of zero.
+fn trace_sync(seal_interval: std::time::Duration) -> karyos_archive::segment::SyncPolicy {
+    karyos_archive::segment::SyncPolicy::Every {
+        interval_ns: u64::try_from(seal_interval.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1),
+    }
+}
+
+/// What a start found in the calibration journal for the declared trace
+/// clock, when that is nothing newer than the calibration wait
+/// (karyos#1390).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StaleTraceFeed {
+    /// The declared clock's domain.
+    domain: u64,
+    /// The calibration wait, in ms.
+    wait_ms: u64,
+    /// The newest calibration of the clock: how long ago its validity
+    /// began, `none`, or that the journal could not be read.
+    newest: String,
+}
+
+/// How recent the newest calibration of a clock is among a calibration
+/// journal's records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraceFeed {
+    /// Its validity began within the wait.
+    Fresh,
+    /// Its validity began this long ago, in ns: longer than the wait.
+    Stale(u64),
+    /// The records hold no calibration of the clock.
+    Empty,
+}
+
+/// How recent the newest calibration from `clock` is in `records`, a
+/// calibration journal's, at `now`, a time of that clock in ns
+/// (`CLOCK_MONOTONIC` for the trace clock): [`TraceFeed::Fresh`] when its
+/// validity began within `wait` before `now`. Records of another clock,
+/// UTC reference records and records that do not decode count for
+/// nothing.
+fn trace_feed(
+    records: &[[u64; karyos_trace::clocks::CALIBRATION_WORDS]],
+    clock: &karyos_archive::integrity::time_producer::EventClock,
+    now: u64,
+    wait: std::time::Duration,
+) -> TraceFeed {
+    use karyos_trace::clocks::record::ClockRecord;
+
+    let [low, high, journal, domain, epoch] = clock.clock;
+    let declared = karyos_trace::clocks::ClockKey {
+        observer: karyos_trace::journal::ObserverId {
+            driver: [low, high],
+            journal,
+        },
+        domain,
+        epoch,
+    };
+    let newest = records
+        .iter()
+        .filter_map(|words| match ClockRecord::decode(words) {
+            Ok(ClockRecord::Calibration(calibration)) if calibration.from == declared => {
+                Some(calibration.valid_from)
+            }
+            _ => None,
+        })
+        .max();
+    let wait = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
+    match newest.map(|began| now.saturating_sub(began)) {
+        Some(age) if age <= wait => TraceFeed::Fresh,
+        Some(age) => TraceFeed::Stale(age),
+        None => TraceFeed::Empty,
+    }
+}
+
+/// What the calibration journal `options` name holds for `declared`, the
+/// trace recording's clock, when that is nothing newer than the
+/// calibration wait (karyos#1390): read once, here, at the start. `None`
+/// when it holds a calibration of the clock whose validity began within
+/// the wait, and without a declared clock or a journal.
+///
+/// The trace recording's entries are produced while the daemon runs:
+/// each sealed range waits at most the calibration wait for the journal
+/// to publish past its records, a calibration of the declared clock and
+/// a UTC reference whose validities begin after them, and is then
+/// written `no_evidence` (ADR-0117, points 6 and 7). A journal fed less
+/// often than the wait therefore gives `no_evidence` for most ranges,
+/// and a journal with nothing that recent at a start is the sign of it
+/// the daemon can see. A journal that cannot be read is reported as
+/// such: nothing is proven from it either.
+fn stale_trace_feed(
+    options: &ArchiveOptions,
+    declared: Option<&karyos_archive::integrity::time_producer::EventClock>,
+) -> Option<StaleTraceFeed> {
+    let (trace, clock, journal) = (
+        options.trace.as_ref()?,
+        declared?,
+        options.calibration_journal.as_deref()?,
+    );
+    let read = karyos_archive::integrity::calibration_journal::read(StdDisk, journal);
+    let now = karyos_sys::host_clock::host_monotonic_ns();
+    let newest = match read {
+        Err(error) => format!("the journal could not be read: {error:?}"),
+        Ok(read) => match trace_feed(&read.records, clock, now, trace.calibration_wait) {
+            TraceFeed::Fresh => return None,
+            TraceFeed::Stale(age) => format!("{} ms ago", age / 1_000_000),
+            TraceFeed::Empty => "none".to_owned(),
+        },
+    };
+    let [.., domain, _] = clock.clock;
+    Some(StaleTraceFeed {
+        domain,
+        wait_ms: u64::try_from(trace.calibration_wait.as_millis()).unwrap_or(u64::MAX),
+        newest,
+    })
 }
 
 /// The recordings one conflict line lists at most (karyos#1365).
@@ -1140,6 +1461,80 @@ const MISSING_LOGGED: usize = 8;
 /// A missing sealed range: its recording, start, end and first seal
 /// record.
 type MissingRange = (u64, u64, u64, u64);
+
+/// The recordings one line of recordings the start could not settle or
+/// reconcile names at most (karyos#1384).
+const UNRECOVERED_LOGGED: usize = 8;
+
+/// What the line of recordings the start could not settle or reconcile
+/// says of `unrecovered`, which is in order of recording: how many
+/// recordings they are, and the first [`UNRECOVERED_LOGGED`] entries, each
+/// as `recording R <cause>: <error>`.
+fn unrecovered_logged(unrecovered: &[karyos_archive::agent::Unrecovered]) -> (usize, String) {
+    use std::fmt::Write as _;
+
+    let mut recordings = 0_usize;
+    let mut last = None;
+    let mut listed = String::new();
+    for (index, one) in unrecovered.iter().enumerate() {
+        if last != Some(one.recording) {
+            recordings = recordings.saturating_add(1);
+            last = Some(one.recording);
+        }
+        if index < UNRECOVERED_LOGGED {
+            if index > 0 {
+                listed.push_str("; ");
+            }
+            // Writing to a `String` does not fail.
+            let _ = write!(
+                listed,
+                "recording {} {}: {}",
+                one.recording,
+                one.cause.word(),
+                one.error
+            );
+        }
+    }
+    (recordings, listed)
+}
+
+/// The recordings one line of stopped sealing names at most
+/// (karyos#1380).
+const UNSEALED_LOGGED: usize = 8;
+
+/// What a line of stopped sealing says of `stops`: the first
+/// [`UNSEALED_LOGGED`] of them, each as `recording R [sealed, end)
+/// unsealed: ` and its reason: `it recorded the loss of [from, to)`,
+/// `a read of its store failed, and is tried again at every seal
+/// interval` for a recording that goes on, or `its store could not be
+/// read` for one that ended so.
+fn sealing_stops_logged(stops: &[SealingStopped]) -> String {
+    use std::fmt::Write as _;
+
+    let mut listed = String::new();
+    for (index, stopped) in stops.iter().take(UNSEALED_LOGGED).enumerate() {
+        if index > 0 {
+            listed.push_str("; ");
+        }
+        // Writing to a `String` does not fail.
+        let _ = write!(
+            listed,
+            "recording {} [{}, {}) unsealed: ",
+            stopped.recording, stopped.sealed, stopped.end
+        );
+        let _ = match stopped.reason {
+            SealingStop::RecordedLoss { from, to } => {
+                write!(listed, "it recorded the loss of [{from}, {to})")
+            }
+            SealingStop::ReadFailed => write!(
+                listed,
+                "a read of its store failed, and is tried again at every seal interval"
+            ),
+            _ => write!(listed, "its store could not be read"),
+        };
+    }
+    listed
+}
 
 /// What the line of missing sealed ranges says of `missing`, which is in
 /// order of recording: how many recordings they are of, and the first
@@ -1619,6 +2014,114 @@ mod tests {
         assert_eq!(clock(1).granularity, 1000);
     }
 
+    /// karyos#1390: the trace recording is durable at the seal interval,
+    /// whatever that is, and never by an interval of zero, which the
+    /// control path refuses.
+    #[test]
+    fn the_trace_recording_syncs_at_the_seal_interval() {
+        use karyos_archive::segment::SyncPolicy;
+        use std::time::Duration;
+
+        assert_eq!(
+            trace_sync(crate::args::DEFAULT_ARCHIVE_SEAL_INTERVAL),
+            SyncPolicy::Every {
+                interval_ns: 1_000_000_000
+            }
+        );
+        assert_eq!(
+            trace_sync(Duration::from_millis(200)),
+            SyncPolicy::Every {
+                interval_ns: 200_000_000
+            }
+        );
+        assert_eq!(
+            trace_sync(Duration::ZERO),
+            SyncPolicy::Every { interval_ns: 1 }
+        );
+        assert_eq!(
+            trace_sync(Duration::MAX),
+            SyncPolicy::Every {
+                interval_ns: u64::MAX
+            }
+        );
+    }
+
+    /// karyos#1390: the calibration feed of the declared trace clock is
+    /// fresh when the journal's records hold a calibration from that very
+    /// clock whose validity began within the wait; the newest one decides,
+    /// and a calibration of another clock, a UTC reference record and a
+    /// record that does not decode count for nothing.
+    #[test]
+    fn a_trace_feed_is_fresh_by_its_newest_calibration_of_the_declared_clock() {
+        use karyos_archive::integrity::time_producer::EventClock;
+        use karyos_trace::clocks::{Calibration, ClockKey};
+        use karyos_trace::journal::ObserverId;
+        use std::time::Duration;
+
+        const SECOND: u64 = 1_000_000_000;
+        let key = |domain, epoch| ClockKey {
+            observer: ObserverId {
+                driver: [0, 0],
+                journal: 0,
+            },
+            domain,
+            epoch,
+        };
+        let calibration = |from: ClockKey, valid_from: u64| {
+            Calibration {
+                from,
+                to: key(1, 0),
+                reference: valid_from,
+                offset: 0,
+                offset_uncertainty: 0,
+                drift: 0,
+                drift_uncertainty: 0,
+                valid_from,
+                valid_to: valid_from + SECOND,
+            }
+            .encode()
+            .unwrap()
+        };
+        let declared = EventClock {
+            clock: [0, 0, 0, 5, 77],
+            granularity: 1000,
+        };
+        let (now, wait) = (100 * SECOND, Duration::from_secs(10));
+        let feed = |records: &[[u64; 18]]| trace_feed(records, &declared, now, wait);
+
+        assert_eq!(feed(&[]), TraceFeed::Empty);
+        // Another epoch, another domain: not the declared clock's.
+        let (other_epoch, other_domain) = (
+            calibration(key(5, 78), 99 * SECOND),
+            calibration(key(6, 77), 99 * SECOND),
+        );
+        assert_eq!(feed(&[other_epoch, other_domain]), TraceFeed::Empty);
+        // A record of no known type, and one of a known type that is
+        // refused, beside nothing else.
+        let mut refused = calibration(key(5, 77), 99 * SECOND);
+        refused[0] |= 1 << 8;
+        assert_eq!(feed(&[[0xFF; 18], refused]), TraceFeed::Empty);
+        // The declared clock's, begun exactly the wait ago: fresh.
+        let at_the_wait = calibration(key(5, 77), 90 * SECOND);
+        assert_eq!(feed(&[at_the_wait]), TraceFeed::Fresh);
+        // One nanosecond older: stale, with its age.
+        let older = calibration(key(5, 77), 90 * SECOND - 1);
+        assert_eq!(feed(&[older]), TraceFeed::Stale(10 * SECOND + 1));
+        // The newest decides, wherever it is among the records.
+        assert_eq!(feed(&[at_the_wait, older]), TraceFeed::Fresh);
+        assert_eq!(feed(&[older, at_the_wait, other_epoch]), TraceFeed::Fresh);
+        // One that begins after now is fresh.
+        assert_eq!(
+            feed(&[calibration(key(5, 77), 101 * SECOND)]),
+            TraceFeed::Fresh
+        );
+        // A wait of zero: only a calibration that begins at now or later.
+        assert_eq!(
+            trace_feed(&[at_the_wait], &declared, now, Duration::ZERO),
+            TraceFeed::Stale(10 * SECOND)
+        );
+    }
+
     /// karyos#1377: a recording's first record past the declared
     /// granularity is due one line, its totals one more once it stopped
     /// or at the daemon's last reading, and no report is due either twice.
@@ -1675,6 +2178,68 @@ mod tests {
         assert_eq!(named[7], "recording 7 [0, 8) seal record 70");
         let (recordings, listed) = missing_logged(&ranges[..8]);
         assert_eq!((recordings, listed.split("; ").count()), (7, 8));
+    }
+
+    /// The line of recordings the start could not settle or reconcile
+    /// counts the recordings and names the first entries,
+    /// [`UNRECOVERED_LOGGED`] at most, with their cause words (karyos#1384,
+    /// karyos#1389).
+    #[test]
+    fn an_unrecovered_line_counts_recordings_and_names_at_most_its_cap() {
+        use karyos_archive::agent::{Unrecovered, UnrecoveredCause};
+        let one =
+            |recording, cause, error: &str| Unrecovered::new(recording, cause, error.to_owned());
+        assert_eq!(UNRECOVERED_LOGGED, 8);
+        assert_eq!(unrecovered_logged(&[]), (0, String::new()));
+        assert_eq!(
+            unrecovered_logged(&[one(3, UnrecoveredCause::Settle, "denied")]),
+            (1, "recording 3 settle: denied".to_owned())
+        );
+        // Recording 1 twice, then one entry of each of 2 to 11.
+        let mut all = vec![
+            one(1, UnrecoveredCause::OffloadReconcile, "a"),
+            one(1, UnrecoveredCause::PurgeReconcile, "b"),
+        ];
+        all.extend((2..=11).map(|recording| one(recording, UnrecoveredCause::Settle, "c")));
+        let (recordings, listed) = unrecovered_logged(&all);
+        assert_eq!(recordings, 11);
+        let named: Vec<&str> = listed.split("; ").collect();
+        assert_eq!(named.len(), 8, "{listed}");
+        assert_eq!(named[0], "recording 1 offload reconcile: a");
+        assert_eq!(named[1], "recording 1 purge reconcile: b");
+        assert_eq!(named[7], "recording 7 settle: c");
+    }
+
+    /// A line of stopped sealing names each recording with its unsealed
+    /// range and its reason, [`UNSEALED_LOGGED`] at most, in the order
+    /// given (karyos#1380).
+    #[test]
+    fn a_line_of_stopped_sealing_names_at_most_its_cap_with_each_reason() {
+        fn stopped(recording: u64, reason: SealingStop) -> SealingStopped {
+            SealingStopped::new(recording, 4096, 8192, reason)
+        }
+        assert_eq!(UNSEALED_LOGGED, 8);
+        assert_eq!(sealing_stops_logged(&[]), String::new());
+        let loss = SealingStop::RecordedLoss {
+            from: 4160,
+            to: 5120,
+        };
+        assert_eq!(
+            sealing_stops_logged(&[
+                stopped(3, loss),
+                stopped(5, SealingStop::Unreadable),
+                stopped(6, SealingStop::ReadFailed)
+            ]),
+            "recording 3 [4096, 8192) unsealed: it recorded the loss of [4160, 5120); \
+             recording 5 [4096, 8192) unsealed: its store could not be read; \
+             recording 6 [4096, 8192) unsealed: a read of its store failed, and is tried \
+             again at every seal interval"
+        );
+        let many: Vec<SealingStopped> = (1..=11).map(|id| stopped(id, loss)).collect();
+        let listed = sealing_stops_logged(&many);
+        let named: Vec<&str> = listed.split("; ").collect();
+        assert_eq!(named.len(), 8, "{listed}");
+        assert!(named[7].starts_with("recording 8 "), "{listed}");
     }
 
     /// An unreadable archive directory refuses the recording, never

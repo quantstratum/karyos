@@ -1194,8 +1194,10 @@ pub enum ExportRefusal {
 ///
 /// A clock without a valid calibration reads as unavailable with a reason,
 /// never as a number, and no latency is derived here (`karyos_trace`'s
-/// clocks module). Until karyos#118 produces calibrations, the agent sees
-/// none: `calibrations` is empty with `calibrations_unavailable`
+/// clocks module). The agent reads no calibration source (calibrations
+/// are produced by `karyos-tools calibrate`, karyos#749, and the agent
+/// does not read them), so it sees none: `calibrations` is empty with
+/// `calibrations_unavailable`
 /// `"no_producer"`, and every clock's calibration is unavailable, which a
 /// clocks view shows as "no cross-host calibration" rather than hiding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1214,7 +1216,7 @@ pub struct ClocksRead {
     /// Every calibration the agent can see.
     pub calibrations: Vec<CalibrationView>,
     /// Why `calibrations` is empty when no source of them exists:
-    /// `"no_producer"` until karyos#118; `None` when the agent reads a
+    /// `"no_producer"` while the agent reads no source; `None` when it reads a
     /// source, so an empty list then means none was published.
     pub calibrations_unavailable: Option<&'static str>,
 }
@@ -1269,7 +1271,7 @@ pub enum CalibrationState {
 #[non_exhaustive]
 pub enum CalibrationUnavailable {
     /// No calibration from the clock (`"no_calibration"`): the state of
-    /// every clock until karyos#118.
+    /// every clock while the agent reads no calibration source.
     NoCalibration,
     /// The clock has no observed time to check one against
     /// (`"not_observed"`).

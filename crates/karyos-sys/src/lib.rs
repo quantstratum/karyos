@@ -10,9 +10,11 @@
 //! of memory (`atomic_view`), with a heap backing; and, on Linux, a
 //! size-sealed `memfd` mapping viewed only as atomic words (`mmap`). Term byte
 //! access exists in `term_memory` (one heap term, never reused) and in
-//! `log_buffer` (one lane in heap memory with exclusive publication, loans,
-//! rotation, reclamation, cleaning and reuse, for the embedded mode).
-//! Attaching to another process's mapping does not exist yet.
+//! `log_buffer` (one lane, with exclusive and concurrent publication,
+//! loans, rotation, reclamation, cleaning and reuse), whose backing is
+//! heap memory or, on Linux, a shared region a driver creates and a
+//! participant in another process attaches to (`LogBuffer::attach`; the
+//! regions and descriptor passing are `ipc`'s).
 //!
 //! The `loan` functions are raw protocol helpers over atomics. They do not
 //! enforce who owns a loan word, which lane bank a slot belongs to, that a

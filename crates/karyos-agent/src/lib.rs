@@ -38,8 +38,10 @@
 //!   calibrations it can see, each without a valid calibration unavailable
 //!   with its reason; `rate-limits DIR` reads each network publication's
 //!   rate limiters, policy, version and refusals from the driver's counter
-//!   cells. Until karyos#118 produces calibrations, a clocks view
-//!   legitimately shows no cross-host calibration.
+//!   cells. The agent reads no calibration source yet (`karyos-tools
+//!   calibrate` produces calibrations, karyos#749, and the agent does not
+//!   read them), so a clocks view legitimately shows no cross-host
+//!   calibration.
 //! - **Not yet.** An endpoint's capability gauges read as one group in
 //!   the view (M6b's `karyos_client::capabilities` reads them).
 //! - **Operations journal** (M10b): [`journal`] keeps the agent's guard

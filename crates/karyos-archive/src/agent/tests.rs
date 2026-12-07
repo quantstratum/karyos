@@ -21,6 +21,9 @@ use crate::catalog::StopReason;
 use crate::disk::StdDisk;
 use crate::recorder::{Frames, SourceError};
 
+/// A recording stopped as recovered, sealed by the start that finds it
+/// (ADR-0132; karyos#1391).
+mod recovered;
 /// A trace recording's time evidence (ADR-0117).
 mod trace;
 /// Catalog records a death left out of the integrity journal (karyos#1365).
@@ -2359,6 +2362,155 @@ mod groups {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A recording whose store fails at its stop is not sealed to its
+    /// end, and the Archive says so: one count and one event, with where
+    /// its seals end, what it had written and the store as the reason
+    /// (karyos#1380). That is for the run alone: the stop that failed
+    /// left no stop in the catalog, so the next start settles the
+    /// recording as recovered and seals what its index vouches for, here
+    /// the whole of it (ADR-0132; karyos#1391; found by the review of
+    /// karyos#1403, whose texts said a failed store stops the sealing
+    /// for good).
+    #[test]
+    fn sealing_that_stops_at_a_failed_store_is_reported() {
+        use crate::integrity::sealer::{SealingStop, SealingStopped};
+
+        let dir = temp_dir("sealing-stopped-failed-store");
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = Failing {
+            fail: Arc::clone(&fail),
+        };
+        let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
+        let drained = Arc::new(AtomicBool::new(false));
+        // Per segment: nothing of it is durable, so nothing is sealed.
+        let recording = agent.start(start(chunks(3000, false, &drained))).unwrap();
+        wait(&drained);
+        assert_eq!(agent.sealing_stopped(), 0);
+        fail.store(true, Ordering::Release);
+        assert!(agent.stop(recording).is_err());
+        for _ in 0..5000 {
+            if agent.sealing_stopped() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = SealingStopped::new(recording, 0, 3000, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stopped(), 1);
+        assert_eq!(agent.sealing_stops(), [stopped]);
+        let mut events = Vec::new();
+        for _ in 0..5000 {
+            match agent.try_event() {
+                Some(Event::SealingStopped(event)) => {
+                    events.push(event);
+                    break;
+                }
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(events, [stopped]);
+        drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 3000);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The other way a store fails: while the recording goes on, at a
+    /// write. The Archive reports the recording unsealed from where its
+    /// seals end to what it had written, with the store as the reason,
+    /// and the recording leaves the active ones without a stop in the
+    /// catalog. So the next start settles it as recovered and seals what
+    /// its index vouches for, the write that passed (ADR-0132;
+    /// karyos#1391).
+    #[test]
+    fn sealing_that_stops_at_a_store_that_fails_while_it_records_is_sealed_by_the_next_start() {
+        use crate::integrity::sealer::{SealingStop, SealingStopped};
+
+        let dir = temp_dir("sealing-stopped-store-fails-recording");
+        let fail = Arc::new(AtomicBool::new(false));
+        let disk = Failing {
+            fail: Arc::clone(&fail),
+        };
+        let agent = ArchiveHandle::spawn(disk, &dir, sealing()).unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let first = frames(10, 1);
+        // Per segment: nothing of it is durable, so nothing is sealed.
+        let recording = agent
+            .start(StartRecording {
+                source: Box::new(Released {
+                    position: 0,
+                    chunks: vec![first.clone(), frames(10, 2)].into(),
+                    released: Arc::clone(&released),
+                    read: 0,
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        // The first write is in its file; the second one fails.
+        let segment = dir.join(format!("{recording:016x}-{:016x}.seg", 0));
+        for _ in 0..5000 {
+            if std::fs::read(&segment).is_ok_and(|bytes| bytes.starts_with(&first)) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(agent.sealing_stopped(), 0);
+        fail.store(true, Ordering::Release);
+        released.store(2, Ordering::Release);
+        for _ in 0..5000 {
+            if agent.sealing_stopped() == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stopped = SealingStopped::new(recording, 0, 960, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [stopped]);
+        drop(agent);
+        the_next_start_seals_it_whole(&dir, recording, 960);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The start after a run whose store failed for `recording`, on a
+    /// store that works: the run left the recording no stop, so this
+    /// start settles it as recovered at `end` and seals it from its
+    /// start, of which nothing was sealed, in one closing seal; it lists
+    /// no recording unsealed past a loss.
+    fn the_next_start_seals_it_whole(dir: &Path, recording: u64, end: u64) {
+        use crate::integrity::SealKind;
+
+        let agent = ArchiveHandle::spawn(StdDisk, dir, sealing()).unwrap();
+        let sealed = agent.sealed_at_recovery();
+        assert_eq!(
+            (sealed.recordings, sealed.seals, sealed.bytes, sealed.unread),
+            (1, 1, end, 0)
+        );
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        agent.shutdown().unwrap();
+        let catalog = crate::catalog::Catalog::open(StdDisk, dir).unwrap().catalog;
+        let stops: Vec<(StopReason, u64)> = catalog
+            .recordings()
+            .iter()
+            .filter(|listed| listed.id == recording)
+            .filter_map(|listed| listed.stop)
+            .map(|stop| (stop.reason, stop.position))
+            .collect();
+        assert_eq!(stops, [(StopReason::Recovered, end)]);
+        drop(catalog);
+        let (records, inconsistency) =
+            crate::integrity::journal::read_records(&mut crate::disk::ReadOnly(StdDisk), dir)
+                .unwrap();
+        assert!(inconsistency.is_none(), "{inconsistency:?}");
+        let seals: Vec<(SealKind, u64, u64)> = records
+            .iter()
+            .filter(|record| {
+                record.subject == recording
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            })
+            .map(|record| (record.kind, record.start, record.end))
+            .collect();
+        assert_eq!(seals, [(SealKind::ClosedSegment, 0, end)]);
+    }
+
     /// A recording whose store fails while it records leaves no stop in
     /// the catalog: the agent settles the groups' references by what was
     /// durable before, here nothing, so a strict group ends.
@@ -4513,12 +4665,17 @@ fn crashed_sealed_recording(name: &str) -> (PathBuf, u64) {
 /// [`crashed_sealed_recording`] with `writes` writes, in segments of two,
 /// `required` or not.
 fn crashed_sealed(name: &str, writes: u8, required: bool) -> (PathBuf, u64) {
+    let root = temp_dir(name);
+    let id = crashed_in(&root, writes, required);
+    (root, id)
+}
+
+/// [`crashed_sealed`] in `dir`, after the recordings it holds.
+fn crashed_in(dir: &Path, writes: u8, required: bool) -> u64 {
     use crate::catalog::{Catalog, NewRecording};
     use crate::integrity::journal::IntegrityJournal;
 
     let disk = StdDisk;
-    let root = temp_dir(name);
-    let dir = root.as_path();
     let mut catalog = Catalog::open(disk, dir).unwrap().catalog;
     let geometry = Geometry::new(4096, 8192).unwrap();
     let id = catalog
@@ -4545,7 +4702,7 @@ fn crashed_sealed(name: &str, writes: u8, required: bool) -> (PathBuf, u64) {
     }
     store.sync().unwrap();
     // The crash: the store and the catalog are left as they are.
-    (root, id)
+    id
 }
 
 /// An index shortened by media damage below its seals is reported at a
@@ -4932,17 +5089,20 @@ fn a_purge_still_to_reconcile_is_not_reported_as_missing() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// The limit of "the start is never refused" (karyos#1376): a recording
-/// a crash left open is recovered by its store, and a store that refuses
-/// to recover still ends the start, as before, with the store's own
-/// error; it is the settle's, not the report's. Two such stores: one
-/// whose floor record names a segment that is gone (the agent's purge
-/// never gives an open recording a floor, since it asks for a stop with
-/// a close time, so the state is made by hand), and one that has lost
-/// one file of a segment's two, whichever segment and whichever file.
+/// karyos#1384: a recording a crash left open whose store refuses to
+/// recover no longer ends the start (it did at karyos#1376). Two such
+/// stores: one whose floor record names a segment that is gone (the
+/// agent's purge never gives an open recording a floor, since it asks for
+/// a stop with a close time, so the state is made by hand), and one that
+/// has lost one file of a segment's two, whichever segment and whichever
+/// file. Each start, the first and the next, starts; the recording is
+/// named with the store's own error, stays open with no stop, is not
+/// recording (a stop of it is refused), and is not read by the report of
+/// missing sealed ranges, which reads stopped recordings; its files are
+/// left byte for byte as they were.
 #[test]
-fn an_open_recording_whose_store_refuses_recovery_still_ends_the_start() {
-    let (dir, id) = crashed_sealed("missing-floor-open", 4, false);
+fn an_open_recording_whose_store_refuses_recovery_is_left_open() {
+    let (dir, id) = crashed_sealed("unrecovered-floor-open", 4, false);
     let geometry = Geometry::new(4096, 8192).unwrap();
     let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
         .unwrap()
@@ -4950,41 +5110,88 @@ fn an_open_recording_whose_store_refuses_recovery_still_ends_the_start() {
     assert_eq!(store.purge_before(8192).unwrap(), 8192);
     drop(store);
     remove_segment(&dir, id, 8192);
-    for run in 0..2 {
-        let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                AgentError::Catalog(CatalogError::Segment(SegmentError::FloorMissing {
-                    floor: 8192
-                }))
-            ),
-            "{run}: {error:?}"
-        );
-    }
+    let error = left_open(&dir, id, "floor");
+    assert_eq!(
+        error,
+        SegmentError::FloorMissing { floor: 8192 }.to_string()
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 
     for base in [0, 8192, 16384] {
         for extension in ["seg", "idx"] {
-            let (dir, id) =
-                crashed_sealed(&format!("missing-half-open-{base}-{extension}"), 6, false);
+            let what = format!("{base} {extension}");
+            let (dir, id) = crashed_sealed(
+                &format!("unrecovered-half-open-{base}-{extension}"),
+                6,
+                false,
+            );
             std::fs::remove_file(dir.join(format!("{id:016x}-{base:016x}.{extension}"))).unwrap();
-            for run in 0..2 {
-                let error = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap_err();
-                assert!(
-                    matches!(
-                        error,
-                        AgentError::Catalog(CatalogError::Segment(SegmentError::BadHeader {
-                            base: at,
-                            ..
-                        })) if at == base
-                    ),
-                    "{base} {extension} {run}: {error:?}"
-                );
-            }
+            let _ = left_open(&dir, id, &what);
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
+}
+
+/// The files of `id` in `dir` (its segments and its floor record), by
+/// name, with their bytes, or the error that reading them gave.
+fn recording_files(dir: &Path, id: u64) -> Vec<(String, Vec<u8>)> {
+    let prefix = format!("{id:016x}");
+    let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path())
+                    .unwrap_or_else(|error| format!("unreadable: {error}").into_bytes()),
+            )
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Starts an agent on `dir` twice; at each start the recording `id`, left
+/// open by a crash, does not recover: the agent starts, names it alone
+/// with its store's recovery error, which it returns, leaves it open and
+/// not recording, does not report its sealed ranges, and changes none of
+/// its files (karyos#1384).
+fn left_open(dir: &Path, id: u64, what: &str) -> String {
+    let recording = crate::catalog::list(StdDisk, dir)
+        .unwrap()
+        .recordings
+        .into_iter()
+        .find(|recording| recording.id == id)
+        .unwrap();
+    let before = recording_files(dir, id);
+    let error = SegmentStore::recover(StdDisk, dir, id, recording.geometry, recording.policy)
+        .unwrap_err()
+        .to_string();
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, dir, sealing())
+            .unwrap_or_else(|error| panic!("{what} {run}: {error:?}"));
+        assert_eq!(
+            agent.recordings_unrecovered_at_start(),
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::Settle,
+                error.clone()
+            )],
+            "{what} {run}"
+        );
+        let listed = agent.recordings().unwrap();
+        let open = listed.iter().find(|recording| recording.id == id).unwrap();
+        assert!(open.stop.is_none(), "{what} {run}: {open:?}");
+        assert!(
+            matches!(agent.stop(id), Err(AgentError::NotRecording { id: at }) if at == id),
+            "{what} {run}"
+        );
+        assert_eq!(agent.sealed_ranges_missing_at_start(), [], "{what} {run}");
+        agent.shutdown().unwrap();
+        assert_eq!(recording_files(dir, id), before, "{what} {run}");
+    }
+    error
 }
 
 /// karyos#1376: a stopped recording is not recovered at a start, so one
@@ -5152,7 +5359,7 @@ fn a_failed_damage_check_leaves_the_recording_open() {
         })
         .unwrap();
     assert_eq!(checked, [id], "the recording was still open");
-    assert_eq!(settled.len(), 1);
+    assert_eq!(settled.settled.len(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -6820,10 +7027,9 @@ fn purge_config(retain_for_ns: u64) -> AgentConfig {
 /// replica's verification does; false when the local copy took the
 /// immutable attribute, which this host's process may not release.
 fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
-    use crate::integrity::copies::{CopyCatalog, CopyRecord, CopyState, Enforcement};
+    use crate::integrity::copies::{CopyCatalog, Enforcement};
     let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
-    let records = journal.records().unwrap();
-    let mut copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
+    let copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
     if copies
         .current()
         .unwrap()
@@ -6832,6 +7038,18 @@ fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
     {
         return false;
     }
+    drop(copies);
+    drop(journal);
+    record_elsewhere(dir, id, end);
+    true
+}
+
+/// Records a verified copy of `[0, end)` of `id` at another location.
+fn record_elsewhere(dir: &Path, id: u64, end: u64) {
+    use crate::integrity::copies::{CopyCatalog, CopyRecord, CopyState, Enforcement};
+    let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+    let records = journal.records().unwrap();
+    let mut copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
     copies
         .record(
             CopyRecord {
@@ -6849,7 +7067,6 @@ fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
             &mut journal,
         )
         .unwrap();
-    true
 }
 
 /// The segment data files in `dir`, each with its length.
@@ -7530,4 +7747,1203 @@ fn a_clean_shutdown_signs_the_last_heads() {
         );
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1384: two recordings a crash left open whose stores do not
+/// recover, around one that does. The first has lost the index of its
+/// first segment, the third has a floor record that is not whole. The
+/// start settles the second, `Recovered` at its end, names the first and
+/// the third, and leaves them open; the next start does the same. Once
+/// each is repaired (the index put back, the stray floor record taken
+/// away), the next start settles both `Recovered` at their ends, names
+/// none and reports nothing missing.
+#[test]
+fn two_open_recordings_that_do_not_recover_around_one_that_does() {
+    let dir = temp_dir("unrecovered-around");
+    let first = crashed_in(&dir, 4, false);
+    let healthy = crashed_in(&dir, 2, false);
+    let third = crashed_in(&dir, 3, false);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let index = format!("{first:016x}-{:016x}.idx", 0);
+    std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    let floor = dir.join(format!("{third:016x}.floor"));
+    std::fs::write(&floor, [1u8, 2, 3]).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let error = |id| {
+        SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
+            .unwrap_err()
+            .to_string()
+    };
+    let expected = [
+        Unrecovered::new(first, UnrecoveredCause::Settle, error(first)),
+        Unrecovered::new(third, UnrecoveredCause::Settle, error(third)),
+    ];
+    let stop = |agent: &ArchiveHandle, id| {
+        agent
+            .recordings()
+            .unwrap()
+            .into_iter()
+            .find(|recording| recording.id == id)
+            .unwrap()
+            .stop
+            .map(|stop| (stop.reason, stop.position))
+    };
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.recordings_unrecovered_at_start(), expected, "{run}");
+        assert_eq!(
+            stop(&agent, healthy),
+            Some((StopReason::Recovered, 8192)),
+            "{run}"
+        );
+        assert_eq!(stop(&agent, first), None, "{run}");
+        assert_eq!(stop(&agent, third), None, "{run}");
+        agent.shutdown().unwrap();
+    }
+    std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+    std::fs::remove_file(&floor).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    assert_eq!(stop(&agent, first), Some((StopReason::Recovered, 16384)));
+    assert_eq!(stop(&agent, healthy), Some((StopReason::Recovered, 8192)));
+    assert_eq!(stop(&agent, third), Some((StopReason::Recovered, 12288)));
+    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1384: a recording a crash left open with an index the process
+/// may not read (`EACCES`) is left open and named, with the operating
+/// system's error; with the permission given back, the next start settles
+/// it `Recovered` at its end. A process that permissions do not bind
+/// (root in a container) cannot be denied this way, and the test ends
+/// there.
+#[test]
+fn an_unreadable_index_leaves_its_recording_open_until_it_is_readable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, id) = crashed_sealed("unrecovered-unreadable", 4, false);
+    let index = dir.join(format!("{id:016x}-{:016x}.idx", 8192));
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&index).is_ok() {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    let error = left_open(&dir, id, "unreadable");
+    assert!(error.contains("Permission denied"), "{error}");
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    let stop = agent.recordings().unwrap()[0].stop.unwrap();
+    assert_eq!((stop.reason, stop.position), (StopReason::Recovered, 16384));
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1384, the operator's other way out: a recording left open
+/// because its store does not recover, its files moved aside whole (out
+/// of the archive directory). The next start finds no segment of it and
+/// stops it `Empty` at its start, names nothing, and from then on reports
+/// what it sealed as missing (karyos#1376), which is then true. The
+/// files moved aside are left where they were put.
+#[test]
+fn an_open_recording_moved_aside_stops_empty_and_its_seals_are_reported_missing() {
+    use crate::integrity::damage::MissingSealed;
+    let (dir, id) = crashed_sealed("unrecovered-aside", 4, false);
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.idx", 8192))).unwrap();
+    let _ = left_open(&dir, id, "aside");
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let moved = recording_files(&dir, id);
+    for (name, _) in &moved {
+        std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+    }
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert_eq!(agent.recordings_unrecovered_at_start(), [], "{run}");
+        let stop = agent.recordings().unwrap()[0].stop.unwrap();
+        assert_eq!(
+            (stop.reason, stop.position),
+            (StopReason::Empty, 0),
+            "{run}"
+        );
+        assert_eq!(
+            agent.sealed_ranges_missing_at_start(),
+            [MissingSealed {
+                recording: id,
+                start: 0,
+                end: 16384,
+                counter: 0,
+            }],
+            "{run}"
+        );
+        agent.shutdown().unwrap();
+    }
+    for (name, bytes) in &moved {
+        assert_eq!(&std::fs::read(aside.join(name)).unwrap(), bytes, "{name}");
+    }
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1384: the stream of a recording left open because its store
+/// does not recover is free: a new recording of the same stream starts,
+/// records and ends beside it, and the one left open stays open.
+#[test]
+fn a_new_recording_of_the_stream_of_one_left_open_records() {
+    let (dir, id) = crashed_sealed("unrecovered-stream", 4, false);
+    std::fs::remove_file(dir.join(format!("{id:016x}-{:016x}.idx", 0))).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start().len(), 1);
+    let (new, all) = sealed_recording(&agent);
+    assert_ne!(new, id);
+    let listed = agent.recordings().unwrap();
+    let old = listed.iter().find(|recording| recording.id == id).unwrap();
+    let recorded = listed.iter().find(|recording| recording.id == new).unwrap();
+    assert_eq!(old.stream_id, recorded.stream_id);
+    assert!(old.stop.is_none());
+    assert_eq!(
+        recorded.stop.map(|stop| stop.position),
+        Some(u64::try_from(all.len()).unwrap())
+    );
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A stopped recording of two segments, sealed, and a verified copy of
+/// it elsewhere, in a new directory with a purge policy (karyos#1389):
+/// the directory, the recording, its end; `None` when the local copy took
+/// the immutable attribute, which this host's process may not release.
+/// Its first write fills the first segment exactly and is sealed before
+/// the second is read, so a seal ends where the segment does, as an
+/// offload of it needs.
+fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
+    let (dir, id, end) = two_segments_recorded(name);
+    if !copy_elsewhere(&dir, id, end) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return None;
+    }
+    Some((dir, id, end))
+}
+
+/// [`two_segments_copied`] without the copy elsewhere, whatever the
+/// enforcement of its local copy.
+fn two_segments_recorded(name: &str) -> (PathBuf, u64, u64) {
+    let dir = temp_dir(name);
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    // 84 frames of 96 and one of 128: 8192 bytes.
+    let mut first = frames(84, 1);
+    let mut last = vec![1u8; 128];
+    last[..4].copy_from_slice(&128i32.to_le_bytes());
+    first.extend_from_slice(&last);
+    assert_eq!(first.len(), 8192);
+    let chunks: Vec<Vec<u8>> = vec![first, frames(43, 2)];
+    let end = u64::try_from(chunks.iter().map(Vec::len).sum::<usize>()).unwrap();
+    let gate = Arc::new(AtomicBool::new(false));
+    let waiting = Arc::new(AtomicBool::new(false));
+    let id = agent
+        .start(StartRecording {
+            source: Box::new(Gated {
+                position: 0,
+                chunks: chunks.into(),
+                gate: Arc::clone(&gate),
+                waiting: Arc::clone(&waiting),
+            }),
+            // Durable, so sealed, without the next write's roll.
+            policy: SyncPolicy::Every {
+                interval_ns: 1_000_000,
+            },
+            ..start(Chunks::default())
+        })
+        .unwrap();
+    wait(&waiting);
+    // Read without the journal's lock, which the agent holds.
+    let sealed_first = || {
+        crate::integrity::journal::read_records(&mut StdDisk, &dir)
+            .unwrap()
+            .0
+            .iter()
+            .any(|record| record.kind.is_range() && record.subject == id && record.end == 8192)
+    };
+    for _ in 0..5000 {
+        if sealed_first() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(sealed_first(), "no seal ends at 8192");
+    // The second write, read once the gate opens; the source then waits
+    // again, with nothing left.
+    waiting.store(false, Ordering::Release);
+    gate.store(true, Ordering::Release);
+    wait(&waiting);
+    let _ = agent.stop(id).unwrap();
+    agent.shutdown().unwrap();
+    let recorded = crate::catalog::list(StdDisk, &dir).unwrap().recordings;
+    assert_eq!(recorded[0].stop.map(|stop| stop.position), Some(end));
+    assert!(dir.join(format!("{id:016x}-{:016x}.seg", 8192)).exists());
+    (dir, id, end)
+}
+
+/// karyos#1389, the crash state S1 of an offload: its offload record of
+/// the first segment is chained, and nothing after it ran (the local copy
+/// still counts, the floor is not raised, the files are there). The start
+/// cannot reconcile it: one file of the recording's last segment is gone.
+/// The start goes on and names it `offload reconcile`, with the store's
+/// error. The file is then put back while the agent runs. In that run a
+/// purge of the offloaded segment is refused `offloaded`, from the
+/// offload record, since the floor does not show it, and a replay, a
+/// replication and a verification of the recording fail with the store's
+/// "failed earlier" error. Without the refusal the purge goes through and
+/// chains a purge record over the offloaded range. The next start
+/// reconciles it and names nothing: the floor is raised, so the purge is
+/// refused `offloaded` as for any offload, and the replay from the floor
+/// is served.
+#[test]
+fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
+    use crate::integrity::SealKind;
+    use crate::replication::{MAX_CHUNK, Mode, ReplicateRecording};
+    use crate::server::RetentionAnswer;
+
+    let Some((dir, id, end)) = two_segments_copied("offload-pending") else {
+        return;
+    };
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let index = format!("{id:016x}-{:016x}.idx", 8192);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    let error = AgentError::from(
+        SegmentStore::recover(
+            StdDisk,
+            &dir,
+            id,
+            Geometry::new(4096, 8192).unwrap(),
+            SyncPolicy::PerSegment,
+        )
+        .unwrap_err(),
+    )
+    .to_string();
+    let failed = SegmentError::Failed.to_string();
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(
+        agent.recordings_unrecovered_at_start(),
+        [Unrecovered::new(
+            id,
+            UnrecoveredCause::OffloadReconcile,
+            error
+        )]
+    );
+    // The repair, while the agent runs.
+    std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+    assert_eq!(
+        answered(agent.post_purge(id, 8192, 1, 9)),
+        RetentionAnswer::Refused("offloaded".to_owned())
+    );
+    let seen = Arc::new(std::sync::Mutex::new(Seen::default()));
+    let replay = agent.replay(replay_of(id, end, Sink::new(&seen)));
+    assert!(
+        matches!(
+            replay,
+            Err(AgentError::Replay(crate::replay::ReplayError::Segment(
+                SegmentError::Failed
+            )))
+        ),
+        "{replay:?}"
+    );
+    let replicate = answer(agent.post_replicate(
+        ReplicateRecording {
+            correlation_id: 7,
+            recording_id: id,
+            from: 0,
+            until: u64::MAX,
+            mode: Mode::OnDemand,
+        },
+        MAX_CHUNK,
+    ));
+    assert!(
+        matches!(replicate, Err(AgentError::Segment(SegmentError::Failed))),
+        "{:?}",
+        replicate.err()
+    );
+    let verified = answer(agent.post_verify(id));
+    assert!(
+        matches!(&verified, Ok(Err(RetentionAnswer::Error(why))) if *why == failed),
+        "{verified:?}"
+    );
+    agent.shutdown().unwrap();
+    let records = IntegrityJournal::open(StdDisk, &dir)
+        .unwrap()
+        .journal
+        .records()
+        .unwrap();
+    assert!(
+        !records
+            .iter()
+            .any(|record| record.kind == SealKind::Purge && record.subject == id),
+        "a purge record over the offloaded range"
+    );
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    assert_eq!(
+        answered(agent.post_purge(id, 8192, 2, 9)),
+        RetentionAnswer::Refused("offloaded".to_owned())
+    );
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+    // The sink checks positions from 0: the offloaded bytes stand in.
+    let above = Arc::new(std::sync::Mutex::new(Seen::default()));
+    above.lock().unwrap().bytes = vec![0; 8192];
+    let served = agent.replay(StartReplay {
+        from: 8192,
+        ..replay_of(id, end, Sink::new(&above))
+    });
+    assert!(served.is_ok(), "{served:?}");
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389: a purge intent a crash left outstanding, of a recording
+/// whose store does not open (one file of its segment gone). The start
+/// reconciles what it can, names the recording `purge reconcile` with the
+/// store's error, and leaves the intent outstanding: no purge record is
+/// chained, at this start or the next. With every file of the recording
+/// moved aside the start names it all the same, with no segment found:
+/// moving the files aside is no way out. With the files put back, the
+/// next start reconciles the intent, names nothing, and the purge record
+/// is chained.
+#[test]
+fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
+    use crate::integrity::SealKind;
+
+    let dir = temp_dir("purge-intent-unopened");
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    let (id, all) = sealed_recording(&agent);
+    let end = u64::try_from(all.len()).unwrap();
+    agent.shutdown().unwrap();
+    if !copy_elsewhere(&dir, id, end) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    journal_intent(&dir, 1, id, end);
+    let index = format!("{id:016x}-{:016x}.idx", 0);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    let error = SegmentStore::open_verified(
+        StdDisk,
+        &dir,
+        id,
+        Geometry::new(4096, 8192).unwrap(),
+        SyncPolicy::None,
+    )
+    .unwrap_err()
+    .to_string();
+    let purged = |dir: &Path| {
+        IntegrityJournal::open(StdDisk, dir)
+            .unwrap()
+            .journal
+            .records()
+            .unwrap()
+            .iter()
+            .any(|record| record.kind == SealKind::Purge && record.subject == id)
+    };
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(
+            agent.recordings_unrecovered_at_start(),
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::PurgeReconcile,
+                error.clone()
+            )],
+            "{run}"
+        );
+        agent.shutdown().unwrap();
+        assert!(!purged(&dir), "{run}");
+    }
+    let rest = recording_files(&dir, id);
+    for (name, _) in &rest {
+        std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+    }
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(
+        agent.recordings_unrecovered_at_start(),
+        [Unrecovered::new(
+            id,
+            UnrecoveredCause::PurgeReconcile,
+            SegmentError::NotFound { recording: id }.to_string()
+        )]
+    );
+    agent.shutdown().unwrap();
+    assert!(!purged(&dir));
+    for (name, _) in &rest {
+        std::fs::rename(aside.join(name), dir.join(name)).unwrap();
+    }
+    std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    agent.shutdown().unwrap();
+    assert!(purged(&dir));
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389: an offloaded recording whose offload record is chained and
+/// whose files are then moved aside, whole. Its reconcile finds no segment
+/// and fails, so the start names it `offload reconcile` at every start and
+/// refuses a purge of it `offloaded`: moving the files aside is no way out
+/// for this cause, and a local copy record with no file behind it is not
+/// left to count. With the files put back, the next start reconciles it
+/// and names nothing.
+#[test]
+fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
+    use crate::server::RetentionAnswer;
+
+    let Some((dir, id, _)) = two_segments_copied("offload-aside") else {
+        return;
+    };
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let aside = dir.with_extension("aside");
+    std::fs::create_dir_all(&aside).unwrap();
+    let files = recording_files(&dir, id);
+    for (name, _) in &files {
+        std::fs::rename(dir.join(name), aside.join(name)).unwrap();
+    }
+    for run in 0..2 {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(
+            agent.recordings_unrecovered_at_start(),
+            [Unrecovered::new(
+                id,
+                UnrecoveredCause::OffloadReconcile,
+                SegmentError::NotFound { recording: id }.to_string()
+            )],
+            "{run}"
+        );
+        assert_eq!(
+            answered(agent.post_purge(id, 8192, 1 + run, 9)),
+            RetentionAnswer::Refused("offloaded".to_owned()),
+            "{run}"
+        );
+        agent.shutdown().unwrap();
+    }
+    for (name, _) in &files {
+        std::fs::rename(aside.join(name), dir.join(name)).unwrap();
+    }
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    agent.shutdown().unwrap();
+    assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
+    std::fs::remove_dir_all(&aside).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1384 review: a recording the settle left open is named with its
+/// store's error, and, once its recovery had begun changing its files,
+/// with that too: they then hold what a crash at that point leaves.
+#[test]
+fn an_unsettled_recording_says_whether_its_recovery_had_begun_changing_its_files() {
+    let unsettled = |changed| crate::catalog::Unsettled {
+        id: 3,
+        error: SegmentError::Failed,
+        changed,
+    };
+    assert_eq!(
+        Unrecovered::unsettled(unsettled(false)),
+        Unrecovered::new(
+            3,
+            UnrecoveredCause::Settle,
+            SegmentError::Failed.to_string()
+        )
+    );
+    let changed = Unrecovered::unsettled(unsettled(true));
+    assert_eq!(
+        (changed.recording, changed.cause),
+        (3, UnrecoveredCause::Settle)
+    );
+    assert!(
+        changed
+            .error
+            .starts_with(&format!("{} (", SegmentError::Failed)),
+        "{}",
+        changed.error
+    );
+    assert!(
+        changed.error.contains("had begun changing its files"),
+        "{}",
+        changed.error
+    );
+}
+
+/// karyos#1389 review: the immutable attribute a failed offload reconcile
+/// released is put back only on the files that had it and are still
+/// there; a file it could not be put back on is named in the error.
+#[test]
+fn a_failed_offload_reconcile_names_each_file_it_could_not_put_back() {
+    let dir = temp_dir("put-back");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (kept, refused, gone) = (dir.join("a.seg"), dir.join("b.seg"), dir.join("c.seg"));
+    std::fs::write(&kept, b"a").unwrap();
+    std::fs::write(&refused, b"b").unwrap();
+    let mut asked = Vec::new();
+    let not_back = put_back(&[kept.clone(), refused.clone(), gone], |path| {
+        asked.push(path.to_path_buf());
+        if path == refused.as_path() {
+            Err(std::io::Error::other("refused"))
+        } else {
+            Ok(())
+        }
+    });
+    // A file no longer there is not asked for.
+    assert_eq!(asked, [kept, refused.clone()]);
+    assert_eq!(not_back, [(refused.clone(), "refused".to_owned())]);
+    assert_eq!(
+        with_not_put_back("the store failed".to_owned(), &not_back),
+        format!(
+            "the store failed; the immutable attribute of {} could not be put back: refused",
+            refused.display()
+        )
+    );
+    assert_eq!(with_not_put_back("e".to_owned(), &[]), "e");
+    // A file that cannot be looked up, other than one no longer there, is
+    // named, not taken as gone: here its parent is a file.
+    let unknown = dir.join("a.seg").join("d.seg");
+    let mut set = false;
+    let not_back = put_back(std::slice::from_ref(&unknown), |_| {
+        set = true;
+        Ok(())
+    });
+    assert!(!set);
+    assert_eq!(not_back.len(), 1, "{not_back:?}");
+    assert_eq!(not_back[0].0, unknown);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1389 review (the automated reviewer's P2): the snapshot of the
+/// files below the floor that have the immutable attribute. A file no
+/// longer there has none; a file whose attribute cannot be read stops the
+/// snapshot with its error, and the reconcile then releases nothing.
+#[test]
+fn the_immutable_snapshot_stops_on_an_attribute_it_cannot_read() {
+    let paths = [
+        PathBuf::from("a.seg"),
+        PathBuf::from("b.seg"),
+        PathBuf::from("c.seg"),
+        PathBuf::from("d.seg"),
+    ];
+    let read = |path: &Path| match path.to_str() {
+        Some("a.seg") => Ok(Some(true)),
+        Some("b.seg") => Ok(Some(false)),
+        Some("c.seg") => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        _ => Ok(None),
+    };
+    assert_eq!(held_of(&paths, read), Ok(vec![PathBuf::from("a.seg")]));
+    let failing = |path: &Path| {
+        if path == Path::new("b.seg") {
+            Err(std::io::Error::other("flags unreadable"))
+        } else {
+            Ok(Some(true))
+        }
+    };
+    assert_eq!(
+        held_of(&paths, failing),
+        Err((PathBuf::from("b.seg"), "flags unreadable".to_owned()))
+    );
+}
+
+/// karyos#1389 review: an offloaded recording whose offload reconcile
+/// fails at start (one file of its segment above the floor gone), whose
+/// segment file below the floor had the immutable attribute, or did not.
+/// The start releases the attributes below the floor before the reconcile
+/// and, when the reconcile fails, puts each back on the files that had it.
+/// The second start needs the segment above the floor released by hand
+/// until karyos#1407 is fixed. Run with `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE scripts/linux-test.sh -p
+/// karyos-archive --lib -- --ignored failed_offload_reconcile_puts`; it
+/// fails, rather than skips, without the capability or on a file system
+/// with no immutable flag, as `immutable_segments_are_released_only_by_a_purge`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+fn a_failed_offload_reconcile_puts_the_immutable_attribute_back() {
+    use crate::integrity::copies::{CopyCatalog, Enforcement, ImmutableAttribute};
+
+    // Releases whatever is still immutable and removes the directories,
+    // whether the test passes or fails.
+    struct Cleanup(Vec<PathBuf>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for dir in &self.0 {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let _ = ImmutableAttribute.release(&entry.path());
+                    }
+                }
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let immutable = |path: &Path| karyos_sys::fs::is_immutable(path).unwrap() == Some(true);
+
+    for had in [true, false] {
+        let (dir, id, end) = two_segments_recorded(&format!("offload-immutable-{had}"));
+        let aside = dir.with_extension("aside");
+        let _cleanup = Cleanup(vec![dir.clone(), aside.clone()]);
+        {
+            let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+            let copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
+            assert!(
+                copies
+                    .current()
+                    .unwrap()
+                    .iter()
+                    .any(|copy| copy.recording == id
+                        && copy.enforcement == Enforcement::ImmutableAttribute),
+                "the local copy is not immutable: the process needs CAP_LINUX_IMMUTABLE and {} on a filesystem with the immutable flag",
+                dir.display()
+            );
+        }
+        record_elsewhere(&dir, id, end);
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+        drop(journal);
+        let below = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+        let above = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+        assert!(immutable(&below) && immutable(&above), "{had}");
+        if !had {
+            ImmutableAttribute.release(&below).unwrap();
+        }
+        // The store does not open: the index above the floor is aside.
+        let index = format!("{id:016x}-{:016x}.idx", 8192);
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        let named = agent.recordings_unrecovered_at_start();
+        agent.shutdown().unwrap();
+        assert_eq!(named.len(), 1, "{had}: {named:?}");
+        assert_eq!(
+            (named[0].recording, named[0].cause),
+            (id, UnrecoveredCause::OffloadReconcile),
+            "{had}"
+        );
+        assert!(
+            !named[0].error.contains("could not be put back"),
+            "{had}: {named:?}"
+        );
+        // Condition 2, the put-back never takes the attribute from a file
+        // nor gives it to one that did not have it: the file below the
+        // floor has it again exactly when it had it before the start.
+        assert_eq!(immutable(&below), had, "{had}: below the floor");
+        // The file above the floor is not released at all.
+        assert!(immutable(&above), "{had}: above the floor");
+        // Condition 1, the put-back never turns a recording that would
+        // have reconciled into one that does not: with the index back, the
+        // next start, finding the attribute put back below the floor,
+        // reconciles it. The segment above the floor is released by hand
+        // first: the reconcile's recovery opens it for writing, which its
+        // attribute refuses whatever this start did (karyos#1407).
+        std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
+        ImmutableAttribute.release(&above).unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        assert_eq!(agent.recordings_unrecovered_at_start(), [], "{had}");
+        agent.shutdown().unwrap();
+        assert!(!below.exists(), "{had}: the offloaded segment is removed");
+    }
+}
+
+/// The sealing of a recording that stops short of its end is reported
+/// (karyos#1380).
+mod sealing_stops {
+    use super::*;
+    use crate::disk::ReadOnly;
+    use crate::integrity::SealKind;
+    use crate::integrity::journal::read_records;
+    use crate::integrity::sealer::{SealingStop, SealingStopped};
+    use crate::recorder::OnLap;
+
+    /// What the recording loses.
+    const LOSS: (u64, u64) = (960, 1920);
+
+    /// Where it ends.
+    const END: u64 = 4800;
+
+    /// A source that gives 960 bytes of frames, waits for `gate`, reports
+    /// the next 960 bytes lost, and gives 2,880 bytes more.
+    struct Lossy {
+        position: u64,
+        step: u8,
+        gate: Arc<AtomicBool>,
+        drained: Arc<AtomicBool>,
+    }
+
+    impl FrameSource for Lossy {
+        fn position(&self) -> u64 {
+            self.position
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> Result<Frames, SourceError> {
+            match self.step {
+                0 | 2 | 3 | 4 => {
+                    let chunk = frames(10, self.step + 1);
+                    let position = self.position;
+                    out[..chunk.len()].copy_from_slice(&chunk);
+                    self.position += chunk.len() as u64;
+                    self.step += 1;
+                    Ok(Frames::Copied {
+                        position,
+                        len: chunk.len(),
+                        next: self.position,
+                    })
+                }
+                1 => {
+                    if !self.gate.load(Ordering::Acquire) {
+                        return Ok(Frames::Pending);
+                    }
+                    self.step = 2;
+                    Ok(Frames::Lost {
+                        from: self.position,
+                        to: self.position + (LOSS.1 - LOSS.0),
+                    })
+                }
+                _ => {
+                    self.drained.store(true, Ordering::Release);
+                    Ok(Frames::Pending)
+                }
+            }
+        }
+
+        fn consumed(&mut self, _position: u64) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn resume(&mut self, to: u64) -> Result<u64, SourceError> {
+            self.position = to;
+            Ok(to)
+        }
+    }
+
+    /// Waits until `met`, at most five seconds.
+    fn until(what: &str, mut met: impl FnMut() -> bool) {
+        for _ in 0..5000 {
+            if met() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("{what}");
+    }
+
+    /// The segment seals of `id` in the journal of `dir`, read as a
+    /// verifier reads them, beside a running Archive too.
+    fn segment_seals(dir: &Path, id: u64) -> Vec<(SealKind, u64, u64)> {
+        read_records(&mut ReadOnly(StdDisk), dir)
+            .unwrap()
+            .0
+            .iter()
+            .filter(|record| {
+                record.subject == id
+                    && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+            })
+            .map(|record| (record.kind, record.start, record.end))
+            .collect()
+    }
+
+    /// The first `SealingStopped` event, waiting for it.
+    fn stopped_event(agent: &ArchiveHandle) -> SealingStopped {
+        for _ in 0..5000 {
+            match agent.try_event() {
+                Some(Event::SealingStopped(stopped)) => return stopped,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        panic!("no event of a stopped sealing");
+    }
+
+    /// An async recording under `policy` that records [`LOSS`] beside a
+    /// required recording and an async one that lose nothing: the
+    /// Archive reports the lossy one alone, once, unsealed from
+    /// `sealed`, with the loss, by a count, an event and its list, and
+    /// every later start reports it from the directory.
+    fn a_recorded_loss_stops_the_sealing(name: &str, policy: SyncPolicy, sealed: u64) {
+        let dir = temp_dir(name);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let gate = Arc::new(AtomicBool::new(false));
+        let drained = Arc::new(AtomicBool::new(false));
+        let lossy = agent
+            .start(StartRecording {
+                mode: Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+                policy,
+                source: Box::new(Lossy {
+                    position: 0,
+                    step: 0,
+                    gate: Arc::clone(&gate),
+                    drained: Arc::clone(&drained),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        let required_drained = Arc::new(AtomicBool::new(false));
+        let required = agent
+            .start(StartRecording {
+                stream_id: 11,
+                policy,
+                ..start(Chunks {
+                    chunks: vec![frames(10, 9), frames(10, 8)].into(),
+                    drained: Arc::clone(&required_drained),
+                    ..Chunks::default()
+                })
+            })
+            .unwrap();
+        let whole_drained = Arc::new(AtomicBool::new(false));
+        let whole = agent
+            .start(StartRecording {
+                stream_id: 12,
+                mode: Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+                policy,
+                ..start(Chunks {
+                    chunks: vec![frames(10, 7), frames(10, 6)].into(),
+                    drained: Arc::clone(&whole_drained),
+                    ..Chunks::default()
+                })
+            })
+            .unwrap();
+        wait(&required_drained);
+        wait(&whole_drained);
+        if sealed > 0 {
+            // What it wrote before the loss is durable, and sealed.
+            until("the bytes before the loss were not sealed", || {
+                segment_seals(&dir, lossy).last() == Some(&(SealKind::OpenSegment, 0, sealed))
+            });
+        }
+        assert_eq!(agent.sealing_stopped(), 0);
+        gate.store(true, Ordering::Release);
+        wait(&drained);
+        if sealed > 0 {
+            // The range due after the loss holds it: reported while the
+            // recording goes on, and once, though the range comes due
+            // again at every interval.
+            until("the stopped sealing was not counted", || {
+                agent.sealing_stopped() == 1
+            });
+            std::thread::sleep(Duration::from_millis(50));
+        } else {
+            // Nothing of it is durable before its stop, so nothing was
+            // due: its closing seal is the one refused.
+            assert_eq!(agent.sealing_stopped(), 0);
+        }
+        let ended = agent.stop(lossy).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (END, true));
+        agent.stop(required).unwrap();
+        agent.stop(whole).unwrap();
+        until("the stopped sealing was not counted", || {
+            agent.sealing_stopped() == 1
+        });
+        let stops = agent.sealing_stops();
+        assert_eq!(stops.len(), 1, "{stops:?}");
+        let stopped = stops[0];
+        assert_eq!(
+            (stopped.recording, stopped.sealed, stopped.reason),
+            (
+                lossy,
+                sealed,
+                SealingStop::RecordedLoss {
+                    from: LOSS.0,
+                    to: LOSS.1
+                }
+            )
+        );
+        // The end of the range that was due: the stop for a closing
+        // seal, and at least the loss's end for one of the sealing duty.
+        if sealed == 0 {
+            assert_eq!(stopped.end, END);
+        } else {
+            assert!((LOSS.1..=END).contains(&stopped.end), "{stopped:?}");
+        }
+        assert_eq!(stopped_event(&agent), stopped);
+        assert_eq!(agent.sealing_stopped(), 1);
+        agent.shutdown().unwrap();
+        // The journal: the lossy recording's seals end where the report
+        // says, and the two others are sealed to their ends.
+        let before: Vec<(SealKind, u64, u64)> = if sealed > 0 {
+            vec![(SealKind::OpenSegment, 0, sealed)]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(segment_seals(&dir, lossy), before);
+        for id in [required, whole] {
+            let seals = segment_seals(&dir, id);
+            assert_eq!(
+                seals.last().map(|seal| (seal.0, seal.2)),
+                Some((SealKind::ClosedSegment, 1920)),
+                "recording {id}: {seals:?}"
+            );
+        }
+        // Every later start reads the same from the directory.
+        let at_start = SealingStopped::new(
+            lossy,
+            sealed,
+            END,
+            SealingStop::RecordedLoss {
+                from: LOSS.0,
+                to: LOSS.1,
+            },
+        );
+        for _ in 0..2 {
+            let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+            assert_eq!(agent.sealing_stopped_at_start(), [at_start]);
+            // Nothing stopped while this one ran.
+            assert_eq!(agent.sealing_stopped(), 0);
+            assert!(agent.sealing_stops().is_empty());
+            assert!(agent.sealed_ranges_missing_at_start().is_empty());
+            agent.shutdown().unwrap();
+        }
+        assert_eq!(segment_seals(&dir, lossy), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Under `PerSegment` nothing of the recording is durable before the
+    /// loss, so no seal of it exists: its closing seal is refused, and it
+    /// is reported unsealed from its start.
+    #[test]
+    fn sealing_that_stops_at_a_recorded_loss_is_reported_from_the_recordings_start() {
+        a_recorded_loss_stops_the_sealing("sealing-stopped-per-segment", SyncPolicy::PerSegment, 0);
+    }
+
+    /// Under `Every` what it wrote before the loss is durable and sealed:
+    /// it is reported unsealed from that seal's end, while it records.
+    #[test]
+    fn sealing_that_stops_at_a_recorded_loss_is_reported_from_the_last_seal_before_it() {
+        a_recorded_loss_stops_the_sealing(
+            "sealing-stopped-every",
+            SyncPolicy::Every { interval_ns: 1 },
+            LOSS.0,
+        );
+    }
+
+    /// A source that gives one more chunk of 960 bytes each time
+    /// `allowed` grows.
+    struct Stepped {
+        position: u64,
+        given: u64,
+        allowed: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl FrameSource for Stepped {
+        fn position(&self) -> u64 {
+            self.position
+        }
+
+        fn read(&mut self, out: &mut [u8]) -> Result<Frames, SourceError> {
+            if self.given >= self.allowed.load(Ordering::Acquire) {
+                return Ok(Frames::Pending);
+            }
+            self.given += 1;
+            let chunk = frames(10, u8::try_from(self.given).unwrap());
+            let position = self.position;
+            out[..chunk.len()].copy_from_slice(&chunk);
+            self.position += chunk.len() as u64;
+            Ok(Frames::Copied {
+                position,
+                len: chunk.len(),
+                next: self.position,
+            })
+        }
+
+        fn consumed(&mut self, _position: u64) -> Result<(), SourceError> {
+            Ok(())
+        }
+
+        fn resume(&mut self, to: u64) -> Result<u64, SourceError> {
+            self.position = to;
+            Ok(to)
+        }
+    }
+
+    /// A read of the range that is due fails once, for a reason that is
+    /// not a recorded loss, while the recording goes on (the second
+    /// review of karyos#1403, its third finding). It is reported, once,
+    /// as a read that failed and is tried again, not as a store that
+    /// could not be read; the next interval reads the range again and
+    /// seals it. The sealing went on, so a second failure, after that
+    /// seal, is reported anew: the first report does not hide it. The
+    /// recording ends sealed whole, and a later start lists nothing.
+    #[test]
+    fn a_read_that_fails_once_is_tried_again_and_a_later_failure_is_reported_anew() {
+        let dir = temp_dir("sealing-read-failed");
+        let disk = super::recovered::ReadsFail::default();
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let id = agent
+            .start(StartRecording {
+                policy: SyncPolicy::Every { interval_ns: 1 },
+                source: Box::new(Stepped {
+                    position: 0,
+                    given: 0,
+                    allowed: Arc::clone(&allowed),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        let sealed_to = |end: u64| segment_seals(&dir, id).last().map(|seal| seal.2) == Some(end);
+        until("the first chunk was not sealed", || sealed_to(960));
+        assert_eq!(agent.sealing_stopped(), 0);
+        for (round, end) in [(1_u64, 1920_u64), (2, 2880)] {
+            // The next read of the recording's data fails, once: that of
+            // the range the next chunk makes due.
+            disk.fail_next(1);
+            let _ = allowed.fetch_add(1, Ordering::AcqRel);
+            until("the read that failed was not reported", || {
+                agent.sealing_stopped() == round
+            });
+            let stopped = SealingStopped::new(id, end - 960, end, SealingStop::ReadFailed);
+            assert_eq!(agent.sealing_stops().last(), Some(&stopped), "{round}");
+            assert_eq!(stopped_event(&agent), stopped, "{round}");
+            assert_eq!(disk.left(), 0, "{round}");
+            // The next interval reads the range again, and seals it.
+            until("the range was not sealed by a later read", || {
+                sealed_to(end)
+            });
+            // Once: the reads that followed did not fail.
+            assert_eq!(agent.sealing_stopped(), round);
+        }
+        let ended = agent.stop(id).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (2880, false));
+        assert_eq!(agent.sealing_stopped(), 2);
+        agent.shutdown().unwrap();
+        // Sealed whole: its seals adjoin from its start to its stop.
+        let mut at = 0;
+        for (_, start, end) in segment_seals(&dir, id) {
+            assert_eq!(start, at);
+            at = end;
+        }
+        assert_eq!(at, 2880);
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        assert_eq!(agent.sealed_at_recovery(), Default::default());
+        agent.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A read of the range that is due fails while the recording goes
+    /// on, and every read after it fails too, the one of its closing
+    /// seal included, so no seal is made in between (the second review
+    /// of karyos#1403, its fourth finding). The read that failed is
+    /// reported once, as tried again, however many intervals read it
+    /// again; the stop is then reported as well, as a store that could
+    /// not be read: the report of the read does not hide the end of the
+    /// recording's sealing. Its tail stays unsealed.
+    #[test]
+    fn a_read_that_fails_until_the_stop_is_reported_as_tried_again_and_then_as_unreadable() {
+        let dir = temp_dir("sealing-read-failed-to-the-stop");
+        let disk = super::recovered::ReadsFail::default();
+        let agent = ArchiveHandle::spawn(disk.clone(), &dir, sealing()).unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let id = agent
+            .start(StartRecording {
+                policy: SyncPolicy::Every { interval_ns: 1 },
+                source: Box::new(Stepped {
+                    position: 0,
+                    given: 0,
+                    allowed: Arc::clone(&allowed),
+                }),
+                ..start(Chunks::default())
+            })
+            .unwrap();
+        until("the first chunk was not sealed", || {
+            segment_seals(&dir, id).last().map(|seal| seal.2) == Some(960)
+        });
+        // Every read of the recording's data fails from here on.
+        disk.fail_next(1 << 32);
+        let _ = allowed.fetch_add(1, Ordering::AcqRel);
+        until("the read that failed was not reported", || {
+            agent.sealing_stopped() == 1
+        });
+        let retried = SealingStopped::new(id, 960, 1920, SealingStop::ReadFailed);
+        assert_eq!(agent.sealing_stops(), [retried]);
+        assert_eq!(stopped_event(&agent), retried);
+        // Read again at every interval, and failing each time: once.
+        let left = disk.left();
+        until("the range was not read again", || disk.left() + 3 <= left);
+        assert_eq!(agent.sealing_stopped(), 1);
+        let ended = agent.stop(id).unwrap();
+        assert_eq!((ended.position, ended.incomplete), (1920, false));
+        until("the stop for good was not reported", || {
+            agent.sealing_stopped() == 2
+        });
+        let unreadable = SealingStopped::new(id, 960, 1920, SealingStop::Unreadable);
+        assert_eq!(agent.sealing_stops(), [retried, unreadable]);
+        assert_eq!(stopped_event(&agent), unreadable);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(agent.sealing_stopped(), 2);
+        agent.shutdown().unwrap();
+        assert_eq!(segment_seals(&dir, id).last().map(|seal| seal.2), Some(960));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The controls: a required recording and an async one that loses
+    /// nothing report no stopped sealing, by no count, event or list,
+    /// while they record, at their stop, or at a later start.
+    #[test]
+    fn recordings_that_lose_nothing_report_no_stopped_sealing() {
+        let dir = temp_dir("sealing-stopped-controls");
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        let mut ids = Vec::new();
+        for (stream_id, mode) in [
+            (11, Mode::Required),
+            (
+                12,
+                Mode::Async {
+                    on_lap: OnLap::Resume,
+                },
+            ),
+        ] {
+            let drained = Arc::new(AtomicBool::new(false));
+            let id = agent
+                .start(StartRecording {
+                    stream_id,
+                    mode,
+                    policy: SyncPolicy::Every { interval_ns: 1 },
+                    ..start(Chunks {
+                        chunks: vec![frames(10, 9), frames(10, 8)].into(),
+                        drained: Arc::clone(&drained),
+                        ..Chunks::default()
+                    })
+                })
+                .unwrap();
+            wait(&drained);
+            ids.push(id);
+        }
+        for &id in &ids {
+            until("the recording was not sealed", || {
+                segment_seals(&dir, id).last().map(|seal| seal.2) == Some(1920)
+            });
+            agent.stop(id).unwrap();
+        }
+        // A cycle after the stops, which is when one would be reported.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(agent.sealing_stopped(), 0);
+        assert!(agent.sealing_stops().is_empty());
+        while let Some(event) = agent.try_event() {
+            assert!(!matches!(event, Event::SealingStopped(_)), "{event:?}");
+        }
+        agent.shutdown().unwrap();
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, sealing()).unwrap();
+        assert!(agent.sealing_stopped_at_start().is_empty());
+        assert_eq!(agent.sealing_stopped(), 0);
+        agent.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

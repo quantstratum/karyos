@@ -58,7 +58,7 @@ use std::path::{Path, PathBuf};
 
 use crate::crc32c::crc32c;
 use crate::disk::Disk;
-use crate::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
+use crate::segment::{Geometry, RecoverFailure, SegmentError, SegmentStore, SyncPolicy};
 
 /// The catalog's file name in its directory.
 pub const CATALOG: &str = "catalog.kyc";
@@ -352,6 +352,34 @@ pub struct Settled {
     pub position: u64,
     /// Why: recovered, or empty.
     pub reason: StopReason,
+}
+
+/// What [`Catalog::settle`] did with the recordings a crash left open
+/// (karyos#1384).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Settlement {
+    /// The recordings it stopped, in id order.
+    pub settled: Vec<Settled>,
+    /// The recordings it left open, in id order: no stop is written for
+    /// them, and the next settle tries them again.
+    pub unrecovered: Vec<Unsettled>,
+}
+
+/// A recording [`Catalog::settle`] left open, its store not recovered
+/// (karyos#1384).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Unsettled {
+    /// The recording.
+    pub id: u64,
+    /// Its store's recovery error.
+    pub error: SegmentError,
+    /// Whether the recovery had begun changing its files when it failed
+    /// ([`RecoverFailure::changed`]): they then hold what a crash at that
+    /// point leaves, which the next settle's recovery completes. False:
+    /// every file of it is as it was.
+    pub changed: bool,
 }
 
 /// The catalog of one archive directory.
@@ -1075,13 +1103,18 @@ impl<D: Disk> Catalog<D> {
 impl<D: Disk + Clone> Catalog<D> {
     /// Stops every recording a crash left open: at its segment store's
     /// recovered written position, or at its start when its store never
-    /// came to exist, with the reason recorded.
+    /// came to exist, with the reason recorded. A recording whose store
+    /// does not recover is left open and named with its error
+    /// ([`Settlement::unrecovered`]): no stop says what happened to it,
+    /// and its cause may pass (a file the process may not read), so a
+    /// later settle tries it again (karyos#1384). Its files are as they
+    /// were, unless the recovery failed once it had begun changing them
+    /// ([`Unsettled::changed`]).
     ///
     /// # Errors
     ///
-    /// A store's recovery error other than its absence, and the catalog's
-    /// write errors.
-    pub fn settle(&mut self, now_ns: u64) -> Result<Vec<Settled>, CatalogError> {
+    /// The catalog's write errors.
+    pub fn settle(&mut self, now_ns: u64) -> Result<Settlement, CatalogError> {
         self.settle_checked(now_ns, |_, _, _| Ok(()))
     }
 
@@ -1098,7 +1131,7 @@ impl<D: Disk + Clone> Catalog<D> {
         &mut self,
         now_ns: u64,
         mut check: impl FnMut(u64, u64, StopReason) -> Result<(), E>,
-    ) -> Result<Vec<Settled>, E> {
+    ) -> Result<Settlement, E> {
         let open: Vec<(u64, u64, Geometry, SyncPolicy)> = self
             .recordings
             .iter()
@@ -1113,17 +1146,25 @@ impl<D: Disk + Clone> Catalog<D> {
             })
             .collect();
         let mut settled = Vec::with_capacity(open.len());
+        let mut unrecovered = Vec::new();
         for (id, start, geometry, policy) in open {
-            let (position, reason, incomplete) =
-                match SegmentStore::recover(self.disk.clone(), &self.dir, id, geometry, policy) {
-                    Ok(recovered) => (
-                        recovered.store.written(),
-                        StopReason::Recovered,
-                        !recovered.store.gaps().is_empty(),
-                    ),
-                    Err(SegmentError::NotFound { .. }) => (start, StopReason::Empty, false),
-                    Err(error) => return Err(CatalogError::from(error).into()),
-                };
+            let recovered =
+                SegmentStore::recover_reporting(self.disk.clone(), &self.dir, id, geometry, policy);
+            let (position, reason, incomplete) = match recovered {
+                Ok(recovered) => (
+                    recovered.store.written(),
+                    StopReason::Recovered,
+                    !recovered.store.gaps().is_empty(),
+                ),
+                Err(RecoverFailure {
+                    error: SegmentError::NotFound { .. },
+                    ..
+                }) => (start, StopReason::Empty, false),
+                Err(RecoverFailure { error, changed }) => {
+                    unrecovered.push(Unsettled { id, error, changed });
+                    continue;
+                }
+            };
             check(id, position, reason)?;
             self.stop(id, position, now_ns, reason, incomplete)?;
             settled.push(Settled {
@@ -1132,7 +1173,10 @@ impl<D: Disk + Clone> Catalog<D> {
                 reason,
             });
         }
-        Ok(settled)
+        Ok(Settlement {
+            settled,
+            unrecovered,
+        })
     }
 }
 
@@ -1165,6 +1209,24 @@ pub struct Listing {
     pub behind: Option<u64>,
     /// The directory has no catalog: nothing was ever recorded there.
     pub missing: bool,
+    /// The `Stopped` record of each listed recording that has one, in log
+    /// order, as the log holds it: what its chain record in the integrity
+    /// journal is made over, so a verifier can tell which chain record is
+    /// a recording's stop (karyos#1391).
+    pub stops: Vec<StopRecord>,
+}
+
+/// A recording's `Stopped` record as the catalog log holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StopRecord {
+    /// The recording.
+    pub recording: u64,
+    /// The record's offset in the log.
+    pub offset: u64,
+    /// Its bytes as stored: kind, length, payload and CRC, the bytes of
+    /// the [`CatalogChange`] its append gave.
+    pub bytes: Vec<u8>,
 }
 
 /// Lists the catalog of `dir` without writing anything (quantstratum-docs:
@@ -1188,6 +1250,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
             recordings: Vec::new(),
             behind: None,
             missing: true,
+            stops: Vec::new(),
         });
     }
     let file = disk.open(&dir.join(CATALOG))?;
@@ -1197,6 +1260,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
             recordings: Vec::new(),
             behind: Some(0),
             missing: false,
+            stops: Vec::new(),
         });
     }
     let mut found = [0u8; HEADER];
@@ -1206,11 +1270,27 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
     let mut behind = None;
     let mut offset = HEADER_LEN;
     let mut buf = Vec::new();
+    let mut stops: Vec<StopRecord> = Vec::new();
     while offset < length {
         match parse(&mut disk, &file, offset, length, &mut buf)? {
             Parsed::Record(record, end) => {
+                let (stopped, forgotten) = match &record {
+                    Record::Stopped { id, .. } => (Some(*id), None),
+                    Record::Forgotten(id) => (None, Some(*id)),
+                    _ => (None, None),
+                };
                 if !state.apply(record) {
                     return Err(CatalogError::Corrupt { offset });
+                }
+                if let Some(recording) = stopped {
+                    stops.push(StopRecord {
+                        recording,
+                        offset,
+                        bytes: buf.clone(),
+                    });
+                }
+                if let Some(forgotten) = forgotten {
+                    stops.retain(|stop| stop.recording != forgotten);
                 }
                 offset = end;
             }
@@ -1225,6 +1305,7 @@ pub fn list<D: Disk>(mut disk: D, dir: &Path) -> Result<Listing, CatalogError> {
         recordings: state.recordings,
         behind,
         missing: false,
+        stops,
     })
 }
 
