@@ -85,13 +85,12 @@ impl Daemon {
         Self(child)
     }
 
-    /// Sends `SIGTERM` and waits for the exit.
+    /// Sends `SIGTERM` and waits for the exit. A daemon that has already
+    /// exited is not signalled (karyos#1425): its exit is the answer.
     fn stop(&mut self) -> ExitStatus {
-        let status = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+        if let Some(status) = karyos_sys::test_signal::signal(&mut self.0, "TERM").unwrap() {
+            return status;
+        }
         let start = Instant::now();
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
