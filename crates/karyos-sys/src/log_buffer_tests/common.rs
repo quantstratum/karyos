@@ -1464,6 +1464,10 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
         });
         let mut seen = Vec::new();
         let mut out = vec![0u8; len as usize];
+        // The writer while it runs; once it is seen finished, what its join
+        // gave.
+        let mut writer = Some(writer);
+        let mut joined = None;
         loop {
             match subscription.poll(&mut out).unwrap() {
                 PollOutcome::Message {
@@ -1476,9 +1480,20 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                 }
                 PollOutcome::Aborted { position, .. } => seen.push((position, None)),
                 PollOutcome::Pending => {
-                    // A failed writer ends the run; its join reports why.
-                    if writer.is_finished() && !written.load(Ordering::Acquire) {
-                        break;
+                    // A finished writer is joined before anything it stored
+                    // is read: `is_finished` is a relaxed load that orders
+                    // nothing, so `written` read after it alone can still
+                    // be the older `false` for a writer that succeeded, and
+                    // the reader stopped one record early (Miri's weak
+                    // memory emulation returns that store; karyos#1428).
+                    // The join orders every store of the writer before what
+                    // follows. A failed writer ends the run; its join
+                    // reports why, below.
+                    if let Some(done) = writer.take_if(|writer| writer.is_finished()) {
+                        let failed = joined.insert(done.join()).is_err();
+                        if failed {
+                            break;
+                        }
                     }
                     if written.load(Ordering::Acquire)
                         && subscription.position() >= buffer.reserved_head().load(Ordering::Acquire)
@@ -1491,7 +1506,12 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
             }
         }
         finished.store(true, Ordering::Release);
-        let decided = writer.join().unwrap();
+        let decided = match (joined, writer) {
+            (Some(joined), _) => joined,
+            (None, Some(writer)) => writer.join(),
+            (None, None) => unreachable!("a writer taken is joined"),
+        }
+        .unwrap();
         let cleaned = duty.join().unwrap();
         assert_eq!(seen, decided);
         assert!(cleaned > 0, "nothing was reclaimed");
