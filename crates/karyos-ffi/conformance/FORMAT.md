@@ -287,11 +287,13 @@ an embedded driver, closed after the scenario.
 A process holds at most `KARYOS_MAX_DRIVERS` (8) embedded drivers open
 at once, and a scenario holds up to two at once today
 (`op.panic.poisons`), the provided driver included. A runner therefore
-runs a process's
-scenarios one at a time, or bounds how many run at once so that their
-drivers stay within that limit, and closes a scenario's objects
-whether it passes or fails. The reference runner runs them one at a
-time (karyos#1429).
+runs a process's scenarios one at a time, or bounds how many run at
+once so that their drivers stay within that limit, and closes a
+scenario's objects whether it passes or fails. The reference runner
+runs them one at a time, and closes a failed semantic scenario's
+objects; it does not yet close those of a failed scenario of ABI-layer
+`call` steps (Layers), whose handles stay open for the rest of the
+process (karyos#1429).
 
 ### Outcomes
 
