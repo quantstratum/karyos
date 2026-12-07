@@ -287,30 +287,7 @@ fn a_torn_seal_of_a_recovery_is_made_again() {
 #[test]
 fn a_recovered_recording_is_sealed_up_to_a_loss_it_recorded() {
     let dir = temp_dir("recovered-loss");
-    let geometry = Geometry::new(4096, 8192).unwrap();
-    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
-    let id = catalog
-        .start(NewRecording {
-            stream_id: 10,
-            session_id: 3,
-            channel: b"karyos:ipc",
-            start: 0,
-            start_time_ns: 0,
-            geometry,
-            policy: SyncPolicy::PerSegment,
-            format: format(),
-            required: false,
-        })
-        .unwrap();
-    let mut store =
-        SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
-    store.append(0, &write(0)).unwrap();
-    store.append(4096, &write(1)).unwrap();
-    assert_eq!(store.append_gap(8192, 9152).unwrap(), 9152);
-    store.append(9152, &vec![9u8; 960]).unwrap();
-    store.sync().unwrap();
-    drop((store, catalog));
-
+    let id = recorded_loss(&dir);
     let loss = SealingStopped::new(
         id,
         8192,
@@ -335,6 +312,76 @@ fn a_recovered_recording_is_sealed_up_to_a_loss_it_recorded() {
     );
     assert_eq!(seals(&dir, id), whole(0)[..2]);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A recording whose time for the sealing ends after its first range, of
+/// two before the loss it recorded, is counted left up to the loss, not
+/// to its stop: once its store is open the start knows where its sealing
+/// would end (karyos#1420).
+#[test]
+fn a_recording_cut_before_its_loss_is_left_up_to_the_loss() {
+    // Asked before the open, inside the index scan and before each range:
+    // the first answer "over" after one seal is the cut sought.
+    let mut cut_after_one = None;
+    for over_at in 1..=16 {
+        let dir = temp_dir(&format!("recovered-loss-cut-{over_at}"));
+        let id = recorded_loss(&dir);
+        // Settled, stopped as recovered, nothing sealed: left from 0 to
+        // its stop, the store unopened.
+        assert_eq!(
+            start_within(&dir, Some(Duration::ZERO)).0,
+            left(0, 0, 1, 10112)
+        );
+        let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        let mut asked = 0u32;
+        let cut = crate::agent::seal_recovered(&StdDisk, &dir, &catalog, &mut journal, || {
+            asked += 1;
+            asked >= over_at
+        })
+        .unwrap();
+        drop((journal, catalog));
+        let seals = seals(&dir, id);
+        std::fs::remove_dir_all(&dir).unwrap();
+        if cut.seals == 1 {
+            assert_eq!(seals, whole(0)[..1]);
+            cut_after_one = Some(cut);
+            break;
+        }
+        assert_eq!(cut.seals, 0, "{over_at}: {cut:?}");
+    }
+    // The loss starts at 8192 and the seal ends at 4096.
+    assert_eq!(cut_after_one, Some(left(1, 1, 1, 8192 - 4096)));
+}
+
+/// Records, in `dir`, a recording stopped as recovered at 10112 whose
+/// store holds two writes, a loss it recorded from 8192 to 9152, and a
+/// write after it. Returns its id.
+fn recorded_loss(dir: &Path) -> u64 {
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut catalog = Catalog::open(StdDisk, dir).unwrap().catalog;
+    let id = catalog
+        .start(NewRecording {
+            stream_id: 10,
+            session_id: 3,
+            channel: b"karyos:ipc",
+            start: 0,
+            start_time_ns: 0,
+            geometry,
+            policy: SyncPolicy::PerSegment,
+            format: format(),
+            required: false,
+        })
+        .unwrap();
+    let mut store =
+        SegmentStore::create(StdDisk, dir, id, geometry, SyncPolicy::PerSegment, 0).unwrap();
+    store.append(0, &write(0)).unwrap();
+    store.append(4096, &write(1)).unwrap();
+    assert_eq!(store.append_gap(8192, 9152).unwrap(), 9152);
+    store.append(9152, &vec![9u8; 960]).unwrap();
+    store.sync().unwrap();
+    drop((store, catalog));
+    id
 }
 
 /// Only a recording stopped as recovered is sealed at a start: one that
@@ -1174,5 +1221,38 @@ fn a_sealing_within_its_time_seals_every_tail() {
     );
     assert_eq!(seals(&dir, id), whole(1));
     assert_eq!(start_within(&dir, None), (sealed(0, 0, 0), Vec::new()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A start whose time for the sealing runs out while it reads a
+/// recording's index files to open it stops there: the recording is not
+/// opened, nothing of it is sealed, and it is counted left to its stop;
+/// nothing is asked after the answer. A start with no bound then seals it
+/// whole (karyos#1420).
+#[test]
+fn a_sealing_out_of_time_inside_a_recordings_index_leaves_it_whole() {
+    let dir = temp_dir("recovered-budget-index");
+    let id = crashed(&dir, 3, 0);
+    // A start out of time settles the recording, stopping it as
+    // recovered, and seals nothing.
+    assert_eq!(
+        start_within(&dir, Some(Duration::ZERO)),
+        (left(0, 0, 1, 3 * 4096), Vec::new())
+    );
+    let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    // Asked before the open (1), before the first segment's index (2),
+    // and before its second entry (3): over there.
+    let mut asked = 0u64;
+    let cut = crate::agent::seal_recovered(&StdDisk, &dir, &catalog, &mut journal, || {
+        asked += 1;
+        asked >= 3
+    })
+    .unwrap();
+    drop((journal, catalog));
+    assert_eq!(asked, 3);
+    assert_eq!(cut, left(0, 0, 1, 3 * 4096));
+    assert_eq!(seals(&dir, id), Vec::new());
+    assert_eq!(start(&dir), (sealed(1, 3, 0), Vec::new()));
     std::fs::remove_dir_all(&dir).unwrap();
 }

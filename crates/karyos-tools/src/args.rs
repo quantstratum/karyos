@@ -466,6 +466,29 @@ pub struct ArchiveOptions {
     /// (`--archive-time-requirement`): the trace recording carries them,
     /// and verify judges its entries against them (karyos#1128).
     pub time_requirements: Vec<karyos_trace::stream::TimeRequirement>,
+    /// How long the agent's start may have run when it stops sealing the
+    /// tails earlier runs left unsealed
+    /// (`karyos_archive::agent::AgentConfig::recovery_seal_budget`;
+    /// karyos#1420): [`recovery_seal_budget`] of `--startup-timeout`, set
+    /// by [`parse`]. `None` seals them all, however long that takes.
+    pub recovery_seal_budget: Option<Duration>,
+}
+
+/// How long the Archive's start may have run when it stops sealing the
+/// tails that earlier runs left unsealed, for a daemon whose startup
+/// deadline is `startup_timeout` nanoseconds (`--startup-timeout`): half
+/// of it (karyos#1420). The sealing reads every byte it seals, so an
+/// archive with many crashed recordings would otherwise keep the start
+/// past its deadline, at which `karyosd` exits. The other half is for
+/// what the start does after the sealing and for what the daemon did
+/// before the agent's thread began, which the agent does not count.
+///
+/// It bounds the sealing and nothing else of the start: the journal's
+/// open, the repair of the chain and the settle of the recordings a crash
+/// left open take what they take.
+#[must_use]
+pub const fn recovery_seal_budget(startup_timeout: u64) -> Duration {
+    Duration::from_nanos(startup_timeout / 2)
 }
 
 /// The daemon's trace recording (`--archive-trace-record`, ADR-0117): the
@@ -881,6 +904,10 @@ where
     idle_image_timeout(&mut options)?;
     io_config(&mut options, schema, io).map_err(ArgsError::Config)?;
     options.archive = archive.finish()?;
+    // The sealing at recovery has half the startup deadline (karyos#1420).
+    if let Some(archive) = options.archive.as_mut() {
+        archive.recovery_seal_budget = Some(recovery_seal_budget(options.driver.startup_timeout));
+    }
     // A replication forwards over UDP: refused with the network off,
     // rather than started to fail forever.
     if let Some(archive) = options.archive.as_ref()
@@ -1672,6 +1699,8 @@ impl Archive {
             trusted_network: self.trusted_network,
             trace,
             time_requirements: self.time_requirements,
+            // Set by `parse`, which knows the startup deadline.
+            recovery_seal_budget: None,
         }))
     }
 }
@@ -2373,6 +2402,35 @@ mod tests {
     /// driver's 30 s unless `--startup-timeout` sets it, in either
     /// spelling and in any of the duration units. Given twice, the last
     /// value holds: a test helper's own deadline is overridden that way.
+    /// karyos#1420: the Archive's start has half the startup deadline for
+    /// the sealing at recovery, whatever the deadline; no Archive, no
+    /// budget.
+    #[test]
+    fn the_archive_seals_at_recovery_within_half_the_startup_timeout() {
+        let budget = |args: &[&str]| {
+            let mut all = vec![
+                "--dir",
+                "/d",
+                "--archive",
+                "/a",
+                "--archive-control",
+                "100,101",
+                "--archive-anchor-interval",
+                "3600s",
+            ];
+            all.extend_from_slice(args);
+            options(&all).archive.unwrap().recovery_seal_budget
+        };
+        assert_eq!(budget(&[]), Some(Duration::from_secs(15)));
+        assert_eq!(
+            budget(&["--startup-timeout", "8s"]),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(budget(&["--startup-timeout", "1ns"]), Some(Duration::ZERO));
+        assert_eq!(recovery_seal_budget(9), Duration::from_nanos(4));
+        assert_eq!(options(&["--dir", "/d"]).archive, None);
+    }
+
     #[test]
     fn the_startup_timeout_is_set_from_the_command_line() {
         let timeout = |args: &[&str]| options(args).driver.startup_timeout;
@@ -2667,6 +2725,7 @@ mod tests {
                 replications: Vec::new(),
                 replicas: Vec::new(),
                 trusted_network: false,
+                recovery_seal_budget: Some(Duration::from_secs(15)),
             })
         );
         let guarded = options(&[

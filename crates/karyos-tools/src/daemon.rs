@@ -57,13 +57,15 @@
 //! exit does not end it (`crate::archive_signer`, its tests). A start
 //! with no Archive has nothing to wait for and is checked when it ends.
 //!
-//! One part of the Archive's start is bounded so that it does not, alone,
-//! make a start miss this deadline: the sealing of the tails that earlier
-//! runs left unsealed stops when the agent's start has run for half of
-//! `--startup-timeout`, the start goes on, and `karyosd` logs what is left
-//! for the next start (karyos#1420; `crate::daemon_archive`,
-//! `recovery_seal_budget`). Nothing else of the Archive's start has such a
-//! bound.
+//! One part of the Archive's start has a bound of its own inside this
+//! deadline: the sealing of the tails that earlier runs left unsealed
+//! stops when the agent's start has run for half of `--startup-timeout`
+//! (past it by at most one range and, at the first range of a write
+//! longer than a range, one read of that write), the start goes on, and
+//! `karyosd` logs what is left for the next start (karyos#1420;
+//! `crate::args::recovery_seal_budget`, which `parse` sets in the
+//! Archive's options). Nothing else of the Archive's start has such a
+//! bound, so a start can still miss the deadline elsewhere.
 //!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
@@ -580,13 +582,6 @@ impl Daemon {
                         driver,
                         &options.terms,
                         archive,
-                        // The sealing of what earlier runs left unsealed
-                        // does not take the start past its deadline: it
-                        // stops at half of it and the next start goes on
-                        // (karyos#1420).
-                        Some(crate::daemon_archive::recovery_seal_budget(
-                            options.driver.startup_timeout,
-                        )),
                         |driver| {
                             let work = driver.do_work().unwrap_or_else(|error| {
                                 start.cycle_error = Some(error);
@@ -1087,6 +1082,7 @@ mod tests {
             calibration_journal: None,
             trace: None,
             time_requirements: Vec::new(),
+            recovery_seal_budget: None,
             replications: Vec::new(),
             replicas: Vec::new(),
             trusted_network: false,
@@ -1135,6 +1131,7 @@ mod tests {
             calibration_journal: None,
             trace: None,
             time_requirements: Vec::new(),
+            recovery_seal_budget: None,
             replications: Vec::new(),
             replicas: Vec::new(),
             trusted_network: false,

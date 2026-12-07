@@ -23,9 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use karyos_driver::{EmbeddedDriver, SystemClock};
+use karyos_tools::args::recovery_seal_budget;
 use karyos_tools::args::{Command, Options, parse};
 use karyos_tools::daemon::ipc_config;
-use karyos_tools::daemon_archive::{DaemonArchive, recovery_seal_budget};
+use karyos_tools::daemon_archive::DaemonArchive;
 
 /// What `karyosd` logs, once, of what its Archive's start sealed at
 /// recovery and of what it left.
@@ -113,18 +114,21 @@ fn started(options: &Options, budget: Option<Duration>, log: &Captured) -> Vec<S
         Box::new(SystemClock::new()),
     )
     .unwrap();
-    let (mut archive, _control) = DaemonArchive::start(
-        driver,
-        &options.terms,
-        options.archive.as_ref().unwrap(),
-        budget,
-        |driver| {
+    // The options as `parse` made them, with `budget` in place of half the
+    // startup deadline: what `DaemonArchive::start` gives the agent.
+    let mut archive_options = options.archive.clone().unwrap();
+    assert_eq!(
+        archive_options.recovery_seal_budget,
+        Some(recovery_seal_budget(options.driver.startup_timeout))
+    );
+    archive_options.recovery_seal_budget = budget;
+    let (mut archive, _control) =
+        DaemonArchive::start(driver, &options.terms, &archive_options, |driver| {
             let _ = driver.do_work();
             std::thread::sleep(Duration::from_millis(1));
             ControlFlow::Continue(())
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     let _ = log.take();
     let _ = archive.cycle().unwrap();
     let text = log.take();

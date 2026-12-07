@@ -163,14 +163,18 @@ pub struct AgentConfig {
     /// How long the agent's start may have run when it stops sealing the
     /// tails of the recordings stopped as recovered (karyos#1420;
     /// [`ArchiveHandle::sealed_at_recovery`]). The sealing asks before it
-    /// opens each recording and before it reads each range: once that
+    /// opens each recording, while it reads the recording's index files to
+    /// open it, and before it reads each range: once that
     /// long has passed it seals nothing more, counts what it leaves
     /// ([`SealedAtRecovery::left_recordings`]) and the start goes on. What
     /// is left stays unsealed, and later starts seal it, each within its
     /// own. It is counted from the start of the agent's thread, so what
     /// the start does before the sealing spends it too, and a start that
     /// has already run that long seals nothing. A range begun is
-    /// finished: the sealing ends one range after its time at most.
+    /// finished, so the sealing can run past its time by one range (at
+    /// most 16 MiB) and, when that range is the first of a write longer
+    /// than a range, by one more read of that whole write, which can be
+    /// as long as a segment; an open stops within 1024 index entries.
     /// `None` seals every tail, however long it takes.
     pub recovery_seal_budget: Option<Duration>,
 }
@@ -6454,13 +6458,17 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 ///
 /// `spent` says whether the start's time for this sealing is over
 /// ([`AgentConfig::recovery_seal_budget`]; karyos#1420). It is asked
-/// before each recording's store is opened and before each range is
+/// before each recording's store is opened, while it is opened (before
+/// each segment's index file and every 1024 entries of one: the open
+/// reads every index file of the recording), and before each range is
 /// read, and once it has said so nothing more is opened, read or sealed:
 /// the recordings left, and at most how many bytes of them, are counted
 /// ([`SealedAtRecovery::left_recordings`]), and they stay unsealed until
 /// a later start goes on from where the journal says their seals end. A
-/// range begun is finished, so the sealing ends at most one range after
-/// its time. A recording not reached is counted to its stop: only its
+/// range begun is finished, so the sealing can run past its time by one
+/// range and, when that range is the first of a write longer than a
+/// range, by one more read of that whole write (up to a segment). A
+/// recording not reached is counted to its stop: only its
 /// store says where a loss it recorded is, so the count of what is left
 /// is an upper bound.
 ///
@@ -6497,15 +6505,34 @@ fn seal_recovered<D: Disk + Clone>(
                 .saturating_add(stop.position.saturating_sub(sealed));
             continue;
         }
-        let Ok(mut store) = SegmentStore::open_indexed(
+        // The open reads the recording's index files, and asks too: a
+        // large recording's indexes are not read past the time.
+        let opened = SegmentStore::open_indexed_until(
             disk.clone(),
             dir,
             recording.id,
             recording.geometry,
             SyncPolicy::None,
-        ) else {
-            done.unread = done.unread.saturating_add(1);
-            continue;
+            &mut || {
+                over = over || spent();
+                over
+            },
+        );
+        let mut store = match opened {
+            Ok(Some(store)) => store,
+            // The time ran out while its indexes were read: not opened,
+            // and counted as one not reached, to its stop.
+            Ok(None) => {
+                done.left_recordings = done.left_recordings.saturating_add(1);
+                done.left_bytes = done
+                    .left_bytes
+                    .saturating_add(stop.position.saturating_sub(sealed));
+                continue;
+            }
+            Err(_) => {
+                done.unread = done.unread.saturating_add(1);
+                continue;
+            }
         };
         let end = store
             .gaps()
