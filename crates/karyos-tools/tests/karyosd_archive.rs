@@ -1784,19 +1784,46 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
 
 /// Runs `karyos-tools probe --dir <dir> --timeout 1000`, as an
 /// orchestrator's exec probe does (R-CORE-35): its line and exit status.
-fn probe(dir: &Path) -> (String, Option<i32>) {
+/// A probe's outcome: its line and exit status, which compare with a
+/// `(line, status)` pair, and its standard error, which a failed
+/// comparison prints with them, beside the daemon's log the assertions
+/// print (karyos#1388).
+struct Probed {
+    line: String,
+    status: Option<i32>,
+    stderr: String,
+}
+
+impl PartialEq<(String, Option<i32>)> for Probed {
+    fn eq(&self, (line, status): &(String, Option<i32>)) -> bool {
+        self.line == *line && self.status == *status
+    }
+}
+
+impl std::fmt::Debug for Probed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "({:?}, {:?}), the probe's standard error: {:?}",
+            self.line, self.status, self.stderr
+        )
+    }
+}
+
+fn probe(dir: &Path) -> Probed {
     let output = Command::new(env!("CARGO_BIN_EXE_karyos-tools"))
         .args(["probe", "--dir"])
         .arg(dir)
         .args(["--timeout", "1000"])
         .output()
         .unwrap();
-    (
-        String::from_utf8_lossy(&output.stdout)
+    Probed {
+        line: String::from_utf8_lossy(&output.stdout)
             .trim_end()
             .to_owned(),
-        output.status.code(),
-    )
+        status: output.status.code(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
 }
 
 /// Waits until `seen` holds: for as long as `daemon` runs, and at most
@@ -2450,24 +2477,31 @@ fn karyosd_logs_the_sealed_ranges_its_archive_no_longer_holds() {
     }
 }
 
-/// A start that is refused, as it was before karyos#1376 and stated here
-/// by a run: a recording a crash left open whose floor record names a
-/// segment that is gone. The Archive's start recovers an open recording
-/// through its store, and a store that refuses ends the start
-/// (`SegmentError::FloorMissing` here; a store that has lost one file of
-/// a segment's two refuses too, which the next test holds):
-/// `karyosd` prints one line on standard error and exits with status 2,
-/// a startup error, at every start, and writes nothing about the
-/// recording. With the recording's floor record
-/// removed by hand, which is not an operation of any tool, the next start
-/// finds no segment, stops the recording empty and reports everything it
-/// sealed as missing, as for any recording whose files are gone. The
-/// Archive's purge never gives an open recording a floor, so the state is
-/// made by hand.
+/// What `karyosd` logs when its Archive's start left recordings it could
+/// not settle or reconcile (karyos#1384, karyos#1389).
+const UNRECOVERED: &str = "archive recordings the start could not settle or reconcile";
+
+/// karyos#1384 (it refused to start at karyos#1376): a recording a crash
+/// left open whose floor record names a segment that is gone. The Archive
+/// recovers an open recording through its store, and this store refuses
+/// (`SegmentError::FloorMissing`). `karyosd` starts all the same, at every
+/// start: it is ready, writes one error line naming the recording with
+/// the store's error, and no line of missing sealed ranges, since the
+/// recording is not stopped. It lists the recording as recording, with
+/// nothing written past its start, beside the recording it makes at boot
+/// of the same stream. The floor record and the files are left as they
+/// are.
+///
+/// The operator's way out by giving the recording up: its files moved
+/// aside whole, out of the archive directory. The next start finds no
+/// segment of it, stops it empty and reports everything it sealed as
+/// missing, as for any recording whose files are gone, and names nothing
+/// it could not settle. The Archive's purge never gives an open recording
+/// a floor, so the state is made by hand.
 #[test]
-fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
+fn karyosd_starts_past_an_open_recording_whose_floor_segment_is_gone() {
     use karyos_archive::disk::StdDisk;
-    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+    use karyos_archive::segment::{Geometry, SegmentError, SegmentStore, SyncPolicy};
 
     let dir = dir("floor-gone");
     let archive = dir.with_extension("archive");
@@ -2484,74 +2518,222 @@ fn karyosd_does_not_start_on_an_open_recording_whose_floor_segment_is_gone() {
     }
     let floor = archive.join(format!("{id:016x}.floor"));
     assert!(floor.exists());
+    let error = SegmentError::FloorMissing { floor: 8192 }.to_string();
 
-    does_not_start(
+    let record = format!("{STREAM}:{SESSION}");
+    starts_and_logs_unrecovered(
         &dir,
         &archive,
-        "karyosd: archive agent did not start: Catalog(Segment(FloorMissing { floor: 8192 }))",
+        &["--record", &record],
+        &format!("listed=recording 1 settle: {error}"),
+        |client| {
+            let listing = list(client);
+            let open = listing
+                .recordings
+                .iter()
+                .find(|recorded| recorded.recording_id == id)
+                .unwrap();
+            assert_eq!((open.stream_id, open.start), (STREAM, 0), "{listing:?}");
+            assert!(
+                matches!(open.state, RecordingState::Recording { written: 0, .. }),
+                "{listing:?}"
+            );
+            assert!(
+                listing
+                    .recordings
+                    .iter()
+                    .any(|recorded| recorded.recording_id != id
+                        && recorded.stream_id == STREAM
+                        && matches!(recorded.state, RecordingState::Recording { .. })),
+                "{listing:?}"
+            );
+        },
     );
     assert!(floor.exists());
 
-    std::fs::remove_file(&floor).unwrap();
+    let aside = dir.with_extension("aside");
+    let _ = std::fs::remove_dir_all(&aside);
+    std::fs::create_dir_all(&aside).unwrap();
+    let prefix = format!("{id:016x}");
+    for entry in std::fs::read_dir(&archive).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name.to_string_lossy().starts_with(&prefix) {
+            std::fs::rename(archive.join(&name), aside.join(&name)).unwrap();
+        }
+    }
     starts_and_logs_missing(
         &dir,
         &archive,
         "listed=recording 1 [0, 16384) seal record 0",
     );
+    assert!(aside.join(format!("{id:016x}.floor")).exists());
+    let _ = std::fs::remove_dir_all(&aside);
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The same refusal by another error of the store (karyos#1376): a
-/// recording a crash left open that has lost one file of a segment's two,
-/// here the index of its first segment. `karyosd` prints one line and
-/// exits with status 2 at every start. With the segment's other file
-/// removed by hand too, which gives up the bytes it held, the segment is
-/// gone whole: the next start recovers the recording, starts and reports
-/// the segment's ranges, at every start.
+/// karyos#1384 (it refused to start at karyos#1376): a recording a crash
+/// left open that has lost one file of a segment's two, here the index of
+/// its first segment (`BadHeader` with `Incomplete`). `karyosd` starts at
+/// every start, writes the one error line naming it with the store's
+/// error, and reports nothing missing; `karyos-catalog verify` names it on
+/// standard error, reports none of its ranges and exits 2. The operator's
+/// way out by
+/// repairing it: the index put back, from a copy. The next start settles
+/// the recording `Recovered` at its end and writes no line.
 #[test]
-fn karyosd_does_not_start_on_an_open_recording_with_one_file_of_a_segment_gone() {
+fn karyosd_starts_past_an_open_recording_with_one_file_of_a_segment_gone() {
+    use karyos_archive::catalog::StopReason;
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
     let dir = dir("half-gone");
     let archive = dir.with_extension("archive");
     let _ = std::fs::remove_dir_all(&archive);
     let id = crashed_sealed(&archive);
-    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.idx", 0))).unwrap();
-    does_not_start(
+    let index = archive.join(format!("{id:016x}-{:016x}.idx", 0));
+    let copy = dir.with_extension("idx");
+    std::fs::rename(&index, &copy).unwrap();
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let error = SegmentStore::recover(StdDisk, &archive, id, geometry, SyncPolicy::PerSegment)
+        .unwrap_err()
+        .to_string();
+    starts_and_logs_unrecovered(
         &dir,
         &archive,
-        "karyosd: archive agent did not start: \
-         Catalog(Segment(BadHeader { base: 0, problem: Incomplete }))",
+        &[],
+        &format!("listed=recording 1 settle: {error}"),
+        |_| {},
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+        .arg("verify")
+        .arg(&archive)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{err}");
+    assert!(err.contains(&format!("recording {id}: ")), "{err}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(&format!("recording {id} [")),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
     );
 
-    std::fs::remove_file(archive.join(format!("{id:016x}-{:016x}.seg", 0))).unwrap();
-    starts_and_logs_missing(&dir, &archive, "listed=recording 1 [0, 8192) seal record 0");
+    std::fs::rename(&copy, &index).unwrap();
+    starts_and_logs_nothing(&dir, &archive, |client| {
+        let listing = list(client);
+        let settled = listing
+            .recordings
+            .iter()
+            .find(|recorded| recorded.recording_id == id)
+            .unwrap();
+        assert!(
+            matches!(&settled.state, RecordingState::Stopped(stop)
+                if stop.position == 16384 && stop.reason == StopReason::Recovered),
+            "{listing:?}"
+        );
+    });
     let _ = std::fs::remove_dir_all(&archive);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Starts `karyosd` twice on `archive`: each start exits with status 2,
-/// a startup error, having printed `line` and nothing else.
-fn does_not_start(dir: &Path, archive: &Path, line: &str) {
-    for run in ["first", "second"] {
-        let log_path = dir.with_extension(format!("{run}.log"));
-        let mut daemon = Daemon::start(dir, archive, &[], &log_path);
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = daemon.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "{run}: karyosd did not exit:\n{}",
-                log(&log_path)
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        };
-        let logged = log(&log_path);
-        assert_eq!(status.code(), Some(2), "{run}:\n{logged}");
-        assert_eq!(logged.trim_end(), line, "{run}");
-        let _ = std::fs::remove_file(&log_path);
+/// karyos#1384: a recording a crash left open whose last index the
+/// process may not read (`EACCES`). `karyosd` starts, and its one error
+/// line names the recording with the operating system's error; with the
+/// permission given back, the next start settles it and writes no line.
+/// A process that permissions do not bind (root in a container) cannot
+/// be denied this way, and the test ends there.
+#[test]
+fn karyosd_starts_past_an_open_recording_it_may_not_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = dir("unreadable");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    let id = crashed_sealed(&archive);
+    let index = archive.join(format!("{id:016x}-{:016x}.idx", 8192));
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&index).is_ok() {
+        let _ = std::fs::remove_dir_all(&archive);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
     }
+    starts_and_logs_unrecovered(&dir, &archive, &[], "Permission denied", |_| {});
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o644)).unwrap();
+    starts_and_logs_nothing(&dir, &archive, |_| {});
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Starts `karyosd` twice on `archive`, with `extra` arguments: each
+/// start is ready, runs `check` with a client, stops cleanly and writes
+/// one error line for the
+/// recordings its start could not settle or reconcile, which holds
+/// `listed` and counts one recording, and no line of missing sealed
+/// ranges.
+fn starts_and_logs_unrecovered(
+    dir: &Path,
+    archive: &Path,
+    extra: &[&str],
+    listed: &str,
+    mut check: impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) {
+    for run in ["first", "second"] {
+        let logged = started(dir, archive, extra, run, &mut check);
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains(UNRECOVERED))
+            .collect();
+        assert_eq!(lines.len(), 1, "{run}:\n{logged}");
+        assert!(lines[0].contains("ERROR"), "{run}: {}", lines[0]);
+        assert!(lines[0].contains("recordings=1 "), "{run}: {}", lines[0]);
+        assert!(lines[0].contains(listed), "{run}: {listed}: {}", lines[0]);
+        assert!(!logged.contains(MISSING), "{run}:\n{logged}");
+    }
+}
+
+/// Starts `karyosd` on `archive`: it is ready, runs `check` with a
+/// client, stops cleanly, and writes no line of recordings it could not
+/// settle and none of missing sealed ranges.
+fn starts_and_logs_nothing(
+    dir: &Path,
+    archive: &Path,
+    mut check: impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) {
+    let logged = started(dir, archive, &[], "repaired", &mut check);
+    assert!(!logged.contains(UNRECOVERED), "{logged}");
+    assert!(!logged.contains(MISSING), "{logged}");
+}
+
+/// Starts `karyosd` on `archive` as `run`, with `extra` arguments, waits
+/// for its start line and a
+/// ready probe, runs `check` with a client, stops it cleanly and returns
+/// its log.
+fn started(
+    dir: &Path,
+    archive: &Path,
+    extra: &[&str],
+    run: &str,
+    check: &mut impl FnMut(&mut Client<karyos_client::ipc::RemoteClient>),
+) -> String {
+    let log_path = dir.with_extension(format!("{run}.log"));
+    let mut daemon = Daemon::start(dir, archive, extra, &log_path);
+    until(&mut daemon, &log_path, "the start line", || {
+        log(&log_path).contains("karyosd started")
+    });
+    assert_eq!(
+        probe(dir),
+        ("ready".to_owned(), Some(0)),
+        "{run}:\n{}",
+        log(&log_path)
+    );
+    let mut client = connect(dir);
+    check(&mut client);
+    drop(client);
+    assert!(daemon.stop().success(), "{run}:\n{}", log(&log_path));
+    let logged = log(&log_path);
+    let _ = std::fs::remove_file(&log_path);
+    logged
 }
 
 /// Starts `karyosd` twice on `archive`: each start is ready, stops
@@ -2578,6 +2760,7 @@ fn starts_and_logs_missing(dir: &Path, archive: &Path, listed: &str) {
             .collect();
         assert_eq!(lines.len(), 1, "{run}:\n{logged}");
         assert!(lines[0].contains(listed), "{run}: {}", lines[0]);
+        assert!(!logged.contains(UNRECOVERED), "{run}:\n{logged}");
         let _ = std::fs::remove_file(&log_path);
     }
 }
@@ -3070,7 +3253,8 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         "the client that waited for the start: {answer:?}\n{text}"
     );
     client.join().unwrap();
-    assert_eq!(probe(&dir).1, Some(3), "{text}");
+    let probed = probe(&dir);
+    assert_eq!(probed.status, Some(3), "{probed:?}\n{text}");
 
     // The same directories start again: this start is let go.
     let second_log = root.join("second.log");
