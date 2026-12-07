@@ -356,17 +356,17 @@ impl ContextBuilder {
                 reason: "no image may be attached",
             });
         }
-        // A network subscription queues three times as many image
-        // changes: one adoption's retirements, arrivals and a close's
+        // A network subscription queues `CHANGES_PER_IMAGE` times as many
+        // image changes: one adoption's retirements, arrivals and a close's
         // drain.
-        if context.max_images.checked_mul(3).is_none() {
+        if context.max_images.checked_mul(CHANGES_PER_IMAGE).is_none() {
             return Err(ClientError::InvalidContext {
                 reason: "too many images to queue their changes",
             });
         }
-        // And the client keeps room for five times as many handles that
-        // its network subscriptions let go of ([`bin_reserve`]).
-        if context.max_images.checked_mul(5).is_none() {
+        // And the client keeps room for `RELEASES_PER_IMAGE` times as many
+        // handles that its network subscriptions let go of ([`bin_reserve`]).
+        if context.max_images.checked_mul(RELEASES_PER_IMAGE).is_none() {
             return Err(ClientError::InvalidContext {
                 reason: "too many images to keep room for the handles they release",
             });
@@ -1271,6 +1271,9 @@ struct InboxState<T: TermBytes> {
     /// Join losses that found the queue full, counted into the
     /// subscription's lost changes at its next adoption.
     join_losses_dropped: u64,
+    /// The subscription was dropped: it took what had arrived, and an
+    /// image attached since goes back to the client (karyos#1431).
+    dropped: bool,
 }
 
 /// An attach's join loss waiting to be reported (ADR-0100): the attach it
@@ -1310,8 +1313,25 @@ impl<T: TermBytes> Inbox<T> {
                 refused: 0,
                 join_losses: Vec::with_capacity(max_images),
                 join_losses_dropped: 0,
+                dropped: false,
             }),
         }
+    }
+
+    /// Hands an attached image to the subscription, or gives it back when
+    /// the subscription was dropped since the client reached this inbox:
+    /// the drop took what had arrived, and nobody would take this one or
+    /// release it (karyos#1431).
+    fn arrive(&self, image: Image<T>) -> Option<Image<T>> {
+        let mut back = None;
+        self.update(|state| {
+            if state.dropped {
+                back = Some(image);
+            } else {
+                state.arrived.push(image);
+            }
+        });
+        back
     }
 
     /// Retires the image `id`: one not taken yet is returned, for the
@@ -1395,18 +1415,33 @@ struct Attach {
 }
 
 /// The image handles a network subscription let go of, which the
-/// client releases at its next service. Reserved for [`bin_reserve`], the
-/// most that can come between two services, so a push never reallocates
-/// (karyos#1431).
+/// client releases at its next service. Reserved for [`bin_reserve`], an
+/// upper bound on what can come between two services, so a push never
+/// reallocates (karyos#1431).
 type Released<T> = Arc<Mutex<Vec<ClientSubscription<T>>>>;
 
+/// The image changes a network subscription queues per image it may
+/// attach, `max_changes` being this times `max_images`: one adoption's
+/// retirements, arrivals and a close's drain. As many may wait behind the
+/// queue, in its hold (karyos#1419).
+const CHANGES_PER_IMAGE: usize = 3;
+
+/// The handles a network subscription's bin of released ones is reserved
+/// for per image it may attach ([`bin_reserve`]): the hold's
+/// `CHANGES_PER_IMAGE`, then one for the images taken and one for the
+/// slots not taken yet.
+const RELEASES_PER_IMAGE: usize = CHANGES_PER_IMAGE + 2;
+
 /// The room a network subscription's bin of released handles is reserved
-/// for: `5 * max_images` (karyos#1431). Every service of the client ends
-/// by draining the bin, and until the next one ends a handle can come only
-/// from an image that was, at that drain:
+/// for: `RELEASES_PER_IMAGE * max_images`, `5 * max_images`, an upper bound
+/// on the handles that can come between two services, by the three sets
+/// below, not a count any sequence reaches (karyos#1431). Every service of
+/// the client ends by draining the bin, and until the next one ends a
+/// handle can come only from an image that was, at that drain:
 ///
 /// - a retirement that waits in the subscription's hold, which holds
-///   `max_changes`, `3 * max_images`, at most (karyos#1419);
+///   `max_changes`, `CHANGES_PER_IMAGE * max_images`, at most
+///   (karyos#1419);
 /// - taken by the subscription, `max_images` at most;
 /// - holding a slot but not taken yet (arrived, or its attach pending): a
 ///   slot each, so `max_images` less the taken images that still hold one.
@@ -1414,10 +1449,12 @@ type Released<T> = Arc<Mutex<Vec<ClientSubscription<T>>>>;
 /// An attach requested in a service completes in a later one, after that
 /// service's drain, and each handle goes to the bin once. A retirement
 /// holds no slot (it frees it when announced), which is why the taken
-/// images and the slots are counted apart.
+/// images and the slots are counted apart. The bound is not tight: since
+/// each image's arrival comes before its retirement in the hold, fewer
+/// retirements than `max_changes` wait there at once.
 fn bin_reserve(max_images: usize) -> usize {
     // The context's build checked it.
-    max_images.saturating_mul(5)
+    max_images.saturating_mul(RELEASES_PER_IMAGE)
 }
 
 /// What a waited request found.
@@ -1871,13 +1908,13 @@ impl<C: Connection> Client<C> {
             });
         }
         // The context's build checked it.
-        let max_changes =
-            self.context
-                .max_images
-                .checked_mul(3)
-                .ok_or(ClientError::InvalidContext {
-                    reason: "too many images to queue their changes",
-                })?;
+        let max_changes = self
+            .context
+            .max_images
+            .checked_mul(CHANGES_PER_IMAGE)
+            .ok_or(ClientError::InvalidContext {
+                reason: "too many images to queue their changes",
+            })?;
         let sequence = match identity {
             Some(identity) => {
                 self.connection
@@ -2275,7 +2312,19 @@ impl<C: Connection> Client<C> {
                     lane,
                     subscription,
                 };
-                inbox.update(|state| state.arrived.push(image));
+                if let Some(image) = inbox.arrive(image) {
+                    // Its subscription was dropped after the inbox was
+                    // reached above, on another thread: the image is
+                    // released here and its slot freed (karyos#1431).
+                    network.slots.retain(|slot| slot.id != attach.sequence);
+                    match self.connection.release_subscription(image.subscription) {
+                        ReleaseOutcome::Submitted => {}
+                        ReleaseOutcome::Retry(subscription) => {
+                            self.pending_releases.push(subscription);
+                        }
+                        ReleaseOutcome::Dropped => bump(&mut self.subscription_releases_failed),
+                    }
+                }
             }
             Err(_) => {
                 network.slots.retain(|slot| slot.id != attach.sequence);
@@ -2519,14 +2568,19 @@ impl<T: TermBytes> Drop for Images<T> {
                 })
                 .collect(),
         );
-        let arrived = core::mem::take(
-            &mut self
+        let arrived = {
+            let mut state = self
                 .inbox
                 .state
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .arrived,
-        );
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Under the same lock as the take: the client can still reach
+            // the inbox until this subscription's handle on it goes, after
+            // this body, and an image it attaches meanwhile goes back to
+            // it ([`Inbox::arrive`], karyos#1431).
+            state.dropped = true;
+            core::mem::take(&mut state.arrived)
+        };
         self.release(arrived);
     }
 }
@@ -4365,16 +4419,17 @@ mod tests {
         assert!(images.changes.iter().all(|change| change.end.is_none()));
     }
 
-    /// karyos#1431: the most the client's bin can take between two of its
-    /// services, `bin_reserve(1)` = 5 handles with `max_images` 1, in one
-    /// adoption: three retirements waiting in the hold (its bound), the
-    /// image taken retiring too, and the image that took its slot arriving
-    /// with a close. The bin was reserved for it: the adoption allocates
-    /// nothing, the bin keeps its capacity, and no change is lost.
+    /// karyos#1431: a state built by hand to fill the client's bin to its
+    /// reserve, `bin_reserve(1)` = 5 handles with `max_images` 1, in one
+    /// adoption: three retirements waiting in the hold (its bound, which no
+    /// sequence of adoptions fills with retirements alone), the image taken
+    /// retiring too, and the image that took its slot arriving with a
+    /// close. The bin was reserved for it: the adoption allocates nothing,
+    /// the bin keeps its capacity, and no change is lost.
     #[test]
-    fn the_bin_takes_the_most_between_two_services_without_growing() {
+    fn a_hand_built_state_fills_the_bin_to_its_reserve_without_growing() {
         let max_images = 1;
-        let max_changes = 3 * max_images;
+        let max_changes = CHANGES_PER_IMAGE * max_images;
         let inbox = Arc::new(Inbox::new(max_images));
         let mut images = Images {
             registration: 1,
@@ -4424,6 +4479,113 @@ mod tests {
             ]
         );
         assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1431: the most rev-b7 brought to the bin between two drains
+    /// from states adoptions produce (its review of #1443), for
+    /// `max_images` M: M images retire and wait at the hold's front, M / 2
+    /// arrive and retire one by one, M more arrive; then, as two services
+    /// of the client leave them with no adoption between, those M retire
+    /// and M more arrive. After the drain, one adoption brings M + M / 2
+    /// handles, allocating nothing, and the drop of the subscription the
+    /// rest, `3 * M + M / 2` in all: within the reserve, which keeps its
+    /// capacity. Every image is sealed for a clean end, never positioned.
+    #[test]
+    fn the_most_adoptions_bring_between_two_drains_stays_within_the_reserve() {
+        for max_images in [1_usize, 2, 3, 4, 8] {
+            let max_changes = CHANGES_PER_IMAGE * max_images;
+            let reserve = bin_reserve(max_images);
+            let inbox = Arc::new(Inbox::new(max_images));
+            let bin: Released<HeapTerms> = Arc::new(Mutex::new(Vec::with_capacity(reserve)));
+            let capacity = bin.lock().unwrap().capacity();
+            let mut images = Images {
+                registration: 1,
+                bound: None,
+                inbox: Arc::clone(&inbox),
+                released: Arc::clone(&bin),
+                images: Vec::with_capacity(max_images),
+                next: 0,
+                closed: None,
+                changes: std::collections::VecDeque::with_capacity(max_changes),
+                max_changes,
+                changes_lost: 0,
+                held: std::collections::VecDeque::with_capacity(max_changes),
+            };
+            let mut positions = Vec::new();
+            let mut next_id = 1_u64;
+            let mut arrive = |inbox: &Inbox<HeapTerms>, count: usize| -> Vec<u64> {
+                (0..count)
+                    .map(|_| {
+                        let id = next_id;
+                        next_id += 1;
+                        let (image, position) = unpositioned(id);
+                        positions.push(position);
+                        inbox.update(|state| state.arrived.push(image));
+                        id
+                    })
+                    .collect()
+            };
+            let retire = |inbox: &Inbox<HeapTerms>, ids: &[u64]| {
+                for id in ids {
+                    assert!(inbox.retire(*id).is_none(), "a taken image");
+                }
+            };
+            let first = arrive(&inbox, max_images);
+            images.adopt();
+            retire(&inbox, &first);
+            images.adopt();
+            for _ in 0..max_images / 2 {
+                let one = arrive(&inbox, 1);
+                images.adopt();
+                retire(&inbox, &one);
+                images.adopt();
+            }
+            let last = arrive(&inbox, max_images);
+            images.adopt();
+            // Two services of the client, the subscription adopting nothing.
+            retire(&inbox, &last);
+            let _ = arrive(&inbox, max_images);
+            assert_eq!(bin.lock().unwrap().drain(..).count(), 0, "{max_images}");
+            let ((), operations) = karyos_sys::alloc_count::count(|| images.adopt());
+            assert_eq!(operations, 0, "{max_images}: the adoption allocates");
+            assert_eq!(
+                bin.lock().unwrap().len(),
+                max_images + max_images / 2,
+                "{max_images}"
+            );
+            assert_eq!(images.changes_lost, 0, "{max_images}");
+            drop(images);
+            let bin = bin.lock().unwrap();
+            assert_eq!(
+                bin.len(),
+                CHANGES_PER_IMAGE * max_images + max_images / 2,
+                "{max_images}"
+            );
+            assert!(bin.len() <= reserve, "{max_images}");
+            assert_eq!(bin.capacity(), capacity, "{max_images}");
+        }
+    }
+
+    /// karyos#1431 (rev-b7's reading of `Drop for Images`): the client
+    /// reaches the inbox of a subscription that another thread then drops
+    /// (a subscription is `Send`), and the attach it completes arrives
+    /// after the drop took what had arrived, before the inbox goes. That
+    /// image goes back to the client to release, not into an inbox nobody
+    /// reads; one that arrived before the drop went to the bin with it.
+    #[test]
+    fn an_image_attached_while_its_subscription_drops_goes_back_to_the_client() {
+        fn send<S: Send>(_: &S) {}
+        let (mut subscription, inbox) = network();
+        send(&subscription);
+        let bin = Arc::clone(&images_of(&mut subscription).released);
+        assert!(inbox.arrive(image(6, 2)).is_none(), "taken by the drop");
+        // `inbox` is the client's handle, as `attached` holds it after
+        // upgrading its weak one, across the drop.
+        drop(subscription);
+        assert_eq!(bin.lock().unwrap().len(), 1, "the image arrived before");
+        let back = inbox.arrive(image(7, 2));
+        assert_eq!(back.map(|image| image.id), Some(7));
+        assert!(inbox.state.lock().unwrap().arrived.is_empty());
     }
 
     /// A retired image's change carries its stream's terminal seal: the
