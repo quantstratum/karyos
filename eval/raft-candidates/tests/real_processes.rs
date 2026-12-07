@@ -159,6 +159,9 @@ pub fn serial() -> MutexGuard<'static, ()> {
 
 use w1::*;
 
+// What the host says of a run whose children outlived their deadline.
+mod hung;
+
 // The W2 byte case's oracle, shared with `tests/w2_bytes.rs`.
 #[cfg(target_os = "linux")]
 #[path = "v2/oracle.rs"]
@@ -712,6 +715,14 @@ mod w1 {
         said.join(" | ")
     }
 
+    /// Waits for every child of `waited` until `deadline`: `None` once all
+    /// exited, or else the pids of those still running
+    /// ([`crate::hung::still_running`]), read from the same children it
+    /// waited on.
+    fn wait_or_late(waited: &mut [Child], deadline: Instant) -> Option<Vec<u32>> {
+        (!wait_all(waited, deadline)).then(|| crate::hung::still_running(waited))
+    }
+
     /// Waits for every child of `children`; `false` past `deadline`.
     fn wait_all(children: &mut [Child], deadline: Instant) -> bool {
         loop {
@@ -790,15 +801,18 @@ mod w1 {
             run.children.push(child);
         }
         let budget = Duration::from_millis(case.steps * TICK_MS) + SLACK;
-        let clients_done = {
+        let late_clients = {
             let (_, clients) = run.children.split_at_mut(case.servers);
-            wait_all(clients, Instant::now() + budget)
+            wait_or_late(clients, Instant::now() + budget)
         };
-        // A server that failed (a port taken) leaves the clients waiting:
-        // its error is reported below either way.
-        if !clients_done {
+        // A client outlives its own wall-clock bound only if the host does
+        // not run it: what the host says of it is read before it is
+        // killed (karyos#1383).
+        if let Some(late) = late_clients {
+            let mine: Vec<u32> = run.children.iter().map(Child::id).collect();
+            let record = crate::hung::record(&mine, &late);
             panic!(
-                "the clients did not finish: {}",
+                "the clients did not finish: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
             );
         }
@@ -813,13 +827,15 @@ mod w1 {
         for address in &addresses {
             stop.send_to(&[STOP], address).unwrap();
         }
-        let servers_done = wait_all(
+        let late_servers = wait_or_late(
             &mut run.children[..case.servers],
             Instant::now() + Duration::from_millis(case.quiet * TICK_MS) + SLACK,
         );
-        if !servers_done {
+        if let Some(late) = late_servers {
+            let mine: Vec<u32> = run.children.iter().map(Child::id).collect();
+            let record = crate::hung::record(&mine, &late);
             panic!(
-                "the servers did not stop: {}",
+                "the servers did not stop: {}; {record}",
                 stderr_of(std::mem::take(&mut run.children), outputs)
             );
         }
@@ -2426,6 +2442,133 @@ fn a_stalled_run_is_run_again_and_a_defect_still_fails(
             defect.why
         );
     }
+}
+
+/// karyos#1383: of the children a run waited on, the record names the
+/// ones still running and no other (PR #1411 review), each with its state
+/// and times read from the host, beside the host's load and the user's
+/// process count against its limits (on Linux, the threads those limits
+/// count).
+#[test]
+fn a_hung_runs_record_names_what_still_runs_and_the_hosts_counts() {
+    let mut waited = [
+        Command::new("true").spawn().unwrap(),
+        Command::new("sleep").arg("30").spawn().unwrap(),
+    ];
+    let start = std::time::Instant::now();
+    while waited[0].try_wait().unwrap().is_none()
+        && start.elapsed() < std::time::Duration::from_secs(10)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let late = hung::still_running(&mut waited);
+    let mine: Vec<u32> = waited.iter().map(std::process::Child::id).collect();
+    let record = hung::record(&mine, &late);
+    let _ = waited[1].kill();
+    let _ = waited[1].wait();
+    assert_eq!(late, [waited[1].id()]);
+    assert!(
+        record.contains(&format!("1 unfinished: {} ", waited[1].id())),
+        "{record}"
+    );
+    assert!(!record.contains("not listed"), "{record}");
+    let mut parts = vec![
+        "host: load ",
+        "processes of the user ",
+        "raft-eval-client processes of the user: ",
+    ];
+    if cfg!(target_os = "linux") {
+        parts.push(", threads ");
+    }
+    for part in parts {
+        assert!(record.contains(part), "{part}: {record}");
+    }
+}
+
+/// karyos#1383 (PR #1411 review): on Linux the record reads each
+/// process's threads from its `stat`: this process's entry counts the
+/// tasks `/proc/self/task` lists. Other tests start and end threads
+/// meanwhile, so a reading counts only when the tasks are the same before
+/// and after it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_records_threads_are_each_processs_tasks() {
+    let tasks = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let own = std::process::id();
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let before = tasks();
+        let threads = hung::processes()
+            .into_iter()
+            .find(|proc| proc.pid == own)
+            .map(|proc| proc.threads);
+        if before == tasks() {
+            if threads == u64::try_from(before).ok() {
+                return;
+            }
+            seen.push((before, threads));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("no reading matched /proc/self/task: {seen:?}");
+}
+
+/// karyos#1383: the record tells a run's own clients from those of other
+/// runs, one other run per set of peers.
+#[test]
+fn a_hung_runs_record_counts_the_clients_of_other_runs() {
+    let proc = |pid: u32, command: &str| hung::Proc {
+        pid,
+        state: "S".to_owned(),
+        elapsed: "1:06".to_owned(),
+        cpu: "0:00.10".to_owned(),
+        wchan: "-".to_owned(),
+        command: command.to_owned(),
+        threads: 1,
+    };
+    let client = "/t/raft-eval-client";
+    let procs = [
+        proc(1, &format!("{client} 4 0 0=127.0.0.1:1 1=127.0.0.1:2")),
+        proc(2, &format!("{client} 4 1 0=127.0.0.1:1 1=127.0.0.1:2")),
+        proc(3, &format!("{client} 4 0 0=127.0.0.1:3 1=127.0.0.1:4")),
+        proc(4, &format!("{client} 4 1 0=127.0.0.1:3 1=127.0.0.1:4")),
+        proc(5, &format!("{client} 9 0 0=127.0.0.1:5 1=127.0.0.1:6")),
+        proc(6, "/t/raft-eval-node raft 0"),
+    ];
+    assert_eq!(
+        hung::clients(&procs, &[1, 2, 6]),
+        "raft-eval-client processes of the user: 5 (2 of this run, 3 of 2 other runs)"
+    );
+}
+
+/// karyos#1383 (PR #1411 review): the record's commands answer within
+/// their bound whatever they do: one that does not exit, one whose
+/// output a descendant keeps open, one that fails. On the hosts where the
+/// record runs commands; Linux reads `/proc`.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_records_commands_answer_within_their_bound() {
+    for (args, why) in [
+        (["-c", "sleep 30"], "no answer in 2 s"),
+        (["-c", "sleep 5 &"], "its output still open after 2 s"),
+        (["-c", "exit 3"], "exit status: 3"),
+    ] {
+        let start = std::time::Instant::now();
+        let answer = hung::bounded("sh", &args);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(4),
+            "{args:?}: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            answer.as_ref().is_err_and(|error| error.contains(why)),
+            "{args:?}: {answer:?}"
+        );
+    }
+    assert_eq!(
+        hung::bounded("sh", &["-c", "echo answered"]).as_deref(),
+        Ok("answered\n")
+    );
 }
 
 #[test]
