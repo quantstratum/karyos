@@ -2595,7 +2595,12 @@ impl<T: TermBytes> Subscription<T> {
         }
     }
 
-    /// The images attached; 1 for a stream.
+    /// The images attached, which is what a poll reads now; 1 for a
+    /// stream. The count can move before the change that reports it: an
+    /// image leaves it as its retirement is adopted and joins it as it
+    /// arrives, while the change may still wait, as
+    /// [`Subscription::image_changes`] says. To know that an image was
+    /// reported, drain the changes; do not wait for the count.
     #[must_use]
     pub fn image_count(&self) -> usize {
         match &self.kind {
@@ -2620,6 +2625,16 @@ impl<T: TermBytes> Subscription<T> {
     /// stream. It allocates nothing; changes beyond the queue's room
     /// (three times [`Context::max_images`]) drop the oldest, counted by
     /// [`Subscription::image_changes_lost`].
+    ///
+    /// A change can come after [`Subscription::image_count`] moved. The
+    /// change of a retired image whose clean end is sealed waits until
+    /// that end is positioned, so that it carries the position (the
+    /// driver announces the retirement first); it goes without one once
+    /// the subscription has adopted 10 000 times since, which it does at
+    /// each poll and at each call that takes a change. Every later
+    /// change waits behind it, an arrival's too, so the order holds. An
+    /// application that waits for a subscription to have no images
+    /// drains until the retirement's change, not until the count is 0.
     pub fn image_changes(&mut self, each: &mut dyn FnMut(ImageChange)) {
         while let Some(change) = self.next_image_change() {
             each(change);
@@ -2628,7 +2643,9 @@ impl<T: TermBytes> Subscription<T> {
 
     /// The oldest image change not yet drained, taken: one at a time, as
     /// [`Subscription::image_changes`] gives them all. `None` for a
-    /// stream or once none is left.
+    /// stream or once none is left, which is not to say that
+    /// [`Subscription::image_count`] has no move still to be reported:
+    /// a held change comes at a later call.
     pub fn next_image_change(&mut self) -> Option<ImageChange> {
         match &mut self.kind {
             Kind::Stream(_) => None,

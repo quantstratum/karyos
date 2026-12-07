@@ -1779,6 +1779,11 @@ fn a_release_whose_removal_cannot_be_sent_is_counted() {
 /// and retires, in order, with its attach id: a publication that goes and
 /// one that comes back are two images. Polling without draining keeps
 /// the latest `3 * max_images` changes and counts the ones dropped.
+///
+/// It waits for the changes it asserts, not for the image count
+/// (karyos#1414): the count is what a poll reads now, and a retirement's
+/// change comes after it when the image's clean end is not positioned yet
+/// (karyos#1067), with every later change behind it.
 #[test]
 fn a_network_subscription_reports_its_image_changes() {
     for drain in [true, false] {
@@ -1830,12 +1835,29 @@ fn a_network_subscription_reports_its_image_changes() {
             take(&mut reading, &mut changes);
             reading.image_count() == 1
         });
-        if !drain {
+        if drain {
+            // The second attach is counted as it is adopted; its change
+            // waits behind the first image's retirement for as long as
+            // that one is held.
+            until(&mut [&mut subscriber, &mut second], || {
+                take(&mut reading, &mut changes);
+                changes.len() >= 3
+            });
+        } else {
             // A fourth change: one more than the queue holds.
             drop(two);
             until(&mut [&mut subscriber, &mut second], || {
                 take(&mut reading, &mut changes);
                 reading.image_count() == 0
+            });
+            // The image left the count as its retirement was adopted; the
+            // retirement's change is held until the image's clean end is
+            // positioned, so a count of 0 does not say that it is queued.
+            // Queued, it is the fourth of three and the first attach is
+            // dropped and counted: that is what to wait for.
+            until(&mut [&mut subscriber, &mut second], || {
+                take(&mut reading, &mut changes);
+                reading.image_changes_lost() == 1
             });
         }
         if drain {
