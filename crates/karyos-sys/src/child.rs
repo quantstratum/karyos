@@ -78,6 +78,7 @@ mod tests {
 
     /// The exit reads the same twice, then `wait` still reaps it.
     #[test]
+    #[cfg_attr(miri, ignore = "spawns a process, which Miri cannot run")]
     fn an_exit_is_read_without_reaping() {
         let mut child = Command::new("true").stdout(Stdio::null()).spawn().unwrap();
         let start = std::time::Instant::now();
@@ -93,6 +94,7 @@ mod tests {
 
     /// A group is killed while its leader is unreaped.
     #[test]
+    #[cfg_attr(miri, ignore = "spawns a process, which Miri cannot run")]
     fn a_group_is_killed_before_its_leader_is_reaped() {
         let mut command = Command::new("sleep");
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
