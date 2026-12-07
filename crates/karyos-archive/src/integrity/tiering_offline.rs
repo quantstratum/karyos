@@ -463,14 +463,15 @@ impl<D: Disk + Clone> Offline<D> {
     }
 
     fn store(&self, recording: &Recording) -> Result<SegmentStore<D>, OfflineError> {
-        Ok(SegmentStore::recover(
+        // Read-only where no recovery write is needed: a closed sealed
+        // recording's segments may be immutable (karyos#1407).
+        Ok(SegmentStore::open_stopped(
             self.disk.clone(),
             &self.dir,
             recording.id,
             recording.geometry,
             SyncPolicy::PerSegment,
-        )?
-        .store)
+        )?)
     }
 
     /// Offloads `recording`'s segments from its start, oldest first, to

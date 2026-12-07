@@ -145,6 +145,19 @@ pub trait Disk {
         let _ = file;
         Ok(())
     }
+
+    /// Whether the file at `path` carries the immutable attribute
+    /// (Linux's `FS_IMMUTABLE_FL`): `None` where this disk has no such
+    /// attribute, as off Linux, on a file system without it, or on a disk
+    /// that keeps none (karyos#1407).
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error when the attribute cannot be read.
+    fn immutable(&mut self, path: &Path) -> io::Result<Option<bool>> {
+        let _ = path;
+        Ok(None)
+    }
 }
 
 /// The operating system's files, through the standard library.
@@ -252,6 +265,19 @@ impl Disk for StdDisk {
             std::fs::TryLockError::Error(error) => error,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    fn immutable(&mut self, path: &Path) -> io::Result<Option<bool>> {
+        karyos_sys::fs::is_immutable(path).map_err(|error| {
+            let kind = match &error {
+                karyos_sys::SysError::Os { errno, .. } => {
+                    io::Error::from_raw_os_error(*errno).kind()
+                }
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, error)
+        })
+    }
 }
 
 /// Another disk, read only: every file opens for reading, and every call
@@ -315,5 +341,9 @@ impl<D: Disk> Disk for ReadOnly<D> {
 
     fn rename(&mut self, _from: &Path, _to: &Path) -> io::Result<()> {
         Err(read_only())
+    }
+
+    fn immutable(&mut self, path: &Path) -> io::Result<Option<bool>> {
+        self.0.immutable(path)
     }
 }

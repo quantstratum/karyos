@@ -2801,3 +2801,221 @@ fn a_listing_holds_the_segments_whose_two_files_are_listed() {
         [(3, vec![0, 0x2000]), (10, vec![0])]
     );
 }
+
+/// A stopped recording of three segments on `disk`, closed synced: its
+/// stream.
+fn stopped_recording(disk: &FaultDisk) -> Vec<u8> {
+    let dir = Path::new(DIR);
+    let mut store = SegmentStore::create(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    let bytes = stream(320);
+    for (index, chunk) in bytes.chunks(64).enumerate() {
+        store
+            .append(u64::try_from(index * 64).unwrap(), chunk)
+            .unwrap();
+    }
+    store.close_synced().unwrap();
+    bytes
+}
+
+/// The stopped recording's segment files on an [`Immutable`] disk.
+fn immutable(disk: &FaultDisk, reads: crate::fault::Reads) -> crate::fault::Immutable<FaultDisk> {
+    crate::fault::Immutable {
+        disk: disk.clone(),
+        reads,
+    }
+}
+
+/// karyos#1407: a stopped recording that needs no recovery write opens
+/// with its segment files read-only, where recovery's read-write open is
+/// refused, and changes nothing on the disk.
+#[test]
+fn a_stopped_recording_that_needs_no_recovery_opens_read_only() {
+    use crate::fault::Reads;
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let dir = Path::new(DIR);
+    // The control: recovery opens the files for writing.
+    let refused = SegmentStore::recover(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&refused, SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    let before = disk.snapshot();
+    let mut store = SegmentStore::open_stopped(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    assert_eq!(
+        (store.start(), store.written(), store.durable()),
+        (0, 320, 320)
+    );
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+    drop(store);
+    assert!(
+        disk.snapshot().same_files(&before),
+        "the open changed the disk"
+    );
+}
+
+/// karyos#1407 condition 1: a store opened read-only by
+/// [`SegmentStore::open_stopped`] refuses every write with the named
+/// error, and the disk is as it was.
+#[test]
+fn a_store_opened_stopped_refuses_every_write() {
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let before = disk.snapshot();
+    // On the fault disk a read handle writes too: only the mark refuses.
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    let stopped = |result: Result<u64, SegmentError>| {
+        matches!(
+            result,
+            Err(SegmentError::Stopped {
+                recording: RECORDING
+            })
+        )
+    };
+    assert!(stopped(store.append(320, &[1u8; 16])), "append");
+    assert!(stopped(store.append_gap(320, 336)), "append_gap");
+    assert!(
+        stopped(store.append_fill(320, &[0u8; FILL_RECORD], 64)),
+        "append_fill"
+    );
+    assert!(stopped(store.truncate(256)), "truncate");
+    assert!(stopped(store.purge_before(128)), "purge_before");
+    assert_eq!(store.written(), 320);
+    drop(store);
+    assert!(
+        disk.snapshot().same_files(&before),
+        "the open or a refused write changed the disk"
+    );
+    assert_eq!(
+        SegmentError::Stopped {
+            recording: RECORDING
+        }
+        .to_string(),
+        "recording 7 was opened stopped, for reading: it takes no write"
+    );
+    // A store recovery opened takes the same write.
+    let mut recovered = SegmentStore::recover(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap()
+    .store;
+    assert_eq!(recovered.append(320, &[1u8; 16]).unwrap(), 336);
+}
+
+/// karyos#1407: a stopped recording that needs a recovery write (bytes
+/// past its last write in the data file) falls back to recovery, whose
+/// refused open is named with what was read of the attribute, and
+/// nothing on the disk changes. Each answer of the attribute is named.
+#[test]
+fn a_stopped_recording_that_needs_a_recovery_write_is_refused_with_the_attribute_read() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    for (reads, attribute) in [
+        (
+            Reads::Set,
+            "the immutable attribute is set on /archive/0000000000000007-0000000000000000.seg and 5 other segment files",
+        ),
+        (
+            Reads::NotSet,
+            "the immutable attribute is set on none of its segment files",
+        ),
+        (
+            Reads::Unreadable,
+            "the immutable attribute of /archive/0000000000000007-0000000000000000.seg could not be read: flags unreadable",
+        ),
+        (
+            Reads::NotRead,
+            "the immutable attribute was not read: this disk has none",
+        ),
+    ] {
+        let disk = FaultDisk::default();
+        let _ = stopped_recording(&disk);
+        // Bytes past the last write: recovery shortens the data file.
+        let mut raw = disk.clone();
+        let last = dir.join(format!("{RECORDING:016x}-{:016x}.seg", 256));
+        let file = raw.open(&last).unwrap();
+        let length = raw.len(&file).unwrap();
+        raw.write_at(&file, length, &[9u8; 8]).unwrap();
+        raw.sync(&file).unwrap();
+        let before = disk.snapshot();
+        let refused = SegmentStore::open_stopped(
+            immutable(&disk, reads),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                &refused,
+                SegmentError::NotWritable {
+                    recording: RECORDING,
+                    changed: false,
+                    ..
+                }
+            ),
+            "{reads:?}: {refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "recording 7 needs a recovery write, which was refused (Operation not permitted (os error 1)): {attribute}; nothing was changed"
+            ),
+            "{reads:?}"
+        );
+        assert_eq!(
+            disk.snapshot(),
+            before,
+            "{reads:?}: the refusal changed the disk"
+        );
+        // Writable, the same open recovers it.
+        let store = SegmentStore::open_stopped(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .unwrap();
+        assert_eq!(store.written(), 320, "{reads:?}");
+        assert_ne!(disk.snapshot(), before, "{reads:?}: nothing was recovered");
+    }
+}

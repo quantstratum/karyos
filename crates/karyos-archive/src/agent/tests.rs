@@ -6058,6 +6058,10 @@ fn a_closed_sealed_recording_is_recorded_as_a_local_copy() {
         copy.enforcement,
         Enforcement::Unsupported | Enforcement::ImmutableAttribute
     ));
+    // Out of scope of karyos#1407: this tests the copy record of a close, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if copy.enforcement == Enforcement::ImmutableAttribute {
         // Not expected under test; release so the directory can go.
         return;
@@ -6816,6 +6820,10 @@ fn a_configured_policy_purges_through_the_engine() {
     let records = journal.records().unwrap();
     let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
     let local = copies.current().unwrap();
+    // Out of scope of karyos#1407: this tests the retention engine's purge, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if local
         .iter()
         .any(|copy| copy.enforcement == Enforcement::ImmutableAttribute)
@@ -7096,6 +7104,10 @@ fn a_purge_opens_immutable_segments_read_only() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
+    // Out of scope of karyos#1407: this tests how a purge opens the store, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         return;
     }
@@ -7206,6 +7218,10 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
     agent.shutdown().unwrap();
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
+    // Out of scope of karyos#1407: this tests the recording of a purge a crash cut short, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         return;
     }
@@ -7303,6 +7319,10 @@ fn a_resumed_purge_rechecks_the_segment_times() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
+    // Out of scope of karyos#1407: this tests a resumed purge's recheck, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         return;
     }
@@ -7340,7 +7360,20 @@ fn a_start_completes_an_unfinished_purge_that_passes_its_recheck() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
-    assert!(copy_elsewhere(&dir, id, end), "no local copy to release");
+    if !copy_elsewhere(&dir, id, end) {
+        // The purge this start completes needs the attribute's release
+        // where it takes (karyos#1407). One write of the line
+        // `scripts/linux-gate.sh` counts (karyos#1401), on standard error
+        // directly: libtest keeps what a passing test prints to itself.
+        use std::io::Write as _;
+        let thread = std::thread::current();
+        let line = format!(
+            "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this process may not release\n",
+            thread.name().unwrap_or("?")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        return;
+    }
     journal_intent(&dir, 4, id, end);
     assert!(!dir.join(format!("{id:016x}.floor")).exists());
 
@@ -7406,6 +7439,10 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
     );
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
+    // Out of scope of karyos#1407: this tests the removal of what a purge left, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, cutoff) {
         return;
     }
@@ -7490,6 +7527,10 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
     agent.shutdown().unwrap();
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
+    // Out of scope of karyos#1407: this tests the order of a recovered purge's record, not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         return;
     }
@@ -7920,6 +7961,10 @@ fn a_new_recording_of_the_stream_of_one_left_open_records() {
 /// offload of it needs.
 fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
     let (dir, id, end) = two_segments_recorded(name);
+    // Out of scope of karyos#1407: this tests a purge's refusal while an offload is not reconciled (karyos#1389), not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         std::fs::remove_dir_all(&dir).unwrap();
         return None;
@@ -8126,6 +8171,10 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
+    // Out of scope of karyos#1407: this tests a purge intent whose store does not open (karyos#1384), not the
+    // immutable attribute. Where the attribute takes, a purge needs its
+    // release; `immutable_segments_are_released_only_by_a_purge` holds
+    // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         std::fs::remove_dir_all(&dir).unwrap();
         return;
@@ -8364,8 +8413,8 @@ fn the_immutable_snapshot_stops_on_an_attribute_it_cannot_read() {
 /// segment file below the floor had the immutable attribute, or did not.
 /// The start releases the attributes below the floor before the reconcile
 /// and, when the reconcile fails, puts each back on the files that had it.
-/// The second start needs the segment above the floor released by hand
-/// until karyos#1407 is fixed. Run with `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE scripts/linux-test.sh -p
+/// The second start reconciles it with the segment above the floor still
+/// immutable (karyos#1407). Run with `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE scripts/linux-test.sh -p
 /// karyos-archive --lib -- --ignored failed_offload_reconcile_puts`; it
 /// fails, rather than skips, without the capability or on a file system
 /// with no immutable flag, as `immutable_segments_are_released_only_by_a_purge`.
@@ -8446,15 +8495,215 @@ fn a_failed_offload_reconcile_puts_the_immutable_attribute_back() {
         // Condition 1, the put-back never turns a recording that would
         // have reconciled into one that does not: with the index back, the
         // next start, finding the attribute put back below the floor,
-        // reconciles it. The segment above the floor is released by hand
-        // first: the reconcile's recovery opens it for writing, which its
-        // attribute refuses whatever this start did (karyos#1407).
+        // reconciles it, the segment above the floor still immutable
+        // (karyos#1407).
         std::fs::rename(aside.join(&index), dir.join(&index)).unwrap();
-        ImmutableAttribute.release(&above).unwrap();
         let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
         assert_eq!(agent.recordings_unrecovered_at_start(), [], "{had}");
         agent.shutdown().unwrap();
         assert!(!below.exists(), "{had}: the offloaded segment is removed");
+        assert!(
+            immutable(&above),
+            "{had}: above the floor, after the reconcile"
+        );
+    }
+}
+
+/// karyos#1407: the two states of an offloaded recording in which every
+/// start failed where its segment files were immutable (an offload record
+/// chained and nothing else; the offload completed). Every segment file
+/// refuses to open for writing ([`crate::fault::Immutable`], on every
+/// host): the start reconciles the first, the next start finds the
+/// second, and neither names the recording.
+#[test]
+fn an_offloaded_recording_whose_segments_refuse_writing_is_reconciled_at_start() {
+    use crate::fault::{Immutable, Reads};
+    let (dir, id, end) = two_segments_recorded("offload-sealed");
+    record_elsewhere(&dir, id, end);
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let below = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+    let above = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+    let sealed = Immutable {
+        disk: StdDisk,
+        reads: Reads::Set,
+    };
+    for state in [
+        "an offload record and nothing else",
+        "the offload completed",
+    ] {
+        let agent = ArchiveHandle::spawn(sealed.clone(), &dir, purge_config(0)).unwrap();
+        let named = agent.recordings_unrecovered_at_start();
+        agent.shutdown().unwrap();
+        assert_eq!(named, [], "{state}");
+        assert!(!below.exists(), "{state}: the offloaded segment is removed");
+        assert!(above.exists(), "{state}: the segment above the floor stays");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1407, the same two states with the attribute itself: an
+/// offloaded recording whose segment files took the immutable attribute
+/// at its close starts, and the segment above the floor keeps the
+/// attribute. Run with `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE
+/// scripts/linux-test.sh -p karyos-archive --lib -- --ignored immutable`;
+/// it fails, rather than skips, without the capability or on a file
+/// system with no immutable flag, as
+/// `immutable_segments_are_released_only_by_a_purge`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+fn an_offloaded_recording_starts_where_its_segments_are_immutable() {
+    let (dir, id, end) = two_segments_recorded("offload-immutable-start");
+    let _cleanup = ImmutableCleanup(vec![dir.clone()]);
+    assert_immutable_copy(&dir, id);
+    record_elsewhere(&dir, id, end);
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let below = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+    let above = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+    assert_eq!(StdDisk.immutable(&above).unwrap(), Some(true));
+    for state in [
+        "an offload record and nothing else",
+        "the offload completed",
+    ] {
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+        let named = agent.recordings_unrecovered_at_start();
+        agent.shutdown().unwrap();
+        assert_eq!(named, [], "{state}");
+        assert!(!below.exists(), "{state}: the offloaded segment is removed");
+        assert_eq!(
+            StdDisk.immutable(&above).unwrap(),
+            Some(true),
+            "{state}: above the floor"
+        );
+    }
+}
+
+/// karyos#1407 condition 4, at the start: an offloaded recording whose
+/// segment above the floor needs a recovery write (bytes past its last
+/// write) and is immutable is named at the start with what was read of
+/// the attribute, and every segment file keeps its attribute: the one
+/// above the floor is never released, the one below has it put back
+/// (karyos#1389). With the attribute cleared, the next start reconciles
+/// it: the operator's way out. Run as
+/// `an_offloaded_recording_starts_where_its_segments_are_immutable`.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+fn a_recovery_write_on_immutable_segments_is_named_at_start_and_keeps_the_attribute() {
+    use crate::integrity::copies::{Enforcement, ImmutabilityBackend as _, ImmutableAttribute};
+    let (dir, id, end) = two_segments_recorded("offload-immutable-damaged");
+    let _cleanup = ImmutableCleanup(vec![dir.clone()]);
+    assert_immutable_copy(&dir, id);
+    record_elsewhere(&dir, id, end);
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
+    drop(journal);
+    let below = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+    let above = dir.join(format!("{id:016x}-{:016x}.seg", 8192));
+    // Bytes past the last write, put there with the attribute off and
+    // then set again: the recovery would shorten the file.
+    ImmutableAttribute.release(&above).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&above)
+        .unwrap();
+    std::io::Write::write_all(&mut file, &[9u8; 8]).unwrap();
+    drop(file);
+    let length = std::fs::metadata(&above).unwrap().len();
+    assert_eq!(
+        ImmutableAttribute.enforce(&above, 0).unwrap(),
+        Enforcement::ImmutableAttribute
+    );
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    let named = agent.recordings_unrecovered_at_start();
+    agent.shutdown().unwrap();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(
+        (named[0].recording, named[0].cause),
+        (id, UnrecoveredCause::OffloadReconcile)
+    );
+    let error = &named[0].error;
+    assert!(
+        error.contains(&format!(
+            "recording {id} needs a recovery write, which was refused"
+        )),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!(
+            "the immutable attribute is set on {}; nothing was changed",
+            above.display()
+        )),
+        "{error}"
+    );
+    for path in [&below, &above] {
+        assert_eq!(
+            StdDisk.immutable(path).unwrap(),
+            Some(true),
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        std::fs::metadata(&above).unwrap().len(),
+        length,
+        "nothing cut"
+    );
+    // The operator's way out: the attribute cleared on the segment files
+    // (`chattr -i`), the next start recovers and reconciles the recording.
+    for path in [&below, &above] {
+        ImmutableAttribute.release(path).unwrap();
+    }
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.recordings_unrecovered_at_start(), []);
+    agent.shutdown().unwrap();
+    assert!(!below.exists(), "the offloaded segment is removed");
+    assert!(
+        std::fs::metadata(&above).unwrap().len() < length,
+        "the bytes past the last write are cut"
+    );
+}
+
+/// Asserts that recording `id`'s local copy in `dir` took the immutable
+/// attribute: the process needs `CAP_LINUX_IMMUTABLE` and `dir` a file
+/// system with the flag.
+#[cfg(target_os = "linux")]
+fn assert_immutable_copy(dir: &Path, id: u64) {
+    use crate::integrity::copies::{CopyCatalog, Enforcement};
+    let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+    let copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
+    assert!(
+        copies
+            .current()
+            .unwrap()
+            .iter()
+            .any(|copy| copy.recording == id && copy.enforcement == Enforcement::ImmutableAttribute),
+        "the local copy is not immutable: the process needs CAP_LINUX_IMMUTABLE and {} on a filesystem with the immutable flag",
+        dir.display()
+    );
+}
+
+/// Releases whatever is still immutable in each directory and removes it,
+/// whether the test passes or fails, so a persistent runner keeps no
+/// immutable files.
+#[cfg(target_os = "linux")]
+struct ImmutableCleanup(Vec<PathBuf>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ImmutableCleanup {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let _ = crate::integrity::copies::ImmutableAttribute.release(&entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
