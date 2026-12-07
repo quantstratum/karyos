@@ -198,8 +198,8 @@ fn listed(
                         && matches!(recording.state, RecordingState::Recording { .. })
                 });
                 if let Some(recording) = found
-                    && let RecordingState::Recording { position, .. } = recording.state
-                    && position >= end
+                    && let RecordingState::Recording { written, .. } = recording.state
+                    && written >= end
                 {
                     return recording.clone();
                 }
@@ -312,7 +312,7 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
     while read.len() < MESSAGES {
         let _ = client.poll();
         let _ = replay.poll(
-            |payload, info| read.push((info.position(), payload.to_vec())),
+            |payload, info| read.push((info.position, payload.to_vec())),
             MessageLimit::new(16),
         );
         assert!(
