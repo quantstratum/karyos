@@ -76,13 +76,18 @@
 #   above with it. It runs nothing.
 #
 # A TERM, INT or HUP stops the gate: no further step starts, the container
-# of the step that runs is stopped, and the gate ends with no verdict.
+# of the step that runs is stopped, by the id Docker wrote for it (never by
+# its name, scripts/container-id.sh), and the gate ends with no verdict
+# (status 143). Where Docker cannot stop that container, the gate says
+# STOP FAILED and ends with status 1, never as a stopped step.
 #
 # The gate sets the variables of its table itself and refuses to start
 # with one of them set, so that a step is the same run on every host:
 # KARYOS_LINUX_SECCOMP, KARYOS_LINUX_CAPS, KARYOS_URING_REQUIRED,
 # KARYOS_URING_EXPECT_DENIED, KARYOS_XDP_REQUIRED,
-# KARYOS_XDP_EXPECT_DENIED, KARYOS_ETF_REQUIRED and KARYOS_LINUX_CLEAN.
+# KARYOS_XDP_EXPECT_DENIED, KARYOS_ETF_REQUIRED and KARYOS_LINUX_CLEAN;
+# and KARYOS_LINUX_CIDFILE, by which it learns each step's container id.
+# KARYOS_LINUX_NAME, if set, names the steps' containers.
 # KARYOS_LINUX_IMAGE, KARYOS_LINUX_TARGET, KARYOS_LINUX_PLATFORM and
 # KARYOS_LINUX_KEEP_VOLUMES are scripts/linux-test.sh's.
 #
@@ -91,7 +96,8 @@
 # "linux-gate:", for a gate's report to quote. Exit status: 0 when every
 # step passed, 1 when one failed, 2 when the gate refused to start, 3
 # when every step passed and the tree was not one clean head before and
-# after (0 with --allow-dirty), 143 when the gate was stopped.
+# after (0 with --allow-dirty), 143 when the gate was stopped, 1 when it
+# was stopped and Docker could not stop the step's container.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -307,7 +313,8 @@ while [ $# -gt 0 ]; do
 done
 
 for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED \
-    KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_LINUX_CLEAN; do
+    KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_LINUX_CLEAN \
+    KARYOS_LINUX_CIDFILE; do
     if [ -n "${!name+set}" ]; then
         echo "linux-gate: $name is set; the gate sets it for each step itself: unset it" >&2
         exit 2
@@ -331,9 +338,14 @@ target="${KARYOS_LINUX_TARGET:-karyos-linux-target-$tree-$sum}"
 if [ -n "${KARYOS_LINUX_PLATFORM:-}" ]; then
     target="$target-$(printf '%s' "$KARYOS_LINUX_PLATFORM" | tr -c 'A-Za-z0-9_.-' '-')"
 fi
-# The container of the step that runs, by name, so that a stopped gate
-# stops it.
+# shellcheck source=scripts/container-id.sh
+. "$root/scripts/container-id.sh"
+# Each step's container is named for the reader of `docker ps`, and is
+# stopped by the id Docker writes for it in the step's own cidfile (a path
+# that does not exist yet), never by its name: once a container is gone,
+# another can take its name (karyos#1425).
 container="${KARYOS_LINUX_NAME:-karyos-linux-gate-$sum-$$}"
+cidfile=""
 
 # "head <sha>, <n> changed, <m> untracked" for the tree, from one reading
 # of it. A head or a status that cannot be read is said, never counted as
@@ -376,11 +388,14 @@ stopped=0
 stopper=""
 
 # Runs on TERM, INT and HUP. From then on no step starts, and the container
-# of the step that runs is stopped: at once if it has one, and every two
-# seconds until the gate ends, since a step that has just started has none
-# yet. It does not depend on where the signal found the gate: one that
-# lands between two steps, or before the gate waits for a step, interrupts
-# no wait, and the step would otherwise run to its end (karyos#1401).
+# of the step that runs is stopped, by the id in its cidfile: at once if
+# Docker has written it, and every two seconds until the gate ends, since a
+# step that has just started has no container yet. It does not depend on
+# where the signal found the gate: one that lands between two steps, or
+# before the gate waits for a step, interrupts no wait, and the step would
+# otherwise run to its end (karyos#1401). The cidfile of a step is set
+# before the gate looks whether it is stopped, so a step that starts is
+# always the one the loop stops.
 stop_gate() {
     stopped=1
     # A gate that is stopping has nothing to learn from a second signal,
@@ -392,7 +407,15 @@ stop_gate() {
         : > "$logs/stopping"
         (
             while [ -e "$logs/stopping" ]; do
-                docker stop "$container" || true
+                if [ -n "$cidfile" ]; then
+                    # The last answer of a container that has an id: 0
+                    # stopped (or gone), 2 a stop that keeps failing.
+                    result=0
+                    karyos_container_stop "$cidfile" || result=$?
+                    if [ "$result" != 1 ]; then
+                        echo "$result" > "$logs/stop-result"
+                    fi
+                fi
                 sleep 2
             done
         ) > /dev/null 2>&1 &
@@ -401,17 +424,24 @@ stop_gate() {
 }
 
 finish() {
-    # Ends stop_gate's loop, which reads a file of this directory.
-    rm -rf "$logs"
+    # Ends stop_gate's loop, which reads this file.
+    rm -f "$logs/stopping"
     if [ -n "$stopper" ]; then
         wait "$stopper" 2> /dev/null || true
     fi
-    if [ "$stopped" = 1 ]; then
+    if [ "$stopped" = 1 ] && [ -n "$cidfile" ]; then
         # Once more, after the loop: a signal sent to the whole group ends
         # the step's own processes before its container, which the loop
-        # may not have seen yet.
-        docker stop "$container" > /dev/null 2>&1 || true
+        # may not have seen yet. A stop that keeps failing is said, and
+        # the gate's status is not a stop's.
+        result=0
+        karyos_container_stop "$cidfile" > /dev/null 2>&1 || result=$?
+        if [ "$result" = 2 ]; then
+            echo "linux-gate: STOP FAILED: docker could not stop the container of the step that ran ($(cat "$cidfile" 2> /dev/null)); it may still run" >&2
+            gate_status=1
+        fi
     fi
+    rm -rf "$logs"
     if [ "$clean" = 1 ]; then
         karyos_target_volume_clean "$target" "$root" || gate_status=1
     fi
@@ -432,6 +462,8 @@ summary="$logs/summary"
 : > "$summary"
 failures=""
 for name in $run; do
+    # Before the look at $stopped: see stop_gate.
+    cidfile="$logs/$name.cid"
     if [ "$stopped" = 1 ]; then
         echo "linux-gate: stopped before step $name" | tee -a "$summary"
         break
@@ -442,7 +474,7 @@ for name in $run; do
     started="$(date +%s)"
     (
         set +e
-        env KARYOS_LINUX_NAME="$container" ${step_env[@]+"${step_env[@]}"} \
+        env KARYOS_LINUX_NAME="$container" KARYOS_LINUX_CIDFILE="$cidfile" ${step_env[@]+"${step_env[@]}"} \
             "$root/scripts/linux-test.sh" "${step_args[@]}" 2>&1 | tee "$log"
         ran=("${PIPESTATUS[@]}")
         # The status of the log's writer, beside the run's. If it cannot
@@ -465,7 +497,11 @@ for name in $run; do
         break
     done
     if [ "$stopped" = 1 ]; then
-        echo "linux-gate: stopped in step $name" | tee -a "$summary"
+        if [ "$(cat "$logs/stop-result" 2> /dev/null)" = 2 ]; then
+            echo "linux-gate: step $name: its container could not be stopped (docker stop failed); the step ran to its end" | tee -a "$summary"
+        else
+            echo "linux-gate: stopped in step $name" | tee -a "$summary"
+        fi
         break
     fi
     # Empty or unreadable when the step could not record it: judge takes
@@ -493,8 +529,13 @@ if ! tree_clean "$before" || [ "$after" != "$before" ]; then
     dirty=1
 fi
 if [ "$stopped" = 1 ]; then
-    echo "linux-gate: STOPPED: no verdict"
-    gate_status=143
+    if [ "$(cat "$logs/stop-result" 2> /dev/null)" = 2 ]; then
+        echo "linux-gate: STOP FAILED: no verdict, and docker could not stop the step's container"
+        gate_status=1
+    else
+        echo "linux-gate: STOPPED: no verdict"
+        gate_status=143
+    fi
 elif [ -n "$failures" ]; then
     if [ -n "$dirty" ]; then
         echo "linux-gate: FAILED, $not_a_gate:$failures"

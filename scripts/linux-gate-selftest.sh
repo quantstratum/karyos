@@ -276,7 +276,8 @@ if [ "$status" != 2 ]; then
 fi
 says "a step the table does not hold" "no step named 'no-such-step'"
 for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED \
-    KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_LINUX_CLEAN; do
+    KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_LINUX_CLEAN \
+    KARYOS_LINUX_CIDFILE; do
     controls=$((controls + 1))
     status=0
     env "$name=1" "$gate" --only immutable > "$work/out" 2>&1 || status=$?
@@ -295,22 +296,33 @@ for name in KARYOS_LINUX_SECCOMP KARYOS_LINUX_CAPS KARYOS_URING_REQUIRED KARYOS_
 done
 
 # The gate's own run, on a copy of it with a step, a docker, a git and a
-# tee of this check. The step records that it started, has the gate
-# stopped where the control says so, and ends when its container is
-# stopped (or at once, or after 20 seconds), with the status and the
-# change to the tree the control names. The git answers for a tree with
-# one head, clean unless the control says otherwise.
+# tee of this check. The step writes its container's id to the cidfile
+# the gate gives it, as Docker does (later, where the control says so),
+# records that id as started, has the gate stopped where the control says
+# so, and ends when its container is stopped (or at once, or after 20
+# seconds), with the status and the change to the tree the control names.
+# The docker records what it was asked to stop. The git answers for a tree
+# with one head, clean unless the control says otherwise.
 stub="$work/stub"
 mkdir -p "$stub/tree/scripts" "$stub/bin" "$stub/git"
-cp "$gate" "$here/linux-target-volume.sh" "$stub/tree/scripts/"
+cp "$gate" "$here/linux-target-volume.sh" "$here/container-id.sh" "$stub/tree/scripts/"
 cat > "$stub/tree/scripts/linux-test.sh" << 'EOF'
 #!/usr/bin/env bash
-echo "$KARYOS_LINUX_NAME" >> "$STUB/started"
+id="$(printf '%064d' "$(printf '%s' "$KARYOS_LINUX_CIDFILE" | cksum | cut -d ' ' -f 1)")"
+echo "$id" >> "$STUB/started"
+if [ -z "${STUB_ID_LATE:-}" ]; then
+    echo "$id" > "$KARYOS_LINUX_CIDFILE"
+fi
 if [ -n "${STUB_STEP_STOPS_GATE:-}" ]; then
     kill -TERM "$(cat "$STUB/gate.pid")"
 fi
+if [ -n "${STUB_ID_LATE:-}" ]; then
+    # After the gate's first try to stop the container, which finds no id.
+    sleep 3
+    echo "$id" > "$KARYOS_LINUX_CIDFILE"
+fi
 n=0
-while [ -z "${STUB_STEP_ENDS:-}" ] && [ ! -e "$STUB/stopped" ] && [ "$n" -lt 100 ]; do
+while [ -z "${STUB_STEP_ENDS:-}" ] && [ ! -e "$STUB/stopped" ] && [ "$n" -lt "${STUB_STEP_TICKS:-100}" ]; do
     sleep 0.2
     n=$((n + 1))
 done
@@ -350,9 +362,19 @@ esac
 EOF
 cat > "$stub/bin/docker" << 'EOF'
 #!/usr/bin/env bash
+# Where the control says so, a stop that keeps failing on a container that
+# runs.
 if [ "${1:-}" = stop ]; then
+    if [ -n "${STUB_STOP_FAILS:-}" ]; then
+        echo "${2:-}" >> "$STUB/stop-tries"
+        exit 1
+    fi
     echo "${2:-}" >> "$STUB/stopped"
 fi
+if [ "${1:-} ${2:-}" = "container inspect" ]; then
+    echo true
+fi
+exit 0
 EOF
 # The writer of a step's log fails where the control says so, after it
 # wrote the log, or leaves a directory where the gate records the writer's
@@ -389,7 +411,7 @@ stub_tree="$stub/tree"
 stub_gate() {
     local path="$1"
     shift
-    rm -f "$stub/started" "$stub/stopped" "$stub/ended" "$stub/gate.pid" "$stub/porcelain"
+    rm -f "$stub/started" "$stub/stopped" "$stub/stop-tries" "$stub/ended" "$stub/gate.pid" "$stub/porcelain"
     status=0
     (
         unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -467,7 +489,8 @@ says "a failed step on a tree that changed during the run" "linux-gate: FAILED, 
 # counted and refused.
 repo="$stub/repo"
 mkdir -p "$repo/scripts" "$stub/nogit"
-cp "$stub/tree/scripts/linux-gate.sh" "$stub/tree/scripts/linux-test.sh" "$stub/tree/scripts/linux-target-volume.sh" "$repo/scripts/"
+cp "$stub/tree/scripts/linux-gate.sh" "$stub/tree/scripts/linux-test.sh" "$stub/tree/scripts/linux-target-volume.sh" \
+    "$stub/tree/scripts/container-id.sh" "$repo/scripts/"
 cp "$stub/bin/docker" "$stub/bin/tee" "$stub/nogit/"
 if ! (
     unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -525,12 +548,43 @@ if [ "$(wc -l < "$stub/started" | tr -d ' ')" != 1 ]; then
     fail "a gate stopped while a step runs: it started another step"
 fi
 if [ ! -s "$stub/stopped" ] || [ "$(sort -u "$stub/stopped")" != "$(cat "$stub/started")" ]; then
-    fail "a gate stopped while a step runs: the step's container was not the one stopped"
+    fail "a gate stopped while a step runs: the step's container was not the one stopped, by its id"
 fi
 # The step ended because its container was stopped while it ran, not by
 # itself with the stop coming after it.
 if [ "$(cat "$stub/ended")" != stopped ]; then
     fail "a gate stopped while a step runs: the step ran to its own end"
+fi
+
+# Stopped before Docker wrote the container's id: the gate tries again
+# until the id is there, and stops the container by it.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1 STUB_ID_LATE=1
+if [ "$status" != 143 ]; then
+    fail "a gate stopped before its step's container has an id: status $status"
+fi
+says "a gate stopped before its step's container has an id" "linux-gate: STOPPED: no verdict"
+if [ ! -s "$stub/stopped" ] || [ "$(sort -u "$stub/stopped")" != "$(cat "$stub/started")" ]; then
+    fail "a gate stopped before its step's container has an id: the container was not stopped by its id once written"
+fi
+if [ "$(cat "$stub/ended")" != stopped ]; then
+    fail "a gate stopped before its step's container has an id: the step ran to its own end"
+fi
+
+# Stopped, and Docker cannot stop the step's container: the gate says so,
+# never reports the step as stopped, and its status is not a stop's.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1 STUB_STOP_FAILS=1 STUB_STEP_TICKS=25
+if [ "$status" != 1 ]; then
+    fail "a gate whose step's container cannot be stopped: status $status"
+fi
+says "a gate whose step's container cannot be stopped" "its container could not be stopped (docker stop failed)"
+says "a gate whose step's container cannot be stopped" "linux-gate: STOP FAILED: no verdict"
+if grep -q "STOPPED: no verdict\|stopped in step" "$work/out"; then
+    fail "a gate whose step's container cannot be stopped: it reports the step as stopped"
+fi
+if [ ! -s "$stub/stop-tries" ] || [ "$(sort -u "$stub/stop-tries")" != "$(cat "$stub/started")" ]; then
+    fail "a gate whose step's container cannot be stopped: it did not try to stop that container by its id"
 fi
 
 controls=$((controls + 1))
