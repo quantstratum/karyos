@@ -187,8 +187,9 @@ impl Daemon {
     }
 }
 
-/// The recording of [`ORDERS`] once it holds `end`: the listing is asked
-/// again until it does.
+/// The recording of [`ORDERS`] once it holds the frame at `end`, the last
+/// message's position: written past `end`, since the Archive records whole
+/// frames. The listing is asked again until it does.
 fn listed(
     client: &mut Client<RemoteClient>,
     lister: &mut RecordingLister<Requests<SharedTerms>, Responses<SharedTerms>>,
@@ -206,7 +207,7 @@ fn listed(
                 });
                 if let Some(recording) = found
                     && let RecordingState::Recording { written, .. } = recording.state
-                    && written >= end
+                    && written > end
                 {
                     return recording.clone();
                 }
