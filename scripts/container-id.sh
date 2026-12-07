@@ -22,12 +22,15 @@ karyos_job_running() {
 }
 
 # karyos_container_stop <cidfile>: stops the container whose id Docker
-# wrote to <cidfile>. Status 0 once an id was read (the container is then
-# stopped, or was already gone); 1 while the file holds no whole id, that
-# is while the container is not created yet. Only 64 hexadecimal digits
-# are taken as an id.
+# wrote to <cidfile>. Only 64 hexadecimal digits are taken as an id.
+# Status:
+#   0  stopped, or already not running (stopped, or gone with --rm);
+#   1  no whole id in the file yet: the container is not created;
+#   2  `docker stop` failed three times while the container still exists
+#      and runs (or Docker cannot tell), said on standard error; a caller
+#      tries again later.
 karyos_container_stop() {
-    local id=''
+    local id='' tries=0 state
     if [ -s "$1" ]; then
         id="$(cat "$1")"
     fi
@@ -35,5 +38,21 @@ karyos_container_stop() {
         '' | *[!0-9a-f]*) return 1 ;;
     esac
     [ "${#id}" -eq 64 ] || return 1
-    docker stop "$id" >/dev/null 2>&1 || true
+    until docker stop "$id" >/dev/null 2>&1; do
+        # A failed stop of a container that is gone, or no longer runs,
+        # has nothing left to do.
+        if state="$(docker container inspect -f '{{.State.Running}}' "$id" 2>&1)"; then
+            [ "$state" = false ] && return 0
+        else
+            case "$state" in
+                *'No such'*) return 0 ;;
+            esac
+        fi
+        tries=$((tries + 1))
+        if [ "$tries" -ge 3 ]; then
+            printf 'container %s: docker stop failed (%s)\n' "$id" "$state" >&2
+            return 2
+        fi
+        sleep 1
+    done
 }

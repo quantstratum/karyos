@@ -155,8 +155,9 @@ stop_sent=0
 # it (killed, or a status it could not write), which reads as a failure.
 while [ ! -e "$work/status" ]; do
     if [ "$stopped" = 1 ] && [ "$stop_sent" = 0 ]; then
-        # The container has no id until Docker creates it: retried each
-        # second while the client's job runs, then waited for as below.
+        # The container has no id until Docker creates it, and a stop can
+        # fail: retried each second while the client's job runs, then
+        # waited for as below.
         if karyos_container_stop "$cidfile"; then
             stop_sent=1
             continue

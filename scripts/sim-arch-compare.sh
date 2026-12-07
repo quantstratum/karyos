@@ -14,11 +14,15 @@
 # Usage: scripts/sim-arch-compare.sh
 # KARYOS_SIM_SEEDS        seeds per scenario (default 2000, as `make sim`)
 # KARYOS_SIM_ARCH_TIMEOUT seconds allowed for the emulated run (default 3600)
+# KARYOS_SIM_ARCH_STOP_GRACE seconds the limit waits for a launch still
+#                         pending (no container id yet) to create its
+#                         container, so that it can stop it (default 600)
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 seeds="${KARYOS_SIM_SEEDS:-2000}"
 limit="${KARYOS_SIM_ARCH_TIMEOUT:-3600}"
+grace="${KARYOS_SIM_ARCH_STOP_GRACE:-600}"
 host_arch="$(uname -m)"
 case "$host_arch" in
     arm64 | aarch64) ;;
@@ -48,20 +52,27 @@ emulated_cid="$ids/emulated.cid"
 # script knows the leg ended, with no pid probed.
 emulated_done="$ids/emulated.status"
 emulated_started=0
-# Stops the emulated leg's container. A leg still launching has no id
-# yet, so this waits for Docker to create the container and stops it as
-# soon as it exists, unless the leg's job ends first (its status written,
-# or the job gone without it); at most $1 seconds when given, and says so
-# when it gives up.
+# Stops the emulated leg's container within $1 seconds. A leg still
+# launching has no id yet, so this waits for Docker to create the
+# container and stops it as soon as it exists, and a stop that fails is
+# tried again, unless the leg's job ends first (its status written, or the
+# job gone without it). Status 0 once stopped or ended; 1, said on
+# standard error, when $1 seconds pass first.
 stop_emulated() {
-    local waited=0
-    until karyos_container_stop "$emulated_cid"; do
-        if [ -e "$emulated_done" ] || ! karyos_job_running "$ids/jobs"; then
+    local waited=0 stop=0
+    while :; do
+        stop=0
+        karyos_container_stop "$emulated_cid" || stop=$?
+        if [ "$stop" = 0 ] || [ -e "$emulated_done" ] || ! karyos_job_running "$ids/jobs"; then
             return 0
         fi
-        if [ -n "${1:-}" ] && [ "$waited" -ge "$1" ]; then
-            printf 'emulated linux/amd64: no container id after %s s, not stopped\n' "$1" >&2
-            return 0
+        if [ "$waited" -ge "$1" ]; then
+            if [ "$stop" = 1 ]; then
+                printf 'emulated linux/amd64: no container id after %s s, not stopped\n' "$1" >&2
+            else
+                printf 'emulated linux/amd64: its container did not stop in %s s\n' "$1" >&2
+            fi
+            return 1
         fi
         sleep 1
         waited=$((waited + 1))
@@ -73,7 +84,7 @@ stop_emulated() {
 cleanup() {
     karyos_container_stop "$native_cid" || true
     if [ "$emulated_started" = 1 ]; then
-        stop_emulated 60
+        stop_emulated 60 || true
     fi
     rm -rf "$ids"
 }
@@ -114,16 +125,22 @@ emulated=''
 while [ ! -e "$emulated_done" ] && karyos_job_running "$ids/jobs"; do
     if [ $(($(date +%s) - start)) -ge "$limit" ]; then
         # A leg that has not created its container yet is stopped once it
-        # has: it never runs past the limit unreported.
-        stop_emulated
-        emulated='timeout'
+        # has, within the grace; one that cannot be stopped in it is
+        # reported as such, and not waited for.
+        if stop_emulated "$grace"; then
+            emulated='timeout'
+        else
+            emulated='unstopped'
+        fi
         break
     fi
     sleep 5
 done
-set +e
-wait "$emulated_pid"
-set -e
+if [ "$emulated" != unstopped ]; then
+    set +e
+    wait "$emulated_pid"
+    set -e
+fi
 emulated_status="$(cat "$emulated_done" 2>/dev/null || echo 1)"
 emulated_seconds=$(($(date +%s) - start))
 
@@ -135,6 +152,9 @@ else
 fi
 if [ "$emulated" = 'timeout' ]; then
     printf 'emulated linux/amd64: not verifiable on this host (stopped after %s s)\n' "$limit"
+elif [ "$emulated" = 'unstopped' ]; then
+    printf 'emulated linux/amd64: not verifiable on this host (past %s s, and NOT STOPPED within %s s more: its launch may still run)\n' \
+        "$limit" "$grace"
 elif [ "$emulated_status" -eq 0 ]; then
     printf 'emulated linux/amd64: passed in %s s\n' "$emulated_seconds"
 else
