@@ -148,21 +148,36 @@ fi
 ) &
 pid=$!
 stopped=0
-trap 'stopped=1' TERM INT HUP
+signals=0
+trap 'stopped=1; signals=$((signals + 1))' TERM INT HUP
 stop_sent=0
+# Every way out ends the loop: the status written, or the job gone without
+# it (killed, or a status it could not write), which reads as a failure.
 while [ ! -e "$work/status" ]; do
-    if [ "$stopped" = 1 ]; then
-        if [ "$stop_sent" = 0 ] && karyos_container_stop "$cidfile"; then
+    if [ "$stopped" = 1 ] && [ "$stop_sent" = 0 ]; then
+        # The container has no id until Docker creates it: retried each
+        # second while the client's job runs, then waited for as below.
+        if karyos_container_stop "$cidfile"; then
             stop_sent=1
+            continue
         fi
+        karyos_job_running "$work/jobs" || break
         sleep 1
     else
+        # `wait` returns when the job ends or when a trap runs; a return
+        # with no new signal counted is the job's end.
+        seen="$signals"
         wait "$pid" || true
+        [ "$signals" != "$seen" ] || break
     fi
 done
-wait "$pid" || true
 trap - TERM INT HUP
-status="$(cat "$work/status")"
+if [ -e "$work/status" ]; then
+    status="$(cat "$work/status")"
+else
+    echo 'linux-test: the client job ended without writing its status' >&2
+    status=1
+fi
 # A stopped run never reads as a pass, whatever the client returned.
 if [ "$stopped" = 1 ] && [ "$status" -eq 0 ]; then
     status=143

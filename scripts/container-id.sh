@@ -12,6 +12,15 @@
 # it ends, after which its pid can be another process's. A container id is
 # never given to another container.
 
+# karyos_job_running <scratch file>: whether a background job of the
+# calling shell still runs, read from bash's own job table (`jobs -r`,
+# through a file rather than a command substitution's subshell). No pid is
+# probed, so a pid reused after the job ended cannot answer for it.
+karyos_job_running() {
+    jobs -r >"$1"
+    [ -s "$1" ]
+}
+
 # karyos_container_stop <cidfile>: stops the container whose id Docker
 # wrote to <cidfile>. Status 0 once an id was read (the container is then
 # stopped, or was already gone); 1 while the file holds no whole id, that

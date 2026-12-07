@@ -50,12 +50,13 @@ emulated_done="$ids/emulated.status"
 emulated_started=0
 # Stops the emulated leg's container. A leg still launching has no id
 # yet, so this waits for Docker to create the container and stops it as
-# soon as it exists, unless the leg ends first; at most $1 seconds when
-# given, and says so when it gives up.
+# soon as it exists, unless the leg's job ends first (its status written,
+# or the job gone without it); at most $1 seconds when given, and says so
+# when it gives up.
 stop_emulated() {
     local waited=0
     until karyos_container_stop "$emulated_cid"; do
-        if [ -e "$emulated_done" ]; then
+        if [ -e "$emulated_done" ] || ! karyos_job_running "$ids/jobs"; then
             return 0
         fi
         if [ -n "${1:-}" ] && [ "$waited" -ge "$1" ]; then
@@ -108,7 +109,9 @@ start=$(date +%s)
 emulated_pid=$!
 emulated_started=1
 emulated=''
-while [ ! -e "$emulated_done" ]; do
+# Until the status is written, or the job is gone without it (then read as
+# a failure below).
+while [ ! -e "$emulated_done" ] && karyos_job_running "$ids/jobs"; do
     if [ $(($(date +%s) - start)) -ge "$limit" ]; then
         # A leg that has not created its container yet is stopped once it
         # has: it never runs past the limit unreported.
