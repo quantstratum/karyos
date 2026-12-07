@@ -608,12 +608,14 @@ impl std::fmt::Debug for DaemonArchive {
 /// The text of the `archive start sealed the tails` warning for what the
 /// agent's start sealed at recovery, `budget` being its time for that
 /// sealing (karyos#1420). Of what the start left it says what the code
-/// knows: a start that kept seals stopped with progress kept, and the
-/// next start goes on from where they end; a start that kept none stopped
-/// before any, at the recording it names
-/// ([`SealedAtRecovery::over_at`]), and the next start begins there
-/// again and, if it takes as long, stops there again: only a start with a
-/// larger `--startup-timeout` gets past it.
+/// knows of the recording its time was over at
+/// ([`SealedAtRecovery::over_at`], which it names): if the start kept
+/// seals of it, it stopped with progress kept, and the next start reads
+/// its index files again and goes on from where they end; if it kept
+/// none, it stopped before any progress on it, and the next start begins
+/// it again and, if it reaches it as late, stops there again. Either way
+/// a start makes progress on it only if its time leaves room to read the
+/// recording's index files and seal a range of it.
 fn sealed_at_recovery_text(
     sealed: &SealedAtRecovery,
     budget: Option<std::time::Duration>,
@@ -638,19 +640,21 @@ fn sealed_at_recovery_text(
     let at = sealed.over_at.map_or_else(String::new, |recording| {
         format!(" at recording {recording}")
     });
-    let _ = if sealed.seals > 0 {
+    let _ = if sealed.over_at_seals > 0 {
         write!(
             text,
             "; this start's time for the sealing, {budget}, was over{at} after it kept \
-             seals, and the next start goes on from where they end"
+             seals of it, and the next start reads its index files again and goes on \
+             from where they end, if its time leaves room for that read and a range"
         )
     } else {
         write!(
             text,
             "; this start's time for the sealing, {budget}, was over{at} before it kept \
-             any seal, so the next start begins there again, reading that recording's \
-             index files again, and a start that takes as long stops there again: a \
-             start with a larger --startup-timeout seals it"
+             any seal of it, so the next start begins it again, reading its index files \
+             again, and a start that reaches it as late stops there again: only a start \
+             whose --startup-timeout leaves room to read its index files and seal a range \
+             of it gets past it"
         )
     };
     text
@@ -1866,10 +1870,11 @@ mod tests {
     use super::*;
 
     /// karyos#1420: the sealing's warning says that the next start goes on
-    /// only when the start kept seals; a start that kept none names the
-    /// recording its time was over at, says that the next start begins
-    /// there again, and that a larger --startup-timeout is what gets past
-    /// it. A start that left nothing says neither.
+    /// only when the start kept seals of the recording its time was over
+    /// at; when it kept none of that one, though it kept seals of others,
+    /// it names it, says that the next start begins it again, and that only
+    /// a --startup-timeout leaving room to read its index files and seal a
+    /// range gets past it. A start that left nothing says neither.
     #[test]
     fn the_sealing_warning_says_what_the_next_start_does_with_what_is_left() {
         let budget = Some(std::time::Duration::from_secs(15));
@@ -1886,29 +1891,36 @@ mod tests {
         sealed.left_recordings = 2;
         sealed.left_bytes = 4096;
         sealed.over_at = Some(7);
+        sealed.over_at_seals = 1;
         let kept = sealed_at_recovery_text(&sealed, budget);
         assert!(
             kept.ends_with(
                 "reports them; this start's time for the sealing, 15s, was over at recording 7 \
-                 after it kept seals, and the next start goes on from where they end"
+                 after it kept seals of it, and the next start reads its index files again \
+                 and goes on from where they end, if its time leaves room for that read and \
+                 a range"
             ),
             "{kept}"
         );
 
-        sealed.recordings = 0;
-        sealed.seals = 0;
-        sealed.bytes = 0;
+        // Seals of another recording kept, none of this one.
+        sealed.over_at_seals = 0;
         let none = sealed_at_recovery_text(&sealed, budget);
         assert!(
             none.ends_with(
                 "reports them; this start's time for the sealing, 15s, was over at recording 7 \
-                 before it kept any seal, so the next start begins there again, reading that \
-                 recording's index files again, and a start that takes as long stops there \
-                 again: a start with a larger --startup-timeout seals it"
+                 before it kept any seal of it, so the next start begins it again, reading its \
+                 index files again, and a start that reaches it as late stops there again: \
+                 only a start whose --startup-timeout leaves room to read its index files and \
+                 seal a range of it gets past it"
             ),
             "{none}"
         );
         assert!(!none.contains("goes on"), "{none}");
+        sealed.recordings = 0;
+        sealed.seals = 0;
+        sealed.bytes = 0;
+        assert_eq!(sealed_at_recovery_text(&sealed, budget), none);
     }
 
     /// A host over an IPC driver whose admission socket is in `dir`.

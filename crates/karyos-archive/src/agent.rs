@@ -6470,7 +6470,8 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// read, and once it has said so nothing more is opened, read or sealed:
 /// the recordings left, and at most how many bytes of them, are counted
 /// ([`SealedAtRecovery::left_recordings`]) with the recording it was at
-/// ([`SealedAtRecovery::over_at`]), and they stay unsealed until a later
+/// and the seals it kept of it ([`SealedAtRecovery::over_at`],
+/// [`SealedAtRecovery::over_at_seals`]), and they stay unsealed until a later
 /// start goes on from where the journal says their seals end. An
 /// open the budget cuts is not resumed: the next start reads the
 /// recording's index files again from the first, so a recording whose
@@ -6554,10 +6555,15 @@ fn seal_recovered<D: Disk + Clone>(
             .map_or(stop.position, |(from, _)| stop.position.min(*from));
         let segment_length = recording.geometry.segment_length();
         let mut at = sealed;
+        // The seals of this recording this start keeps.
+        let mut kept = 0u64;
         while at < end {
             over = over || spent();
             if over {
-                done.over_at = done.over_at.or(Some(recording.id));
+                if done.over_at.is_none() {
+                    done.over_at = Some(recording.id);
+                    done.over_at_seals = kept;
+                }
                 done.left_recordings = done.left_recordings.saturating_add(1);
                 done.left_bytes = done.left_bytes.saturating_add(end.saturating_sub(at));
                 break;
@@ -6582,6 +6588,7 @@ fn seal_recovered<D: Disk + Clone>(
                 done.recordings = done.recordings.saturating_add(1);
             }
             done.seals = done.seals.saturating_add(1);
+            kept = kept.saturating_add(1);
             done.bytes = done.bytes.saturating_add(next.saturating_sub(at));
             at = next;
         }

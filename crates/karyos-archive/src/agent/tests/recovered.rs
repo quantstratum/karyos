@@ -101,6 +101,7 @@ fn sealed(recordings: u64, seals: u64, unread: u64) -> SealedAtRecovery {
         left_recordings: 0,
         left_bytes: 0,
         over_at: None,
+        over_at_seals: 0,
     }
 }
 
@@ -118,6 +119,7 @@ fn left(
         left_recordings,
         left_bytes,
         over_at: Some(at),
+        over_at_seals: 0,
         ..sealed(recordings, seals, 0)
     }
 }
@@ -355,13 +357,24 @@ fn a_recording_cut_before_its_loss_is_left_up_to_the_loss() {
         std::fs::remove_dir_all(&dir).unwrap();
         if cut.seals == 1 {
             assert_eq!(seals, whole(0)[..1]);
-            // The loss starts at 8192 and the seal ends at 4096.
-            assert_eq!(cut, left(1, 1, 1, 8192 - 4096, id));
+            // The loss starts at 8192 and the seal ends at 4096; the one
+            // seal kept is of the recording its time was over at.
+            assert_eq!(
+                cut,
+                SealedAtRecovery {
+                    over_at_seals: 1,
+                    ..left(1, 1, 1, 8192 - 4096, id)
+                }
+            );
             cut_after_one = true;
             break;
         }
         assert_eq!(cut.seals, 0, "{over_at}: {cut:?}");
-        assert_eq!(cut.over_at, Some(id), "{over_at}: {cut:?}");
+        assert_eq!(
+            (cut.over_at, cut.over_at_seals),
+            (Some(id), 0),
+            "{over_at}: {cut:?}"
+        );
     }
     assert!(cut_after_one);
 }
@@ -796,6 +809,7 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
             left_recordings: 0,
             left_bytes: 0,
             over_at: None,
+            over_at_seals: 0,
         };
         assert_eq!(found, expected, "{pass}");
         assert_eq!(seals(&dir, id), first, "{pass}");
@@ -819,6 +833,7 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
                 left_recordings: 0,
                 left_bytes: 0,
                 over_at: None,
+                over_at_seals: 0,
             },
             Vec::new()
         )
@@ -1194,7 +1209,13 @@ fn a_sealing_out_of_time_leaves_the_rest_to_later_starts_and_says_so() {
     })
     .unwrap();
     drop((journal, catalog));
-    assert_eq!(cut, left(1, 2, 2, 5 * 4096, long));
+    assert_eq!(
+        cut,
+        SealedAtRecovery {
+            over_at_seals: 2,
+            ..left(1, 2, 2, 5 * 4096, long)
+        }
+    );
     assert_eq!(
         seals(&dir, long),
         vec![
@@ -1235,6 +1256,40 @@ fn a_sealing_within_its_time_seals_every_tail() {
     );
     assert_eq!(seals(&dir, id), whole(1));
     assert_eq!(start_within(&dir, None), (sealed(0, 0, 0), Vec::new()));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A start whose time for the sealing is over once it has sealed one
+/// recording whole is at the next when it stops, and has kept no seal of
+/// that one: what it says of the next start goes by that recording, not
+/// by the seals of the start (karyos#1420).
+#[test]
+fn a_sealing_over_after_one_recording_kept_no_seal_of_the_next() {
+    let dir = temp_dir("recovered-budget-next");
+    let (first, next) = (crashed(&dir, 1, 0), crashed(&dir, 3, 0));
+    // Settled, nothing sealed.
+    assert_eq!(
+        start_within(&dir, Some(Duration::ZERO)),
+        (left(0, 0, 2, 4 * 4096, first), Vec::new())
+    );
+    let journal_file = dir.join(JOURNAL_FILE);
+    let one_more = std::fs::metadata(&journal_file).unwrap().len() + SEAL_RECORD_LENGTH as u64;
+    let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let cut = crate::agent::seal_recovered(&StdDisk, &dir, &catalog, &mut journal, || {
+        std::fs::metadata(&journal_file).unwrap().len() >= one_more
+    })
+    .unwrap();
+    drop((journal, catalog));
+    assert_eq!(cut, left(1, 1, 1, 3 * 4096, next));
+    assert_eq!(
+        sealed_ranges(&dir, first)
+            .into_iter()
+            .map(|(kind, start, end, _)| (kind, start, end))
+            .collect::<Vec<_>>(),
+        vec![(SealKind::ClosedSegment, 0, 4096)]
+    );
+    assert_eq!(seals(&dir, next), Vec::new());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

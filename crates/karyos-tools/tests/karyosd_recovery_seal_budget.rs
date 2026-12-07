@@ -154,10 +154,11 @@ fn line_with(lines: &[String], fields: &[&str]) -> String {
 /// The daemon gives the sealing half of its startup deadline. A start
 /// with no time for it settles the crashed recording, seals nothing of
 /// it, completes and logs the recording and the bytes it left, that its
-/// time was over at that recording before it kept any seal, and that a
-/// larger --startup-timeout seals it, never that the next start goes on;
-/// a second start with no time leaves it the same; a start with more
-/// time (no bound) then seals it and leaves nothing; the start after that
+/// time was over at that recording before it kept any seal of it, and
+/// that only a --startup-timeout leaving room to read its index files and
+/// seal a range gets past it, never that the next start goes on;
+/// a second start with no time leaves it the same; a start with a larger
+/// time, 60 s, then seals it and leaves nothing; the start after that
 /// logs no such line.
 #[test]
 fn a_start_out_of_sealing_time_goes_on_and_logs_what_it_left() {
@@ -214,17 +215,18 @@ fn a_start_out_of_sealing_time_goes_on_and_logs_what_it_left() {
                 "left_recordings=1 ",
                 "left_bytes=12288",
                 "this start's time for the sealing, 0ns, was over at recording 1 before it \
-                 kept any seal, so the next start begins there again",
-                "a start with a larger --startup-timeout seals it",
+                 kept any seal of it, so the next start begins it again",
+                "only a start whose --startup-timeout leaves room to read its index files \
+                 and seal a range of it gets past it",
             ],
         );
         assert!(!line.contains("goes on"), "{line}");
     }
 
-    // No bound: the tail, one range in each segment, and nothing said of
-    // a next start.
+    // A larger time: the tail, one range in each segment, and nothing
+    // said of a next start.
     let line = line_with(
-        &started(&options, None, &log),
+        &started(&options, Some(Duration::from_secs(60)), &log),
         &[
             "recordings=1 ",
             "seals=2 ",

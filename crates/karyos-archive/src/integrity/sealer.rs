@@ -436,11 +436,17 @@ pub struct SealedAtRecovery {
     /// The recording the start was at when its time for the sealing was
     /// over (karyos#1420): the one it was about to open, was opening
     /// (reading its index files) or was sealing; `None` when its time was
-    /// not over. A start that kept no seal ([`Self::seals`] zero) made no
-    /// progress: the next start begins there again, reading that
-    /// recording's index files again, and if it takes as long it stops
-    /// there again, until a start with a longer time gets past it.
+    /// not over. When this start kept no seal of it
+    /// ([`Self::over_at_seals`] zero) it made no progress on it: the next
+    /// start begins it again, reading its index files again, and if it
+    /// reaches it as late it stops there again, until a start with a
+    /// longer time gets past it.
     pub over_at: Option<u64>,
+    /// The seals this start kept of the [`Self::over_at`] recording
+    /// before its time was over: zero when it was over before that
+    /// recording was opened, while it was opened, or before its first
+    /// range.
+    pub over_at_seals: u64,
 }
 
 impl SealingStopped {
