@@ -7238,6 +7238,115 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A stopped recording of six sealed 4 KiB writes in segments of 8 KiB,
+/// its written end, 24576, a segment boundary, with a verified copy
+/// elsewhere (karyos#1398); `None` when the local copy took the immutable
+/// attribute, which this host's process may not release.
+fn stopped_on_a_boundary(name: &str) -> Option<(PathBuf, u64)> {
+    let (dir, id) = crashed_sealed(name, 6, false);
+    let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    catalog
+        .stop(id, 24576, 0, StopReason::Recovered, false)
+        .unwrap();
+    drop(catalog);
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    agent.shutdown().unwrap();
+    if !copy_elsewhere(&dir, id, 24576) {
+        std::fs::remove_dir_all(&dir).unwrap();
+        return None;
+    }
+    Some((dir, id))
+}
+
+/// The purge records of `id` in the integrity journal of `dir`.
+fn purge_records(dir: &Path, id: u64) -> Vec<(u64, u64)> {
+    IntegrityJournal::open(StdDisk, dir)
+        .unwrap()
+        .journal
+        .records()
+        .unwrap()
+        .iter()
+        .filter(|record| record.kind == crate::integrity::SealKind::Purge && record.subject == id)
+        .map(|record| (record.start, record.end))
+        .collect()
+}
+
+/// The bases of `id`'s segments in `dir`.
+fn segment_bases(dir: &Path, id: u64) -> Vec<u64> {
+    let prefix = format!("{id:016x}-");
+    let mut bases: Vec<u64> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().ok()?;
+            let hex = name.strip_prefix(&prefix)?.strip_suffix(".seg")?;
+            u64::from_str_radix(hex, 16).ok()
+        })
+        .collect();
+    bases.sort_unstable();
+    bases
+}
+
+/// karyos#1398: a stopped recording purged through the control path to
+/// its written end on a segment boundary is purged whole: answered done
+/// (refused `not_a_write_start` at main), its purge record covers it, the
+/// only segment left is the end's, empty. The next start reconciles
+/// nothing and reports no sealed range missing.
+#[test]
+fn a_purge_to_a_stopped_recordings_end_on_a_boundary_is_done() {
+    use crate::server::RetentionAnswer;
+
+    let Some((dir, id)) = stopped_on_a_boundary("purge-to-end") else {
+        return;
+    };
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(
+        answered(agent.post_purge(id, 24576, 1, 9)),
+        RetentionAnswer::Done
+    );
+    agent.shutdown().unwrap();
+    assert_eq!(purge_records(&dir, id), [(0, 24576)]);
+    assert_eq!(segment_bases(&dir, id), [24576]);
+    assert_eq!(
+        std::fs::metadata(dir.join(format!("{id:016x}-{:016x}.seg", 24576)))
+            .unwrap()
+            .len(),
+        0
+    );
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    agent.shutdown().unwrap();
+    assert_eq!(purge_records(&dir, id), [(0, 24576)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// karyos#1398: a crash after the store's purge to the written end on a
+/// segment boundary and before its purge record leaves the intent
+/// outstanding; the next start reconciles it from the store as it
+/// recovered (the end's segment created, the floor there): the purge
+/// record is written and nothing is reported missing.
+#[test]
+fn a_start_records_a_purge_to_the_end_a_crash_left_unrecorded() {
+    let Some((dir, id)) = stopped_on_a_boundary("purge-to-end-crash") else {
+        return;
+    };
+    journal_intent(&dir, 1, id, 24576);
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
+        .unwrap()
+        .store;
+    assert_eq!(store.purge_before(24576).unwrap(), 24576);
+    drop(store);
+    assert!(purge_records(&dir, id).is_empty());
+
+    let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
+    assert_eq!(agent.sealed_ranges_missing_at_start(), []);
+    agent.shutdown().unwrap();
+    assert_eq!(purge_records(&dir, id), [(0, 24576)]);
+    assert_eq!(segment_bases(&dir, id), [24576]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// karyos#1121 review: an intent a crash left before its deletion is
 /// rechecked at the next start against the holds now in force: under a
 /// hold it is cancelled and nothing is deleted, so a retry of its id is
