@@ -237,6 +237,27 @@ pub enum SyncPolicy {
     },
 }
 
+impl SyncPolicy {
+    /// How many of a recording's last segments a crash can have left
+    /// holding writes that were never synced, under this policy (ADR-0134):
+    /// the one being written under [`SyncPolicy::PerSegment`], since a roll
+    /// syncs the finished segment's data and index before it creates the
+    /// next; under [`SyncPolicy::Every`], the `MAX_FINISHED` finished ones a
+    /// roll keeps open for the next tick and the one being written, since a
+    /// roll syncs them inline once more than that many wait; every one under
+    /// [`SyncPolicy::None`] (`None`), whose roll syncs nothing. The settle
+    /// of a recording a crash left open reads these whole
+    /// ([`SegmentStore::recover_settling`]).
+    #[must_use]
+    pub const fn unsynced_segments(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::PerSegment => Some(1),
+            Self::Every { .. } => Some(MAX_FINISHED + 1),
+        }
+    }
+}
+
 /// What an index entry covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2647,21 +2668,67 @@ impl<D: Disk> SegmentStore<D> {
         policy: SyncPolicy,
     ) -> Result<Recovered<D>, RecoverFailure> {
         let mut changed = false;
-        Self::recover_marking(disk, dir, recording, geometry, policy, &mut changed)
+        Self::recover_marking(disk, dir, recording, geometry, policy, None, &mut changed)
             .map_err(|error| RecoverFailure { error, changed })
     }
 
+    /// [`SegmentStore::recover_reporting`] for the settle of a recording a
+    /// crash left open (ADR-0134; karyos#1422): only the last segments
+    /// `policy` can have left with writes never synced are read whole, each
+    /// write checked against its entry's checksum as a recovery checks it.
+    /// The segments before them, which `policy` synced before it created
+    /// the next ones, are checked from their index alone: every entry as a
+    /// verification checks it, and the data file for its length, never
+    /// read. Under [`SyncPolicy::None`] every segment is read whole.
+    ///
+    /// A byte of data changed in one of those older segments after its
+    /// sync is not found here: [`SegmentStore::verify`] finds it, and so
+    /// does a seal's check of the range. A restore's scan of its files
+    /// reads them whole all the same (ADR-0104, decision 6).
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentStore::recover`].
+    pub fn recover_settling(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Recovered<D>, RecoverFailure> {
+        let mut changed = false;
+        Self::recover_marking(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            policy.unsynced_segments(),
+            &mut changed,
+        )
+        .map_err(|error| RecoverFailure { error, changed })
+    }
+
     /// [`SegmentStore::recover`], setting `changed` before its first
-    /// removal or truncation.
+    /// removal or truncation, and reading whole only the last `whole_last`
+    /// segments when that is bounded ([`scan_recording`]).
     fn recover_marking(
         mut disk: D,
         dir: &Path,
         recording: u64,
         geometry: Geometry,
         policy: SyncPolicy,
+        whole_last: Option<usize>,
         changed: &mut bool,
     ) -> Result<Recovered<D>, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Write)?;
+        let (plan, files) = scan_recording(
+            &mut disk,
+            dir,
+            recording,
+            geometry,
+            Access::Write,
+            whole_last,
+        )?;
         // A purge's floor record not renamed yet: the purge never began.
         // Only where there is one: a recovery that writes nothing else runs
         // on a read-only directory too.
@@ -2784,7 +2851,7 @@ impl<D: Disk> SegmentStore<D> {
         policy: SyncPolicy,
         access: Access,
     ) -> Result<Self, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, access)?;
+        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, access, None)?;
         let (Some(kept), Some(files)) = (plan.kept, files) else {
             return Err(SegmentError::NotFound { recording });
         };
@@ -2880,7 +2947,8 @@ impl<D: Disk> SegmentStore<D> {
         recording: u64,
         geometry: Geometry,
     ) -> Result<RecoveryPlan, SegmentError> {
-        scan_recording(&mut disk, dir, recording, geometry, Access::Read).map(|(plan, _)| plan)
+        scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)
+            .map(|(plan, _)| plan)
     }
 }
 
@@ -2895,19 +2963,37 @@ enum Access {
     Index,
     /// For reading and writing: a recovery, which then applies the plan.
     Write,
+    /// For reading and writing, and checked from the index alone as
+    /// [`Access::Index`] checks: a settle's recovery of a segment the
+    /// recording's sync policy synced before the crash (ADR-0134).
+    WriteIndex,
+}
+
+impl Access {
+    /// This access, checking from the index alone.
+    const fn index_only(self) -> Self {
+        match self {
+            Self::Read | Self::Index => Self::Index,
+            Self::Write | Self::WriteIndex => Self::WriteIndex,
+        }
+    }
 }
 
 /// The kept segment's data and index files.
 type KeptFiles<D> = (<D as Disk>::File, <D as Disk>::File);
 
 /// Scans recording `recording`'s segments in order, changing nothing:
-/// the plan, and the kept segment's data and index files.
+/// the plan, and the kept segment's data and index files. With
+/// `whole_last` of `Some(n)`, only the last `n` segments the directory
+/// lists for the recording are scanned with `access`; those before them
+/// are checked from their index alone ([`Access::index_only`]; ADR-0134).
 fn scan_recording<D: Disk>(
     disk: &mut D,
     dir: &Path,
     recording: u64,
     geometry: Geometry,
     access: Access,
+    whole_last: Option<usize>,
 ) -> Result<(RecoveryPlan, Option<KeptFiles<D>>), SegmentError> {
     let floor = read_floor(disk, dir, recording)?;
     let bases = bases(recording, &disk.list(dir)?);
@@ -2930,7 +3016,11 @@ fn scan_recording<D: Disk>(
     {
         return Err(SegmentError::FloorMissing { floor });
     }
-    for base in bases {
+    // The segments before the last `whole_last` are checked from their
+    // index: the stray ones a crash left after the end count among the
+    // last, so the bound only ever reads more.
+    let from_index = whole_last.map_or(0, |whole| bases.len().saturating_sub(whole));
+    for (at, base) in bases.into_iter().enumerate() {
         if floor_base.is_some_and(|floor_base| base < floor_base) {
             scan.dropped.push(DroppedSegment {
                 base,
@@ -2958,7 +3048,11 @@ fn scan_recording<D: Disk>(
             geometry,
             base,
             is_last,
-            access,
+            if at < from_index {
+                access.index_only()
+            } else {
+                access
+            },
             &mut scan,
         )? {
             // The previous kept segment is finished; this one is the newest.
@@ -3099,7 +3193,7 @@ fn scan_segment<D: Disk>(
     // segment with no entry, that is a creation cut short.
     let open = |disk: &mut D, path: &Path| match access {
         Access::Read | Access::Index => disk.open_read(path),
-        Access::Write => disk.open(path),
+        Access::Write | Access::WriteIndex => disk.open(path),
     };
     let data = match open(disk, data_path) {
         Ok(data) => Some(data),
@@ -3208,7 +3302,7 @@ fn scan_segment<D: Disk>(
     let mut buffer = Vec::new();
     // An index-only scan holds an entry's data to its length alone.
     let data_length = match access {
-        Access::Index => Some(disk.len(&data)?),
+        Access::Index | Access::WriteIndex => Some(disk.len(&data)?),
         Access::Read | Access::Write => None,
     };
     for index_entry in 0..whole {

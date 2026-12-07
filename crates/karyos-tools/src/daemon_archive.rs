@@ -44,7 +44,7 @@ use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use karyos_archive::agent::{AgentConfig, ArchiveHandle, ReplaySink};
+use karyos_archive::agent::{AgentConfig, ArchiveHandle, ReplaySink, StartProgress};
 use karyos_archive::catalog::Recording;
 use karyos_archive::control::{
     self, ControlMessage, ControlResponse, ResponseCode, StartRecording, StopRecording,
@@ -132,7 +132,10 @@ pub enum ArchiveStartError {
     Agent(String),
     /// The caller ended the start before it was complete: its `serve`
     /// answered [`ControlFlow::Break`] ([`DaemonArchive::start`]).
-    Abandoned,
+    Abandoned {
+        /// The step the start was in then (karyos#1422).
+        during: String,
+    },
 }
 
 impl std::fmt::Display for ArchiveStartError {
@@ -141,7 +144,9 @@ impl std::fmt::Display for ArchiveStartError {
             Self::Stream(error) => write!(f, "archive control stream refused: {error}"),
             Self::Handle(error) => write!(f, "archive control handle refused: {error}"),
             Self::Agent(error) => write!(f, "archive agent did not start: {error}"),
-            Self::Abandoned => write!(f, "archive start ended by the caller"),
+            Self::Abandoned { during } => {
+                write!(f, "archive start ended by the caller, during {during}")
+            }
         }
     }
 }
@@ -697,7 +702,9 @@ impl DaemonArchive {
         let opened = if options.replicas.is_empty() {
             open_replicas()
         } else {
-            serving_while(&mut driver, &mut serve, open_replicas)?
+            serving_while(&mut driver, &mut serve, open_replicas, || {
+                "the open of the replicas' stores".to_owned()
+            })?
         }
         .map_err(replica_error)?;
         let replicas = crate::daemon_replica::Replicas::subscribe(
@@ -748,9 +755,19 @@ impl DaemonArchive {
         // own thread; the driver stays here and is served meanwhile.
         let (agent, stale_trace_feed) = {
             let options = options.clone();
-            serving_while(&mut driver, &mut serve, move || {
-                start_agent(&options, declared)
-            })??
+            let progress = StartProgress::default();
+            let observed = progress.clone();
+            serving_while(
+                &mut driver,
+                &mut serve,
+                move || start_agent(&options, declared, observed),
+                || {
+                    progress.step().map_or_else(
+                        || "the Archive's start, before the open of its catalog".to_owned(),
+                        |step| step.to_string(),
+                    )
+                },
+            )??
         };
         let chained_at_start = agent.catalog_records_chained_at_start();
         let trace_past = agent.trace_past_reports();
@@ -1284,6 +1301,7 @@ impl DaemonArchive {
 fn start_agent(
     options: &ArchiveOptions,
     declared: Option<karyos_archive::integrity::time_producer::EventClock>,
+    progress: StartProgress,
 ) -> Result<(ArchiveHandle, Option<StaleTraceFeed>), ArchiveStartError> {
     if options.time_evidence {
         let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
@@ -1297,13 +1315,12 @@ fn start_agent(
         // A clean shutdown waits for the last heads' signatures, so
         // the final range gets its evidence.
         .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT);
-    let agent = match &options.signer {
-        None => ArchiveHandle::spawn(StdDisk, &options.dir, config),
-        Some(signer) => {
-            ArchiveHandle::spawn_signing(StdDisk, &options.dir, config, signing(options, signer)?)
-        }
-    }
-    .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
+    let signing = match &options.signer {
+        None => None,
+        Some(signer) => Some(signing(options, signer)?),
+    };
+    let agent = ArchiveHandle::spawn_observed(StdDisk, &options.dir, config, signing, progress)
+        .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
     if let Some(source) = configured_calibration_source(options) {
         agent
             .set_calibration_source(source)
@@ -1637,13 +1654,15 @@ fn log_trace_past(
 ///
 /// # Errors
 ///
-/// [`ArchiveStartError::Abandoned`] when `serve` ended the wait;
+/// [`ArchiveStartError::Abandoned`] when `serve` ended the wait, with
+/// what `during` says the start was doing then;
 /// [`ArchiveStartError::Agent`] when the thread cannot be created, or when
 /// `start` panicked.
 fn serving_while<T: Send + 'static>(
     driver: &mut EmbeddedDriver<SharedTerms>,
     mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
     start: impl FnOnce() -> T + Send + 'static,
+    during: impl Fn() -> String,
 ) -> Result<T, ArchiveStartError> {
     let (done, result) = std::sync::mpsc::sync_channel(1);
     let started = std::thread::Builder::new()
@@ -1656,7 +1675,7 @@ fn serving_while<T: Send + 'static>(
     loop {
         if serve(driver).is_break() {
             // The thread is not joined: it may wait for the disk for good.
-            return Err(ArchiveStartError::Abandoned);
+            return Err(ArchiveStartError::Abandoned { during: during() });
         }
         match result.try_recv() {
             Ok(value) => {
@@ -1856,6 +1875,7 @@ mod tests {
                 let _ = wait.recv();
                 std::thread::current().name().map(str::to_owned)
             },
+            String::new,
         )
         .unwrap();
         assert_eq!(name.as_deref(), Some(START_THREAD));
@@ -1874,6 +1894,7 @@ mod tests {
                 ControlFlow::Continue(())
             },
             || (),
+            String::new,
         )
         .unwrap();
         assert!(cycles >= 1);
@@ -1898,8 +1919,14 @@ mod tests {
                 let _ = held.recv();
                 let _ = ended.send(std::thread::current().name().map(str::to_owned));
             },
+            || "the test's step".to_owned(),
         );
-        assert_eq!(abandoned, Err(ArchiveStartError::Abandoned));
+        assert_eq!(
+            abandoned,
+            Err(ArchiveStartError::Abandoned {
+                during: "the test's step".to_owned()
+            })
+        );
         assert_eq!(cycles, 2);
         assert_eq!(
             has_ended.try_recv(),
@@ -1919,6 +1946,7 @@ mod tests {
             host.driver_mut(),
             |_| ControlFlow::Continue(()),
             || -> u8 { panic!("the start") },
+            String::new,
         );
         assert_eq!(
             panicked,

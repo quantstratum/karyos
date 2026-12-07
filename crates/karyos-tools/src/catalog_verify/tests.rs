@@ -1160,6 +1160,62 @@ fn run_verify_on(dir: &Path) -> (u8, String, String) {
     run(&[dir], &[])
 }
 
+/// karyos#1422 (ADR-0134, decision 3): a byte changed in a segment the
+/// recording's sync policy synced before the crash is not found by the
+/// start's settle, which reads that segment from its index and stops the
+/// recording at its written end, damaged or not. The verifier reads every
+/// byte and reports the damaged range, and only when it is damaged.
+#[test]
+fn a_byte_changed_in_an_older_synced_segment_is_left_by_the_settle_and_reported_by_verify() {
+    use karyos_archive::agent::{AgentConfig, ArchiveHandle};
+    use karyos_archive::catalog::{Catalog, StopReason};
+
+    for damaged in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "karyos-verify-settle-bound-{damaged}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(4096, 8192).unwrap();
+        // Three segments of two writes each, every write sealed; the run
+        // died with the recording open. Per segment: the first two
+        // segments were synced at their rolls.
+        let id = crashed_unsealed(&dir, geometry, 4096, 6, 6);
+        if damaged {
+            let path = dir.join(format!("{id:016x}-{:016x}.seg", 0));
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[10] = !bytes[10];
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        // Settled by an Archive that does not seal.
+        let agent = ArchiveHandle::spawn(StdDisk, &dir, AgentConfig::default()).unwrap();
+        agent.shutdown().unwrap();
+        let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let stop = catalog.get(id).unwrap().stop.unwrap();
+        assert_eq!(
+            (stop.position, stop.reason),
+            (6 * 4096, StopReason::Recovered),
+            "damaged {damaged}"
+        );
+        drop(catalog);
+
+        let (_, out, err) = run_verify_on(&dir);
+        let lines = lines_of(&out, id);
+        let first = lines.first().map(String::as_str).unwrap_or_default();
+        assert!(
+            first.starts_with(&format!("recording {id} [0, 4096) ")),
+            "damaged {damaged}: {out}{err}"
+        );
+        assert_eq!(
+            first.contains("shortened_index"),
+            damaged,
+            "damaged {damaged}: {out}{err}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// A tail longer than the bound of one seal made at recovery (16 MiB)
 /// takes several: here 17 MiB, sealed as [0, 16 MiB) and a closing
 /// [16 MiB, 17 MiB), both marked, both holding the digest of the bytes

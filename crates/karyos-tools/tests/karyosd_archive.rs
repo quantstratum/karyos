@@ -3749,8 +3749,12 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         text.starts_with("karyosd: startup deadline missed: the start was not complete after "),
         "{text}"
     );
+    // The step under way: the trust file is read before the agent's
+    // catalog is opened (karyos#1422).
     assert!(
-        text.trim_end().ends_with("past --startup-timeout 2s"),
+        text.trim_end().ends_with(
+            "past --startup-timeout 2s, during the Archive's start, before the open of its catalog"
+        ),
         "{text}"
     );
     assert!(!text.contains(STARTED), "{text}");

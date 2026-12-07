@@ -82,6 +82,7 @@ fn a_start_past_the_startup_deadline_fails_and_leaves_nothing_running() {
         elapsed,
         timeout,
         cycle_error,
+        ref during,
     } = error
     else {
         panic!("{error:?}");
@@ -89,6 +90,8 @@ fn a_start_past_the_startup_deadline_fails_and_leaves_nothing_running() {
     assert_eq!(timeout, 1);
     assert!(elapsed > timeout, "{elapsed}");
     assert_eq!(cycle_error, None);
+    // No Archive: no step of its start to name (karyos#1422).
+    assert_eq!(*during, None);
     let line = error.to_string();
     assert!(line.starts_with(MISSED), "{line}");
     assert!(line.ends_with("past --startup-timeout 1ns"), "{line}");

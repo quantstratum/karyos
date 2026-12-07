@@ -1111,6 +1111,12 @@ impl<D: Disk + Clone> Catalog<D> {
     /// were, unless the recovery failed once it had begun changing them
     /// ([`Unsettled::changed`]).
     ///
+    /// Each store is recovered within what its sync policy can have left
+    /// unsynced ([`SegmentStore::recover_settling`]; ADR-0134): the data
+    /// of its last segments is read whole, and the segments before them
+    /// are checked from their index. Damage inside the data of those is
+    /// found by a verification, not here.
+    ///
     /// # Errors
     ///
     /// The catalog's write errors.
@@ -1130,6 +1136,23 @@ impl<D: Disk + Clone> Catalog<D> {
     pub fn settle_checked<E: From<CatalogError>>(
         &mut self,
         now_ns: u64,
+        check: impl FnMut(u64, u64, StopReason) -> Result<(), E>,
+    ) -> Result<Settlement, E> {
+        self.settle_reporting(now_ns, |_, _| {}, check)
+    }
+
+    /// [`Catalog::settle_checked`], calling `starting` with each open
+    /// recording's id and sync policy before its store is recovered, so a
+    /// caller can say which recording a slow settle is reading
+    /// (karyos#1422).
+    ///
+    /// # Errors
+    ///
+    /// As [`Catalog::settle_checked`].
+    pub fn settle_reporting<E: From<CatalogError>>(
+        &mut self,
+        now_ns: u64,
+        mut starting: impl FnMut(u64, SyncPolicy),
         mut check: impl FnMut(u64, u64, StopReason) -> Result<(), E>,
     ) -> Result<Settlement, E> {
         let open: Vec<(u64, u64, Geometry, SyncPolicy)> = self
@@ -1148,8 +1171,9 @@ impl<D: Disk + Clone> Catalog<D> {
         let mut settled = Vec::with_capacity(open.len());
         let mut unrecovered = Vec::new();
         for (id, start, geometry, policy) in open {
+            starting(id, policy);
             let recovered =
-                SegmentStore::recover_reporting(self.disk.clone(), &self.dir, id, geometry, policy);
+                SegmentStore::recover_settling(self.disk.clone(), &self.dir, id, geometry, policy);
             let (position, reason, incomplete) = match recovered {
                 Ok(recovered) => (
                     recovered.store.written(),
