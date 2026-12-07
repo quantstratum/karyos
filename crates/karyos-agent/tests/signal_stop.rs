@@ -62,13 +62,11 @@ fn spawn_agent(dir: &Path, stop_timeout_ms: u64) -> Spawned {
     child
 }
 
-fn signal(child: &Child, name: &str) {
-    let sent = Command::new("kill")
-        .arg(format!("-{name}"))
-        .arg(child.id().to_string())
-        .status()
-        .unwrap();
-    assert!(sent.success());
+/// Sends `SIG<name>` to `child`, which must still run: only an unreaped
+/// child is signalled (karyos#1425).
+fn signal(child: &mut Child, name: &str) {
+    let exited = karyos_sys::test_signal::signal(child, name).unwrap();
+    assert_eq!(exited, None, "the child exited before SIG{name}");
 }
 
 fn wait(child: &mut Child) -> ExitStatus {
@@ -99,7 +97,7 @@ fn a_signal_stops_the_agent_cleanly() {
     for name in ["TERM", "INT"] {
         let dir = dir(&format!("clean-{name}"));
         let mut agent = spawn_agent(&dir, 5_000);
-        signal(&agent, name);
+        signal(&mut agent, name);
         let status = wait(&mut agent);
         assert_eq!(status.code(), Some(0), "SIG{name}");
         assert_eq!(reopened_gap(&dir), None, "SIG{name}");
@@ -131,7 +129,7 @@ fn a_test_that_panics_leaves_no_agent() {
 fn a_stop_past_its_deadline_stays_unclean() {
     let dir = dir("deadline");
     let mut agent = spawn_agent(&dir, 0);
-    signal(&agent, "TERM");
+    signal(&mut agent, "TERM");
     let status = wait(&mut agent);
     assert_eq!(status.code(), Some(3));
     assert_eq!(reopened_gap(&dir), Some(GapReason::UncleanStop));
