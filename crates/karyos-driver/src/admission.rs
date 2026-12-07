@@ -92,8 +92,9 @@ use crate::error::DriverError;
 use crate::ledger::{BindingRegion, Grant, GrantState, Ledger, Participant};
 use karyos_sys::log_buffer::Role;
 
-/// Probes one admission step answers; past it a `ProbeHello` is refused
-/// with `LIMIT` (R-CORE-35).
+/// Probes one admission step answers, the answers it owes sent again
+/// included (karyos#1388); past it a `ProbeHello` is refused with `LIMIT`
+/// (R-CORE-35).
 pub const MAX_PROBES_PER_STEP: usize = 4;
 
 /// Region id of the broadcast buffer.
@@ -126,7 +127,8 @@ pub struct IpcConfig {
     /// and does not count here.
     pub max_pending_hellos: usize,
     /// How long a connection has to send `Hello`, in the driver clock's
-    /// unit.
+    /// unit. It also bounds how long a probe's answer whose send failed for
+    /// a reason that passes is tried again (karyos#1388).
     pub hello_timeout: u64,
     /// Messages queued for one client; at least the five of its bootstrap.
     pub max_outbound_per_client: usize,
@@ -176,6 +178,19 @@ pub struct IpcConfig {
 #[derive(Debug)]
 struct Pending {
     socket: OwnedFd,
+    since: u64,
+}
+
+/// A probe's answer the driver owes (karyos#1388): its send failed for a
+/// reason that passes ([`ipc::send_may_succeed_later`]), so the connection
+/// is kept and the answer sent again at the next steps, until
+/// [`IpcConfig::hello_timeout`] after the first failure. Dropping the
+/// connection instead would show the probe an orderly close with no
+/// answer, which it reports as an incompatible driver.
+#[derive(Debug)]
+struct Owed {
+    socket: OwnedFd,
+    answer: Vec<u8>,
     since: u64,
 }
 
@@ -290,6 +305,13 @@ pub(crate) struct Admission<T: StreamTerms> {
     tools: Vec<Tool>,
     /// Probes answered in the current step (R-CORE-35).
     probes: usize,
+    /// Probe answers owed, oldest first, at most `max_pending_hellos`
+    /// (karyos#1388).
+    owed: Vec<Owed>,
+    /// Tests: what the next probe answers' sends return instead of being
+    /// sent, oldest first (the `test-hooks` feature).
+    #[cfg(any(test, feature = "test-hooks"))]
+    probe_send_faults: VecDeque<Result<Sent, karyos_sys::error::SysError>>,
     next_region: u64,
 }
 
@@ -579,6 +601,9 @@ impl<T: StreamTerms> Admission<T> {
             retiring: Vec::new(),
             tools: Vec::new(),
             probes: 0,
+            owed: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            probe_send_faults: VecDeque::new(),
             next_region: FIRST_RING_REGION,
         })
     }
@@ -746,6 +771,12 @@ impl<T: StreamTerms> Admission<T> {
                 }
             }
         }
+        // The probe answers owed, with the probe slots the new probes of
+        // this step left (karyos#1388).
+        if !self.owed.is_empty() {
+            let now = *now.get_or_insert_with(|| driver.clock.now());
+            self.send_owed(now, &mut work);
+        }
         // One datagram per client, then its outbound queue (karyos#827):
         // - a client the conductor found faulty is retired first, exited or
         //   not;
@@ -908,7 +939,7 @@ impl<T: StreamTerms> Admission<T> {
             return self.tool_hello(driver, socket, bytes, fd, version, now);
         }
         if let Some(version) = probe_hello_version(bytes) {
-            return self.probe(driver, &socket, bytes, fd, version);
+            return self.probe(driver, socket, bytes, fd, version, now);
         }
         let Some(version) = hello_version(bytes) else {
             return;
@@ -1077,33 +1108,37 @@ impl<T: StreamTerms> Admission<T> {
     }
 
     /// Answers a `ProbeHello` of `version` with the driver's readiness, or
-    /// refuses it; the connection closes either way (R-CORE-35).
+    /// refuses it; the connection closes once the answer is sent
+    /// (R-CORE-35). An answer whose send failed for a reason that passes
+    /// is owed: its connection is kept and the answer sent again at the
+    /// next steps ([`Owed`]; karyos#1388).
     fn probe(
         &mut self,
         driver: &mut EmbeddedDriver<T>,
-        socket: &OwnedFd,
+        socket: OwnedFd,
         bytes: &[u8],
         fd: Option<OwnedFd>,
         version: u64,
+        now: u64,
     ) {
         if version != VERSION {
             return reject(
                 driver,
-                socket,
+                &socket,
                 refusal::INCOMPATIBLE_VERSION,
                 "incompatible probe version",
             );
         }
         if fd.is_some() || !matches!(Message::decode(bytes), Ok(Message::ProbeHello { .. })) {
-            return reject(driver, socket, refusal::PROFILE, "malformed probe hello");
+            return reject(driver, &socket, refusal::PROFILE, "malformed probe hello");
         }
         let same_uid = ipc::peer_credentials(socket.as_fd())
             .is_ok_and(|peer| peer.uid.as_raw() == ipc::own_uid());
         if !same_uid {
-            return reject(driver, socket, refusal::PROFILE, "probe of another uid");
+            return reject(driver, &socket, refusal::PROFILE, "probe of another uid");
         }
         if self.probes >= MAX_PROBES_PER_STEP {
-            return reject(driver, socket, refusal::LIMIT, "probe limit");
+            return reject(driver, &socket, refusal::LIMIT, "probe limit");
         }
         self.probes += 1;
         let (state, reason) = driver.readiness().wire();
@@ -1112,10 +1147,76 @@ impl<T: StreamTerms> Admission<T> {
             reason,
             uptime_ns: driver.uptime(),
         };
-        // Best effort, as a refusal: a probe that went away learns nothing.
-        if let Some(bytes) = encode(&answer) {
-            let _ = ipc::send(socket.as_fd(), &bytes, None);
+        // A probe that went away learns nothing; one whose answer could not
+        // be sent yet gets it at a later step, while it waits.
+        if let Some(answer) = encode(&answer) {
+            let sent = self.send_answer(&socket, &answer);
+            if ipc::send_may_succeed_later(&sent)
+                && self.owed.len() < self.config.max_pending_hellos
+            {
+                self.owed.push(Owed {
+                    socket,
+                    answer,
+                    since: now,
+                });
+            }
         }
+    }
+
+    /// Sends the probe answers owed (karyos#1388), oldest first, after the
+    /// new probes of the step and only in the probe slots they left
+    /// ([`MAX_PROBES_PER_STEP`]): owed answers never take a new probe's
+    /// slot, and the new probes of a step are at most that many, so an
+    /// owed answer waits at most for its deadline. One owed for
+    /// [`IpcConfig::hello_timeout`] ends its connection before any send,
+    /// whatever the slots left, so a step whose new probes took every slot
+    /// still frees it; one sent, or whose send fails for good, ends its
+    /// connection too; the others stay owed.
+    fn send_owed(&mut self, now: u64, work: &mut Work) {
+        let mut owed = core::mem::take(&mut self.owed);
+        owed.retain(|one| {
+            if age_ns(now, one.since) >= self.config.hello_timeout {
+                return false;
+            }
+            if self.probes >= MAX_PROBES_PER_STEP {
+                return true;
+            }
+            self.probes += 1;
+            work.add(1);
+            let sent = self.send_answer(&one.socket, &one.answer);
+            ipc::send_may_succeed_later(&sent)
+        });
+        self.owed = owed;
+    }
+
+    /// Sends a probe's `answer` on `socket`, or, in a test, returns the
+    /// next injected outcome instead.
+    fn send_answer(
+        &mut self,
+        socket: &OwnedFd,
+        answer: &[u8],
+    ) -> Result<Sent, karyos_sys::error::SysError> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(outcome) = self.probe_send_faults.pop_front() {
+            return outcome;
+        }
+        ipc::send(socket.as_fd(), answer, None)
+    }
+
+    /// Tests: the probe answers owed (the `test-hooks` feature).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn owed_probe_answers(&self) -> usize {
+        self.owed.len()
+    }
+
+    /// Tests: the next probe answers' sends return `outcomes`, oldest
+    /// first, instead of being sent (the `test-hooks` feature).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn fail_next_probe_answers(
+        &mut self,
+        outcomes: impl IntoIterator<Item = Result<Sent, karyos_sys::error::SysError>>,
+    ) {
+        self.probe_send_faults.extend(outcomes);
     }
 
     /// Builds a tool's bootstrap: `ToolAdmitted` with the six diagnostic

@@ -1183,6 +1183,9 @@ struct Counts {
     /// The sealed ranges this start found missing from the directory
     /// (karyos#1376).
     missing_at_start: std::sync::Mutex<Vec<MissingSealed>>,
+    /// The recordings this start could not bring to their settled state
+    /// (karyos#1384, karyos#1389).
+    unrecovered_at_start: std::sync::Mutex<Vec<Unrecovered>>,
     /// Recordings whose sealing stopped while this Archive ran
     /// (karyos#1380).
     sealing_stopped: AtomicU64,
@@ -1196,6 +1199,89 @@ struct Counts {
     sealed_at_recovery: std::sync::Mutex<SealedAtRecovery>,
     /// The last signing status, once signing ran (karyos#1031).
     signing: std::sync::Mutex<Option<SigningLag>>,
+}
+
+/// A recording the agent's start could not bring to the state its start
+/// leaves every other recording in, and tries again at every start
+/// (karyos#1384, karyos#1389): the Archive started and records, and the
+/// recording waits, with no stop written, until a start finds its cause
+/// gone. Its files are as they were, unless its error says a recovery
+/// failed once it had begun changing them: they then hold what a crash at
+/// that point leaves, which a later start's recovery completes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unrecovered {
+    /// The recording.
+    pub recording: u64,
+    /// What the start could not do for it.
+    pub cause: UnrecoveredCause,
+    /// The error that stopped it, as the store or the step reported it.
+    pub error: String,
+}
+
+impl Unrecovered {
+    /// The entry of a recording the settle left open: its store's error,
+    /// and, for a recovery that failed once it had begun changing the
+    /// files, that it had (karyos#1384 review).
+    fn unsettled(unsettled: crate::catalog::Unsettled) -> Self {
+        let error = if unsettled.changed {
+            format!(
+                "{} (its recovery had begun changing its files, which hold what a crash at \
+                 that point leaves: the next start's recovery completes them)",
+                unsettled.error
+            )
+        } else {
+            unsettled.error.to_string()
+        };
+        Self {
+            recording: unsettled.id,
+            cause: UnrecoveredCause::Settle,
+            error,
+        }
+    }
+
+    /// An entry for `recording`, which the start could not `cause`, with
+    /// its `error`.
+    #[must_use]
+    pub const fn new(recording: u64, cause: UnrecoveredCause, error: String) -> Self {
+        Self {
+            recording,
+            cause,
+            error,
+        }
+    }
+}
+
+/// What the agent's start could not do for an [`Unrecovered`] recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum UnrecoveredCause {
+    /// A recording a crash left open whose store does not recover: no stop
+    /// is written for it, so it stays open in the catalog, and nothing
+    /// records it (karyos#1384).
+    Settle,
+    /// An offloaded recording whose offload a crash may have cut short and
+    /// whose reconcile failed (ADR-0104, decision 4): until a start
+    /// reconciles it, a purge of it is refused `offloaded`, and a replay,
+    /// a replication and a verification of it fail (karyos#1389).
+    OffloadReconcile,
+    /// A recording with a purge intent a crash left outstanding whose
+    /// store does not open, or that has no segment file at all: the intent
+    /// stays outstanding (karyos#1389).
+    PurgeReconcile,
+}
+
+impl UnrecoveredCause {
+    /// The cause's word in a report: `settle`, `offload reconcile` or
+    /// `purge reconcile`.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Settle => "settle",
+            Self::OffloadReconcile => "offload reconcile",
+            Self::PurgeReconcile => "purge reconcile",
+        }
+    }
 }
 
 /// The records of one trace recording that only their own uncertainty put
@@ -2101,6 +2187,23 @@ impl ArchiveHandle {
             .unwrap_or_default()
     }
 
+    /// The recordings this start could not bring to their settled state,
+    /// in order of recording, then of cause (karyos#1384, karyos#1389):
+    /// a recording a crash left open whose store does not recover, an
+    /// offloaded one whose offload reconcile failed, one whose outstanding
+    /// purge intent could not be reconciled because its store does not
+    /// open. The start went on past each, and every start tries each
+    /// again: a repair of its cause takes effect at the next start, not in
+    /// this run. Empty when there is none.
+    #[must_use]
+    pub fn recordings_unrecovered_at_start(&self) -> Vec<Unrecovered> {
+        self.counts
+            .unrecovered_at_start
+            .lock()
+            .map(|unrecovered| unrecovered.clone())
+            .unwrap_or_default()
+    }
+
     /// Recording events dropped because their queue was full.
     #[must_use]
     pub fn dropped_events(&self) -> u64 {
@@ -2594,12 +2697,30 @@ fn run<D>(
     // scanned (ADR-0104, decision 4): its local copy stops counting, its
     // files are released and removed, and its start raised, so its segment
     // is never taken for a local one, nor purged.
+    // A recording whose reconcile fails is skipped and reported, and
+    // tried again at the next start; until one reconciles it, the paths
+    // that would act on its files refuse it (karyos#1389).
+    let mut unrecovered: Vec<Unrecovered> = Vec::new();
+    let mut offload_pending = std::collections::BTreeMap::new();
     if let Some(integrity) = integrity.as_mut()
         && integrity.journal.tiered()
-        && let Err(error) = reconcile_offloads(&disk, &dir, integrity, &catalog)
     {
-        let _ = ready.send(Err(error));
-        return;
+        match reconcile_offloads(&disk, &dir, integrity, &catalog) {
+            Ok(pending) => {
+                for one in pending {
+                    let _ = offload_pending.insert(one.recording, (one.lowest, one.start));
+                    unrecovered.push(Unrecovered {
+                        recording: one.recording,
+                        cause: UnrecoveredCause::OffloadReconcile,
+                        error: one.error,
+                    });
+                }
+            }
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        }
     }
     // The configured retention policy is chained in the integrity journal
     // when its terms changed (SPEC.md 8.4; karyos#1123), but only after
@@ -2667,10 +2788,21 @@ fn run<D>(
         Ok(())
     });
     drop(records);
-    if let Err(error) = settled {
-        let _ = ready.send(Err(error));
-        return;
-    }
+    let settlement = match settled {
+        Ok(settlement) => settlement,
+        Err(error) => {
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    // A recording whose store does not recover stays open, with no stop,
+    // and the next start tries it again (karyos#1384).
+    unrecovered.extend(
+        settlement
+            .unrecovered
+            .into_iter()
+            .map(Unrecovered::unsettled),
+    );
     if let Ok(mut reports) = outbox.counts.shortened_reports.lock() {
         reports.extend(found.iter().copied());
     }
@@ -2716,11 +2848,16 @@ fn run<D>(
         replication_out: Vec::with_capacity(REPLICATION_QUEUE),
         calibrations: None,
         trace_declared: None,
+        offload_pending,
         trace_past: Arc::clone(&outbox.counts.trace_past),
     };
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
-    state.reconcile_purges();
+    unrecovered.extend(state.reconcile_purges());
+    unrecovered.sort_by_key(|one| (one.recording, one.cause));
+    if let Ok(mut reported) = outbox.counts.unrecovered_at_start.lock() {
+        *reported = unrecovered;
+    }
     // Every recording's seals against its stop and the files the
     // directory lists, after the settle and the purges, which both change
     // them: reported, and never a condition of the start (karyos#1376).
@@ -2855,6 +2992,15 @@ struct State<D: Disk> {
     calibrations: Option<Box<dyn crate::integrity::time_producer::CalibrationSource>>,
     /// The trace recording declared and not yet started (ADR-0117).
     trace_declared: Option<TraceRecording>,
+    /// The offloaded recordings whose offload reconcile failed at this
+    /// start, each with the lowest and the highest position its offload
+    /// records cover (karyos#1389). Filled at start only, so a repair made
+    /// while the agent runs changes nothing until the next start, whose
+    /// reconcile is the one that empties it: until then a purge of one is
+    /// refused `offloaded`, and its replays, replications and
+    /// verifications fail, since its floor may not show its offload yet
+    /// and its files below the floor may still be there.
+    offload_pending: std::collections::BTreeMap<u64, (u64, u64)>,
     /// Where a trace recording's records past the declared granularity
     /// are published (karyos#1377).
     trace_past: Arc<TracePastState>,
@@ -3941,6 +4087,9 @@ where
         let Some(recording) = self.catalog.get(id) else {
             return Ok(None);
         };
+        if self.offload_pending.contains_key(&id) {
+            return Err(AgentError::Segment(SegmentError::Failed));
+        }
         Ok(Some(SegmentStore::open_verified(
             crate::disk::ReadOnly(self.disk.clone()),
             &self.dir,
@@ -5197,6 +5346,13 @@ where
     ) -> Result<Prepared, AgentError> {
         let id = prepare.recording_id;
         let recording = self.catalog.get(id).ok_or(AgentError::Unknown { id })?;
+        // Its segment files below a raised floor may still be there, which
+        // a replay would serve (karyos#1389).
+        if self.offload_pending.contains_key(&id) {
+            return Err(AgentError::Replay(ReplayError::Segment(
+                SegmentError::Failed,
+            )));
+        }
         let described = described(recording, &self.active);
         let from = prepare.position;
         let to = if prepare.length == u64::MAX {
@@ -5469,20 +5625,35 @@ fn sealed_missing_at_start<D: Disk>(
     Ok(sealed_missing(&records, &held))
 }
 
+/// An offloaded recording [`reconcile_offloads`] could not reconcile, with
+/// the lowest and the highest position its offload records cover.
+struct OffloadPending {
+    recording: u64,
+    lowest: u64,
+    start: u64,
+    error: String,
+}
+
 /// Finishes, at start, every offload of a tiered Archive a crash cut
 /// short (ADR-0104, decision 4): each offloaded recording's data files
 /// below its offloaded end are released from immutability first, then,
 /// with a copy catalog, its store is recovered and
 /// [`crate::integrity::tiering::Tiering::reconcile`] uncounts the local
 /// copy, raises the start and removes the files; without one, only the
-/// start is raised.
+/// start is raised. A recording whose release, recovery or reconcile
+/// fails is skipped and returned, and the others go on (karyos#1389).
+///
+/// # Errors
+///
+/// The integrity journal's read error and the directory's listing error,
+/// which are no one recording's.
 fn reconcile_offloads<D: Disk + Clone>(
     disk: &D,
     dir: &Path,
     integrity: &mut Integrity<D>,
     catalog: &Catalog<D>,
-) -> Result<(), AgentError> {
-    use crate::integrity::tiering::{Releasing, Tiering, offloaded, reconcile_floors};
+) -> Result<Vec<OffloadPending>, AgentError> {
+    use crate::integrity::tiering::{Releasing, Tiering, offloaded, reconcile_floor};
     let tiering_error = |error: crate::integrity::tiering::TieringError| {
         AgentError::Io(std::io::Error::other(error.to_string()))
     };
@@ -5492,6 +5663,7 @@ fn reconcile_offloads<D: Disk + Clone>(
     #[cfg(not(target_os = "linux"))]
     let mut backend = crate::integrity::copies::NoImmutability;
     let names = disk.clone().list(dir)?;
+    let mut pending = Vec::new();
     for (id, offloads) in offloaded(&records) {
         let Some(recording) = catalog.get(id) else {
             continue;
@@ -5501,43 +5673,179 @@ fn reconcile_offloads<D: Disk + Clone>(
             .map(|offload| offload.end)
             .max()
             .unwrap_or(0);
+        let lowest = offloads
+            .iter()
+            .map(|offload| offload.start)
+            .min()
+            .unwrap_or(recording.start);
         let floor_base = recording.geometry.base_of(end);
         let prefix = format!("{id:016x}-");
-        for name in &names {
-            let below = name
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(".seg"))
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-                .is_some_and(|base| base < floor_base);
-            if below {
-                crate::integrity::copies::ImmutabilityBackend::release(
-                    &mut backend,
-                    &dir.join(name),
-                )?;
+        let below: Vec<PathBuf> = names
+            .iter()
+            .filter(|name| {
+                name.strip_prefix(&prefix)
+                    .and_then(|rest| rest.strip_suffix(".seg"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .is_some_and(|base| base < floor_base)
+            })
+            .map(|name| dir.join(name))
+            .collect();
+        // The files below the floor that have the immutable attribute: a
+        // reconcile that fails puts it back on them (karyos#1389 review).
+        // Where a file's attribute cannot be read, nothing is released and
+        // the recording is not reconciled: a release would clear an
+        // attribute the put-back does not know of.
+        let held = match immutable_files(&below) {
+            Ok(held) => held,
+            Err((path, error)) => {
+                pending.push(OffloadPending {
+                    recording: id,
+                    lowest,
+                    start: end,
+                    error: format!(
+                        "the immutable attribute of {} could not be read, so nothing was released: {error}",
+                        path.display()
+                    ),
+                });
+                continue;
             }
-        }
-        if let Some((copies, local)) = integrity.copies.as_mut() {
-            let mut store =
-                SegmentStore::recover(disk.clone(), dir, id, recording.geometry, recording.policy)?
-                    .store;
-            // The destination plays no part after the offload record.
-            Tiering {
-                local: *local,
-                remote: *local,
+        };
+        let reconcile = || -> Result<(), AgentError> {
+            for path in &below {
+                crate::integrity::copies::ImmutabilityBackend::release(&mut backend, path)?;
             }
-            .reconcile(
-                copies,
-                &mut integrity.journal,
-                &mut store,
-                &mut Releasing(&mut backend),
-            )
-            .map_err(tiering_error)?;
+            if let Some((copies, local)) = integrity.copies.as_mut() {
+                let mut store = SegmentStore::recover(
+                    disk.clone(),
+                    dir,
+                    id,
+                    recording.geometry,
+                    recording.policy,
+                )?
+                .store;
+                // The destination plays no part after the offload record.
+                Tiering {
+                    local: *local,
+                    remote: *local,
+                }
+                .reconcile(
+                    copies,
+                    &mut integrity.journal,
+                    &mut store,
+                    &mut Releasing(&mut backend),
+                )
+                .map_err(tiering_error)?;
+            } else {
+                let _ = reconcile_floor(&mut disk.clone(), dir, id, offloads)?;
+            }
+            Ok(())
+        };
+        if let Err(error) = reconcile() {
+            let not_back = put_back(&held, set_immutable);
+            pending.push(OffloadPending {
+                recording: id,
+                lowest,
+                start: end,
+                error: with_not_put_back(error.to_string(), &not_back),
+            });
         }
     }
-    if integrity.copies.is_none() {
-        let _ = reconcile_floors(&mut disk.clone(), dir, &records)?;
+    Ok(pending)
+}
+
+/// Those of `paths` that have the immutable attribute (Linux).
+#[cfg(target_os = "linux")]
+fn immutable_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    held_of(paths, |path| {
+        karyos_sys::fs::is_immutable(path).map_err(|error| {
+            let kind = match &error {
+                karyos_sys::SysError::Os { errno, .. } => {
+                    std::io::Error::from_raw_os_error(*errno).kind()
+                }
+                _ => std::io::ErrorKind::Other,
+            };
+            std::io::Error::new(kind, error)
+        })
+    })
+}
+
+/// No immutable attribute off Linux.
+#[cfg(not(target_os = "linux"))]
+fn immutable_files(_paths: &[PathBuf]) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    Ok(Vec::new())
+}
+
+/// Those of `paths` that `read` says have the immutable attribute
+/// (`Some(true)`). A file no longer there has none; any other error is
+/// returned with its file, since its attribute is then unknown. Only
+/// Linux reads the attribute; the tests hold it on every platform.
+#[cfg(any(target_os = "linux", test))]
+fn held_of(
+    paths: &[PathBuf],
+    mut read: impl FnMut(&Path) -> std::io::Result<Option<bool>>,
+) -> Result<Vec<PathBuf>, (PathBuf, String)> {
+    let mut held = Vec::new();
+    for path in paths {
+        match read(path) {
+            Ok(Some(true)) => held.push(path.clone()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err((path.clone(), error.to_string())),
+        }
     }
+    Ok(held)
+}
+
+/// Sets `path`'s immutable attribute: `Ok` only when it is set now.
+#[cfg(target_os = "linux")]
+fn set_immutable(path: &Path) -> std::io::Result<()> {
+    match karyos_sys::fs::set_immutable(path, true).map_err(std::io::Error::other)? {
+        karyos_sys::fs::Immutability::Applied => Ok(()),
+        other => Err(std::io::Error::other(format!("{other:?}"))),
+    }
+}
+
+/// No immutable attribute off Linux: nothing to set.
+#[cfg(not(target_os = "linux"))]
+fn set_immutable(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Puts the immutable attribute back, with `set`, on each of `held` that
+/// is still there: the files a reconcile that failed released
+/// (karyos#1389 review). It only sets, and only on files that had the
+/// attribute before the release, so it never takes it from a file nor
+/// gives it to one that did not have it. Returns each file it could not
+/// put it back on, with the error: a file that cannot be looked up,
+/// other than one no longer there, is one.
+fn put_back(
+    held: &[PathBuf],
+    mut set: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Vec<(PathBuf, String)> {
+    held.iter()
+        .filter_map(|path| match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some((path.clone(), error.to_string())),
+            Ok(_) => set(path)
+                .err()
+                .map(|error| (path.clone(), error.to_string())),
+        })
+        .collect()
+}
+
+/// A failed reconcile's `error`, naming each file whose immutable
+/// attribute could not be put back: it stays without it until a start
+/// reconciles the recording.
+fn with_not_put_back(mut error: String, not_back: &[(PathBuf, String)]) -> String {
+    use std::fmt::Write as _;
+    for (path, why) in not_back {
+        let _ = write!(
+            error,
+            "; the immutable attribute of {} could not be put back: {why}",
+            path.display()
+        );
+    }
+    error
 }
 
 impl<D: Disk> Integrity<D> {
