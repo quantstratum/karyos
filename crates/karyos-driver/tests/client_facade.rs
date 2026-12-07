@@ -1778,7 +1778,8 @@ fn a_release_whose_removal_cannot_be_sent_is_counted() {
 /// Task 2 (A7d-3): a network subscription reports each image it attaches
 /// and retires, in order, with its attach id: a publication that goes and
 /// one that comes back are two images. Polling without draining keeps
-/// the latest `3 * max_images` changes and counts the ones dropped.
+/// the latest `6 * max_images` changes, the queue's `3 * max_images` and
+/// as many waiting behind it, and counts the ones dropped (karyos#1419).
 ///
 /// It waits for the changes it asserts, not for the image count
 /// (karyos#1414): the count is what a poll reads now, and a retirement's
@@ -1844,21 +1845,41 @@ fn a_network_subscription_reports_its_image_changes() {
                 changes.len() >= 3
             });
         } else {
-            // A fourth change: one more than the queue holds.
-            drop(two);
-            until(&mut [&mut subscriber, &mut second], || {
-                take(&mut reading, &mut changes);
-                reading.image_count() == 0
-            });
-            // The image left the count as its retirement was adopted; the
-            // retirement's change is held until the image's clean end is
-            // positioned, so a count of 0 does not say that it is queued.
-            // Queued, it is the fourth of three and the first attach is
-            // dropped and counted: that is what to wait for.
+            // Four more changes, seven in all: one more than the queue
+            // and what waits behind it keep together, six here.
+            let mut publication = two;
+            for _ in 0..2 {
+                drop(publication);
+                until(&mut [&mut subscriber, &mut second], || {
+                    take(&mut reading, &mut changes);
+                    reading.image_count() == 0
+                });
+                publication = second
+                    .add_exclusive_publication(&uri, StreamId::new(11))
+                    .unwrap();
+                until(&mut [&mut subscriber, &mut second], || {
+                    take(&mut reading, &mut changes);
+                    reading.image_count() == 1
+                });
+            }
+            // Each change was adopted as the count moved, and with none
+            // taken the seventh found the queue and what waits both full:
+            // the first attach is dropped and counted, whatever waited for
+            // a clean end's position meanwhile. That is what to wait for.
             until(&mut [&mut subscriber, &mut second], || {
                 take(&mut reading, &mut changes);
                 reading.image_changes_lost() == 1
             });
+            // The six kept, taken one at a time: a retirement that still
+            // waits for its position holds back the changes after it, so
+            // the loop waits for all six.
+            until(&mut [&mut subscriber, &mut second], || {
+                while let Some(change) = reading.next_image_change() {
+                    changes.push(change);
+                }
+                changes.len() >= 6
+            });
+            drop(publication);
         }
         if drain {
             let seen: Vec<_> = changes.iter().map(|change| change.available).collect();
@@ -1867,13 +1888,16 @@ fn a_network_subscription_reports_its_image_changes() {
             assert_ne!(changes[1].image_id, changes[2].image_id, "a new image");
             assert_eq!(reading.image_changes_lost(), 0);
         } else {
-            // Room for three: the first attach was dropped, counted.
-            // Taken one at a time.
-            while let Some(change) = reading.next_image_change() {
-                changes.push(change);
-            }
+            // Room for six: the first attach was dropped, counted; the
+            // rest came in order, each retirement after its own attach.
             let seen: Vec<_> = changes.iter().map(|change| change.available).collect();
-            assert_eq!(seen, [false, true, false]);
+            assert_eq!(seen, [false, true, false, true, false, true]);
+            assert_eq!(changes[1].image_id, changes[2].image_id);
+            assert_eq!(changes[3].image_id, changes[4].image_id);
+            assert_ne!(changes[0].image_id, changes[1].image_id, "a new image");
+            assert_ne!(changes[2].image_id, changes[3].image_id, "a new image");
+            assert_ne!(changes[4].image_id, changes[5].image_id, "a new image");
+            assert!(reading.next_image_change().is_none());
             assert_eq!(reading.image_changes_lost(), 1);
         }
     }
