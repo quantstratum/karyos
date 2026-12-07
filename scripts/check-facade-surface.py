@@ -8,11 +8,16 @@ export, even when a facade signature hands it one: karyos#1305, #1349 and
 #1350 were each one such type. This check reads the sources, not the
 compiled crate:
 
-1. The facade's top-level exports (`crates/karyos/src/lib.rs`) and its own
-   top-level items are the checked set, and the nameable set.
-2. Each checked export is followed through `karyos-client`'s root to the
-   module that defines it, in `karyos-client`, `karyos-sys` or
-   `karyos-protocol`.
+1. The facade's top-level exports (`crates/karyos/src/lib.rs`), its own
+   top-level items and the exports of its two supported modules,
+   `karyos::archive` and `karyos::cluster` (behind features; karyos#1427),
+   are the checked set, and the nameable set.
+2. Each checked top-level export is followed through `karyos-client`'s
+   root to the module that defines it, in `karyos-client`, `karyos-sys` or
+   `karyos-protocol`. Each export of `karyos::archive` is followed from
+   the module of `karyos-archive` it names, and each of `karyos::cluster`
+   from that of `karyos-cluster`; an export of either from another crate
+   is refused. A constant there is read for its type.
 3. Its public API is read there: the `pub` fields of a struct, the variants of
    an enum, the methods, associated types and associated constants of a
    trait, the target of a type alias, the `pub fn` signatures and the `pub
@@ -72,14 +77,19 @@ re-export inside a module of `karyos-client`, `karyos-sys` or
 `karyos-protocol`. The sources are expected in rustfmt's layout; a type it
 breaks over several lines (a field, an element of a variant, an associated
 type) is read to its last line, and an item after a block comment that
-leads its line is read as if the comment were not there. The items
-of the facade's modules are not checked: `karyos::embedded` because it is
-not part of the supported surface, and `karyos::alloc_count` because it is
-a test aid behind a feature.
+leads its line is read as if the comment were not there. The name of an
+associated type bound in a generic argument (`Connection<Terms = T>`) is
+not a type a caller writes: it is skipped, and the type bound to it is
+read. The items of two of the facade's modules are not checked:
+`karyos::embedded` because it is not part of the supported surface, and
+`karyos::alloc_count` because it is a test aid behind a feature. The
+features of the facade are not read: `karyos::archive` and
+`karyos::cluster` are checked whether they are on or not.
 
 Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
 [--listed NAME] [--name-only NAME] [--read NAME] (for the selftest:
-`--without NAME` drops NAME from what the facade exports, `--facade FILE`
+`--without NAME` drops NAME from what the facade exports, at its top
+level or in a supported module, `--facade FILE`
 reads FILE as the facade's `lib.rs`, `--listed NAME` adds NAME to the types
 listed as nameable only through `karyos::embedded`, `--name-only NAME` adds
 NAME to the types exported by their name only, and `--read NAME` takes NAME
@@ -121,8 +131,10 @@ EXCEPTIONS = {
 THROUGH_EMBEDDED = {
     "ClientConductor": "the connection of an in-process `Client`",
     "ClientPublication": "the per-lane handles `Publication::from_handles` takes",
-    "ClientSubscription": "what `Subscription::from` and `Replay::new` take and `ReplayTargetSubscriber::subscribe` returns",
-    "ClientConcurrentPublication": "what `Client::add_concurrent_publication` returns",
+    "ClientSubscription": "what `Subscription::from` and `Replay::new` take and "
+    "`ReplayTargetSubscriber::subscribe` and `archive::ReplayTargets::subscribe` return",
+    "ClientConcurrentPublication": "what `Client::add_concurrent_publication` returns, "
+    "which `archive::Requests` wraps",
 }
 
 # Types the facade exports at its top level by their name only, each with
@@ -141,10 +153,20 @@ CRATES = {
     "karyos_client": "karyos-client",
     "karyos_sys": "karyos-sys",
     "karyos_protocol": "karyos-protocol",
+    "karyos_archive": "karyos-archive",
+    "karyos_cluster": "karyos-cluster",
 }
 
-# The facade's modules: whether their exports are nameable. None is checked.
-MODULES = {"embedded": True, "alloc_count": False}
+# The facade's modules. `embedded`: its exports are nameable, and not
+# checked. `alloc_count`: neither. The others are supported modules behind
+# features (karyos#1427): each re-exports from the crate named here, and
+# its exports are checked and nameable as the top level's are.
+MODULES = {
+    "embedded": True,
+    "alloc_count": False,
+    "archive": "karyos_archive",
+    "cluster": "karyos_cluster",
+}
 
 IDENT = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
 USE = re.compile(r"pub use ([\w:]+?)(?:::\{([^{}]*)\}|::(\w+)(?: as (\w+))?);")
@@ -277,18 +299,29 @@ def use_items(text, strict=None):
 
 def facade_names(text):
     """The facade's top-level exports, the exports of its modules whose
-    names are nameable, and its text without modules and exports."""
+    names are nameable and are not checked, the exports of its supported
+    modules as (module, path, original, exported name), and its text
+    without modules and exports."""
     nameable = set()
+    supported = []
     for match in re.finditer(r"^pub mod (\w+) \{(.*?)\n\}", text, flags=re.S | re.M):
         name = match.group(1)
         if name not in MODULES:
             fail(f"the facade has a module `{name}` this check does not know: list it in MODULES")
-        if MODULES[name]:
+        if MODULES[name] is True:
             nameable |= {exported for _, _, exported in use_items(match.group(2), "the facade")}
+        elif MODULES[name]:
+            for path, original, exported in use_items(match.group(2), "the facade"):
+                if path.split("::")[0] != MODULES[name]:
+                    fail(
+                        f"`karyos::{name}::{exported}` comes from `{path}`: this module"
+                        f" re-exports `{MODULES[name]}` only"
+                    )
+                supported.append((name, path, original, exported))
         text = text.replace(match.group(0), "\n" * match.group(0).count("\n"))
     top = set(use_items(text, "the facade"))
     rest = re.sub(r"\bpub use\b[^;]*;", lambda m: "\n" * m.group(0).count("\n"), text)
-    return top, nameable, rest
+    return top, nameable, supported, rest
 
 
 def own_items(facade, rest):
@@ -624,6 +657,10 @@ def names_in(text, declared):
     # parameter itself stays, to be found declared.
     text = re.sub(r"\b(?:Self|sealed)::[A-Z]\w*", "", text)
     text = re.sub(r"\b([A-Z])::[A-Z]\w*", r"\1", text)
+    # The name of an associated type bound in a generic argument, the
+    # `Terms` of `Connection<Terms = T>`: the bound type stays. A default
+    # of a type parameter follows a name and its bounds, not `<` or `,`.
+    text = re.sub(r"([<,]\s*)[A-Z]\w*\s*=(?![=>])", r"\1", text)
     return {
         name
         for name in IDENT.findall(text)
@@ -786,6 +823,18 @@ def resolve(crates, crate_name, module, original, depth=0, name_only=False):
     return None
 
 
+def constant(crate, module, original):
+    """(where, names) of the type of the public constant or static
+    `original` of `module`, or None."""
+    for relative in crate.module_files(module):
+        lines = crate.files[relative]
+        for index, line in enumerate(lines):
+            if re.match(rf"\s*pub (?:const|static) {original}\s*:", line):
+                where = f"{crate.name}/src/{relative}:{index + 1}"
+                return [(where, names_in(typed(signature(lines, index), where), set()))]
+    return None
+
+
 def main():
     args = sys.argv[1:]
     root = pathlib.Path(args[args.index("--root") + 1]) if "--root" in args else pathlib.Path(".")
@@ -797,10 +846,11 @@ def main():
     facade_text = strip_comments(
         (facade_file or root / "crates/karyos/src/lib.rs").read_text(encoding="utf-8"), "karyos/src/lib.rs"
     )
-    top, embedded, rest = facade_names(facade_text)
+    top, embedded, supported, rest = facade_names(facade_text)
     facade = Crate(root, "karyos", lib=facade_text)
     own = own_items(facade, rest)
-    checked = {name for _, _, name in top} | {name for name, _, _ in own}
+    in_modules = {name for _, _, _, name in supported}
+    checked = {name for _, _, name in top} | {name for name, _, _ in own} | in_modules
     if without is not None and without not in checked | embedded:
         fail(f"--without {without}: the facade does not export it")
     nameable = checked - {without}
@@ -848,6 +898,17 @@ def main():
             fail(f"cannot find the definition of `{name}` ({source}::{defined_as})")
         for where, names in found:
             used_by += [(name, used, where) for used in names]
+    # The supported modules, each from the module of its crate it names.
+    for module, path, original, name in sorted(supported):
+        segments = path.split("::")
+        crate_name, within = CRATES[segments[0]], segments[1:]
+        found = resolve(crates, crate_name, within, original)
+        if found is None:
+            found = constant(crates[crate_name], within, original)
+        if found is None:
+            fail(f"cannot find the definition of `karyos::{module}::{name}` ({path}::{original})")
+        for where, names in found:
+            used_by += [(f"{module}::{name}", used, where) for used in names]
     exported = {name for _, _, name in top}
     for name in sorted(name_only - exported):
         fail(
@@ -884,7 +945,8 @@ def main():
                 " signature names it there any more: remove it from THROUGH_EMBEDDED"
             )
     print(
-        f"check-facade-surface: {len(checked)} top-level names checked, all they name is nameable"
+        f"check-facade-surface: {len(checked)} names checked ({len(in_modules)} in karyos::archive"
+        " and karyos::cluster), all they name is nameable"
         f" ({len(listed)} only through karyos::embedded, each listed; {len(name_only)} exported"
         " by its name only, its API not read)"
     )

@@ -9,6 +9,14 @@
 # another name, a name only `karyos::embedded` exports and a payload of the
 # facade's own error. A name the facade does not export is refused.
 #
+# The supported modules `karyos::archive` and `karyos::cluster`
+# (karyos#1427) are checked as the top level is: with one of their exports
+# withdrawn the check fails on the signature that names it; an export from
+# another crate than the module's, and one with no definition, are
+# refused; and the Cluster's node, exported there, fails on what its API
+# names. The name of an associated type bound in a generic argument is
+# skipped and the type bound to it is read.
+#
 # `karyos::embedded` is not part of the supported surface: the check fails
 # on a signature that names a type only that module exports, unless the
 # script lists the type with its reason, and on a listed type that no
@@ -123,6 +131,10 @@ withdrawn HeapTerms HeapTerms
 withdrawn OutcomeKind Kind
 withdrawn ClientConductor ClientConductor
 withdrawn OfferError OfferError
+withdrawn ControlStreams ControlStreams
+withdrawn FailKind FailKind
+withdrawn ClusterId ClusterId
+withdrawn Request Request
 
 if check --without NotAFacadeName; then
     echo "check-facade-surface-selftest: accepted a name the facade does not export" >&2
@@ -147,6 +159,15 @@ refused 'pub const LEAK: Option<karyos_client::CycleError> = None;' "$leak"
 refused 'pub static LEAK: Option<Box<dyn Iterator<Item = karyos_client::CycleError>>> = None;' "$leak"
 refused 'pub type Leak = Option<karyos_client::CycleError>;' "$leak"
 refused 'pub use karyos_sys::frame::Flags;' "comes from \`karyos_sys::frame\`"
+refused "$(printf '%s\n' 'pub mod archive {' '    pub use karyos_client::Client;' '}')" \
+    "\`karyos::archive::Client\` comes from \`karyos_client\`: this module re-exports \`karyos_archive\` only"
+refused "$(printf '%s\n' 'pub mod cluster {' '    pub use karyos_cluster::client::NoSuchClient;' '}')" \
+    "cannot find the definition of \`karyos::cluster::NoSuchClient\`"
+refused "$(printf '%s\n' 'pub mod cluster {' '    pub use karyos_cluster::node::ClusterNode;' '}')" \
+    "is not nameable through karyos: \`cluster::ClusterNode\` names it"
+refused 'pub fn leak<C: Connection<Terms = karyos_client::CycleError>>() {}' "$leak"
+accepted "skip the name of an associated type bound in a generic argument" \
+    'pub fn bound<C: Connection<Terms = HeapTerms>>() {}'
 refused "$(printf '%s\n' \
     'pub trait Leak {' \
     '    fn leak(&self) -> karyos_client::CycleError;' \
@@ -505,7 +526,7 @@ refused 'pub use karyos_client::ClientConductor;' "is not nameable through karyo
 # it, passes, in a copy of the sources; read, it is refused; and the same
 # row in an impl of another export is refused.
 tree="$work/tree"
-for crate in karyos karyos-client karyos-sys karyos-protocol; do
+for crate in karyos karyos-client karyos-sys karyos-protocol karyos-archive karyos-cluster; do
     mkdir -p "$tree/crates/$crate"
     cp -R "$root/crates/$crate/src" "$tree/crates/$crate/src"
 done
