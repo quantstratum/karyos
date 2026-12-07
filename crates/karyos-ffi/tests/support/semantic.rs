@@ -140,6 +140,17 @@ pub struct Adapter {
     replays: Vec<(usize, u64)>,
 }
 
+/// A scenario that fails, a negative control's on purpose, panics before
+/// `close_all`: its objects are closed here, or each such scenario would
+/// keep its drivers open for the rest of the process and fill the driver
+/// table, `KARYOS_MAX_DRIVERS` (karyos#1429). `close_all` closes each
+/// object once, so after it this closes nothing.
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
 impl Adapter {
     /// An adapter whose status names come from the header's `statuses`.
     pub fn new(statuses: &BTreeMap<String, i32>) -> Self {

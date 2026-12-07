@@ -2442,11 +2442,12 @@ fn run(
         );
         return Outcome::Unsupported(missing.clone());
     }
-    // One scenario at a time in this process: the driver table holds eight
-    // drivers (karyos#993), a scenario opens up to four, and the tests
-    // that run scenarios run in parallel (karyos#1429). The guard is
-    // dropped after the adapter, which closes what the scenario opened,
-    // and a scenario that panics (a negative control) leaves it usable.
+    // One scenario at a time in this process (FORMAT.md, The provided
+    // driver): the driver table holds `KARYOS_MAX_DRIVERS`, eight, a
+    // scenario holds up to three at once, and the tests that run scenarios
+    // run in parallel (karyos#1429). The guard is dropped after the
+    // adapter, whose drop closes what the scenario opened, passed or
+    // panicked, and a panic (a negative control's) leaves it usable.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one_at_a_time = ONE_AT_A_TIME
         .lock()
