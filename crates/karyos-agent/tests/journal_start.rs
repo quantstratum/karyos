@@ -98,12 +98,9 @@ fn run(dir: &Path, name: &str) -> (String, String) {
     let log = dir.join(format!("{name}.log"));
     let mut agent = spawn_agent(dir, &log);
     let view = view(dir);
-    let sent = Command::new("kill")
-        .arg("-TERM")
-        .arg(agent.id().to_string())
-        .status()
-        .unwrap();
-    assert!(sent.success());
+    // Only while the agent is unreaped (karyos#1425).
+    let exited = karyos_sys::test_signal::signal(&mut agent, "TERM").unwrap();
+    assert_eq!(exited, None, "the agent exited before SIGTERM");
     let start = Instant::now();
     let status = loop {
         if let Some(status) = agent.try_wait().unwrap() {
