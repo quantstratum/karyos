@@ -438,18 +438,20 @@ impl Agent {
     /// local trace journals' clocks as the agent's trace window last saw
     /// them, with their domains, epochs and uncertainties, and the
     /// calibrations the agent can see. The agent reads no calibration
-    /// source until karyos#118 produces one, so every clock's calibration
-    /// is unavailable, `no_calibration`, and the list is empty with the
-    /// reason `no_producer`: a clocks view may legitimately show no
-    /// cross-host calibration until then. Read from the window the agent
-    /// holds, never from a mapping: O(journals), within `max_journals`.
+    /// source: `karyos-tools calibrate` produces calibrations (karyos#749),
+    /// and the agent reads none of them (`CALIBRATIONS` below is empty), so
+    /// every clock's calibration is unavailable, `no_calibration`, and the
+    /// list is empty with the reason `no_producer`: a clocks view
+    /// legitimately shows no cross-host calibration. Read from the window
+    /// the agent holds, never from a mapping: O(journals), within
+    /// `max_journals`.
     ///
     /// # Errors
     ///
     /// [`GuardAnswer::UnknownDriver`] for a directory not configured, and
     /// [`GuardAnswer::Unattached`] before the agent has attached to it.
     pub fn clocks(&self, dir: &Path) -> Result<crate::api::ClocksRead, GuardAnswer> {
-        /// The calibrations the agent can see: none until karyos#118.
+        /// The calibrations the agent can see: none, as it reads no source.
         const CALIBRATIONS: &[karyos_trace::Calibration] = &[];
         let driver = self
             .drivers

@@ -7,8 +7,10 @@ publish and subscribe to message streams through log buffers in shared
 memory, managed by a media driver that runs embedded in the application or
 as a separate process. Correctness under pauses, crashes and concurrent
 writers is designed first and checked with model checking, Miri and a
-deterministic simulator. `unsafe` code is confined to the two lowest
-crates, and the default build compiles no C.
+deterministic simulator. The libraries' `unsafe` code is confined to
+`karyos-sys`, `karyos-io` and the boundary module `abi` of `karyos-ffi`
+(the crate table below; `karyos-ffi`'s tests also call its C ABI through
+`unsafe`), and the default build compiles no C.
 
 ## Status: 0.1.0-alpha.6
 
@@ -52,7 +54,8 @@ What the alpha contains:
 - **Cluster.** The Cluster node (`karyos_cluster::node::ClusterNode`) on
   a custom Raft core, with its durable log, deduplication and snapshots,
   and `karyos-cluster-sim`, the deterministic simulation of that node
-  under faults.
+  under faults. No binary of the release hosts a node: `karyosd` runs
+  none, and a product embeds the node in its own process.
 - **Management.** The local management agent (`karyos-agent`), its
   Prometheus exporter and the operator tools.
 - **C ABI.** `libkaryos` at ABI 0.1.9 with a conformance suite. The
@@ -174,16 +177,27 @@ serves it from `do_work`; a client process attaches with
 
 | Crate | Purpose | Status in this alpha |
 | --- | --- | --- |
-| `karyos-sys` | Shared-memory mappings, atomic views, log buffers, rings, broadcast buffer, counters, conflation table, record journal; one of two crates allowed `unsafe` | Implemented |
-| `karyos-protocol` | Frame layouts, flyweights, CnC and admission messages | Implemented for IPC |
-| `karyos-client` | Publications, subscriptions, client conductor | Implemented for the embedded driver; remote attach for the control path |
-| `karyos-driver` | Driver conductor, embedded driver, admission server | Embedded driver and admission server |
-| `karyos-trace` | Trace records, sampling, clock calibration, histograms | Library only, not yet on the data path |
-| `karyos-sim` | Deterministic simulator | Implemented for phase 1 scenarios |
+| `karyos-sys` | Shared-memory mappings, atomic views, log buffers, rings, broadcast buffer, counters, conflation table, record journal, cross-process regions; one of three crates allowed `unsafe` | Implemented |
+| `karyos-protocol` | Frame layouts, flyweights, CnC, admission and network control messages, channel URIs | Implemented |
+| `karyos-client` | Publications, subscriptions, conflated views, client conductor | Implemented for the embedded driver and, on Linux, for a driver in another process |
+| `karyos-driver` | Driver conductor, embedded driver, admission server, network sender and receiver agents | Implemented; `karyosd` runs it as a process (Linux) |
+| `karyos-io` | Network I/O backends; allowed `unsafe` | The sockets backend on Linux and macOS; the `io_uring` and AF_XDP backends behind features, Linux only |
+| `karyos-trace` | Trace records, sampling, clock calibration, histograms, the trace report | On the data path through the driver's and the clients' trace hooks; its analysis surface is supported |
+| `karyos-codec`, `karyos-codec-derive` | The message codec runtime of ADR-0036 and its derive macro | Implemented; the Archive's and the Cluster's messages use it |
+| `karyos-archive` | Recording, catalog, replay, recording groups, integrity journals, retention, replication | Implemented; in a product's process or in `karyosd` |
+| `karyos-tiering` | The Archive's object storage client (S3 over TLS 1.3) and the `karyos-tiering` binary, offline tiering of an Archive directory | Implemented |
+| `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
+| `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
+| `karyos` | Public facade | Re-exports the client API only; no Archive or Cluster API |
+| `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.9: clients, publications, subscriptions, the Archive's client and the Cluster client |
+| `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
+| `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |
+| `karyos-otlp` | OTLP export of the agent's metrics | Implemented |
+| `karyos-control` | The agent's API v1 relayed over mutual TLS 1.3 | Implemented |
+| `karyos-feed` | A/B arbitration of external exchange feeds, pure and with no dependency | The arbiter; the feed adapters are `karyos-sbe`'s |
+| `karyos-sbe` | SBE 1.0 framing and feed adapters, through IronSBE | Implemented |
+| `karyos-sim` | Deterministic simulator | The data path scenarios and the Raft evaluation harness; no backend ring models |
 | `karyos-bench` | Benchmark harness | Implemented |
-| `karyos` | Public facade | Re-exports the client API only |
-| `karyos-feed` | A/B arbitration of external exchange feeds, pure and with no dependency | The arbiter; no feed adapter yet |
-| `karyos-io`, `karyos-codec`, `karyos-archive`, `karyos-cluster`, `karyos-tools` | Network I/O backends (the other crate allowed `unsafe`), codec, Archive, Cluster, `karyosd` and tools | Scaffolds for later phases |
 
 ## Documentation
 

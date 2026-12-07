@@ -345,7 +345,8 @@ pub enum GatewayError {
     /// Replay's manifest differs from the journal's and was not accepted.
     #[error("the manifest differs from the journal's")]
     Manifest,
-    /// An external value over `MAX_INLINE` under strict capture.
+    /// An external value strict capture cannot record: over `MAX_INLINE`,
+    /// or its event over the event budget.
     #[error("value too large: {0} bytes")]
     TooLarge(usize),
     /// A second source of the same stream, session and lane, or of a

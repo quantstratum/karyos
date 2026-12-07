@@ -468,7 +468,9 @@ fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
             assert_eq!(line.contains("untrusted_evidence"), !gone, "{name}: {line}");
         }
         // One file of a segment's two gone is another thing: the store
-        // cannot be opened, which is an error of the command, as before.
+        // cannot be opened, which is an error of the command, as before;
+        // the command names it and reports none of its ranges
+        // (karyos#1384).
         for extension in ["seg", "idx"] {
             let path = dir.join(format!("{:016x}-{:016x}.{extension}", 1, 0));
             if !path.exists() {
@@ -478,7 +480,7 @@ fn verify_reports_the_sealed_ranges_of_a_segment_that_is_gone() {
             std::fs::remove_file(&path).unwrap();
             let (status, out, err) = run(&[&dir], &[]);
             assert_eq!(status, EXIT_ERROR, "{name} {extension}: {out}{err}");
-            assert!(out.is_empty(), "{name} {extension}: {out}");
+            assert!(!out.contains("recording 1 ["), "{name} {extension}: {out}");
             assert!(err.contains("recording 1"), "{name} {extension}: {err}");
             std::fs::write(&path, kept).unwrap();
         }
@@ -728,8 +730,12 @@ fn verify_keeps_failing_below_a_floor_that_no_purge_intent_explains() {
 /// karyos#1376, the case its review left without a test: the segment at
 /// a recorded floor gone, on a stopped recording whose purge is recorded.
 /// The store does not open without the segment its floor names, so the
-/// command fails and reports no range, naming the floor, before and
-/// after each start. The start goes on, and lists the sealed range of
+/// command fails, naming the floor, and reports no range of the
+/// recording, before and after each start; since karyos#1384 it reports
+/// the rest of the directory (here, with no other recording, the
+/// journal's evidence, the copy catalog and the time evidence), where it
+/// reported nothing; `a_store_that_does_not_open_is_named_and_the_others_are_verified`
+/// holds the other recordings' ranges. The start goes on, and lists the sealed range of
 /// that segment as missing, with its first seal record, every time.
 #[test]
 fn verify_fails_when_the_segment_at_a_recorded_floor_is_gone() {
@@ -742,7 +748,18 @@ fn verify_fails_when_the_segment_at_a_recorded_floor_is_gone() {
     for pass in 0..2 {
         let (status, out, err) = run(&[&dir], &[]);
         assert_eq!(status, EXIT_ERROR, "{pass}: {out}{err}");
-        assert!(out.is_empty(), "{pass}: {out}");
+        assert_eq!(
+            out,
+            format!(
+                "evidence inconsistent reasons=untrusted_evidence\n\
+                 coverage: 11 records, signed through none (none), anchored through none\n\
+                 copy recording 1 [0, 24576) location {} verified enforcement none observed \
+                 not_checked\n\
+                 time evidence: not evaluated by the integrity verifier\n",
+                "06".repeat(32)
+            ),
+            "{pass}"
+        );
         assert!(
             err.contains("recording 1: the recording's floor 8192 is not held"),
             "{pass}: {err}"
@@ -1552,6 +1569,105 @@ fn a_store_that_cannot_be_opened_is_an_error_not_a_shortened_index() {
     assert_eq!(status, EXIT_ERROR, "{out}");
     assert!(err.contains("recording 3"), "{err}");
     assert!(!out.contains("shortened_index"), "{out}");
+}
+
+/// karyos#1384: a recording whose store does not open (the index of its
+/// segment gone) is named on standard error with its error, alone, and
+/// none of its ranges is reported, in text or JSON; every other recording
+/// is reported as it was. The status is 2: the command could not verify
+/// that recording.
+#[test]
+fn a_store_that_does_not_open_is_named_and_the_others_are_verified() {
+    let archive = archive("one-unopened");
+    let dir = archive.dir();
+    let other = RECORDING + 2;
+    let mut store = SegmentStore::create(
+        StdDisk,
+        &dir,
+        other,
+        Geometry::new(64, 128).unwrap(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    let mut journal = open_journal(&dir);
+    for index in 0..2 {
+        store.append(index * 8, &range(index)).unwrap();
+        journal
+            .seal_segment(other, index * 8, &range(index), false)
+            .unwrap();
+    }
+    store.sync().unwrap();
+    drop(store);
+    drop(journal);
+    let reported = |out: &str, recording: u64| -> Vec<String> {
+        out.lines()
+            .filter(|line| line.starts_with(&format!("recording {recording} [")))
+            .map(str::to_owned)
+            .collect()
+    };
+    let (status, whole, err) = full(&archive, false);
+    assert_eq!(err, "", "{status} {whole}");
+    let others = reported(&whole, other);
+    assert_eq!(others.len(), 2, "{whole}");
+    assert!(!reported(&whole, RECORDING).is_empty(), "{whole}");
+
+    std::fs::remove_file(dir.join(format!("{RECORDING:016x}-{:016x}.idx", 0))).unwrap();
+    let (status, out, err) = full(&archive, false);
+    assert_eq!(status, EXIT_ERROR, "{out}{err}");
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains(&format!("recording {RECORDING}: ")), "{err}");
+    assert!(reported(&out, RECORDING).is_empty(), "{out}");
+    assert_eq!(reported(&out, other), others, "{out}");
+    let (status, json, err) = full(&archive, true);
+    assert_eq!(status, EXIT_ERROR, "{json}{err}");
+    assert!(
+        !json.contains(&format!("{{\"recording\":{RECORDING},")),
+        "{json}"
+    );
+    assert!(
+        json.contains(&format!("{{\"recording\":{other},")),
+        "{json}"
+    );
+    // With the time report asked for, whose trace scan reads every sealed
+    // recording: the same, and the time report after it (review).
+    let mut argv: Vec<OsString> = vec![
+        dir.clone().into(),
+        "--trust".into(),
+        archive.trust().into(),
+        "--anchors".into(),
+        format!("{}={}", hex(&OPERATOR), archive.anchors().display()).into(),
+        "--time-anchors".into(),
+        format!("{}={}", hex(&OPERATOR), archive.anchors().display()).into(),
+        "--time-requirement".into(),
+        "1000:1".into(),
+    ];
+    for json in [false, true] {
+        if json {
+            argv.push("--json".into());
+        }
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = run_verify(argv.clone(), &mut out, &mut err);
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert_eq!(status, EXIT_ERROR, "{json} {out}{err}");
+        assert_eq!(err.lines().count(), 1, "{json} {err}");
+        assert!(err.contains(&format!("recording {RECORDING}: ")), "{err}");
+        if json {
+            assert!(
+                !out.contains(&format!("{{\"recording\":{RECORDING},")),
+                "{out}"
+            );
+            assert!(out.contains(&format!("{{\"recording\":{other},")), "{out}");
+            assert!(!out.contains("\"time\":\"not_evaluated\""), "{out}");
+        } else {
+            assert!(reported(&out, RECORDING).is_empty(), "{out}");
+            assert_eq!(reported(&out, other), others, "{out}");
+            assert!(out.contains("time verdict: "), "{out}");
+        }
+    }
 }
 
 #[test]

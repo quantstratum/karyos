@@ -82,6 +82,12 @@ impl FaultDisk {
         disk
     }
 
+    /// Crashes once `units` more are spent.
+    pub(crate) fn crash_after(&self, units: u64) {
+        let mut fs = self.0.borrow_mut();
+        fs.budget = Some(fs.used.saturating_add(units));
+    }
+
     /// Units spent so far.
     pub(crate) fn used(&self) -> u64 {
         self.0.borrow().used

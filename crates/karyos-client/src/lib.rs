@@ -3,11 +3,11 @@
 //! Publications, subscriptions, the client conductor, conflation and lanes.
 //!
 //! That is the planned scope from `quantstratum-docs: karyos/SPEC.md` §14. Implemented so far: the
-//! embedded-mode publication and subscription API over one lane's log buffer
-//! (copy delivery), a bounded client view over the keyed conflation table,
-//! and the client conductor that requests capabilities from the driver.
-//! The driver feeder and lanes beyond one do not yet exist. Linux IPC
-//! attachment is implemented.
+//! publication and subscription API over up to `Lane::COUNT` lanes of a
+//! stream (copy delivery), a bounded client view over the keyed
+//! conflation table, and the client conductor that requests capabilities
+//! from the driver, for the embedded driver and, on Linux, for a driver
+//! in another process (`ipc`, attachment over its admission socket).
 
 /// Counts this test binary's allocations, for the data calls that must not
 /// allocate (`karyos_sys::alloc_count`).

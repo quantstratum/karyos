@@ -623,6 +623,24 @@ pub enum Sent {
     WouldBlock,
 }
 
+/// Whether a [`send`] that did not send may succeed if tried again later
+/// on the same connection (karyos#1388): the socket's send buffer was full
+/// ([`Sent::WouldBlock`], also what an interrupted send past its timeout
+/// reports), or the kernel had no memory for the record (`ENOBUFS`,
+/// `ENOMEM`). A gone peer (`EPIPE`, `ECONNRESET`) and every other error
+/// never do.
+#[must_use]
+pub fn send_may_succeed_later(sent: &Result<Sent, SysError>) -> bool {
+    match sent {
+        Ok(Sent::WouldBlock) => true,
+        Err(SysError::Os { errno, .. }) => {
+            *errno == rustix::io::Errno::NOBUFS.raw_os_error()
+                || *errno == rustix::io::Errno::NOMEM.raw_os_error()
+        }
+        _ => false,
+    }
+}
+
 /// Sends one message with at most one descriptor.
 ///
 /// A send that a signal interrupts (`EINTR`, which a socket with

@@ -91,7 +91,9 @@ release
 # Signed and verified.
 expect ok "sign and verify" "" sign "$a" "$work/a.pub.asc"
 for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
-    head -1 "$work/rel/$file.asc" | grep -q -- '-----BEGIN PGP SIGNATURE-----' ||
+    # Captured, then tested: no pipe into `grep -q` (karyos#1408).
+    first="$(head -1 "$work/rel/$file.asc")" || first=
+    grep -q -- '-----BEGIN PGP SIGNATURE-----' <<<"$first" ||
         { echo "FAIL: $file.asc is not an armored detached signature" >&2; failures=$((failures + 1)); }
 done
 expect ok "verify alone" "" verify "$a" "$work/a.pub.asc"

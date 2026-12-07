@@ -8,9 +8,10 @@
 //! expected only in the boundary module `abi`, which turns each pointer and
 //! length into a checked safe value before the safe modules see it.
 //!
-//! Built so far: the ABI version, the status codes and their text, the
-//! bounded handle tables and the panic boundary (F1); clients (F2).
-//! Publications and subscriptions come with F3 and F4.
+//! Built: the ABI version, the status codes and their text, the bounded
+//! handle tables and the panic boundary (F1); clients (F2); publications
+//! and subscriptions (F3, F4); and the Archive's client with replay and
+//! the Cluster client, at ABI 0.1.9 (`include/karyos.h`).
 //!
 //! Its Rust items are internal to the Karyos workspace and unstable in
 //! alpha, with no compatibility promise; its C ABI is supported under its
