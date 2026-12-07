@@ -199,8 +199,9 @@ jobs:
 
   # The AF_XDP jobs of karyos#643 (af-xdp-backend.md section 10): the
   # backend's tests with the narrow privileges it needs (CAP_BPF,
-  # CAP_NET_ADMIN, CAP_NET_RAW, CAP_PERFMON, CAP_IPC_LOCK; Docker's default
-  # seccomp profile, which allows bpf with CAP_BPF; never --privileged),
+  # CAP_NET_ADMIN and CAP_PERFMON beside Docker's default set, which holds
+  # CAP_NET_RAW; Docker's default seccomp profile, which allows bpf with
+  # CAP_BPF; never --privileged),
   # failing instead of skipping, and Docker's default capabilities, under
   # which loading the program must be denied. Steps of scripts/linux-gate.sh,
   # as the io_uring jobs are.

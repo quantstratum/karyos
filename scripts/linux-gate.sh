@@ -16,7 +16,8 @@
 #   workspace     the whole workspace, in the default container
 #   uring-narrow  the io_uring tests under ci/seccomp/io-uring.json
 #   uring-denied  the default profile denies io_uring_setup with EPERM
-#   xdp-narrow    the AF_XDP tests with the five capabilities they need
+#   xdp-narrow    the AF_XDP tests with the capabilities they need beyond
+#                 Docker's default set
 #   xdp-denied    without them, loading the program is denied
 #   etf           the etf qdisc tests with CAP_NET_ADMIN (CAP_NET_RAW is in
 #                 Docker's default set); needs the host kernel's sch_etf
@@ -122,11 +123,17 @@ step_table() {
             step_needs="Docker's default seccomp profile, which denies io_uring_setup with EPERM"
             ;;
         xdp-narrow)
-            step_env=(KARYOS_XDP_REQUIRED=1 'KARYOS_LINUX_CAPS=BPF,NET_ADMIN,NET_RAW,PERFMON,IPC_LOCK')
+            # Least capability (karyos#1401). The hosted job of karyos#643
+            # also asked for NET_RAW and IPC_LOCK. NET_RAW, which an AF_XDP
+            # socket needs, is in Docker's default set; and the step passes
+            # without IPC_LOCK on swarmer03, flumix and xaskar (Linux 7.0,
+            # Docker 29.10.1), where a container's memlock limit is 8 MiB
+            # and the tests' UMEM is a few frames of 2048 bytes.
+            step_env=(KARYOS_XDP_REQUIRED=1 'KARYOS_LINUX_CAPS=BPF,NET_ADMIN,PERFMON')
             # As for io_uring: the denial is the next step's.
             step_args=(-p karyos-io --all-features --locked xdp -- --skip a_missing_privilege_is_reported_as_denied)
             step_floor=29
-            step_needs="a Docker that grants CAP_BPF, CAP_NET_ADMIN, CAP_NET_RAW, CAP_PERFMON and CAP_IPC_LOCK, and a kernel with AF_XDP and veth"
+            step_needs="a Docker that grants CAP_BPF, CAP_NET_ADMIN and CAP_PERFMON and whose default set holds CAP_NET_RAW, a memlock limit in the container that holds the tests' UMEM (CAP_IPC_LOCK is not asked for), and a kernel with AF_XDP and veth"
             ;;
         xdp-denied)
             step_env=(KARYOS_XDP_EXPECT_DENIED=1)

@@ -144,7 +144,7 @@ holds uring-narrow "KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-u
     "-p karyos-io --all-features --locked uring -- --skip a_denying_seccomp_profile_is_reported_as_denied" 59
 holds uring-denied "KARYOS_URING_EXPECT_DENIED=1" \
     "-p karyos-io --all-features --locked a_denying_seccomp_profile_is_reported_as_denied" 1
-holds xdp-narrow "KARYOS_XDP_REQUIRED=1 KARYOS_LINUX_CAPS=BPF,NET_ADMIN,NET_RAW,PERFMON,IPC_LOCK" \
+holds xdp-narrow "KARYOS_XDP_REQUIRED=1 KARYOS_LINUX_CAPS=BPF,NET_ADMIN,PERFMON" \
     "-p karyos-io --all-features --locked xdp -- --skip a_missing_privilege_is_reported_as_denied" 29
 holds xdp-denied "KARYOS_XDP_EXPECT_DENIED=1" \
     "-p karyos-io --all-features --locked a_missing_privilege_is_reported_as_denied" 1
