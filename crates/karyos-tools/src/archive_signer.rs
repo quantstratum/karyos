@@ -592,11 +592,22 @@ mod tests {
                 let Ok(pid) = std::fs::read_to_string(path) else {
                     continue;
                 };
-                let pid = pid.trim();
-                if !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()) && !ended(pid) {
-                    end(pid);
-                }
+                release(pid.trim(), probe_ended);
             }
+        }
+    }
+
+    /// Ends helper `pid`, a pid file's content, unless `probe` says it
+    /// ended. A probe that cannot tell, `None`, counts as still running:
+    /// the guard runs during a panic's unwind, where it must not panic
+    /// itself, so it never needs the probe to succeed (PR #1423 review).
+    /// Anything but a number is left alone.
+    fn release(pid: &str, probe: impl Fn(&str) -> Option<bool>) {
+        if !pid.is_empty()
+            && pid.bytes().all(|byte| byte.is_ascii_digit())
+            && probe(pid) != Some(true)
+        {
+            end(pid);
         }
     }
 
@@ -721,24 +732,61 @@ mod tests {
     }
 
     /// Whether process `pid` has ended: it is gone, or a zombie nobody has
-    /// reaped yet, which a host with no reaper for orphans keeps.
-    fn ended(pid: &str) -> bool {
+    /// reaped yet, which a host with no reaper for orphans keeps. `None`
+    /// when that cannot be read: `ps` could not be run (PR #1423 review).
+    fn probe_ended(pid: &str) -> Option<bool> {
         #[cfg(target_os = "linux")]
         {
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-                stat.rsplit_once(") ")
-                    .is_none_or(|(_, rest)| rest.starts_with('Z'))
-            })
+            Some(
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+                    stat.rsplit_once(") ")
+                        .is_none_or(|(_, rest)| rest.starts_with('Z'))
+                }),
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
             let output = Command::new("ps")
                 .args(["-o", "stat=", "-p", pid])
                 .output()
-                .unwrap();
+                .ok()?;
             let state = String::from_utf8_lossy(&output.stdout);
-            state.trim().is_empty() || state.trim().starts_with('Z')
+            Some(state.trim().is_empty() || state.trim().starts_with('Z'))
         }
+    }
+
+    /// [`probe_ended`] for a test's own checks, where a probe that cannot
+    /// run fails the test.
+    fn ended(pid: &str) -> bool {
+        probe_ended(pid).unwrap()
+    }
+
+    /// PR #1423 review: the guard ends a helper whose state its probe
+    /// cannot read, and leaves alone one the probe says ended and a pid
+    /// file that holds no number; it never panics on the way.
+    #[test]
+    fn a_helper_whose_state_cannot_be_read_is_ended() {
+        let mut helper = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = helper.id().to_string();
+        release(&pid, |_| Some(true));
+        release("not a pid", |_| None);
+        assert!(
+            helper.try_wait().unwrap().is_none(),
+            "a helper said ended was ended"
+        );
+        release(&pid, |_| None);
+        let start = Instant::now();
+        while helper.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            helper.try_wait().unwrap().is_some(),
+            "the helper still runs"
+        );
     }
 
     /// karyos#1355: `karyosd` exits at its startup deadline without waiting
