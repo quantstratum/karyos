@@ -15,8 +15,6 @@ categories = ["network-programming", "concurrency"]
 
 [dependencies]
 karyos-client.workspace = true
-karyos-archive.workspace = true
-karyos-cluster.workspace = true
 # Only for `alloc-count`: the counting allocator lives there.
 karyos-sys = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -27,6 +25,10 @@ thiserror.workspace = true
 alloc-count = ["dep:karyos-sys", "karyos-sys/alloc-count"]
 
 [dev-dependencies]
+# tests/conflated_surface.rs stands for a product on the facade and
+# karyos-archive. The facade itself depends on neither the Archive nor the
+# Cluster (karyos#1416; scripts/check-facade-graph.sh).
+karyos-archive.workspace = true
 # The versions test compares the facade's with the protocol's.
 karyos-protocol.workspace = true
 # The facade with `alloc-count`, for tests/alloc_count.rs.

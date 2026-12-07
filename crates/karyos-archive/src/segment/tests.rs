@@ -2376,15 +2376,162 @@ fn a_purge_outside_the_durable_range_is_refused() {
     assert_eq!(store.append(505, &[1]).unwrap(), 506);
 }
 
+/// karyos#1398: a purge to the written end on a segment boundary, where
+/// no segment holds it yet, creates that segment empty and durable, then
+/// moves the floor there and drops every segment below. The recording
+/// recovers empty at the floor and appends on from it. Refused at main:
+/// the floor's segment did not exist.
 #[test]
-fn a_purge_to_a_segment_not_created_yet_is_refused() {
+fn a_purge_to_the_written_end_on_a_boundary_creates_its_segment() {
+    let disk = FaultDisk::default();
     // Exactly two segments, synced: the third is not created yet.
-    let mut store = purgeable(FaultDisk::default(), 256);
-    assert_eq!(store.written(), 256);
+    let mut store = purgeable(disk.clone(), 256);
+    assert_eq!((store.written(), store.durable()), (256, 256));
+    assert!(store.can_purge_to(256));
+    // Past the written end, or on a later boundary: still refused.
+    assert!(!store.can_purge_to(257));
+    assert!(!store.can_purge_to(384));
+    assert_eq!(store.purge_before(256).unwrap(), 256);
+    assert_eq!(
+        (store.start(), store.written(), store.durable()),
+        (256, 256, 256)
+    );
+    let mut probe = disk.clone();
+    assert_eq!(
+        bases(RECORDING, &probe.list(Path::new(DIR)).unwrap()),
+        vec![256]
+    );
+    // Purged again to the same end: nothing changes.
+    assert_eq!(store.purge_before(256).unwrap(), 256);
+    drop(store);
+    for survives in [Survives::Everything, Survives::Synced] {
+        let recovered = recover_checked(
+            disk.after_crash(survives),
+            Path::new(DIR),
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .unwrap();
+        let mut store = recovered.store;
+        assert_eq!((store.start(), store.written()), (256, 256), "{survives:?}");
+        assert_eq!(store.append(256, &[7, 8, 9]).unwrap(), 259, "{survives:?}");
+        let _ = store.sync().unwrap();
+        let mut out = [0u8; 3];
+        store.read(256, &mut out).unwrap();
+        assert_eq!(out, [7, 8, 9], "{survives:?}");
+    }
+}
+
+/// karyos#1398: the written end on a boundary is purged to only once it
+/// is durable; a store whose written end is past its durable position
+/// refuses it and is not failed by the refusal.
+#[test]
+fn a_purge_to_an_unsynced_written_end_on_a_boundary_is_refused() {
+    let mut store = SegmentStore::create(
+        FaultDisk::default(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    let bytes = stream(256);
+    let mut at = 0;
+    for chunk in bytes.chunks(64) {
+        at = store.append(at, chunk).unwrap();
+    }
+    assert_eq!((store.written(), store.durable()), (256, 0));
+    assert!(!store.can_purge_to(256));
     assert!(matches!(
         store.purge_before(256),
         Err(SegmentError::InvalidPurge { .. })
     ));
+    assert_eq!(store.append(256, &[1]).unwrap(), 257);
+}
+
+/// karyos#1398's crash cases: a crash at every disk operation of a purge
+/// to the written end on a boundary, under every crash model, recovers as
+/// before it, or with the floor's segment created and empty (a roll's
+/// state), or at the floor; every byte from the recovered start reads
+/// back, and the recording appends on at its end.
+#[test]
+fn every_crash_point_of_a_purge_to_the_written_end_recovers() {
+    let free = FaultDisk::default();
+    drop(purgeable(free.clone(), 256));
+    let set_up = free.used();
+    let mut store = SegmentStore::recover(
+        free.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap()
+    .store;
+    let _ = store.purge_before(256).unwrap();
+    let total = free.used();
+    let bytes = stream(256);
+    let mut failures = Vec::new();
+    for budget in set_up..=total {
+        let disk = FaultDisk::with_budget(budget);
+        drop(purgeable(disk.clone(), 256));
+        if let Ok(recovered) = SegmentStore::recover(
+            disk.clone(),
+            Path::new(DIR),
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        ) {
+            let mut store = recovered.store;
+            let _ = store.purge_before(256);
+        }
+        for survives in [Survives::Everything, Survives::Synced, Survives::TornData] {
+            match recover_checked(
+                disk.after_crash(survives),
+                Path::new(DIR),
+                RECORDING,
+                geometry(),
+                SyncPolicy::PerSegment,
+            ) {
+                Ok(recovered) => {
+                    let mut store = recovered.store;
+                    let start = store.start();
+                    if !(start == 0 || start == 256) || store.written() != 256 {
+                        failures.push(format!(
+                            "budget {budget}, {survives:?}: [{start}, {})",
+                            store.written()
+                        ));
+                        continue;
+                    }
+                    let length = usize::try_from(256 - start).unwrap();
+                    if length > 0 {
+                        let mut out = vec![0u8; length];
+                        store.read(start, &mut out).unwrap();
+                        if out.as_slice() != &bytes[usize::try_from(start).unwrap()..] {
+                            failures.push(format!("budget {budget}, {survives:?}: bytes differ"));
+                        }
+                    }
+                    match store.append(256, &[1, 2, 3]) {
+                        Ok(259) => {}
+                        other => failures.push(format!(
+                            "budget {budget}, {survives:?}: append at the end: {other:?}"
+                        )),
+                    }
+                }
+                Err(error) => failures.push(format!("budget {budget}, {survives:?}: {error}")),
+            }
+        }
+    }
+    // The segment's creation (data, index, header, three syncs), the
+    // floor's replacement and the removals.
+    assert!(
+        total > set_up + 8,
+        "the purge took {} operations",
+        total - set_up
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[test]
