@@ -55,6 +55,8 @@ struct Seen {
     heads: Vec<String>,
     /// The query of each GET.
     gets: Vec<String>,
+    /// PUTs answered before every later one fails with a 500, if set.
+    fail_puts_after: Option<u64>,
 }
 
 /// An S3 stand-in: PUT stores (only with the right SHA-256 checksum, as
@@ -138,6 +140,9 @@ fn serve(
                 "PUT" if checksum.as_deref() != Some(checksum_sha256(&body).as_str()) => {
                     seen.bad_checksums += 1;
                     ("400 Bad Request", Vec::new())
+                }
+                "PUT" if seen.fail_puts_after.is_some_and(|after| seen.puts >= after) => {
+                    ("500 Internal Server Error", Vec::new())
                 }
                 "PUT" => {
                     seen.puts += 1;
@@ -513,6 +518,12 @@ mod immutable {
     /// file then takes the immutable attribute, as a sealed close gives
     /// it. The directory and the recording's id.
     fn archive(name: &str, damage: bool) -> (PathBuf, u64) {
+        archive_with(name, damage, true)
+    }
+
+    /// The archive of [`archive`], its segments' attribute set only with
+    /// `attribute` (which needs `CAP_LINUX_IMMUTABLE`).
+    fn archive_with(name: &str, damage: bool, attribute: bool) -> (PathBuf, u64) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -594,7 +605,7 @@ mod immutable {
                 .unwrap();
             file.write_all(&[9u8; 8]).unwrap();
         }
-        for base in [0, 128, 256] {
+        for base in [0, 128, 256].into_iter().filter(|_| attribute) {
             assert_eq!(
                 ImmutableAttribute
                     .enforce(&segment(&dir, id, base), 0)
@@ -708,6 +719,7 @@ mod immutable {
 
         let (code, text) = run(&line("offload", &dir, id, stand_in.port));
         assert_eq!(code, 0, "{text}");
+        assert_eq!(text.matches(NOTE).count(), 1, "{text}");
         for (start, end) in [(0, 128), (128, 256)] {
             assert!(
                 text.contains(&format!("offloaded recording {id} [{start}, {end})")),
@@ -746,6 +758,33 @@ mod immutable {
                 "{base}"
             );
         }
+    }
+
+    /// The tool's note that the directory is now tiered.
+    const NOTE: &str =
+        "note: this directory becomes unreadable by builds before ADR-0104 (seal kinds 9 and 10)\n";
+
+    /// karyos#1407 review: an offload that chains its first segment and then
+    /// fails an upload is refused, and its report still says the directory
+    /// became tiered. Needs no capability: no attribute is set.
+    #[test]
+    fn an_offload_that_tiers_the_directory_and_then_fails_still_prints_the_note() {
+        let (dir, id) = archive_with("offload-fails-after-one", false, false);
+        let _cleanup = Cleanup(dir.clone());
+        // Two PUTs a segment: the second segment's fail.
+        let seen = Arc::new(Mutex::new(Seen {
+            fail_puts_after: Some(2),
+            ..Seen::default()
+        }));
+        let stand_in = StandIn::start(Arc::clone(&seen));
+
+        let (code, text) = run(&line("offload", &dir, id, stand_in.port));
+        assert_eq!(code, tool::EXIT_REFUSED, "{text}");
+        assert!(text.starts_with(NOTE), "{text}");
+        assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+        assert!(text.contains("karyos-tiering: refused: "), "{text}");
+        assert_eq!(records(&dir, id, SealKind::Offload), [(0, 128)]);
+        assert_eq!(seen.lock().unwrap().puts, 2);
     }
 
     /// Condition 4, in the tool: a recording that needs a recovery write
