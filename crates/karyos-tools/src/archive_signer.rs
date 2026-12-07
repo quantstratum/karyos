@@ -575,9 +575,14 @@ mod tests {
     /// The helpers a test starts, by the files they write their pids to:
     /// each one still running when the guard drops, a panic's unwind
     /// included, is killed with the process group it leads (karyos#1406).
+    /// Only the helper itself (PR #1423 review): a process that holds its
+    /// pid but started after the pid file was written is another one the
+    /// pid went to once the helper ended, and is left alone; so is a
+    /// process whose start cannot be read, and the guard never panics.
     /// A helper the test ended itself, or whose pid file is not written
-    /// yet, is left alone. A test binary that is killed runs no drop: the
-    /// helpers' own bounds cover that case ([`HELPER_ROUNDS`]).
+    /// yet, is left alone too. A helper left alone, and one whose test
+    /// binary is killed, which runs no drop, ends by its own bound
+    /// ([`HELPER_ROUNDS`]).
     struct Helpers(Vec<PathBuf>);
 
     impl Helpers {
@@ -589,25 +594,53 @@ mod tests {
     impl Drop for Helpers {
         fn drop(&mut self) {
             for path in &self.0 {
-                let Ok(pid) = std::fs::read_to_string(path) else {
+                let (Ok(pid), Ok(written)) = (
+                    std::fs::read_to_string(path),
+                    std::fs::metadata(path).and_then(|meta| meta.modified()),
+                ) else {
                     continue;
                 };
-                release(pid.trim(), probe_ended);
+                let pid = pid.trim();
+                if !pid.is_empty()
+                    && pid.bytes().all(|byte| byte.is_ascii_digit())
+                    && is_the_helper(started(pid), written)
+                {
+                    end(pid);
+                }
             }
         }
     }
 
-    /// Ends helper `pid`, a pid file's content, unless `probe` says it
-    /// ended. A probe that cannot tell, `None`, counts as still running:
-    /// the guard runs during a panic's unwind, where it must not panic
-    /// itself, so it never needs the probe to succeed (PR #1423 review).
-    /// Anything but a number is left alone.
-    fn release(pid: &str, probe: impl Fn(&str) -> Option<bool>) {
-        if !pid.is_empty()
-            && pid.bytes().all(|byte| byte.is_ascii_digit())
-            && probe(pid) != Some(true)
-        {
-            end(pid);
+    /// When the process that holds a pid started, as far as the host
+    /// tells (PR #1423 review).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Started {
+        /// No process holds the pid, or a zombie nobody has reaped yet,
+        /// which a host with no reaper for orphans keeps.
+        Ended,
+        /// A running process, started then.
+        At(std::time::SystemTime),
+        /// Not readable: `ps` did not run, or `/proc` gave no stat line
+        /// for a process that is there.
+        Unknown,
+    }
+
+    /// How much later than its pid file a process may seem to have
+    /// started and still be the helper, which writes its pid once it runs:
+    /// the start times read are whole seconds (Linux's boot time, the
+    /// elapsed time `ps` gives). A pid comes back only after the host has
+    /// given out every other one in turn, never within this.
+    const START_SLACK: Duration = Duration::from_secs(2);
+
+    /// Whether the process `started` describes is the helper whose pid
+    /// file was written at `written`: running, and started no later than
+    /// that, within [`START_SLACK`]. An ended or unreadable one is not.
+    fn is_the_helper(started: Started, written: std::time::SystemTime) -> bool {
+        match started {
+            Started::At(at) => written
+                .checked_add(START_SLACK)
+                .is_some_and(|latest| at <= latest),
+            Started::Ended | Started::Unknown => false,
         }
     }
 
@@ -653,13 +686,20 @@ mod tests {
             panic!("the test body fails");
         });
         assert!(unwound.is_err());
-        let helper = std::fs::read_to_string(&pid).unwrap().trim().to_owned();
+        // The helper is this child (its script execs into `sleep`): polled
+        // as the child, so the check needs no `ps` (PR #1423 review).
+        assert_eq!(
+            std::fs::read_to_string(&pid).unwrap().trim(),
+            child.id().to_string()
+        );
         let start = Instant::now();
-        while !ended(&helper) && start.elapsed() < Duration::from_secs(10) {
+        while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(ended(&helper), "the helper outlived its test");
-        let _ = child.wait();
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "the helper outlived its test"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -731,62 +771,144 @@ mod tests {
         std::process::exit(0);
     }
 
-    /// Whether process `pid` has ended: it is gone, or a zombie nobody has
-    /// reaped yet, which a host with no reaper for orphans keeps. `None`
-    /// when that cannot be read: `ps` could not be run (PR #1423 review).
-    fn probe_ended(pid: &str) -> Option<bool> {
+    /// When the process holding `pid` started ([`Started`]). On Linux from
+    /// `/proc`: a stat that is not there is an ended process, any other
+    /// failure to read or parse it unknown. Elsewhere from `ps`: no line is
+    /// an ended process, and a `ps` that does not run is unknown.
+    fn started(pid: &str) -> Started {
         #[cfg(target_os = "linux")]
         {
-            Some(
-                std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-                    stat.rsplit_once(") ")
-                        .is_none_or(|(_, rest)| rest.starts_with('Z'))
-                }),
-            )
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Started::Ended;
+                }
+                Err(_) => return Started::Unknown,
+            };
+            let Some((_, rest)) = stat.rsplit_once(") ") else {
+                return Started::Unknown;
+            };
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            if fields.first().is_some_and(|state| state.starts_with('Z')) {
+                return Started::Ended;
+            }
+            // Field 22, the start in clock ticks since boot; USER_HZ is
+            // 100 on every Linux the tests run on.
+            let ticks = fields.get(19).and_then(|ticks| ticks.parse::<u64>().ok());
+            let boot = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
+                stat.lines()
+                    .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())
+            });
+            match (ticks, boot) {
+                (Some(ticks), Some(boot)) => std::time::UNIX_EPOCH
+                    .checked_add(Duration::from_secs(boot))
+                    .and_then(|at| at.checked_add(Duration::from_millis(ticks.saturating_mul(10))))
+                    .map_or(Started::Unknown, Started::At),
+                _ => Started::Unknown,
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let output = Command::new("ps")
-                .args(["-o", "stat=", "-p", pid])
+            let Ok(output) = Command::new("ps")
+                .args(["-o", "stat=,etime=", "-p", pid])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
                 .output()
-                .ok()?;
-            let state = String::from_utf8_lossy(&output.stdout);
-            Some(state.trim().is_empty() || state.trim().starts_with('Z'))
+            else {
+                return Started::Unknown;
+            };
+            let text = String::from_utf8_lossy(&output.stdout);
+            let words: Vec<&str> = text.split_whitespace().collect();
+            match words.as_slice() {
+                [] => Started::Ended,
+                [state, ..] if state.starts_with('Z') => Started::Ended,
+                [_, elapsed] => seconds(elapsed)
+                    .and_then(|elapsed| {
+                        std::time::SystemTime::now().checked_sub(Duration::from_secs(elapsed))
+                    })
+                    .map_or(Started::Unknown, Started::At),
+                _ => Started::Unknown,
+            }
         }
     }
 
-    /// [`probe_ended`] for a test's own checks, where a probe that cannot
-    /// run fails the test.
+    /// The seconds of an elapsed time as `ps` gives it, `[[dd-]hh:]mm:ss`.
+    #[cfg(not(target_os = "linux"))]
+    fn seconds(elapsed: &str) -> Option<u64> {
+        let (days, clock) = match elapsed.split_once('-') {
+            Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+            None => (0, elapsed),
+        };
+        let mut seconds = 0u64;
+        for part in clock.split(':') {
+            seconds = seconds
+                .checked_mul(60)?
+                .checked_add(part.parse::<u64>().ok()?)?;
+        }
+        seconds.checked_add(days.checked_mul(86_400)?)
+    }
+
+    /// Whether process `pid` has ended, for a test's own checks, where a
+    /// start that cannot be read fails the test.
     fn ended(pid: &str) -> bool {
-        probe_ended(pid).unwrap()
+        match started(pid) {
+            Started::Ended => true,
+            Started::At(_) => false,
+            Started::Unknown => panic!("the state of process {pid} cannot be read"),
+        }
     }
 
-    /// PR #1423 review: the guard ends a helper whose state its probe
-    /// cannot read, and leaves alone one the probe says ended and a pid
-    /// file that holds no number; it never panics on the way.
+    /// PR #1423 review: the guard kills only the helper. A process that
+    /// holds the helper's pid but started after its pid file was written
+    /// (the pid went to it once the helper ended) is left running; one
+    /// that started before, the helper, is ended with its group. An ended
+    /// or unreadable process is not the helper, and a start within
+    /// [`START_SLACK`] of the file still is.
     #[test]
-    fn a_helper_whose_state_cannot_be_read_is_ended() {
-        let mut helper = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = helper.id().to_string();
-        release(&pid, |_| Some(true));
-        release("not a pid", |_| None);
-        assert!(
-            helper.try_wait().unwrap().is_none(),
-            "a helper said ended was ended"
-        );
-        release(&pid, |_| None);
-        let start = Instant::now();
-        while helper.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
-            std::thread::sleep(Duration::from_millis(10));
+    fn the_guard_kills_only_the_helper_that_wrote_its_pid() {
+        use std::os::unix::process::CommandExt as _;
+
+        let now = std::time::SystemTime::now();
+        let second = Duration::from_secs(1);
+        assert!(is_the_helper(Started::At(now - second), now));
+        assert!(is_the_helper(Started::At(now + second), now));
+        assert!(!is_the_helper(Started::At(now + 3 * second), now));
+        assert!(!is_the_helper(Started::Ended, now));
+        assert!(!is_the_helper(Started::Unknown, now));
+
+        let dir = dir("reused");
+        let pid = dir.join("pid");
+        for (reused, survives) in [(true, true), (false, false)] {
+            let mut process = Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            std::fs::write(&pid, format!("{}\n", process.id())).unwrap();
+            if reused {
+                // Written a minute before the process started: the helper
+                // that wrote it ended, and its pid went to this process.
+                std::fs::File::options()
+                    .write(true)
+                    .open(&pid)
+                    .unwrap()
+                    .set_modified(now - 60 * second)
+                    .unwrap();
+            }
+            drop(Helpers::new(&[&pid]));
+            let start = Instant::now();
+            while process.try_wait().unwrap().is_none()
+                && start.elapsed() < Duration::from_millis(if survives { 300 } else { 10_000 })
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let status = process.try_wait().unwrap();
+            assert_eq!(status.is_none(), survives, "reused {reused}: {status:?}");
+            let _ = process.kill();
+            let _ = process.wait();
         }
-        assert!(
-            helper.try_wait().unwrap().is_some(),
-            "the helper still runs"
-        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// karyos#1355: `karyosd` exits at its startup deadline without waiting
