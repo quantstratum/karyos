@@ -1,0 +1,3 @@
+### Fixed
+
+- `karyos-client`: the bin in which a network subscription leaves the image handles it lets go of, for the client to release at its next service, is reserved for the most that can come between two services, `5 * max_images` handles (the retirements waiting in the subscription's hold, `3 * max_images` at most, the images it has taken and the slots not taken yet), where it was reserved for `max_images`: a retirement waiting for its clean end's position holds no slot, so more than `max_images` could come, and the bin then reallocated on the subscription's adopt path, which never allocates. `ContextBuilder::build` now also refuses a `max_images` whose five times overflows `usize` (karyos#1431).

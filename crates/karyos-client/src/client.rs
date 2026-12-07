@@ -331,7 +331,8 @@ impl ContextBuilder {
     /// # Errors
     ///
     /// [`ClientError::InvalidContext`] for a zero timeout or attach
-    /// timeout, pending bound or image bound.
+    /// timeout, pending bound or image bound, and for an image bound
+    /// five times which overflows `usize`.
     pub fn build(self) -> Result<Context, ClientError> {
         let mut context = self.context;
         context.attach_timeout = self.attach_timeout.unwrap_or(context.timeout);
@@ -361,6 +362,13 @@ impl ContextBuilder {
         if context.max_images.checked_mul(3).is_none() {
             return Err(ClientError::InvalidContext {
                 reason: "too many images to queue their changes",
+            });
+        }
+        // And the client keeps room for five times as many handles that
+        // its network subscriptions let go of ([`bin_reserve`]).
+        if context.max_images.checked_mul(5).is_none() {
+            return Err(ClientError::InvalidContext {
+                reason: "too many images to keep room for the handles they release",
             });
         }
         Ok(context)
@@ -1387,11 +1395,30 @@ struct Attach {
 }
 
 /// The image handles a network subscription let go of, which the
-/// client releases at its next poll. Reserved for `max_images`; a
-/// retirement held for its clean end's position no longer holds a slot,
-/// so more can come between two polls of the client, and the bin then
-/// grows (karyos#1431).
+/// client releases at its next service. Reserved for [`bin_reserve`], the
+/// most that can come between two services, so a push never reallocates
+/// (karyos#1431).
 type Released<T> = Arc<Mutex<Vec<ClientSubscription<T>>>>;
+
+/// The room a network subscription's bin of released handles is reserved
+/// for: `5 * max_images` (karyos#1431). Every service of the client ends
+/// by draining the bin, and until the next one ends a handle can come only
+/// from an image that was, at that drain:
+///
+/// - a retirement that waits in the subscription's hold, which holds
+///   `max_changes`, `3 * max_images`, at most (karyos#1419);
+/// - taken by the subscription, `max_images` at most;
+/// - holding a slot but not taken yet (arrived, or its attach pending): a
+///   slot each, so `max_images` less the taken images that still hold one.
+///
+/// An attach requested in a service completes in a later one, after that
+/// service's drain, and each handle goes to the bin once. A retirement
+/// holds no slot (it frees it when announced), which is why the taken
+/// images and the slots are counted apart.
+fn bin_reserve(max_images: usize) -> usize {
+    // The context's build checked it.
+    max_images.saturating_mul(5)
+}
 
 /// What a waited request found.
 enum Found<T: TermBytes> {
@@ -2163,7 +2190,9 @@ impl<C: Connection> Client<C> {
                 // Registered before the events of this service, which may
                 // announce its first images.
                 let inbox = Arc::new(Inbox::new(self.context.max_images));
-                let released = Arc::new(Mutex::new(Vec::with_capacity(self.context.max_images)));
+                let released = Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(
+                    self.context.max_images,
+                ))));
                 let (role, rejoin) = self
                     .adding
                     .take()
@@ -3090,8 +3119,8 @@ impl<T: TermBytes> Images<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Keyed by attach id: a session retired and announced again is a
         // new image, whatever the order of the two. What it lets go of goes
-        // straight to the client's bin, reserved for `max_images` (more can
-        // come: karyos#1431).
+        // straight to the client's bin, reserved for all that can come
+        // before the client drains it ([`bin_reserve`], karyos#1431).
         // The bin is locked before the first report of losses, since a
         // change that finds the hold at its bound can send a held image's
         // handle there (karyos#1419): the inbox's state, then the bin, as
@@ -3411,6 +3440,20 @@ mod tests {
             Context::builder().attach_timeout(Duration::ZERO).build(),
             Err(ClientError::InvalidContext { .. })
         ));
+        // An image bound whose changes fit but whose bin of released
+        // handles, five times as many, does not (karyos#1431).
+        assert!(matches!(
+            Context::builder().max_images(usize::MAX / 4).build(),
+            Err(ClientError::InvalidContext {
+                reason: "too many images to keep room for the handles they release"
+            })
+        ));
+        assert!(
+            Context::builder()
+                .max_images(usize::MAX / 5)
+                .build()
+                .is_ok()
+        );
     }
 
     /// `YieldThenSleep` yields for 64 consecutive idle waits and sleeps
@@ -4322,6 +4365,67 @@ mod tests {
         assert!(images.changes.iter().all(|change| change.end.is_none()));
     }
 
+    /// karyos#1431: the most the client's bin can take between two of its
+    /// services, `bin_reserve(1)` = 5 handles with `max_images` 1, in one
+    /// adoption: three retirements waiting in the hold (its bound), the
+    /// image taken retiring too, and the image that took its slot arriving
+    /// with a close. The bin was reserved for it: the adoption allocates
+    /// nothing, the bin keeps its capacity, and no change is lost.
+    #[test]
+    fn the_bin_takes_the_most_between_two_services_without_growing() {
+        let max_images = 1;
+        let max_changes = 3 * max_images;
+        let inbox = Arc::new(Inbox::new(max_images));
+        let mut images = Images {
+            registration: 1,
+            bound: None,
+            inbox: Arc::clone(&inbox),
+            released: Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(max_images)))),
+            images: Vec::with_capacity(max_images),
+            next: 0,
+            closed: None,
+            changes: std::collections::VecDeque::with_capacity(max_changes),
+            max_changes,
+            changes_lost: 0,
+            held: std::collections::VecDeque::with_capacity(max_changes),
+        };
+        for id in 1..=3 {
+            images.held.push_back(Held::Retiring(unpositioned(id).0, 0));
+        }
+        images.images.push(unpositioned(4).0);
+        inbox.update(|state| {
+            state.retired.push(4);
+            state.arrived.push(image(5, 5));
+            state.closed = Some(ClientError::EmptyMessage);
+        });
+        let capacity = images.released.lock().unwrap().capacity();
+        assert!(capacity >= bin_reserve(max_images));
+        let ((), operations) = karyos_sys::alloc_count::count(|| images.adopt());
+        assert_eq!(operations, 0, "the adoption allocates");
+        let released = images.released.lock().unwrap();
+        assert_eq!(released.len(), bin_reserve(max_images), "every handle");
+        assert_eq!(released.capacity(), capacity);
+        drop(released);
+        assert!(
+            images
+                .held
+                .iter()
+                .all(|held| matches!(held, Held::Change(_)))
+        );
+        assert_eq!(
+            to_come(&images),
+            [
+                (1, false),
+                (2, false),
+                (3, false),
+                (4, false),
+                (5, true),
+                (5, false)
+            ]
+        );
+        assert_eq!(images.changes_lost, 0);
+    }
+
     /// A retired image's change carries its stream's terminal seal: the
     /// clean end, the unclean one, and none for an unsealed image and for
     /// an arrival.
@@ -4405,7 +4509,7 @@ mod tests {
                 registration: 1,
                 bound: None,
                 inbox: Arc::clone(&inbox),
-                released: Arc::new(Mutex::new(Vec::with_capacity(8))),
+                released: Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(2)))),
                 images: Vec::with_capacity(2),
                 next: 0,
                 closed: None,
