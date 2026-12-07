@@ -96,5 +96,9 @@ pub mod trace_mirror;
 // Pause points for multi-process tests (feature `test-hooks`) and Loom models.
 #[cfg(any(feature = "test-hooks", loom))]
 pub mod test_pause;
+// Signals to a test's own child processes, only while unreaped (feature
+// `test-hooks`; karyos#1425).
+#[cfg(all(unix, feature = "test-hooks", not(loom)))]
+pub mod test_signal;
 
 pub use error::{LayoutError, SysError};
