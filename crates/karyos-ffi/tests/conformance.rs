@@ -2442,6 +2442,15 @@ fn run(
         );
         return Outcome::Unsupported(missing.clone());
     }
+    // One scenario at a time in this process: the driver table holds eight
+    // drivers (karyos#993), a scenario opens up to four, and the tests
+    // that run scenarios run in parallel (karyos#1429). The guard is
+    // dropped after the adapter, which closes what the scenario opened,
+    // and a scenario that panics (a negative control) leaves it usable.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut adapter = semantic::Adapter::new(statuses);
     let mut variables: BTreeMap<String, Value> = BTreeMap::new();
     let semantic = scenario
