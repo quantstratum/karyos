@@ -3019,3 +3019,124 @@ fn a_stopped_recording_that_needs_a_recovery_write_is_refused_with_the_attribute
         assert_ne!(disk.snapshot(), before, "{reads:?}: nothing was recovered");
     }
 }
+
+/// karyos#1407 review: each plan that changes a segment file falls back
+/// to recovery, whose open for writing the immutable disk refuses: a torn
+/// index tail (a cut, which shortens the index) and, with no cut, a
+/// segment being created where the recording ends (a segment dropped
+/// above the floor, which recovery removes). Nothing on the disk
+/// changes.
+#[test]
+fn every_recovery_write_a_stopped_recording_needs_is_refused_where_its_files_are_immutable() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    for case in ["a torn index tail", "a segment being created"] {
+        let disk = FaultDisk::default();
+        let _ = stopped_recording(&disk);
+        let mut raw = disk.clone();
+        match case {
+            "a torn index tail" => {
+                let path = dir.join(format!("{RECORDING:016x}-{:016x}.idx", 256));
+                let file = raw.open(&path).unwrap();
+                let length = raw.len(&file).unwrap();
+                raw.write_at(&file, length, &[7u8; 5]).unwrap();
+                raw.sync(&file).unwrap();
+            }
+            _ => {
+                // The recording ends at 384, the new segment's base: its
+                // creation cut short is dropped without a cut.
+                let mut store = SegmentStore::recover(
+                    disk.clone(),
+                    dir,
+                    RECORDING,
+                    geometry(),
+                    SyncPolicy::None,
+                )
+                .unwrap()
+                .store;
+                store.append(320, &stream(384)[320..]).unwrap();
+                store.close_synced().unwrap();
+                let path = dir.join(format!("{RECORDING:016x}-{:016x}.idx", 384));
+                let file = raw.create(&path).unwrap();
+                raw.write_at(&file, 0, &[0u8; 5]).unwrap();
+                raw.sync(&file).unwrap();
+                raw.sync_dir(dir).unwrap();
+            }
+        }
+        let plan = SegmentStore::verify(disk.clone(), dir, RECORDING, geometry()).unwrap();
+        if case == "a torn index tail" {
+            assert!(plan.cut.is_some(), "{case}: {plan:?}");
+        } else {
+            assert!(plan.cut.is_none(), "{case}: {plan:?}");
+            assert!(
+                plan.dropped
+                    .iter()
+                    .any(|dropped| dropped.reason != DropReason::Purged),
+                "{case}: {plan:?}"
+            );
+        }
+        let before = disk.snapshot();
+        let refused = SegmentStore::open_stopped(
+            immutable(&disk, Reads::Set),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                refused,
+                SegmentError::NotWritable {
+                    recording: RECORDING,
+                    changed: false,
+                    ..
+                }
+            ),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(
+            disk.snapshot(),
+            before,
+            "{case}: the refusal changed the disk"
+        );
+    }
+}
+
+/// karyos#1407 review: a purge's floor record and a restore's files a
+/// crash left under their temporary names are removed by the read-only
+/// open, as recovery removes them; they are new files, never immutable.
+#[test]
+fn a_read_only_open_removes_what_a_purge_or_a_restore_left_unrenamed() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    let leftovers = [
+        dir.join(format!("{RECORDING:016x}.floor.tmp")),
+        dir.join(format!("{RECORDING:016x}-{:016x}.seg.restoring", 384)),
+    ];
+    for path in &leftovers {
+        let file = raw.create(path).unwrap();
+        raw.write_at(&file, 0, &[1u8; 4]).unwrap();
+        raw.sync(&file).unwrap();
+    }
+    raw.sync_dir(dir).unwrap();
+    let mut store = SegmentStore::open_stopped(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+    drop(store);
+    for path in &leftovers {
+        assert!(raw.open_read(path).is_err(), "{} is left", path.display());
+    }
+}

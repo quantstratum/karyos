@@ -2924,9 +2924,11 @@ impl<D: Disk> SegmentStore<D> {
         D: Clone,
     {
         let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Read)?;
+        // An index is shortened only at a cut (`scan_segment`), so no cut
+        // means no index truncation; the data file can still hold bytes
+        // past the last write.
         if let (Some(kept), Some((data, index))) = (plan.kept, files)
             && plan.cut.is_none()
-            && kept.index_length.is_none()
             && kept.data_length.is_none()
             && plan
                 .dropped
@@ -3092,8 +3094,6 @@ enum Access {
 /// The kept segment's data and index files.
 type KeptFiles<D> = (<D as Disk>::File, <D as Disk>::File);
 
-/// Scans recording `recording`'s segments in order, changing nothing:
-/// the plan, and the kept segment's data and index files.
 /// Removes `recording`'s leftover temporary files in `dir`, setting
 /// `changed` before the first: a purge's floor record not renamed yet (the
 /// purge never began) and a restore's files not renamed into place (it
@@ -3125,6 +3125,8 @@ fn remove_stale<D: Disk>(
     Ok(())
 }
 
+/// Scans recording `recording`'s segments in order, changing nothing:
+/// the plan, and the kept segment's data and index files.
 fn scan_recording<D: Disk>(
     disk: &mut D,
     dir: &Path,

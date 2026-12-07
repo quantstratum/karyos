@@ -339,12 +339,7 @@ fn execute<O: karyos_archive::integrity::tiering::ObjectStore>(
     };
     match args.command {
         Command::Offload => {
-            if !offline.journal().tiered() && args.accept_downgrade_break {
-                let _ = writeln!(
-                    out,
-                    "note: this directory becomes unreadable by builds before ADR-0104 (seal kinds 9 and 10)"
-                );
-            }
+            let untiered = !offline.journal().tiered();
             let report = offline.offload(
                 &tiering,
                 args.recording,
@@ -355,6 +350,15 @@ fn execute<O: karyos_archive::integrity::tiering::ObjectStore>(
                     limit: args.limit,
                 },
             )?;
+            // Only once this offload made the directory tiered: an offload
+            // refused before it chains anything leaves the directory as it
+            // was (karyos#1407 review).
+            if untiered && offline.journal().tiered() {
+                let _ = writeln!(
+                    out,
+                    "note: this directory becomes unreadable by builds before ADR-0104 (seal kinds 9 and 10)"
+                );
+            }
             for record in &report.offloaded {
                 let _ = writeln!(
                     out,

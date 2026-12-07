@@ -195,13 +195,15 @@ fn serve(
     (port, thread)
 }
 
-/// A stand-in that ends when dropped.
+/// A stand-in that ends when dropped (the Linux tests' only).
+#[cfg(target_os = "linux")]
 struct StandIn {
     port: u16,
     stop: Arc<std::sync::atomic::AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(target_os = "linux")]
 impl StandIn {
     fn start(seen: Arc<Mutex<Seen>>) -> Self {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -214,6 +216,7 @@ impl StandIn {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for StandIn {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
@@ -659,6 +662,24 @@ mod immutable {
         ranges
     }
 
+    /// Every file of `dir`: its name, its bytes and whether it carries
+    /// the immutable attribute.
+    fn directory(dir: &Path) -> Vec<(String, Vec<u8>, Option<bool>)> {
+        let mut files: Vec<(String, Vec<u8>, Option<bool>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    std::fs::read(&path).unwrap(),
+                    StdDisk.immutable(&path).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
     /// `id`'s segment files in `dir`, by name.
     fn segment_files(dir: &Path, id: u64) -> Vec<String> {
         let prefix = format!("{id:016x}-");
@@ -729,8 +750,10 @@ mod immutable {
 
     /// Condition 4, in the tool: a recording that needs a recovery write
     /// and whose data files are immutable is refused, named with what was
-    /// read of the attribute; nothing is put, nothing is chained, nothing
-    /// is cut, and every data file keeps the attribute.
+    /// read of the attribute, and its report is that refusal alone;
+    /// nothing is put, and the directory is as it was, every name, byte
+    /// and attribute (once the first open has created the empty ledgers a
+    /// karyosd start leaves).
     #[test]
     #[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
     fn the_tool_refuses_a_recovery_write_on_immutable_segments_and_keeps_the_attribute() {
@@ -739,6 +762,32 @@ mod immutable {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let stand_in = StandIn::start(Arc::clone(&seen));
         let length = std::fs::metadata(segment(&dir, id, 256)).unwrap().len();
+        // The first open of a directory no karyosd has run in creates the
+        // retention ledgers it reads, empty: what a karyosd start leaves.
+        let fixture = directory(&dir);
+        drop(
+            karyos_archive::integrity::tiering_offline::Offline::open(
+                StdDisk,
+                &dir,
+                Box::new(ImmutableAttribute),
+            )
+            .unwrap(),
+        );
+        let opened = directory(&dir);
+        let created: Vec<(String, Vec<u8>, Option<bool>)> = opened
+            .iter()
+            .filter(|file| !fixture.contains(file))
+            .cloned()
+            .collect();
+        assert_eq!(
+            created,
+            [
+                ("holds.kyp".to_owned(), Vec::new(), Some(false)),
+                ("operations.kyo".to_owned(), Vec::new(), Some(false)),
+                ("policies.kyl".to_owned(), Vec::new(), Some(false)),
+            ]
+        );
+        assert_eq!(opened.len(), fixture.len() + 3);
 
         let (code, text) = run(&line("offload", &dir, id, stand_in.port));
         assert_eq!(code, tool::EXIT_REFUSED, "{text}");
@@ -750,6 +799,8 @@ mod immutable {
             )
         );
         assert_eq!(seen.lock().unwrap().puts, 0);
+        // Nothing in the directory changed: every name, byte and attribute.
+        assert_eq!(directory(&dir), opened);
         assert_eq!(records(&dir, id, SealKind::Offload), []);
         assert_eq!(segment_files(&dir, id).len(), 6);
         assert_eq!(
