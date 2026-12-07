@@ -10,8 +10,11 @@
 # facade's own error. A name the facade does not export is refused.
 #
 # The supported modules `karyos::archive`, `karyos::cluster` and
-# `karyos::schedule` (karyos#1427) are checked as the top level is: with one of their exports
-# withdrawn the check fails on the signature that names it; an export from
+# `karyos::schedule` (karyos#1427) are checked as the top level is: with
+# one of their exports withdrawn the check fails on the signature that
+# names it, and a name both the top level and a module behind a feature
+# export stands, in each one's signatures, only for that one's type; an
+# export from
 # another crate than the module's, and one with no definition, are
 # refused; and the Cluster's node, exported there, fails on what its API
 # names. The name of an associated type bound in a generic argument is
@@ -131,11 +134,20 @@ withdrawn HeapTerms HeapTerms
 withdrawn OutcomeKind Kind
 withdrawn ClientConductor ClientConductor
 withdrawn OfferError OfferError
-withdrawn ControlStreams ControlStreams
-withdrawn FailKind FailKind
-withdrawn ClusterId ClusterId
-withdrawn Request Request
+withdrawn archive::ControlStreams ControlStreams
+withdrawn archive::FailKind FailKind
+withdrawn cluster::ClusterId ClusterId
+withdrawn cluster::Request Request
 withdrawn ClockDomain ClockDomain
+# A name both surfaces export stands only for its own: without the
+# client's `Accepted` at the top level, `Publication::offer` fails though
+# `karyos::cluster` exports a type of that name, and without the
+# Cluster's, `ClusterClient::new` fails though the top level exports one.
+withdrawn Accepted Accepted
+withdrawn cluster::Accepted Accepted
+# An error of a module behind a feature, in a variant of `Error`, is
+# read through that module.
+withdrawn archive::OpenError OpenError
 
 if check --without NotAFacadeName; then
     echo "check-facade-surface-selftest: accepted a name the facade does not export" >&2

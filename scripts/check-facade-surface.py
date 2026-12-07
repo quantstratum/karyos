@@ -20,6 +20,16 @@ compiled crate:
    of `karyos-client`; an export of one of them from another crate is
    refused. A constant there is read for its type, a function for its
    signature.
+   The surface behind a feature never stands in for the default one, nor
+   the default one for a feature's own types (PR #1432 review): a name a
+   signature of the top level or of `karyos::schedule` uses must be
+   exported without a feature; a name a signature of `karyos::archive` or
+   `karyos::cluster` uses must be exported by that module when the
+   module's crate defines a type of that name, and otherwise without a
+   feature or by that module; and a name the facade's own items use must
+   be exported without a feature, unless they write it through its
+   module (`archive::OpenError` in a variant of `Error` behind its
+   feature) and that module exports it.
 3. Its public API is read there: the `pub` fields of a struct, the variants of
    an enum, the methods, associated types and associated constants of a
    trait, the target of a type alias, the `pub fn` signatures and the `pub
@@ -90,8 +100,9 @@ features of the facade are not read: `karyos::archive` and
 
 Usage: check-facade-surface.py [--root DIR] [--without NAME] [--facade FILE]
 [--listed NAME] [--name-only NAME] [--read NAME] (for the selftest:
-`--without NAME` drops NAME from what the facade exports, at its top
-level or in a supported module, `--facade FILE`
+`--without NAME` drops NAME from what the facade exports without a
+feature, `--without MODULE::NAME` drops it from what `karyos::MODULE`
+exports, `--facade FILE`
 reads FILE as the facade's `lib.rs`, `--listed NAME` adds NAME to the types
 listed as nameable only through `karyos::embedded`, `--name-only NAME` adds
 NAME to the types exported by their name only, and `--read NAME` takes NAME
@@ -170,6 +181,9 @@ MODULES = {
     "cluster": "karyos_cluster",
     "schedule": "karyos_client",
 }
+# The supported modules behind a feature of the facade: what they export
+# is nameable only by their own signatures.
+GATED = {"archive", "cluster"}
 
 IDENT = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
 USE = re.compile(r"pub use ([\w:]+?)(?:::\{([^{}]*)\}|::(\w+)(?: as (\w+))?);")
@@ -858,11 +872,30 @@ def main():
     own = own_items(facade, rest)
     in_modules = {name for _, _, _, name in supported}
     checked = {name for _, _, name in top} | {name for name, _, _ in own} | in_modules
-    if without is not None and without not in checked | embedded:
-        fail(f"--without {without}: the facade does not export it")
-    nameable = checked - {without}
+    # What each gated module exports, and what is exported without a
+    # feature: the top level, the facade's own items and the modules that
+    # no feature gates.
+    gated = {module: set() for module in GATED}
+    for module, _, _, name in supported:
+        if module in GATED:
+            gated[module].add(name)
+    nameable = (
+        {name for _, _, name in top}
+        | {name for name, _, _ in own}
+        | {name for module, _, _, name in supported if module not in GATED}
+    )
+    if without is not None:
+        module, _, name = without.rpartition("::")
+        if module:
+            if name not in gated.get(module, set()):
+                fail(f"--without {without}: the facade does not export it")
+            gated[module].discard(name)
+        elif without not in nameable | embedded:
+            fail(f"--without {without}: the facade does not export it")
+        else:
+            nameable.discard(without)
     # Nameable, but only through the module that is not supported.
-    through = embedded - checked - {without}
+    through = embedded - checked - ({without} if without and "::" not in without else set())
     # A type exported under another name is nameable by that name.
     aliased = {original for _, original, name in top if original != name}
     crates = {name: Crate(root, name) for name in set(CRATES.values())}
@@ -882,9 +915,10 @@ def main():
         match = re.match(r"pub (?:const|static) (\w+)", line)
         if match:
             client_root[match.group(1)] = (None, match.group(1))
+    # (signature's item, name it uses, where, the gated module it is of)
     used_by = []
     for name, where, names in own:
-        used_by += [(name, used, where) for used in names]
+        used_by += [(name, used, where, None) for used in names]
     for path, original, name in sorted(top):
         if path != "karyos_client":
             fail(f"`{name}` comes from `{path}`: this check follows `karyos_client` only")
@@ -904,7 +938,7 @@ def main():
         if found is None:
             fail(f"cannot find the definition of `{name}` ({source}::{defined_as})")
         for where, names in found:
-            used_by += [(name, used, where) for used in names]
+            used_by += [(name, used, where, None) for used in names]
     # The supported modules, each from the module of its crate it names.
     for module, path, original, name in sorted(supported):
         segments = path.split("::")
@@ -914,17 +948,46 @@ def main():
             found = constant(crates[crate_name], within, original)
         if found is None:
             fail(f"cannot find the definition of `karyos::{module}::{name}` ({path}::{original})")
+        scope = module if module in GATED else None
         for where, names in found:
-            used_by += [(f"{module}::{name}", used, where) for used in names]
+            used_by += [(f"{module}::{name}", used, where, scope) for used in names]
     exported = {name for _, _, name in top}
     for name in sorted(name_only - exported):
         fail(
             f"`{name}` is listed as exported by its name only, but the facade does not export it"
             " at its top level: remove it from NAME_ONLY"
         )
+    # The types each gated module's crate defines: such a name in one of
+    # its signatures is that crate's type, which only the module exports.
+    defines = {
+        module: {
+            match.group(1)
+            for lines in crates[CRATES[MODULES[module]]].files.values()
+            for line in lines
+            for match in [re.match(r"\s*pub (?:struct|enum|trait|type|union) (\w+)", line)]
+            if match
+        }
+        for module in GATED
+    }
+    # The names the facade's own items write through a gated module.
+    through_module = {
+        (module, name)
+        for module, name in re.findall(r"\b(\w+)::([A-Z]\w*)", rest)
+        if module in GATED
+    }
     missing, unlisted, listed = {}, {}, set()
-    for name, used, where in sorted(used_by):
-        if used in nameable or used in STD or used in EXCEPTIONS:
+    for name, used, where, scope in sorted(used_by, key=lambda row: row[:3]):
+        if used in STD or used in EXCEPTIONS:
+            continue
+        if scope is None:
+            if used in nameable or any(
+                (module, used) in through_module and used in gated[module] for module in GATED
+            ):
+                continue
+        elif used in defines[scope]:
+            if used in gated[scope]:
+                continue
+        elif used in nameable or used in gated[scope]:
             continue
         if used not in through:
             missing.setdefault(used, []).append((name, where))

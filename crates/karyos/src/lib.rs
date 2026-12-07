@@ -314,6 +314,7 @@ pub mod embedded {
 /// # fn main() -> Result<(), karyos::Error> {
 /// use karyos::archive::{ArchiveConnection, ControlStreams, ListPoll, ListerConfig, RecordingLister};
 /// use karyos::{Client, Context};
+/// use std::time::{Duration, Instant};
 ///
 /// let mut client = Client::connect(Context::builder().dir("/dev/shm/karyos").build()?)?;
 /// // The Archive's request and response streams, as karyosd's --archive-control names them.
@@ -321,10 +322,16 @@ pub mod embedded {
 /// let (requests, responses) = ArchiveConnection::open(&mut client, control)?.into_transports();
 /// let mut lister = RecordingLister::new(ListerConfig::new(1), requests, responses);
 /// lister.start();
-/// let listing = loop {
+/// // Bound the wait for the Archive's answer.
+/// let deadline = Instant::now() + Duration::from_secs(5);
+/// let listing: Result<_, String> = loop {
 ///     let _ = client.poll();
-///     if let ListPoll::Done(listing) = lister.poll() {
-///         break listing;
+///     match lister.poll() {
+///         ListPoll::Done(listing) => break Ok(listing),
+///         // The Archive refused a page: the lister is idle again.
+///         ListPoll::Refused { code, message } => break Err(format!("{code:?}: {message}")),
+///         _ if Instant::now() >= deadline => break Err("the Archive did not answer".into()),
+///         _ => std::thread::yield_now(),
 ///     }
 /// };
 /// # let _ = listing;
