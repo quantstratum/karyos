@@ -184,17 +184,19 @@ impl Adapter {
     /// (FORMAT.md, The provided driver). The reference runner provides it
     /// from its own embedded driver.
     pub fn provided_driver(&mut self) -> Value {
-        let (status, driver) = abi::driver_create();
+        let (status, handle) = abi::driver_create();
         assert_eq!(status, 0, "the provided driver: karyos_driver_create");
+        // Held by the adapter at once, so a failing step below leaves it to
+        // the adapter's drop to close (karyos#1429).
+        let driver = self.insert(Kind::Driver, handle, None);
         for stream_id in 1..=15 {
             let (status, options) = abi::stream_options(stream_id);
             assert_eq!(status, 0, "the provided driver: karyos_stream_options_init");
-            let (status, _) = abi::driver_add_stream(driver, &options);
+            let (status, _) = abi::driver_add_stream(handle, &options);
             assert_eq!(status, 0, "the provided driver: stream {stream_id}");
         }
         // The ABI's declared default idle strategy, yield then sleep.
-        assert_eq!(abi::driver_start(driver, 3, 0), 0, "the provided driver");
-        let driver = self.insert(Kind::Driver, driver, None);
+        assert_eq!(abi::driver_start(handle, 3, 0), 0, "the provided driver");
         if let Value::Object(index) = driver {
             self.objects[index].started = true;
         }
