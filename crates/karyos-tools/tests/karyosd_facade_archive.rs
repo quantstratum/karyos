@@ -6,9 +6,11 @@
 //! test stands for one. It names only `karyos` paths
 //! (`tests/supported_paths.rs` of this package holds it to that), attaches
 //! to a real `karyosd` with an Archive, and does what the C ABI's Archive
-//! calls do (connect, list, replay, stop a replay, close): it opens the Archive's control streams, lists the
-//! recording of a stream it published, replays it onto a target stream,
-//! reads every message back at its position, stops the replay and closes.
+//! calls do (connect, list, replay, stop a replay, close): it opens the
+//! Archive's control streams, lists the recording of a stream it
+//! published, replays it onto a target stream, reads every message back at
+//! its position and sees that replay end by itself, stops a second replay
+//! that its pace keeps live, and closes.
 //!
 //! `karyosd` is a process, the binary cargo built from this tree, as in
 //! `tests/karyosd_product_harness.rs`, whose steps this follows.
@@ -29,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use karyos::archive::{
     ArchiveConnection, ControlStreams, ListPoll, ListedRecording, ListerConfig, RecordingLister,
-    RecordingState, ReplaySpec, Replayer, ReplayerConfig, ReplayerEvent, Requests, Responses,
+    RecordingState, ReplayRate, ReplaySpec, Replayer, ReplayerConfig, ReplayerEvent, Requests,
+    ResponseCode, Responses,
 };
 use karyos::{
     Client, Context, Lane, MessageLimit, OfferError, RemoteClient, SharedTerms, StreamId,
@@ -45,6 +48,10 @@ const ARCHIVE_CONTROL: (i32, i32) = (100, 101);
 const REQUESTER: u32 = 0x1427;
 /// The messages published, then replayed.
 const MESSAGES: usize = 16;
+/// The pause between the two halves of the messages: the recording holds
+/// them in two entries, recorded this far apart, so a replay paced far
+/// below the recorded pace holds its second half.
+const PAUSE: Duration = Duration::from_millis(300);
 
 /// `--startup-timeout`, and how long the harness waits for the daemon to
 /// admit it: longer, so a start that misses its deadline is seen as the
@@ -232,7 +239,7 @@ fn next_event(
 }
 
 /// A binding lists a recording of a real `karyosd`'s Archive, replays it,
-/// reads every message back at its position, and stops the replay, with
+/// reads every message back at its position, and stops a replay, with
 /// nothing but `karyos` and its `archive` feature.
 #[test]
 fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
@@ -246,6 +253,9 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
         .unwrap();
     let mut sent = Vec::with_capacity(MESSAGES);
     for index in 0..MESSAGES {
+        if index == MESSAGES / 2 {
+            std::thread::sleep(PAUSE);
+        }
         let payload = format!("order {index:02}").into_bytes();
         let start = Instant::now();
         let accepted = loop {
@@ -323,18 +333,54 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
     }
     assert_eq!(read, sent, "the replay is the recording, at its positions");
 
-    // The C ABI's stop of a replay, then its close.
+    // A second replay, at one millionth of the recorded pace: its second
+    // half is due days after its first, so it stays live until stopped.
+    let mut paced = ReplaySpec::new(recording.recording_id, recording.start, TARGET);
+    paced.rate = ReplayRate::Scaled { ppm: 1 };
     let asked = replayer
-        .stop(replay_id, Instant::now())
+        .start(&paced, Instant::now())
+        .map_err(karyos::Error::from)
+        .unwrap();
+    let held = match next_event(&mut client, &mut replayer) {
+        ReplayerEvent::Started {
+            request, replay_id, ..
+        } => {
+            assert_eq!(request, asked);
+            replay_id
+        }
+        other => panic!("the paced replay did not start: {other:?}"),
+    };
+    assert_ne!(held, replay_id);
+
+    // The C ABI's stop of a replay.
+    let asked = replayer
+        .stop(held, Instant::now())
         .map_err(karyos::Error::from)
         .unwrap();
     match next_event(&mut client, &mut replayer) {
         ReplayerEvent::Stopped {
             request,
             replay_id: stopped,
-        } => assert_eq!((request, stopped), (asked, replay_id)),
-        other => panic!("the replay did not stop: {other:?}"),
+        } => assert_eq!((request, stopped), (asked, held)),
+        other => panic!("the paced replay did not stop: {other:?}"),
     }
+
+    // The first replay ended by itself once it had delivered the whole
+    // recording: the Archive no longer knows it.
+    let asked = replayer
+        .stop(replay_id, Instant::now())
+        .map_err(karyos::Error::from)
+        .unwrap();
+    match next_event(&mut client, &mut replayer) {
+        ReplayerEvent::Refused {
+            request,
+            code: ResponseCode::UnknownReplay,
+            ..
+        } => assert_eq!(request, asked),
+        other => panic!("the drained replay did not end by itself: {other:?}"),
+    }
+
+    // The C ABI's close.
     drop(replay);
     drop(targets);
     let (requests, responses) = replayer.into_transports();
