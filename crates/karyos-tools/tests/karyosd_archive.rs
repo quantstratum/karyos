@@ -1322,8 +1322,10 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
         &trace_clock,
         "--archive-time-requirement",
         &requirement,
+        // Longer than this test's feed takes to publish past a range: the
+        // ranges are produced while the daemon runs (karyos#1390).
         "--archive-calibration-wait",
-        "10s",
+        "30s",
         "--archive-seal-interval",
         "200ms",
     ]);
@@ -1521,8 +1523,11 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
             "50:1",
             "--archive-trace-clock",
             &trace_clock,
+            // Longer than this test's feed takes to publish past a range:
+            // the ranges are produced while the daemon runs
+            // (karyos#1390).
             "--archive-calibration-wait",
-            "10s",
+            "30s",
             "--archive-seal-interval",
             "200ms",
         ],
@@ -1554,13 +1559,13 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     drop(traced);
     // karyos#1377: the trace recording is stopped over the control
     // streams while karyosd runs. A record is reported when its entry is
-    // produced, so once its range is sealed; karyosd's trace recording is
-    // durable per segment of 128 MiB, about 466,000 records of 288 bytes,
-    // and a shorter one has its only seal at its stop (karyos#1390): this
-    // stop is one. Both lines are waited for before the daemon's own
-    // stop, so they come from the reading in the daemon's cycle; the
-    // reading at its shutdown, which writes the same lines for a
-    // recording the daemon's stop ends, cannot stand in for it here.
+    // produced, so once its range is sealed and the journal has published
+    // past it: the first line while the recording runs (karyos#1390), the
+    // totals at its stop, and this stop is one. Both lines are waited for
+    // before the daemon's own stop, so they come from the reading in the
+    // daemon's cycle; the reading at its shutdown, which writes the
+    // totals of a recording the daemon's stop ends, cannot stand in for
+    // it here.
     let mut control = connect(&dir);
     let listing = list(&mut control);
     let trace_recording = listing
@@ -1675,6 +1680,514 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     );
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What `karyosd` logs, once, when its start found no calibration of the
+/// declared trace clock newer than the calibration wait in the
+/// calibration journal (karyos#1390).
+const STALE_FEED: &str =
+    "the calibration journal held no calibration of the trace clock newer than";
+
+/// The bytes of the files under `path`, 0 when it does not exist.
+fn bytes_under(path: &Path) -> u64 {
+    let mut bytes = 0;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(read) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => pending.push(entry.path()),
+                Ok(meta) => bytes += meta.len(),
+                Err(_) => {}
+            }
+        }
+    }
+    bytes
+}
+
+/// A `karyosd` with a trace recording, a declared trace clock (domain 5)
+/// and a calibration journal, as the tests of karyos#1390 start it: its
+/// directories under `root`, which is made new.
+struct TraceClocked {
+    dir: PathBuf,
+    root: PathBuf,
+    archive: PathBuf,
+    journal: PathBuf,
+    tracking: PathBuf,
+    time_anchors: PathBuf,
+    granularity: u64,
+    /// The daemon's arguments past [`Daemon::start`]'s own.
+    args: Vec<String>,
+}
+
+impl TraceClocked {
+    /// The directories of the test `name` and the arguments, with `extra`
+    /// after them.
+    fn new(name: &str, extra: &[&str]) -> Self {
+        use karyos_archive::disk::StdDisk;
+        use karyos_archive::integrity::anchor::LedgerAnchorStore;
+
+        let dir = dir(name);
+        let root = dir.with_extension("root");
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("archive");
+        let journal = root.join("calibrations");
+        let time_anchors = root.join("time-anchors");
+        for path in [&archive, &time_anchors] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        // The entries' anchor store must be there for verify to read it.
+        drop(LedgerAnchorStore::open(StdDisk, &time_anchors, OPERATOR).unwrap());
+        let tracking = root.join("tracking");
+        std::fs::write(
+            &tracking,
+            "A29FC87B,ntp.example,2,1700000000.0,0.000001,0,0,0,0.001,0.002,0.0001,0.0002,64,Normal\n",
+        )
+        .unwrap();
+        let granularity = trace_granularity_ns();
+        let mut args: Vec<String> = [
+            "--record",
+            &format!("{STREAM}:{SESSION}"),
+            "--archive-time-evidence",
+            "--archive-calibration-journal",
+            journal.to_str().unwrap(),
+            "--archive-trace-record",
+            "50:1",
+            "--archive-trace-clock",
+            &format!("5:boot:{granularity}"),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        Self {
+            dir,
+            root,
+            archive,
+            journal,
+            tracking,
+            time_anchors,
+            granularity,
+            args,
+        }
+    }
+
+    /// Starts the daemon on the driver directory `dir`, its log in `log`.
+    fn start(&self, dir: &Path, log: &Path) -> Daemon {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        Daemon::start(dir, &self.archive, &args, log)
+    }
+
+    /// `karyos-catalog verify --time-requirement` of the archive, as
+    /// anyone runs it: its standard output.
+    fn verify(&self) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+            .arg("verify")
+            .arg(&self.archive)
+            .arg("--time-requirement")
+            .arg(format!("1000000000:{}", self.granularity))
+            .arg("--time-anchors")
+            .arg(format!(
+                "{}={}",
+                hex(&OPERATOR),
+                self.time_anchors.display()
+            ))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// The id of the trace recording of the running daemon.
+    fn trace_recording(&self) -> u64 {
+        let mut control = connect(&self.dir);
+        let listing = list(&mut control);
+        listing
+            .recordings
+            .iter()
+            .find(|recorded| recorded.stream_id == 50)
+            .map(|recorded| recorded.recording_id)
+            .unwrap_or_else(|| panic!("{listing:?}"))
+    }
+
+    fn remove(&self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// karyos#1390: the trace recording gets its time evidence, and the
+/// first warning of a record past the declared granularity
+/// (karyos#1377), while `karyosd` runs. Its trace recording is durable at
+/// each seal interval, so its records are sealed within about two of
+/// them, and their entries are produced once the calibration journal has
+/// published past them. One client publishes within one calibration and
+/// one UTC reference, observations that state the declared granularity
+/// and then observations that state 1 ns more; the later calibration and
+/// reference follow. The entries reach the time evidence store and the
+/// warning the log before anything stops the recording or the daemon;
+/// the totals, which follow a stop, are not there yet. When the trace
+/// recording was durable per segment of 128 MiB, a run of this size had
+/// neither before its stop, and a daemon that was killed had none at
+/// all.
+#[test]
+fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, entries_dir, read_sealed};
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    // The wait is longer than this test's feed takes to publish past a
+    // range, on a host however slow.
+    let run = TraceClocked::new(
+        "evidence-while-running",
+        &[
+            "--archive-calibration-wait",
+            "30s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+    );
+    let (archive, journal, tracking) = (&run.archive, &run.journal, &run.tracking);
+    let log_path = run.root.join("daemon.log");
+    let granularity = run.granularity;
+    let mut daemon = run.start(&run.dir, &log_path);
+    let uncertainty = Arc::new(AtomicU64::new(granularity));
+    let mut traced = Traced::with_clock(
+        &run.dir,
+        StatedUncertainty {
+            clock: karyos_trace::HostMonotonicClock::new(1),
+            uncertainty: Arc::clone(&uncertainty),
+        },
+    );
+    traced.connected();
+
+    // One calibration and one UTC reference valid over every record.
+    reference_now(journal, tracking, 60_000);
+    let c1 = calibrate_monotonic(journal, 5_000);
+    let evidence = entries_dir(archive);
+    let before = bytes_under(&evidence);
+    // Within the granularity, then 1 ns past it.
+    traced.publish(20);
+    uncertainty.store(granularity + 1, Ordering::Relaxed);
+    traced.publish(20);
+    assert!(karyos_sys::host_clock::host_monotonic_ns() < c1, "C1 ended");
+    // The later records, past every observation.
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(journal, 5_000);
+    reference_now(journal, tracking, 10_000);
+
+    // While the daemon runs and the recording is active: the entries in
+    // the store, and the first line.
+    until(
+        &mut daemon,
+        &log_path,
+        "time evidence entries of the trace recording while karyosd runs",
+        || bytes_under(&evidence) > before,
+    );
+    until(
+        &mut daemon,
+        &log_path,
+        "the first record past the granularity while karyosd runs",
+        || log(&log_path).contains(PAST_FIRST),
+    );
+    let running = log(&log_path);
+    assert!(!running.contains(PAST_TOTALS), "{running}");
+    // No calibration journal existed when this daemon started, and its
+    // first cycle said so, once.
+    assert_eq!(
+        running
+            .lines()
+            .filter(|line| line.contains(STALE_FEED))
+            .count(),
+        1,
+        "{running}"
+    );
+    let active = run.trace_recording();
+    drop(traced);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+
+    // Once each, whatever the 20 records; the totals at the daemon's stop.
+    let text = log(&log_path);
+    let lines =
+        |what: &str| -> Vec<&str> { text.lines().filter(|line| line.contains(what)).collect() };
+    let (first, totals) = (lines(PAST_FIRST), lines(PAST_TOTALS));
+    assert_eq!((first.len(), totals.len()), (1, 1), "{text}");
+    for line in [first[0], totals[0]] {
+        assert!(line.contains(&format!("recording={active} ")), "{text}");
+    }
+    assert!(totals[0].contains("records=20 "), "{text}");
+    // The records within the granularity have entries of the declared
+    // clock, bounded; the others entries of no clock.
+    let entries = read_sealed(StdDisk, archive).unwrap();
+    let (bounded, unbounded): (Vec<&Entry>, Vec<&Entry>) = entries
+        .iter()
+        .partition(|entry| entry.bound_max_ns != NO_BOUND);
+    assert!(!bounded.is_empty() && !unbounded.is_empty(), "{entries:#?}");
+    for entry in &bounded {
+        assert_eq!(entry.recording, active, "{entries:#?}");
+        assert_eq!(entry.clock[..4], [0, 0, 0, 5], "{entries:#?}");
+    }
+    run.remove();
+}
+
+/// karyos#1390, with the recovery seals of karyos#1391: what a kill
+/// leaves of the trace recording once it has seals, and what the next
+/// start makes of it. Three batches: the first has its later calibration
+/// and reference, so its entries are produced while the daemon runs; the
+/// second is sealed and waits for a calibration that never comes; the
+/// third is written just before `SIGKILL`.
+///
+/// After the kill `karyos-catalog verify --time-requirement` reports the
+/// first batch by its entries and the second `uncovered no_evidence`:
+/// sealed without entries, and never backfilled (ADR-0117 point 9). The
+/// next start seals whatever the kill left unsealed, as that start found
+/// it, and produces nothing for the earlier run: verify then reports the
+/// same entries, and every byte of the recording past them `uncovered
+/// no_evidence`, none of it `unsealed`. The daemon carries the
+/// operator's time requirement, as a recording must for verify to name
+/// its uncovered ranges.
+#[test]
+fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    let granularity = trace_granularity_ns();
+    let run = TraceClocked::new(
+        "evidence-after-a-kill",
+        &[
+            "--archive-time-requirement",
+            &format!("5:1000000000:{granularity}"),
+            "--archive-calibration-wait",
+            "30s",
+            "--archive-seal-interval",
+            "200ms",
+        ],
+    );
+    let (archive, journal, tracking) = (&run.archive, &run.journal, &run.tracking);
+    let log_path = run.root.join("first.log");
+    let mut daemon = run.start(&run.dir, &log_path);
+    let mut traced = Traced::new(&run.dir);
+    traced.connected();
+
+    // The first batch, within one calibration, then the later records.
+    reference_now(journal, tracking, 60_000);
+    let c1 = calibrate_monotonic(journal, 5_000);
+    let evidence = karyos_archive::integrity::time_evidence::entries_dir(archive);
+    let before = bytes_under(&evidence);
+    traced.publish(20);
+    assert!(karyos_sys::host_clock::host_monotonic_ns() < c1, "C1 ended");
+    monotonic_past(c1);
+    let _ = calibrate_monotonic(journal, 5_000);
+    reference_now(journal, tracking, 10_000);
+    until(
+        &mut daemon,
+        &log_path,
+        "the entries of the first batch while karyosd runs",
+        || bytes_under(&evidence) > before,
+    );
+    let recording = run.trace_recording();
+    // The second batch: sealed while the daemon runs, each seal one more
+    // record of the integrity journal, and no calibration after it.
+    let sealed = |archive: &Path| {
+        std::fs::metadata(archive.join("integrity.journal")).map_or(0, |meta| meta.len())
+    };
+    let seals = sealed(archive);
+    traced.publish(20);
+    until(&mut daemon, &log_path, "a seal of the second batch", || {
+        sealed(archive) > seals
+    });
+    // What the mirror still holds of it is sealed in the intervals that
+    // follow; then the third batch and the kill.
+    std::thread::sleep(Duration::from_millis(1_000));
+    let produced = bytes_under(&evidence);
+    traced.publish(20);
+    std::thread::sleep(Duration::from_millis(20));
+    daemon.0.kill().unwrap();
+    let _ = daemon.0.wait().unwrap();
+    drop(traced);
+    // No entry was produced for the second batch or the third.
+    assert_eq!(bytes_under(&evidence), produced);
+
+    // `[start, end)` of each line of `shown` that begins with `prefix`
+    // and holds `mark`.
+    let ranges = |shown: &str, prefix: &str, mark: &str| -> Vec<(u64, u64)> {
+        shown
+            .lines()
+            .filter(|line| line.starts_with(prefix) && line.contains(mark))
+            .map(|line| {
+                let inside = line
+                    .split_once('[')
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map(|(inside, _)| inside)
+                    .unwrap_or_else(|| panic!("{line}"));
+                let (start, end) = inside.split_once(", ").unwrap_or_else(|| panic!("{line}"));
+                (start.parse().unwrap(), end.parse().unwrap())
+            })
+            .collect()
+    };
+    let time = format!("time recording {recording} [");
+    let integrity = format!("recording {recording} [");
+
+    let killed = run.verify();
+    // The first batch: entries of the declared clock, from the
+    // recording's first byte.
+    let entries = ranges(&killed, &time, " clock 5:");
+    assert!(!entries.is_empty(), "{killed}");
+    assert_eq!(entries[0].0, 0, "{killed}");
+    let covered = entries.iter().map(|(_, end)| *end).max().unwrap_or(0);
+    // The second: sealed, without entries, from where the entries end.
+    let uncovered = ranges(&killed, &time, " uncovered no_evidence");
+    assert_eq!(uncovered.len(), 1, "{killed}");
+    assert_eq!(uncovered[0].0, covered, "{killed}");
+    let sealed_end = ranges(&killed, &integrity, " seal=")
+        .iter()
+        .map(|(_, end)| *end)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(uncovered[0].1, sealed_end, "{killed}");
+
+    // The next start, on a driver directory of its own.
+    let second = dir("evidence-after-a-kill-second");
+    let second_log = run.root.join("second.log");
+    let mut daemon = run.start(&second, &second_log);
+    until(&mut daemon, &second_log, "the start line", || {
+        log(&second_log).contains("karyosd started")
+    });
+    // The first cycle logs what the start sealed.
+    until(&mut daemon, &second_log, "the recovery seals", || {
+        log(&second_log).contains(SEALED_AT_RECOVERY)
+    });
+    assert!(daemon.stop().success(), "{}", log(&second_log));
+
+    let restarted = run.verify();
+    // The entries are the same, and nothing was produced for the earlier
+    // run's recording.
+    assert_eq!(
+        ranges(&restarted, &time, " clock 5:"),
+        entries,
+        "{restarted}"
+    );
+    // Every byte past them is under a seal, none `unsealed`, and is
+    // reported uncovered to the recording's end.
+    assert!(
+        ranges(&restarted, &integrity, " unsealed").is_empty(),
+        "{restarted}"
+    );
+    let end = ranges(&restarted, &integrity, " seal=")
+        .iter()
+        .map(|(_, end)| *end)
+        .max()
+        .unwrap_or(0);
+    assert!(end >= sealed_end, "{restarted}");
+    assert_eq!(
+        ranges(&restarted, &time, " uncovered no_evidence"),
+        [(covered, end)],
+        "{restarted}"
+    );
+    let _ = std::fs::remove_dir_all(&second);
+    run.remove();
+}
+
+/// What the calibration journal holds when a `karyosd` of
+/// [`karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration`]
+/// starts.
+enum StartJournal {
+    /// Never made.
+    Absent,
+    /// One calibration of the trace clock, 300 ms before the start.
+    Calibrated,
+    /// A committed position file of the wrong length, which no read of
+    /// the journal decodes.
+    Damaged,
+}
+
+/// karyos#1390: `karyosd` warns once, in its first cycle, when its start
+/// found no calibration of the declared trace clock newer than the
+/// calibration wait in the calibration journal: none at all, one whose
+/// validity began longer ago, or a journal that could not be read, which
+/// proves nothing either and whose error the line names. With one that
+/// recent it writes no such line.
+#[test]
+fn karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration() {
+    use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
+
+    if karyos_sys::host_clock::time_identity().is_err() {
+        return;
+    }
+    // (the calibration wait, the journal before the start, what the
+    // line says of the newest calibration)
+    let starts = [
+        ("30s", StartJournal::Absent, Some("newest_calibration=none")),
+        ("30s", StartJournal::Calibrated, None),
+        ("100ms", StartJournal::Calibrated, Some(" ms ago")),
+        (
+            "30s",
+            StartJournal::Damaged,
+            Some("newest_calibration=the journal could not be read: Damaged("),
+        ),
+    ];
+    for (index, (wait, journal, newest)) in starts.into_iter().enumerate() {
+        let run = TraceClocked::new(
+            &format!("stale-feed-{index}"),
+            &["--archive-calibration-wait", wait],
+        );
+        match journal {
+            StartJournal::Absent => {}
+            StartJournal::Calibrated => {
+                let _ = calibrate_monotonic(&run.journal, 5_000);
+                // Past the short wait, well within the long one.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            StartJournal::Damaged => {
+                std::fs::create_dir_all(&run.journal).unwrap();
+                std::fs::write(run.journal.join(DURABLE_FILE), [0_u8; 3]).unwrap();
+            }
+        }
+        let log_path = run.root.join("daemon.log");
+        let mut daemon = run.start(&run.dir, &log_path);
+        until(&mut daemon, &log_path, "the start line", || {
+            log(&log_path).contains("karyosd started")
+        });
+        assert_eq!(
+            probe(&run.dir),
+            ("ready".to_owned(), Some(0)),
+            "{}",
+            log(&log_path)
+        );
+        if newest.is_some() {
+            until(&mut daemon, &log_path, "the line of the stale feed", || {
+                log(&log_path).contains(STALE_FEED)
+            });
+        }
+        assert!(daemon.stop().success(), "{}", log(&log_path));
+        let text = log(&log_path);
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(STALE_FEED))
+            .collect();
+        match newest {
+            Some(newest) => {
+                assert_eq!(lines.len(), 1, "{index}:\n{text}");
+                for field in ["WARN", "clock_domain=5 ", newest] {
+                    assert!(lines[0].contains(field), "{index}: {field}: {}", lines[0]);
+                }
+                let wait_ms = if wait == "30s" { 30_000 } else { 100 };
+                assert!(
+                    lines[0].contains(&format!("calibration_wait_ms={wait_ms} ")),
+                    "{index}: {}",
+                    lines[0]
+                );
+            }
+            None => assert!(lines.is_empty(), "{index}:\n{text}"),
+        }
+        run.remove();
+    }
 }
 
 /// ADR-0117 point 5, end to end: a real ring overwrite. karyosd's trace
@@ -3593,8 +4106,11 @@ fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
             "50:1",
             "--archive-trace-clock",
             &trace_clock,
+            // Longer than this test's feed takes to publish past a range:
+            // the ranges are produced while the daemon runs
+            // (karyos#1390).
             "--archive-calibration-wait",
-            "10s",
+            "30s",
             "--archive-seal-interval",
             "200ms",
         ],
