@@ -2629,12 +2629,25 @@ impl<T: TermBytes> Subscription<T> {
     /// A change can come after [`Subscription::image_count`] moved. The
     /// change of a retired image whose clean end is sealed waits until
     /// that end is positioned, so that it carries the position (the
-    /// driver announces the retirement first); it goes without one once
-    /// the subscription has adopted 10 000 times since, which it does at
-    /// each poll and at each call that takes a change. Every later
-    /// change waits behind it, an arrival's too, so the order holds. An
-    /// application that waits for a subscription to have no images
-    /// drains until the retirement's change, not until the count is 0.
+    /// driver announces the retirement first). While it waits, a later
+    /// change waits behind it, an arrival's too, and they come in order:
+    /// for as long as the hold has room, which is reserved for three
+    /// times [`Context::max_images`] changes. With the hold full, a
+    /// later change is queued at once, ahead of the ones that wait, and
+    /// a retirement goes at once without its position. A retirement at
+    /// the front of the hold goes without a position once the
+    /// subscription has adopted 10 000 times with it there, which it
+    /// does at each poll and at each call that takes a change; one
+    /// behind it starts that count when it reaches the front. A
+    /// subscription that closes queues every held change at once.
+    ///
+    /// So the count and the changes answer two questions. The count at 0
+    /// says that no image is polled now, not that the retirements were
+    /// reported; one image's retirement, known by its `image_id`, says
+    /// that this image is reported, not that no other is attached. An
+    /// application that needs both checks both, and minds
+    /// [`Subscription::image_changes_lost`], since a dropped change is
+    /// not seen.
     pub fn image_changes(&mut self, each: &mut dyn FnMut(ImageChange)) {
         while let Some(change) = self.next_image_change() {
             each(change);

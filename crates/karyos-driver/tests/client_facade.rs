@@ -1783,7 +1783,8 @@ fn a_release_whose_removal_cannot_be_sent_is_counted() {
 /// It waits for the changes it asserts, not for the image count
 /// (karyos#1414): the count is what a poll reads now, and a retirement's
 /// change comes after it when the image's clean end is not positioned yet
-/// (karyos#1067), with every later change behind it.
+/// (karyos#1067), with the changes after it behind it while the hold has
+/// room, as it has here.
 #[test]
 fn a_network_subscription_reports_its_image_changes() {
     for drain in [true, false] {
