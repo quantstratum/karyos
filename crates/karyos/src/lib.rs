@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Public facade: the SPEC §10 client API and `karyos::Error`. The
-//! Archive and the Cluster are `karyos-archive`'s and `karyos-cluster`'s;
-//! this facade re-exports neither.
+//! Public facade: the SPEC §10 client API and `karyos::Error`, and,
+//! behind two features that are off by default, the Archive's client
+//! (`karyos::archive`, feature `archive`) and the Cluster's client
+//! (`karyos::cluster`, feature `cluster`; alpha, with no compatibility
+//! promise yet). See [The Archive and the Cluster](#the-archive-and-the-cluster).
 //!
 //! Start at [`Client`]: a [`Context`] names the driver, and the client
 //! adds publications and subscriptions by channel URI. A [`Publication`]
@@ -53,9 +55,26 @@
 //! [`embedded`] holds the low-level API the driver, the benchmarks and
 //! the simulator use: the client conductor and the per-lane handles with
 //! their outcome enums. It is not part of this facade's supported surface
-//! (owner decision D83 of 2026-12-05). The facade re-exports no Archive or
-//! Cluster API: a product uses `karyos-archive` and `karyos-cluster`
-//! directly.
+//! (owner decision D83 of 2026-12-05).
+//!
+//! # The Archive and the Cluster
+//!
+//! Two features, both off by default, add the client side of the Archive
+//! and of the Cluster (SPEC §14, ADR-0007, karyos#1427). Without them the
+//! facade depends on `karyos-client` and `thiserror` alone, and a product
+//! compiles neither.
+//!
+//! - `archive` adds `karyos::archive`: the Archive's client a product or a
+//!   language binding needs to list an Archive's recordings and replay
+//!   them, the calls the C ABI's `karyos_archive_*` wrap. Its errors are
+//!   variants of [`Error`].
+//! - `cluster` adds `karyos::cluster`: the Cluster's client, the calls the
+//!   C ABI's `karyos_cluster_client_*` wrap, and none of the node, the
+//!   consensus core or the administration. It is alpha, with no
+//!   compatibility promise yet. Its errors are variants of [`Error`].
+//!
+//! Every type a signature of the two modules names is exported by them or
+//! by the facade, as for the rest of it (below).
 //!
 //! # Conflated views
 //!
@@ -269,6 +288,83 @@ pub mod embedded {
     };
 }
 
+/// The Archive's client (feature `archive`; SPEC §14, ADR-0007,
+/// karyos#1427): what a product or a language binding needs to list the
+/// recordings of an Archive and replay them, over its control streams.
+///
+/// [`ArchiveConnection::open`](crate::archive::ArchiveConnection::open) opens
+/// the control streams ([`ControlStreams`](crate::archive::ControlStreams)) on a
+/// [`Client`]. Their two transports drive a
+/// [`RecordingLister`](crate::archive::RecordingLister), which pages the catalog
+/// ([`ListPoll`](crate::archive::ListPoll),
+/// [`ListedRecording`](crate::archive::ListedRecording)), and a
+/// [`Replayer`](crate::archive::Replayer), which starts and stops replays
+/// ([`ReplaySpec`](crate::archive::ReplaySpec),
+/// [`ReplayerEvent`](crate::archive::ReplayerEvent)); a replay arrives on its
+/// target stream, which the client subscribes to. These are the calls the
+/// C ABI's `karyos_archive_connect`, `_list`, `_replay`, `_stop_replay`
+/// and `_close` wrap. [`ArchiveClient`](crate::archive::ArchiveClient) is the
+/// [`ReplayProvider`] a [`RejoiningSubscription`] rejoins through.
+///
+/// Two types its signatures name are exported only in [`embedded`], as
+/// for the rest of the facade: the request transport's concurrent
+/// publication and the subscription a
+/// [`ReplayTargets`](crate::archive::ReplayTargets) returns.
+///
+/// The Archive itself (its agent, storage, integrity journals, retention
+/// and replication) is not part of the facade: it stays in
+/// `karyos-archive`.
+#[cfg(feature = "archive")]
+pub mod archive {
+    pub use karyos_archive::catalog::{FailKind, SourceIncarnation, Stop, StopReason};
+    pub use karyos_archive::client::connection::{
+        ArchiveConnection, ControlStreams, OpenError, Requests, Responses,
+    };
+    pub use karyos_archive::client::list::{
+        ListPoll, ListedRecording, ListerConfig, Listing, RecordingLister,
+    };
+    pub use karyos_archive::client::replay::{
+        ReplaySpec, Replayer, ReplayerConfig, ReplayerError, ReplayerEvent, RequestId,
+    };
+    pub use karyos_archive::client::{
+        ArchiveClient, ClientConfig, ConfigError, ControlRequests, ControlResponses, ReplayTargets,
+    };
+    pub use karyos_archive::control::{
+        MAX_CHANNEL, MAX_LIST_COUNT, MAX_SCALE_PPM, RecordingState, ReplayRate, ResponseCode,
+    };
+    pub use karyos_archive::segment::{Geometry, HeaderProblem, SegmentError};
+}
+
+/// The Cluster's client (feature `cluster`; SPEC §14, ADR-0007,
+/// karyos#1427). **Alpha, with no compatibility promise yet.**
+///
+/// [`ClusterClient`](crate::cluster::ClusterClient) is a client's side of a
+/// Cluster session, independent of the transport: the calls the C ABI's
+/// `karyos_cluster_client_*` wrap. A client opens with
+/// [`ClusterClient::new`](crate::cluster::ClusterClient::new) and
+/// [`registered`](crate::cluster::ClusterClient::registered), sends with
+/// [`submit`](crate::cluster::ClusterClient::submit) and
+/// [`retry`](crate::cluster::ClusterClient::retry), each of which returns the
+/// [`Send`](crate::cluster::Send) to offer on a [`Publication`], and is answered
+/// through [`replied`](crate::cluster::ClusterClient::replied) and
+/// [`timed_out`](crate::cluster::ClusterClient::timed_out), which report
+/// [`Event`](crate::cluster::Event)s. It follows a failover across generations
+/// with [`leader_changed`](crate::cluster::ClusterClient::leader_changed) and
+/// [`generation`](crate::cluster::ClusterClient::generation).
+///
+/// The node, the consensus core, the service container and the
+/// administration are not part of the facade: they stay in
+/// `karyos-cluster`.
+#[cfg(feature = "cluster")]
+pub mod cluster {
+    pub use karyos_cluster::client::{
+        Accepted, Answer, ClusterClient, Delivery, Event, Key, RegisterError, Reply, Send, Stamp,
+        SubmitError,
+    };
+    pub use karyos_cluster::cluster_identity::ClusterId;
+    pub use karyos_cluster::dedup::{DedupConfig, Registered, Request};
+}
+
 /// Every error of the public Karyos API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -289,4 +385,25 @@ pub enum Error {
     /// A facade subscription's poll failed or the subscription is closed.
     #[error(transparent)]
     Subscription(#[from] SubscriptionError),
+    /// An Archive's control streams could not be opened (feature
+    /// `archive`).
+    #[cfg(feature = "archive")]
+    #[error(transparent)]
+    ArchiveOpen(#[from] archive::OpenError),
+    /// A replay could not be requested (feature `archive`).
+    #[cfg(feature = "archive")]
+    #[error(transparent)]
+    Replay(#[from] archive::ReplayerError),
+    /// An Archive client's settings were refused (feature `archive`).
+    #[cfg(feature = "archive")]
+    #[error(transparent)]
+    ArchiveConfig(#[from] archive::ConfigError),
+    /// A Cluster request could not be sent (feature `cluster`).
+    #[cfg(feature = "cluster")]
+    #[error(transparent)]
+    ClusterSubmit(#[from] cluster::SubmitError),
+    /// A Cluster session's registration was refused (feature `cluster`).
+    #[cfg(feature = "cluster")]
+    #[error(transparent)]
+    ClusterRegister(#[from] cluster::RegisterError),
 }

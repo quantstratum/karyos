@@ -53,7 +53,7 @@ impl ControlStreams {
 
 /// Why an [`ArchiveConnection`] could not be opened: which stream the
 /// client could not take, and the client's error.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
     /// The request stream: absent, not concurrent, or the driver refused.
