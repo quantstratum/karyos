@@ -372,7 +372,8 @@ const OPS: &[Op] = &[
         "publication.poll_outcomes",
         &["publication"],
         &["lane", "limit", "until"],
-        &["delivered"],
+        // The last record's kind and start (karyos#1429).
+        &["delivered", "last_kind", "last_start"],
         &["guarded-publication"],
     ),
     op("publication.close", &["publication"], &[], &[], &[]),
@@ -2918,11 +2919,18 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
         (
             "op-network-channel.kcs",
             false,
-            &[(
-                "a driver without its network",
-                "op driver.create_networked",
-                "op driver.create",
-            )],
+            &[
+                (
+                    "a driver without its network",
+                    "op driver.create_networked",
+                    "op driver.create",
+                ),
+                (
+                    "the two messages delivered in the other order",
+                    "payload=\"first\"\nexpect ok lane=0 position=$first\nop publication.offer publication=$publication payload=\"second\"",
+                    "payload=\"second\"\nexpect ok lane=0 position=$first\nop publication.offer publication=$publication payload=\"first\"",
+                ),
+            ],
         ),
         (
             "op-network-lanes.kcs",

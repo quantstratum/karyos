@@ -1,11 +1,11 @@
 # A guarded publication's rate limit, required from B2 (karyos#1429): the
 # runner's karyosd guards stream 27 with guard `limits`, open at start,
 # and limits each publication to a burst of two messages at one a second
-# (FORMAT.md, Remote driver). Two offers at once are accepted and each
-# reads its `Submitted` outcome record; the third answers rate_limited,
-# appends nothing and reads no record. A closed guard's `gated` is not
-# reached through a binding: no op closes a guard, and karyosd opens each
-# guard at start (index.txt, guarded publications).
+# (FORMAT.md, Remote driver). Two offers at once are accepted, and each
+# reads its own `submitted` outcome record, in order; the third answers
+# rate_limited, appends nothing and reads no record. A closed guard's
+# `gated` is not reached through a binding: no op closes a guard, and
+# karyosd opens each guard at start (index.txt, guarded publications).
 format 2
 id op.network.guarded
 abi 0.1
@@ -17,13 +17,15 @@ feature guarded-publication
 op publication.add client=$remote_client stream_id=27
 expect ok publication=$limited
 op publication.offer publication=$limited payload="first"
-expect ok
+expect ok lane=0 position=$first
 op publication.offer publication=$limited payload="second"
-expect ok
+expect ok lane=0 position=$second
 op publication.offer publication=$limited payload="third"
 expect status=rate_limited
-op publication.poll_outcomes publication=$limited limit=8 until=2
-expect ok delivered=2
+op publication.poll_outcomes publication=$limited limit=1 until=1
+expect ok delivered=1 last_kind="submitted" last_start=$first
+op publication.poll_outcomes publication=$limited limit=1 until=1
+expect ok delivered=1 last_kind="submitted" last_start=$second
 op publication.poll_outcomes publication=$limited limit=8
 expect ok delivered=0
 op publication.close publication=$limited

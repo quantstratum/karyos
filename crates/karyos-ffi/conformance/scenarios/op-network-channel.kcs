@@ -31,8 +31,10 @@ op publication.offer publication=$publication payload="first"
 expect ok lane=0 position=$first
 op publication.offer publication=$publication payload="second"
 expect ok lane=0 position>=$first
-op subscription.poll subscription=$reading limit=8 until=2
-expect ok delivered=2 last="second" last_lane=0 last_length=6
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="first" last_lane=0 last_length=5
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="second" last_lane=0 last_length=6
 op subscription.poll subscription=$reading limit=8
 expect ok delivered=0
 op publication.close publication=$publication

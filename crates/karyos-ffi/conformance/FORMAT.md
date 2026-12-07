@@ -364,7 +364,7 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `publication.claim` | `publication`, `length`, [`lane`] | `claim` | `claim-retry` |
 | `claim.commit` | `claim` | `lane`, `position` | `claim-retry` |
 | `claim.abort` | `claim` | none | `claim-retry` |
-| `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered` | `guarded-publication` |
+| `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered`, `last_kind` and `last_start` (the last record delivered, when there is one: its `KARYOS_OUTCOME_*` kind in lower case without the prefix, `"other"` for a kind the header does not define, and its `start`, the position of the offer it reports; karyos#1429) | `guarded-publication` |
 | `publication.close` | `publication` | none | |
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
 | `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429) | |

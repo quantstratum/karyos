@@ -746,14 +746,31 @@ impl Adapter {
                 }
                 let handle = self.objects[publication].handle;
                 let (lane, limit) = (args.narrow("lane", Some(0)), args.narrow("limit", Some(1)));
+                // The last record delivered, by the last poll that delivered
+                // one (karyos#1429).
+                let mut last: Option<abi::Outcome> = None;
                 let poll = || {
                     let (status, delivered, records) =
                         abi::publication_poll_outcomes(handle, lane, limit);
                     assert_eq!(usize::try_from(delivered).unwrap(), records.len(), "{at}");
+                    if let Some(record) = records.last() {
+                        last = Some(*record);
+                    }
                     (status, delivered)
                 };
                 let (status, delivered) = self.poll_until(&args, publication, poll, at);
-                self.counted(status, "delivered", delivered, at)
+                let mut answer = self.counted(status, "delivered", delivered, at);
+                if let (Answer::Ok(results), Some(record)) = (&mut answer, last) {
+                    results.insert(
+                        "last_kind".to_owned(),
+                        Value::Text(outcome_kind(record.kind).to_owned()),
+                    );
+                    results.insert(
+                        "last_start".to_owned(),
+                        Value::Integer(i128::from(record.start)),
+                    );
+                }
+                answer
             }
             "subscription.add" => {
                 let client = args.object("client");
@@ -1174,6 +1191,24 @@ impl Adapter {
             ("lane", Value::Integer(i128::from(lane))),
             ("position", Value::Integer(i128::from(position))),
         ]))
+    }
+}
+
+/// An outcome record's kind as `poll_outcomes` answers it: the header's
+/// `KARYOS_OUTCOME_*` name in lower case without its prefix, or `"other"`
+/// for a kind a newer library added (FORMAT.md, Ops).
+fn outcome_kind(kind: u32) -> &'static str {
+    match kind {
+        1 => "submitted",
+        2 => "confirmed_cancelled",
+        3 => "unknown",
+        4 => "rejected",
+        5 => "aborted",
+        16 => "range",
+        17 => "interrupted",
+        18 => "ended",
+        19 => "outcomes_lost",
+        _ => "other",
     }
 }
 
