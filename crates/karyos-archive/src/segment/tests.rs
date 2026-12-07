@@ -3287,3 +3287,45 @@ fn a_read_only_open_removes_what_a_purge_or_a_restore_left_unrenamed() {
         assert!(raw.open_read(path).is_err(), "{} is left", path.display());
     }
 }
+
+/// karyos#1407 with karyos#1398: [`SegmentStore::can_purge_to`] agrees
+/// with [`SegmentStore::purge_before`] on a store opened stopped: no
+/// position, though a store recovery opens takes the same ones.
+#[test]
+fn can_purge_to_agrees_with_purge_before_on_a_store_opened_stopped() {
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    for position in [0, 128, 256, 320] {
+        assert!(!store.can_purge_to(position), "{position}");
+        assert!(
+            matches!(
+                store.purge_before(position),
+                Err(SegmentError::Stopped {
+                    recording: RECORDING
+                })
+            ),
+            "{position}"
+        );
+    }
+    drop(store);
+    let recovered = SegmentStore::recover(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap()
+    .store;
+    for position in [128, 256] {
+        assert!(recovered.can_purge_to(position), "{position}");
+    }
+}

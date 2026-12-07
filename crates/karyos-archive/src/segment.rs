@@ -2020,10 +2020,13 @@ impl<D: Disk> SegmentStore<D> {
     /// created, or the written end on a segment boundary, whose segment
     /// the purge creates first when that end is also durable (karyos#1398).
     /// Checked before a purge's intent is journalled, so
-    /// the deletion never fails after it.
+    /// the deletion never fails after it. Never on a store opened by
+    /// [`SegmentStore::open_stopped`], whose purge is refused with
+    /// [`SegmentError::Stopped`] (karyos#1407).
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
         !self.failed
+            && !self.stopped
             && position >= self.start
             && position <= self.durable
             && (position == self.start
