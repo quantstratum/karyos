@@ -1392,6 +1392,18 @@ struct Network<T: TermBytes> {
     rejoin: RejoinPolicy,
 }
 
+impl<T: TermBytes> Network<T> {
+    /// Hands an attached image to its subscription through `inbox`. When
+    /// the subscription was dropped after the client reached the inbox (on
+    /// another thread), the image comes back: its slot is freed and its
+    /// handle returned, for the client to release (karyos#1431).
+    fn hand_over(&mut self, inbox: &Inbox<T>, image: Image<T>) -> Option<ClientSubscription<T>> {
+        let image = inbox.arrive(image)?;
+        self.slots.retain(|slot| slot.id != image.id);
+        Some(image.subscription)
+    }
+}
+
 /// An image holding a slot of its network subscription.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
@@ -2312,18 +2324,8 @@ impl<C: Connection> Client<C> {
                     lane,
                     subscription,
                 };
-                if let Some(image) = inbox.arrive(image) {
-                    // Its subscription was dropped after the inbox was
-                    // reached above, on another thread: the image is
-                    // released here and its slot freed (karyos#1431).
-                    network.slots.retain(|slot| slot.id != attach.sequence);
-                    match self.connection.release_subscription(image.subscription) {
-                        ReleaseOutcome::Submitted => {}
-                        ReleaseOutcome::Retry(subscription) => {
-                            self.pending_releases.push(subscription);
-                        }
-                        ReleaseOutcome::Dropped => bump(&mut self.subscription_releases_failed),
-                    }
+                if let Some(subscription) = network.hand_over(&inbox, image) {
+                    self.release(subscription);
                 }
             }
             Err(_) => {
@@ -4570,21 +4572,45 @@ mod tests {
     /// reaches the inbox of a subscription that another thread then drops
     /// (a subscription is `Send`), and the attach it completes arrives
     /// after the drop took what had arrived, before the inbox goes. That
-    /// image goes back to the client to release, not into an inbox nobody
-    /// reads; one that arrived before the drop went to the bin with it.
+    /// image goes back to the client to release, with its slot freed, not
+    /// into an inbox nobody reads; one that arrived before the drop went
+    /// to the bin with it. `attached` does no more than call
+    /// [`Network::hand_over`] and release what comes back.
     #[test]
     fn an_image_attached_while_its_subscription_drops_goes_back_to_the_client() {
         fn send<S: Send>(_: &S) {}
         let (mut subscription, inbox) = network();
         send(&subscription);
         let bin = Arc::clone(&images_of(&mut subscription).released);
-        assert!(inbox.arrive(image(6, 2)).is_none(), "taken by the drop");
+        let slot = |id: u64| Slot {
+            id,
+            image: id,
+            session_id: 2,
+            attached: true,
+        };
+        let mut client_side = Network {
+            registration: 1,
+            inbox: Arc::downgrade(&inbox),
+            released: Arc::clone(&bin),
+            slots: vec![slot(6), slot(7)],
+            closed: false,
+            role: SubscriberRole::Required,
+            rejoin: RejoinPolicy::default(),
+        };
+        assert!(
+            client_side.hand_over(&inbox, image(6, 2)).is_none(),
+            "taken by the drop"
+        );
         // `inbox` is the client's handle, as `attached` holds it after
         // upgrading its weak one, across the drop.
         drop(subscription);
         assert_eq!(bin.lock().unwrap().len(), 1, "the image arrived before");
-        let back = inbox.arrive(image(7, 2));
-        assert_eq!(back.map(|image| image.id), Some(7));
+        assert!(
+            client_side.hand_over(&inbox, image(7, 2)).is_some(),
+            "given back to release"
+        );
+        let slots: Vec<u64> = client_side.slots.iter().map(|slot| slot.id).collect();
+        assert_eq!(slots, [6], "the slot of the image given back is free");
         assert!(inbox.state.lock().unwrap().arrived.is_empty());
     }
 
