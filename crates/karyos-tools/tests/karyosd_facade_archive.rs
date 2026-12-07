@@ -164,8 +164,20 @@ impl Daemon {
         }
     }
 
-    /// `SIGTERM` once the client has left, then an orderly exit.
+    /// `SIGTERM` once the client has left, only to a `karyosd` still
+    /// unreaped, which must still run, then an orderly exit.
     fn stop(mut self) {
+        // A test signals only a child it has not reaped, whose pid is
+        // still its own (CONTRIBUTING.md, "Tests that start processes").
+        // Read here rather than through the workspace's shared helper,
+        // which this file may not name.
+        let exited = self.child.try_wait().unwrap();
+        assert_eq!(
+            exited,
+            None,
+            "karyosd exited before SIGTERM\n{}",
+            self.log()
+        );
         let status = Command::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status()
