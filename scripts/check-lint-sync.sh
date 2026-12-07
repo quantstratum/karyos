@@ -133,13 +133,15 @@ fi
 # grep, egrep or fgrep that follows the bar (`|` or `|&`), also behind
 # `command`, a path, an opening brace or parenthesis, or assignments, and
 # reads its arguments up to a `--`. What it does not see: a grep reached
-# any other way (a function, a variable that holds its name), and an
-# option that follows a quoted `|`, `;`, `&` or `)` among the grep's
-# arguments. It reads words, not shell: a word that looks like such an
-# option inside a quoted pattern, inside a command substitution among the
-# arguments, or after a `#` on the line is reported too, and the rewrite
-# is there for that line as well. Its reach has two limits: it
-# is given scripts/*.sh only (eval/raft-candidates/check.sh sets pipefail
+# any other way (a function, a variable that holds its name); an option
+# that follows a `|`, `;`, `&` or `)` among the grep's arguments, quoted
+# or in a redirection (`grep pattern 2>&1 -q`); and an option after a
+# `--` that is itself an operand (`grep -e -- -q`). It reads words, not
+# shell: a word that looks like such an option inside a quoted pattern,
+# inside a command substitution among the arguments, or after a `#` on
+# the line is reported too, and the rewrite is there for that line as
+# well. Its reach has two limits: it is given scripts/*.sh only
+# (eval/raft-candidates/check.sh sets pipefail
 # too, and has no such pipe), and a file that does not name pipefail is
 # not read even when the scripts that source it set it
 # (scripts/linux-target-volume.sh, which has no such pipe).
@@ -201,6 +203,7 @@ printf '%s\n' \
     'producer BAR grep --quiet pattern' \
     'producer BAR grep -q -- -pattern' \
     'producer BAR grep one BAR grep -q two' \
+    'producer BAR grep -q one && producer BAR grep -c two' \
     'producer BAR grep -l pattern >"$file"' \
     'producer BAR grep --files-with-matches pattern' \
     'producer BAR grep -e pattern -q' \
@@ -237,8 +240,8 @@ printf '%s\n' \
 sed '1d' "$pipe_grep_work/bad.sh" >"$pipe_grep_work/plain.sh"
 pipe_grep_bad="$(pipe_grep "$pipe_grep_work/bad.sh")"
 pipe_grep_good="$(pipe_grep "$pipe_grep_work/good.sh" "$pipe_grep_work/plain.sh")"
-# bad.sh holds 21 commands on 23 lines; each is reported once, on its last line.
-if [ "$(grep -c '' <<<"$pipe_grep_bad")" != 21 ] || [ -n "$pipe_grep_good" ]; then
+# bad.sh holds 22 commands on 24 lines; each is reported once, on its last line.
+if [ "$(grep -c '' <<<"$pipe_grep_bad")" != 22 ] || [ -n "$pipe_grep_good" ]; then
     printf 'lint-sync: the check for a grep that tests a pipe fails its self test:\nreported of the bad forms:\n%s\nreported of the sound forms:\n%s\n' "$pipe_grep_bad" "$pipe_grep_good" >&2
     status=1
 fi
