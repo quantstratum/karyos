@@ -13,11 +13,15 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use karyos_agent::journal::{GapReason, Journal};
+
+use common::Spawned;
 
 fn dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("karyos-signal-{}-{name}", std::process::id()));
@@ -27,25 +31,27 @@ fn dir(name: &str) -> PathBuf {
 }
 
 /// The agent binary on `dir`'s journal, stopping within `stop_timeout_ms`.
-fn spawn_agent(dir: &Path, stop_timeout_ms: u64) -> Child {
-    let child = Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
-        .arg("--api-dir")
-        .arg(dir.join("api"))
-        .arg("--driver")
-        .arg(dir.join("driver"))
-        .arg("--journal")
-        .arg(dir.join("journal"))
-        .arg("--role")
-        .arg(format!("{}=viewer", karyos_sys::ipc::own_uid()))
-        .arg("--refresh-ms")
-        .arg("10")
-        .arg("--stop-timeout-ms")
-        .arg(stop_timeout_ms.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+fn spawn_agent(dir: &Path, stop_timeout_ms: u64) -> Spawned {
+    let child = Spawned(
+        Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
+            .arg("--api-dir")
+            .arg(dir.join("api"))
+            .arg("--driver")
+            .arg(dir.join("driver"))
+            .arg("--journal")
+            .arg(dir.join("journal"))
+            .arg("--role")
+            .arg(format!("{}=viewer", karyos_sys::ipc::own_uid()))
+            .arg("--refresh-ms")
+            .arg("10")
+            .arg("--stop-timeout-ms")
+            .arg(stop_timeout_ms.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // Serving once its socket exists: the journal is open and the signal
     // flags registered before the bind.
     let start = Instant::now();
@@ -96,6 +102,25 @@ fn a_signal_stops_the_agent_cleanly() {
         assert_eq!(status.code(), Some(0), "SIG{name}");
         assert_eq!(reopened_gap(&dir), None, "SIG{name}");
     }
+}
+
+/// karyos#1406: a test that panics while its agent runs leaves no agent:
+/// the guard kills and reaps it on the unwind, so no process of that pid
+/// runs the agent's binary any more.
+#[test]
+fn a_test_that_panics_leaves_no_agent() {
+    let dir = dir("guarded");
+    let mut pid = None;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let agent = spawn_agent(&dir, 5_000);
+        pid = Some(agent.id());
+        panic!("the test body fails");
+    }));
+    assert!(unwound.is_err());
+    let pid = pid.unwrap();
+    let binary = std::fs::canonicalize(env!("CARGO_BIN_EXE_karyos-agent")).unwrap();
+    let running = std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == binary);
+    assert!(!running, "the agent {pid} outlived its test");
 }
 
 /// A stop past its deadline (here a zero one) exits with status 3 and

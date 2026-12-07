@@ -15,15 +15,19 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
+mod common;
+
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
 use karyos_archive::disk::StdDisk;
 use karyos_archive::segment::{Geometry, SyncPolicy};
+
+use common::Spawned;
 
 const NOT_OPENED: &str = "could not be opened";
 const CHAINED: &str = "the operations journal chained";
@@ -41,24 +45,26 @@ fn dir(name: &str) -> PathBuf {
 /// The agent binary on `dir`'s journal, its standard error in `log`,
 /// once it serves: its journal is open, or was found unavailable, by
 /// then.
-fn spawn_agent(dir: &Path, log: &Path) -> Child {
+fn spawn_agent(dir: &Path, log: &Path) -> Spawned {
     let _ = std::fs::remove_dir_all(dir.join("api"));
-    let child = Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
-        .arg("--api-dir")
-        .arg(dir.join("api"))
-        .arg("--driver")
-        .arg(dir.join("driver"))
-        .arg("--journal")
-        .arg(dir.join("journal"))
-        .arg("--role")
-        .arg(format!("{}=viewer", karyos_sys::ipc::own_uid()))
-        .arg("--refresh-ms")
-        .arg("10")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(std::fs::File::create(log).unwrap()))
-        .spawn()
-        .unwrap();
+    let child = Spawned(
+        Command::new(env!("CARGO_BIN_EXE_karyos-agent"))
+            .arg("--api-dir")
+            .arg(dir.join("api"))
+            .arg("--driver")
+            .arg(dir.join("driver"))
+            .arg("--journal")
+            .arg(dir.join("journal"))
+            .arg("--role")
+            .arg(format!("{}=viewer", karyos_sys::ipc::own_uid()))
+            .arg("--refresh-ms")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(log).unwrap()))
+            .spawn()
+            .unwrap(),
+    );
     let start = Instant::now();
     while !dir.join("api").join("agent.sock").exists() {
         assert!(start.elapsed() < Duration::from_secs(30), "never served");

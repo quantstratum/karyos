@@ -1111,25 +1111,73 @@ fn recovery_cancels_an_intent_that_would_split_a_seal() {
     assert!(archive.retention.outstanding().is_empty());
 }
 
-/// A cutoff past the sealed end, or at a written end whose segment does
-/// not exist yet, is refused before the intent.
+/// karyos#1398: a purge to the written end on a segment boundary, the
+/// whole recording sealed and copied, purges it all: the store creates
+/// the end's segment and starts there, every sealed range verifies as
+/// purged, the recording reopens at the end and appends on. Refused
+/// `not_a_write_start` at main.
+#[test]
+fn a_purge_to_the_written_end_on_a_boundary_purges_the_whole_recording() {
+    let mut archive = fresh();
+    let policy = policy(1_000, 2);
+    let context = context(&policy, &archive.copies, 5_000);
+    let mut at_end = request();
+    at_end.before = 384;
+    let record = archive
+        .retention
+        .purge(&at_end, &context, &mut archive.store, &mut archive.journal)
+        .unwrap();
+    assert_eq!(
+        (record.kind, record.start, record.end),
+        (SealKind::Purge, 0, 384)
+    );
+    assert_eq!((archive.store.start(), archive.store.written()), (384, 384));
+    assert!(matches!(
+        operations(&archive.disk).last(),
+        Some(Operation::PurgeDone { id: 1 })
+    ));
+    // Every sealed range verifies as purged, none as missing.
+    let records = archive.journal.records().unwrap();
+    let heads = [sign(records.last().unwrap()).encode()];
+    let mut disk = archive.disk.clone();
+    let keys: Vec<[u8; REGISTRY_ENTRY_LENGTH]> =
+        read_entries(&mut disk, Path::new(DIR), KEYS_FILE).unwrap();
+    let trust = trust();
+    let externality = super::anchor::Externality::default();
+    let verification = verify(
+        &Evidence {
+            records: &records,
+            journal_fault: None,
+            journal_id: JOURNAL,
+            trust: Some(&trust),
+            registry: &keys,
+            heads: &heads,
+            anchors: &[],
+            anchor_faults: 0,
+            stores: &NoStores,
+            externality: &externality,
+            written: &[],
+        },
+        |_, _, _| RangeBytes::Missing,
+    );
+    let outcomes: Vec<Outcome> = verification.ranges.iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, [Outcome::Purged; 3]);
+    // Reopened as a restart does, it starts at the end and appends on.
+    let disk = archive.disk.clone();
+    drop(archive);
+    let mut archive = open(disk);
+    assert_eq!((archive.store.start(), archive.store.written()), (384, 384));
+    assert!(archive.retention.outstanding().is_empty());
+    assert_eq!(archive.store.append(384, &chunk(6)).unwrap(), 448);
+}
+
+/// A cutoff past the sealed end is refused before the intent, the
+/// written end on a segment boundary included (karyos#1398: refused
+/// `not_a_write_start` at main, though it starts a write).
 #[test]
 fn a_cutoff_past_the_seals_or_the_purgeable_floor_is_refused() {
     let mut archive = fresh();
     let policy = policy(1_000, 2);
-    // The written end, 384, is a segment boundary with no segment yet.
-    let context = context(&policy, &archive.copies, 5_000);
-    let mut at_end = request();
-    at_end.before = 384;
-    assert!(matches!(
-        archive
-            .retention
-            .purge(&at_end, &context, &mut archive.store, &mut archive.journal),
-        Err(PurgeError::Refused {
-            refusal: PurgeRefusal::NotAWriteStart { before: 384 },
-            ..
-        })
-    ));
     // A write past the seals: the cutoff after it is not sealed.
     archive.store.append(384, &chunk(6)).unwrap();
     archive.store.append(448, &chunk(7)).unwrap();
@@ -1156,6 +1204,24 @@ fn a_cutoff_past_the_seals_or_the_purgeable_floor_is_refused() {
             .unwrap();
     }
     let context = self::context(&policy, &archive.copies, 5_000);
+    // The written end, 512, is a segment boundary with no segment yet: a
+    // write start, refused for its seals alone.
+    assert_eq!(archive.store.written(), 512);
+    let mut at_end = request();
+    at_end.id = 3;
+    at_end.before = 512;
+    assert!(matches!(
+        archive
+            .retention
+            .purge(&at_end, &context, &mut archive.store, &mut archive.journal),
+        Err(PurgeError::Refused {
+            refusal: PurgeRefusal::NotSealed {
+                before: 512,
+                sealed: 384
+            },
+            ..
+        })
+    ));
     let mut unsealed = request();
     unsealed.id = 2;
     unsealed.before = 448;
@@ -1413,4 +1479,75 @@ fn reading_the_hold_state_changes_nothing() {
     assert_eq!(retention.hold_state(RECORDING), HoldState::Pending);
     assert_eq!(retention.outstanding(), outstanding);
     assert_eq!(files(&archive.disk), before);
+}
+
+/// karyos#1398: a refused cutoff is named for the check it fails, in the
+/// order the checks run: off a write start (inside a write, past the
+/// written end) `not_a_write_start`; a write start past the seals
+/// `not_sealed`, also when it is past the durable position, which a
+/// store under no sync keeps behind a segment finished unsynced (that
+/// one was `not_a_write_start` before the checks were reordered).
+#[test]
+fn a_refused_cutoff_is_named_for_the_check_it_fails() {
+    let mut archive = fresh();
+    let policy = policy(1_000, 2);
+    // Under no sync the segment at 384 finishes unsynced when the write
+    // at 512 rolls past it: the durable position stays at 384.
+    for (index, at) in [(6, 384), (7, 448), (8, 512)] {
+        archive.store.append(at, &chunk(index)).unwrap();
+    }
+    assert_eq!(archive.store.sync().unwrap(), 384);
+    assert_eq!(archive.store.written(), 576);
+    // Copies elsewhere cover every cutoff, so only the boundaries refuse.
+    for location in [REPLICA_A, REPLICA_B] {
+        archive
+            .copies
+            .record(
+                CopyRecord {
+                    sequence: 0,
+                    recording: RECORDING,
+                    start: 0,
+                    end: 640,
+                    location,
+                    digest: digest(b"copy"),
+                    retain_until_ns: 0,
+                    state: CopyState::Verified,
+                    enforcement: Enforcement::ObjectLock,
+                    profile: crate::integrity::copies::ArrivalProfile::Local,
+                },
+                &mut archive.journal,
+            )
+            .unwrap();
+    }
+    let context = context(&policy, &archive.copies, 5_000);
+    for (id, before, wanted) in [
+        (
+            2,
+            448,
+            PurgeRefusal::NotSealed {
+                before: 448,
+                sealed: 384,
+            },
+        ),
+        (3, 416, PurgeRefusal::NotAWriteStart { before: 416 }),
+        (4, 640, PurgeRefusal::NotAWriteStart { before: 640 }),
+    ] {
+        let mut cutoff = request();
+        cutoff.id = id;
+        cutoff.before = before;
+        match archive
+            .retention
+            .purge(&cutoff, &context, &mut archive.store, &mut archive.journal)
+        {
+            Err(PurgeError::Refused { refusal, .. }) => {
+                assert_eq!(refusal.name(), wanted.name(), "{before}");
+                assert!(
+                    format!("{refusal:?}") == format!("{wanted:?}"),
+                    "{before}: {refusal:?}"
+                );
+            }
+            other => panic!("{before}: {other:?}"),
+        }
+    }
+    assert_eq!(archive.store.start(), 0);
 }

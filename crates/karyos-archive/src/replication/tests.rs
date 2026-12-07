@@ -672,6 +672,98 @@ mod transport {
         );
     }
 
+    /// karyos#1398: a source of two sealed 4096-byte ranges in one
+    /// segment of 8192, its written end, 8192, a segment boundary.
+    fn on_a_boundary(dir: &std::path::Path) -> (SegmentStore<StdDisk>, Vec<SealRecord>) {
+        let mut store = SegmentStore::create(
+            StdDisk,
+            dir,
+            RECORDING,
+            Geometry::new(4096, 8192).unwrap(),
+            SyncPolicy::PerSegment,
+            0,
+        )
+        .unwrap();
+        let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+        for (index, position) in [0u64, 4096].into_iter().enumerate() {
+            let bytes = vec![u8::try_from(index + 1).unwrap(); 4096];
+            store.append(position, &bytes).unwrap();
+            journal
+                .seal_segment(RECORDING, position, &bytes, false)
+                .unwrap();
+        }
+        store.sync().unwrap();
+        (store, journal.records().unwrap())
+    }
+
+    /// karyos#1398: a purge to the written end on a segment boundary
+    /// interrupts a replication still behind it, as any purge past its
+    /// next position does: the status names the new start, the end.
+    #[test]
+    fn a_purge_to_the_end_interrupts_a_replication_behind_it() {
+        let (_dirs, source_dir, _) = dirs("purge-to-end-behind");
+        let (mut store, seals) = on_a_boundary(&source_dir);
+        let mut sender =
+            Sender::accept(request(0, u64::MAX, Mode::Continuous), true, 0, &seals).unwrap();
+        assert_eq!(store.purge_before(8192).unwrap(), 8192);
+        let mut out = Vec::new();
+        sender
+            .poll(&mut store, &seals, true, usize::MAX, &mut out)
+            .unwrap();
+        assert!(
+            matches!(out.as_slice(), [Outgoing::Status(status)] if status.state == State::Interrupted && status.source_start == 8192),
+            "{out:?}"
+        );
+    }
+
+    /// karyos#1398: a replication that already has everything up to the
+    /// written end of a stopped recording purged to that end, a segment
+    /// boundary, ends: nothing is left to send, and the seals reach the
+    /// written end.
+    #[test]
+    fn a_replication_at_the_end_of_a_recording_purged_to_it_ends() {
+        let (_dirs, source_dir, _) = dirs("purge-to-end-caught-up");
+        let (mut store, seals) = on_a_boundary(&source_dir);
+        let mut sender =
+            Sender::accept(request(8192, u64::MAX, Mode::Continuous), true, 0, &seals).unwrap();
+        assert_eq!(store.purge_before(8192).unwrap(), 8192);
+        let mut out = Vec::new();
+        sender
+            .poll(&mut store, &seals, true, usize::MAX, &mut out)
+            .unwrap();
+        assert!(
+            !out.iter()
+                .any(|outgoing| matches!(outgoing, Outgoing::Bytes { .. } | Outgoing::Seal(_))),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out.last(), Some(Outgoing::Status(status)) if status.state == State::Ended),
+            "{out:?}"
+        );
+    }
+
+    /// karyos#1398, the replica caveat: with no range seal of the
+    /// recording at all, the seals' end falls back to the store's start.
+    /// After a purge to the written end that start is the written end, so
+    /// a replication at it ends though no seal reaches it, as it would
+    /// for a recording that never wrote past its start.
+    #[test]
+    fn with_no_seal_left_the_end_of_a_recording_purged_to_it_is_its_start() {
+        let (_dirs, source_dir, _) = dirs("purge-to-end-no-seal");
+        let (mut store, seals) = on_a_boundary(&source_dir);
+        let mut sender =
+            Sender::accept(request(8192, u64::MAX, Mode::Continuous), true, 0, &seals).unwrap();
+        assert_eq!(store.purge_before(8192).unwrap(), 8192);
+        let mut out = Vec::new();
+        sender
+            .poll(&mut store, &[], true, usize::MAX, &mut out)
+            .unwrap();
+        assert!(
+            matches!(out.last(), Some(Outgoing::Status(status)) if status.state == State::Ended && status.source_start == 8192 && status.sealed_end == 8192),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn requests_are_refused_with_their_codes() {
         let (_dirs, source_dir, _) = dirs("refused");

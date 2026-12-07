@@ -211,7 +211,8 @@ every other check fails the run whatever the host did.
   figures, and the case is run once more inside the same test: the
   second run must pass; a second inconclusive run, or any failure, fails
   the test with both records. `make raft-eval` prints the count of
-  inconclusive verdicts at its end (`check.sh`).
+  inconclusive verdicts at its end, and the count of acceptances not
+  shown (below) (`check.sh`).
 - **The held run's hold** (`HOLD_TICKS`). The held server stays stopped
   until another server records that it leads a later term, and for
   `HOLD_TICKS` at most: 300 ticks, ten of the longest election timeout,
@@ -239,7 +240,22 @@ every other check fails the run whatever the host did.
   tests) gives inconclusive then pass, or inconclusive twice and fail;
   a cluster that cannot elect, or a leader that is never deposed
   (`RAFT_EVAL_SEVER`), on a host that did not stall, fails at its first
-  run. The judges' unit tests show a safety violation of the simulator
+  run.
+  - The clean second run needs a host that does not stall, and studiom4
+    at load 16 beside another project's CI stalled one: its servers
+    measured passes of 271 to 662 ms.
+  - When the judge measures that stall in the clean run, with no fault
+    injected, the test prints a counted verdict line
+    (`raft-eval verdict: inconclusive: host stalled: acceptance ...`) and
+    makes the scenario again, three times at most.
+  - If all three are stalled, the acceptance is not shown on that host
+    and the test does not fail. Its lines are in the count of
+    inconclusive verdicts, and `check.sh` counts the last one apart:
+    `raft-eval: acceptance not shown (host stalled every clean run): N`.
+    A SHA reply reports both counts.
+  - Any other failure of the scenario fails the test at once.
+
+  The judges' unit tests show a safety violation of the simulator
   failing each kind of run on Linux whatever else holds.
 - **Added and not changed.** Before karyos#1383 the smoke and held runs
   did not read the simulator's safety checks, and the smoke run did not
