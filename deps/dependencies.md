@@ -145,7 +145,12 @@ and to `serde_json::from_str::<Value>` was refused or parsed on a 256 KiB
 stack with `std` alone, and overflowed the stack only with `raw_value`
 turned on; at 1.0.157 it was refused with `raw_value` too. The normal
 dependencies, the features and the licence are unchanged; the build script
-now also writes the two modules above.
+now also writes two generated modules to `OUT_DIR` (the build scripts table
+below). `serde_json` is also in the build graph of the XDP program
+(`bpf/karyos-xdp`, under `aya-build`'s `cargo_metadata`), never in the
+program: the object rebuilt by `scripts/xdp-object.sh` from the moved lock
+is the committed one byte for byte, and its manifest records the new lock
+(`make xdp-manifest-check`).
 
 `criterion` is pinned to `=0.7.0`. The owner admitted the criterion family
 (Q25), and ADR-0033 allows a compliant exact resolution within an admitted
