@@ -269,12 +269,25 @@ impl From<&ConflationError> for Failure {
     }
 }
 
+/// `ENAMETOOLONG`, the value a path too long for a socket address has
+/// always carried here.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ENAMETOOLONG: u64 = 36;
+
+/// `ENAMETOOLONG`, the value a path too long for a socket address has
+/// always carried here.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const ENAMETOOLONG: u64 = 63;
+
 impl From<&SysError> for Failure {
     fn from(error: &SysError) -> Self {
         match error {
             SysError::Os { errno, .. } => {
                 Self::with(Status::System, 0, u64::from(errno.cast_unsigned()))
             }
+            // What a C caller got for it when it was the operating
+            // system's refusal of the address: unchanged (karyos#1421).
+            SysError::SocketPath { .. } => Self::with(Status::System, 0, ENAMETOOLONG),
             SysError::MaxPositionExceeded { count } => {
                 Self::with(Status::PositionsExhausted, 0, *count)
             }

@@ -123,6 +123,16 @@ pub enum StartError {
     /// The driver refused its configuration or could not create its
     /// socket or regions.
     Driver(DriverError),
+    /// The driver's socket path, `--dir` and the socket's name after it,
+    /// is longer than a Unix socket address holds (karyos#1421).
+    SocketPath {
+        /// The socket's path.
+        path: std::path::PathBuf,
+        /// Its length, in bytes.
+        length: usize,
+        /// The most a socket address holds.
+        limit: usize,
+    },
     /// A configured stream was refused.
     Stream {
         /// The stream as given.
@@ -172,6 +182,15 @@ impl fmt::Display for StartError {
             Self::Unsupported => write!(f, "IPC mode needs Linux"),
             Self::InvalidTerms => write!(f, "invalid term settings"),
             Self::Driver(error) => write!(f, "driver start failed: {error}"),
+            Self::SocketPath {
+                path,
+                length,
+                limit,
+            } => write!(
+                f,
+                "driver start failed: the socket path {} is {length} bytes long and a Unix socket address holds {limit}; give --dir a shorter directory",
+                path.display()
+            ),
             Self::Stream { stream, error } => write!(
                 f,
                 "stream {}:{} refused: {error}",
@@ -511,7 +530,18 @@ impl Daemon {
                 ipc_config(&options.admission),
                 Box::new(SystemClock::new()),
             )
-            .map_err(StartError::Driver)?;
+            .map_err(|error| match error {
+                // The driver knows the lengths; the path is the daemon's
+                // to name (karyos#1421).
+                DriverError::Sys(karyos_sys::SysError::SocketPath { length, limit }) => {
+                    StartError::SocketPath {
+                        path: options.admission.dir.join(karyos_sys::ipc::SOCKET_NAME),
+                        length,
+                        limit,
+                    }
+                }
+                error => StartError::Driver(error),
+            })?;
             // No client before the start is declared, below: a `Hello`
             // waits on its connection while probes are answered
             // (karyos#1356).

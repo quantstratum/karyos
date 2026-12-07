@@ -110,6 +110,17 @@ pub enum SysError {
         /// Raw OS error number.
         errno: i32,
     },
+    /// The path of a Unix socket is longer than a socket address holds
+    /// (`sun_path`; karyos#1421): the driver's directory is too long for
+    /// the socket's name after it. Before it was this variant the same
+    /// refusal was [`SysError::Os`] of `sockaddr_un` with `ENAMETOOLONG`.
+    #[error("the socket path is {length} bytes long and a Unix socket address holds {limit}")]
+    SocketPath {
+        /// The length of the path, in bytes.
+        length: usize,
+        /// The most a socket address holds, in bytes.
+        limit: usize,
+    },
     /// A peer broke the IPC transport protocol (`quantstratum-docs: karyos/design/ipc-admission.md`).
     #[error("IPC protocol violation: {reason}")]
     Protocol {
