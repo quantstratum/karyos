@@ -34,35 +34,53 @@ printf 'seeds per scenario: %s\n' "$seeds"
 
 # Both runs are named containers, stopped on any exit of this script, so an
 # interrupted comparison leaves nothing running. Each is stopped by the id
-# Docker wrote for it (KARYOS_LINUX_CIDFILE), never by its name: once a
-# container has exited and gone, another can take its name (karyos#1425).
+# Docker wrote for it (KARYOS_LINUX_CIDFILE, scripts/container-id.sh),
+# never by its name, which another container can take once this one is
+# gone, and never by signalling a background job's `$!` (karyos#1425).
+# shellcheck source=scripts/container-id.sh
+. "$root/scripts/container-id.sh"
 native_container="karyos-sim-arch-native-$$"
 container="karyos-sim-arch-$$"
 ids="$(mktemp -d)"
 native_cid="$ids/native.cid"
 emulated_cid="$ids/emulated.cid"
-# Stops the container whose id `docker run` wrote to the file $1, if it
-# wrote one; an id is 64 hexadecimal digits, and nothing else is used.
-stop_by_id() {
-    local id=''
-    if [ -s "$1" ]; then
-        id="$(cat "$1")"
-    fi
-    case "$id" in
-        '' | *[!0-9a-f]*) return 0 ;;
-    esac
-    [ "${#id}" -eq 64 ] || return 0
-    docker stop "$id" >/dev/null 2>&1 || true
+# The emulated leg's job writes its status here when it ends: how the
+# script knows the leg ended, with no pid probed.
+emulated_done="$ids/emulated.status"
+emulated_started=0
+# Stops the emulated leg's container. A leg still launching has no id
+# yet, so this waits for Docker to create the container and stops it as
+# soon as it exists, unless the leg ends first; at most $1 seconds when
+# given, and says so when it gives up.
+stop_emulated() {
+    local waited=0
+    until karyos_container_stop "$emulated_cid"; do
+        if [ -e "$emulated_done" ]; then
+            return 0
+        fi
+        if [ -n "${1:-}" ] && [ "$waited" -ge "$1" ]; then
+            printf 'emulated linux/amd64: no container id after %s s, not stopped\n' "$1" >&2
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
 }
 # Called by the trap below, which shellcheck does not follow: SC2329 from
 # version 0.11, SC2317 before it.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
-    stop_by_id "$native_cid"
-    stop_by_id "$emulated_cid"
+    karyos_container_stop "$native_cid" || true
+    if [ "$emulated_started" = 1 ]; then
+        stop_emulated 60
+    fi
     rm -rf "$ids"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# A signal ends the script and leaves the stopping to the EXIT trap: a trap
+# that returned would let the script go on into the next leg.
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Native run, linux/arm64 on this host: its status is the script's status.
 start=$(date +%s)
@@ -76,14 +94,25 @@ native_seconds=$(($(date +%s) - start))
 # Emulated run, bounded by the limit. It runs in the background, so that
 # the script can stop its container when the limit passes.
 start=$(date +%s)
-KARYOS_SIM_SEED='' KARYOS_SIM_SEEDS="$seeds" KARYOS_LINUX_PLATFORM=linux/amd64 \
-    KARYOS_LINUX_NAME="$container" KARYOS_LINUX_CIDFILE="$emulated_cid" \
-    scripts/linux-test.sh -p karyos-sim --release --locked --test scenarios &
+(
+    # A termination sent to the whole process group must not end this
+    # job before it writes the status, which the script waits for; the
+    # client, which does not inherit a handler, still ends by it.
+    trap ':' TERM HUP
+    status=0
+    KARYOS_SIM_SEED='' KARYOS_SIM_SEEDS="$seeds" KARYOS_LINUX_PLATFORM=linux/amd64 \
+        KARYOS_LINUX_NAME="$container" KARYOS_LINUX_CIDFILE="$emulated_cid" \
+        scripts/linux-test.sh -p karyos-sim --release --locked --test scenarios || status=$?
+    echo "$status" >"$emulated_done.tmp" && mv "$emulated_done.tmp" "$emulated_done"
+) &
 emulated_pid=$!
+emulated_started=1
 emulated=''
-while kill -0 "$emulated_pid" 2>/dev/null; do
+while [ ! -e "$emulated_done" ]; do
     if [ $(($(date +%s) - start)) -ge "$limit" ]; then
-        stop_by_id "$emulated_cid"
+        # A leg that has not created its container yet is stopped once it
+        # has: it never runs past the limit unreported.
+        stop_emulated
         emulated='timeout'
         break
     fi
@@ -91,8 +120,8 @@ while kill -0 "$emulated_pid" 2>/dev/null; do
 done
 set +e
 wait "$emulated_pid"
-emulated_status=$?
 set -e
+emulated_status="$(cat "$emulated_done" 2>/dev/null || echo 1)"
 emulated_seconds=$(($(date +%s) - start))
 
 printf '\nreport (informational; no threshold)\n'

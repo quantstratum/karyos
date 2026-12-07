@@ -60,8 +60,17 @@ name_args=()
 if [ -n "${KARYOS_LINUX_NAME:-}" ]; then
     name_args=(--name "$KARYOS_LINUX_NAME")
 fi
-if [ -n "${KARYOS_LINUX_CIDFILE:-}" ]; then
-    name_args+=(--cidfile "$KARYOS_LINUX_CIDFILE")
+# With --clean the script stops the container itself on a termination, by
+# its id, so it takes a file of its own when the caller gives none.
+cidfile="${KARYOS_LINUX_CIDFILE:-}"
+work=''
+if [ "$clean" = 1 ]; then
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    cidfile="${cidfile:-$work/cid}"
+fi
+if [ -n "$cidfile" ]; then
+    name_args+=(--cidfile "$cidfile")
 fi
 # The simulator's seed selection, KARYOS_URING_REQUIRED (the io_uring
 # tests fail instead of skipping where io_uring is denied),
@@ -120,19 +129,40 @@ if [ "$clean" != 1 ]; then
     exec "${run[@]}"
 fi
 # With --clean the script outlives the container to remove its volume, so
-# it forwards a termination to the Docker client (which stops the
-# container) and still cleans up once the client has exited.
-"${run[@]}" &
+# on a termination it stops the container, by the id Docker wrote for it
+# (scripts/container-id.sh; never by signalling the client's `$!`, which
+# bash may have reaped already: karyos#1425), and still cleans up once the
+# client has exited. A container not created yet is stopped as soon as it
+# is. The client's job writes its status to a file when it ends: how the
+# script knows it ended, with no pid probed.
+# shellcheck source=scripts/container-id.sh
+. "$root/scripts/container-id.sh"
+(
+    # A termination sent to the whole process group must not end this
+    # job before it writes the status, which the script waits for; the
+    # client, which does not inherit a handler, still ends by it.
+    trap ':' TERM HUP
+    status=0
+    "${run[@]}" || status=$?
+    echo "$status" >"$work/status.tmp" && mv "$work/status.tmp" "$work/status"
+) &
 pid=$!
 stopped=0
-trap 'stopped=1; kill -TERM "$pid" 2> /dev/null || true' TERM INT HUP
-status=0
-wait "$pid" || status=$?
-while kill -0 "$pid" 2> /dev/null; do
-    status=0
-    wait "$pid" || status=$?
+trap 'stopped=1' TERM INT HUP
+stop_sent=0
+while [ ! -e "$work/status" ]; do
+    if [ "$stopped" = 1 ]; then
+        if [ "$stop_sent" = 0 ] && karyos_container_stop "$cidfile"; then
+            stop_sent=1
+        fi
+        sleep 1
+    else
+        wait "$pid" || true
+    fi
 done
+wait "$pid" || true
 trap - TERM INT HUP
+status="$(cat "$work/status")"
 # A stopped run never reads as a pass, whatever the client returned.
 if [ "$stopped" = 1 ] && [ "$status" -eq 0 ]; then
     status=143

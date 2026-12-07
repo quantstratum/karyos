@@ -28,6 +28,12 @@ can prove is its own (karyos#1406, karyos#1425):
   once the container may be gone: it uses the id Docker returned
   (`docker run --cidfile`, or `KARYOS_LINUX_CIDFILE` of
   `scripts/linux-test.sh`).
+- A shell script never signals a background job's `$!` (nor probes it
+  with `kill -0`) once the job may have ended: bash reaps a background job
+  as soon as it exits, and its pid can then be another process's. A job
+  that writes a status file when it ends tells the script it ended; a
+  container is stopped by its id (`scripts/container-id.sh`); daemons in
+  a container end with the container's main process.
 - A helper process that is not the test's own child (a grandchild, or one
   that leaves its group) ends by itself: a bound in its own arguments or
   loop, or a pipe it reads that closes. A test that needs it gone waits
