@@ -6947,7 +6947,7 @@ fn a_purge_waits_for_the_verification_of_its_recording() {
     }
     assert_eq!(answer, RetentionAnswer::Refused("not_expired".to_owned()));
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// A disk that counts modification time reads and, while `immutable` is
@@ -7158,6 +7158,14 @@ fn a_refused_purge_never_cuts_a_damaged_tail() {
     // Bytes past the last indexed write: recovery would cut them.
     let (last, _) = segment_lengths(&dir).pop().unwrap();
     let length = std::fs::metadata(&last).unwrap().len();
+    // Where the sealed close set the attribute, the damage needs its
+    // release first (karyos#1407).
+    #[cfg(target_os = "linux")]
+    crate::integrity::copies::ImmutabilityBackend::release(
+        &mut crate::integrity::copies::ImmutableAttribute,
+        &last,
+    )
+    .unwrap();
     std::fs::File::options()
         .write(true)
         .open(&last)
@@ -7172,7 +7180,7 @@ fn a_refused_purge_never_cuts_a_damaged_tail() {
     );
     assert_eq!(segment_lengths(&dir), before);
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: a cutoff past the recording's written end is
@@ -7198,7 +7206,7 @@ fn a_cutoff_past_the_written_end_lists_no_file() {
         assert_eq!(probe.modified.load(Ordering::Acquire), read, "{before}");
     }
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// Journals a purge intent of `id` before `before`, as a purge does right
@@ -7301,7 +7309,7 @@ fn a_start_cancels_an_unfinished_purge_under_a_hold() {
     );
     assert_eq!(segment_lengths(&dir), before);
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: a held recording whose segment files cannot be
@@ -7324,7 +7332,7 @@ fn a_held_purge_is_refused_before_the_store_opens() {
     );
     probe.unreadable.store(false, Ordering::Release);
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: a purge a crash left before its deletion is
@@ -8566,7 +8574,9 @@ fn an_offloaded_recording_whose_segments_refuse_writing_is_reconciled_at_start()
         assert!(!below.exists(), "{state}: the offloaded segment is removed");
         assert!(above.exists(), "{state}: the segment above the floor stays");
     }
-    std::fs::remove_dir_all(&dir).unwrap();
+    // Under the capability the real segment above the floor took the
+    // attribute at its sealed close.
+    remove_released(&dir);
 }
 
 /// karyos#1407, the same two states with the attribute itself: an
