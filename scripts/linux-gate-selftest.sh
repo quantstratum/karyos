@@ -150,7 +150,7 @@ holds xdp-denied "KARYOS_XDP_EXPECT_DENIED=1" \
     "-p karyos-io --all-features --locked a_missing_privilege_is_reported_as_denied" 1
 holds etf "KARYOS_ETF_REQUIRED=1 KARYOS_LINUX_CAPS=NET_ADMIN" "-p karyos-io --all-features --locked etf" 17
 holds immutable "KARYOS_LINUX_CAPS=LINUX_IMMUTABLE" \
-    "-p karyos-archive --all-features --locked --lib -- --ignored immutable" 1
+    "-p karyos-archive --all-features --locked --lib -- --ignored immutable" 2
 
 for step in uring-narrow uring-denied xdp-narrow xdp-denied etf immutable; do
     floor="$(floor_of "$step")"

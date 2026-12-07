@@ -67,10 +67,9 @@
 # --allow-dirty is for a development run. A gate is of a head: without
 #   the flag the gate refuses to start on a tree with changed or
 #   untracked files, with no head or with a state git cannot read, and
-#   ends with status 3 where the
-#   tree is not the same clean head after the run. With it the steps run
-#   and the status is theirs, and the last line still says DIRTY TREE: not
-#   a gate result.
+#   ends with status 3 where the tree is not the same clean head after
+#   the run. With it the steps run and the status is theirs, and the last
+#   line still says DIRTY TREE: not a gate result.
 # --judge prints the verdict the gate gives a step whose run wrote <log>
 #   and ended with <exit status>, the log's writer with the status after
 #   it (0 when left out); scripts/linux-gate-selftest.sh checks the rules
@@ -150,7 +149,7 @@ step_table() {
         immutable)
             step_env=(KARYOS_LINUX_CAPS=LINUX_IMMUTABLE)
             step_args=(-p karyos-archive --all-features --locked --lib -- --ignored immutable)
-            step_floor=1
+            step_floor=2
             step_needs="a Docker that grants CAP_LINUX_IMMUTABLE and whose storage under the container's /tmp, where the tests write, is a file system with the immutable attribute (FS_IOC_SETFLAGS); the tree's own file system has no part in it"
             ;;
         *)
