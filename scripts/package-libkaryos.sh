@@ -301,10 +301,14 @@ else
 fi
 [ "$recorded" = "$soname" ] || fail "the shared library's name is '$recorded', not '$soname'"
 if [ "$(uname -s)" = Linux ]; then
-    ! readelf -d "$stage/lib/$real" | grep -qE '\((RPATH|RUNPATH)\)' ||
+    # Captured, then tested, here and below: a pipe into `grep -q` can
+    # read a match as absent under pipefail (karyos#1408).
+    dynamic="$(readelf -d "$stage/lib/$real")" || fail "readelf cannot read the shared library"
+    ! grep -qE '\((RPATH|RUNPATH)\)' <<<"$dynamic" ||
         fail "the shared library carries an RPATH or RUNPATH"
 else
-    ! otool -l "$stage/lib/$real" | grep -q 'cmd LC_RPATH' ||
+    commands="$(otool -l "$stage/lib/$real")" || fail "otool cannot read the shared library"
+    ! grep -q 'cmd LC_RPATH' <<<"$commands" ||
         fail "the shared library carries an LC_RPATH"
     # otool prints three components.
     case "$soversion" in
@@ -327,8 +331,9 @@ if command -v pkg-config >/dev/null 2>&1; then
         fail "pkg-config cannot resolve the static libraries of karyos.pc"
     version="$(PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --modversion karyos-static)"
     [ "$version" = "$abi" ] || fail "pkg-config reads karyos-static version '$version', not '$abi'"
-    PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --libs karyos-static |
-        grep -q '/lib/libkaryos\.a' || fail "karyos-static.pc does not name lib/libkaryos.a"
+    static_libs="$(PKG_CONFIG_PATH="$stage/lib/pkgconfig" pkg-config --libs karyos-static)" ||
+        fail "pkg-config cannot read karyos-static.pc"
+    grep -q '/lib/libkaryos\.a' <<<"$static_libs" || fail "karyos-static.pc does not name lib/libkaryos.a"
     pc="pkg-config checked (karyos, karyos-static)"
 else
     pc="pkg-config not installed: karyos.pc and karyos-static.pc not checked"

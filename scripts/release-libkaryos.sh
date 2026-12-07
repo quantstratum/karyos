@@ -127,7 +127,10 @@ archive() {
     (
         cd "$(dirname "$dir")"
         find "$(basename "$dir")" -print | LC_ALL=C sort >"$work/$name.list"
-        if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        # Captured, then tested: a pipe into `grep -q` can read GNU tar
+        # as absent under pipefail (karyos#1408).
+        tar_version="$(tar --version 2>/dev/null)" || tar_version=
+        if grep -q 'GNU tar' <<<"$tar_version"; then
             tar --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
                 --no-xattrs --no-acls --no-selinux --format=gnu \
                 --no-recursion -cf - -T "$work/$name.list"
@@ -151,10 +154,8 @@ archive "$daemon_name" "$work/$daemon_name"
 )
 
 # Neither artifact holds the other.
-tar -tzf "$work/out/$lib_name.tar.gz" | grep -q 'karyosd' &&
-    fail "the libkaryos artifact holds karyosd"
-tar -tzf "$work/out/$daemon_name.tar.gz" | grep -q 'libkaryos' &&
-    fail "the karyosd artifact holds libkaryos"
+"$root/scripts/check-artifacts-apart.sh" "$work/out/$lib_name.tar.gz" "$work/out/$daemon_name.tar.gz" ||
+    fail "the two artifacts are not apart"
 
 rm -rf "$dest"
 # DEST's parent may not exist yet, as with a CARGO_TARGET_DIR outside
