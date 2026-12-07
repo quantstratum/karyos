@@ -399,9 +399,13 @@ reviews it for `v0.1.0-alpha.5`.
 Main after `v0.1.0-alpha.5` changes no manifest and no lockfile; the
 2026-12-06 row records that for `v0.1.0-alpha.6`.
 
-Main after `v0.1.0-alpha.6` changes the facade's manifest and moves
-`serde_json` in two lockfiles, outside the published graph; the
-2026-12-07 row records that for `v0.1.0-alpha.7`.
+Main after `v0.1.0-alpha.6` changes the facade's manifest (karyos#1416,
+karyos#1432); pins `serde_json` at 1.0.157 as `karyos-control`'s
+dependency and dev-dependency and moves it in two lockfiles
+(karyos#1440); and gives `karyos-tools` two dev dependencies, `karyos`
+with `archive` (karyos#1427) and `karyos-sys` with `test-hooks`
+(karyos#1425). Of these only the facade is published; the 2026-12-07 row
+records that for `v0.1.0-alpha.7`.
 
 ### Crate name check
 
