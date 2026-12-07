@@ -9,7 +9,8 @@
 # `alloc-count` test feature, which is not a default.
 # Negative controls: the facade's development graph holds
 # `karyos-archive` (tests/conflated_surface.rs), so the check sees the
-# crate where it is; and a tree with a third direct dependency is refused.
+# crate where it is; a tree with a third direct dependency is refused;
+# and a cargo tree that fails fails the listing.
 set -u
 CARGO="${CARGO:-cargo}"
 fail() {
@@ -18,9 +19,11 @@ fail() {
 }
 # The facade's direct dependencies over the given edges, one name a line,
 # sorted, without the facade itself.
+# cargo's status is its own, never the pipeline's.
 direct() {
-  "$CARGO" tree --locked -p karyos --target all -e "$1" --depth 1 \
-    --prefix none --format '{p}' | sed -n '2,$p' | sed 's/ .*//' | sort -u
+  tree=$("$CARGO" tree --locked -p karyos --target all -e "$1" --depth 1 \
+    --prefix none --format '{p}') || return 1
+  printf '%s\n' "$tree" | sed -n '2,$p' | sed 's/ .*//' | sort -u
 }
 # Whether the list on standard input is exactly the facade's allowed one.
 allowed() {
@@ -43,4 +46,6 @@ printf '%s\n' "$dev" | grep -qx 'karyos-archive' ||
   fail "negative control: the facade's development graph shows no karyos-archive"
 printf 'karyos-archive\nkaryos-client\nthiserror\n' | allowed &&
   fail "negative control: a third direct dependency passed"
+(CARGO=false; direct normal) >/dev/null 2>&1 &&
+  fail "negative control: a failed cargo tree passed"
 echo "check-facade-graph: the facade depends on karyos-client and thiserror alone"
