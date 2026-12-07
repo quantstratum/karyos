@@ -2382,7 +2382,8 @@ fn smoke_stall(case: &karyos_sim::harness::workloads::Case) -> karyos_raft_eval:
 ///
 /// - a stalled first run leaves its clients unfinished, is judged
 ///   inconclusive, and the second run, on a host that does not stall,
-///   passes;
+///   passes. Should the host itself stall that second, clean run, as the
+///   judge measures it, the scenario is made again ([`clean_scenario`]);
 /// - stalled twice, the case fails, with both runs inconclusive;
 /// - a cluster that cannot elect (every core datagram dropped) on a host
 ///   that does not stall fails at its first run: no stall is measured, so
@@ -2396,6 +2397,72 @@ fn a_stalled_smoke_run_is_run_again_and_a_defect_still_fails(core: &str) {
     a_stalled_run_is_run_again_and_a_defect_still_fails(core, &case, |faults| {
         w1::smoke_settled(core, index, &case, true, faults)
     });
+}
+
+/// The most times an acceptance test makes its clean scenario, the one
+/// whose first run has a stall injected and whose second has no fault
+/// (karyos#1383).
+const CLEAN_TRIES: usize = 3;
+
+/// Whether `unsettled`, the failure of a clean scenario, is the judge's
+/// measured stall of the host in its second run, the one with no fault
+/// injected: two runs made and both inconclusive ([`w1::settled`]). That
+/// run's liveness failed and its own servers measured a pass of
+/// [`w1::STALL_MS`] or longer. Any other failure is not the host's: the
+/// injected run failing outright or passing, the clean run failing a
+/// check no stall excuses, or failing liveness with no stall measured.
+fn clean_run_stalled(unsettled: &w1::Unsettled) -> bool {
+    (unsettled.runs, unsettled.inconclusive) == (2, 2)
+}
+
+/// Makes the clean scenario of the acceptance test `what` through
+/// `settle`, at most [`CLEAN_TRIES`] times (karyos#1383).
+///
+/// The acceptance needs the clean run on a host that does not stall, and
+/// a host can stall it: on studiom4 at load 16 beside another project's
+/// CI, a clean run's servers measured passes of 271 to 662 ms.
+///
+/// - A scenario that settles returns at once.
+/// - One whose clean run the judge measured stalled
+///   ([`clean_run_stalled`]) prints a counted verdict line and is made
+///   again.
+/// - When every try's clean run was measured stalled, the acceptance
+///   cannot be shown on this host now: the last line says so, and this
+///   returns `None`, which the test does not fail on.
+/// - Any other failure is returned at once.
+///
+/// Each of those lines is in the count of inconclusive verdicts that
+/// `check.sh` prints at the end of `make raft-eval`, which a SHA reply
+/// reports. [`w1::STALL_MS`] and the run's bounds are unchanged.
+///
+/// # Errors
+///
+/// The scenario's [`w1::Unsettled`] when it failed for anything but a
+/// measured stall of its clean run.
+fn clean_scenario<T>(
+    what: &str,
+    mut settle: impl FnMut() -> Result<T, w1::Unsettled>,
+) -> Result<Option<T>, w1::Unsettled> {
+    use std::io::Write as _;
+    for tried in 1..=CLEAN_TRIES {
+        match settle() {
+            Ok(settled) => return Ok(Some(settled)),
+            Err(unsettled) if clean_run_stalled(&unsettled) => {
+                let then = if tried < CLEAN_TRIES {
+                    "run once more"
+                } else {
+                    "the acceptance not shown on this host"
+                };
+                let second = unsettled.why.lines().next().unwrap_or_default();
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "raft-eval verdict: inconclusive: host stalled: acceptance {what}: its clean run, try {tried} of {CLEAN_TRIES}, stalled with no fault injected ({second}); {then}"
+                );
+            }
+            Err(unsettled) => return Err(unsettled),
+        }
+    }
+    Ok(None)
 }
 
 /// The acceptance of a run whose liveness is its clients finishing (a
@@ -2412,15 +2479,18 @@ fn a_stalled_run_is_run_again_and_a_defect_still_fails(
         stall: Some(smoke_stall(case)),
         ..Faults::default()
     };
-    let settled = settle([stalled, Faults::default()])
+    let what = format!("{core} {}", case.name);
+    let clean = clean_scenario(&what, || settle([stalled, Faults::default()]))
         .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
-    let first = settled
-        .first
-        .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
-    assert!(
-        first.contains("inconclusive: host stalled") && first.contains("clients unfinished"),
-        "{first}"
-    );
+    if let Some(settled) = clean {
+        let first = settled
+            .first
+            .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
+        assert!(
+            first.contains("inconclusive: host stalled") && first.contains("clients unfinished"),
+            "{first}"
+        );
+    }
     let Err(twice) = settle([stalled; 2]) else {
         panic!("{core}: stalled twice, the case passed");
     };
@@ -2612,7 +2682,9 @@ const SHORT_HOLD_TICKS: u64 = 100;
 /// - every other server stalls from the moment the leader stops, for
 ///   longer than the hold's bound ([`SHORT_HOLD_TICKS`]): none is elected
 ///   in it, the run is judged inconclusive, and the second run, on a host
-///   that does not stall, passes;
+///   that does not stall, passes. Should the host itself stall that
+///   second, clean run, as the judge measures it, the scenario is made
+///   again ([`clean_scenario`]);
 /// - stalled twice, the case fails, with both runs inconclusive;
 /// - a leader that is never deposed (every core datagram dropped from the
 ///   moment it stops) on a host that does not stall fails at its first
@@ -2634,16 +2706,20 @@ fn a_stalled_held_run_is_run_again_and_a_defect_still_fails(core: &str) {
         hold: Some(HOLD_TICKS),
         ..Faults::default()
     };
-    let (_, settled) = w1::held_settled(core, true, [stalled, healthy])
-        .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
-    let first = settled
-        .first
-        .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
-    assert!(
-        first.contains("inconclusive: host stalled")
-            && first.contains("no other server led a later term"),
-        "{first}"
-    );
+    let clean = clean_scenario(&format!("{core} held"), || {
+        w1::held_settled(core, true, [stalled, healthy])
+    })
+    .unwrap_or_else(|unsettled| panic!("{}", unsettled.why));
+    if let Some((_, settled)) = clean {
+        let first = settled
+            .first
+            .unwrap_or_else(|| panic!("{core}: the stalled run passed"));
+        assert!(
+            first.contains("inconclusive: host stalled")
+                && first.contains("no other server led a later term"),
+            "{first}"
+        );
+    }
     let Err(twice) = w1::held_settled(core, true, [stalled; 2]) else {
         panic!("{core}: stalled twice, the case passed");
     };
@@ -2841,6 +2917,87 @@ fn an_inconclusive_run_is_run_once_more_and_is_never_a_pass() {
             }
             (Ok(_), Some(_)) => panic!("case {number} passed"),
             (Err(unsettled), None) => panic!("case {number}: {}", unsettled.why),
+        }
+    }
+}
+
+/// An acceptance test's clean scenario is made again only when the judge
+/// measured the host stalled in its clean run, at most [`CLEAN_TRIES`]
+/// times in all, and is then not shown rather than failed (karyos#1383).
+/// Every other failure fails at once: a clean run that failed liveness
+/// with no stall measured, or failed a check no stall excuses, after an
+/// inconclusive first run; an injected run that failed outright.
+#[test]
+fn a_clean_run_is_made_again_only_on_a_measured_stall_and_three_times_at_most() {
+    fn unsettled(runs: usize, inconclusive: usize, why: &str) -> w1::Unsettled {
+        w1::Unsettled {
+            why: why.to_owned(),
+            runs,
+            inconclusive,
+        }
+    }
+    let stalled = || {
+        Err(unsettled(
+            2,
+            2,
+            "a case: the second run inconclusive twice: figures",
+        ))
+    };
+    let not_stalled = || {
+        Err(unsettled(
+            2,
+            1,
+            "a case: the second run failed: 32 clients unfinished, and no server measured a stall of 150 ms or longer",
+        ))
+    };
+    let unsafe_run = || {
+        Err(unsettled(
+            2,
+            1,
+            "a case: the second run failed: 1 proposals the core accepted are in no log entry",
+        ))
+    };
+    let injected_failed = || Err(unsettled(1, 0, "a case: a server is down"));
+    // Each scenario's tries, what the test comes to (`Ok(true)` shown,
+    // `Ok(false)` not shown, `Err` the failure's text), and the tries made.
+    type Try = fn() -> Result<(), w1::Unsettled>;
+    let cases: Vec<(Vec<Try>, Result<bool, &str>)> = vec![
+        (vec![|| Ok(())], Ok(true)),
+        (vec![stalled, || Ok(())], Ok(true)),
+        (vec![stalled, stalled, || Ok(())], Ok(true)),
+        (vec![stalled, stalled, stalled], Ok(false)),
+        (vec![not_stalled], Err("no server measured a stall")),
+        (vec![unsafe_run], Err("in no log entry")),
+        (vec![injected_failed], Err("a server is down")),
+        (
+            vec![stalled, not_stalled],
+            Err("no server measured a stall"),
+        ),
+        (vec![stalled, stalled, unsafe_run], Err("in no log entry")),
+    ];
+    for (number, (tries, wanted)) in cases.into_iter().enumerate() {
+        let mut made = 0;
+        let result = clean_scenario("a case", || {
+            made += 1;
+            tries.get(made - 1).unwrap_or_else(|| {
+                panic!(
+                    "case {number}: made again after its last try, {}",
+                    tries.len()
+                )
+            })()
+        });
+        assert_eq!(made, tries.len(), "case {number}");
+        match (result, wanted) {
+            (Ok(shown), Ok(wanted)) => assert_eq!(shown.is_some(), wanted, "case {number}"),
+            (Err(failed), Err(why)) => {
+                assert!(failed.why.contains(why), "case {number}: {}", failed.why)
+            }
+            (result, wanted) => panic!(
+                "case {number}: {:?}, wanted {wanted:?}",
+                result
+                    .map(|shown| shown.is_some())
+                    .map_err(|failed| failed.why)
+            ),
         }
     }
 }

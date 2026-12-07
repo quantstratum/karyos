@@ -239,7 +239,20 @@ every other check fails the run whatever the host did.
   tests) gives inconclusive then pass, or inconclusive twice and fail;
   a cluster that cannot elect, or a leader that is never deposed
   (`RAFT_EVAL_SEVER`), on a host that did not stall, fails at its first
-  run. The judges' unit tests show a safety violation of the simulator
+  run.
+  - The clean second run needs a host that does not stall, and studiom4
+    at load 16 beside another project's CI stalled one: its servers
+    measured passes of 271 to 662 ms.
+  - When the judge measures that stall in the clean run, with no fault
+    injected, the test prints a counted verdict line
+    (`raft-eval verdict: inconclusive: host stalled: acceptance ...`) and
+    makes the scenario again, three times at most.
+  - If all three are stalled, the acceptance is not shown on that host
+    and the test does not fail; its lines are in the count a SHA reply
+    reports.
+  - Any other failure of the scenario fails the test at once.
+
+  The judges' unit tests show a safety violation of the simulator
   failing each kind of run on Linux whatever else holds.
 - **Added and not changed.** Before karyos#1383 the smoke and held runs
   did not read the simulator's safety checks, and the smoke run did not
