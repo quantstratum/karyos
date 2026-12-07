@@ -1009,7 +1009,11 @@ impl<P: Port, C: FnMut() -> u64> Gateway<P, C> {
             // journal ends at it, never silently. The handler gets the
             // skipped range as a loss whose effects are refused from the
             // start, as replay presents it.
-            let _ = self.count(Refusal::TooLarge);
+            let _ = self.count(if fits {
+                Refusal::PayloadUnavailable
+            } else {
+                Refusal::TooLarge
+            });
             let end = info
                 .position
                 .checked_add(u64::from(info.extent))

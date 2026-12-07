@@ -444,7 +444,12 @@ fn settles_at_every_crash_point(policy: SyncPolicy) {
                 continue;
             };
             let mut catalog = opened.catalog;
-            if catalog.settle(99).is_err() {
+            // A store that does not recover leaves its recording open
+            // (karyos#1384): a failure here as an error was before.
+            if catalog
+                .settle(99)
+                .map_or(true, |settled| !settled.unrecovered.is_empty())
+            {
                 failures.push(format!("{policy:?} {budget} {survives:?}: settle"));
                 continue;
             }
