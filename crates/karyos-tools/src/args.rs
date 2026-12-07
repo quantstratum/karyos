@@ -126,12 +126,15 @@ Streams:
                                     a conflation table on a configured stream: an
                                     offer's reserved value is its key, below keys;
                                     the capacities are sizes; repeatable
-  --guard <name>:<stream_id>:<session_id>:<messages>
+  --guard <name>:<stream_id>:<session_id>:<messages>[:<per_second>:<burst>]
                                     guard a configured stream with guard name (one
                                     guard however many streams name it), its outcome
                                     records holding messages; the guard is opened once
                                     at start (audited); closing it remains an operator
-                                    action (owner item 59); repeatable
+                                    action (owner item 59); per_second and burst, both
+                                    nonzero, limit each publication of the stream to
+                                    that many messages a second, burst at once (an
+                                    offer past them answers rate limited); repeatable
   --term-length <size>              term length of every stream [1m]
   --mtu <n>                         frame bytes per fragment [1408]
   --max-reserved <size>             bytes one message may reserve [term length / 8]
@@ -358,6 +361,9 @@ pub struct GuardOption {
     pub session_id: i32,
     /// Messages the guard's outcome records hold open at once.
     pub messages: u64,
+    /// The message rate limit of each publication of the stream, both
+    /// nonzero; `None`: no limit (karyos#1429).
+    pub rate: Option<karyos_sys::rate_limit::Rate>,
 }
 
 /// A recording the daemon starts at boot (`--record`), through the
@@ -1283,20 +1289,24 @@ fn conflation(value: &str) -> Option<ConflationOption> {
     parts.next().is_none().then_some(option)
 }
 
-/// `<name>:<stream_id>:<session_id>:<messages>`, a nonempty name and a
-/// nonzero count.
+/// `<name>:<stream_id>:<session_id>:<messages>[:<per_second>:<burst>]`, a
+/// nonempty name and nonzero counts.
 fn guard(value: &str) -> Option<GuardOption> {
     let mut parts = value.split(':');
-    let option = GuardOption {
+    let nonzero = |part: &str| part.parse::<u64>().ok().filter(|count| *count > 0);
+    let mut option = GuardOption {
         name: parts.next().filter(|name| !name.is_empty())?.to_owned(),
         stream_id: parts.next()?.parse().ok()?,
         session_id: parts.next()?.parse().ok()?,
-        messages: parts
-            .next()?
-            .parse()
-            .ok()
-            .filter(|messages| *messages > 0)?,
+        messages: nonzero(parts.next()?)?,
+        rate: None,
     };
+    if let Some(per_second) = parts.next() {
+        option.rate = Some(karyos_sys::rate_limit::Rate {
+            per_second: nonzero(per_second)?,
+            burst: nonzero(parts.next()?)?,
+        });
+    }
     parts.next().is_none().then_some(option)
 }
 
@@ -3080,7 +3090,7 @@ mod tests {
                     "10:1:4:16:4k",
                     "--guard=orders:10:1:4",
                     "--guard",
-                    "orders:11:1:8",
+                    "orders:11:1:8:5:2",
                 ],
             ]
             .concat(),
@@ -3099,9 +3109,25 @@ mod tests {
             parsed
                 .guards
                 .iter()
-                .map(|guard| (guard.name.as_str(), guard.stream_id, guard.messages))
+                .map(|guard| (
+                    guard.name.as_str(),
+                    guard.stream_id,
+                    guard.messages,
+                    guard.rate
+                ))
                 .collect::<Vec<_>>(),
-            [("orders", 10, 4), ("orders", 11, 8)]
+            [
+                ("orders", 10, 4, None),
+                (
+                    "orders",
+                    11,
+                    8,
+                    Some(karyos_sys::rate_limit::Rate {
+                        per_second: 5,
+                        burst: 2
+                    })
+                )
+            ]
         );
         for (option, value) in [
             ("--conflation", "10:1"),
@@ -3113,6 +3139,12 @@ mod tests {
             ("--guard", "orders:10:1:0"),
             ("--guard", "orders:10:1"),
             ("--guard", "orders:10:1:4:x"),
+            // A rate needs both its numbers, nonzero, and nothing after.
+            ("--guard", "orders:10:1:4:5"),
+            ("--guard", "orders:10:1:4:0:2"),
+            ("--guard", "orders:10:1:4:5:0"),
+            ("--guard", "orders:10:1:4:5:x"),
+            ("--guard", "orders:10:1:4:5:2:1"),
         ] {
             assert_eq!(
                 with(&[option, value]),

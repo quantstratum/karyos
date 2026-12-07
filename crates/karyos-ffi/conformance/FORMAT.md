@@ -243,6 +243,12 @@ differ. A runner declares the step it targets. Where the binding SPECs
 place one surface at different steps, a scenario carries a `feature`
 for it rather than a `since` that one binding would get wrong.
 
+A released scenario keeps its `since`: a binding pinned to a released
+core reads that release's files, and a mark moved later would change
+what its gate requires. A surface required earlier than a released
+scenario marks it gets a new scenario with the earlier mark, as the B2
+network scenarios beside the B3 ones (karyos#1429).
+
 ### Features
 
 A scenario names with `feature` each feature its ops need; an op used
@@ -257,7 +263,7 @@ offers. The features are:
 | `concurrent-publication` | `publication.add_concurrent` |
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |
-| `embedded-network` | An embedded driver with its network on (`driver.create_networked`, `KARYOS_NETWORK_ON`, ABI 0.1.4), and a loopback endpoint `$network_uri`: `karyos:udp?endpoint=127.0.0.1:<p>`, a free port `p` the runner picks for the scenario, outside the ephemeral range. As for a remote publication, the runner retries an offer of such a driver's client on a `karyos:udp` channel that answers `back_pressured`, `admin_action` or `not_connected`, serving the client, for up to 10 s, since its network publication connects asynchronously. |
+| `embedded-network` | An embedded driver with its network on (`driver.create_networked`, `KARYOS_NETWORK_ON`, ABI 0.1.4), and a loopback endpoint `$network_uri`: `karyos:udp?endpoint=127.0.0.1:<p>`, a free port `p` the runner picks for the scenario, outside the ephemeral range. `$network_lanes_uri` is the same endpoint with four lanes, `karyos:udp?endpoint=127.0.0.1:<p>\|lanes=4`, since a network publication has the one lane of the driver's stream defaults unless its URI names more (karyos#1429). As for a remote publication, the runner retries an offer of such a driver's client on a `karyos:udp` channel that answers `back_pressured`, `admin_action` or `not_connected`, serving the client, for up to 10 s, since its network publication connects asynchronously. |
 | `fault-hook` | The test kit's fault hook, `karyos_test_panic_next_duty_cycle` (Fault hook, below): a library built for the test kit only |
 | `guarded-publication` | The outcome stream: `publication.poll_outcomes` |
 | `image-wait` | `subscription.await_image`, a network subscription's wait for its images (Remote driver) |
@@ -277,6 +283,17 @@ started and serving streams 1 to 15 with the default stream options:
 an embedded driver of its own, or a driver it starts or attaches to
 where the binding has no embedded one. The reference runner provides
 an embedded driver, closed after the scenario.
+
+A process holds at most `KARYOS_MAX_DRIVERS` (8) embedded drivers open
+at once, and a scenario holds up to two at once today
+(`op.panic.poisons`), the provided driver included. A runner therefore
+runs a process's scenarios one at a time, or bounds how many run at
+once so that their drivers stay within that limit, and closes a
+scenario's objects whether it passes or fails. The reference runner
+runs them one at a time, and closes a failed semantic scenario's
+objects; it does not yet close those of a failed scenario of ABI-layer
+`call` steps (Layers), whose handles stay open for the rest of the
+process (karyos#1429).
 
 ### Outcomes
 
@@ -358,10 +375,10 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `publication.claim` | `publication`, `length`, [`lane`] | `claim` | `claim-retry` |
 | `claim.commit` | `claim` | `lane`, `position` | `claim-retry` |
 | `claim.abort` | `claim` | none | `claim-retry` |
-| `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered` | `guarded-publication` |
+| `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered`, `last_kind` and `last_start` (the last record delivered, when there is one: its `KARYOS_OUTCOME_*` kind in lower case without the prefix, `"other"` for a kind the header does not define, and its `start`, the position of the offer it reports; karyos#1429) | `guarded-publication` |
 | `publication.close` | `publication` | none | |
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
-| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one) | |
+| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429). A known limit: until the aggregate subscriber is exposed (karyos#1433) a scenario can only observe lane 0, since a subscription reads lane 0 of its image only, so a runner that always answers `last_lane=0` passes every scenario today and will fail the first scenario that checks another lane; scenarios check lanes 1 to 3 on the publication side, through the `lane` an offer answers | |
 | `subscription.close` | `subscription` | none | |
 | `conflated.add` | `client`, `stream_id`, [`uri`] | `conflated` | `conflation` |
 | `conflated.poll` | `conflated`, [`key_budget` (default 1), `until`] | `delivered` | `conflation` |
@@ -422,11 +439,13 @@ declares the feature absent.
           --stream 22:1 --conflation 22:1:4:64:4k
           --stream 23:1:allow-unconnected --guard orders:23:1:4
           --stream 24:1:allow-unconnected
-          --network on --timed-network 25:4 --stream 26:1:allow-unconnected
+          --stream 27:1:allow-unconnected --guard limits:27:1:4:1:2
+          --network on --timed-network 25:4 --timed-network 28:4
+          --stream 26:1:allow-unconnected
   ```
 
   Stream 20 is recorded from boot; 1030 and 1031 are the Archive's
-  request and response streams; 22 to 26 are the remote driver's
+  request and response streams; 22 to 28 are the remote driver's
   (Remote driver, below). Stream 1041, the replay target's, is
   not configured: each replay opens its own target there. Its output
   goes to a file the runner prints when the provisioning or a scenario
@@ -517,6 +536,13 @@ streams:
   default schedule. A driver's own stream is never timed.
 - **26:** plain, offers need no subscriber: the timed scenario's lane
   that is not timed.
+- **27:** guarded by guard `limits` (4 messages), which karyosd opens at
+  start, with a rate limit over each publication of one message a second
+  and a burst of two (`--guard limits:27:1:4:1:2`, karyos#1429); offers
+  need no subscriber.
+- **28:** a timed network stream as 25 (`--timed-network 28:4`), for the
+  B2 scheduled scenario (karyos#1429), since 25's publication is
+  `publication.timed.offer`'s.
 
 The runner binds `$loopback_uri` to `karyos:udp?endpoint=127.0.0.1:<p>`,
 a free loopback port `p`: a network subscription of `$remote_client`

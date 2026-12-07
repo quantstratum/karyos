@@ -152,8 +152,9 @@ pub enum StartError {
     /// stream could not be guarded (a concurrent stream, or messages that
     /// do not fit half a term).
     Guard {
-        /// The guard as given.
-        guard: GuardOption,
+        /// The guard as given, boxed: with its rate it would make every
+        /// start's error large.
+        guard: Box<GuardOption>,
         /// Why it was refused.
         error: DriverError,
     },
@@ -382,8 +383,9 @@ pub fn conflation_of(
 }
 
 /// Guards `stream`, just added as `handle`, if a `--guard` names it: its
-/// guard is added and opened once, then the stream guarded with no rate
-/// limit, before any handle is issued.
+/// guard is added and opened once, then the stream guarded, with the
+/// option's message rate limit over each publication when it has one,
+/// before any handle is issued.
 #[cfg(target_os = "linux")]
 fn guard(
     driver: &mut EmbeddedDriver<SharedTerms>,
@@ -399,7 +401,7 @@ fn guard(
         return Ok(());
     };
     let refused = |error| StartError::Guard {
-        guard: option.clone(),
+        guard: Box::new(option.clone()),
         error,
     };
     // A new guard is closed at epoch 1: the daemon opens it once, so its
@@ -413,8 +415,14 @@ fn guard(
             guard
         }
     };
+    let rate = option.rate.map(|messages| {
+        karyos_driver::GuardRate::publication(karyos_sys::rate_limit::RatePolicy {
+            messages,
+            bytes: None,
+        })
+    });
     driver
-        .guard_stream(handle, guard, option.messages, None)
+        .guard_stream(handle, guard, option.messages, rate)
         .map_err(refused)
 }
 
@@ -1184,6 +1192,7 @@ mod tests {
                 stream_id,
                 session_id: 1,
                 messages: 4,
+                rate: None,
             });
         }
         let daemon = Daemon::start(&options).unwrap();
