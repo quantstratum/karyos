@@ -572,6 +572,87 @@ mod tests {
         path
     }
 
+    // karyos#1406, under the lead's ruling on PR #1423: no test signals a
+    // pid read from a file. A test signals only a `Child` it holds, not
+    // yet reaped, and the group that child leads; the product's reaper
+    // does the same with its own children. Every other helper ends by its
+    // own bound, so a test that fails, or a test binary that is killed and
+    // runs no drop, leaves it running for seconds at most (the answering
+    // program excepted, by [`HELPER_ROUNDS`]). A check of the helper's
+    // parent would not do: the helpers are there to outlive their parent
+    // ([`a_program_left_by_an_exit_is_not_ended_by_it`]).
+
+    /// The seconds a helper that only holds on (a `sleep`) lives: far above
+    /// the second or so its test needs it for, and short enough that one
+    /// its test left behind is soon gone.
+    const HELPER_SECONDS: u32 = 10;
+
+    /// The rounds of 0.05 s the answering program waits for its `go` file
+    /// before it gives up: about two minutes, far above the ten-second
+    /// waits of the test that writes the file.
+    const HELPER_ROUNDS: u32 = 2400;
+
+    /// The rounds of 0.05 s the silent program waits for its `stop` file:
+    /// about twenty seconds, above the waits of its test before it writes
+    /// the file.
+    const SILENT_ROUNDS: u32 = 400;
+
+    /// The lines of a helper that waits for `file`, in rounds of 0.05 s,
+    /// and exits with status 1 after `rounds` of them.
+    fn waits_for(file: &std::path::Path, rounds: u32) -> String {
+        format!(
+            "rounds=0\nwhile [ ! -e {} ]; do\n[ $rounds -lt {rounds} ] || exit 1\nrounds=$((rounds + 1))\nsleep 0.05\ndone",
+            file.display()
+        )
+    }
+
+    /// Waits up to `bound` for `child` to exit; kills and reaps it past
+    /// that, and then says `None`.
+    fn exit_within(child: &mut Child, bound: Duration) -> Option<std::process::ExitStatus> {
+        let start = Instant::now();
+        while start.elapsed() < bound {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    /// karyos#1406: a helper that waits for a file ends by its own bound
+    /// when the file never comes, and at once when it comes. The test's
+    /// only signal goes to its own child, past the test's bound.
+    #[test]
+    fn a_helper_ends_by_its_own_bound() {
+        let dir = dir("bounded");
+        let go = dir.join("go");
+        let never = script(&dir, "never", &waits_for(&go, 4));
+        let mut child = Command::new(&never).stdin(Stdio::null()).spawn().unwrap();
+        let status = exit_within(&mut child, Duration::from_secs(10));
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(1),
+            "{status:?}"
+        );
+        let waiting = script(&dir, "waiting", &waits_for(&go, HELPER_ROUNDS));
+        let mut child = Command::new(&waiting).stdin(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the helper ended early"
+        );
+        std::fs::write(&go, "").unwrap();
+        let status = exit_within(&mut child, Duration::from_secs(10));
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(0),
+            "{status:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// karyos#966 review P2: a request for another head ends the program
     /// still running for the first, killed and reaped, before the next.
     #[test]
@@ -581,7 +662,7 @@ mod tests {
         let program = script(
             &dir,
             "slow",
-            &format!("echo $$ > {}\nexec sleep 30", pid.display()),
+            &format!("echo $$ > {}\nexec sleep {HELPER_SECONDS}", pid.display()),
         );
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
@@ -640,14 +721,22 @@ mod tests {
     }
 
     /// Whether process `pid` has ended: it is gone, or a zombie nobody has
-    /// reaped yet, which a host with no reaper for orphans keeps.
+    /// reaped yet, which a host with no reaper for orphans keeps. A check
+    /// only, which signals nothing; a state it cannot read fails the test.
+    /// On Linux only a stat that is not there is a process gone.
     fn ended(pid: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
-            std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
-                stat.rsplit_once(") ")
-                    .is_none_or(|(_, rest)| rest.starts_with('Z'))
-            })
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let (_, rest) = stat
+                        .rsplit_once(") ")
+                        .unwrap_or_else(|| panic!("a stat of process {pid} with no state"));
+                    rest.starts_with('Z')
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => panic!("the state of process {pid} cannot be read: {error}"),
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -674,13 +763,14 @@ mod tests {
     fn a_program_left_by_an_exit_is_not_ended_by_it() {
         let dir = dir("left");
         let go = dir.join("go");
+        let stop = dir.join("stop");
         script(
             &dir,
             "answering",
             &format!(
-                "read input\necho $$ > {}\nwhile [ ! -e {} ]; do sleep 0.05; done\necho {}",
+                "read input\necho $$ > {}\n{}\necho {}",
                 dir.join("answering.pid").display(),
-                go.display(),
+                waits_for(&go, HELPER_ROUNDS),
                 "ab".repeat(SIGNATURE_LENGTH)
             ),
         );
@@ -688,8 +778,9 @@ mod tests {
             &dir,
             "silent",
             &format!(
-                "echo $$ > {}\nexec sleep 60",
-                dir.join("silent.pid").display()
+                "echo $$ > {}\n{}",
+                dir.join("silent.pid").display(),
+                waits_for(&stop, SILENT_ROUNDS)
             ),
         );
         let status = Command::new(std::env::current_exe().unwrap())
@@ -724,13 +815,11 @@ mod tests {
         }
         assert!(ended(&answering), "the answering program still runs");
 
-        // The one that never answers is still there; the test ends it.
+        // The one that never answers is still there. The test signals no
+        // pid read from a file: it lets the program go by its `stop` file,
+        // and a test that fails before leaves it to its own bound.
         assert!(!ended(&silent), "the silent program ended by itself");
-        let killed = Command::new("kill")
-            .args(["-KILL", &silent])
-            .status()
-            .unwrap();
-        assert!(killed.success());
+        std::fs::write(&stop, "").unwrap();
         let start = Instant::now();
         while !ended(&silent) && start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
@@ -827,7 +916,8 @@ mod tests {
             counter: 4,
             ..head()
         };
-        let program = wrapper(&dir, &pid, &other, "sleep 60 &\nsleep 60");
+        let hold = format!("sleep {HELPER_SECONDS} &\nsleep {HELPER_SECONDS}");
+        let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
@@ -871,15 +961,17 @@ mod tests {
             counter: 4,
             ..head()
         };
+        // The escaped descendant is outside every group the test or the
+        // signer holds, so nothing signals it: it ends by its own bound.
         let hold = format!(
-            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"60\"' &\nsleep 60",
+            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"{HELPER_SECONDS}\"' &\nsleep {HELPER_SECONDS}",
             escaped.display()
         );
         let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
-        let escaped_pid = wait_for(&escaped);
+        let _ = wait_for(&escaped);
         assert_eq!(signer.sign(&other), Err(SignerUnavailable));
         finished(signer.reaper.take().unwrap());
         let start = Instant::now();
@@ -893,11 +985,6 @@ mod tests {
         };
         assert_eq!(signed, Ok([0xcd; SIGNATURE_LENGTH]));
         drop(signer);
-        // The escaped descendant is this test's to end.
-        let _ = Command::new("kill")
-            .args(["-KILL", &escaped_pid])
-            .stderr(Stdio::null())
-            .status();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -11,6 +11,8 @@
 // test exemptions (ADR-0007 exempts tests from these lints).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+mod common;
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -21,6 +23,8 @@ use karyos_agent::server::{ApiConfig, Role, ServeError, Served, Server};
 use karyos_agent::{Agent, AgentConfig};
 use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, SystemClock};
 use karyos_sys::term_bytes::SharedTerms;
+
+use common::Spawned;
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -476,13 +480,15 @@ fn the_binary_serves_the_view() {
     let dir = dir("binary");
     std::fs::create_dir_all(&dir).unwrap();
     let mut driver = driver(&dir.join("driver"));
-    let mut child = std::process::Command::new(binary)
-        .args(["--api-dir", dir.join("api").to_str().unwrap()])
-        .args(["--driver", dir.join("driver").to_str().unwrap()])
-        .args(["--role", &format!("{}=viewer", own())])
-        .args(["--refresh-ms", "20"])
-        .spawn()
-        .unwrap();
+    let mut child = Spawned(
+        std::process::Command::new(binary)
+            .args(["--api-dir", dir.join("api").to_str().unwrap()])
+            .args(["--driver", dir.join("driver").to_str().unwrap()])
+            .args(["--role", &format!("{}=viewer", own())])
+            .args(["--refresh-ms", "20"])
+            .spawn()
+            .unwrap(),
+    );
     let socket = dir.join("api").join("agent.sock");
     let start = Instant::now();
     let answer = loop {

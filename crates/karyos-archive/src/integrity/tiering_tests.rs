@@ -840,3 +840,37 @@ fn a_segment_a_purge_cut_is_never_offloaded() {
     assert_eq!(archive.journal.next_counter(), counter);
     assert_eq!(archive.store.start(), 64);
 }
+
+/// karyos#1398: a recording purged to its written end on a segment
+/// boundary holds only the end's segment, the one being written: nothing
+/// is offloadable, and an upload made before the purge is refused at its
+/// commit, the store left as the purge left it.
+#[test]
+fn a_recording_purged_to_its_end_offloads_nothing() {
+    use super::retention::PurgeContext;
+
+    let mut archive = fresh();
+    let mut bucket = Bucket::default();
+    let uploaded = upload(&mut archive, &mut bucket, 3).unwrap();
+    let policy = policy(1_000, 2);
+    let context = PurgeContext {
+        policy: Some(&policy),
+        copies: &archive.copies,
+        local: ARCHIVE,
+        now_ns: 5_000,
+    };
+    let mut at_end = super::retention_tests::request();
+    at_end.before = 384;
+    let _ = archive
+        .retention
+        .purge(&at_end, &context, &mut archive.store, &mut archive.journal)
+        .unwrap();
+    assert_eq!((archive.store.start(), archive.store.written()), (384, 384));
+    assert_eq!(archive.store.lowest_finished_segment(), None);
+    assert!(matches!(
+        commit(&mut archive, &uploaded, 3),
+        Err(TieringError::NotEligible { base: 0, .. })
+    ));
+    assert_eq!(archive.store.start(), 384);
+    assert_eq!(archive.store.offload_floor(), None);
+}
