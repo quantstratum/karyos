@@ -2638,7 +2638,7 @@ impl<T: TermBytes> Subscription<T> {
     /// later change waits behind it, an arrival's too: the changes come
     /// in the order they happened, always.
     ///
-    /// A retirement is reported without its position in three cases.
+    /// A retirement can be reported without its position in three cases.
     /// When it has been the first of those that wait through 10 000
     /// adoptions, one at each poll and at each call that takes a change;
     /// one behind it starts that count when it becomes the first. When
@@ -2646,7 +2646,9 @@ impl<T: TermBytes> Subscription<T> {
     /// [`Context::max_images`]: the first retirement then goes, with what
     /// is behind it up to the next retirement that still waits. And when
     /// the subscription closes, which reports everything that waits and
-    /// then the images it still had.
+    /// then the images it still had. In each, the retirement goes as it
+    /// is: if its end was positioned meanwhile, the change carries the
+    /// position.
     ///
     /// Changes that are not taken drop the oldest, as said above, whether
     /// they waited or not: what is released is queued like any other.
@@ -2967,7 +2969,8 @@ impl<T: TermBytes> Images<T> {
     }
 
     /// Releases the front of the hold: its retirement goes to the queue
-    /// as it is, without the position it waited for, and what is behind
+    /// as it is, without the position it waited for unless that came
+    /// meanwhile, and what is behind
     /// it follows in order, up to the next retirement that still waits,
     /// which becomes the front and keeps waiting. The order is kept; the
     /// position is what is given up (karyos#1419). The retirement's
