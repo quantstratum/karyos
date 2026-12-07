@@ -33,7 +33,7 @@ enum Which {
 }
 
 #[derive(Debug)]
-struct DyingFile {
+pub(super) struct DyingFile {
     file: std::fs::File,
     which: Which,
 }
@@ -56,7 +56,7 @@ struct Death {
 /// file or a directory from then on, as nothing does once a process is
 /// killed; what was written before stays, whole.
 #[derive(Debug, Clone, Default)]
-struct Dying(Arc<Death>);
+pub(super) struct Dying(Arc<Death>);
 
 impl Dying {
     /// Dies at the first write to the integrity journal after
@@ -71,7 +71,7 @@ impl Dying {
 
     /// Dies at the first write to the integrity journal after
     /// `journal_writes` more of them.
-    fn die_at_journal_write(&self, journal_writes: u64) {
+    pub(super) fn die_at_journal_write(&self, journal_writes: u64) {
         self.0.after_catalog.store(false, Ordering::Release);
         self.0.left.store(journal_writes, Ordering::Release);
         self.0.armed.store(true, Ordering::Release);
@@ -82,7 +82,7 @@ impl Dying {
         self.0.dead.store(true, Ordering::Release);
     }
 
-    fn is_dead(&self) -> bool {
+    pub(super) fn is_dead(&self) -> bool {
         self.0.dead.load(Ordering::Acquire)
     }
 
