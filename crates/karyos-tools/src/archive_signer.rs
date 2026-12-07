@@ -572,133 +572,83 @@ mod tests {
         path
     }
 
-    /// The helpers a test starts, by the files they write their pids to:
-    /// each one still running when the guard drops, a panic's unwind
-    /// included, is killed with the process group it leads (karyos#1406).
-    /// Only the helper itself (PR #1423 review): a process that holds its
-    /// pid but started after the pid file was written is another one the
-    /// pid went to once the helper ended, and is left alone; so is a
-    /// process whose start cannot be read, and the guard never panics.
-    /// A helper the test ended itself, or whose pid file is not written
-    /// yet, is left alone too. A helper left alone, and one whose test
-    /// binary is killed, which runs no drop, ends by its own bound
-    /// ([`HELPER_ROUNDS`]).
-    struct Helpers(Vec<PathBuf>);
+    // karyos#1406, under the lead's ruling on PR #1423: no test signals a
+    // pid read from a file. A test signals only a `Child` it holds, not
+    // yet reaped, and the group that child leads; the product's reaper
+    // does the same with its own children. Every other helper ends by its
+    // own bound, so a test that fails, or a test binary that is killed and
+    // runs no drop, leaves it running for seconds at most (the answering
+    // program excepted, by [`HELPER_ROUNDS`]). A check of the helper's
+    // parent would not do: the helpers are there to outlive their parent
+    // ([`a_program_left_by_an_exit_is_not_ended_by_it`]).
 
-    impl Helpers {
-        fn new(pid_files: &[&std::path::Path]) -> Self {
-            Self(pid_files.iter().map(|path| path.to_path_buf()).collect())
-        }
-    }
+    /// The seconds a helper that only holds on (a `sleep`) lives: far above
+    /// the second or so its test needs it for, and short enough that one
+    /// its test left behind is soon gone.
+    const HELPER_SECONDS: u32 = 10;
 
-    impl Drop for Helpers {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let (Ok(pid), Ok(written)) = (
-                    std::fs::read_to_string(path),
-                    std::fs::metadata(path).and_then(|meta| meta.modified()),
-                ) else {
-                    continue;
-                };
-                let pid = pid.trim();
-                if !pid.is_empty()
-                    && pid.bytes().all(|byte| byte.is_ascii_digit())
-                    && is_the_helper(started(pid), written)
-                {
-                    end(pid);
-                }
-            }
-        }
-    }
-
-    /// When the process that holds a pid started, as far as the host
-    /// tells (PR #1423 review).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Started {
-        /// No process holds the pid, or a zombie nobody has reaped yet,
-        /// which a host with no reaper for orphans keeps.
-        Ended,
-        /// A running process, started then.
-        At(std::time::SystemTime),
-        /// Not readable: `ps` did not run, or `/proc` gave no stat line
-        /// for a process that is there.
-        Unknown,
-    }
-
-    /// How much later than its pid file a process may seem to have
-    /// started and still be the helper, which writes its pid once it runs:
-    /// the start times read are whole seconds (Linux's boot time, the
-    /// elapsed time `ps` gives). A pid comes back only after the host has
-    /// given out every other one in turn, never within this.
-    const START_SLACK: Duration = Duration::from_secs(2);
-
-    /// Whether the process `started` describes is the helper whose pid
-    /// file was written at `written`: running, and started no later than
-    /// that, within [`START_SLACK`]. An ended or unreadable one is not.
-    fn is_the_helper(started: Started, written: std::time::SystemTime) -> bool {
-        match started {
-            Started::At(at) => written
-                .checked_add(START_SLACK)
-                .is_some_and(|latest| at <= latest),
-            Started::Ended | Started::Unknown => false,
-        }
-    }
-
-    /// Kills process `pid` and the process group it leads, if it leads
-    /// one. The shell's own `kill` takes a negative pid for the group on
-    /// every host.
-    fn end(pid: &str) {
-        let _ = Command::new("sh")
-            .args(["-c", "kill -s KILL -- \"-$0\"; kill -s KILL \"$0\"", pid])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-
-    /// The rounds of 0.05 s a helper waits for its `go` file before it
-    /// gives up: about two minutes, far above the ten-second waits of the
-    /// test that writes the file (karyos#1406). A helper whose test binary
-    /// is killed, so no guard ends it, still ends by this bound. A check of
-    /// its parent would not do: the helper is there to outlive its parent
-    /// ([`a_program_left_by_an_exit_is_not_ended_by_it`]).
+    /// The rounds of 0.05 s the answering program waits for its `go` file
+    /// before it gives up: about two minutes, far above the ten-second
+    /// waits of the test that writes the file.
     const HELPER_ROUNDS: u32 = 2400;
 
-    /// karyos#1406: a helper registered with [`Helpers`] is gone once a
-    /// test body that panics has unwound.
-    #[test]
-    fn a_helper_is_ended_when_its_test_panics() {
-        let dir = dir("guarded");
-        let pid = dir.join("pid");
-        let program = script(
-            &dir,
-            "helper",
-            &format!("echo $$ > {}\nexec sleep 60", pid.display()),
-        );
-        let mut child = Command::new(&program)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let unwound = std::panic::catch_unwind(|| {
-            let _helpers = Helpers::new(&[&pid]);
-            let _ = wait_for(&pid);
-            panic!("the test body fails");
-        });
-        assert!(unwound.is_err());
-        // The helper is this child (its script execs into `sleep`): polled
-        // as the child, so the check needs no `ps` (PR #1423 review).
-        assert_eq!(
-            std::fs::read_to_string(&pid).unwrap().trim(),
-            child.id().to_string()
-        );
+    /// The rounds of 0.05 s the silent program waits for its `stop` file:
+    /// about twenty seconds, above the waits of its test before it writes
+    /// the file.
+    const SILENT_ROUNDS: u32 = 400;
+
+    /// The lines of a helper that waits for `file`, in rounds of 0.05 s,
+    /// and exits with status 1 after `rounds` of them.
+    fn waits_for(file: &std::path::Path, rounds: u32) -> String {
+        format!(
+            "rounds=0\nwhile [ ! -e {} ]; do\n[ $rounds -lt {rounds} ] || exit 1\nrounds=$((rounds + 1))\nsleep 0.05\ndone",
+            file.display()
+        )
+    }
+
+    /// Waits up to `bound` for `child` to exit; kills and reaps it past
+    /// that, and then says `None`.
+    fn exit_within(child: &mut Child, bound: Duration) -> Option<std::process::ExitStatus> {
         let start = Instant::now();
-        while child.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(10) {
+        while start.elapsed() < bound {
+            if let Some(status) = child.try_wait().unwrap() {
+                return Some(status);
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    /// karyos#1406: a helper that waits for a file ends by its own bound
+    /// when the file never comes, and at once when it comes. The test's
+    /// only signal goes to its own child, past the test's bound.
+    #[test]
+    fn a_helper_ends_by_its_own_bound() {
+        let dir = dir("bounded");
+        let go = dir.join("go");
+        let never = script(&dir, "never", &waits_for(&go, 4));
+        let mut child = Command::new(&never).stdin(Stdio::null()).spawn().unwrap();
+        let status = exit_within(&mut child, Duration::from_secs(10));
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(1),
+            "{status:?}"
+        );
+        let waiting = script(&dir, "waiting", &waits_for(&go, HELPER_ROUNDS));
+        let mut child = Command::new(&waiting).stdin(Stdio::null()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         assert!(
-            child.try_wait().unwrap().is_some(),
-            "the helper outlived its test"
+            child.try_wait().unwrap().is_none(),
+            "the helper ended early"
+        );
+        std::fs::write(&go, "").unwrap();
+        let status = exit_within(&mut child, Duration::from_secs(10));
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(0),
+            "{status:?}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -709,11 +659,10 @@ mod tests {
     fn a_request_for_another_head_ends_the_running_program() {
         let dir = dir("replaced");
         let pid = dir.join("pid");
-        let _helpers = Helpers::new(&[&pid]);
         let program = script(
             &dir,
             "slow",
-            &format!("echo $$ > {}\nexec sleep 30", pid.display()),
+            &format!("echo $$ > {}\nexec sleep {HELPER_SECONDS}", pid.display()),
         );
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
@@ -771,144 +720,33 @@ mod tests {
         std::process::exit(0);
     }
 
-    /// When the process holding `pid` started ([`Started`]). On Linux from
-    /// `/proc`: a stat that is not there is an ended process, any other
-    /// failure to read or parse it unknown. Elsewhere from `ps`: no line is
-    /// an ended process, and a `ps` that does not run is unknown.
-    fn started(pid: &str) -> Started {
+    /// Whether process `pid` has ended: it is gone, or a zombie nobody has
+    /// reaped yet, which a host with no reaper for orphans keeps. A check
+    /// only, which signals nothing; a state it cannot read fails the test.
+    /// On Linux only a stat that is not there is a process gone.
+    fn ended(pid: &str) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Started::Ended;
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    let (_, rest) = stat
+                        .rsplit_once(") ")
+                        .unwrap_or_else(|| panic!("a stat of process {pid} with no state"));
+                    rest.starts_with('Z')
                 }
-                Err(_) => return Started::Unknown,
-            };
-            let Some((_, rest)) = stat.rsplit_once(") ") else {
-                return Started::Unknown;
-            };
-            let fields: Vec<&str> = rest.split_whitespace().collect();
-            if fields.first().is_some_and(|state| state.starts_with('Z')) {
-                return Started::Ended;
-            }
-            // Field 22, the start in clock ticks since boot; USER_HZ is
-            // 100 on every Linux the tests run on.
-            let ticks = fields.get(19).and_then(|ticks| ticks.parse::<u64>().ok());
-            let boot = std::fs::read_to_string("/proc/stat").ok().and_then(|stat| {
-                stat.lines()
-                    .find_map(|line| line.strip_prefix("btime ")?.trim().parse::<u64>().ok())
-            });
-            match (ticks, boot) {
-                (Some(ticks), Some(boot)) => std::time::UNIX_EPOCH
-                    .checked_add(Duration::from_secs(boot))
-                    .and_then(|at| at.checked_add(Duration::from_millis(ticks.saturating_mul(10))))
-                    .map_or(Started::Unknown, Started::At),
-                _ => Started::Unknown,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => panic!("the state of process {pid} cannot be read: {error}"),
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let Ok(output) = Command::new("ps")
-                .args(["-o", "stat=,etime=", "-p", pid])
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
                 .output()
-            else {
-                return Started::Unknown;
-            };
-            let text = String::from_utf8_lossy(&output.stdout);
-            let words: Vec<&str> = text.split_whitespace().collect();
-            match words.as_slice() {
-                [] => Started::Ended,
-                [state, ..] if state.starts_with('Z') => Started::Ended,
-                [_, elapsed] => seconds(elapsed)
-                    .and_then(|elapsed| {
-                        std::time::SystemTime::now().checked_sub(Duration::from_secs(elapsed))
-                    })
-                    .map_or(Started::Unknown, Started::At),
-                _ => Started::Unknown,
-            }
-        }
-    }
-
-    /// The seconds of an elapsed time as `ps` gives it, `[[dd-]hh:]mm:ss`.
-    #[cfg(not(target_os = "linux"))]
-    fn seconds(elapsed: &str) -> Option<u64> {
-        let (days, clock) = match elapsed.split_once('-') {
-            Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-            None => (0, elapsed),
-        };
-        let mut seconds = 0u64;
-        for part in clock.split(':') {
-            seconds = seconds
-                .checked_mul(60)?
-                .checked_add(part.parse::<u64>().ok()?)?;
-        }
-        seconds.checked_add(days.checked_mul(86_400)?)
-    }
-
-    /// Whether process `pid` has ended, for a test's own checks, where a
-    /// start that cannot be read fails the test.
-    fn ended(pid: &str) -> bool {
-        match started(pid) {
-            Started::Ended => true,
-            Started::At(_) => false,
-            Started::Unknown => panic!("the state of process {pid} cannot be read"),
-        }
-    }
-
-    /// PR #1423 review: the guard kills only the helper. A process that
-    /// holds the helper's pid but started after its pid file was written
-    /// (the pid went to it once the helper ended) is left running; one
-    /// that started before, the helper, is ended with its group. An ended
-    /// or unreadable process is not the helper, and a start within
-    /// [`START_SLACK`] of the file still is.
-    #[test]
-    fn the_guard_kills_only_the_helper_that_wrote_its_pid() {
-        use std::os::unix::process::CommandExt as _;
-
-        let now = std::time::SystemTime::now();
-        let second = Duration::from_secs(1);
-        assert!(is_the_helper(Started::At(now - second), now));
-        assert!(is_the_helper(Started::At(now + second), now));
-        assert!(!is_the_helper(Started::At(now + 3 * second), now));
-        assert!(!is_the_helper(Started::Ended, now));
-        assert!(!is_the_helper(Started::Unknown, now));
-
-        let dir = dir("reused");
-        let pid = dir.join("pid");
-        for (reused, survives) in [(true, true), (false, false)] {
-            let mut process = Command::new("sleep")
-                .arg("60")
-                .stdin(Stdio::null())
-                .process_group(0)
-                .spawn()
                 .unwrap();
-            std::fs::write(&pid, format!("{}\n", process.id())).unwrap();
-            if reused {
-                // Written a minute before the process started: the helper
-                // that wrote it ended, and its pid went to this process.
-                std::fs::File::options()
-                    .write(true)
-                    .open(&pid)
-                    .unwrap()
-                    .set_modified(now - 60 * second)
-                    .unwrap();
-            }
-            drop(Helpers::new(&[&pid]));
-            let start = Instant::now();
-            while process.try_wait().unwrap().is_none()
-                && start.elapsed() < Duration::from_millis(if survives { 300 } else { 10_000 })
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let status = process.try_wait().unwrap();
-            assert_eq!(status.is_none(), survives, "reused {reused}: {status:?}");
-            let _ = process.kill();
-            let _ = process.wait();
+            let state = String::from_utf8_lossy(&output.stdout);
+            state.trim().is_empty() || state.trim().starts_with('Z')
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// karyos#1355: `karyosd` exits at its startup deadline without waiting
@@ -925,14 +763,14 @@ mod tests {
     fn a_program_left_by_an_exit_is_not_ended_by_it() {
         let dir = dir("left");
         let go = dir.join("go");
-        let _helpers = Helpers::new(&[&dir.join("answering.pid"), &dir.join("silent.pid")]);
+        let stop = dir.join("stop");
         script(
             &dir,
             "answering",
             &format!(
-                "read input\necho $$ > {}\nrounds=0\nwhile [ ! -e {} ]; do\n[ $rounds -lt {HELPER_ROUNDS} ] || exit 1\nrounds=$((rounds + 1))\nsleep 0.05\ndone\necho {}",
+                "read input\necho $$ > {}\n{}\necho {}",
                 dir.join("answering.pid").display(),
-                go.display(),
+                waits_for(&go, HELPER_ROUNDS),
                 "ab".repeat(SIGNATURE_LENGTH)
             ),
         );
@@ -940,8 +778,9 @@ mod tests {
             &dir,
             "silent",
             &format!(
-                "echo $$ > {}\nexec sleep 60",
-                dir.join("silent.pid").display()
+                "echo $$ > {}\n{}",
+                dir.join("silent.pid").display(),
+                waits_for(&stop, SILENT_ROUNDS)
             ),
         );
         let status = Command::new(std::env::current_exe().unwrap())
@@ -976,13 +815,11 @@ mod tests {
         }
         assert!(ended(&answering), "the answering program still runs");
 
-        // The one that never answers is still there; the test ends it.
+        // The one that never answers is still there. The test signals no
+        // pid read from a file: it lets the program go by its `stop` file,
+        // and a test that fails before leaves it to its own bound.
         assert!(!ended(&silent), "the silent program ended by itself");
-        let killed = Command::new("kill")
-            .args(["-KILL", &silent])
-            .status()
-            .unwrap();
-        assert!(killed.success());
+        std::fs::write(&stop, "").unwrap();
         let start = Instant::now();
         while !ended(&silent) && start.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1075,12 +912,12 @@ mod tests {
     fn a_wrapper_whose_child_holds_the_output_is_ended_with_its_group() {
         let dir = dir("group");
         let pid = dir.join("pid");
-        let _helpers = Helpers::new(&[&pid]);
         let other = ChainHead {
             counter: 4,
             ..head()
         };
-        let program = wrapper(&dir, &pid, &other, "sleep 60 &\nsleep 60");
+        let hold = format!("sleep {HELPER_SECONDS} &\nsleep {HELPER_SECONDS}");
+        let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
@@ -1120,20 +957,21 @@ mod tests {
         let dir = dir("escaped");
         let pid = dir.join("pid");
         let escaped = dir.join("escaped");
-        let _helpers = Helpers::new(&[&pid, &escaped]);
         let other = ChainHead {
             counter: 4,
             ..head()
         };
+        // The escaped descendant is outside every group the test or the
+        // signer holds, so nothing signals it: it ends by its own bound.
         let hold = format!(
-            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"60\"' &\nsleep 60",
+            "perl -e 'use POSIX; POSIX::setsid(); open(my $f, \">\", \"{}\"); print $f \"$$\\n\"; close $f; exec \"sleep\", \"{HELPER_SECONDS}\"' &\nsleep {HELPER_SECONDS}",
             escaped.display()
         );
         let program = wrapper(&dir, &pid, &other, &hold);
         let mut signer = CommandSigner::new(program, &[3; 32]);
         assert_eq!(signer.sign(&head()), Err(SignerUnavailable));
         let _ = wait_for(&pid);
-        let escaped_pid = wait_for(&escaped);
+        let _ = wait_for(&escaped);
         assert_eq!(signer.sign(&other), Err(SignerUnavailable));
         finished(signer.reaper.take().unwrap());
         let start = Instant::now();
@@ -1147,11 +985,6 @@ mod tests {
         };
         assert_eq!(signed, Ok([0xcd; SIGNATURE_LENGTH]));
         drop(signer);
-        // The escaped descendant is this test's to end.
-        let _ = Command::new("kill")
-            .args(["-KILL", &escaped_pid])
-            .stderr(Stdio::null())
-            .status();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
