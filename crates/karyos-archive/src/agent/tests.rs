@@ -6675,7 +6675,22 @@ fn a_steady_continuous_replication_allocates_nothing() {
         released.store(frame, Ordering::Release);
         let end = u64::try_from(frame).unwrap() * FRAME;
         while sealed < end {
-            match messages.recv_timeout(Duration::from_secs(5)).unwrap() {
+            // karyos#1434: which of the two ended the wait, and how far
+            // the replication got. A status is due every second, so a
+            // timeout means the agent ran no replication duty for 5 s;
+            // a disconnection comes at once, when it drops the stream.
+            let message = match messages.recv_timeout(Duration::from_secs(5)) {
+                Ok(message) => message,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                    "no replication message for 5 s at frame {frame} \
+                     (received {received}, sealed {sealed})"
+                ),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!(
+                    "the replication ended at frame {frame} \
+                     (received {received}, sealed {sealed})"
+                ),
+            };
+            match message {
                 Outgoing::Bytes { start, bytes } => {
                     assert_eq!(start, received);
                     assert!(bytes.len() <= 32);

@@ -50,16 +50,35 @@ pub enum Immutability {
 /// `path`: on Linux `FS_IOC_SETFLAGS` with `FS_IMMUTABLE_FL`, through
 /// `rustix`'s safe wrapper, so no `unsafe` is added (karyos#958). An
 /// immutable file can be neither written, renamed nor removed until the
-/// attribute is cleared. A file system without it answers
-/// [`Immutability::Unsupported`].
+/// attribute is cleared.
+///
+/// Only the immutable bit changes: every other flag is written back as
+/// `FS_IOC_GETFLAGS` read it, those `rustix` does not name included,
+/// such as ext4's `EXTENTS_FL` (karyos#1434).
+///
+/// The answers:
+///
+/// - [`Immutability::Applied`]: the attribute is now as asked. A
+///   `FS_IOC_SETFLAGS` the file system refused is still `Applied` when
+///   the flags read again show the attribute as asked: the refusal was
+///   for another bit.
+/// - [`Immutability::NotPermitted`]: `EPERM` or `EACCES`; on Linux the
+///   change needs `CAP_LINUX_IMMUTABLE`.
+/// - [`Immutability::Unsupported`]: the file system has no such
+///   attribute: its flags cannot be read (`ENOTTY`, `EOPNOTSUPP`,
+///   `EINVAL`), or setting them is refused with one of those errnos and
+///   no immutable attribute can be read back.
 ///
 /// # Errors
 ///
 /// [`SysError::Os`] when the file cannot be opened or its flags read or
-/// written for another reason than missing support or permission, and
+/// written for another reason than missing support or permission;
 /// (`EINVAL`) for a path that is not a regular file: it is opened without
 /// blocking (a FIFO would otherwise wait for a writer) and checked with
-/// `fstat` before any `ioctl` reaches it (karyos#958 review).
+/// `fstat` before any `ioctl` reaches it (karyos#958 review); and, with
+/// the errno of the refusal, when a clear is refused while the flags read
+/// again still show the attribute: that file system has the attribute and
+/// kept it, which is never [`Immutability::Unsupported`] (karyos#1434).
 pub fn set_immutable(path: &Path, immutable: bool) -> Result<Immutability, SysError> {
     use rustix::fs::{FileType, IFlags, Mode, OFlags, fstat, ioctl_getflags, ioctl_setflags, open};
     use rustix::io::Errno;
@@ -80,26 +99,63 @@ pub fn set_immutable(path: &Path, immutable: bool) -> Result<Immutability, SysEr
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return Err(os("not a regular file")(Errno::INVAL));
     }
-    let unsupported =
-        |errno: Errno| matches!(errno, Errno::NOTTY | Errno::OPNOTSUPP | Errno::INVAL);
     let flags = match ioctl_getflags(&file) {
         Ok(flags) => flags,
         Err(errno) if unsupported(errno) => return Ok(Immutability::Unsupported),
         Err(errno) => return Err(os("ioctl(FS_IOC_GETFLAGS)")(errno)),
     };
-    let wanted = if immutable {
-        flags | IFlags::IMMUTABLE
-    } else {
-        flags & !IFlags::IMMUTABLE
-    };
-    if wanted == flags {
+    let wanted = with_immutable(flags.bits(), immutable);
+    if wanted == flags.bits() {
         return Ok(Immutability::Applied);
     }
-    match ioctl_setflags(&file, wanted) {
+    match ioctl_setflags(&file, IFlags::from_bits_retain(wanted)) {
         Ok(()) => Ok(Immutability::Applied),
-        Err(errno) if unsupported(errno) => Ok(Immutability::Unsupported),
         Err(Errno::PERM | Errno::ACCESS) => Ok(Immutability::NotPermitted),
-        Err(errno) => Err(os("ioctl(FS_IOC_SETFLAGS)")(errno)),
+        Err(errno) => refused(
+            immutable,
+            errno,
+            ioctl_getflags(&file).map(|now| now.contains(IFlags::IMMUTABLE)),
+        ),
+    }
+}
+
+/// `flags` with only the immutable bit set or cleared: every other bit
+/// is kept as read, unnamed ones included. `!IFlags::IMMUTABLE` would
+/// drop the bits `rustix` does not name, and ext4 then takes the clear
+/// as a request to move the file off extents too: done for a file of at
+/// most 12 blocks whose data is on disk, refused with `EOPNOTSUPP`
+/// otherwise, after the attribute was cleared (karyos#1434).
+fn with_immutable(flags: u32, immutable: bool) -> u32 {
+    let bit = rustix::fs::IFlags::IMMUTABLE.bits();
+    if immutable { flags | bit } else { flags & !bit }
+}
+
+/// The errnos that say a file system has no flags to read or set.
+fn unsupported(errno: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(errno, Errno::NOTTY | Errno::OPNOTSUPP | Errno::INVAL)
+}
+
+/// What a `FS_IOC_SETFLAGS` the file system refused with `errno` comes
+/// to, from the attribute the flags read again show (`now`): as asked,
+/// the change took effect; still set after a clear, the file system has
+/// the attribute and kept it, an error with the errno; otherwise
+/// [`Immutability::Unsupported`] for an errno of missing support, and an
+/// error for any other (karyos#1434).
+fn refused(
+    immutable: bool,
+    errno: rustix::io::Errno,
+    now: Result<bool, rustix::io::Errno>,
+) -> Result<Immutability, SysError> {
+    let error = SysError::Os {
+        operation: "ioctl(FS_IOC_SETFLAGS)",
+        errno: errno.raw_os_error(),
+    };
+    match now {
+        Ok(set) if set == immutable => Ok(Immutability::Applied),
+        Ok(true) => Err(error),
+        _ if unsupported(errno) => Ok(Immutability::Unsupported),
+        _ => Err(error),
     }
 }
 
@@ -245,6 +301,98 @@ mod tests {
             })
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// karyos#1434: a clear writes back every other flag as read. ext4
+    /// reports `EXTENTS_FL`, which `rustix` does not name. A clear that
+    /// dropped it moved a file of at most 48 KiB off extents, so its flags
+    /// changed, and was refused `EOPNOTSUPP` for a larger one, after the
+    /// attribute was gone, and answered as no attribute. One file of each
+    /// size; each is synced first, so its data is on disk, as a sealed
+    /// segment's is. Without support or `CAP_LINUX_IMMUTABLE` nothing is
+    /// set or cleared.
+    #[cfg(not(miri))]
+    #[test]
+    #[cfg_attr(miri, ignore = "host syscalls")]
+    fn clearing_the_immutable_attribute_keeps_every_other_flag() {
+        use rustix::fs::{Mode, OFlags, ioctl_getflags, open};
+
+        let flags = |path: &Path| {
+            let file = open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).unwrap();
+            ioctl_getflags(&file).ok().map(|flags| flags.bits())
+        };
+        let dir =
+            std::env::temp_dir().join(format!("karyos-immutable-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for size in [16 * 1024u32, 64 * 1024] {
+            let path = dir.join(format!("sealed-{size}.seg"));
+            let content: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let mut file = std::fs::File::create(&path).unwrap();
+            std::io::Write::write_all(&mut file, &content).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            let before = flags(&path);
+            if set_immutable(&path, true).unwrap() == Immutability::Applied {
+                assert_eq!(
+                    set_immutable(&path, false).unwrap(),
+                    Immutability::Applied,
+                    "{size} B"
+                );
+                assert_eq!(flags(&path), before, "{size} B");
+                assert_eq!(std::fs::read(&path).unwrap(), content, "{size} B");
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// karyos#1434: only the immutable bit changes, unnamed bits kept; a
+    /// refused `FS_IOC_SETFLAGS` is decided by the flags read again: as
+    /// asked, the change took effect; still set after a clear, the file
+    /// system kept an attribute it has, an error with the errno; else a
+    /// missing-support errno is no attribute, and any other an error.
+    #[test]
+    fn a_refused_flag_change_is_decided_by_the_flags_read_again() {
+        use rustix::fs::IFlags;
+        use rustix::io::Errno;
+
+        let extents = 0x0008_0000;
+        let bit = IFlags::IMMUTABLE.bits();
+        assert_eq!(with_immutable(extents, true), extents | bit);
+        assert_eq!(with_immutable(extents | bit, false), extents);
+        let kept = |outcome: Result<Immutability, SysError>, errno: Errno| {
+            matches!(
+                outcome,
+                Err(SysError::Os {
+                    operation: "ioctl(FS_IOC_SETFLAGS)",
+                    errno: raw,
+                }) if raw == errno.raw_os_error()
+            )
+        };
+        assert_eq!(
+            refused(false, Errno::OPNOTSUPP, Ok(false)).unwrap(),
+            Immutability::Applied
+        );
+        assert_eq!(
+            refused(true, Errno::OPNOTSUPP, Ok(true)).unwrap(),
+            Immutability::Applied
+        );
+        assert!(kept(
+            refused(false, Errno::OPNOTSUPP, Ok(true)),
+            Errno::OPNOTSUPP
+        ));
+        assert!(kept(refused(false, Errno::INVAL, Ok(true)), Errno::INVAL));
+        assert_eq!(
+            refused(true, Errno::OPNOTSUPP, Ok(false)).unwrap(),
+            Immutability::Unsupported
+        );
+        assert_eq!(
+            refused(false, Errno::NOTTY, Err(Errno::NOTTY)).unwrap(),
+            Immutability::Unsupported
+        );
+        assert!(kept(refused(true, Errno::IO, Ok(false)), Errno::IO));
+        assert!(kept(refused(false, Errno::IO, Err(Errno::IO)), Errno::IO));
     }
 
     /// A plain file reads as not immutable, or as no attribute where the
