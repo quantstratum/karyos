@@ -348,6 +348,12 @@ case "$*" in
         echo 0123456789abcdef0123456789abcdef01234567
         ;;
     *"status --porcelain"*)
+        # Where the control says so, the gate is stopped once its steps
+        # have run, while it reads the tree for its verdict.
+        if [ -n "${STUB_GIT_STOPS_GATE:-}" ] && [ -e "$STUB/ended" ] && [ ! -e "$STUB/git-stopped" ]; then
+            : > "$STUB/git-stopped"
+            kill -TERM "$(cat "$STUB/gate.pid")"
+        fi
         if [ -n "${STUB_NO_STATUS:-}" ]; then
             exit 128
         fi
@@ -362,10 +368,17 @@ esac
 EOF
 cat > "$stub/bin/docker" << 'EOF'
 #!/usr/bin/env bash
-# Where the control says so, a stop that keeps failing on a container that
-# runs.
+# Where the control says so, a stop that fails on a container that runs:
+# always, until its step has ended, or once it has.
 if [ "${1:-}" = stop ]; then
-    if [ -n "${STUB_STOP_FAILS:-}" ]; then
+    fails=""
+    case "${STUB_STOP_FAILS:-}" in
+        '') ;;
+        until-end) [ -e "$STUB/ended" ] || fails=1 ;;
+        after-end) [ ! -e "$STUB/ended" ] || fails=1 ;;
+        *) fails=1 ;;
+    esac
+    if [ -n "$fails" ]; then
         echo "${2:-}" >> "$STUB/stop-tries"
         exit 1
     fi
@@ -411,7 +424,7 @@ stub_tree="$stub/tree"
 stub_gate() {
     local path="$1"
     shift
-    rm -f "$stub/started" "$stub/stopped" "$stub/stop-tries" "$stub/ended" "$stub/gate.pid" "$stub/porcelain"
+    rm -f "$stub/started" "$stub/stopped" "$stub/stop-tries" "$stub/ended" "$stub/gate.pid" "$stub/porcelain" "$stub/git-stopped"
     status=0
     (
         unset KARYOS_LINUX_NAME KARYOS_LINUX_TARGET KARYOS_LINUX_PLATFORM GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
@@ -586,6 +599,51 @@ fi
 if [ ! -s "$stub/stop-tries" ] || [ "$(sort -u "$stub/stop-tries")" != "$(cat "$stub/started")" ]; then
     fail "a gate whose step's container cannot be stopped: it did not try to stop that container by its id"
 fi
+
+# One result, from the last stop. Stops that fail while the step runs and
+# a last one that stops its container: a stopped gate (143), the failure
+# only said. A stop that stops the container and a last one that keeps
+# failing: STOP FAILED (1), never STOPPED before it.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1 STUB_STOP_FAILS=until-end STUB_STEP_TICKS=25
+if [ "$status" != 143 ]; then
+    fail "a gate whose last stop succeeds after failed ones: status $status"
+fi
+says "a gate whose last stop succeeds after failed ones" "linux-gate: STOPPED: no verdict"
+says "a gate whose last stop succeeds after failed ones" "an earlier docker stop of the step's container failed; the last one stopped it"
+if grep -q "STOP FAILED\|could not be stopped" "$work/out"; then
+    fail "a gate whose last stop succeeds after failed ones: it reports a failed stop"
+fi
+if [ ! -s "$stub/stop-tries" ] || [ "$(sort -u "$stub/stopped")" != "$(cat "$stub/started")" ]; then
+    fail "a gate whose last stop succeeds after failed ones: its stops were not by the step's id"
+fi
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1 STUB_STOP_FAILS=after-end
+if [ "$status" != 1 ]; then
+    fail "a gate whose last stop fails after one that stopped: status $status"
+fi
+says "a gate whose last stop fails after one that stopped" "linux-gate: STOP FAILED: no verdict"
+if grep -q "STOPPED: no verdict\|stopped in step" "$work/out"; then
+    fail "a gate whose last stop fails after one that stopped: it reports the step as stopped"
+fi
+if [ "$(grep -c "STOP FAILED" "$work/out")" != 1 ]; then
+    fail "a gate whose last stop fails after one that stopped: not one result ($(grep -c "STOP FAILED" "$work/out") STOP FAILED lines)"
+fi
+# Stopped after its last step, while it reads the tree for its verdict:
+# the verdict waits for the last stop, and is the only result.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_ENDS=1 STUB_GIT_STOPS_GATE=1 STUB_STOP_FAILS=1
+if [ "$status" != 1 ]; then
+    fail "a gate stopped while it reads the tree, whose last stop fails: status $status"
+fi
+says "a gate stopped while it reads the tree, whose last stop fails" "linux-gate: STOP FAILED: no verdict"
+if grep -q "STOPPED: no verdict" "$work/out" || [ "$(grep -c "STOP FAILED" "$work/out")" != 1 ]; then
+    fail "a gate stopped while it reads the tree, whose last stop fails: not one result"
+fi
+# A stop before the container has an id is no failure to report.
+controls=$((controls + 1))
+stub_gate "$stub/bin" STUB_STEP_STOPS_GATE=1 STUB_ID_LATE=1
+says_not "a gate stopped before its step's container has an id" "an earlier docker stop"
 
 controls=$((controls + 1))
 stub_gate "$stub/git:$stub/bin"

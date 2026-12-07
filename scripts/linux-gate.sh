@@ -386,6 +386,8 @@ logs="$(mktemp -d)"
 gate_status=1
 stopped=0
 stopper=""
+settled=0
+stop_result=""
 
 # Runs on TERM, INT and HUP. From then on no step starts, and the container
 # of the step that runs is stopped, by the id in its cidfile: at once if
@@ -408,12 +410,13 @@ stop_gate() {
         (
             while [ -e "$logs/stopping" ]; do
                 if [ -n "$cidfile" ]; then
-                    # The last answer of a container that has an id: 0
-                    # stopped (or gone), 2 a stop that keeps failing.
+                    # A stop that keeps failing here is only a diagnostic:
+                    # the last stop, in settle_stop, decides. Status 1 is
+                    # a container with no id yet, not a failure.
                     result=0
                     karyos_container_stop "$cidfile" || result=$?
-                    if [ "$result" != 1 ]; then
-                        echo "$result" > "$logs/stop-result"
+                    if [ "$result" = 2 ]; then
+                        : > "$logs/stop-failed"
                     fi
                 fi
                 sleep 2
@@ -423,20 +426,38 @@ stop_gate() {
     fi
 }
 
-finish() {
-    # Ends stop_gate's loop, which reads this file.
+# Ends stop_gate's loop and stops the step's container once more: a
+# signal sent to the whole group ends the step's own processes before its
+# container, which the loop may not have seen yet. That last stop alone
+# gives the result, in $stop_result: 0 stopped, gone, or never created; 2
+# a stop that keeps failing (karyos_container_stop). An earlier failure of
+# the loop is only said. Once per gate.
+settle_stop() {
+    if [ "$settled" = 1 ]; then
+        return 0
+    fi
+    settled=1
     rm -f "$logs/stopping"
     if [ -n "$stopper" ]; then
         wait "$stopper" 2> /dev/null || true
     fi
-    if [ "$stopped" = 1 ] && [ -n "$cidfile" ]; then
-        # Once more, after the loop: a signal sent to the whole group ends
-        # the step's own processes before its container, which the loop
-        # may not have seen yet. A stop that keeps failing is said, and
-        # the gate's status is not a stop's.
-        result=0
-        karyos_container_stop "$cidfile" > /dev/null 2>&1 || result=$?
-        if [ "$result" = 2 ]; then
+    stop_result=0
+    if [ -n "$cidfile" ]; then
+        karyos_container_stop "$cidfile" > /dev/null 2>&1 || stop_result=$?
+    fi
+    if [ "$stop_result" = 1 ]; then
+        stop_result=0
+    fi
+    if [ -e "$logs/stop-failed" ] && [ "$stop_result" = 0 ]; then
+        echo "linux-gate: an earlier docker stop of the step's container failed; the last one stopped it" >&2
+    fi
+}
+
+finish() {
+    if [ "$stopped" = 1 ] && [ "$settled" != 1 ]; then
+        # Stopped after the verdict, or before one could be said.
+        settle_stop
+        if [ "$stop_result" = 2 ]; then
             echo "linux-gate: STOP FAILED: docker could not stop the container of the step that ran ($(cat "$cidfile" 2> /dev/null)); it may still run" >&2
             gate_status=1
         fi
@@ -461,6 +482,7 @@ echo "linux-gate: $before; steps:$run"
 summary="$logs/summary"
 : > "$summary"
 failures=""
+stopped_step=""
 for name in $run; do
     # Before the look at $stopped: see stop_gate.
     cidfile="$logs/$name.cid"
@@ -497,11 +519,8 @@ for name in $run; do
         break
     done
     if [ "$stopped" = 1 ]; then
-        if [ "$(cat "$logs/stop-result" 2> /dev/null)" = 2 ]; then
-            echo "linux-gate: step $name: its container could not be stopped (docker stop failed); the step ran to its end" | tee -a "$summary"
-        else
-            echo "linux-gate: stopped in step $name" | tee -a "$summary"
-        fi
+        # Said once the last stop has answered, after the loop.
+        stopped_step="$name"
         break
     fi
     # Empty or unreadable when the step could not record it: judge takes
@@ -516,6 +535,17 @@ for name in $run; do
     printf '%s\n' "$verdict" | tee -a "$summary"
 done
 
+# One result for a stopped gate, from the last stop of its step's container.
+if [ "$stopped" = 1 ]; then
+    settle_stop
+    if [ -n "$stopped_step" ]; then
+        if [ "$stop_result" = 2 ]; then
+            echo "linux-gate: step $stopped_step: its container could not be stopped (docker stop failed); it may still run" | tee -a "$summary"
+        else
+            echo "linux-gate: stopped in step $stopped_step" | tee -a "$summary"
+        fi
+    fi
+fi
 after="$(tree_state)"
 echo "linux-gate: ================================================================"
 echo "linux-gate: before: $before"
@@ -529,7 +559,9 @@ if ! tree_clean "$before" || [ "$after" != "$before" ]; then
     dirty=1
 fi
 if [ "$stopped" = 1 ]; then
-    if [ "$(cat "$logs/stop-result" 2> /dev/null)" = 2 ]; then
+    # Stopped while the summary was written: its last stop answers now.
+    settle_stop
+    if [ "$stop_result" = 2 ]; then
         echo "linux-gate: STOP FAILED: no verdict, and docker could not stop the step's container"
         gate_status=1
     else
