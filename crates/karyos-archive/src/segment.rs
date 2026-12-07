@@ -1860,8 +1860,8 @@ impl<D: Disk> SegmentStore<D> {
     /// Whether [`SegmentStore::purge_before`] can take `position` now:
     /// within `[start, durable]`, with the segment holding it already
     /// created, or the written end on a segment boundary, whose segment
-    /// the purge creates first ([`SegmentStore::purge_opens_floor`],
-    /// karyos#1398). Checked before a purge's intent is journalled, so
+    /// the purge creates first when that end is also durable (karyos#1398).
+    /// Checked before a purge's intent is journalled, so
     /// the deletion never fails after it.
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
