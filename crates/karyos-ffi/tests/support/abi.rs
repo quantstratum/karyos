@@ -1544,6 +1544,8 @@ struct Polled {
     subscription: u64,
     on_message: OnMessage,
     messages: Vec<Vec<u8>>,
+    /// Each message's lane, from its `karyos_message_info`.
+    lanes: Vec<u32>,
     reentered: Option<i32>,
 }
 
@@ -1560,10 +1562,22 @@ unsafe extern "C" fn keep_message(
     context: *mut core::ffi::c_void,
     data: *const u8,
     length: usize,
-    _info: *const core::ffi::c_void,
+    info: *const core::ffi::c_void,
 ) {
     // SAFETY: the context is the live `Polled` of `subscription_poll`.
     let polled = unsafe { &mut *context.cast::<Polled>() };
+    // The library hands a valid `karyos_message_info` for the call, whose
+    // first two fields are its size and the message's lane; the lane is
+    // read only when that size covers it.
+    let words = info.cast::<u32>();
+    // SAFETY: the info's first field, its size, is readable and aligned.
+    let size = unsafe { words.read() };
+    assert!(size >= 8, "a karyos_message_info without its lane");
+    // SAFETY: the second `u32` of the same struct, which the size covers.
+    let lane_word = unsafe { words.add(1) };
+    // SAFETY: as above, readable and aligned for the call.
+    let lane = unsafe { lane_word.read() };
+    polled.lanes.push(lane);
     let bytes = if length == 0 {
         Vec::new()
     } else {
@@ -1598,10 +1612,22 @@ pub fn subscription_poll(
     limit: u32,
     on_message: OnMessage,
 ) -> (i32, u32, Vec<Vec<u8>>, Option<i32>) {
+    let (status, delivered, messages, _, reentered) =
+        subscription_poll_lanes(subscription, limit, on_message);
+    (status, delivered, messages, reentered)
+}
+
+/// [`subscription_poll`], with each message's lane besides its bytes.
+pub fn subscription_poll_lanes(
+    subscription: u64,
+    limit: u32,
+    on_message: OnMessage,
+) -> (i32, u32, Vec<Vec<u8>>, Vec<u32>, Option<i32>) {
     let mut polled = Polled {
         subscription,
         on_message,
         messages: Vec::new(),
+        lanes: Vec::new(),
         reentered: None,
     };
     let mut delivered = u32::MAX;
@@ -1616,7 +1642,13 @@ pub fn subscription_poll(
             &mut delivered,
         )
     };
-    (status, delivered, polled.messages, polled.reentered)
+    (
+        status,
+        delivered,
+        polled.messages,
+        polled.lanes,
+        polled.reentered,
+    )
 }
 
 // The Cluster client (F10, karyos#698): the conformance runner's `cluster`

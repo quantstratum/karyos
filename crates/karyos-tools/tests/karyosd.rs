@@ -275,6 +275,70 @@ fn karyosd_guard_guards_a_stream() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--guard`'s rate (karyos#1429) limits each publication of the guarded
+/// stream: with a burst of two at one message a second, two offers are
+/// accepted and the third, at once, answers `RateLimited`; the stream of
+/// a guard without a rate takes all three.
+#[test]
+fn karyosd_guard_rate_limits_a_stream() {
+    use karyos_client::OfferOutcome;
+
+    let dir = dir("guard-rate");
+    let limited = StreamKey {
+        stream_id: 4,
+        session_id: 1,
+    };
+    let unlimited = StreamKey {
+        stream_id: 5,
+        session_id: 1,
+    };
+    let mut daemon = start_with(
+        &dir,
+        "5s",
+        &[
+            "--stream",
+            "4:1",
+            "--stream",
+            "5:1",
+            "--guard",
+            "orders:4:1:4:1:2",
+            "--guard",
+            "orders:5:1:4",
+        ],
+    );
+    let mut client = attach_when_ready(&dir);
+    type Publication = karyos_client::ClientPublication<karyos_sys::term_bytes::SharedTerms>;
+    fn offers(publication: &mut Publication) -> [OfferOutcome; 3] {
+        [b"a", b"b", b"c"].map(|value| publication.offer(value).unwrap())
+    }
+    let mut publication = publication_of(&mut client, limited);
+    let outcomes = offers(&mut publication);
+    assert!(
+        matches!(
+            outcomes,
+            [
+                OfferOutcome::Accepted { .. },
+                OfferOutcome::Accepted { .. },
+                OfferOutcome::RateLimited
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    let mut plain = publication_of(&mut client, unlimited);
+    let outcomes = offers(&mut plain);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, OfferOutcome::Accepted { .. })),
+        "{outcomes:?}"
+    );
+    drop((publication, plain, client));
+    daemon.terminate();
+    let status = daemon.wait(Duration::from_secs(10));
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Takes `key`'s publication through a grant, its request without
 /// `allow_unconnected`, and offers once with no subscriber attached.
 fn offer_alone(client: &mut RemoteClient, key: StreamKey) -> karyos_client::OfferOutcome {
