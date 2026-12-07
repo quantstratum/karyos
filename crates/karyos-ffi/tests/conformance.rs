@@ -2457,6 +2457,12 @@ fn run(
             "network_uri".to_owned(),
             Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}")),
         );
+        // The same endpoint, with four lanes where a network stream's
+        // default is one (karyos#1429).
+        variables.insert(
+            "network_lanes_uri".to_owned(),
+            Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4")),
+        );
     }
     if scenario.features.contains("remote-driver") {
         let provided = runner
@@ -2922,13 +2928,18 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
             &[
                 (
                     "an offer on another lane than it names",
-                    "lane=2 payload=\"two second\"",
-                    "lane=1 payload=\"two second\"",
+                    "lane=2 payload=\"two\"",
+                    "lane=1 payload=\"two\"",
                 ),
                 (
                     "a fragmented message cut to its first fragment",
-                    "lane=3 length=4000",
-                    "lane=3 length=1000",
+                    "lane=0 length=4000",
+                    "lane=0 length=1000",
+                ),
+                (
+                    "a lane's order reversed",
+                    "payload=\"zero first\"\nexpect ok lane=0 position=$start\nop publication.offer publication=$publication lane=0 payload=\"zero second\"",
+                    "payload=\"zero second\"\nexpect ok lane=0 position=$start\nop publication.offer publication=$publication lane=0 payload=\"zero first\"",
                 ),
             ],
         ),
