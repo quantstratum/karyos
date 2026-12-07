@@ -59,7 +59,11 @@
 //!   cut there leaves the floor past the written position. A floor whose
 //!   segment is missing, or past the written position, is refused, never
 //!   skipped. A floor's temporary file left by a crash is removed at
-//!   recovery.
+//!   recovery. A purge to the written end on a segment boundary, where
+//!   no segment holds the floor yet, first creates that segment, empty
+//!   and durable, exactly as a roll does (karyos#1398): a crash after it
+//!   recovers a recording that ends in a segment just rolled to, which
+//!   recovery already knows, and the format is unchanged.
 //! - **Offload.** Tiering (ADR-0104) removes whole segments from the
 //!   start, oldest first, after their remote copies verify.
 //!   [`SegmentStore::raise_start_for_offload`] moves the start past the
@@ -491,7 +495,8 @@ pub enum SegmentError {
         problem: HeaderProblem,
     },
     /// A purge to a position that is not in `[start, durable]`, or in a
-    /// segment not created yet: nothing changed.
+    /// segment not created yet other than the written end's on a segment
+    /// boundary, which the purge creates (karyos#1398): nothing changed.
     #[error("cannot purge before {position}: outside [{start}, {durable}]")]
     InvalidPurge {
         /// The position asked.
@@ -1854,18 +1859,37 @@ impl<D: Disk> SegmentStore<D> {
 
     /// Whether [`SegmentStore::purge_before`] can take `position` now:
     /// within `[start, durable]`, with the segment holding it already
-    /// created. Checked before a purge's intent is journalled, so the
-    /// deletion never fails after it.
+    /// created, or the written end on a segment boundary, whose segment
+    /// the purge creates first ([`SegmentStore::purge_opens_floor`],
+    /// karyos#1398). Checked before a purge's intent is journalled, so
+    /// the deletion never fails after it.
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
         !self.failed
             && position >= self.start
             && position <= self.durable
             && (position == self.start
+                || self.purge_opens_floor(position)
                 || self
                     .current
                     .as_ref()
                     .is_some_and(|open| self.geometry.base_of(position) <= open.base))
+    }
+
+    /// Whether a purge to `position` must first create the segment that
+    /// holds it (karyos#1398): `position` is the written end, durable, on
+    /// the boundary right after the open segment, which a roll has not
+    /// opened yet because nothing was written there. The purge creates
+    /// that segment empty and durable as a roll does, and recovery reads
+    /// it as a segment just rolled to.
+    fn purge_opens_floor(&self, position: u64) -> bool {
+        position == self.written
+            && position == self.durable
+            && self.current.as_ref().is_some_and(|open| {
+                open.base
+                    .checked_add(self.geometry.segment_length)
+                    .is_some_and(|next| next == position)
+            })
     }
 
     /// Whether `position` starts a write, or is the recording's start or
@@ -1922,7 +1946,9 @@ impl<D: Disk> SegmentStore<D> {
     /// the module's purge for the crash cases.
     ///
     /// `position` must lie in `[start, durable]`, so nothing purged is
-    /// unsynced, in a segment already created. It must be the start of a
+    /// unsynced, in a segment already created, or be the written end on
+    /// a segment boundary: then the purge first creates that segment,
+    /// empty and durable, as a roll does (karyos#1398). It must be the start of a
     /// write (the caller's frames start there); the store does not check
     /// it, and a recording that starts inside a write reads that write's
     /// tail first.
@@ -2070,16 +2096,26 @@ impl<D: Disk> SegmentStore<D> {
         }
         self.reader = None;
         let floor_base = self.geometry.base_of(position);
-        // The floor's segment must exist: at the written position's end of
-        // a segment, the next one is not created yet.
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|open| floor_base > open.base)
+        // The floor's segment must exist. At the written end on a segment
+        // boundary the next one is not created yet: the purge creates it
+        // first, as a roll does, so that the floor never names a missing
+        // segment (karyos#1398).
+        let opens_floor = self.purge_opens_floor(position);
+        if !opens_floor
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|open| floor_base > open.base)
         {
             return Err(refused);
         }
         self.failed = true;
+        if opens_floor {
+            // Durable on return, the previous segment synced already
+            // (`position` is durable): a crash from here on recovers the
+            // recording whole, ending in an empty segment.
+            self.roll(floor_base)?;
+        }
         write_floor(
             &mut self.disk,
             &self.dir,
