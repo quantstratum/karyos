@@ -51,10 +51,17 @@ if [ -n "${KARYOS_LINUX_PLATFORM:-}" ]; then
     platform_args=(--platform "$KARYOS_LINUX_PLATFORM")
     target="$target-$(printf '%s' "$KARYOS_LINUX_PLATFORM" | tr -c 'A-Za-z0-9_.-' '-')"
 fi
-# KARYOS_LINUX_NAME names the container, so a caller can stop it.
+# KARYOS_LINUX_NAME names the container. KARYOS_LINUX_CIDFILE is a path
+# that does not exist yet, where Docker writes the id of the container it
+# creates: a caller stops the container by that id, which no other
+# container ever has, and never by its name, which another container can
+# take once this one is gone (karyos#1425).
 name_args=()
 if [ -n "${KARYOS_LINUX_NAME:-}" ]; then
     name_args=(--name "$KARYOS_LINUX_NAME")
+fi
+if [ -n "${KARYOS_LINUX_CIDFILE:-}" ]; then
+    name_args+=(--cidfile "$KARYOS_LINUX_CIDFILE")
 fi
 # The simulator's seed selection, KARYOS_URING_REQUIRED (the io_uring
 # tests fail instead of skipping where io_uring is denied),

@@ -33,14 +33,34 @@ printf 'host: %s %s\n' "$(uname -s)" "$host_arch"
 printf 'seeds per scenario: %s\n' "$seeds"
 
 # Both runs are named containers, stopped on any exit of this script, so an
-# interrupted comparison leaves nothing running.
+# interrupted comparison leaves nothing running. Each is stopped by the id
+# Docker wrote for it (KARYOS_LINUX_CIDFILE), never by its name: once a
+# container has exited and gone, another can take its name (karyos#1425).
 native_container="karyos-sim-arch-native-$$"
 container="karyos-sim-arch-$$"
+ids="$(mktemp -d)"
+native_cid="$ids/native.cid"
+emulated_cid="$ids/emulated.cid"
+# Stops the container whose id `docker run` wrote to the file $1, if it
+# wrote one; an id is 64 hexadecimal digits, and nothing else is used.
+stop_by_id() {
+    local id=''
+    if [ -s "$1" ]; then
+        id="$(cat "$1")"
+    fi
+    case "$id" in
+        '' | *[!0-9a-f]*) return 0 ;;
+    esac
+    [ "${#id}" -eq 64 ] || return 0
+    docker stop "$id" >/dev/null 2>&1 || true
+}
 # Called by the trap below, which shellcheck does not follow: SC2329 from
 # version 0.11, SC2317 before it.
 # shellcheck disable=SC2317,SC2329
 cleanup() {
-    docker stop "$native_container" "$container" >/dev/null 2>&1 || true
+    stop_by_id "$native_cid"
+    stop_by_id "$emulated_cid"
+    rm -rf "$ids"
 }
 trap cleanup EXIT INT TERM
 
@@ -48,7 +68,7 @@ trap cleanup EXIT INT TERM
 start=$(date +%s)
 set +e
 KARYOS_SIM_SEED='' KARYOS_SIM_SEEDS="$seeds" KARYOS_LINUX_NAME="$native_container" \
-    scripts/linux-test.sh -p karyos-sim --release --locked --test scenarios
+    KARYOS_LINUX_CIDFILE="$native_cid" scripts/linux-test.sh -p karyos-sim --release --locked --test scenarios
 native=$?
 set -e
 native_seconds=$(($(date +%s) - start))
@@ -57,13 +77,13 @@ native_seconds=$(($(date +%s) - start))
 # the script can stop its container when the limit passes.
 start=$(date +%s)
 KARYOS_SIM_SEED='' KARYOS_SIM_SEEDS="$seeds" KARYOS_LINUX_PLATFORM=linux/amd64 \
-    KARYOS_LINUX_NAME="$container" \
+    KARYOS_LINUX_NAME="$container" KARYOS_LINUX_CIDFILE="$emulated_cid" \
     scripts/linux-test.sh -p karyos-sim --release --locked --test scenarios &
 emulated_pid=$!
 emulated=''
 while kill -0 "$emulated_pid" 2>/dev/null; do
     if [ $(($(date +%s) - start)) -ge "$limit" ]; then
-        docker stop "$container" >/dev/null 2>&1 || true
+        stop_by_id "$emulated_cid"
         emulated='timeout'
         break
     fi
