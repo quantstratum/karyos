@@ -2,8 +2,9 @@
 
 //! The time `karyosd`'s start has for sealing what earlier runs left
 //! unsealed (Linux; karyos#1420): a start whose time for it is over goes
-//! on without the rest and logs what it left, and the next start seals
-//! it. The daemon gives the Archive half of its startup deadline
+//! on without the rest and logs what it left and where its time was
+//! over; starts with as little time leave it again, and a start with
+//! more seals it. The daemon gives the Archive half of its startup deadline
 //! ([`recovery_seal_budget`]); here the Archive is started as the daemon
 //! starts it ([`DaemonArchive::start`]) with no time at all and then with
 //! no bound, since a real deadline cannot be made to fall at a chosen
@@ -152,9 +153,12 @@ fn line_with(lines: &[String], fields: &[&str]) -> String {
 
 /// The daemon gives the sealing half of its startup deadline. A start
 /// with no time for it settles the crashed recording, seals nothing of
-/// it, completes and logs the recording and the bytes it left, and that
-/// the next start goes on; a start with no bound then seals them and
-/// leaves nothing; the start after that logs no such line.
+/// it, completes and logs the recording and the bytes it left, that its
+/// time was over at that recording before it kept any seal, and that a
+/// larger --startup-timeout seals it, never that the next start goes on;
+/// a second start with no time leaves it the same; a start with more
+/// time (no bound) then seals it and leaves nothing; the start after that
+/// logs no such line.
 #[test]
 fn a_start_out_of_sealing_time_goes_on_and_logs_what_it_left() {
     assert_eq!(
@@ -197,22 +201,29 @@ fn a_start_out_of_sealing_time_goes_on_and_logs_what_it_left() {
         other => panic!("{other:?}"),
     };
 
-    // No time: nothing sealed, three writes of 4096 left.
-    let line = line_with(
-        &started(&options, Some(Duration::ZERO), &log),
-        &[
-            "recordings=0 ",
-            "seals=0 ",
-            "bytes=0 ",
-            "unread=0 ",
-            "left_recordings=1 ",
-            "left_bytes=12288",
-        ],
-    );
-    assert!(line.contains("the next start goes on"), "{line}");
+    // No time, twice: nothing sealed, three writes of 4096 left, and the
+    // line says where and that only more time gets past it.
+    for _ in 0..2 {
+        let line = line_with(
+            &started(&options, Some(Duration::ZERO), &log),
+            &[
+                "recordings=0 ",
+                "seals=0 ",
+                "bytes=0 ",
+                "unread=0 ",
+                "left_recordings=1 ",
+                "left_bytes=12288",
+                "this start's time for the sealing, 0ns, was over at recording 1 before it \
+                 kept any seal, so the next start begins there again",
+                "a start with a larger --startup-timeout seals it",
+            ],
+        );
+        assert!(!line.contains("goes on"), "{line}");
+    }
 
-    // No bound: the tail, one range in each segment.
-    let _ = line_with(
+    // No bound: the tail, one range in each segment, and nothing said of
+    // a next start.
+    let line = line_with(
         &started(&options, None, &log),
         &[
             "recordings=1 ",
@@ -223,6 +234,7 @@ fn a_start_out_of_sealing_time_goes_on_and_logs_what_it_left() {
             "left_bytes=0",
         ],
     );
+    assert!(!line.contains("next start"), "{line}");
 
     // Nothing left to seal, nothing to say.
     assert_eq!(started(&options, None, &log), Vec::<String>::new());

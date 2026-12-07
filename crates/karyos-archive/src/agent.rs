@@ -6469,8 +6469,9 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// reads every index file of the recording), and before each range is
 /// read, and once it has said so nothing more is opened, read or sealed:
 /// the recordings left, and at most how many bytes of them, are counted
-/// ([`SealedAtRecovery::left_recordings`]), and they stay unsealed until
-/// a later start goes on from where the journal says their seals end. An
+/// ([`SealedAtRecovery::left_recordings`]) with the recording it was at
+/// ([`SealedAtRecovery::over_at`]), and they stay unsealed until a later
+/// start goes on from where the journal says their seals end. An
 /// open the budget cuts is not resumed: the next start reads the
 /// recording's index files again from the first, so a recording whose
 /// index files alone outlast the time a start leaves for them is left by
@@ -6508,6 +6509,7 @@ fn seal_recovered<D: Disk + Clone>(
         }
         over = over || spent();
         if over {
+            done.over_at = done.over_at.or(Some(recording.id));
             // Not opened: to its stop, whatever loss it recorded.
             done.left_recordings = done.left_recordings.saturating_add(1);
             done.left_bytes = done
@@ -6533,6 +6535,7 @@ fn seal_recovered<D: Disk + Clone>(
             // The time ran out while its indexes were read: not opened,
             // and counted as one not reached, to its stop.
             Ok(None) => {
+                done.over_at = done.over_at.or(Some(recording.id));
                 done.left_recordings = done.left_recordings.saturating_add(1);
                 done.left_bytes = done
                     .left_bytes
@@ -6554,6 +6557,7 @@ fn seal_recovered<D: Disk + Clone>(
         while at < end {
             over = over || spent();
             if over {
+                done.over_at = done.over_at.or(Some(recording.id));
                 done.left_recordings = done.left_recordings.saturating_add(1);
                 done.left_bytes = done.left_bytes.saturating_add(end.saturating_sub(at));
                 break;

@@ -2398,10 +2398,6 @@ mod tests {
         }
     }
 
-    /// karyos#1355 (owner decision D82): the startup deadline is the
-    /// driver's 30 s unless `--startup-timeout` sets it, in either
-    /// spelling and in any of the duration units. Given twice, the last
-    /// value holds: a test helper's own deadline is overridden that way.
     /// karyos#1420: the Archive's start has half the startup deadline for
     /// the sealing at recovery, whatever the deadline; no Archive, no
     /// budget.
@@ -2431,6 +2427,10 @@ mod tests {
         assert_eq!(options(&["--dir", "/d"]).archive, None);
     }
 
+    /// karyos#1355 (owner decision D82): the startup deadline is the
+    /// driver's 30 s unless `--startup-timeout` sets it, in either
+    /// spelling and in any of the duration units. Given twice, the last
+    /// value holds: a test helper's own deadline is overridden that way.
     #[test]
     fn the_startup_timeout_is_set_from_the_command_line() {
         let timeout = |args: &[&str]| options(args).driver.startup_timeout;

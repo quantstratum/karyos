@@ -100,15 +100,24 @@ fn sealed(recordings: u64, seals: u64, unread: u64) -> SealedAtRecovery {
         unread,
         left_recordings: 0,
         left_bytes: 0,
+        over_at: None,
     }
 }
 
-/// What a start reports when its time for the sealing ended with
-/// `left_recordings` recordings, of `left_bytes` at most, still to seal.
-fn left(recordings: u64, seals: u64, left_recordings: u64, left_bytes: u64) -> SealedAtRecovery {
+/// What a start reports when its time for the sealing ended at recording
+/// `at` with `left_recordings` recordings, of `left_bytes` at most, still
+/// to seal.
+fn left(
+    recordings: u64,
+    seals: u64,
+    left_recordings: u64,
+    left_bytes: u64,
+    at: u64,
+) -> SealedAtRecovery {
     SealedAtRecovery {
         left_recordings,
         left_bytes,
+        over_at: Some(at),
         ..sealed(recordings, seals, 0)
     }
 }
@@ -308,7 +317,7 @@ fn a_recovered_recording_is_sealed_up_to_a_loss_it_recorded() {
     // this recording.
     assert_eq!(
         start_within(&dir, Some(Duration::ZERO)),
-        (left(0, 0, 1, 10112 - 8192), vec![loss])
+        (left(0, 0, 1, 10112 - 8192, id), vec![loss])
     );
     assert_eq!(seals(&dir, id), whole(0)[..2]);
     std::fs::remove_dir_all(&dir).unwrap();
@@ -321,8 +330,9 @@ fn a_recovered_recording_is_sealed_up_to_a_loss_it_recorded() {
 #[test]
 fn a_recording_cut_before_its_loss_is_left_up_to_the_loss() {
     // Asked before the open, inside the index scan and before each range:
-    // the first answer "over" after one seal is the cut sought.
-    let mut cut_after_one = None;
+    // the first answer "over" after one seal is the cut sought. Each cut
+    // before it keeps no seal and names the recording.
+    let mut cut_after_one = false;
     for over_at in 1..=16 {
         let dir = temp_dir(&format!("recovered-loss-cut-{over_at}"));
         let id = recorded_loss(&dir);
@@ -330,7 +340,7 @@ fn a_recording_cut_before_its_loss_is_left_up_to_the_loss() {
         // its stop, the store unopened.
         assert_eq!(
             start_within(&dir, Some(Duration::ZERO)).0,
-            left(0, 0, 1, 10112)
+            left(0, 0, 1, 10112, id)
         );
         let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
         let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
@@ -345,13 +355,15 @@ fn a_recording_cut_before_its_loss_is_left_up_to_the_loss() {
         std::fs::remove_dir_all(&dir).unwrap();
         if cut.seals == 1 {
             assert_eq!(seals, whole(0)[..1]);
-            cut_after_one = Some(cut);
+            // The loss starts at 8192 and the seal ends at 4096.
+            assert_eq!(cut, left(1, 1, 1, 8192 - 4096, id));
+            cut_after_one = true;
             break;
         }
         assert_eq!(cut.seals, 0, "{over_at}: {cut:?}");
+        assert_eq!(cut.over_at, Some(id), "{over_at}: {cut:?}");
     }
-    // The loss starts at 8192 and the seal ends at 4096.
-    assert_eq!(cut_after_one, Some(left(1, 1, 1, 8192 - 4096)));
+    assert!(cut_after_one);
 }
 
 /// Records, in `dir`, a recording stopped as recovered at 10112 whose
@@ -783,6 +795,7 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
             unread: 1,
             left_recordings: 0,
             left_bytes: 0,
+            over_at: None,
         };
         assert_eq!(found, expected, "{pass}");
         assert_eq!(seals(&dir, id), first, "{pass}");
@@ -805,6 +818,7 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
                 unread: 0,
                 left_recordings: 0,
                 left_bytes: 0,
+                over_at: None,
             },
             Vec::new()
         )
@@ -1164,7 +1178,7 @@ fn a_sealing_out_of_time_leaves_the_rest_to_later_starts_and_says_so() {
     // recordings, seals nothing and completes. Seven ranges are left.
     assert_eq!(
         start_within(&dir, Some(Duration::ZERO)),
-        (left(0, 0, 2, 7 * 4096), Vec::new())
+        (left(0, 0, 2, 7 * 4096, long), Vec::new())
     );
     assert_eq!(seals(&dir, long), run);
     assert_eq!(seals(&dir, short), Vec::new());
@@ -1180,7 +1194,7 @@ fn a_sealing_out_of_time_leaves_the_rest_to_later_starts_and_says_so() {
     })
     .unwrap();
     drop((journal, catalog));
-    assert_eq!(cut, left(1, 2, 2, 5 * 4096));
+    assert_eq!(cut, left(1, 2, 2, 5 * 4096, long));
     assert_eq!(
         seals(&dir, long),
         vec![
@@ -1237,7 +1251,7 @@ fn a_sealing_out_of_time_inside_a_recordings_index_leaves_it_whole() {
     // recovered, and seals nothing.
     assert_eq!(
         start_within(&dir, Some(Duration::ZERO)),
-        (left(0, 0, 1, 3 * 4096), Vec::new())
+        (left(0, 0, 1, 3 * 4096, id), Vec::new())
     );
     let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
@@ -1251,7 +1265,7 @@ fn a_sealing_out_of_time_inside_a_recordings_index_leaves_it_whole() {
     .unwrap();
     drop((journal, catalog));
     assert_eq!(asked, 3);
-    assert_eq!(cut, left(0, 0, 1, 3 * 4096));
+    assert_eq!(cut, left(0, 0, 1, 3 * 4096, id));
     assert_eq!(seals(&dir, id), Vec::new());
     assert_eq!(start(&dir), (sealed(1, 3, 0), Vec::new()));
     std::fs::remove_dir_all(&dir).unwrap();
