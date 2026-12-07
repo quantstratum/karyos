@@ -1566,14 +1566,17 @@ unsafe extern "C" fn keep_message(
 ) {
     // SAFETY: the context is the live `Polled` of `subscription_poll`.
     let polled = unsafe { &mut *context.cast::<Polled>() };
-    // SAFETY: the library hands a valid `karyos_message_info` for the call,
-    // whose first two fields are its size and the message's lane; the lane
-    // is read only when that size covers it.
-    let lane = unsafe {
-        let words = info.cast::<u32>();
-        assert!(words.read() >= 8, "a karyos_message_info without its lane");
-        words.add(1).read()
-    };
+    // The library hands a valid `karyos_message_info` for the call, whose
+    // first two fields are its size and the message's lane; the lane is
+    // read only when that size covers it.
+    let words = info.cast::<u32>();
+    // SAFETY: the info's first field, its size, is readable and aligned.
+    let size = unsafe { words.read() };
+    assert!(size >= 8, "a karyos_message_info without its lane");
+    // SAFETY: the second `u32` of the same struct, which the size covers.
+    let lane_word = unsafe { words.add(1) };
+    // SAFETY: as above, readable and aligned for the call.
+    let lane = unsafe { lane_word.read() };
     polled.lanes.push(lane);
     let bytes = if length == 0 {
         Vec::new()

@@ -2910,9 +2910,11 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
         }
     }
     let remote = runner.archive.is_some();
-    // Each scenario, and the rewrites that break what it checks: every
-    // `from` occurs in the scenario and becomes `to`.
-    let controls: [(&str, bool, &[(&str, &str, &str)]); 4] = [
+    // Each scenario, whether it needs the remote driver, and the rewrites
+    // that break what it checks: (the behaviour broken, `from`, `to`),
+    // every `from` occurring in the scenario and becoming `to`.
+    type Breaks = &'static [(&'static str, &'static str, &'static str)];
+    let controls: [(&str, bool, Breaks); 4] = [
         (
             "op-network-channel.kcs",
             false,

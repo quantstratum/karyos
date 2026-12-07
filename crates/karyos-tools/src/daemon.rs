@@ -132,8 +132,9 @@ pub enum StartError {
     /// stream could not be guarded (a concurrent stream, or messages that
     /// do not fit half a term).
     Guard {
-        /// The guard as given.
-        guard: GuardOption,
+        /// The guard as given, boxed: with its rate it would make every
+        /// start's error large.
+        guard: Box<GuardOption>,
         /// Why it was refused.
         error: DriverError,
     },
@@ -371,7 +372,7 @@ fn guard(
         return Ok(());
     };
     let refused = |error| StartError::Guard {
-        guard: option.clone(),
+        guard: Box::new(option.clone()),
         error,
     };
     // A new guard is closed at epoch 1: the daemon opens it once, so its
