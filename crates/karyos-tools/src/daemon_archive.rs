@@ -756,15 +756,21 @@ impl DaemonArchive {
         let (agent, stale_trace_feed) = {
             let options = options.clone();
             let progress = StartProgress::default();
-            let observed = progress.clone();
+            let after = AfterStart::default();
+            let (observed, after_observed) = (progress.clone(), after.clone());
             serving_while(
                 &mut driver,
                 &mut serve,
-                move || start_agent(&options, declared, observed),
+                move || start_agent(&options, declared, observed, &after_observed),
                 || {
-                    progress.step().map_or_else(
-                        || "the Archive's start, before the open of its catalog".to_owned(),
-                        |step| step.to_string(),
+                    after.step().map_or_else(
+                        || {
+                            progress.step().map_or_else(
+                                || "the Archive's start, before the open of its catalog".to_owned(),
+                                |step| step.to_string(),
+                            )
+                        },
+                        str::to_owned,
                     )
                 },
             )??
@@ -1302,6 +1308,7 @@ fn start_agent(
     options: &ArchiveOptions,
     declared: Option<karyos_archive::integrity::time_producer::EventClock>,
     progress: StartProgress,
+    after: &AfterStart,
 ) -> Result<(ArchiveHandle, Option<StaleTraceFeed>), ArchiveStartError> {
     if options.time_evidence {
         let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
@@ -1322,6 +1329,7 @@ fn start_agent(
     let agent = ArchiveHandle::spawn_observed(StdDisk, &options.dir, config, signing, progress)
         .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
     if let Some(source) = configured_calibration_source(options) {
+        after.set(SETTING_CALIBRATION_SOURCE);
         agent
             .set_calibration_source(source)
             .map_err(|error| ArchiveStartError::Agent(format!("{error:?}")))?;
@@ -1329,6 +1337,7 @@ fn start_agent(
     // The trace recording the boot recordings start is declared
     // before it is asked for (ADR-0117, point 9: one per run).
     if let (Some(trace), Some(clock)) = (&options.trace, declared) {
+        after.set(DECLARING_TRACE_RECORDING);
         agent
             .declare_trace_recording(karyos_archive::agent::TraceRecording::new(
                 trace.stream_id,
@@ -1339,8 +1348,47 @@ fn start_agent(
             ))
             .map_err(|error| ArchiveStartError::Agent(format!("--archive-trace-clock: {error}")))?;
     }
+    if options.trace.is_some() && declared.is_some() && options.calibration_journal.is_some() {
+        after.set(READING_CALIBRATION_JOURNAL);
+    }
     Ok((agent, stale_trace_feed(options, declared.as_ref())))
 }
+
+/// The step of [`start_agent`] under way after the agent's own start has
+/// returned, for the startup deadline's line (karyos#1422; ADR-0134,
+/// decision 6): set as each begins, `None` until then. Those steps wait
+/// for the agent or for the disk too, and the agent's last step is over.
+#[derive(Debug, Clone, Default)]
+struct AfterStart(std::sync::Arc<std::sync::Mutex<Option<&'static str>>>);
+
+impl AfterStart {
+    fn set(&self, step: &'static str) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step);
+    }
+
+    fn step(&self) -> Option<&'static str> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`AfterStart`]: the agent takes the calibration source.
+const SETTING_CALIBRATION_SOURCE: &str =
+    "the setting of the calibration source, after the Archive's start";
+
+/// [`AfterStart`]: the agent takes the trace recording's declaration.
+const DECLARING_TRACE_RECORDING: &str =
+    "the declaration of the trace recording, after the Archive's start";
+
+/// [`AfterStart`]: the daemon reads the calibration journal for the
+/// declared clock's newest calibration ([`stale_trace_feed`]).
+const READING_CALIBRATION_JOURNAL: &str =
+    "the read of the calibration journal, after the Archive's start";
 
 /// The trace recording's sync policy (karyos#1390): durable at each seal
 /// interval. The Archive seals what is durable, and a seal is what gives

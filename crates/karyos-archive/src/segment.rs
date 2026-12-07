@@ -2686,6 +2686,12 @@ impl<D: Disk> SegmentStore<D> {
     /// does a seal's check of the range. A restore's scan of its files
     /// reads them whole all the same (ADR-0104, decision 6).
     ///
+    /// `policy` must be the policy the recording was written under, as the
+    /// catalog records it with the recording: the bound is only as sound
+    /// as that. Given a policy that syncs more than the recording's did, a
+    /// segment that can hold writes never synced is checked from its index
+    /// alone, and zeros a crash left under valid entries there are kept.
+    ///
     /// # Errors
     ///
     /// As [`SegmentStore::recover`].
@@ -3005,10 +3011,12 @@ fn whole_from<D: Disk>(
         return Ok(0);
     };
     let (plan, _) = scan_recording(disk, dir, recording, geometry, access.index_only(), None)?;
+    let dropped: std::collections::BTreeSet<u64> =
+        plan.dropped.iter().map(|dropped| dropped.base).collect();
     let own: Vec<u64> = bases
         .iter()
         .copied()
-        .filter(|base| plan.dropped.iter().all(|dropped| dropped.base != *base))
+        .filter(|base| !dropped.contains(base))
         .collect();
     Ok(own
         .len()

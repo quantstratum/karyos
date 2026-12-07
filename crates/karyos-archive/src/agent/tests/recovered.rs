@@ -1162,7 +1162,8 @@ impl Disk for StepsSeen {
 /// start before the step touches the files, so a caller that stops waiting
 /// names the step under way. Over a disk that notes the step at each file
 /// it opens and each read of a segment's data, a sealing start after a
-/// crash opens the integrity journal first in its own step; the settle
+/// crash opens the catalog, the retention log and the integrity journal
+/// first each in its own step; the settle
 /// reads data only of the crashed recording's last segment (the sync
 /// policy's bound), under `Settle` with its id and policy; and the sealing
 /// at recovery reads data under `SealRecovered`.
@@ -1189,6 +1190,22 @@ fn the_start_sets_each_step_before_it_touches_the_files() {
         .find(|(name, _, _)| name == JOURNAL_FILE)
         .unwrap();
     assert_eq!(journal.2, Some(StartStep::IntegrityJournal), "{seen:#?}");
+    // The catalog's and the retention log's first opens, each in its step.
+    let first_open = |file: &str| {
+        seen.iter()
+            .find(|(name, read, _)| name == file && !*read)
+            .and_then(|(_, _, during)| *during)
+    };
+    assert_eq!(
+        first_open(crate::catalog::CATALOG),
+        Some(StartStep::Catalog),
+        "{seen:#?}"
+    );
+    assert_eq!(
+        first_open(crate::integrity::retention::OPERATIONS_FILE),
+        Some(StartStep::Retention),
+        "{seen:#?}"
+    );
     let read_in = |step: StartStep| {
         let mut names: Vec<&str> = seen
             .iter()
