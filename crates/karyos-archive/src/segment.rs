@@ -2710,8 +2710,8 @@ impl<D: Disk> SegmentStore<D> {
     }
 
     /// [`SegmentStore::recover`], setting `changed` before its first
-    /// removal or truncation, and reading whole only the last `whole_last`
-    /// segments when that is bounded ([`scan_recording`]).
+    /// removal or truncation, and reading whole only the recording's last
+    /// `whole_last` segments when that is bounded ([`scan_recording`]).
     fn recover_marking(
         mut disk: D,
         dir: &Path,
@@ -2982,11 +2982,48 @@ impl Access {
 /// The kept segment's data and index files.
 type KeptFiles<D> = (<D as Disk>::File, <D as Disk>::File);
 
+/// The base from which [`scan_recording`] scans every segment with its
+/// access, under a bound of `whole_last` segments (ADR-0134): the base of
+/// the `whole_last`-th last of the recording's own segments. Those are the
+/// segments a scan from the index alone keeps, read once more for this.
+/// A stray a crash left after the end (a segment whose files were created
+/// and never written, or one after a cut) is dropped by that scan, so it
+/// takes no place among them and cannot leave a segment of the recording
+/// that may hold unsynced bytes to be checked from its index. Every
+/// segment is scanned whole (`0`) with no bound or no more segments than
+/// it.
+fn whole_from<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    geometry: Geometry,
+    access: Access,
+    whole_last: Option<usize>,
+    bases: &[u64],
+) -> Result<u64, SegmentError> {
+    let Some(whole) = whole_last.filter(|whole| bases.len() > *whole) else {
+        return Ok(0);
+    };
+    let (plan, _) = scan_recording(disk, dir, recording, geometry, access.index_only(), None)?;
+    let own: Vec<u64> = bases
+        .iter()
+        .copied()
+        .filter(|base| plan.dropped.iter().all(|dropped| dropped.base != *base))
+        .collect();
+    Ok(own
+        .len()
+        .checked_sub(whole)
+        .and_then(|from| own.get(from))
+        .copied()
+        .unwrap_or(0))
+}
+
 /// Scans recording `recording`'s segments in order, changing nothing:
 /// the plan, and the kept segment's data and index files. With
-/// `whole_last` of `Some(n)`, only the last `n` segments the directory
-/// lists for the recording are scanned with `access`; those before them
-/// are checked from their index alone ([`Access::index_only`]; ADR-0134).
+/// `whole_last` of `Some(n)`, only the recording's last `n` segments, and
+/// any stray after them, are scanned with `access`; those before them are
+/// checked from their index alone ([`Access::index_only`], [`whole_from`];
+/// ADR-0134).
 fn scan_recording<D: Disk>(
     disk: &mut D,
     dir: &Path,
@@ -2997,6 +3034,7 @@ fn scan_recording<D: Disk>(
 ) -> Result<(RecoveryPlan, Option<KeptFiles<D>>), SegmentError> {
     let floor = read_floor(disk, dir, recording)?;
     let bases = bases(recording, &disk.list(dir)?);
+    let whole_from = whole_from(disk, dir, recording, geometry, access, whole_last, &bases)?;
     let mut scan = Scan {
         start: None,
         written: None,
@@ -3016,11 +3054,8 @@ fn scan_recording<D: Disk>(
     {
         return Err(SegmentError::FloorMissing { floor });
     }
-    // The segments before the last `whole_last` are checked from their
-    // index: the stray ones a crash left after the end count among the
-    // last, so the bound only ever reads more.
-    let from_index = whole_last.map_or(0, |whole| bases.len().saturating_sub(whole));
-    for (at, base) in bases.into_iter().enumerate() {
+    // The segments before `whole_from` are checked from their index.
+    for base in bases {
         if floor_base.is_some_and(|floor_base| base < floor_base) {
             scan.dropped.push(DroppedSegment {
                 base,
@@ -3048,7 +3083,7 @@ fn scan_recording<D: Disk>(
             geometry,
             base,
             is_last,
-            if at < from_index {
+            if base < whole_from {
                 access.index_only()
             } else {
                 access

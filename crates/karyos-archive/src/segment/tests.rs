@@ -188,11 +188,58 @@ fn check(
     start: u64,
     total: usize,
 ) -> Result<(), String> {
-    check_with(crashed, survives, reported, policy, start, total, false)
+    check_with(
+        crashed,
+        survives,
+        reported,
+        policy,
+        start,
+        total,
+        Recovery::Whole,
+    )
 }
 
-/// [`check`], recovering through the settle's bounded recovery
-/// ([`SegmentStore::recover_settling`]) when `settle` is set.
+/// How [`check_with`] recovers.
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    /// [`SegmentStore::recover`], every segment read whole.
+    Whole,
+    /// The settle's bounded recovery ([`SegmentStore::recover_settling`]),
+    /// after a stray segment is added past the last one the crash left
+    /// when `stray` is set ([`add_stray`]).
+    Settle { stray: bool },
+}
+
+/// Adds a stray segment to [`RECORDING`] after the last one in [`DIR`],
+/// an empty data file and an empty index file, durable: a segment whose
+/// files were created and never written. It is added by hand. The store
+/// makes that shape only at a roll, after it has synced the segment
+/// before, so this checks how the settle counts its window, not a path of
+/// the store. None where the crash left no segment, or left one with a
+/// file missing or an index header that is not whole: that one is the
+/// stray already, and a store refuses those anywhere but in the last
+/// segment.
+fn add_stray(disk: &mut FaultDisk) {
+    let dir = Path::new(DIR);
+    let Some(last) = bases(RECORDING, &disk.list(dir).unwrap()).last().copied() else {
+        return;
+    };
+    let (Ok(_), Ok(index)) = (
+        disk.open(&dir.join(data_name(RECORDING, last))),
+        disk.open(&dir.join(index_name(RECORDING, last))),
+    ) else {
+        return;
+    };
+    if disk.len(&index).unwrap() < HEADER {
+        return;
+    }
+    let base = last + 128;
+    disk.create(&dir.join(data_name(RECORDING, base))).unwrap();
+    disk.create(&dir.join(index_name(RECORDING, base))).unwrap();
+    disk.sync_dir(dir).unwrap();
+}
+
+/// [`check`], recovering as `recovery` says.
 fn check_with(
     crashed: &FaultDisk,
     survives: Survives,
@@ -200,15 +247,19 @@ fn check_with(
     policy: SyncPolicy,
     start: u64,
     total: usize,
-    settle: bool,
+    recovery: Recovery,
 ) -> Result<(), String> {
-    let disk = crashed.after_crash(survives);
+    let mut disk = crashed.after_crash(survives);
     let dir = Path::new(DIR);
-    let recovered = if settle {
-        SegmentStore::recover_settling(disk, dir, RECORDING, geometry(), policy)
-            .map_err(|failure| failure.error)
-    } else {
-        recover_checked(disk, dir, RECORDING, geometry(), policy)
+    let recovered = match recovery {
+        Recovery::Whole => recover_checked(disk, dir, RECORDING, geometry(), policy),
+        Recovery::Settle { stray } => {
+            if stray {
+                add_stray(&mut disk);
+            }
+            SegmentStore::recover_settling(disk, dir, RECORDING, geometry(), policy)
+                .map_err(|failure| failure.error)
+        }
     };
     let recovered = match recovered {
         Ok(recovered) => recovered,
@@ -263,17 +314,16 @@ fn crash_everywhere(
     start: u64,
     skip_index_sync: bool,
 ) -> Vec<String> {
-    crash_everywhere_with(steps, policy, start, skip_index_sync, false)
+    crash_everywhere_with(steps, policy, start, skip_index_sync, Recovery::Whole)
 }
 
-/// [`crash_everywhere`], recovering as the settle does when `settle` is
-/// set ([`check_with`]).
+/// [`crash_everywhere`], recovering as `recovery` says ([`check_with`]).
 fn crash_everywhere_with(
     steps: &[Step],
     policy: SyncPolicy,
     start: u64,
     skip_index_sync: bool,
-    settle: bool,
+    recovery: Recovery,
 ) -> Vec<String> {
     let total: usize = steps
         .iter()
@@ -295,7 +345,7 @@ fn crash_everywhere_with(
             Survives::ZeroedData,
         ] {
             if let Err(failure) =
-                check_with(&disk, survives, reported, policy, start, total, settle)
+                check_with(&disk, survives, reported, policy, start, total, recovery)
             {
                 failures.push(format!("budget {budget}, {survives:?}: {failure}"));
             }
@@ -3028,7 +3078,48 @@ fn every_crash_point_settles_the_durable_prefix_within_the_sync_policy() {
             0,
         ),
     ] {
-        let failures = crash_everywhere_with(&long_workload(), policy, start, false, true);
+        let failures = crash_everywhere_with(
+            &long_workload(),
+            policy,
+            start,
+            false,
+            Recovery::Settle { stray: false },
+        );
+        assert!(
+            failures.is_empty(),
+            "{policy:?} from {start}: {failures:#?}"
+        );
+    }
+}
+
+/// karyos#1422 (ADR-0134, decision 1): the settle's window counts the
+/// recording's own segments, those a scan from the index keeps. After
+/// every crash a stray segment, an empty data file and an empty index
+/// file, is added by hand after the last segment ([`add_stray`]). It takes
+/// no place in the window: under [`Survives::ZeroedData`], a window that
+/// counted it would check the recording's last segment, which can hold
+/// zeros under valid entries, from its index alone and keep the zeros,
+/// and this test fails.
+#[test]
+fn strays_after_the_end_take_no_place_in_the_settles_window() {
+    for (policy, start) in [
+        (SyncPolicy::PerSegment, 0),
+        (SyncPolicy::PerSegment, 200),
+        (SyncPolicy::Every { interval_ns: 1 }, 64),
+        (
+            SyncPolicy::Every {
+                interval_ns: u64::MAX,
+            },
+            0,
+        ),
+    ] {
+        let failures = crash_everywhere_with(
+            &long_workload(),
+            policy,
+            start,
+            false,
+            Recovery::Settle { stray: true },
+        );
         assert!(
             failures.is_empty(),
             "{policy:?} from {start}: {failures:#?}"
