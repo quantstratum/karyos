@@ -69,6 +69,11 @@ impl Snapshot {
     pub(crate) fn same_files(&self, other: &Self) -> bool {
         self.names == other.names && self.durable_names == other.durable_names
     }
+
+    /// Whether every name is durable: a crash keeps each file it sees.
+    pub(crate) fn names_durable(&self) -> bool {
+        self.names.keys().eq(self.durable_names.keys())
+    }
 }
 
 /// A shared handle on the in-memory disk.

@@ -2020,9 +2020,10 @@ impl<D: Disk> SegmentStore<D> {
     /// created, or the written end on a segment boundary, whose segment
     /// the purge creates first when that end is also durable (karyos#1398).
     /// Checked before a purge's intent is journalled, so
-    /// the deletion never fails after it. Never on a store opened by
-    /// [`SegmentStore::open_stopped`], whose purge is refused with
-    /// [`SegmentError::Stopped`] (karyos#1407).
+    /// the deletion never fails after it. Never on a store
+    /// [`SegmentStore::open_stopped`] returned on read-only handles, without
+    /// a recovery, whose purge is refused with [`SegmentError::Stopped`]
+    /// (karyos#1407); one it returned after a recovery is as any other.
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
         !self.failed
@@ -2975,8 +2976,12 @@ impl<D: Disk> SegmentStore<D> {
                 .all(|dropped| dropped.reason == DropReason::Purged)
         {
             remove_stale(&mut disk, dir, recording, &mut false)?;
+            // As recovery: the kept files and then the names, so the
+            // durable position never rests on a directory entry a crash
+            // can still take.
             disk.sync(&data)?;
             disk.sync(&index)?;
+            disk.sync_dir(dir)?;
             let mut store = Self::recovered(
                 disk,
                 dir,

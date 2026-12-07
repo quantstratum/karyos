@@ -3329,3 +3329,58 @@ fn can_purge_to_agrees_with_purge_before_on_a_store_opened_stopped() {
         assert!(recovered.can_purge_to(position), "{position}");
     }
 }
+
+/// karyos#1407 review: the read-only open syncs the directory after the
+/// kept files, as recovery does, so it claims durable only what it has
+/// made durable itself. No path of the store was found that leaves a name
+/// of the recording not yet durable there: every create, rename and
+/// remove of segment.rs is followed by a directory sync, whatever the
+/// sync policy, and a restore's renames that a crash cuts short before
+/// theirs lie below a floor not yet lowered. This test makes such a name
+/// by hand (a rename without its directory sync): it is durable once the
+/// store is returned, and a crash right after keeps every segment.
+#[test]
+fn a_read_only_open_makes_the_segment_names_durable() {
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    // The last segment's files renamed aside durably, then back without
+    // the directory's sync: visible under their names, not durable there.
+    for extension in ["seg", "idx"] {
+        let name = dir.join(format!("{RECORDING:016x}-{:016x}.{extension}", 256));
+        let aside = dir.join(format!("{RECORDING:016x}-{:016x}.{extension}.aside", 256));
+        raw.rename(&name, &aside).unwrap();
+        raw.sync_dir(dir).unwrap();
+        raw.rename(&aside, &name).unwrap();
+    }
+    let before = disk.snapshot();
+    assert!(
+        !before.names_durable(),
+        "a name not yet durable is this test's premise"
+    );
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            store.append(320, &[1u8; 16]),
+            Err(SegmentError::Stopped { .. })
+        ),
+        "the read-only path, not a recovery"
+    );
+    drop(store);
+    let after = disk.after_crash(Survives::Synced);
+    let mut store =
+        SegmentStore::open_stopped(after, dir, RECORDING, geometry(), SyncPolicy::PerSegment)
+            .unwrap();
+    assert_eq!(store.written(), 320);
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+}
