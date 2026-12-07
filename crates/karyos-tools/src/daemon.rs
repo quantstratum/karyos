@@ -57,6 +57,14 @@
 //! exit does not end it (`crate::archive_signer`, its tests). A start
 //! with no Archive has nothing to wait for and is checked when it ends.
 //!
+//! One part of the Archive's start is bounded so that it does not, alone,
+//! make a start miss this deadline: the sealing of the tails that earlier
+//! runs left unsealed stops when the agent's start has run for half of
+//! `--startup-timeout`, the start goes on, and `karyosd` logs what is left
+//! for the next start (karyos#1420; `crate::daemon_archive`,
+//! `recovery_seal_budget`). Nothing else of the Archive's start has such a
+//! bound.
+//!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
 //! [`crate::capability_log`]), from its own CnC, checked at most every
@@ -542,6 +550,13 @@ impl Daemon {
                         driver,
                         &options.terms,
                         archive,
+                        // The sealing of what earlier runs left unsealed
+                        // does not take the start past its deadline: it
+                        // stops at half of it and the next start goes on
+                        // (karyos#1420).
+                        Some(crate::daemon_archive::recovery_seal_budget(
+                            options.driver.startup_timeout,
+                        )),
                         |driver| {
                             let work = driver.do_work().unwrap_or_else(|error| {
                                 start.cycle_error = Some(error);

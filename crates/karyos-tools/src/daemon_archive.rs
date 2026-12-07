@@ -602,6 +602,24 @@ impl std::fmt::Debug for DaemonArchive {
     }
 }
 
+/// How long the Archive's start may have run when it stops sealing the
+/// tails that earlier runs left unsealed
+/// ([`AgentConfig::recovery_seal_budget`]), for a daemon whose startup
+/// deadline is `startup_timeout` nanoseconds (`--startup-timeout`): half
+/// of it (karyos#1420). The sealing reads every byte it seals, so an
+/// archive with many crashed recordings would otherwise keep the start
+/// past its deadline, at which `karyosd` exits. The other half is for
+/// what the start does after the sealing and for what the daemon did
+/// before the agent's thread began, which the agent does not count.
+///
+/// It bounds the sealing and nothing else of the start: the journal's
+/// open, the repair of the chain and the settle of the recordings a crash
+/// left open take what they take.
+#[must_use]
+pub const fn recovery_seal_budget(startup_timeout: u64) -> std::time::Duration {
+    std::time::Duration::from_nanos(startup_timeout / 2)
+}
+
 impl DaemonArchive {
     /// Adds the control streams to `driver`, audits their grants, starts
     /// the agent in `options.dir`, and asks for the boot recordings.
@@ -620,6 +638,13 @@ impl DaemonArchive {
     /// that waits for the disk: that part's thread is left to end alone
     /// and what it started is dropped there (karyos#1355).
     ///
+    /// `seal_budget` is the agent's
+    /// [`AgentConfig::recovery_seal_budget`]: how long its start may have
+    /// run when it stops sealing the tails earlier runs left unsealed and
+    /// goes on, leaving the rest to the next start (karyos#1420). The
+    /// daemon gives [`recovery_seal_budget`] of its startup deadline;
+    /// `None` seals them all, however long that takes.
+    ///
     /// # Errors
     ///
     /// [`ArchiveStartError`]; the driver is dropped with what it holds.
@@ -627,6 +652,7 @@ impl DaemonArchive {
         mut driver: EmbeddedDriver<SharedTerms>,
         terms: &TermOptions,
         options: &ArchiveOptions,
+        seal_budget: Option<std::time::Duration>,
         mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
     ) -> Result<(Self, Vec<StreamHandle>), ArchiveStartError> {
         let mut configs = control_configs(terms, options)?.into_iter();
@@ -749,7 +775,7 @@ impl DaemonArchive {
         let (agent, stale_trace_feed) = {
             let options = options.clone();
             serving_while(&mut driver, &mut serve, move || {
-                start_agent(&options, declared)
+                start_agent(&options, declared, seal_budget)
             })??
         };
         let chained_at_start = agent.catalog_records_chained_at_start();
@@ -999,12 +1025,18 @@ impl DaemonArchive {
     /// and left those tails with no seal; the seals made now attest the
     /// bytes as this start found them.
     ///
+    /// A start whose time for the sealing was over before it had sealed
+    /// them all ([`recovery_seal_budget`]; karyos#1420) went on without
+    /// the rest: the line then counts the recordings it left and at most
+    /// their bytes (`left_recordings`, `left_bytes`), which stay unsealed
+    /// until the next start goes on with them.
+    ///
     /// A start that sealed nothing and left nothing logs nothing. As
     /// [`Self::report_chained_at_start`], the first cycle logs it: the
     /// start cannot.
     fn report_sealed_at_recovery(&mut self) {
         let sealed = std::mem::take(&mut self.sealed_at_recovery);
-        if sealed.seals == 0 && sealed.unread == 0 {
+        if sealed.seals == 0 && sealed.unread == 0 && sealed.left_recordings == 0 {
             return;
         }
         tracing::warn!(
@@ -1012,12 +1044,18 @@ impl DaemonArchive {
             seals = sealed.seals,
             bytes = sealed.bytes,
             unread = sealed.unread,
+            left_recordings = sealed.left_recordings,
+            left_bytes = sealed.left_bytes,
             "archive start sealed the tails of recordings that an earlier run left open \
              and unsealed: these seals attest the bytes as this start found them, not as \
              they were written, and `karyos-catalog verify` marks their ranges \
              `sealed_at_recovery`; `unread` counts the recordings left with an unsealed \
              tail, which the directory did not serve or whose bytes do not match the \
-             checksums of the recording's index"
+             checksums of the recording's index; `left_recordings` counts those this \
+             start did not seal to their end because its time for the sealing, half of \
+             --startup-timeout, was over, and `left_bytes` at most their bytes still to \
+             seal: they stay unsealed, as `karyos-catalog verify` reports them, and the \
+             next start goes on"
         );
     }
 
@@ -1284,6 +1322,7 @@ impl DaemonArchive {
 fn start_agent(
     options: &ArchiveOptions,
     declared: Option<karyos_archive::integrity::time_producer::EventClock>,
+    seal_budget: Option<std::time::Duration>,
 ) -> Result<(ArchiveHandle, Option<StaleTraceFeed>), ArchiveStartError> {
     if options.time_evidence {
         let entries = karyos_archive::integrity::time_evidence::entries_dir(&options.dir);
@@ -1296,7 +1335,10 @@ fn start_agent(
         .with_retention_policy(options.retention)
         // A clean shutdown waits for the last heads' signatures, so
         // the final range gets its evidence.
-        .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT);
+        .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT)
+        // The start stops sealing what earlier runs left unsealed when
+        // its time for that is over, and goes on (karyos#1420).
+        .with_recovery_seal_budget(seal_budget);
     let agent = match &options.signer {
         None => ArchiveHandle::spawn(StdDisk, &options.dir, config),
         Some(signer) => {

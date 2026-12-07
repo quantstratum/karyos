@@ -98,7 +98,42 @@ fn sealed(recordings: u64, seals: u64, unread: u64) -> SealedAtRecovery {
         seals,
         bytes: seals * 4096,
         unread,
+        left_recordings: 0,
+        left_bytes: 0,
     }
+}
+
+/// What a start reports when its time for the sealing ended with
+/// `left_recordings` recordings, of `left_bytes` at most, still to seal.
+fn left(recordings: u64, seals: u64, left_recordings: u64, left_bytes: u64) -> SealedAtRecovery {
+    SealedAtRecovery {
+        left_recordings,
+        left_bytes,
+        ..sealed(recordings, seals, 0)
+    }
+}
+
+/// [`start`], with `budget` as the time the start may have run when it
+/// stops sealing at recovery (karyos#1420).
+fn start_within(dir: &Path, budget: Option<Duration>) -> (SealedAtRecovery, Vec<SealingStopped>) {
+    let config = sealing().with_recovery_seal_budget(budget);
+    let agent = ArchiveHandle::spawn(StdDisk, dir, config).unwrap();
+    let found = (agent.sealed_at_recovery(), agent.sealing_stopped_at_start());
+    agent.shutdown().unwrap();
+    found
+}
+
+/// The segment seals of `id`, in chain order, each with the digest it
+/// holds.
+fn sealed_ranges(dir: &Path, id: u64) -> Vec<(SealKind, u64, u64, crate::integrity::Digest)> {
+    records(dir)
+        .iter()
+        .filter(|record| {
+            record.subject == id
+                && matches!(record.kind, SealKind::OpenSegment | SealKind::ClosedSegment)
+        })
+        .map(|record| (record.kind, record.start, record.end, record.content))
+        .collect()
 }
 
 /// Starts the Archive on `dir`, sealing, and returns what it sealed at
@@ -288,6 +323,16 @@ fn a_recovered_recording_is_sealed_up_to_a_loss_it_recorded() {
     assert_eq!(start(&dir), (sealed(1, 2, 0), vec![loss]));
     assert_eq!(seals(&dir, id), whole(0)[..2]);
     assert_eq!(start(&dir), (sealed(0, 0, 0), vec![loss]));
+    assert_eq!(seals(&dir, id), whole(0)[..2]);
+    // A start whose time for the sealing is over before it reaches this
+    // recording counts it as left, to its stop: it has not opened the
+    // store, which alone says where the loss is. So what a start reports
+    // as left is an upper bound (karyos#1420); no start seals more of
+    // this recording.
+    assert_eq!(
+        start_within(&dir, Some(Duration::ZERO)),
+        (left(0, 0, 1, 10112 - 8192), vec![loss])
+    );
     assert_eq!(seals(&dir, id), whole(0)[..2]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -689,6 +734,8 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
             seals: 1 - pass,
             bytes: 4096 * (1 - pass),
             unread: 1,
+            left_recordings: 0,
+            left_bytes: 0,
         };
         assert_eq!(found, expected, "{pass}");
         assert_eq!(seals(&dir, id), first, "{pass}");
@@ -709,6 +756,8 @@ fn a_range_read_that_differs_from_the_checked_write_is_not_sealed() {
                 seals: 3,
                 bytes: 3 * 4096,
                 unread: 0,
+                left_recordings: 0,
+                left_bytes: 0,
             },
             Vec::new()
         )
@@ -1048,4 +1097,82 @@ fn a_recovered_tail_with_a_padding_block_is_checked_by_its_fill_record() {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A start whose time for the sealing is over stops sealing, completes
+/// and reports what it left, and later starts go on from there: between
+/// them they write the seals one start with no bound writes
+/// (karyos#1420). Here the time is over before the sealing begins, then
+/// after two ranges, between two ranges of one recording's tail, and
+/// then it has no bound.
+#[test]
+fn a_sealing_out_of_time_leaves_the_rest_to_later_starts_and_says_so() {
+    let dir = temp_dir("recovered-budget");
+    let twin = temp_dir("recovered-budget-twin");
+    let (long, short) = (crashed(&dir, 5, 1), crashed(&dir, 3, 0));
+    assert_eq!((crashed(&twin, 5, 1), crashed(&twin, 3, 0)), (long, short));
+    let run = vec![(SealKind::OpenSegment, 0, 4096)];
+
+    // Out of time before the sealing begins: the start settles the two
+    // recordings, seals nothing and completes. Seven ranges are left.
+    assert_eq!(
+        start_within(&dir, Some(Duration::ZERO)),
+        (left(0, 0, 2, 7 * 4096), Vec::new())
+    );
+    assert_eq!(seals(&dir, long), run);
+    assert_eq!(seals(&dir, short), Vec::new());
+
+    // Out of time once two seals are written: after the second of the
+    // four ranges of the first recording's tail.
+    let journal_file = dir.join(JOURNAL_FILE);
+    let two_more = std::fs::metadata(&journal_file).unwrap().len() + 2 * SEAL_RECORD_LENGTH as u64;
+    let catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+    let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+    let cut = crate::agent::seal_recovered(&StdDisk, &dir, &catalog, &mut journal, || {
+        std::fs::metadata(&journal_file).unwrap().len() >= two_more
+    })
+    .unwrap();
+    drop((journal, catalog));
+    assert_eq!(cut, left(1, 2, 2, 5 * 4096));
+    assert_eq!(
+        seals(&dir, long),
+        vec![
+            (SealKind::OpenSegment, 0, 4096),
+            (SealKind::OpenSegment, 4096, 8192),
+            (SealKind::OpenSegment, 8192, 12288),
+        ]
+    );
+    assert_eq!(seals(&dir, short), Vec::new());
+
+    // No bound: the rest, and then nothing.
+    assert_eq!(start(&dir), (sealed(2, 5, 0), Vec::new()));
+    assert_eq!(start(&dir), (sealed(0, 0, 0), Vec::new()));
+
+    // One start with no bound, on the same recordings: the same seals,
+    // 0 + 2 + 5 of them, over the same ranges and the same bytes.
+    assert_eq!(start(&twin), (sealed(2, 7, 0), Vec::new()));
+    for id in [long, short] {
+        let ranges = sealed_ranges(&dir, id);
+        assert_eq!(ranges, sealed_ranges(&twin, id), "{id}");
+        assert_eq!(ranges.last().unwrap().0, SealKind::ClosedSegment, "{id}");
+    }
+    assert_eq!(sealed_ranges(&dir, long).len(), 5);
+    assert_eq!(sealed_ranges(&dir, short).len(), 3);
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&twin).unwrap();
+}
+
+/// A start that is within its time when the sealing ends seals every
+/// tail, as one with no bound does, and leaves nothing (karyos#1420).
+#[test]
+fn a_sealing_within_its_time_seals_every_tail() {
+    let dir = temp_dir("recovered-in-time");
+    let id = crashed(&dir, 3, 1);
+    assert_eq!(
+        start_within(&dir, Some(Duration::from_secs(3600))),
+        (sealed(1, 2, 0), Vec::new())
+    );
+    assert_eq!(seals(&dir, id), whole(1));
+    assert_eq!(start_within(&dir, None), (sealed(0, 0, 0), Vec::new()));
+    std::fs::remove_dir_all(&dir).unwrap();
 }

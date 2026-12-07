@@ -160,6 +160,19 @@ pub struct AgentConfig {
     /// agent stops with those heads pending, reported untrusted by verify
     /// until a later run signs them. Zero waits for nothing.
     pub shutdown_signing_wait: Duration,
+    /// How long the agent's start may have run when it stops sealing the
+    /// tails of the recordings stopped as recovered (karyos#1420;
+    /// [`ArchiveHandle::sealed_at_recovery`]). The sealing asks before it
+    /// opens each recording and before it reads each range: once that
+    /// long has passed it seals nothing more, counts what it leaves
+    /// ([`SealedAtRecovery::left_recordings`]) and the start goes on. What
+    /// is left stays unsealed, and later starts seal it, each within its
+    /// own. It is counted from the start of the agent's thread, so what
+    /// the start does before the sealing spends it too, and a start that
+    /// has already run that long seals nothing. A range begun is
+    /// finished: the sealing ends one range after its time at most.
+    /// `None` seals every tail, however long it takes.
+    pub recovery_seal_budget: Option<Duration>,
 }
 
 impl AgentConfig {
@@ -168,6 +181,14 @@ impl AgentConfig {
     #[inline]
     pub const fn with_shutdown_signing_wait(mut self, wait: Duration) -> Self {
         self.shutdown_signing_wait = wait;
+        self
+    }
+
+    /// This configuration with `recovery_seal_budget` set (karyos#1420).
+    #[must_use]
+    #[inline]
+    pub const fn with_recovery_seal_budget(mut self, budget: Option<Duration>) -> Self {
+        self.recovery_seal_budget = budget;
         self
     }
 
@@ -222,6 +243,7 @@ impl Default for AgentConfig {
             copy_location: None,
             retention_policy: None,
             shutdown_signing_wait: Duration::ZERO,
+            recovery_seal_budget: None,
         }
     }
 }
@@ -2077,6 +2099,13 @@ impl ArchiveHandle {
     /// up to the loss, and listed by
     /// [`ArchiveHandle::sealing_stopped_at_start`]. A failure of the
     /// journal ends the start. All zero without a `seal_interval`.
+    ///
+    /// With [`AgentConfig::recovery_seal_budget`] the start seals only
+    /// until it has run that long: the recordings it did not seal to
+    /// their end by then stay unsealed, are counted in `left_recordings`
+    /// with at most their bytes in `left_bytes`, and a later start goes
+    /// on from them (karyos#1420). The sealing then never keeps a start
+    /// from completing; it is not all there is to a start.
     #[must_use]
     pub fn sealed_at_recovery(&self) -> SealedAtRecovery {
         self.counts
@@ -2886,11 +2915,15 @@ fn run<D>(
     // the catalog's records are chained, so each seal follows its
     // recording's stop in the chain, and after the purges.
     if let Some(integrity) = state.integrity.as_mut() {
+        // Counted from the start of this thread: what the start did
+        // before the sealing has spent its time too (karyos#1420).
+        let budget = config.recovery_seal_budget;
         match seal_recovered(
             &state.disk,
             &state.dir,
             &state.catalog,
             &mut integrity.journal,
+            || budget.is_some_and(|budget| epoch.elapsed() >= budget),
         ) {
             Ok(sealed) => {
                 if let Ok(mut reported) = outbox.counts.sealed_at_recovery.lock() {
@@ -6419,6 +6452,18 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// before its seal, not when the write ends. The memory a start uses is
 /// one range, whatever the writes are.
 ///
+/// `spent` says whether the start's time for this sealing is over
+/// ([`AgentConfig::recovery_seal_budget`]; karyos#1420). It is asked
+/// before each recording's store is opened and before each range is
+/// read, and once it has said so nothing more is opened, read or sealed:
+/// the recordings left, and at most how many bytes of them, are counted
+/// ([`SealedAtRecovery::left_recordings`]), and they stay unsealed until
+/// a later start goes on from where the journal says their seals end. A
+/// range begun is finished, so the sealing ends at most one range after
+/// its time. A recording not reached is counted to its stop: only its
+/// store says where a loss it recorded is, so the count of what is left
+/// is an upper bound.
+///
 /// # Errors
 ///
 /// The journal's: nothing more is sealed, and the start ends.
@@ -6427,8 +6472,11 @@ fn seal_recovered<D: Disk + Clone>(
     dir: &Path,
     catalog: &Catalog<D>,
     journal: &mut IntegrityJournal<D>,
+    mut spent: impl FnMut() -> bool,
 ) -> Result<SealedAtRecovery, AgentError> {
     let mut done = SealedAtRecovery::default();
+    // Once the time is over it stays over, and nothing asks again.
+    let mut over = false;
     for recording in catalog.recordings() {
         let Some(stop) = recording
             .stop
@@ -6438,6 +6486,15 @@ fn seal_recovered<D: Disk + Clone>(
         };
         let sealed = journal.sealed_end(recording.id).unwrap_or(recording.start);
         if sealed >= stop.position {
+            continue;
+        }
+        over = over || spent();
+        if over {
+            // Not opened: to its stop, whatever loss it recorded.
+            done.left_recordings = done.left_recordings.saturating_add(1);
+            done.left_bytes = done
+                .left_bytes
+                .saturating_add(stop.position.saturating_sub(sealed));
             continue;
         }
         let Ok(mut store) = SegmentStore::open_indexed(
@@ -6458,6 +6515,12 @@ fn seal_recovered<D: Disk + Clone>(
         let segment_length = recording.geometry.segment_length();
         let mut at = sealed;
         while at < end {
+            over = over || spent();
+            if over {
+                done.left_recordings = done.left_recordings.saturating_add(1);
+                done.left_bytes = done.left_bytes.saturating_add(end.saturating_sub(at));
+                break;
+            }
             let boundary = recording
                 .geometry
                 .base_of(at)

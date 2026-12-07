@@ -2688,7 +2688,14 @@ fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
         if sealed {
             assert_eq!(lines.len(), 1, "{run}:\n{logged}");
             assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
-            for field in ["recordings=2 ", "seals=4 ", "bytes=24576 ", "unread=0"] {
+            for field in [
+                "recordings=2 ",
+                "seals=4 ",
+                "bytes=24576 ",
+                "unread=0 ",
+                "left_recordings=0 ",
+                "left_bytes=0",
+            ] {
                 assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
             }
         } else {
