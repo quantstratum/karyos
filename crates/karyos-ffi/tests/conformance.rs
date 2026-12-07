@@ -387,7 +387,8 @@ const OPS: &[Op] = &[
         "subscription.poll",
         &["subscription"],
         &["limit", "until", "not_before"],
-        &["delivered", "last"],
+        // The last message's lane and length (karyos#1429).
+        &["delivered", "last", "last_lane", "last_length"],
         &[],
     ),
     op("subscription.close", &["subscription"], &[], &[], &[]),
@@ -2873,6 +2874,110 @@ fn the_index_maps_every_scenario_and_every_id_exists() {
     check_index(&scenarios, &index).unwrap();
 }
 
+/// The negative controls of the B2 scenarios (karyos#1429): each passes as
+/// written, and fails once the behaviour it checks is broken, which each
+/// control does by rewriting the scenario so that it meets a driver, a
+/// stream or a binding without that behaviour. The remote ones run on a
+/// karyosd of their own, whose streams no other scenario has added; off
+/// Linux they are unsupported, as in the suite.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
+    let statuses = statuses();
+    let (status, [major, minor, _]) = abi::abi_version_with([false; 3]);
+    assert_eq!(status, statuses["KARYOS_OK"]);
+    let library = (major.unwrap(), minor.unwrap());
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_mut, reason = "the karyosd is provisioned on Linux only")
+    )]
+    let mut runner = Runner::reference();
+    #[cfg(target_os = "linux")]
+    {
+        runner.archive = archive_host::provide_with("broken", None);
+        for feature in ["archive-replay", "remote-driver"] {
+            runner.absent.remove(feature);
+            runner.offered.insert(feature);
+        }
+    }
+    let remote = runner.archive.is_some();
+    // Each scenario, and the rewrites that break what it checks: every
+    // `from` occurs in the scenario and becomes `to`.
+    let controls: [(&str, bool, &[(&str, &str, &str)]); 4] = [
+        (
+            "op-network-channel.kcs",
+            false,
+            &[(
+                "a driver without its network",
+                "op driver.create_networked",
+                "op driver.create",
+            )],
+        ),
+        (
+            "op-network-lanes.kcs",
+            false,
+            &[
+                (
+                    "an offer on another lane than it names",
+                    "lane=2 payload=\"two second\"",
+                    "lane=1 payload=\"two second\"",
+                ),
+                (
+                    "a fragmented message cut to its first fragment",
+                    "lane=3 length=4000",
+                    "lane=3 length=1000",
+                ),
+            ],
+        ),
+        (
+            "op-network-guarded.kcs",
+            true,
+            &[(
+                "a guard without a rate limit",
+                "stream_id=27",
+                "stream_id=23",
+            )],
+        ),
+        (
+            "op-network-scheduled.kcs",
+            true,
+            &[(
+                "a network stream that is not timed",
+                "stream_id=28",
+                "stream_id=26",
+            )],
+        ),
+    ];
+    for (file, needs_remote, breaks) in controls {
+        let path = root().join("conformance/scenarios").join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let outcome = |text: &str| {
+            let scenario = parse_text(text, &path, &statuses);
+            runner.serve_provided();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run(&scenario, &statuses, library, &runner)
+            }))
+        };
+        if needs_remote && !remote {
+            assert_eq!(
+                outcome(&text).unwrap(),
+                Outcome::Unsupported("remote-driver".to_owned()),
+                "{file}"
+            );
+            continue;
+        }
+        assert_eq!(outcome(&text).unwrap(), Outcome::Passed, "{file}");
+        for (behaviour, from, to) in breaks {
+            assert!(text.contains(from), "{file}: no `{from}`");
+            let broken = text.replace(from, to);
+            assert!(outcome(&broken).is_err(), "{file} passed with {behaviour}");
+        }
+    }
+}
+
 #[test]
 fn the_index_check_refuses_a_map_that_lies() {
     let scenarios = [
@@ -3793,6 +3898,12 @@ mod archive_host {
         const TIMED: i32 = 25;
         /// The remote driver's plain stream of the timed scenario.
         pub(crate) const UNTIMED: i32 = 26;
+        /// The remote driver's rate-limited guarded stream (karyos#1429).
+        const RATE_LIMITED: i32 = 27;
+        /// The remote driver's timed network stream of the B2 scheduled
+        /// scenario (karyos#1429): a stream's publication is added once
+        /// per suite run, and TIMED's is publication.timed.offer's.
+        const SCHEDULED: i32 = 28;
         const REQUESTS: i32 = 1030;
         const RESPONSES: i32 = 1031;
         /// What karyosd logs, at its default level, once it has started
@@ -3872,10 +3983,16 @@ mod archive_host {
                     .args(["--stream", &format!("{GUARDED}:1:allow-unconnected")])
                     .args(["--guard", &format!("orders:{GUARDED}:1:4")])
                     .args(["--stream", &format!("{PLAIN}:1:allow-unconnected")])
+                    // A guarded stream whose publications a burst of two
+                    // messages at one a second limits.
+                    .args(["--stream", &format!("{RATE_LIMITED}:1:allow-unconnected")])
+                    .args(["--guard", &format!("limits:{RATE_LIMITED}:1:4:1:2")])
                     // The timed lane's (FORMAT.md, Remote driver): timed
-                    // network publications on TIMED, a plain stream beside.
+                    // network publications on TIMED and SCHEDULED, a plain
+                    // stream beside.
                     .args(["--network", "on"])
                     .args(["--timed-network", &format!("{TIMED}:4")])
+                    .args(["--timed-network", &format!("{SCHEDULED}:4")])
                     .args(["--stream", &format!("{UNTIMED}:1:allow-unconnected")])
                     .arg("--archive")
                     .arg(&archive)

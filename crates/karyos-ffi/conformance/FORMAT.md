@@ -243,6 +243,12 @@ differ. A runner declares the step it targets. Where the binding SPECs
 place one surface at different steps, a scenario carries a `feature`
 for it rather than a `since` that one binding would get wrong.
 
+A released scenario keeps its `since`: a binding pinned to a released
+core reads that release's files, and a mark moved later would change
+what its gate requires. A surface required earlier than a released
+scenario marks it gets a new scenario with the earlier mark, as the B2
+network scenarios beside the B3 ones (karyos#1429).
+
 ### Features
 
 A scenario names with `feature` each feature its ops need; an op used
@@ -361,7 +367,7 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered` | `guarded-publication` |
 | `publication.close` | `publication` | none | |
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
-| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one) | |
+| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429) | |
 | `subscription.close` | `subscription` | none | |
 | `conflated.add` | `client`, `stream_id`, [`uri`] | `conflated` | `conflation` |
 | `conflated.poll` | `conflated`, [`key_budget` (default 1), `until`] | `delivered` | `conflation` |
@@ -422,11 +428,13 @@ declares the feature absent.
           --stream 22:1 --conflation 22:1:4:64:4k
           --stream 23:1:allow-unconnected --guard orders:23:1:4
           --stream 24:1:allow-unconnected
-          --network on --timed-network 25:4 --stream 26:1:allow-unconnected
+          --stream 27:1:allow-unconnected --guard limits:27:1:4:1:2
+          --network on --timed-network 25:4 --timed-network 28:4
+          --stream 26:1:allow-unconnected
   ```
 
   Stream 20 is recorded from boot; 1030 and 1031 are the Archive's
-  request and response streams; 22 to 26 are the remote driver's
+  request and response streams; 22 to 28 are the remote driver's
   (Remote driver, below). Stream 1041, the replay target's, is
   not configured: each replay opens its own target there. Its output
   goes to a file the runner prints when the provisioning or a scenario
@@ -517,6 +525,13 @@ streams:
   default schedule. A driver's own stream is never timed.
 - **26:** plain, offers need no subscriber: the timed scenario's lane
   that is not timed.
+- **27:** guarded by guard `limits` (4 messages), which karyosd opens at
+  start, with a rate limit over each publication of one message a second
+  and a burst of two (`--guard limits:27:1:4:1:2`, karyos#1429); offers
+  need no subscriber.
+- **28:** a timed network stream as 25 (`--timed-network 28:4`), for the
+  B2 scheduled scenario (karyos#1429), since 25's publication is
+  `publication.timed.offer`'s.
 
 The runner binds `$loopback_uri` to `karyos:udp?endpoint=127.0.0.1:<p>`,
 a free loopback port `p`: a network subscription of `$remote_client`

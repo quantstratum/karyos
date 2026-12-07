@@ -820,17 +820,18 @@ impl Adapter {
                 let handle = self.objects[subscription].handle;
                 let limit = args.narrow("limit", Some(1));
                 // With `until`, polled until that many arrived (FORMAT.md,
-                // Remote driver); the last message is the last poll's.
-                let mut last: Option<Vec<u8>> = None;
+                // Remote driver); the last message, and its lane, are the
+                // last poll's.
+                let mut last: Option<(Vec<u8>, u32)> = None;
                 let (status, delivered) = self.poll_until(
                     &args,
                     subscription,
                     || {
-                        let (status, delivered, messages, _) =
-                            abi::subscription_poll(handle, limit, abi::OnMessage::Keep);
+                        let (status, delivered, messages, lanes, _) =
+                            abi::subscription_poll_lanes(handle, limit, abi::OnMessage::Keep);
                         assert_eq!(usize::try_from(delivered).unwrap(), messages.len(), "{at}");
-                        if let Some(message) = messages.last() {
-                            last = Some(message.clone());
+                        if let (Some(message), Some(lane)) = (messages.last(), lanes.last()) {
+                            last = Some((message.clone(), *lane));
                         }
                         (status, delivered)
                     },
@@ -848,10 +849,15 @@ impl Adapter {
                     );
                 }
                 let mut answer = self.counted(status, "delivered", delivered, at);
-                if let (Answer::Ok(results), Some(last)) = (&mut answer, last.as_ref()) {
+                if let (Answer::Ok(results), Some((last, lane))) = (&mut answer, last.as_ref()) {
                     let text = String::from_utf8(last.clone())
                         .unwrap_or_else(|_| panic!("{at}: a message that is not UTF-8"));
                     results.insert("last".to_owned(), Value::Text(text));
+                    results.insert("last_lane".to_owned(), Value::Integer(i128::from(*lane)));
+                    results.insert(
+                        "last_length".to_owned(),
+                        Value::Integer(i128::try_from(last.len()).unwrap()),
+                    );
                 }
                 answer
             }
