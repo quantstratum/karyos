@@ -402,7 +402,7 @@ pub mod archive {
 /// # fn decode(_: &[u8]) -> (Key, Stamp, Reply) { unimplemented!() }
 ///
 /// fn session<T: TermBytes>(requests: &mut Publication<T>, answers: &mut Subscription<T>) -> Result<(), karyos::Error> {
-///     let (cluster, mut events) = (ClusterId([1; 32]), |event: Event| drop(event));
+///     let (cluster, mut events) = (ClusterId([1; 32]), |_: Event| {});
 ///     let mut client = ClusterClient::new(7, Some(1), Accepted::only(cluster));
 ///     client.registered(Registered::new(1, DedupConfig::default()), Stamp { cluster, generation: 1 }, &mut events)?;
 ///     let send = client.submit()?;
