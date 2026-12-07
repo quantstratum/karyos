@@ -6,8 +6,11 @@
 //! embedded driver, which owns one log buffer and its conductor per stream in
 //! the application's process, admits clients and serves their commands, and
 //! runs conductor duty when the application calls
-//! [`EmbeddedDriver::do_work`]. The media driver process, the network
-//! sender and receiver, and agent threads do not exist yet.
+//! [`EmbeddedDriver::do_work`]; on Linux, the admission server for client
+//! processes (`admission`); and the network sender and receiver agents,
+//! on the conductor's duty cycle or on their own threads ([`agents`],
+//! [`net`]), over `karyos-io`'s backends. The media driver process is
+//! `karyosd`, in `karyos-tools`.
 //!
 //! Internal to the Karyos workspace and unstable in alpha, with no
 //! compatibility promise. The supported API is the `karyos` facade,

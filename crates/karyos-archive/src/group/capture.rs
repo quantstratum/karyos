@@ -132,6 +132,11 @@ pub enum Refusal {
     /// The event's records are larger than the event budget.
     #[error("the event is larger than its budget")]
     TooLarge,
+    /// A value that is not a message's is above
+    /// [`MAX_INLINE`](crate::group::record::MAX_INLINE): no record holds it
+    /// (karyos#1396).
+    #[error("the value is above MAX_INLINE")]
+    PayloadUnavailable,
     /// The journal failed: the group records nothing more.
     #[error("the group failed")]
     Failed,

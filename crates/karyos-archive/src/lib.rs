@@ -3,13 +3,18 @@
 //! Recording, catalog, replay and recording groups (quantstratum-docs:
 //! karyos/SPEC.md §8; karyos/design/archive-gap-analysis.md).
 //!
-//! Built so far: the CRC-32C, the segment store of one recording (A2), the
-//! catalog of an archive directory (A3), the recorder and replay, and the
-//! records of a recording group's journal (A7a), and the sealing and
-//! tamper-evidence primitives of A10 ([`integrity`]): the hash chain, its
-//! journal and the sealing schedule. Wiring them into the recorder,
-//! segment close and catalog paths is karyos#961. The rest of recording
-//! groups follows.
+//! What exists: the CRC-32C ([`crc32c`]); the segment store of one
+//! recording ([`segment`], A2) and the catalog of an archive directory
+//! ([`catalog`], A3); the recorder of a stream lane and its frame sources
+//! ([`recorder`], [`source`], [`queue`], A4); the Archive's agent thread,
+//! which runs the recorders, the replays and retention ([`agent`]); its
+//! control messages, server and client ([`control`], [`server`],
+//! [`client`], A5 and A6); the durable-prefix acknowledgement
+//! ([`durable`]); recording groups: capture, the Gateway, the journal,
+//! checkpoints and deterministic replay ([`group`], A7 to A9); sealing and
+//! the tamper-evidence hash chain, wired into the running Archive
+//! ([`integrity`], A10, karyos#961), with tiered storage; and recording
+//! replication between Archives ([`replication`]).
 
 #![forbid(unsafe_code)]
 
