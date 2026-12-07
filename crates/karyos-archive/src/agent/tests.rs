@@ -111,6 +111,21 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Removes a test's `dir`, first releasing the immutable attribute of each
+/// of its files: an early return where the attribute took leaves no
+/// immutable file on a persistent runner (karyos#1407).
+fn remove_released(dir: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    for entry in std::fs::read_dir(dir).unwrap() {
+        crate::integrity::copies::ImmutabilityBackend::release(
+            &mut crate::integrity::copies::ImmutableAttribute,
+            &entry.unwrap().path(),
+        )
+        .unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn format() -> crate::catalog::StreamFormat {
     crate::catalog::StreamFormat {
         lane: karyos_sys::frame::Lane::ZERO,
@@ -6063,7 +6078,9 @@ fn a_closed_sealed_recording_is_recorded_as_a_local_copy() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if copy.enforcement == Enforcement::ImmutableAttribute {
-        // Not expected under test; release so the directory can go.
+        drop(copies);
+        drop(journal);
+        remove_released(&dir);
         return;
     }
     assert_eq!(copies.verified_copies(id, 0, end).unwrap(), 1);
@@ -6779,7 +6796,10 @@ fn a_configured_policy_purges_through_the_engine() {
     let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().is_some_and(|extension| extension == "seg") {
+        // A segment file the attribute holds cannot be backdated at all.
+        if path.extension().is_some_and(|extension| extension == "seg")
+            && crate::disk::Disk::immutable(&mut StdDisk, &path).unwrap() != Some(true)
+        {
             std::fs::File::options()
                 .write(true)
                 .open(&path)
@@ -6828,8 +6848,9 @@ fn a_configured_policy_purges_through_the_engine() {
         .iter()
         .any(|copy| copy.enforcement == Enforcement::ImmutableAttribute)
     {
-        // Not expected under test: a purge would need the attribute's
-        // release, which this host's process may not have.
+        drop(copies);
+        drop(journal);
+        remove_released(&dir);
         return;
     }
     copies
@@ -7109,6 +7130,7 @@ fn a_purge_opens_immutable_segments_read_only() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
+        remove_released(&dir);
         return;
     }
     let probe = Probe::default();
@@ -7223,6 +7245,7 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
+        remove_released(&dir);
         return;
     }
     journal_intent(&dir, 1, id, end);
@@ -7324,6 +7347,7 @@ fn a_resumed_purge_rechecks_the_segment_times() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
+        remove_released(&dir);
         return;
     }
     // The intent saved a close time long past.
@@ -7444,6 +7468,7 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, cutoff) {
+        remove_released(&dir);
         return;
     }
     journal_intent(&dir, 1, id, cutoff);
@@ -7532,6 +7557,7 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
+        remove_released(&dir);
         return;
     }
     journal_intent(&dir, 1, id, end);
@@ -7966,7 +7992,7 @@ fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_released(&dir);
         return None;
     }
     Some((dir, id, end))
@@ -8176,7 +8202,7 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     // release; `immutable_segments_are_released_only_by_a_purge` holds
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
-        std::fs::remove_dir_all(&dir).unwrap();
+        remove_released(&dir);
         return;
     }
     journal_intent(&dir, 1, id, end);
