@@ -5,9 +5,8 @@
 //! on `karyos` with its `archive` feature and nothing else of Karyos. This
 //! test stands for one. It names only `karyos` paths
 //! (`tests/supported_paths.rs` of this package holds it to that), attaches
-//! to a real `karyosd` with an Archive, and does what the C ABI's
-//! `karyos_archive_connect`, `_list`, `_replay`, `_stop_replay` and
-//! `_close` do: it opens the Archive's control streams, lists the
+//! to a real `karyosd` with an Archive, and does what the C ABI's Archive
+//! calls do (connect, list, replay, stop a replay, close): it opens the Archive's control streams, lists the
 //! recording of a stream it published, replays it onto a target stream,
 //! reads every message back at its position, stops the replay and closes.
 //!
@@ -32,7 +31,9 @@ use karyos::archive::{
     ArchiveConnection, ControlStreams, ListPoll, ListedRecording, ListerConfig, RecordingLister,
     RecordingState, ReplaySpec, Replayer, ReplayerConfig, ReplayerEvent, Requests, Responses,
 };
-use karyos::{Client, Context, Lane, MessageLimit, OfferError, RemoteClient, SharedTerms, StreamId};
+use karyos::{
+    Client, Context, Lane, MessageLimit, OfferError, RemoteClient, SharedTerms, StreamId,
+};
 
 /// The recorded stream and its session.
 const ORDERS: (i32, i32) = (2, 1);
@@ -168,7 +169,11 @@ impl Daemon {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
-            assert!(start.elapsed() < STOP, "karyosd did not exit\n{}", self.log());
+            assert!(
+                start.elapsed() < STOP,
+                "karyosd did not exit\n{}",
+                self.log()
+            );
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(status.code(), Some(0), "{status:?}\n{}", self.log());
@@ -260,7 +265,7 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
     }
     let end = sent.last().unwrap().0;
 
-    // karyos_archive_connect, then karyos_archive_list.
+    // The C ABI's connect, then its list.
     let control = ControlStreams::new(ARCHIVE_CONTROL.0, ARCHIVE_CONTROL.1);
     let (requests, responses) = ArchiveConnection::open(&mut client, control)
         .map_err(karyos::Error::from)
@@ -270,7 +275,7 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
     let recording = listed(&mut client, &mut lister, end);
     assert_eq!(recording.channel, "karyos:ipc");
 
-    // karyos_archive_replay: the whole recording, onto TARGET.
+    // The C ABI's replay: the whole recording, onto TARGET.
     let (requests, responses) = lister.into_transports();
     let mut replayer = Replayer::new(ReplayerConfig::new(REQUESTER), requests, responses);
     let spec = ReplaySpec::new(recording.recording_id, recording.start, TARGET);
@@ -318,7 +323,7 @@ fn a_binding_lists_and_replays_a_recording_of_karyosd_through_the_facade() {
     }
     assert_eq!(read, sent, "the replay is the recording, at its positions");
 
-    // karyos_archive_stop_replay, then karyos_archive_close.
+    // The C ABI's stop of a replay, then its close.
     let asked = replayer
         .stop(replay_id, Instant::now())
         .map_err(karyos::Error::from)

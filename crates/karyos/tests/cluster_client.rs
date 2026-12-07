@@ -5,7 +5,7 @@
 //! `cluster` feature and nothing else of Karyos. This test stands for
 //! one. It names only `karyos` paths (`karyos-tools`'
 //! `tests/supported_paths.rs` holds it to that) and drives a client
-//! through what the C ABI's `karyos_cluster_client_*` do: a session
+//! through what the C ABI's Cluster client calls do: a session
 //! opened, a request sent and answered, a redirect to another leader, a
 //! failover to a higher generation, an answer of an older one refused,
 //! and the errors that reach `karyos::Error`.
@@ -43,7 +43,7 @@ fn a_binding_opens_sends_and_fails_over_through_the_facade() {
     let mut events: Vec<Event> = Vec::new();
     let mut client = ClusterClient::new(CLIENT, Some(1), Accepted::only(PRIMARY));
 
-    // karyos_cluster_client_submit before a session: refused, and the
+    // A submit before a session: refused, and the
     // error is one of the facade's.
     let refused = client.submit().unwrap_err();
     assert_eq!(refused, SubmitError::NotRegistered);
@@ -52,7 +52,7 @@ fn a_binding_opens_sends_and_fails_over_through_the_facade() {
         karyos::Error::ClusterSubmit(SubmitError::NotRegistered)
     );
 
-    // karyos_cluster_client_registered: the session and its bounds.
+    // The registration: the session and its bounds.
     let bounds = DedupConfig::default().with_window(4);
     client
         .registered(Registered::new(1, bounds), from(1), &mut |event| {
