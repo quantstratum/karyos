@@ -148,6 +148,25 @@ withdrawn cluster::Accepted Accepted
 # An error of a module behind a feature, in a variant of `Error`, is
 # read through that module.
 withdrawn archive::OpenError OpenError
+# A qualified name in one item stands for that item alone: a function
+# behind the `cluster` feature that takes `cluster::Accepted` does not
+# make the client's `Accepted`, withdrawn, nameable for
+# `Publication::offer` (PR #1432 review).
+takes_cluster_accepted="$(printf '%s\n' '#[cfg(feature = "cluster")]' 'pub fn take(_: cluster::Accepted) {}')"
+added "$takes_cluster_accepted"
+if check --facade "$work/lib.rs" --without Accepted; then
+    echo "check-facade-surface-selftest: passed without Accepted, with a function taking cluster::Accepted" >&2
+    exit 1
+fi
+reported "without Accepted, with a function taking cluster::Accepted" "\`Accepted\` is not nameable through karyos: \`Claim\` names it"
+accepted "read cluster::Accepted through its module" "$takes_cluster_accepted"
+# A bare use beside a qualified one still needs the default export.
+added "$(printf '%s\n' '#[cfg(feature = "cluster")]' 'pub fn both(_: cluster::Accepted, _: Accepted) {}')"
+if check --facade "$work/lib.rs" --without Accepted; then
+    echo "check-facade-surface-selftest: passed without Accepted, with a function taking both" >&2
+    exit 1
+fi
+reported "without Accepted, with a function taking both" "\`Accepted\` is not nameable through karyos"
 
 if check --without NotAFacadeName; then
     echo "check-facade-surface-selftest: accepted a name the facade does not export" >&2

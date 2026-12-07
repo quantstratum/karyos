@@ -26,10 +26,12 @@ compiled crate:
    exported without a feature; a name a signature of `karyos::archive` or
    `karyos::cluster` uses must be exported by that module when the
    module's crate defines a type of that name, and otherwise without a
-   feature or by that module; and a name the facade's own items use must
-   be exported without a feature, unless they write it through its
-   module (`archive::OpenError` in a variant of `Error` behind its
-   feature) and that module exports it.
+   feature or by that module; and a name one of the facade's own items
+   uses must be exported without a feature, except where that item
+   writes it through a module behind a feature (`archive::OpenError` in a
+   variant of `Error`), which must then export it: the qualified name
+   stands only for itself, and a bare use of the same name in the item,
+   or one in any other item, still needs the default export.
 3. Its public API is read there: the `pub` fields of a struct, the variants of
    an enum, the methods, associated types and associated constants of a
    trait, the target of a type alias, the `pub fn` signatures and the `pub
@@ -339,6 +341,34 @@ def facade_names(text):
     top = set(use_items(text, "the facade"))
     rest = re.sub(r"\bpub use\b[^;]*;", lambda m: "\n" * m.group(0).count("\n"), text)
     return top, nameable, supported, rest
+
+
+def own_references(rest):
+    """For each item the facade defines at its top level, by name: the
+    (module, name) pairs it writes through a module behind a feature, and
+    the names it also writes bare. An item's text runs from its header to
+    its closing brace at the margin, or to the end of its header's line
+    for an item that ends there."""
+    qualified, bare = {}, {}
+    lines = rest.split("\n")
+    for index, line in enumerate(lines):
+        header = re.match(r"pub (?:struct|enum|trait|type|union|(?:const )?(?:unsafe )?(?:async )?fn|const|static) (\w+)", line)
+        if not header:
+            continue
+        end = index
+        if not line.rstrip().endswith((";", "}")):
+            while end + 1 < len(lines) and not lines[end].startswith("}"):
+                end += 1
+        text = "\n".join(lines[index : end + 1])
+        pairs = {
+            (module, name)
+            for module, name in re.findall(r"\b(\w+)::([A-Z]\w*)", text)
+            if module in GATED
+        }
+        qualified[header.group(1)] = pairs
+        stripped = re.sub(r"\b\w+::[A-Z]\w*", "", text)
+        bare[header.group(1)] = set(IDENT.findall(stripped))
+    return qualified, bare
 
 
 def own_items(facade, rest):
@@ -918,7 +948,7 @@ def main():
     # (signature's item, name it uses, where, the gated module it is of)
     used_by = []
     for name, where, names in own:
-        used_by += [(name, used, where, None) for used in names]
+        used_by += [(name, used, where, ("own", name)) for used in names]
     for path, original, name in sorted(top):
         if path != "karyos_client":
             fail(f"`{name}` comes from `{path}`: this check follows `karyos_client` only")
@@ -969,20 +999,22 @@ def main():
         }
         for module in GATED
     }
-    # The names the facade's own items write through a gated module.
-    through_module = {
-        (module, name)
-        for module, name in re.findall(r"\b(\w+)::([A-Z]\w*)", rest)
-        if module in GATED
-    }
+    # Each own item's text, with the names it writes through a gated
+    # module, and whether it also writes each of them bare.
+    qualified, bare = own_references(rest)
     missing, unlisted, listed = {}, {}, set()
     for name, used, where, scope in sorted(used_by, key=lambda row: row[:3]):
         if used in STD or used in EXCEPTIONS:
             continue
-        if scope is None:
-            if used in nameable or any(
-                (module, used) in through_module and used in gated[module] for module in GATED
+        if isinstance(scope, tuple):
+            item = scope[1]
+            via = {module for module, written in qualified.get(item, set()) if written == used}
+            if all(used in gated[module] for module in via) and (
+                used in nameable or (via and used not in bare.get(item, set()))
             ):
+                continue
+        elif scope is None:
+            if used in nameable:
                 continue
         elif used in defines[scope]:
             if used in gated[scope]:
