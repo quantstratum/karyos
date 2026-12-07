@@ -2094,32 +2094,60 @@ fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
     run.remove();
 }
 
+/// What the calibration journal holds when a `karyosd` of
+/// [`karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration`]
+/// starts.
+enum StartJournal {
+    /// Never made.
+    Absent,
+    /// One calibration of the trace clock, 300 ms before the start.
+    Calibrated,
+    /// A committed position file of the wrong length, which no read of
+    /// the journal decodes.
+    Damaged,
+}
+
 /// karyos#1390: `karyosd` warns once, in its first cycle, when its start
 /// found no calibration of the declared trace clock newer than the
-/// calibration wait in the calibration journal: none at all, or one
-/// whose validity began longer ago. With one that recent it writes no
-/// such line.
+/// calibration wait in the calibration journal: none at all, one whose
+/// validity began longer ago, or a journal that could not be read, which
+/// proves nothing either and whose error the line names. With one that
+/// recent it writes no such line.
 #[test]
 fn karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration() {
+    use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
+
     if karyos_sys::host_clock::time_identity().is_err() {
         return;
     }
-    // (the calibration wait, whether a calibration is appended before
-    // the start, what the line says of the newest one)
+    // (the calibration wait, the journal before the start, what the
+    // line says of the newest calibration)
     let starts = [
-        ("30s", false, Some("newest_calibration=none")),
-        ("30s", true, None),
-        ("100ms", true, Some(" ms ago")),
+        ("30s", StartJournal::Absent, Some("newest_calibration=none")),
+        ("30s", StartJournal::Calibrated, None),
+        ("100ms", StartJournal::Calibrated, Some(" ms ago")),
+        (
+            "30s",
+            StartJournal::Damaged,
+            Some("newest_calibration=the journal could not be read: Damaged("),
+        ),
     ];
-    for (index, (wait, calibrated, newest)) in starts.into_iter().enumerate() {
+    for (index, (wait, journal, newest)) in starts.into_iter().enumerate() {
         let run = TraceClocked::new(
             &format!("stale-feed-{index}"),
             &["--archive-calibration-wait", wait],
         );
-        if calibrated {
-            let _ = calibrate_monotonic(&run.journal, 5_000);
-            // Past the short wait, well within the long one.
-            std::thread::sleep(Duration::from_millis(300));
+        match journal {
+            StartJournal::Absent => {}
+            StartJournal::Calibrated => {
+                let _ = calibrate_monotonic(&run.journal, 5_000);
+                // Past the short wait, well within the long one.
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            StartJournal::Damaged => {
+                std::fs::create_dir_all(&run.journal).unwrap();
+                std::fs::write(run.journal.join(DURABLE_FILE), [0_u8; 3]).unwrap();
+            }
         }
         let log_path = run.root.join("daemon.log");
         let mut daemon = run.start(&run.dir, &log_path);
