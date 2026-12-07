@@ -306,10 +306,41 @@ pub mod embedded {
 /// and `_close` wrap. [`ArchiveClient`](crate::archive::ArchiveClient) is the
 /// [`ReplayProvider`] a [`RejoiningSubscription`] rejoins through.
 ///
+/// A binding gets its control streams from its facade [`Client`], and
+/// names nothing of [`embedded`]:
+///
+/// ```no_run
+/// # #[cfg(target_os = "linux")]
+/// # fn main() -> Result<(), karyos::Error> {
+/// use karyos::archive::{ArchiveConnection, ControlStreams, ListPoll, ListerConfig, RecordingLister};
+/// use karyos::{Client, Context};
+///
+/// let mut client = Client::connect(Context::builder().dir("/dev/shm/karyos").build()?)?;
+/// // The Archive's request and response streams, as karyosd's --archive-control names them.
+/// let control = ControlStreams::new(100, 101);
+/// let (requests, responses) = ArchiveConnection::open(&mut client, control)?.into_transports();
+/// let mut lister = RecordingLister::new(ListerConfig::new(1), requests, responses);
+/// lister.start();
+/// let listing = loop {
+///     let _ = client.poll();
+///     if let ListPoll::Done(listing) = lister.poll() {
+///         break listing;
+///     }
+/// };
+/// # let _ = listing;
+/// # Ok(())
+/// # }
+/// # #[cfg(not(target_os = "linux"))]
+/// # fn main() {}
+/// ```
+///
 /// Two types its signatures name are exported only in [`embedded`], as
-/// for the rest of the facade: the request transport's concurrent
-/// publication and the subscription a
-/// [`ReplayTargets`](crate::archive::ReplayTargets) returns.
+/// for the rest of the facade, and a binding never writes either: the
+/// concurrent publication inside [`Requests`](crate::archive::Requests),
+/// which [`ArchiveConnection::open`](crate::archive::ArchiveConnection::open)
+/// makes, and the subscription a
+/// [`ReplayTargets`](crate::archive::ReplayTargets) returns, which the
+/// rejoin takes.
 ///
 /// The Archive itself (its agent, storage, integrity journals, retention
 /// and replication) is not part of the facade: it stays in
@@ -352,6 +383,29 @@ pub mod archive {
 /// with [`leader_changed`](crate::cluster::ClusterClient::leader_changed) and
 /// [`generation`](crate::cluster::ClusterClient::generation).
 ///
+/// The client does no I/O: a binding carries its sends and the cluster's
+/// answers on a facade [`Publication`] and [`Subscription`], in an
+/// encoding of its own that its cluster's ingress reads (the C ABI's
+/// client leaves this to its caller the same way):
+///
+/// ```no_run
+/// use karyos::cluster::{Accepted, ClusterClient, ClusterId, DedupConfig, Event, Key, Registered, Reply, Send, Stamp};
+/// use karyos::{Lane, MessageLimit, Publication, Subscription, TermBytes};
+/// # fn encode(_: &Send) -> [u8; 64] { [0; 64] }
+/// # fn decode(_: &[u8]) -> (Key, Stamp, Reply) { unimplemented!() }
+///
+/// fn session<T: TermBytes>(requests: &mut Publication<T>, answers: &mut Subscription<T>) -> Result<(), karyos::Error> {
+///     let (cluster, mut events) = (ClusterId([1; 32]), |event: Event| drop(event));
+///     let mut client = ClusterClient::new(7, Some(1), Accepted::only(cluster));
+///     client.registered(Registered::new(1, DedupConfig::default()), Stamp { cluster, generation: 1 }, &mut events)?;
+///     let send = client.submit()?;
+///     requests.offer_on(Lane::ZERO, &encode(&send))?;
+///     answers.poll(|bytes, _| { let (key, from, reply) = decode(bytes); client.replied(key, from, reply, &mut events) }, MessageLimit::new(16))?;
+///     client.leader_changed(Some(2), Stamp { cluster, generation: 2 }, &mut events);
+///     Ok(())
+/// }
+/// ```
+///
 /// The node, the consensus core, the service container and the
 /// administration are not part of the facade: they stay in
 /// `karyos-cluster`.
@@ -363,6 +417,13 @@ pub mod cluster {
     };
     pub use karyos_cluster::cluster_identity::ClusterId;
     pub use karyos_cluster::dedup::{DedupConfig, Registered, Request};
+}
+
+/// The clocks of timed publications (TT-2): [`now`](crate::schedule::now)
+/// reads the clock a [`ClockDomain`](crate::schedule::ClockDomain) names,
+/// the clock a timed offer's requested time is read in.
+pub mod schedule {
+    pub use karyos_client::schedule::{ClockDomain, now};
 }
 
 /// Every error of the public Karyos API.

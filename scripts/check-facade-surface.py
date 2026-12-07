@@ -9,15 +9,17 @@ export, even when a facade signature hands it one: karyos#1305, #1349 and
 compiled crate:
 
 1. The facade's top-level exports (`crates/karyos/src/lib.rs`), its own
-   top-level items and the exports of its two supported modules,
-   `karyos::archive` and `karyos::cluster` (behind features; karyos#1427),
-   are the checked set, and the nameable set.
+   top-level items and the exports of its supported modules,
+   `karyos::archive` and `karyos::cluster` (behind features; karyos#1427)
+   and `karyos::schedule`, are the checked set, and the nameable set.
 2. Each checked top-level export is followed through `karyos-client`'s
    root to the module that defines it, in `karyos-client`, `karyos-sys` or
    `karyos-protocol`. Each export of `karyos::archive` is followed from
-   the module of `karyos-archive` it names, and each of `karyos::cluster`
-   from that of `karyos-cluster`; an export of either from another crate
-   is refused. A constant there is read for its type.
+   the module of `karyos-archive` it names, each of `karyos::cluster`
+   from that of `karyos-cluster` and each of `karyos::schedule` from that
+   of `karyos-client`; an export of one of them from another crate is
+   refused. A constant there is read for its type, a function for its
+   signature.
 3. Its public API is read there: the `pub` fields of a struct, the variants of
    an enum, the methods, associated types and associated constants of a
    trait, the target of a type alias, the `pub fn` signatures and the `pub
@@ -166,6 +168,7 @@ MODULES = {
     "alloc_count": False,
     "archive": "karyos_archive",
     "cluster": "karyos_cluster",
+    "schedule": "karyos_client",
 }
 
 IDENT = re.compile(r"\b[A-Z][A-Za-z0-9]*\b")
@@ -825,13 +828,17 @@ def resolve(crates, crate_name, module, original, depth=0, name_only=False):
 
 def constant(crate, module, original):
     """(where, names) of the type of the public constant or static
-    `original` of `module`, or None."""
+    `original` of `module`, or of the signature of its public function
+    `original`, or None."""
     for relative in crate.module_files(module):
         lines = crate.files[relative]
         for index, line in enumerate(lines):
+            where = f"{crate.name}/src/{relative}:{index + 1}"
             if re.match(rf"\s*pub (?:const|static) {original}\s*:", line):
-                where = f"{crate.name}/src/{relative}:{index + 1}"
                 return [(where, names_in(typed(signature(lines, index), where), set()))]
+            if re.match(rf"\s*pub {FN}{original}\b", line):
+                text = signature(lines, index)
+                return [(where, names_in(text, generics(text, where)))]
     return None
 
 
@@ -945,8 +952,8 @@ def main():
                 " signature names it there any more: remove it from THROUGH_EMBEDDED"
             )
     print(
-        f"check-facade-surface: {len(checked)} names checked ({len(in_modules)} in karyos::archive"
-        " and karyos::cluster), all they name is nameable"
+        f"check-facade-surface: {len(checked)} names checked ({len(in_modules)} in karyos::archive,"
+        " karyos::cluster and karyos::schedule), all they name is nameable"
         f" ({len(listed)} only through karyos::embedded, each listed; {len(name_only)} exported"
         " by its name only, its API not read)"
     )

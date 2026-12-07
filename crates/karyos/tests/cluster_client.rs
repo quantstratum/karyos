@@ -67,9 +67,14 @@ fn a_binding_opens_sends_and_fails_over_through_the_facade() {
     let send = client.submit().unwrap();
     assert_eq!((send.to, send.cluster), (1, PRIMARY));
     assert_eq!((send.request.client, send.request.epoch), (CLIENT, 1));
-    client.replied(send.key, from(1), Reply::Outcome(Answer::Applied), &mut |event| {
-        events.push(event);
-    });
+    client.replied(
+        send.key,
+        from(1),
+        Reply::Outcome(Answer::Applied),
+        &mut |event| {
+            events.push(event);
+        },
+    );
     assert_eq!(
         events,
         [Event::Completed {
@@ -112,9 +117,14 @@ fn a_binding_opens_sends_and_fails_over_through_the_facade() {
     events.clear();
 
     // An answer of the older generation is refused.
-    client.replied(again.key, from(1), Reply::Outcome(Answer::Applied), &mut |event| {
-        events.push(event);
-    });
+    client.replied(
+        again.key,
+        from(1),
+        Reply::Outcome(Answer::Applied),
+        &mut |event| {
+            events.push(event);
+        },
+    );
     assert_eq!(
         events,
         [Event::StaleGeneration {

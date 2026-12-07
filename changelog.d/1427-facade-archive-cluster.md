@@ -4,4 +4,5 @@
   - `archive` adds `karyos::archive`: the control streams (`ArchiveConnection`), the recording lister, the replayer and the rejoin's `ArchiveClient`, the calls the C ABI's `karyos_archive_*` wrap, with every type they name.
   - `cluster` adds `karyos::cluster`: the Cluster's client (`ClusterClient`), the calls the C ABI's `karyos_cluster_client_*` wrap, with every type they name. It is alpha, with no compatibility promise yet. The node, the consensus core and the administration are not exported.
   - `karyos::Error` gains a variant for each of their errors, behind its feature. `karyos-archive`'s `OpenError` is now `Copy`, as `ClientError` is, so that `karyos::Error` stays `Copy`.
+  - `karyos::schedule` (no feature) re-exports `now` and `ClockDomain`, the clocks of timed publications, which `karyos-client` had and the facade did not.
   - Without the features the facade's dependencies are unchanged. `make pre-push` checks the dependency graph with each feature and that every type the two modules' signatures name is exported.

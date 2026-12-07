@@ -10,7 +10,7 @@ Two features, both off by default, add the client side of the Archive and of the
 
 | Feature | Module | What it exports |
 | --- | --- | --- |
-| `archive` | `karyos::archive` | The Archive's client: its control streams, the recording lister, the replayer and the rejoin's replay provider, with every type they name. These are the calls the C ABI's `karyos_archive_*` wrap. |
+| `archive` | `karyos::archive` | The Archive's client: its control streams, the recording lister, the replayer and the rejoin's replay provider, with every type they name. These are the calls the C ABI's `karyos_archive_*` wrap. Supported, as `karyos-archive`'s client surface is. |
 | `cluster` | `karyos::cluster` | The Cluster's client: its session, requests, answers and failover across generations, with every type they name. These are the calls the C ABI's `karyos_cluster_client_*` wrap. Alpha, with no compatibility promise yet. |
 
 Their errors are variants of `karyos::Error`. Neither feature exports the Archive's server side (its agent, storage, integrity journals, retention and replication) or the Cluster's node, consensus core and administration.
