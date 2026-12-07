@@ -123,6 +123,34 @@ command: on a host with uutils coreutils and a UTF-8 locale
 `scripts/package-libkaryos.sh` otherwise stops at its symbol comparison
 with `comm: file 2 is not in sorted order`, exit 2 (karyos#1382).
 
+### 0.1.0-alpha.7 (prerelease)
+
+0.1.0-alpha.7 publishes the eleven crates of 0.1.0-alpha.6. The owner
+asked on 2026-12-07 that it go out as soon as possible, after karyos#1432,
+karyos#1436 and karyos#1439. It is gated by every gate of "Release gates"
+below and by the joint `cargo publish --dry-run` of the eleven published
+crates, run twice: with the default features, and with the facade's
+features `karyos/archive,karyos/cluster`, which are published surface from
+this release on (karyos#1427). Its release notes record each one as an
+Evidence row; no gate is excepted.
+
+Its release branch starts from main `cc28e11a` with the approved head of
+karyos#1440 (`86f36a4f`: `serde_json` 1.0.157 for RUSTSEC-2026-0649 and
+RUSTSEC-2026-0650, karyos#1438) merged into it before karyos#1440 merged
+into main, and its gates run at the branch's head while the owner's
+answer on the admitted version is pending. The release pull request is
+not merged before that answer; if the answer is no, the branch is
+discarded and the gates run again on what the owner decides.
+
+Its versions tuple is that of 0.1.0-alpha.5 and 0.1.0-alpha.6, so `main`
+is the three releases in the wire compatibility matrix, and the
+two-build gate runs as
+`scripts/compat-test.sh <worktree of v0.1.0-alpha.6> main`. No released
+ABI manifest is added. `cargo deny check` runs at the release head for
+`Cargo.lock`, for `eval/raft-candidates/Cargo.lock` and for
+`bpf/karyos-xdp/Cargo.lock`, which is outside the workspace and which
+neither of the other two runs reads.
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
