@@ -285,8 +285,9 @@ where the binding has no embedded one. The reference runner provides
 an embedded driver, closed after the scenario.
 
 A process holds at most `KARYOS_MAX_DRIVERS` (8) embedded drivers open
-at once, and a scenario holds up to three at once (`op.panic.poisons`),
-the provided driver included. A runner therefore runs a process's
+at once, and a scenario holds up to two at once today
+(`op.panic.poisons`), the provided driver included. A runner therefore
+runs a process's
 scenarios one at a time, or bounds how many run at once so that their
 drivers stay within that limit, and closes a scenario's objects
 whether it passes or fails. The reference runner runs them one at a

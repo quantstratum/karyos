@@ -2444,7 +2444,7 @@ fn run(
     }
     // One scenario at a time in this process (FORMAT.md, The provided
     // driver): the driver table holds `KARYOS_MAX_DRIVERS`, eight, a
-    // scenario holds up to three at once, and the tests that run scenarios
+    // scenario holds up to two at once, and the tests that run scenarios
     // run in parallel (karyos#1429). The guard is dropped after the
     // adapter, whose drop closes what the scenario opened, passed or
     // panicked, and a panic (a negative control's) leaves it usable.
