@@ -706,6 +706,14 @@ mod immutable_tests {
                 .kind(),
             ErrorKind::PermissionDenied
         );
+        // karyos#1434: a clear the file system refused while the
+        // attribute stays set is karyos-sys's error, which the backend
+        // passes on, so a purge or offload stops before its removal.
+        let kept = std::io::Error::other(karyos_sys::error::SysError::Os {
+            operation: "ioctl(FS_IOC_SETFLAGS)",
+            errno: 95,
+        });
+        assert!(backend_released(Err(kept)).is_err());
     }
 
     /// On whatever file system the test runs, a release that succeeds

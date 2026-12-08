@@ -220,3 +220,21 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: scripts/linux-gate.sh --only ${{ matrix.step }}
+
+  # The immutable attribute's tests (karyos#1434), the line of RELEASING.md's
+  # gate row: the library tests of karyos-sys, karyos-archive and
+  # karyos-tiering, ignored ones included, in a container granted
+  # CAP_LINUX_IMMUTABLE (Docker's --cap-add, never --privileged).
+  # KARYOS_IMMUTABLE_REQUIRED makes karyos-sys's on-disk test fail instead
+  # of skipping. scripts/linux-gate.sh's immutable step runs only the
+  # Archive's ignored tests named immutable; this job runs every test that
+  # sets the attribute. The first step prints the runner's file system and
+  # Docker's storage: the extents case needs ext4.
+  immutable:
+    name: immutable attribute (CAP_LINUX_IMMUTABLE)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: df -T / && docker info -f '{{.Driver}} {{.DockerRootDir}}'
+      - run: KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost
