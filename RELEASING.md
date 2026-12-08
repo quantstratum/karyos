@@ -140,7 +140,11 @@ RUSTSEC-2026-0650, karyos#1438) merged into it before karyos#1440 merged
 into main, and its gates run at the branch's head while the owner's
 answer on the admitted version is pending. The release pull request is
 not merged before that answer; if the answer is no, the branch is
-discarded and the gates run again on what the owner decides.
+discarded and the gates run again on what the owner decides. The
+owner answered yes on 2026-12-08
+(https://github.com/quantstratum/karyos/pull/1440#issuecomment-7513274378),
+and karyos#1440 merged into main unchanged before the release pull
+request.
 
 Its versions tuple is that of 0.1.0-alpha.5 and 0.1.0-alpha.6, so `main`
 is the three releases in the wire compatibility matrix, and the
@@ -179,6 +183,7 @@ The gates the 0.1.0-alpha.2 Evidence table records, and `make loom-full`:
 | Miri, `karyos-ffi` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-ffi --locked`, the second half of `make miri`, per `crates/karyos-ffi/MIRI.md` | macOS arm64 |
 | The simulator sweep | `make sim` (seeds 1 to 2000) | macOS arm64 |
 | The Linux tests | `scripts/linux-gate.sh --clean` (`make linux-gate`, karyos#1401): `scripts/linux-test.sh --workspace --all-features --locked --no-fail-fast`, then the six steps that need a kernel profile or a capability, each required | Docker, Linux |
+| The immutable attribute's tests | `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost`, 0 failures: the library tests of the three crates in one run, in a container with `CAP_LINUX_IMMUTABLE`, which the Linux tests run without, so the tests that need the capability, ignored there, run here. `KARYOS_IMMUTABLE_REQUIRED=1` makes a test that cannot set the attribute fail instead of skipping (karyos#1434), and `--skip measure_the_sync_cost` leaves out the one other ignored test of these crates, a measurement run by hand. Required from the first release after karyos#1424 and karyos#1444 have both merged | Docker with `CAP_LINUX_IMMUTABLE`, Linux |
 | Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | Docker, Linux |
 | The network impairment suite | `scripts/netem-test.sh` | Docker with `--cap-add NET_ADMIN`, Linux |
 | The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | macOS arm64 |
@@ -363,7 +368,29 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    `target/package/tmp-crate/`, and the unpacked trees beside it)
    requires `karyos-codec` and `karyos-codec-derive` as `=<version>`
    (ADR-0108). Any other requirement blocks the upload.
-5. Tag the release, then `cargo publish --locked -p <crate>` in the order
+   Then run the same joint dry run again with the facade's features,
+   `... -p karyos --features karyos/archive,karyos/cluster`: from
+   0.1.0-alpha.7 `karyos::archive` and `karyos::cluster` are published
+   surface behind those features (karyos#1427), and a dry run with the
+   default features packages `karyos` without compiling them. In the
+   packaged `karyos` manifest of that run, check that `karyos-archive` and
+   `karyos-cluster` are optional dependencies with the requirement
+   `<version>` of this release, and that its `[features]` names
+   `archive = ["dep:karyos-archive"]` and
+   `cluster = ["dep:karyos-cluster"]`. A failure blocks the upload. Each
+   of the two dry runs is an Evidence row.
+5. Merge the release pull request, then compare the merge commit's
+   tree with the tree of the head the reviews and the SHA reply approve:
+   `git rev-parse <merge commit>^{tree}` prints that tree, or the merge
+   commit is not tagged and a pull request that restores the approved
+   tree merges first. A release branch that contains its own merge of a
+   pull request's head merges main in once that pull request has merged
+   into main, before the release pull request merges, and the gates run
+   again if that merge changes the tree. With two merge bases GitHub's
+   merge can bring back what the branch changed after them: the merge of
+   karyos#1442 (`890fc0d7`) restored the changelog fragment its release
+   commit had folded, and karyos#1445 removed it before the tag.
+   Tag the release, then `cargo publish --locked -p <crate>` in the order
    above. Before publishing the next crate, wait until the previous one
    is in the index: `cargo info <crate>@<version>` (or
    `cargo search <crate>`) shows the new version. A crate whose
