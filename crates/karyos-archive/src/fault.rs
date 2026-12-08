@@ -49,6 +49,13 @@ pub(crate) enum Survives {
     /// written survive, but a segment's data file keeps only what was
     /// synced. An entry can then outlive the data it covers.
     TornData,
+    /// As [`Survives::TornData`], but a segment's data file keeps the
+    /// length it was written to, and every byte past what was synced reads
+    /// as zeros: a file whose size reached the disk and whose data did not,
+    /// as delayed allocation can leave it (XFS; ext4 without
+    /// `data=ordered`). An entry can then cover zeros of its full length,
+    /// which only a read of the data finds (karyos#1422, ADR-0134).
+    ZeroedData,
 }
 
 /// The bytes under each name, by view, and the units spent.
@@ -140,7 +147,7 @@ impl FaultDisk {
     pub(crate) fn after_crash(&self, survives: Survives) -> Self {
         let fs = self.0.borrow();
         let names = match survives {
-            Survives::Everything | Survives::TornData => &fs.names,
+            Survives::Everything | Survives::TornData | Survives::ZeroedData => &fs.names,
             Survives::Synced => &fs.durable_names,
         };
         let mut restarted = Fs::default();
@@ -153,7 +160,12 @@ impl FaultDisk {
                 Survives::Everything => old.data.clone(),
                 Survives::Synced => old.synced.clone(),
                 Survives::TornData if data_file => old.synced.clone(),
-                Survives::TornData => old.data.clone(),
+                Survives::ZeroedData if data_file => {
+                    let mut kept = old.synced.clone();
+                    kept.resize(old.data.len(), 0);
+                    kept
+                }
+                Survives::TornData | Survives::ZeroedData => old.data.clone(),
             };
             restarted.inodes.push(Inode {
                 synced: data.clone(),

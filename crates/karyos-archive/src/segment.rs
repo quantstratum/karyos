@@ -237,6 +237,27 @@ pub enum SyncPolicy {
     },
 }
 
+impl SyncPolicy {
+    /// How many of a recording's last segments a crash can have left
+    /// holding writes that were never synced, under this policy (ADR-0134):
+    /// the one being written under [`SyncPolicy::PerSegment`], since a roll
+    /// syncs the finished segment's data and index before it creates the
+    /// next; under [`SyncPolicy::Every`], the `MAX_FINISHED` finished ones a
+    /// roll keeps open for the next tick and the one being written, since a
+    /// roll syncs them inline once more than that many wait; every one under
+    /// [`SyncPolicy::None`] (`None`), whose roll syncs nothing. The settle
+    /// of a recording a crash left open reads these whole
+    /// ([`SegmentStore::recover_settling`]).
+    #[must_use]
+    pub const fn unsynced_segments(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::PerSegment => Some(1),
+            Self::Every { .. } => Some(MAX_FINISHED + 1),
+        }
+    }
+}
+
 /// What an index entry covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2824,21 +2845,73 @@ impl<D: Disk> SegmentStore<D> {
         policy: SyncPolicy,
     ) -> Result<Recovered<D>, RecoverFailure> {
         let mut changed = false;
-        Self::recover_marking(disk, dir, recording, geometry, policy, &mut changed)
+        Self::recover_marking(disk, dir, recording, geometry, policy, None, &mut changed)
             .map_err(|error| RecoverFailure { error, changed })
     }
 
+    /// [`SegmentStore::recover_reporting`] for the settle of a recording a
+    /// crash left open (ADR-0134; karyos#1422): only the last segments
+    /// `policy` can have left with writes never synced are read whole, each
+    /// write checked against its entry's checksum as a recovery checks it.
+    /// The segments before them, which `policy` synced before it created
+    /// the next ones, are checked from their index alone: every entry as a
+    /// verification checks it, and the data file for its length, never
+    /// read. Under [`SyncPolicy::None`] every segment is read whole.
+    ///
+    /// A byte of data changed in one of those older segments after its
+    /// sync is not found here: [`SegmentStore::verify`] finds it, and so
+    /// does a seal's check of the range. A restore's scan of its files
+    /// reads them whole all the same (ADR-0104, decision 6).
+    ///
+    /// `policy` must be the policy the recording was written under, as the
+    /// catalog records it with the recording: the bound is only as sound
+    /// as that. Given a policy that syncs more than the recording's did, a
+    /// segment that can hold writes never synced is checked from its index
+    /// alone, and zeros a crash left under valid entries there are kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentStore::recover`].
+    pub fn recover_settling(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Recovered<D>, RecoverFailure> {
+        let mut changed = false;
+        Self::recover_marking(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            policy.unsynced_segments(),
+            &mut changed,
+        )
+        .map_err(|error| RecoverFailure { error, changed })
+    }
+
     /// [`SegmentStore::recover`], setting `changed` before its first
-    /// removal or truncation.
+    /// removal or truncation, and reading whole only the recording's last
+    /// `whole_last` segments when that is bounded ([`scan_recording`]).
     fn recover_marking(
         mut disk: D,
         dir: &Path,
         recording: u64,
         geometry: Geometry,
         policy: SyncPolicy,
+        whole_last: Option<usize>,
         changed: &mut bool,
     ) -> Result<Recovered<D>, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Write)?;
+        let (plan, files) = scan_recording(
+            &mut disk,
+            dir,
+            recording,
+            geometry,
+            Access::Write,
+            whole_last,
+        )?;
         remove_stale(&mut disk, dir, recording, changed)?;
         if let (Some(kept), Some((_, index))) = (plan.kept, &files)
             && let Some(length) = kept.index_length
@@ -2983,7 +3056,8 @@ impl<D: Disk> SegmentStore<D> {
     where
         D: Clone,
     {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Read)?;
+        let (plan, files) =
+            scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)?;
         // An index is shortened only at a cut (`scan_segment`), so no cut
         // means no index truncation; the data file can still hold bytes
         // past the last write.
@@ -3061,7 +3135,7 @@ impl<D: Disk> SegmentStore<D> {
         spent: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Self>, SegmentError> {
         let Some((plan, files)) =
-            scan_recording_until(&mut disk, dir, recording, geometry, access, spent)?
+            scan_recording_until(&mut disk, dir, recording, geometry, access, None, spent)?
         else {
             return Ok(None);
         };
@@ -3161,7 +3235,8 @@ impl<D: Disk> SegmentStore<D> {
         recording: u64,
         geometry: Geometry,
     ) -> Result<RecoveryPlan, SegmentError> {
-        scan_recording(&mut disk, dir, recording, geometry, Access::Read).map(|(plan, _)| plan)
+        scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)
+            .map(|(plan, _)| plan)
     }
 }
 
@@ -3176,6 +3251,20 @@ enum Access {
     Index,
     /// For reading and writing: a recovery, which then applies the plan.
     Write,
+    /// For reading and writing, and checked from the index alone as
+    /// [`Access::Index`] checks: a settle's recovery of a segment the
+    /// recording's sync policy synced before the crash (ADR-0134).
+    WriteIndex,
+}
+
+impl Access {
+    /// This access, checking from the index alone.
+    const fn index_only(self) -> Self {
+        match self {
+            Self::Read | Self::Index => Self::Index,
+            Self::Write | Self::WriteIndex => Self::WriteIndex,
+        }
+    }
 }
 
 /// The kept segment's data and index files.
@@ -3212,21 +3301,72 @@ fn remove_stale<D: Disk>(
     Ok(())
 }
 
+/// The base from which [`scan_recording`] scans every segment with its
+/// access, under a bound of `whole_last` segments (ADR-0134): the base of
+/// the `whole_last`-th last of the recording's own segments. Those are the
+/// segments a scan from the index alone keeps, read once more for this.
+/// A stray a crash left after the end (a segment whose files were created
+/// and never written, or one after a cut) is dropped by that scan, so it
+/// takes no place among them and cannot leave a segment of the recording
+/// that may hold unsynced bytes to be checked from its index. Every
+/// segment is scanned whole (`0`) with no bound or no more segments than
+/// it.
+fn whole_from<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    geometry: Geometry,
+    access: Access,
+    whole_last: Option<usize>,
+    bases: &[u64],
+) -> Result<u64, SegmentError> {
+    let Some(whole) = whole_last.filter(|whole| bases.len() > *whole) else {
+        return Ok(0);
+    };
+    let (plan, _) = scan_recording(disk, dir, recording, geometry, access.index_only(), None)?;
+    let dropped: std::collections::BTreeSet<u64> =
+        plan.dropped.iter().map(|dropped| dropped.base).collect();
+    let own: Vec<u64> = bases
+        .iter()
+        .copied()
+        .filter(|base| !dropped.contains(base))
+        .collect();
+    Ok(own
+        .len()
+        .checked_sub(whole)
+        .and_then(|from| own.get(from))
+        .copied()
+        .unwrap_or(0))
+}
+
 /// What a scan of a recording finds: its plan and the files it kept open.
 type Scanned<D> = (RecoveryPlan, Option<KeptFiles<D>>);
 
 /// Scans recording `recording`'s segments in order, changing nothing:
-/// the plan, and the kept segment's data and index files.
+/// the plan, and the kept segment's data and index files. With
+/// `whole_last` of `Some(n)`, only the recording's last `n` segments, and
+/// any stray after them, are scanned with `access`; those before them are
+/// checked from their index alone ([`Access::index_only`], [`whole_from`];
+/// ADR-0134).
 fn scan_recording<D: Disk>(
     disk: &mut D,
     dir: &Path,
     recording: u64,
     geometry: Geometry,
     access: Access,
+    whole_last: Option<usize>,
 ) -> Result<Scanned<D>, SegmentError> {
     // Never stopped: no time is ever over.
-    scan_recording_until(disk, dir, recording, geometry, access, &mut || false)?
-        .ok_or(SegmentError::NotFound { recording })
+    scan_recording_until(
+        disk,
+        dir,
+        recording,
+        geometry,
+        access,
+        whole_last,
+        &mut || false,
+    )?
+    .ok_or(SegmentError::NotFound { recording })
 }
 
 /// [`scan_recording`], asking `spent` before each segment and every
@@ -3238,10 +3378,12 @@ fn scan_recording_until<D: Disk>(
     recording: u64,
     geometry: Geometry,
     access: Access,
+    whole_last: Option<usize>,
     spent: &mut dyn FnMut() -> bool,
 ) -> Result<Option<Scanned<D>>, SegmentError> {
     let floor = read_floor(disk, dir, recording)?;
     let bases = bases(recording, &disk.list(dir)?);
+    let whole_from = whole_from(disk, dir, recording, geometry, access, whole_last, &bases)?;
     let mut scan = Scan {
         start: None,
         written: None,
@@ -3262,6 +3404,7 @@ fn scan_recording_until<D: Disk>(
     {
         return Err(SegmentError::FloorMissing { floor });
     }
+    // The segments before `whole_from` are checked from their index.
     for base in bases {
         // Asked before each segment; inside one, `scan_segment` asks.
         if scan.stopped || spent() {
@@ -3295,7 +3438,11 @@ fn scan_recording_until<D: Disk>(
             geometry,
             base,
             is_last,
-            access,
+            if base < whole_from {
+                access.index_only()
+            } else {
+                access
+            },
             spent,
             &mut scan,
         )? {
@@ -3455,7 +3602,7 @@ fn scan_segment<D: Disk>(
     // segment with no entry, that is a creation cut short.
     let open = |disk: &mut D, path: &Path| match access {
         Access::Read | Access::Index => disk.open_read(path),
-        Access::Write => disk.open(path),
+        Access::Write | Access::WriteIndex => disk.open(path),
     };
     let data = match open(disk, data_path) {
         Ok(data) => Some(data),
@@ -3564,7 +3711,7 @@ fn scan_segment<D: Disk>(
     let mut buffer = Vec::new();
     // An index-only scan holds an entry's data to its length alone.
     let data_length = match access {
-        Access::Index => Some(disk.len(&data)?),
+        Access::Index | Access::WriteIndex => Some(disk.len(&data)?),
         Access::Read | Access::Write => None,
     };
     for index_entry in 0..whole {

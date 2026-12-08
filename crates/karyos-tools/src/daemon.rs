@@ -176,6 +176,9 @@ pub enum StartError {
         /// The last error of the duty cycles run while the Archive
         /// started, which may be why the start was slow (karyos#1356).
         cycle_error: Option<DriverError>,
+        /// The step of the Archive's start under way when the deadline
+        /// passed (karyos#1422); `None` when the start was past it.
+        during: Option<String>,
     },
 }
 
@@ -217,6 +220,7 @@ impl fmt::Display for StartError {
                 elapsed,
                 timeout,
                 cycle_error,
+                during,
             } => {
                 write!(
                     f,
@@ -224,6 +228,9 @@ impl fmt::Display for StartError {
                     std::time::Duration::from_nanos(*elapsed),
                     std::time::Duration::from_nanos(*timeout)
                 )?;
+                if let Some(during) = during {
+                    write!(f, ", during {during}")?;
+                }
                 // On the same line: a startup error is one line.
                 match cycle_error {
                     Some(error) => write!(f, "; duty cycle error during the start: {error}"),
@@ -608,13 +615,14 @@ impl Daemon {
                     let (archive, control) = match (started, missed) {
                         (Ok(started), _) => started,
                         (
-                            Err(crate::daemon_archive::ArchiveStartError::Abandoned),
+                            Err(crate::daemon_archive::ArchiveStartError::Abandoned { during }),
                             Some(elapsed),
                         ) => {
                             return Err(StartError::StartupDeadline {
                                 elapsed,
                                 timeout: options.driver.startup_timeout,
                                 cycle_error: start.cycle_error,
+                                during: Some(during),
                             });
                         }
                         (Err(error), _) => return Err(StartError::Archive(error)),
@@ -649,6 +657,7 @@ impl Daemon {
                     elapsed: daemon.driver_mut().uptime(),
                     timeout: options.driver.startup_timeout,
                     cycle_error: daemon.start.cycle_error,
+                    during: None,
                 });
             }
             Ok(daemon)
@@ -956,6 +965,7 @@ mod tests {
             elapsed: 30_001_000_000,
             timeout: 30_000_000_000,
             cycle_error,
+            during: None,
         };
         assert_eq!(
             missed(None).to_string(),
@@ -971,6 +981,35 @@ mod tests {
             )
         );
         assert_eq!(with_error.lines().count(), 1, "{with_error}");
+    }
+
+    /// karyos#1422 (ADR-0134, decision 6): the line names the step of the
+    /// Archive's start under way, before the duty cycle error, on the same
+    /// line.
+    #[test]
+    fn a_missed_startup_deadline_names_the_step_under_way() {
+        let step = karyos_archive::agent::StartStep::Settle {
+            recording: 7,
+            policy: karyos_archive::segment::SyncPolicy::PerSegment,
+        };
+        let missed = StartError::StartupDeadline {
+            elapsed: 30_001_000_000,
+            timeout: 30_000_000_000,
+            cycle_error: Some(DriverError::NetworkStart),
+            during: Some(step.to_string()),
+        }
+        .to_string();
+        assert_eq!(
+            missed,
+            format!(
+                "startup deadline missed: the start was not complete after 30.001s, past --startup-timeout 30s, \
+                 during the settle of recording 7, left open by a crash, which reads its last segment whole \
+                 and the indexes of the others; the recordings settled before it stay settled, and the next \
+                 start reads this one again; duty cycle error during the start: {}",
+                DriverError::NetworkStart
+            )
+        );
+        assert_eq!(missed.lines().count(), 1, "{missed}");
     }
 
     const STREAM: StreamOption = StreamOption {
