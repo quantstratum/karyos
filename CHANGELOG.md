@@ -9,7 +9,7 @@ release may break APIs, wire formats and shared-memory layouts.
 
 ## [Unreleased]
 
-## [0.1.0-alpha.7]: 2026-12-07
+## [0.1.0-alpha.7]: 2026-12-08
 
 ### Added
 

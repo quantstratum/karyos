@@ -2,7 +2,7 @@
 
 # Karyos 0.1.0-alpha.7
 
-Released 2026-12-07. The fifth crates.io publication. It publishes the eleven
+Released 2026-12-08. The fifth crates.io publication. It publishes the eleven
 crates of 0.1.0-alpha.6 and changes no wire format, no file format and no
 C ABI: its versions tuple (`--versions`) is that of 0.1.0-alpha.6. No
 file of `crates/karyos-ffi/abi`, `crates/karyos-ffi/include` or
@@ -379,9 +379,16 @@ crate enables; the root lockfile's `serde_json` has the features
 versions: as built, no overflow at either; with `raw_value` turned on as
 the control, 1.0.154 overflowed the stack and 1.0.157 refused the
 payload. The probe ran in a clone of main `130f72ba` on xaskar (Linux
-7.0.0-44, rustc 1.99.0), as karyos#1440 records it. <CHECK AT MERGE OF
-#1440: the owner's decision on the admitted version, with its date and
-reference (precedent D78), and that #1440 merged at `86f36a4f`.>
+7.0.0-44, rustc 1.99.0), as karyos#1440 records it.
+On 2026-12-08 the owner admitted `serde_json` 1.0.157 in `karyos-control`
+(https://github.com/quantstratum/karyos/pull/1440#issuecomment-7513274378),
+as an exception to precedent D78 for this one bump: two of D78's three
+clauses ("only the advisory's fix", "no new build script behaviour")
+fail as worded, and "no new dependency" holds. The grounds: 1.0.157 is
+the only patched version, the exposure is not reachable, and no
+published crate or artifact carries `serde_json`. D78 itself is not
+reworded. karyos#1440 merged into main unchanged, at its head
+`86f36a4f`, as `b3366b08`.
 
 `bpf/karyos-xdp/Cargo.lock` is an input of the committed XDP object, but
 `serde_json` is in the build graph of the program's tooling, not in the
@@ -672,17 +679,21 @@ head of karyos#1442 before the commit that adds this section): main
 `cc28e11a` with the approved head of karyos#1440 (`86f36a4f`) merged into
 it as `312c3311`, whose tree is the tree `git merge-tree` gives for
 those two commits, and the version, changelog and records of this
-release. The release head differs from that tree only in documentation,
-in two files: this file (the text on karyos#1429 in "What changes for an
+release. karyos#1440 then merged into main unchanged, at `86f36a4f`, as
+`b3366b08`, whose tree is `312c3311`'s (`136f444d`). The release head
+differs from that tree only in documentation, in three files: this file
+(the release date, the text on karyos#1429 in "What changes for an
 operator" and "Known limits", the measurement of the first start, the
 limit of karyos#1434, the results in the limit of karyos#1407, the check
-of the versions tuple, "Security", "Dependencies", the paragraphs on
-`LC_ALL=C` and on the release key in "libkaryos and karyosd", and this
-section) and `RELEASING.md` (the 2026-12-07 rows
-of the admission review and of the crate name check). No crate compiles
-or packages either, and no gate reads them: `make fmt-check`, `make lint-sync`, `make deps-check`
-and `CHANGELOG_RELEASE=1 make changelog-check` pass on the release head,
-`make lint-sync` with ShellCheck 0.11.0. Every row of the table is
+of the versions tuple, "Security" with the owner's decision on
+karyos#1440, "Dependencies", the paragraphs on `LC_ALL=C` and on the
+release key in "libkaryos and karyosd", and this section), `RELEASING.md`
+(the 2026-12-07 rows of the admission review and of the crate name
+check) and `CHANGELOG.md` (the release date in the 0.1.0-alpha.7
+heading). No crate compiles or packages any of them, and no gate reads
+them but the changelog check: `make fmt-check`, `make lint-sync`, `make
+deps-check` and `CHANGELOG_RELEASE=1 make changelog-check` pass on the
+release head, `make lint-sync` with ShellCheck 0.11.0. Every row of the table is
 for that tree; none is historical. Each job ran under its host's gate
 lock with its timeout inside the lock, at the pinned toolchain: Rust
 1.99.0 on the hosts, with `RUSTUP_AUTO_INSTALL=0`, and in the
