@@ -19,12 +19,12 @@
 //! parsing (`channel`, SPEC.md §5). Concurrent shared-memory access is not
 //! here: it is `karyos-sys`'s (`log_buffer`, `term_bytes`).
 //!
-//! Published on crates.io because `karyos-client`, `karyos-io` and
-//! `karyos-trace` depend on it. It is internal to Karyos and unstable in
-//! alpha, with no compatibility promise, and not supported surface. The
-//! supported API, as the Karyos README lists it: the `karyos` facade,
-//! `karyos-client`, `karyos-archive` and the analysis surface of
-//! `karyos-trace`, and the C ABI under its own `0.y.z` rule;
+//! Published on crates.io because `karyos-client`, `karyos-io`,
+//! `karyos-driver` and `karyos-trace` depend on it. It is internal to
+//! Karyos and unstable in alpha, with no compatibility promise, and not
+//! supported surface. The supported API, as the Karyos README lists it: the
+//! `karyos` facade, `karyos-client`, `karyos-archive` and the analysis
+//! surface of `karyos-trace`, and the C ABI under its own `0.y.z` rule;
 //! `karyos-cluster-sim` is the public simulation surface of the Cluster.
 //! Depend on the `karyos` facade rather than on this crate.
 

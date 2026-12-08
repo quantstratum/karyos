@@ -10,7 +10,9 @@ This crate is internal to Karyos and unstable in alpha, with no compatibility pr
 - the analysis surface of `karyos-trace`;
 - the C ABI, under its own `0.y.z` rule.
 
-`karyos-cluster-sim` is the public simulation surface of the Cluster. The facade's `karyos::embedded` module is not supported surface either (owner decision D83). It is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
+`karyos-cluster-sim` is the public simulation surface of the Cluster. The facade's `karyos::embedded` module is not supported surface either (owner decision D83).
+
+This crate is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
 
 Some public items are hidden from the documentation because they exist for this workspace's tests. They are not for use, and they may change or go away in any release:
 
