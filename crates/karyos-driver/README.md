@@ -1,0 +1,15 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# karyos-driver
+
+The Karyos driver. The embedded driver (`EmbeddedDriver`) owns the log buffers and their conductor in the application's process, admits clients and serves their commands. Around it are the admission server for client processes (Linux), and the network sender and receiver agents over `karyos-io`'s backends. The media driver process, `karyosd`, is in `karyos-tools` and is not published.
+
+This crate is internal to Karyos and unstable in alpha, with no compatibility promise. It is not supported surface. The supported API is the `karyos` facade (with `karyos-client` and `karyos-archive`), and the C ABI of `karyos-ffi` under its own `0.y.z` rule. It is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
+
+Some public items are hidden from the documentation because they exist for this workspace's tests. They are not for use, and they may change or go away in any release:
+
+- `DriverConfig::initial_term_id` and `NetworkStreamDefaults::initial_term_id`: leave them `None` (the default), so each publication draws its own initial term id. Build both structs with `..Default::default()` rather than naming every field.
+- `EmbeddedDriver::network_subscription_address` and `EmbeddedDriver::add_stream_with_external_schedule`.
+- Everything behind the `test-hooks` feature. Never enable that feature outside tests.
+
+Part of [Karyos](https://github.com/quantstratum/karyos). Licensed under Apache-2.0.

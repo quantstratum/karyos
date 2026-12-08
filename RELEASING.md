@@ -331,7 +331,7 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 
 | Point | Answer (2026-11-17) |
 | --- | --- |
-| Which crates, in which order | The facade and everything it depends on, in dependency order: `karyos-sys`, `karyos-protocol`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-archive`, `karyos-cluster`, `karyos`; and, from the alpha after 0.1.0-alpha.3, `karyos-trace` after `karyos-protocol` (its one Karyos dependency) for karyos-insights (ADR-0068, INS-Q4; karyos#997); and, from 0.1.0-alpha.4, `karyos-codec-derive` after `karyos-codec` and before `karyos-archive`, which depends on it since karyos#661 (owner decision 2026-11-23, karyos#1206; ADR-0108), required, with `karyos-codec`, at the exact workspace version (`=0.1.0-alpha.N` in the workspace `Cargo.toml`) so a registry build never mixes a derive of one alpha with the codec runtime of another; and, from 0.1.0-alpha.5, `karyos-cluster-sim` after `karyos-cluster` and before `karyos`: it depends on `karyos-cluster` and `karyos-archive`, and nothing published depends on it (owner decisions D66 and D67, karyos#748, karyos#1342). Every other crate keeps `publish = false` |
+| Which crates, in which order | The facade and everything it depends on, in dependency order: `karyos-sys`, `karyos-protocol`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-archive`, `karyos-cluster`, `karyos`; and, from the alpha after 0.1.0-alpha.3, `karyos-trace` after `karyos-protocol` (its one Karyos dependency) for karyos-insights (ADR-0068, INS-Q4; karyos#997); and, from 0.1.0-alpha.4, `karyos-codec-derive` after `karyos-codec` and before `karyos-archive`, which depends on it since karyos#661 (owner decision 2026-11-23, karyos#1206; ADR-0108), required, with `karyos-codec`, at the exact workspace version (`=0.1.0-alpha.N` in the workspace `Cargo.toml`) so a registry build never mixes a derive of one alpha with the codec runtime of another; and, from 0.1.0-alpha.5, `karyos-cluster-sim` after `karyos-cluster` and before `karyos`: it depends on `karyos-cluster` and `karyos-archive`, and nothing published depends on it (owner decisions D66 and D67, karyos#748, karyos#1342); and, from 0.1.0-alpha.8, `karyos-driver` after `karyos-io` and before `karyos-archive`: it depends on `karyos-sys`, `karyos-protocol`, `karyos-client` and `karyos-io`, and nothing published depends on it. It is published for its first consumer outside the workspace, the Python binding, as an internal and unstable crate that is not supported surface (ADR-0135, proposed; karyos#1447). Every other crate keeps `publish = false` |
 | Version scheme | `0.1.0-alpha.N`, the workspace version, the same for every published crate |
 | Ownership | The owner's crates.io account |
 | Gate that authorised 0.1.0-alpha.3 | For alpha.3 only, a written exception: `CHANGELOG_RELEASE=1 make pre-push` run locally at the release head, plus `cargo publish --dry-run`, while hosted CI was off (karyos#623). Later releases run the full release gates of this file or record their own written exception |
@@ -354,9 +354,12 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    the publication.
 3. Check the crate names. A name not yet published by the owner account
    must be free on crates.io; a published name must be owned by the
-   owner account. Record the result below.
+   owner account. Record the result below. `karyos-driver` is neither:
+   another account uploaded its 0.1.0-alpha.4. Its first upload by this
+   project waits until its owners list names the owner account
+   (karyos#1447).
 4. Run one dry run over all the published crates together:
-   `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`.
+   `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`.
    Cargo packages them as one set and verifies each against the others'
    packaged sources, so it checks the new versions before any is on the
    index; a separate dry run per crate cannot, because a dependant's new
@@ -446,6 +449,7 @@ records that for `v0.1.0-alpha.7`.
 | 2026-12-04 | the eleven published crates | `karyos-cluster-sim` free before publication: `https://crates.io/api/v1/crates/karyos-cluster-sim` answers 404 (karyos#748); the other ten owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.4 as its newest version |
 | 2026-12-06 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.5 as its newest version, with no version yanked and no 0.1.0-alpha.6 (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 13:51Z) |
 | 2026-12-07 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.6 as its newest version (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 15:01Z) |
+| 2026-12-08 | `karyos-driver` | not free and not the owner's: `https://crates.io/api/v1/crates/karyos-driver/owners` names only `Gusmtnz78`, who uploaded its one version, 0.1.0-alpha.4, on 2026-11-28; it has no reverse dependencies (anonymous, read only). Its upload waits until the owners list names `joaquinbejar` (karyos#1447) |
 
 ## After the tag
 
