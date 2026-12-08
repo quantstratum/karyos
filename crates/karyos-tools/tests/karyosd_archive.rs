@@ -3800,8 +3800,12 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         text.starts_with("karyosd: startup deadline missed: the start was not complete after "),
         "{text}"
     );
+    // The step under way: the trust file is read before the agent's
+    // catalog is opened (karyos#1422).
     assert!(
-        text.trim_end().ends_with("past --startup-timeout 2s"),
+        text.trim_end().ends_with(
+            "past --startup-timeout 2s, during the Archive's start, before the open of its catalog"
+        ),
         "{text}"
     );
     assert!(!text.contains(STARTED), "{text}");
@@ -4393,4 +4397,59 @@ fn karyosd_reports_its_own_network_trace_records_past_the_granularity() {
         )),
         "{shown}"
     );
+}
+
+/// karyos#1422 (ADR-0134, decision 6): a start whose deadline passes after
+/// the Archive's own start, while `karyosd` reads the calibration journal,
+/// names that read on its deadline line, not the Archive's last step. The
+/// journal's committed position file is a FIFO nobody writes, so the read
+/// waits until `karyosd` exits at its deadline, with status 2. The seal
+/// interval is long so that the agent never reads the journal itself.
+#[test]
+fn karyosd_names_the_calibration_read_when_its_deadline_passes_there() {
+    use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
+
+    if no_time_identity() {
+        return;
+    }
+    let run = TraceClocked::new(
+        "deadline-calibration-read",
+        &[
+            "--startup-timeout",
+            "2s",
+            "--archive-seal-interval",
+            "3600s",
+        ],
+    );
+    std::fs::create_dir_all(&run.journal).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(run.journal.join(DURABLE_FILE))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log_path = run.root.join("daemon.log");
+    let spawned = Instant::now();
+    let mut daemon = run.start(&run.dir, &log_path);
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            spawned.elapsed() < Duration::from_secs(40),
+            "karyosd did not exit at its startup deadline:\n{}",
+            log(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let text = log(&log_path);
+    assert_eq!(status.code(), Some(2), "{text}");
+    assert!(
+        text.trim_end().ends_with(
+            "past --startup-timeout 2s, during the read of the calibration journal, after the Archive's start"
+        ),
+        "{text}"
+    );
+    run.remove();
 }

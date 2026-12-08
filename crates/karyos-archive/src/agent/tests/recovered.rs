@@ -1185,6 +1185,180 @@ fn a_recovered_tail_with_a_padding_block_is_checked_by_its_fill_record() {
     }
 }
 
+/// What [`StepsSeen`] noted: a file's name, whether it was a read of a
+/// segment's data (or else an open), and the step the start was in.
+type Seen = Vec<(String, bool, Option<StartStep>)>;
+
+/// A disk that notes, at each file it opens and each read of a segment's
+/// data, the step the agent's start was in ([`StartProgress`]).
+#[derive(Debug, Clone, Default)]
+struct StepsSeen {
+    progress: StartProgress,
+    seen: std::sync::Arc<std::sync::Mutex<Seen>>,
+}
+
+/// A file of [`StepsSeen`], with its name.
+#[derive(Debug)]
+struct NamedFile {
+    file: std::fs::File,
+    name: String,
+}
+
+impl StepsSeen {
+    fn note(&self, name: &str, read: bool) {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((name.to_owned(), read, self.progress.step()));
+    }
+
+    fn named(&self, file: std::fs::File, path: &Path) -> NamedFile {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.note(&name, false);
+        NamedFile { file, name }
+    }
+
+    fn seen(&self) -> Seen {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl Disk for StepsSeen {
+    type File = NamedFile;
+
+    fn modified(&mut self, path: &Path) -> std::io::Result<u64> {
+        StdDisk.modified(path)
+    }
+
+    fn create(&mut self, path: &Path) -> std::io::Result<NamedFile> {
+        Ok(self.named(StdDisk.create(path)?, path))
+    }
+
+    fn create_new(&mut self, path: &Path) -> std::io::Result<NamedFile> {
+        Ok(self.named(StdDisk.create_new(path)?, path))
+    }
+
+    fn open(&mut self, path: &Path) -> std::io::Result<NamedFile> {
+        Ok(self.named(StdDisk.open(path)?, path))
+    }
+
+    fn open_read(&mut self, path: &Path) -> std::io::Result<NamedFile> {
+        Ok(self.named(StdDisk.open_read(path)?, path))
+    }
+
+    fn write_at(&mut self, file: &NamedFile, offset: u64, bytes: &[u8]) -> std::io::Result<()> {
+        StdDisk.write_at(&file.file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &NamedFile, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        if file.name.ends_with(".seg") {
+            self.note(&file.name, true);
+        }
+        StdDisk.read_at(&file.file, offset, buf)
+    }
+
+    fn len(&mut self, file: &NamedFile) -> std::io::Result<u64> {
+        StdDisk.len(&file.file)
+    }
+
+    fn set_len(&mut self, file: &NamedFile, len: u64) -> std::io::Result<()> {
+        StdDisk.set_len(&file.file, len)
+    }
+
+    fn sync(&mut self, file: &NamedFile) -> std::io::Result<()> {
+        StdDisk.sync(&file.file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> std::io::Result<()> {
+        StdDisk.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> std::io::Result<Vec<String>> {
+        StdDisk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> std::io::Result<()> {
+        StdDisk.remove(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> std::io::Result<()> {
+        StdDisk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &NamedFile) -> std::io::Result<()> {
+        StdDisk.lock(&file.file)
+    }
+}
+
+/// karyos#1422 (ADR-0134, decision 6): the agent sets each step of its
+/// start before the step touches the files, so a caller that stops waiting
+/// names the step under way. Over a disk that notes the step at each file
+/// it opens and each read of a segment's data, a sealing start after a
+/// crash opens the catalog, the retention log and the integrity journal
+/// first each in its own step; the settle
+/// reads data only of the crashed recording's last segment (the sync
+/// policy's bound), under `Settle` with its id and policy; and the sealing
+/// at recovery reads data under `SealRecovered`.
+#[test]
+fn the_start_sets_each_step_before_it_touches_the_files() {
+    let dir = temp_dir("recovered-steps");
+    let id = crashed(&dir, 3, 1);
+    let mut segments: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".seg"))
+        .collect();
+    segments.sort();
+    assert_eq!(segments.len(), 2, "{segments:?}");
+    let disk = StepsSeen::default();
+    let agent =
+        ArchiveHandle::spawn_observed(disk.clone(), &dir, sealing(), None, disk.progress.clone())
+            .unwrap();
+    assert_eq!(agent.sealed_at_recovery(), sealed(1, 2, 0));
+    agent.shutdown().unwrap();
+    let seen = disk.seen();
+    let journal = seen
+        .iter()
+        .find(|(name, _, _)| name == JOURNAL_FILE)
+        .unwrap();
+    assert_eq!(journal.2, Some(StartStep::IntegrityJournal), "{seen:#?}");
+    // The catalog's and the retention log's first opens, each in its step.
+    let first_open = |file: &str| {
+        seen.iter()
+            .find(|(name, read, _)| name == file && !*read)
+            .and_then(|(_, _, during)| *during)
+    };
+    assert_eq!(
+        first_open(crate::catalog::CATALOG),
+        Some(StartStep::Catalog),
+        "{seen:#?}"
+    );
+    assert_eq!(
+        first_open(crate::integrity::retention::OPERATIONS_FILE),
+        Some(StartStep::Retention),
+        "{seen:#?}"
+    );
+    let read_in = |step: StartStep| {
+        let mut names: Vec<&str> = seen
+            .iter()
+            .filter(|(_, read, during)| *read && *during == Some(step))
+            .map(|(name, _, _)| name.as_str())
+            .collect();
+        names.dedup();
+        names
+    };
+    let settle = StartStep::Settle {
+        recording: id,
+        policy: SyncPolicy::PerSegment,
+    };
+    assert_eq!(read_in(settle), [segments[1].as_str()], "{seen:#?}");
+    assert!(!read_in(StartStep::SealRecovered).is_empty(), "{seen:#?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A start whose time for the sealing is over stops sealing, completes
 /// and reports what it left, and later starts go on from there: between
 /// them they write the seals one start with no bound writes
