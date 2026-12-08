@@ -1,3 +1,0 @@
-### Changed
-
-- `karyos-client`, and through it the C ABI (`karyos_subscription_next_image_change`, `karyos_subscription_image_changes_lost`): the point at which a network subscription loses an image change moved. Before, the change queue kept the latest `3 * max_images` changes and dropped the oldest at the next one. Now changes that do not fit in the queue wait behind it, as many again: an application that takes none keeps the latest `6 * max_images`, and the first loss, counted by `image_changes_lost`, comes at change `6 * max_images + 1` instead of `3 * max_images + 1`. In one adoption, an application that has taken every change loses none unless that adoption brings more than `6 * max_images` changes less those still waiting (karyos#1419).
