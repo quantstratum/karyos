@@ -33,10 +33,16 @@
 //! test kit (feature `test-hooks`) runs nodes in process for a Cluster
 //! client's tests.
 //!
-//! Internal to the Karyos workspace and unstable in alpha, with no
-//! compatibility promise. The supported API is the `karyos` facade,
-//! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
-//! under its own `0.y.z` rule.
+//! Published on crates.io because `karyos-cluster-sim` and the facade's
+//! `cluster` feature depend on it; the facade's `karyos::cluster` is the
+//! Cluster's client for a product or a language binding, alpha with no
+//! compatibility promise yet. It is internal to Karyos and unstable in
+//! alpha, with no compatibility promise, and not supported surface. The
+//! supported API, as the Karyos README lists it: the `karyos` facade,
+//! `karyos-client`, `karyos-archive` and the analysis surface of
+//! `karyos-trace`, and the C ABI under its own `0.y.z` rule;
+//! `karyos-cluster-sim` is the public simulation surface of the Cluster.
+//! Depend on the `karyos` facade rather than on this crate.
 
 #[cfg(feature = "backup")]
 pub mod backup;
