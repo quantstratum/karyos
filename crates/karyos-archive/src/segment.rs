@@ -551,9 +551,172 @@ pub enum SegmentError {
         /// The floor.
         floor: u64,
     },
+    /// A write to a store opened with [`SegmentStore::open_stopped`]
+    /// without a recovery: its segment files are open for reading only,
+    /// and nothing was written (karyos#1407).
+    #[error("recording {recording} was opened stopped, for reading: it takes no write")]
+    Stopped {
+        /// The recording.
+        recording: u64,
+    },
+    /// [`SegmentStore::open_stopped`] found that the recording needs a
+    /// recovery write (a cut, a truncation, a segment dropped, or the
+    /// removal of a purge's or a restore's leftover temporary file), and
+    /// the system refused it for lack of permission. What was read of the
+    /// recording's segment files' immutable attribute is named; the
+    /// attribute is never released to repair (karyos#1407).
+    #[error(
+        "recording {recording} needs a recovery write, which was refused ({error}): {attribute}; {}",
+        begun(.changed)
+    )]
+    NotWritable {
+        /// The recording.
+        recording: u64,
+        /// The refusal.
+        error: io::Error,
+        /// What was read of the attribute.
+        attribute: AttributeRead,
+        /// The recovery had begun changing the recording's files.
+        changed: bool,
+    },
     /// The operating system's error.
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Whether a refused recovery had begun changing the files.
+const fn begun(changed: &bool) -> &'static str {
+    if *changed {
+        "the recovery had begun changing its files"
+    } else {
+        "nothing was changed"
+    }
+}
+
+/// What was read of the immutable attribute of a recording's segment
+/// files when a recovery write was refused (karyos#1407).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttributeRead {
+    /// Set on these files, in order.
+    Set(Vec<PathBuf>),
+    /// Set on none of them.
+    NotSet,
+    /// Not read: this disk has no such attribute (off Linux, or a file
+    /// system without it).
+    NotRead,
+    /// It could not be read on this file (or, when no file could be
+    /// listed, the directory).
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// The error.
+        error: String,
+    },
+}
+
+impl std::fmt::Display for AttributeRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set(paths) => {
+                let first = paths
+                    .first()
+                    .map_or_else(String::new, |path| path.display().to_string());
+                match paths.len() {
+                    0 | 1 => write!(f, "the immutable attribute is set on {first}"),
+                    more => write!(
+                        f,
+                        "the immutable attribute is set on {first} and {} other segment files",
+                        more - 1
+                    ),
+                }
+            }
+            Self::NotSet => {
+                f.write_str("the immutable attribute is set on none of its segment files")
+            }
+            Self::NotRead => {
+                f.write_str("the immutable attribute was not read: this disk has none")
+            }
+            Self::Unreadable { path, error } => write!(
+                f,
+                "the immutable attribute of {} could not be read: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// `error` as [`SegmentError::NotWritable`] where the system refused a
+/// recovery write of `recording` for lack of permission, with what is
+/// read of its attribute through `disk` and whether its files had
+/// `changed`; any other error as it is (karyos#1407).
+fn not_writable<D: Disk>(
+    error: SegmentError,
+    changed: bool,
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+) -> SegmentError {
+    match error {
+        SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            SegmentError::NotWritable {
+                recording,
+                error,
+                attribute: attribute_of(disk, dir, recording),
+                changed,
+            }
+        }
+        error => error,
+    }
+}
+
+/// What is read of the immutable attribute of `recording`'s segment
+/// files in `dir`: those that carry it, else the first that could not be
+/// read, else whether any file has such an attribute at all.
+fn attribute_of<D: Disk>(disk: &mut D, dir: &Path, recording: u64) -> AttributeRead {
+    let names = match disk.list(dir) {
+        Ok(names) => names,
+        Err(error) => {
+            return AttributeRead::Unreadable {
+                path: dir.to_path_buf(),
+                error: error.to_string(),
+            };
+        }
+    };
+    let mut set = Vec::new();
+    let mut unreadable = None;
+    let mut read = false;
+    for base in bases(recording, &names) {
+        for name in [data_name(recording, base), index_name(recording, base)] {
+            let path = dir.join(name);
+            match disk.immutable(&path) {
+                Ok(Some(true)) => {
+                    read = true;
+                    set.push(path);
+                }
+                Ok(Some(false)) => read = true,
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if unreadable.is_none() {
+                        unreadable = Some(AttributeRead::Unreadable {
+                            path,
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !set.is_empty() {
+        AttributeRead::Set(set)
+    } else if let Some(unreadable) = unreadable {
+        unreadable
+    } else if read {
+        AttributeRead::NotSet
+    } else {
+        AttributeRead::NotRead
+    }
 }
 
 /// What is wrong with an index header recovery refuses.
@@ -661,6 +824,10 @@ pub struct SegmentStore<D: Disk> {
     /// A sync ran since the last tick (explicit, or a roll's).
     synced_since_tick: bool,
     failed: bool,
+    /// Opened by [`SegmentStore::open_stopped`] without a recovery: its
+    /// segment files are open for reading only, so every write is refused
+    /// with [`SegmentError::Stopped`] (karyos#1407).
+    stopped: bool,
     /// The record time stamped on the next entries ([`SegmentStore::stamp`]).
     time_ns: u64,
     /// Test only: the index is not synced (a negative control).
@@ -1124,6 +1291,7 @@ impl<D: Disk> SegmentStore<D> {
             last_sync_ns: 0,
             synced_since_tick: false,
             failed: false,
+            stopped: false,
             time_ns: 0,
             #[cfg(test)]
             skip_index_sync: false,
@@ -1508,6 +1676,11 @@ impl<D: Disk> SegmentStore<D> {
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn append(&mut self, position: u64, bytes: &[u8]) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1613,6 +1786,11 @@ impl<D: Disk> SegmentStore<D> {
         record: &[u8; FILL_RECORD],
         extent: u32,
     ) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1659,6 +1837,11 @@ impl<D: Disk> SegmentStore<D> {
     ///
     /// As [`SegmentStore::append`].
     pub fn append_gap(&mut self, position: u64, to: u64) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1885,10 +2068,14 @@ impl<D: Disk> SegmentStore<D> {
     /// created, or the written end on a segment boundary, whose segment
     /// the purge creates first when that end is also durable (karyos#1398).
     /// Checked before a purge's intent is journalled, so
-    /// the deletion never fails after it.
+    /// the deletion never fails after it. Never on a store
+    /// [`SegmentStore::open_stopped`] returned on read-only handles, without
+    /// a recovery, whose purge is refused with [`SegmentError::Stopped`]
+    /// (karyos#1407); one it returned after a recovery is as any other.
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
         !self.failed
+            && !self.stopped
             && position >= self.start
             && position <= self.durable
             && (position == self.start
@@ -1979,9 +2166,17 @@ impl<D: Disk> SegmentStore<D> {
     /// # Errors
     ///
     /// [`SegmentError::InvalidPurge`], which changes nothing;
+    /// [`SegmentError::Stopped`] on a store opened by
+    /// [`SegmentStore::open_stopped`] without a recovery;
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn purge_before(&mut self, position: u64) -> Result<u64, SegmentError> {
+        // A store opened stopped is read, not purged (karyos#1407).
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         self.purge_before_inner(position)
     }
 
@@ -2192,6 +2387,11 @@ impl<D: Disk> SegmentStore<D> {
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn truncate(&mut self, position: u64) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -2737,28 +2937,7 @@ impl<D: Disk> SegmentStore<D> {
             Access::Write,
             whole_last,
         )?;
-        // A purge's floor record not renamed yet: the purge never began.
-        // Only where there is one: a recovery that writes nothing else runs
-        // on a read-only directory too.
-        let temporary = format!("{}.tmp", floor_name(recording));
-        let names = disk.list(dir)?;
-        // A restore's files not renamed into place: it never began
-        // (ADR-0104, decision 6).
-        let prefix = format!("{recording:016x}-");
-        let mut stale: Vec<&String> = names
-            .iter()
-            .filter(|name| {
-                **name == temporary || (name.starts_with(&prefix) && name.ends_with(".restoring"))
-            })
-            .collect();
-        stale.sort();
-        for name in &stale {
-            *changed = true;
-            disk.remove(&dir.join(name))?;
-        }
-        if !stale.is_empty() {
-            disk.sync_dir(dir)?;
-        }
+        remove_stale(&mut disk, dir, recording, changed)?;
         if let (Some(kept), Some((_, index))) = (plan.kept, &files)
             && let Some(length) = kept.index_length
         {
@@ -2868,6 +3047,90 @@ impl<D: Disk> SegmentStore<D> {
         .ok_or(SegmentError::NotFound { recording })
     }
 
+    /// Opens stopped recording `recording` in `dir` as
+    /// [`SegmentStore::recover`] leaves it, opening its segment files for
+    /// writing only where the recovery must change one (karyos#1407).
+    ///
+    /// The scan is [`SegmentStore::recover`]'s, read-only, with the same
+    /// checks and refusals. When its plan cuts nothing, truncates no file
+    /// and drops no segment at or above the floor, the store is returned
+    /// on read-only handles, after the same syncs, with a purge's or a
+    /// restore's leftover temporary files removed as recovery removes
+    /// them. Segments left below the floor stay for the caller, which
+    /// releases and removes them as a purge does (ADR-0104, decision 4).
+    /// Such a store takes no write ([`SegmentError::Stopped`]); the
+    /// floor record, the files below the floor and a restore's new files
+    /// are what it changes. Otherwise the recovery runs, read-write, as
+    /// [`SegmentStore::recover`].
+    ///
+    /// So a stopped recording whose segment files carry the immutable
+    /// attribute opens, and the attribute is never released to repair
+    /// one that needs a recovery write.
+    ///
+    /// # Errors
+    ///
+    /// [`SegmentStore::recover`]'s, and [`SegmentError::NotWritable`]
+    /// when the recovery's write, or on the read-only path the removal
+    /// of a leftover temporary file, is refused for lack of permission,
+    /// saying whether a file had changed before.
+    pub fn open_stopped(
+        mut disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Self, SegmentError>
+    where
+        D: Clone,
+    {
+        let (plan, files) =
+            scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)?;
+        let mut probe = disk.clone();
+        // An index is shortened only at a cut (`scan_segment`), so no cut
+        // means no index truncation; the data file can still hold bytes
+        // past the last write.
+        if let (Some(kept), Some((data, index))) = (plan.kept, files)
+            && plan.cut.is_none()
+            && kept.data_length.is_none()
+            && plan
+                .dropped
+                .iter()
+                .all(|dropped| dropped.reason == DropReason::Purged)
+        {
+            // A refusal after a leftover was removed says so, as
+            // recovery's does.
+            let mut changed = false;
+            let removed = remove_stale(&mut disk, dir, recording, &mut changed);
+            if let Err(error) = removed {
+                return Err(not_writable(error, changed, &mut probe, dir, recording));
+            }
+            // As recovery: the kept files and then the names, so the
+            // durable position never rests on a directory entry a crash
+            // can still take.
+            disk.sync(&data)?;
+            disk.sync(&index)?;
+            disk.sync_dir(dir)?;
+            let mut store = Self::recovered(
+                disk,
+                dir,
+                recording,
+                geometry,
+                policy,
+                kept,
+                (data, index),
+                plan.gaps,
+                plan.offloaded,
+            );
+            store.stopped = true;
+            return Ok(store);
+        }
+        Self::recover_reporting(disk, dir, recording, geometry, policy)
+            .map(|recovered| recovered.store)
+            .map_err(|failure| {
+                not_writable(failure.error, failure.changed, &mut probe, dir, recording)
+            })
+    }
+
     /// [`SegmentStore::open_indexed`], asking `spent` before each segment
     /// and every [`SCAN_ASK_ENTRIES`] entries of its index: once it has
     /// said the caller's time is over, nothing more is read and the store
@@ -2956,6 +3219,7 @@ impl<D: Disk> SegmentStore<D> {
             last_sync_ns: 0,
             synced_since_tick: false,
             failed: false,
+            stopped: false,
             time_ns: 0,
             #[cfg(test)]
             skip_index_sync: false,
@@ -3030,6 +3294,37 @@ impl Access {
 
 /// The kept segment's data and index files.
 type KeptFiles<D> = (<D as Disk>::File, <D as Disk>::File);
+
+/// Removes `recording`'s leftover temporary files in `dir`, setting
+/// `changed` before the first: a purge's floor record not renamed yet (the
+/// purge never began) and a restore's files not renamed into place (it
+/// never began; ADR-0104, decision 6). Only where there are some: a
+/// recovery that writes nothing else runs on a read-only directory too.
+fn remove_stale<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    changed: &mut bool,
+) -> Result<(), SegmentError> {
+    let temporary = format!("{}.tmp", floor_name(recording));
+    let names = disk.list(dir)?;
+    let prefix = format!("{recording:016x}-");
+    let mut stale: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            **name == temporary || (name.starts_with(&prefix) && name.ends_with(".restoring"))
+        })
+        .collect();
+    stale.sort();
+    for name in &stale {
+        *changed = true;
+        disk.remove(&dir.join(name))?;
+    }
+    if !stale.is_empty() {
+        disk.sync_dir(dir)?;
+    }
+    Ok(())
+}
 
 /// The base from which [`scan_recording`] scans every segment with its
 /// access, under a bound of `whole_last` segments (ADR-0134): the base of

@@ -420,3 +420,31 @@ fn the_location_check_holds_after_the_local_copy_is_offloaded() {
     let offline = open(&disk);
     offline.check_location(&LOCAL).unwrap();
 }
+
+/// karyos#1407: the offline offload and restore work where every segment
+/// file is immutable (opening one for writing fails with `EPERM`): the
+/// store opens read-only, and only the files the offload removes (below
+/// the new floor) and the restore's new files are touched.
+#[test]
+fn offload_and_restore_work_on_immutable_segment_files() {
+    use crate::fault::{Immutable, Reads};
+    let disk = FaultDisk::default();
+    let id = archive(&disk);
+    let sealed = Immutable {
+        disk: disk.clone(),
+        reads: Reads::Set,
+        refused_removal: None,
+    };
+    let open = || Offline::open(sealed.clone(), Path::new(DIR), Box::new(NoImmutability)).unwrap();
+    let mut offline = open();
+    let mut bucket = Bucket::default();
+    let report = offline
+        .offload(&tiering(), id, &mut bucket, &options(true))
+        .unwrap();
+    assert_eq!(report.offloaded.len(), 2, "{report:?}");
+    assert_eq!(report.stopped, Stopped::NoneLeft);
+    drop(offline);
+    let mut offline = open();
+    let restored = offline.restore(&tiering(), id, &mut bucket, None).unwrap();
+    assert_eq!(restored.len(), 2);
+}

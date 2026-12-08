@@ -370,7 +370,7 @@ pub mod archive {
     pub use karyos_archive::control::{
         MAX_CHANNEL, MAX_LIST_COUNT, MAX_SCALE_PPM, RecordingState, ReplayRate, ResponseCode,
     };
-    pub use karyos_archive::segment::{Geometry, HeaderProblem, SegmentError};
+    pub use karyos_archive::segment::{AttributeRead, Geometry, HeaderProblem, SegmentError};
 }
 
 /// The Cluster's client (feature `cluster`; SPEC §14, ADR-0007,

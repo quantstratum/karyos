@@ -5844,7 +5844,10 @@ struct OffloadPending {
 /// Finishes, at start, every offload of a tiered Archive a crash cut
 /// short (ADR-0104, decision 4): each offloaded recording's data files
 /// below its offloaded end are released from immutability first, then,
-/// with a copy catalog, its store is recovered and
+/// with a copy catalog, its store is opened as
+/// [`SegmentStore::open_stopped`] opens it (read-only where nothing needs
+/// a recovery write, so immutable segments above the floor stay as they
+/// are; karyos#1407) and
 /// [`crate::integrity::tiering::Tiering::reconcile`] uncounts the local
 /// copy, raises the start and removes the files; without one, only the
 /// start is raised. A recording whose release, recovery or reconcile
@@ -5922,14 +5925,15 @@ fn reconcile_offloads<D: Disk + Clone>(
                 crate::integrity::copies::ImmutabilityBackend::release(&mut backend, path)?;
             }
             if let Some((copies, local)) = integrity.copies.as_mut() {
-                let mut store = SegmentStore::recover(
+                // Read-only where no recovery write is needed: the segments
+                // above the floor may be immutable (karyos#1407).
+                let mut store = SegmentStore::open_stopped(
                     disk.clone(),
                     dir,
                     id,
                     recording.geometry,
                     recording.policy,
-                )?
-                .store;
+                )?;
                 // The destination plays no part after the offload record.
                 Tiering {
                     local: *local,
