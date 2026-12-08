@@ -459,6 +459,36 @@ fn karyosd_exits_2_on_a_startup_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1421: a `--dir` whose socket path is longer than a Unix socket
+/// address holds is a startup error that names the path, its length and
+/// the limit, where it was `sockaddr_un failed with OS error 36`.
+#[test]
+fn karyosd_names_a_socket_path_too_long_for_an_address() {
+    let dir = dir(&"long-".repeat(24));
+    let socket = dir.join(karyos_sys::ipc::SOCKET_NAME);
+    let length = socket.as_os_str().len();
+    assert!(length > karyos_sys::ipc::SOCKET_PATH_MAX, "{length}");
+    let output = Command::new(env!("CARGO_BIN_EXE_karyosd"))
+        .arg("--dir")
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert_eq!(
+        stderr.trim_end(),
+        format!(
+            "karyosd: driver start failed: the socket path {} is {length} bytes long and a Unix socket address holds {}; give --dir a shorter directory",
+            socket.display(),
+            karyos_sys::ipc::SOCKET_PATH_MAX
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// karyos#1355 (owner decision D82): a `karyosd` with no Archive has
 /// nothing to wait for during its start, so it finds its startup deadline
 /// missed when its start ends (a deadline of 1 ns, which the creation of
