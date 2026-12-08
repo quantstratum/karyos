@@ -4,7 +4,13 @@
 
 The Karyos driver. The embedded driver (`EmbeddedDriver`) owns the log buffers and their conductor in the application's process, admits clients and serves their commands. Around it are the admission server for client processes (Linux), and the network sender and receiver agents over `karyos-io`'s backends. The media driver process, `karyosd`, is in `karyos-tools` and is not published.
 
-This crate is internal to Karyos and unstable in alpha, with no compatibility promise. It is not supported surface: the supported API is listed in the [Karyos README](https://github.com/quantstratum/karyos#readme) ("Supported API"), and this crate is not on that list. It is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
+This crate is internal to Karyos and unstable in alpha, with no compatibility promise. It is not supported surface. The supported API, as the [Karyos README](https://github.com/quantstratum/karyos#readme) lists it:
+- the `karyos` facade;
+- `karyos-client` and `karyos-archive`;
+- the analysis surface of `karyos-trace`;
+- the C ABI, under its own `0.y.z` rule.
+
+`karyos-cluster-sim` is the public simulation surface of the Cluster. The facade's `karyos::embedded` module is not supported surface either (owner decision D83). It is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
 
 Some public items are hidden from the documentation because they exist for this workspace's tests. They are not for use, and they may change or go away in any release:
 

@@ -356,17 +356,19 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    must be free on crates.io; a published name must be owned by the
    owner account. Record the result below. `karyos-driver` is neither:
    another account (`Gusmtnz78`) uploaded its 0.1.0-alpha.4 and is its
-   only owner. Its first upload by this project waits for the owner's two
-   answers in ADR-0135 (karyos#1447), and for the owners list they require:
-   - Who owns it. Either only the owner account, as for every other
-     published crate (the current owner adds the owner account and is then
-     removed), or both accounts. With both, the other account can publish
-     and yank versions of the crate outside the tag, the gates and the
-     signature of a release.
-   - What becomes of 0.1.0-alpha.4. Either its uploader yanks it, or it
-     stays on the registry before 0.1.0-alpha.8.
-   Either way, this project's first version of the crate is 0.1.0-alpha.8,
-   and the notes of 0.1.0-alpha.8 say so.
+   only owner. Its first upload by this project waits for the owner's
+   answer, and for the owners list that answer requires:
+
+   <PENDING #1447 (the owner's answer, ADR-0135 decision 4): the crate's
+   end state on crates.io. (1) Who stays an owner. Either only the owner
+   account, as for every other published crate (the current owner adds
+   the owner account and is then removed), or both accounts; with both,
+   the other account can publish and yank versions of the crate outside
+   the tag, the gates and the signature of a release. (2) What becomes of
+   0.1.0-alpha.4: its uploader yanks it, or it stays on the registry before
+   0.1.0-alpha.8. (3) That this project's first version of the crate is
+   0.1.0-alpha.8, which the notes of 0.1.0-alpha.8 then say.>
+
 4. Run one dry run over all the published crates together:
    `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`.
    Cargo packages them as one set and verifies each against the others'
