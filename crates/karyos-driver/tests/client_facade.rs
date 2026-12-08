@@ -213,7 +213,17 @@ fn a_network_subscription_reports_its_bound_address() {
     );
     let v6 = std::net::Ipv6Addr::LOCALHOST;
     if std::net::UdpSocket::bind((v6, 0)).is_err() {
-        // The IPv6 part is skipped: no IPv6 loopback on this host.
+        // The IPv6 part is skipped: no IPv6 loopback on this host. One
+        // write of the line `scripts/linux-gate.sh` counts (karyos#1401),
+        // on standard error directly: libtest keeps what a passing test
+        // prints to itself.
+        use std::io::Write as _;
+        let thread = std::thread::current();
+        let line = format!(
+            "KARYOS-SKIP host: {}: no IPv6 loopback: the IPv6 part did not run\n",
+            thread.name().unwrap_or("?")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
         return;
     }
     let port = loop {

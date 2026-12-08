@@ -934,6 +934,16 @@ fn a_purge_after_a_recovery_seal_is_backed_by_its_copies_as_before() {
     if !copy_elsewhere(&dir, id, 8192) {
         // The local copy took the immutable attribute, which this host's
         // process may not release: not expected under test.
+        // One write of the line `scripts/linux-gate.sh` counts
+        // (karyos#1401), on standard error directly: libtest keeps what a
+        // passing test prints to itself.
+        use std::io::Write as _;
+        let thread = std::thread::current();
+        let line = format!(
+            "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this process may not release\n",
+            thread.name().unwrap_or("?")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
         return;
     }
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();

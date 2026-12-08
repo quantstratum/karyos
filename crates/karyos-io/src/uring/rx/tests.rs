@@ -329,10 +329,6 @@ fn polls_respect_the_byte_and_op_budget() {
 /// The real ring on this kernel; skipped where `io_uring` is denied unless
 /// `KARYOS_URING_REQUIRED` is set.
 #[cfg(all(feature = "uring", target_os = "linux"))]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped kernel test says why on the test output"
-)]
 mod kernel {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
@@ -354,7 +350,10 @@ mod kernel {
                 operation: "io_uring_setup",
                 errno,
             }) if std::env::var_os("KARYOS_URING_REQUIRED").is_none() => {
-                eprintln!("io_uring unavailable here (io_uring_setup errno {errno}); skipped");
+                crate::test_skip::skipped(
+                    "io_uring",
+                    format_args!("io_uring unavailable: io_uring_setup errno {errno}"),
+                );
                 None
             }
             Err(error) => panic!("open: {error}"),

@@ -6822,6 +6822,16 @@ fn a_configured_policy_purges_through_the_engine() {
     {
         // Not expected under test: a purge would need the attribute's
         // release, which this host's process may not have.
+        // One write of the line `scripts/linux-gate.sh` counts
+        // (karyos#1401), on standard error directly: libtest keeps what a
+        // passing test prints to itself.
+        use std::io::Write as _;
+        let thread = std::thread::current();
+        let line = format!(
+            "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this process may not release\n",
+            thread.name().unwrap_or("?")
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
         return;
     }
     copies

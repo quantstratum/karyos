@@ -35,6 +35,20 @@
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+/// Says that a test did not run its assertions, on a line that a log of
+/// the run holds: `KARYOS-SKIP <family>: <test>: <reason>` written on the
+/// process's standard error directly, which libtest does not keep to
+/// itself as it does what a passing test prints (karyos#1401;
+/// `scripts/linux-gate.sh` counts these lines). `family` names what the
+/// test lacked; `host` for what a host may not have.
+pub(crate) fn skipped(family: &str, reason: impl core::fmt::Display) {
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("?");
+    let line = format!("KARYOS-SKIP {family}: {test}: {reason}\n");
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 /// The first port of the range.
 const FIRST: u32 = 20_000;
 /// Ports in the range: 20000 to 31999.
@@ -110,18 +124,17 @@ mod tests {
     /// bind of the loopback succeeds (the `nak_control` flake). Skipped on
     /// a host with no non-loopback IPv4 address.
     #[test]
-    #[allow(clippy::print_stderr, reason = "a skipped run says why")]
     fn a_port_held_on_another_host_address_is_not_free() {
         // The host's source address towards TEST-NET-1: no datagram is
         // sent, the route alone picks it.
         let probe = UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).unwrap();
         let Ok(()) = probe.connect(SocketAddr::from(([192, 0, 2, 1], 9))) else {
-            eprintln!("SKIP: no IPv4 route");
+            skipped("host", "no IPv4 route");
             return;
         };
         let local = probe.local_addr().unwrap().ip();
         if local.is_loopback() || local.is_unspecified() {
-            eprintln!("SKIP: no non-loopback IPv4 address");
+            skipped("host", "no non-loopback IPv4 address");
             return;
         }
         let port = test_port();

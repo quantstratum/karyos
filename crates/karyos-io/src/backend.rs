@@ -1686,6 +1686,10 @@ pub enum Reason {
         /// Raw OS error number.
         errno: i32,
     },
+    /// The probe could not conclude: its condition could not be set, or
+    /// no answer came within its bound. It says nothing of what was
+    /// probed, for or against (karyos#1401).
+    Inconclusive,
     /// The effective value is below the request.
     BelowRequest {
         /// The effective value.

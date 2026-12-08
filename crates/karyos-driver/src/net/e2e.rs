@@ -1062,12 +1062,10 @@ fn an_endpoint_reset_loses_nothing_with_a_required_receiver() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_multicast_publication_reaches_every_subscriber() {
-    use std::io::Write as _;
-
     let skip = |why: &str| {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED a_multicast_publication_reaches_every_subscriber: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_multicast_publication_reaches_every_subscriber: {why}"),
         );
     };
     // Probe the host with plain sockets first: only a host that cannot
@@ -1170,11 +1168,9 @@ enum ControlSocket {
 /// heartbeats. Skipped like `a_multicast_publication_reaches_every_subscriber`.
 #[cfg(target_os = "linux")]
 fn two_drivers_on_one_host(offer: bool, socket: ControlSocket, name: &str) {
-    use std::io::Write as _;
-
     const STREAMS: usize = 20;
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED {name}: {why}");
+        crate::test_ports::skipped("host", format_args!("{name}: {why}"));
         return;
     }
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 13)), free_port());
@@ -1342,12 +1338,10 @@ fn a_failed_control_endpoint_falls_back_to_the_arrival_socket() {
 #[cfg(target_os = "linux")]
 #[test]
 fn colliding_aliases_on_one_multicast_group_keep_two_images_apart() {
-    use std::io::Write as _;
-
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED colliding_aliases_on_one_multicast_group_keep_two_images_apart: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("colliding_aliases_on_one_multicast_group_keep_two_images_apart: {why}"),
         );
         return;
     }
@@ -1482,14 +1476,12 @@ fn colliding_aliases_on_one_multicast_group_keep_two_images_apart() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_required_receiver_bounds_every_strategy() {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, ReceiverIdentity, Strategy};
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED a_required_receiver_bounds_every_strategy: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_required_receiver_bounds_every_strategy: {why}"),
         );
         return;
     }
@@ -1805,12 +1797,10 @@ fn a_channels_nak_control_carries_its_naks() {
 /// driver's table, or named by the channel's `nak-control` (`by_uri`).
 #[cfg(target_os = "linux")]
 fn nak_copies_reach_the_control_group(name: &str, by_uri: bool) {
-    use std::io::Write as _;
-
     use crate::net::{ControlGroup, MAX_CONTROL_GROUPS};
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED {name}: {why}");
+        crate::test_ports::skipped("host", format_args!("{name}: {why}"));
         return;
     }
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 3)), free_port());
@@ -2590,15 +2580,13 @@ fn offer_outcomes(
 #[cfg(target_os = "linux")]
 #[test]
 fn not_joined_maps_to_back_pressured() {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, Strategy};
     use karyos_protocol::cnc::NetworkAdmission;
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED not_joined_maps_to_back_pressured: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("not_joined_maps_to_back_pressured: {why}"),
         );
         return;
     }
@@ -2639,15 +2627,13 @@ fn not_joined_maps_to_back_pressured() {
 #[cfg(target_os = "linux")]
 #[test]
 fn lost_required_maps_to_back_pressured() {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, ReceiverIdentity, Strategy};
     use karyos_protocol::cnc::NetworkAdmission;
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED lost_required_maps_to_back_pressured: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("lost_required_maps_to_back_pressured: {why}"),
         );
         return;
     }
@@ -2704,15 +2690,13 @@ fn lost_required_maps_to_back_pressured() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_client_sees_the_admission_change_by_event() {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, ReceiverIdentity, Strategy};
     use karyos_protocol::cnc::NetworkAdmission;
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED a_client_sees_the_admission_change_by_event: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_client_sees_the_admission_change_by_event: {why}"),
         );
         return;
     }
@@ -3118,12 +3102,10 @@ fn optional_receiver_closes(
     b_required: bool,
     reset: bool,
 ) -> Option<(u64, u64)> {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, ReceiverIdentity, Strategy};
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED T9 retention floor: {why}");
+        crate::test_ports::skipped("host", format_args!("T9 retention floor: {why}"));
         return None;
     }
     let port = free_port();
@@ -3729,12 +3711,10 @@ fn a_small_retransmit_window_makes_a_counted_receivers_hole_unrecoverable() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_slow_optional_receiver_under_min_is_bounded_and_repaired() {
-    use std::io::Write as _;
-
     use crate::membership::{PublicationRoles, Strategy};
 
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED docs#336 min gate: {why}");
+        crate::test_ports::skipped("host", format_args!("docs#336 min gate: {why}"));
         return;
     }
     let port = free_port();
@@ -4018,10 +3998,8 @@ fn two_paths(
     crate::embedded::AggregateHandle,
     crate::embedded::AggregateHandle,
 )> {
-    use std::io::Write as _;
-
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED {label}: {why}");
+        crate::test_ports::skipped("host", format_args!("{label}: {why}"));
         return None;
     }
     let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 4)), free_port());
@@ -4166,11 +4144,9 @@ fn a_tail_lost_on_every_path_is_one_local_gap() {
     assert_eq!(receiver.gaps_sealed, 1, "{receiver:?}");
     // Each path's heartbeat past the tail reached B (G3, #842 review).
     if b.network_path_counters().1 > 0 {
-        use std::io::Write as _;
-
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED {label} (both paths' heartbeats): path 2's join failed on this host"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("{label} (both paths' heartbeats): path 2's join failed on this host"),
         );
         return;
     }
@@ -4207,16 +4183,14 @@ fn a_tail_lost_on_every_reliable_path_is_repaired() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_tail_lost_on_one_path_arrives_by_the_other() {
-    use std::io::Write as _;
-
     let label = "a_tail_lost_on_one_path_arrives_by_the_other";
     let Some((mut a, mut b, publication, image)) = two_paths(label, false) else {
         return;
     };
     if b.network_path_counters().1 > 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED {label}: path 2's join failed on this host"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("{label}: path 2's join failed on this host"),
         );
         return;
     }
@@ -4257,8 +4231,6 @@ fn paired_paths(
     crate::embedded::AggregateHandle,
     crate::embedded::AggregateHandle,
 )> {
-    use std::io::Write as _;
-
     let lan = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .and_then(|probe| {
             probe.connect((Ipv4Addr::new(192, 0, 2, 1), 9))?;
@@ -4270,7 +4242,7 @@ fn paired_paths(
             _ => None,
         });
     let Some(lan) = lan else {
-        let _ = writeln!(std::io::stderr(), "SKIPPED {label}: no second interface");
+        crate::test_ports::skipped("host", format_args!("{label}: no second interface"));
         return None;
     };
     let uri = format!(
@@ -4411,12 +4383,10 @@ fn a_paired_path_failing_keeps_the_stream_delivering() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_two_path_publication_reaches_a_two_path_subscription() {
-    use std::io::Write as _;
-
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED a_two_path_publication_reaches_a_two_path_subscription: {why}"
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_two_path_publication_reaches_a_two_path_subscription: {why}"),
         );
         return;
     }
@@ -4486,9 +4456,9 @@ fn a_two_path_publication_reaches_a_two_path_subscription() {
     // live end to end. A host whose loopback cannot join the group on path 2
     // exercises the founding path only, and says so.
     if b.network_path_counters().1 > 0 {
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED path 2 of a_two_path_publication_reaches_a_two_path_subscription: its join failed on this host"
+        crate::test_ports::skipped(
+            "host",
+            "path 2 of a_two_path_publication_reaches_a_two_path_subscription: its join failed on this host",
         );
         return;
     }
