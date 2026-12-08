@@ -986,6 +986,20 @@ pub fn peer_credentials(socket: BorrowedFd<'_>) -> Result<rustix::net::UCred, Sy
 /// The file name of the driver's admission socket in its directory.
 pub const SOCKET_NAME: &str = "driver.sock";
 
+/// The bytes of path a Unix socket address holds on this platform:
+/// `sun_path` less its terminator. The driver's directory and
+/// [`SOCKET_NAME`] after it must fit ([`SysError::SocketPath`];
+/// karyos#1421).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub const SOCKET_PATH_MAX: usize = 107;
+
+/// The bytes of path a Unix socket address holds on this platform:
+/// `sun_path` less its terminator. The driver's directory and
+/// [`SOCKET_NAME`] after it must fit ([`SysError::SocketPath`];
+/// karyos#1421).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub const SOCKET_PATH_MAX: usize = 103;
+
 /// The page size the kernel maps and charges a region in: every region is
 /// its own `memfd`, so each takes whole pages (R-CORE-34).
 #[must_use]
@@ -1043,7 +1057,19 @@ fn io_error(operation: &'static str) -> impl Fn(std::io::Error) -> SysError {
     }
 }
 
+/// The address of the socket at `path`, which must fit in one
+/// ([`SOCKET_PATH_MAX`]): a longer path is refused here by its length,
+/// before any call, so the caller can say which path and what the limit
+/// is (karyos#1421).
 fn unix_address(path: &std::path::Path) -> Result<rustix::net::SocketAddrUnix, SysError> {
+    use std::os::unix::ffi::OsStrExt;
+    let length = path.as_os_str().as_bytes().len();
+    if length > SOCKET_PATH_MAX {
+        return Err(SysError::SocketPath {
+            length,
+            limit: SOCKET_PATH_MAX,
+        });
+    }
     rustix::net::SocketAddrUnix::new(path).map_err(os("sockaddr_un"))
 }
 
@@ -1062,7 +1088,9 @@ fn seqpacket(flags: SocketFlags) -> Result<OwnedFd, SysError> {
 /// # Errors
 ///
 /// Returns [`SysError::Protocol`] for a directory that is not private or a
-/// socket of a live driver, and [`SysError::Os`] when a call fails.
+/// socket of a live driver, [`SysError::SocketPath`] when the socket's
+/// path in `dir` is longer than a socket address holds
+/// ([`SOCKET_PATH_MAX`]), and [`SysError::Os`] when a call fails.
 pub fn listen(dir: &std::path::Path, backlog: i32) -> Result<OwnedFd, SysError> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     match std::fs::DirBuilder::new().mode(0o700).create(dir) {
@@ -1189,11 +1217,16 @@ pub fn shutdown_write(socket: BorrowedFd<'_>) -> Result<(), SysError> {
 ///
 /// # Errors
 ///
-/// Returns [`SysError::Protocol`] when a check fails, and [`SysError::Os`]
-/// when a call fails.
+/// Returns [`SysError::Protocol`] when a check fails,
+/// [`SysError::SocketPath`] when the socket's path in `dir` is longer than
+/// a socket address holds ([`SOCKET_PATH_MAX`]), and [`SysError::Os`] when
+/// a call fails.
 pub fn connect(dir: &std::path::Path, timeout: core::time::Duration) -> Result<OwnedFd, SysError> {
     check_private_dir(dir)?;
     let path = dir.join(SOCKET_NAME);
+    // Before the socket is looked for: no driver listens at a path that
+    // no address holds, and "no such socket" would hide why (karyos#1421).
+    let address = unix_address(&path)?;
     let metadata = std::fs::symlink_metadata(&path).map_err(io_error("stat(socket)"))?;
     if !owned_socket(&metadata) {
         return Err(SysError::Protocol {
@@ -1203,7 +1236,6 @@ pub fn connect(dir: &std::path::Path, timeout: core::time::Duration) -> Result<O
     // Non-blocking, so a full listen backlog (`EAGAIN`) is retried until
     // `timeout` instead of blocking without bound.
     let socket = seqpacket(SocketFlags::CLOEXEC | SocketFlags::NONBLOCK)?;
-    let address = unix_address(&path)?;
     let start = std::time::Instant::now();
     loop {
         match rustix::net::connect(&socket, &address) {
@@ -1911,6 +1943,94 @@ mod tests {
         ));
         drop(listener);
         assert!(matches!(listen(&dir, 8), Err(SysError::Protocol { .. })));
+    }
+
+    /// A private directory whose socket path is `length` bytes long, or
+    /// `None` when the temporary directory's own path leaves no room for
+    /// a name of this test's.
+    fn dir_with_socket_path(length: usize) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let base = private_dir();
+        std::fs::remove_dir(&base).unwrap();
+        let parent = base.parent().unwrap().as_os_str().as_bytes().len();
+        let mut name = base.file_name().unwrap().to_str().unwrap().to_owned();
+        // <parent>/<name>/driver.sock
+        let room = length.checked_sub(parent + 1 + 1 + SOCKET_NAME.len())?;
+        let pad = room.checked_sub(name.len())?;
+        name.push_str(&"x".repeat(pad));
+        let dir = base.with_file_name(name);
+        assert_eq!(dir.join(SOCKET_NAME).as_os_str().as_bytes().len(), length);
+        Some(dir)
+    }
+
+    /// karyos#1421: the driver's socket path must fit in a socket
+    /// address. A path of exactly the bytes one holds listens and
+    /// connects; one byte more is refused by both with the length and
+    /// the limit, not with a bare `ENAMETOOLONG` from the listener and
+    /// "no such socket" from the client.
+    #[test]
+    fn a_socket_path_longer_than_an_address_holds_is_refused_with_its_length() {
+        let (Some(at), Some(past)) = (
+            dir_with_socket_path(SOCKET_PATH_MAX),
+            dir_with_socket_path(SOCKET_PATH_MAX + 1),
+        ) else {
+            panic!(
+                "the temporary directory {} is too long for this test: it needs a socket path of {} bytes under it",
+                std::env::temp_dir().display(),
+                SOCKET_PATH_MAX
+            );
+        };
+        let timeout = core::time::Duration::from_secs(5);
+        let listener = listen(&at, 8).unwrap();
+        let client = connect(&at, timeout).unwrap();
+        drop((client, listener));
+
+        let refused = SysError::SocketPath {
+            length: SOCKET_PATH_MAX + 1,
+            limit: SOCKET_PATH_MAX,
+        };
+        assert_eq!(listen(&past, 8).unwrap_err(), refused);
+        // The listener made the directory before it refused the path.
+        assert!(past.is_dir());
+        assert_eq!(connect(&past, timeout).unwrap_err(), refused);
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the socket path is {} bytes long and a Unix socket address holds {SOCKET_PATH_MAX}",
+                SOCKET_PATH_MAX + 1
+            )
+        );
+        for dir in [at, past] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// karyos#1421: only a path longer than an address holds is
+    /// [`SysError::SocketPath`]; any other refusal of the address, here a
+    /// NUL inside the path, stays [`SysError::Os`] of `sockaddr_un` with
+    /// its own errno, as it was.
+    #[test]
+    fn an_address_refused_for_another_reason_keeps_its_os_error() {
+        assert_eq!(
+            unix_address(std::path::Path::new("/tmp/karyos\0driver.sock")).unwrap_err(),
+            SysError::Os {
+                operation: "sockaddr_un",
+                errno: rustix::io::Errno::INVAL.raw_os_error(),
+            }
+        );
+        // The length is checked first: a path both too long and with a NUL
+        // is refused by its length.
+        let long = format!("/{}\0", "x".repeat(SOCKET_PATH_MAX));
+        assert_eq!(
+            unix_address(std::path::Path::new(&long)).unwrap_err(),
+            SysError::SocketPath {
+                length: SOCKET_PATH_MAX + 2,
+                limit: SOCKET_PATH_MAX,
+            }
+        );
+        assert!(
+            unix_address(&std::path::Path::new("/").join("x".repeat(SOCKET_PATH_MAX - 1))).is_ok()
+        );
     }
 
     #[test]

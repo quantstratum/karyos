@@ -1,0 +1,49 @@
+# A network channel, required from B2 (karyos#1429): an embedded driver
+# with its network on serves a karyos:udp subscription and publication of
+# one client on the loopback endpoint the runner provides, $network_uri.
+# The subscription reports the publication's image, then receives what is
+# offered, in order and whole, and nothing more; an offer after the
+# publication's close answers closed. op.embedded.network, which stays a B3
+# scenario for the bindings pinned to a released core, covers the refusal
+# of a driver without its network.
+format 2
+id op.network.channel
+abi 0.1
+covers "network channels"
+since B2
+feature embedded-driver
+feature embedded-network
+feature image-wait
+
+op driver.create_networked
+expect ok driver=$driver
+op driver.start driver=$driver
+expect ok
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=1429 uri=$network_uri
+expect ok subscription=$reading
+op publication.add client=$client stream_id=1429 uri=$network_uri
+expect ok publication=$publication
+op subscription.await_image subscription=$reading
+expect ok
+op publication.offer publication=$publication payload="first"
+expect ok lane=0 position=$first
+op publication.offer publication=$publication payload="second"
+expect ok lane=0 position>=$first
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="first" last_lane=0 last_length=5
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="second" last_lane=0 last_length=6
+op subscription.poll subscription=$reading limit=8
+expect ok delivered=0
+op publication.close publication=$publication
+expect ok
+op publication.offer publication=$publication payload="closed"
+expect status=closed
+op subscription.close subscription=$reading
+expect ok
+op client.close client=$client
+expect ok
+op driver.close driver=$driver
+expect ok

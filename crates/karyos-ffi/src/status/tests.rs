@@ -179,6 +179,18 @@ fn failures_carry_their_detail() {
         errno: 12,
     });
     assert_eq!(os, Failure::with(Status::System, 0, 12));
+    // karyos#1421: a socket path too long for an address keeps the status
+    // and the value it had as the operating system's `ENAMETOOLONG`.
+    let path = Failure::from(&SysError::SocketPath {
+        length: 108,
+        limit: 107,
+    });
+    let too_long = if cfg!(any(target_os = "linux", target_os = "android")) {
+        36
+    } else {
+        63
+    };
+    assert_eq!(path, Failure::with(Status::System, 0, too_long));
     let poll = SubscriptionError::Poll {
         session_id: None,
         image: None,

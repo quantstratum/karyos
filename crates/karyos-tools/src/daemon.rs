@@ -57,6 +57,16 @@
 //! exit does not end it (`crate::archive_signer`, its tests). A start
 //! with no Archive has nothing to wait for and is checked when it ends.
 //!
+//! One part of the Archive's start has a bound of its own inside this
+//! deadline: the sealing of the tails that earlier runs left unsealed
+//! stops when the agent's start has run for half of `--startup-timeout`
+//! (past it by at most one range and, at the first range of a write
+//! longer than a range, one read of that write), the start goes on, and
+//! `karyosd` logs what is left for the next start (karyos#1420;
+//! `crate::args::recovery_seal_budget`, which `parse` sets in the
+//! Archive's options). Nothing else of the Archive's start has such a
+//! bound, so a start can still miss the deadline elsewhere.
+//!
 //! With the network on, it logs each network endpoint's capabilities when
 //! the endpoint first appears and at each new capability epoch (M3b;
 //! [`crate::capability_log`]), from its own CnC, checked at most every
@@ -115,6 +125,16 @@ pub enum StartError {
     /// The driver refused its configuration or could not create its
     /// socket or regions.
     Driver(DriverError),
+    /// The driver's socket path, `--dir` and the socket's name after it,
+    /// is longer than a Unix socket address holds (karyos#1421).
+    SocketPath {
+        /// The socket's path.
+        path: std::path::PathBuf,
+        /// Its length, in bytes.
+        length: usize,
+        /// The most a socket address holds.
+        limit: usize,
+    },
     /// A configured stream was refused.
     Stream {
         /// The stream as given.
@@ -132,8 +152,9 @@ pub enum StartError {
     /// stream could not be guarded (a concurrent stream, or messages that
     /// do not fit half a term).
     Guard {
-        /// The guard as given.
-        guard: GuardOption,
+        /// The guard as given, boxed: with its rate it would make every
+        /// start's error large.
+        guard: Box<GuardOption>,
         /// Why it was refused.
         error: DriverError,
     },
@@ -164,6 +185,15 @@ impl fmt::Display for StartError {
             Self::Unsupported => write!(f, "IPC mode needs Linux"),
             Self::InvalidTerms => write!(f, "invalid term settings"),
             Self::Driver(error) => write!(f, "driver start failed: {error}"),
+            Self::SocketPath {
+                path,
+                length,
+                limit,
+            } => write!(
+                f,
+                "driver start failed: the socket path {} is {length} bytes long and a Unix socket address holds {limit}; give --dir a shorter directory",
+                path.display()
+            ),
             Self::Stream { stream, error } => write!(
                 f,
                 "stream {}:{} refused: {error}",
@@ -353,8 +383,9 @@ pub fn conflation_of(
 }
 
 /// Guards `stream`, just added as `handle`, if a `--guard` names it: its
-/// guard is added and opened once, then the stream guarded with no rate
-/// limit, before any handle is issued.
+/// guard is added and opened once, then the stream guarded, with the
+/// option's message rate limit over each publication when it has one,
+/// before any handle is issued.
 #[cfg(target_os = "linux")]
 fn guard(
     driver: &mut EmbeddedDriver<SharedTerms>,
@@ -370,7 +401,7 @@ fn guard(
         return Ok(());
     };
     let refused = |error| StartError::Guard {
-        guard: option.clone(),
+        guard: Box::new(option.clone()),
         error,
     };
     // A new guard is closed at epoch 1: the daemon opens it once, so its
@@ -384,8 +415,14 @@ fn guard(
             guard
         }
     };
+    let rate = option.rate.map(|messages| {
+        karyos_driver::GuardRate::publication(karyos_sys::rate_limit::RatePolicy {
+            messages,
+            bytes: None,
+        })
+    });
     driver
-        .guard_stream(handle, guard, option.messages, None)
+        .guard_stream(handle, guard, option.messages, rate)
         .map_err(refused)
 }
 
@@ -503,7 +540,18 @@ impl Daemon {
                 ipc_config(&options.admission),
                 Box::new(SystemClock::new()),
             )
-            .map_err(StartError::Driver)?;
+            .map_err(|error| match error {
+                // The driver knows the lengths; the path is the daemon's
+                // to name (karyos#1421).
+                DriverError::Sys(karyos_sys::SysError::SocketPath { length, limit }) => {
+                    StartError::SocketPath {
+                        path: options.admission.dir.join(karyos_sys::ipc::SOCKET_NAME),
+                        length,
+                        limit,
+                    }
+                }
+                error => StartError::Driver(error),
+            })?;
             // No client before the start is declared, below: a `Hello`
             // waits on its connection while probes are answered
             // (karyos#1356).
@@ -1042,6 +1090,7 @@ mod tests {
             calibration_journal: None,
             trace: None,
             time_requirements: Vec::new(),
+            recovery_seal_budget: None,
             replications: Vec::new(),
             replicas: Vec::new(),
             trusted_network: false,
@@ -1090,6 +1139,7 @@ mod tests {
             calibration_journal: None,
             trace: None,
             time_requirements: Vec::new(),
+            recovery_seal_budget: None,
             replications: Vec::new(),
             replicas: Vec::new(),
             trusted_network: false,
@@ -1142,6 +1192,7 @@ mod tests {
                 stream_id,
                 session_id: 1,
                 messages: 4,
+                rate: None,
             });
         }
         let daemon = Daemon::start(&options).unwrap();

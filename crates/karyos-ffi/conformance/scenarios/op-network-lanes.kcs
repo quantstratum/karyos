@@ -1,0 +1,59 @@
+# Lanes of a network channel, required from B2 (karyos#1429): a karyos:udp
+# publication of an embedded driver with its network on, whose URI names
+# four lanes ($network_lanes_uri), has lanes 0 to 3. An offer lands on the
+# lane it names, and each lane counts its own positions: a lane's first
+# offer is at the same position as lane 0's first, whatever lane 0 took
+# since. A lane the publication does not have is refused. Lane 0 keeps
+# its order, and a message above the MTU (1408 bytes) travels in
+# fragments and arrives whole. A client's network subscription reads lane
+# 0 of each image (karyos-client, per-source images), so delivery on lanes
+# 1 to 3 is not reached through a binding (index.txt, lanes; karyos#1433).
+format 2
+id op.network.lanes
+abi 0.1
+covers "lanes"
+since B2
+feature embedded-driver
+feature embedded-network
+feature image-wait
+
+op driver.create_networked
+expect ok driver=$driver
+op driver.start driver=$driver
+expect ok
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=1430 uri=$network_lanes_uri
+expect ok subscription=$reading
+op publication.add client=$client stream_id=1430 uri=$network_lanes_uri
+expect ok publication=$publication
+op subscription.await_image subscription=$reading
+expect ok
+op publication.offer publication=$publication lane=0 payload="zero first"
+expect ok lane=0 position=$start
+op publication.offer publication=$publication lane=0 payload="zero second"
+expect ok lane=0 position>=$start
+op publication.offer publication=$publication lane=0 length=4000
+expect ok lane=0
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="zero first" last_lane=0
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="zero second" last_lane=0
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last_lane=0 last_length=4000
+op publication.offer publication=$publication lane=1 payload="one"
+expect ok lane=1 position=$start
+op publication.offer publication=$publication lane=2 payload="two"
+expect ok lane=2 position=$start
+op publication.offer publication=$publication lane=3 payload="three"
+expect ok lane=3 position=$start
+op publication.offer publication=$publication lane=4 payload="none"
+expect status=invalid_lane
+op publication.close publication=$publication
+expect ok
+op subscription.close subscription=$reading
+expect ok
+op client.close client=$client
+expect ok
+op driver.close driver=$driver
+expect ok

@@ -1,0 +1,37 @@
+# A scheduled publication, required from B2 (karyos#1429): the runner's
+# karyosd makes the network publications of stream 28 timed, on the
+# monotonic clock (FORMAT.md, Remote driver). Two timed offers on its
+# timed lane, a quarter and half a second ahead, are each delivered, in
+# time order and not before their times; a plain offer on the timed lane
+# and a time below the lane's last are refused. publication.timed.offer,
+# which stays a B3 scenario, covers the other refusals.
+format 2
+id op.network.scheduled
+abi 0.1
+covers "scheduled publications"
+since B2
+feature remote-driver
+feature image-wait
+
+op subscription.add client=$remote_client stream_id=28 uri=$loopback_uri
+expect ok subscription=$reading
+op publication.add client=$remote_client stream_id=28 uri=$loopback_uri
+expect ok publication=$timed
+op subscription.await_image subscription=$reading
+expect ok
+op publication.offer_at publication=$timed payload="early" delay_ns=250000000
+expect ok lane=0 tx_time=$early
+op publication.offer_at publication=$timed payload="late" delay_ns=500000000
+expect ok lane=0 tx_time=$late
+op subscription.poll subscription=$reading limit=1 until=1 not_before=$early
+expect ok delivered=1 last="early" last_lane=0
+op subscription.poll subscription=$reading limit=1 until=1 not_before=$late
+expect ok delivered=1 last="late" last_lane=0
+op publication.offer publication=$timed payload="plain"
+expect status=invalid_schedule
+op publication.offer_at publication=$timed payload="back" tx_time=1
+expect status=invalid_schedule
+op publication.close publication=$timed
+expect ok
+op subscription.close subscription=$reading
+expect ok

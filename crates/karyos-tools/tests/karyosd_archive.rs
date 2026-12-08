@@ -47,8 +47,32 @@ const TARGET: i32 = 300;
 /// 30 s (karyos#1355). The two tests of the deadline set their own.
 const STARTUP_TIMEOUT: &str = "120s";
 
+/// The directory of the test `name`, which is the driver's `--dir`.
+///
+/// Its name is short, `kda-<pid>-<eight hex digits of name>`, not the
+/// test's own name: the driver's socket path under it must fit in a Unix
+/// socket address ([`karyos_sys::ipc::SOCKET_PATH_MAX`] bytes), and
+/// with the test's name it did not under a TMPDIR of 43 bytes
+/// (karyos#1421). The socket path is now TMPDIR and at most 33 bytes
+/// (a pid has at most seven digits on Linux), so a TMPDIR of up to 74
+/// bytes fits there; under a longer one that does not fit the test fails
+/// here and says so, by its name. The digits are a hash of `name`, the
+/// same in every run.
 fn dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("karyosd-archive-{}-{name}", std::process::id()));
+    // FNV-1a, 32 bits.
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    let dir = std::env::temp_dir().join(format!("kda-{}-{hash:08x}", std::process::id()));
+    let socket = dir.join(karyos_sys::ipc::SOCKET_NAME);
+    let length = socket.as_os_str().len();
+    assert!(
+        length <= karyos_sys::ipc::SOCKET_PATH_MAX,
+        "test {name}: the driver's socket path {} is {length} bytes long and a Unix socket \
+         address holds {}: run it with a shorter TMPDIR",
+        socket.display(),
+        karyos_sys::ipc::SOCKET_PATH_MAX
+    );
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
@@ -2708,7 +2732,14 @@ fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
         if sealed {
             assert_eq!(lines.len(), 1, "{run}:\n{logged}");
             assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
-            for field in ["recordings=2 ", "seals=4 ", "bytes=24576 ", "unread=0"] {
+            for field in [
+                "recordings=2 ",
+                "seals=4 ",
+                "bytes=24576 ",
+                "unread=0 ",
+                "left_recordings=0 ",
+                "left_bytes=0",
+            ] {
                 assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
             }
         } else {
