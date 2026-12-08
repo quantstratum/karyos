@@ -354,9 +354,9 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    the publication.
 3. Check the crate names. A name not yet published by the owner account
    must be free on crates.io; a published name must be owned by the
-   owner account. Record the result below. `karyos-driver` is neither:
-   another account (`Gusmtnz78`) uploaded its 0.1.0-alpha.4 and is its
-   only owner. The owner decided on 2026-12-08 (ADR-0135 decisions 4
+   owner account. Record the result below. On 2026-12-08 `karyos-driver`
+   was neither: another account (`Gusmtnz78`) had uploaded its
+   0.1.0-alpha.4 and was its only owner. The owner decided on 2026-12-08 (ADR-0135 decisions 4
    and 5; karyos#1447):
    - The owner account alone owns it on crates.io, as it does every other
      published crate. `Gusmtnz78` adds `joaquinbejar`, the owner accepts
