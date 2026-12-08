@@ -3066,6 +3066,7 @@ fn immutable(disk: &FaultDisk, reads: crate::fault::Reads) -> crate::fault::Immu
     crate::fault::Immutable {
         disk: disk.clone(),
         reads,
+        refused_removal: None,
     }
 }
 
@@ -3375,6 +3376,65 @@ fn a_read_only_open_removes_what_a_purge_or_a_restore_left_unrenamed() {
     for path in &leftovers {
         assert!(raw.open_read(path).is_err(), "{} is left", path.display());
     }
+}
+
+/// karyos#1407 review: a refusal on the read-only path after a leftover
+/// was removed is named as recovery's refusal is, saying the files had
+/// changed. The restore's leftover sorts first and is removed; the
+/// removal of the purge's floor record is then refused.
+#[test]
+fn a_refusal_after_a_leftover_was_removed_says_the_files_changed() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    let restoring = dir.join(format!("{RECORDING:016x}-{:016x}.seg.restoring", 384));
+    let floor = dir.join(format!("{RECORDING:016x}.floor.tmp"));
+    for path in [&restoring, &floor] {
+        let file = raw.create(path).unwrap();
+        raw.write_at(&file, 0, &[1u8; 4]).unwrap();
+        raw.sync(&file).unwrap();
+    }
+    raw.sync_dir(dir).unwrap();
+    let refused = SegmentStore::open_stopped(
+        crate::fault::Immutable {
+            disk: disk.clone(),
+            reads: Reads::Set,
+            refused_removal: Some(floor.clone()),
+        },
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(
+            &refused,
+            SegmentError::NotWritable {
+                recording: RECORDING,
+                changed: true,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .ends_with("; the recovery had begun changing its files"),
+        "{refused}"
+    );
+    assert!(
+        raw.open_read(&restoring).is_err(),
+        "the restore's leftover is left"
+    );
+    assert!(
+        raw.open_read(&floor).is_ok(),
+        "the floor record was removed"
+    );
 }
 
 /// karyos#1407 with karyos#1398: [`SegmentStore::can_purge_to`] agrees

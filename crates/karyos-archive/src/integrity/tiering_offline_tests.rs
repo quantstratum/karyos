@@ -433,6 +433,7 @@ fn offload_and_restore_work_on_immutable_segment_files() {
     let sealed = Immutable {
         disk: disk.clone(),
         reads: Reads::Set,
+        refused_removal: None,
     };
     let open = || Offline::open(sealed.clone(), Path::new(DIR), Box::new(NoImmutability)).unwrap();
     let mut offline = open();

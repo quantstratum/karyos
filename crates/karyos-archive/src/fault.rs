@@ -360,11 +360,14 @@ pub(crate) enum Reads {
 /// Linux's attribute makes them, off Linux and without the capability:
 /// opening one for writing fails with `EPERM`; it still opens for
 /// reading, and the other files are as on the disk below. Its answer for
-/// their attribute is `reads` (karyos#1407).
+/// their attribute is `reads` (karyos#1407). The removal of
+/// `refused_removal`, when it names a file, fails with `EPERM` too: a
+/// refusal after an earlier change (karyos#1407 review).
 #[derive(Debug, Clone)]
 pub(crate) struct Immutable<D> {
     pub(crate) disk: D,
     pub(crate) reads: Reads,
+    pub(crate) refused_removal: Option<PathBuf>,
 }
 
 /// A segment file: a data or an index file.
@@ -425,6 +428,9 @@ impl<D: Disk> Disk for Immutable<D> {
     }
 
     fn remove(&mut self, path: &Path) -> io::Result<()> {
+        if self.refused_removal.as_deref() == Some(path) {
+            return Err(io::Error::from_raw_os_error(1));
+        }
         self.disk.remove(path)
     }
 

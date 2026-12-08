@@ -560,8 +560,9 @@ pub enum SegmentError {
         recording: u64,
     },
     /// [`SegmentStore::open_stopped`] found that the recording needs a
-    /// recovery write (a cut, a truncation, a segment dropped), and the
-    /// system refused it for lack of permission. What was read of the
+    /// recovery write (a cut, a truncation, a segment dropped, or the
+    /// removal of a purge's or a restore's leftover temporary file), and
+    /// the system refused it for lack of permission. What was read of the
     /// recording's segment files' immutable attribute is named; the
     /// attribute is never released to repair (karyos#1407).
     #[error(
@@ -642,6 +643,30 @@ impl std::fmt::Display for AttributeRead {
                 path.display()
             ),
         }
+    }
+}
+
+/// `error` as [`SegmentError::NotWritable`] where the system refused a
+/// recovery write of `recording` for lack of permission, with what is
+/// read of its attribute through `disk` and whether its files had
+/// `changed`; any other error as it is (karyos#1407).
+fn not_writable<D: Disk>(
+    error: SegmentError,
+    changed: bool,
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+) -> SegmentError {
+    match error {
+        SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            SegmentError::NotWritable {
+                recording,
+                error,
+                attribute: attribute_of(disk, dir, recording),
+                changed,
+            }
+        }
+        error => error,
     }
 }
 
@@ -3045,7 +3070,9 @@ impl<D: Disk> SegmentStore<D> {
     /// # Errors
     ///
     /// [`SegmentStore::recover`]'s, and [`SegmentError::NotWritable`]
-    /// when the recovery's write is refused for lack of permission.
+    /// when the recovery's write, or on the read-only path the removal
+    /// of a leftover temporary file, is refused for lack of permission,
+    /// saying whether a file had changed before.
     pub fn open_stopped(
         mut disk: D,
         dir: &Path,
@@ -3058,6 +3085,7 @@ impl<D: Disk> SegmentStore<D> {
     {
         let (plan, files) =
             scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)?;
+        let mut probe = disk.clone();
         // An index is shortened only at a cut (`scan_segment`), so no cut
         // means no index truncation; the data file can still hold bytes
         // past the last write.
@@ -3069,7 +3097,13 @@ impl<D: Disk> SegmentStore<D> {
                 .iter()
                 .all(|dropped| dropped.reason == DropReason::Purged)
         {
-            remove_stale(&mut disk, dir, recording, &mut false)?;
+            // A refusal after a leftover was removed says so, as
+            // recovery's does.
+            let mut changed = false;
+            let removed = remove_stale(&mut disk, dir, recording, &mut changed);
+            if let Err(error) = removed {
+                return Err(not_writable(error, changed, &mut probe, dir, recording));
+            }
             // As recovery: the kept files and then the names, so the
             // durable position never rests on a directory entry a crash
             // can still take.
@@ -3090,19 +3124,10 @@ impl<D: Disk> SegmentStore<D> {
             store.stopped = true;
             return Ok(store);
         }
-        let mut probe = disk.clone();
         Self::recover_reporting(disk, dir, recording, geometry, policy)
             .map(|recovered| recovered.store)
-            .map_err(|failure| match failure.error {
-                SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                    SegmentError::NotWritable {
-                        recording,
-                        error,
-                        attribute: attribute_of(&mut probe, dir, recording),
-                        changed: failure.changed,
-                    }
-                }
-                error => error,
+            .map_err(|failure| {
+                not_writable(failure.error, failure.changed, &mut probe, dir, recording)
             })
     }
 

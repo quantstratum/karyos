@@ -8695,6 +8695,7 @@ fn an_offloaded_recording_whose_segments_refuse_writing_is_reconciled_at_start()
     let sealed = Immutable {
         disk: StdDisk,
         reads: Reads::Set,
+        refused_removal: None,
     };
     for state in [
         "an offload record and nothing else",
