@@ -1012,3 +1012,57 @@ fn a_rate_limits_read_tells_zero_refusals_from_not_counted() {
         )
     );
 }
+
+/// karyos#1452: a live subscriber journal carries its final delivery
+/// boundary beside its join, as the table holds it, and `null` when the
+/// table holds none: open before its close, or writer lost without one.
+/// The text is pinned field for field, the shape a forward-only reader
+/// (quantstratum/karyos-insights#30) decodes the closed entry from.
+#[test]
+fn a_live_subscriber_journal_exports_its_final_delivery_boundary() {
+    use crate::api::ExportJournal;
+    use karyos_sys::trace_mirror::{JournalEntry, JournalKind, JournalState, TimeNamespace};
+
+    let mut entry = JournalEntry::open(7, 9, JournalKind::Subscriber, 26, 16);
+    entry.registration = 5;
+    entry.stream = 4;
+    entry.incarnation = 3;
+    entry.time_namespace = TimeNamespace::Same;
+    entry.provenance = 11;
+    entry.join = Some(100);
+    entry.sequence = 2;
+    entry.attempted = 40;
+    entry.stored = 40;
+    entry.mirrored = 40;
+    let text = |state, boundary| {
+        let mut entry = entry;
+        entry.state = state;
+        entry.boundary = boundary;
+        let mut text = String::new();
+        export_journal(&mut Out(&mut text), &ExportJournal::Live(Box::new(entry)));
+        text
+    };
+    let pinned = |state: &str, boundary: &str| {
+        [
+            r#"{"journal":7,"table":"live","client":9,"state":""#,
+            state,
+            r#"","kind":"subscriber","registration":5,"stream":4,"lane":0,"incarnation":3,"time_namespace":"same","provenance":11,"join":100,"boundary":"#,
+            boundary,
+            r#","payload_words":26,"sequence":2,"attempted":40,"stored":40,"mirrored":40,"lost_before":null,"unstable":0,"drops":[]}"#,
+        ]
+        .concat()
+    };
+    assert_eq!(
+        text(JournalState::Closed, Some(4096)),
+        pinned("closed", "4096")
+    );
+    assert_eq!(
+        text(JournalState::WriterLost, None),
+        pinned("writer_lost", "null")
+    );
+    assert_eq!(text(JournalState::Open, None), pinned("open", "null"));
+    assert_eq!(
+        text(JournalState::Closed, Some(u64::MAX)),
+        pinned("closed", "18446744073709551615")
+    );
+}

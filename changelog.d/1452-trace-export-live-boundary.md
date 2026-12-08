@@ -1,0 +1,3 @@
+### Fixed
+
+- `trace-export`'s live journal entry carries `boundary`, the final delivery boundary its table entry holds (`CloseJournal`), beside `join`: a number, or `null` while the table holds none (an open journal before its close, a writer-lost journal without one, a publisher or network journal). A reader that reads forward only, which sees a closed subscriber journal live on the page that carries its last records and not again, could not learn the boundary before, and so could not finalise a trace as complete. The spelling is the `recycled` entry's, an added field within agent API v1 (karyos#1452).
