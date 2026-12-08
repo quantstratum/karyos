@@ -111,34 +111,82 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Removes a test's `dir`, first releasing the immutable attribute of each
-/// of its files: an early return where the attribute took leaves no
-/// immutable file on a persistent runner (karyos#1407).
-fn remove_released(dir: &std::path::Path) {
+/// Releases the immutable attribute of the file at `path`, where the
+/// local copy took it, so that the test may move or remove the file
+/// (karyos#1434).
+fn release_file(path: &std::path::Path) {
     #[cfg(target_os = "linux")]
-    for entry in std::fs::read_dir(dir).unwrap() {
-        crate::integrity::copies::ImmutabilityBackend::release(
-            &mut crate::integrity::copies::ImmutableAttribute,
-            &entry.unwrap().path(),
-        )
-        .unwrap();
-    }
-    std::fs::remove_dir_all(dir).unwrap();
+    crate::integrity::copies::ImmutabilityBackend::release(
+        &mut crate::integrity::copies::ImmutableAttribute,
+        path,
+    )
+    .unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
 }
 
-/// Says that the running test did not run its assertions because the
-/// local copy took the immutable attribute, which what it tests does not
-/// cover (karyos#1407): one write of the line `scripts/linux-gate.sh`
-/// counts (karyos#1401), on standard error directly, since libtest keeps
-/// what a passing test prints to itself.
-fn skipped_where_the_attribute_took() {
-    use std::io::Write as _;
-    let thread = std::thread::current();
-    let line = format!(
-        "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this test does not cover\n",
-        thread.name().unwrap_or("?")
-    );
-    let _ = std::io::stderr().write_all(line.as_bytes());
+/// Releases the immutable attribute of each file in `dir`, as a purge or
+/// a reconcile does before it changes them, where the test changes them
+/// itself (karyos#1434).
+fn release_dir(dir: &std::path::Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        release_file(&entry.unwrap().path());
+    }
+}
+
+/// Puts the immutable attribute back on each of recording `id`'s data
+/// files left in `dir`, where its local copy record says the attribute
+/// applies: a purge releases a file only right before it removes it, so
+/// the files a purge a crash cut short kept are still immutable
+/// (karyos#1434).
+fn enforce_kept(dir: &Path, id: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::integrity::copies::{
+            CopyCatalog, Enforcement, ImmutabilityBackend as _, ImmutableAttribute,
+        };
+        let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+        let copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
+        let Some(retain_until_ns) = copies
+            .current()
+            .unwrap()
+            .iter()
+            .find(|copy| {
+                copy.recording == id && copy.enforcement == Enforcement::ImmutableAttribute
+            })
+            .map(|copy| copy.retain_until_ns)
+        else {
+            return;
+        };
+        drop(copies);
+        drop(journal);
+        let prefix = format!("{id:016x}-");
+        let mut kept = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !(name.starts_with(&prefix) && name.ends_with(".seg")) {
+                continue;
+            }
+            assert_eq!(
+                ImmutableAttribute.enforce(&path, retain_until_ns).unwrap(),
+                Enforcement::ImmutableAttribute,
+                "{name}"
+            );
+            kept += 1;
+        }
+        assert!(kept > 0, "the purge kept no data file of {id}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, id);
+}
+
+/// Removes a test's `dir`, first releasing the immutable attribute of each
+/// of its files, which the local copy may have taken: no immutable file
+/// is left on a persistent runner (karyos#1407).
+fn remove_released(dir: &std::path::Path) {
+    release_dir(dir);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn format() -> crate::catalog::StreamFormat {
@@ -6088,19 +6136,8 @@ fn a_closed_sealed_recording_is_recorded_as_a_local_copy() {
         copy.enforcement,
         Enforcement::Unsupported | Enforcement::ImmutableAttribute
     ));
-    // Out of scope of karyos#1407: this tests the copy record of a close, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if copy.enforcement == Enforcement::ImmutableAttribute {
-        drop(copies);
-        drop(journal);
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
     assert_eq!(copies.verified_copies(id, 0, end).unwrap(), 1);
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// Without a copy location, nothing is recorded as a copy.
@@ -6870,21 +6907,6 @@ fn a_configured_policy_purges_through_the_engine() {
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
     let records = journal.records().unwrap();
     let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
-    let local = copies.current().unwrap();
-    // Out of scope of karyos#1407: this tests the retention engine's purge, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if local
-        .iter()
-        .any(|copy| copy.enforcement == Enforcement::ImmutableAttribute)
-    {
-        drop(copies);
-        drop(journal);
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
     copies
         .record(
             CopyRecord {
@@ -6911,7 +6933,7 @@ fn a_configured_policy_purges_through_the_engine() {
         RetentionAnswer::Done
     );
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1093: a retention policy needs the copy catalog.
@@ -7084,27 +7106,6 @@ fn purge_config(retain_for_ns: u64) -> AgentConfig {
         }))
 }
 
-/// Records a verified copy of `id`'s `[0, end)` at another location, as a
-/// replica's verification does; false when the local copy took the
-/// immutable attribute, which this host's process may not release.
-fn copy_elsewhere(dir: &Path, id: u64, end: u64) -> bool {
-    use crate::integrity::copies::{CopyCatalog, Enforcement};
-    let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
-    let copies = CopyCatalog::open(StdDisk, dir, &mut journal).unwrap();
-    if copies
-        .current()
-        .unwrap()
-        .iter()
-        .any(|copy| copy.enforcement == Enforcement::ImmutableAttribute)
-    {
-        return false;
-    }
-    drop(copies);
-    drop(journal);
-    record_elsewhere(dir, id, end);
-    true
-}
-
 /// Records a verified copy of `[0, end)` of `id` at another location.
 fn record_elsewhere(dir: &Path, id: u64, end: u64) {
     use crate::integrity::copies::{CopyCatalog, CopyRecord, CopyState, Enforcement};
@@ -7157,15 +7158,7 @@ fn a_purge_opens_immutable_segments_read_only() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
-    // Out of scope of karyos#1407: this tests how a purge opens the store, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     let probe = Probe::default();
     let agent = ArchiveHandle::spawn(probe.clone(), &dir, purge_config(0)).unwrap();
     probe.immutable.store(true, Ordering::Release);
@@ -7174,7 +7167,7 @@ fn a_purge_opens_immutable_segments_read_only() {
         RetentionAnswer::Done
     );
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: a purge refused under a legal hold changes no
@@ -7281,16 +7274,13 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
     agent.shutdown().unwrap();
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
-    // Out of scope of karyos#1407: this tests the recording of a purge a crash cut short, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     journal_intent(&dir, 1, id, end);
+    // The fixture opens every segment for writing, through recovery,
+    // so it releases them all; once done, the attribute goes back on
+    // the segments the purge kept, as the purge the crash cut short
+    // leaves them.
+    release_dir(&dir);
     let recording = Catalog::open(StdDisk, &dir)
         .unwrap()
         .catalog
@@ -7302,6 +7292,7 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
         .store;
     assert_eq!(store.purge_before(end).unwrap(), end);
     drop(store);
+    enforce_kept(&dir, id);
 
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     let answer = answered(agent.post_purge(id, end, 1, 9));
@@ -7316,14 +7307,13 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
         && record.subject == id
         && record.start == 0
         && record.end == end));
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// A stopped recording of six sealed 4 KiB writes in segments of 8 KiB,
 /// its written end, 24576, a segment boundary, with a verified copy
-/// elsewhere (karyos#1398); `None` when the local copy took the immutable
-/// attribute, which this host's process may not release.
-fn stopped_on_a_boundary(name: &str) -> Option<(PathBuf, u64)> {
+/// elsewhere (karyos#1398).
+fn stopped_on_a_boundary(name: &str) -> (PathBuf, u64) {
     let (dir, id) = crashed_sealed(name, 6, false);
     let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
     catalog
@@ -7332,11 +7322,8 @@ fn stopped_on_a_boundary(name: &str) -> Option<(PathBuf, u64)> {
     drop(catalog);
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     agent.shutdown().unwrap();
-    if !copy_elsewhere(&dir, id, 24576) {
-        std::fs::remove_dir_all(&dir).unwrap();
-        return None;
-    }
-    Some((dir, id))
+    record_elsewhere(&dir, id, 24576);
+    (dir, id)
 }
 
 /// The purge records of `id` in the integrity journal of `dir`.
@@ -7376,9 +7363,7 @@ fn segment_bases(dir: &Path, id: u64) -> Vec<u64> {
 fn a_purge_to_a_stopped_recordings_end_on_a_boundary_is_done() {
     use crate::server::RetentionAnswer;
 
-    let Some((dir, id)) = stopped_on_a_boundary("purge-to-end") else {
-        return;
-    };
+    let (dir, id) = stopped_on_a_boundary("purge-to-end");
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
     assert_eq!(
         answered(agent.post_purge(id, 24576, 1, 9)),
@@ -7398,7 +7383,7 @@ fn a_purge_to_a_stopped_recordings_end_on_a_boundary_is_done() {
     assert_eq!(agent.sealed_ranges_missing_at_start(), []);
     agent.shutdown().unwrap();
     assert_eq!(purge_records(&dir, id), [(0, 24576)]);
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1398: a crash after the store's purge to the written end on a
@@ -7408,9 +7393,7 @@ fn a_purge_to_a_stopped_recordings_end_on_a_boundary_is_done() {
 /// record is written and nothing is reported missing.
 #[test]
 fn a_start_records_a_purge_to_the_end_a_crash_left_unrecorded() {
-    let Some((dir, id)) = stopped_on_a_boundary("purge-to-end-crash") else {
-        return;
-    };
+    let (dir, id) = stopped_on_a_boundary("purge-to-end-crash");
     journal_intent(&dir, 1, id, 24576);
     let geometry = Geometry::new(4096, 8192).unwrap();
     let mut store = SegmentStore::recover(StdDisk, &dir, id, geometry, SyncPolicy::PerSegment)
@@ -7425,7 +7408,7 @@ fn a_start_records_a_purge_to_the_end_a_crash_left_unrecorded() {
     agent.shutdown().unwrap();
     assert_eq!(purge_records(&dir, id), [(0, 24576)]);
     assert_eq!(segment_bases(&dir, id), [24576]);
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: an intent a crash left before its deletion is
@@ -7493,15 +7476,7 @@ fn a_resumed_purge_rechecks_the_segment_times() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
-    // Out of scope of karyos#1407: this tests a resumed purge's recheck, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     // The intent saved a close time long past.
     journal_intent(&dir, 3, id, end);
     let before = segment_lengths(&dir);
@@ -7517,7 +7492,7 @@ fn a_resumed_purge_rechecks_the_segment_times() {
         "the floor never moved"
     );
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1122: an intent a crash left before its deletion, still
@@ -7536,20 +7511,7 @@ fn a_start_completes_an_unfinished_purge_that_passes_its_recheck() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
-    if !copy_elsewhere(&dir, id, end) {
-        // The purge this start completes needs the attribute's release
-        // where it takes (karyos#1407). One write of the line
-        // `scripts/linux-gate.sh` counts (karyos#1401), on standard error
-        // directly: libtest keeps what a passing test prints to itself.
-        use std::io::Write as _;
-        let thread = std::thread::current();
-        let line = format!(
-            "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this process may not release\n",
-            thread.name().unwrap_or("?")
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     journal_intent(&dir, 4, id, end);
     assert!(!dir.join(format!("{id:016x}.floor")).exists());
 
@@ -7582,7 +7544,7 @@ fn a_start_completes_an_unfinished_purge_that_passes_its_recheck() {
         "the intent is done"
     );
     drop(operations);
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1121 review: a crash inside a purge's removal, after its floor
@@ -7615,16 +7577,13 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
     );
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
-    // Out of scope of karyos#1407: this tests the removal of what a purge left, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, cutoff) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, cutoff);
     journal_intent(&dir, 1, id, cutoff);
+    // The fixture opens every segment for writing, through recovery,
+    // so it releases them all; once done, the attribute goes back on
+    // the segments the purge kept, as the purge the crash cut short
+    // leaves them.
+    release_dir(&dir);
     let recording = Catalog::open(StdDisk, &dir)
         .unwrap()
         .catalog
@@ -7636,6 +7595,7 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
         .store;
     assert_eq!(store.purge_before(cutoff).unwrap(), cutoff);
     drop(store);
+    enforce_kept(&dir, id);
     // The crash cut the removal short: the first segment is still there.
     assert!(!first.exists());
     std::fs::write(&first, data_bytes).unwrap();
@@ -7645,7 +7605,7 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
     agent.shutdown().unwrap();
     assert!(!first.exists(), "the data file left below the floor");
     assert!(!index.exists(), "the index file left below the floor");
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1123: the configured retention policy is chained at start when
@@ -7705,16 +7665,13 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
     agent.shutdown().unwrap();
     // A verified copy elsewhere: recovery rechecks the copies even when
     // the floor already reached the cutoff (ADR-0113 point 8).
-    // Out of scope of karyos#1407: this tests the order of a recovered purge's record, not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     journal_intent(&dir, 1, id, end);
+    // The fixture opens every segment for writing, through recovery,
+    // so it releases them all; once done, the attribute goes back on
+    // the segments the purge kept, as the purge the crash cut short
+    // leaves them.
+    release_dir(&dir);
     let recording = Catalog::open(StdDisk, &dir)
         .unwrap()
         .catalog
@@ -7726,6 +7683,7 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
         .store;
     assert_eq!(store.purge_before(end).unwrap(), end);
     drop(store);
+    enforce_kept(&dir, id);
 
     ArchiveHandle::spawn(StdDisk, &dir, purge_config(60))
         .unwrap()
@@ -7743,7 +7701,7 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
     let first = position(&|record| record.kind == SealKind::Policy && record.start == 1);
     let second = position(&|record| record.kind == SealKind::Policy && record.start == 2);
     assert!(first < purge && purge < second, "{first} {purge} {second}");
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&dir);
 }
 
 /// karyos#1143: on a host whose process holds `CAP_LINUX_IMMUTABLE`, a
@@ -8134,23 +8092,14 @@ fn a_new_recording_of_the_stream_of_one_left_open_records() {
 
 /// A stopped recording of two segments, sealed, and a verified copy of
 /// it elsewhere, in a new directory with a purge policy (karyos#1389):
-/// the directory, the recording, its end; `None` when the local copy took
-/// the immutable attribute, which this host's process may not release.
+/// the directory, the recording, its end.
 /// Its first write fills the first segment exactly and is sealed before
 /// the second is read, so a seal ends where the segment does, as an
 /// offload of it needs.
-fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
+fn two_segments_copied(name: &str) -> (PathBuf, u64, u64) {
     let (dir, id, end) = two_segments_recorded(name);
-    // Out of scope of karyos#1407: this tests a purge's refusal while an offload is not reconciled (karyos#1389), not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return None;
-    }
-    Some((dir, id, end))
+    record_elsewhere(&dir, id, end);
+    (dir, id, end)
 }
 
 /// [`two_segments_copied`] without the copy elsewhere, whatever the
@@ -8232,9 +8181,7 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
     use crate::replication::{MAX_CHUNK, Mode, ReplicateRecording};
     use crate::server::RetentionAnswer;
 
-    let Some((dir, id, end)) = two_segments_copied("offload-pending") else {
-        return;
-    };
+    let (dir, id, end) = two_segments_copied("offload-pending");
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
     let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
     drop(journal);
@@ -8242,15 +8189,18 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
     let aside = dir.with_extension("aside");
     std::fs::create_dir_all(&aside).unwrap();
     std::fs::rename(dir.join(&index), aside.join(&index)).unwrap();
+    // The start's reconcile opens the store as `open_stopped` does
+    // (karyos#1407), on the files as the attribute left them.
     let error = AgentError::from(
-        SegmentStore::recover(
+        SegmentStore::open_stopped(
             StdDisk,
             &dir,
             id,
             Geometry::new(4096, 8192).unwrap(),
             SyncPolicy::PerSegment,
         )
-        .unwrap_err(),
+        .err()
+        .unwrap(),
     )
     .to_string();
     let failed = SegmentError::Failed.to_string();
@@ -8330,8 +8280,8 @@ fn an_offload_a_start_could_not_reconcile_is_refused_until_one_does() {
     });
     assert!(served.is_ok(), "{served:?}");
     agent.shutdown().unwrap();
-    std::fs::remove_dir_all(&aside).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&aside);
+    remove_released(&dir);
 }
 
 /// karyos#1389: a purge intent a crash left outstanding, of a recording
@@ -8352,15 +8302,7 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     let (id, all) = sealed_recording(&agent);
     let end = u64::try_from(all.len()).unwrap();
     agent.shutdown().unwrap();
-    // Out of scope of karyos#1407: this tests a purge intent whose store does not open (karyos#1384), not the
-    // immutable attribute. Where the attribute takes, a purge needs its
-    // release; `immutable_segments_are_released_only_by_a_purge` holds
-    // that path under the capability.
-    if !copy_elsewhere(&dir, id, end) {
-        remove_released(&dir);
-        skipped_where_the_attribute_took();
-        return;
-    }
+    record_elsewhere(&dir, id, end);
     journal_intent(&dir, 1, id, end);
     let index = format!("{id:016x}-{:016x}.idx", 0);
     let aside = dir.with_extension("aside");
@@ -8400,6 +8342,7 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     }
     let rest = recording_files(&dir, id);
     for (name, _) in &rest {
+        release_file(&dir.join(name));
         std::fs::rename(dir.join(name), aside.join(name)).unwrap();
     }
     let agent = ArchiveHandle::spawn(StdDisk, &dir, purge_config(0)).unwrap();
@@ -8421,8 +8364,8 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     assert_eq!(agent.recordings_unrecovered_at_start(), []);
     agent.shutdown().unwrap();
     assert!(purged(&dir));
-    std::fs::remove_dir_all(&aside).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&aside);
+    remove_released(&dir);
 }
 
 /// karyos#1389: an offloaded recording whose offload record is chained and
@@ -8436,9 +8379,7 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
 fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
     use crate::server::RetentionAnswer;
 
-    let Some((dir, id, _)) = two_segments_copied("offload-aside") else {
-        return;
-    };
+    let (dir, id, _) = two_segments_copied("offload-aside");
     let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
     let _ = journal.record_offload(id, 0, 8192, [3u8; 32]).unwrap();
     drop(journal);
@@ -8446,6 +8387,7 @@ fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
     std::fs::create_dir_all(&aside).unwrap();
     let files = recording_files(&dir, id);
     for (name, _) in &files {
+        release_file(&dir.join(name));
         std::fs::rename(dir.join(name), aside.join(name)).unwrap();
     }
     for run in 0..2 {
@@ -8473,8 +8415,8 @@ fn an_offloaded_recording_moved_aside_stays_named_until_its_files_are_back() {
     assert_eq!(agent.recordings_unrecovered_at_start(), []);
     agent.shutdown().unwrap();
     assert!(!dir.join(format!("{id:016x}-{:016x}.seg", 0)).exists());
-    std::fs::remove_dir_all(&aside).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
+    remove_released(&aside);
+    remove_released(&dir);
 }
 
 /// karyos#1384 review: a recording the settle left open is named with its
