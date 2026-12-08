@@ -576,6 +576,9 @@ pub struct DaemonArchive {
     /// What the agent's start sealed at recovery, still to log; nothing
     /// once logged (karyos#1391).
     sealed_at_recovery: SealedAtRecovery,
+    /// The time the agent's start had for that sealing
+    /// (`ArchiveOptions::recovery_seal_budget`), which the line names.
+    seal_budget: Option<std::time::Duration>,
     /// What the start found in the calibration journal for the declared
     /// trace clock, when that is nothing newer than the calibration wait,
     /// still to log; `None` once logged (karyos#1390).
@@ -602,6 +605,61 @@ impl std::fmt::Debug for DaemonArchive {
     }
 }
 
+/// The text of the `archive start sealed the tails` warning for what the
+/// agent's start sealed at recovery, `budget` being its time for that
+/// sealing (karyos#1420). Of what the start left it says what the code
+/// knows of the recording its time was over at
+/// ([`SealedAtRecovery::over_at`], which it names): if the start kept
+/// seals of it, it stopped with progress kept, and the next start reads
+/// its index files again and goes on from where they end; if it kept
+/// none, it stopped before any progress on it, and the next start begins
+/// it again and, if it reaches it as late, stops there again. Either way
+/// a start makes progress on it only if its time leaves room to read the
+/// recording's index files and seal a range of it.
+fn sealed_at_recovery_text(
+    sealed: &SealedAtRecovery,
+    budget: Option<std::time::Duration>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = String::from(
+        "archive start sealed the tails of recordings that an earlier run left open and \
+         unsealed: these seals attest the bytes as this start found them, not as they were \
+         written, and `karyos-catalog verify` marks their ranges `sealed_at_recovery`; \
+         `unread` counts the recordings left with an unsealed tail, which the directory did \
+         not serve or whose bytes do not match the checksums of the recording's index; \
+         `left_recordings` counts those this start did not seal to their end because its \
+         time for the sealing, half of --startup-timeout, was over, and `left_bytes` at \
+         most their bytes still to seal: they stay unsealed, as `karyos-catalog verify` \
+         reports them",
+    );
+    if sealed.left_recordings == 0 {
+        return text;
+    }
+    let budget = budget.map_or_else(|| "none".to_owned(), |budget| format!("{budget:?}"));
+    let at = sealed.over_at.map_or_else(String::new, |recording| {
+        format!(" at recording {recording}")
+    });
+    let _ = if sealed.over_at_seals > 0 {
+        write!(
+            text,
+            "; this start's time for the sealing, {budget}, was over{at} after it kept \
+             seals of it, and the next start reads its index files again and goes on \
+             from where they end, if its time leaves room for that read and a range"
+        )
+    } else {
+        write!(
+            text,
+            "; this start's time for the sealing, {budget}, was over{at} before it kept \
+             any seal of it, so the next start begins it again, reading its index files \
+             again, and a start that reaches it as late stops there again: only a start \
+             whose --startup-timeout leaves room to read its index files and seal a range \
+             of it gets past it"
+        )
+    };
+    text
+}
+
 impl DaemonArchive {
     /// Adds the control streams to `driver`, audits their grants, starts
     /// the agent in `options.dir`, and asks for the boot recordings.
@@ -619,6 +677,12 @@ impl DaemonArchive {
     /// [`ArchiveStartError::Abandoned`], without waiting for the part of it
     /// that waits for the disk: that part's thread is left to end alone
     /// and what it started is dropped there (karyos#1355).
+    ///
+    /// The agent's [`AgentConfig::recovery_seal_budget`] is
+    /// `options.recovery_seal_budget`: how long its start may have run
+    /// when it stops sealing the tails earlier runs left unsealed and goes
+    /// on, leaving the rest to the next start (karyos#1420); `parse` sets
+    /// it to half the startup deadline.
     ///
     /// # Errors
     ///
@@ -782,6 +846,7 @@ impl DaemonArchive {
             unsealed_at_start,
             sealing_stopped: 0,
             sealed_at_recovery,
+            seal_budget: options.recovery_seal_budget,
             stale_trace_feed,
             trace,
             trace_wait: options
@@ -999,12 +1064,19 @@ impl DaemonArchive {
     /// and left those tails with no seal; the seals made now attest the
     /// bytes as this start found them.
     ///
+    /// A start whose time for the sealing was over before it had sealed
+    /// them all (`ArchiveOptions::recovery_seal_budget`; karyos#1420) went
+    /// on without the rest: the line then counts the recordings it left
+    /// and at most their bytes (`left_recordings`, `left_bytes`), which
+    /// stay unsealed, and says what the next start does with them
+    /// ([`sealed_at_recovery_text`]).
+    ///
     /// A start that sealed nothing and left nothing logs nothing. As
     /// [`Self::report_chained_at_start`], the first cycle logs it: the
     /// start cannot.
     fn report_sealed_at_recovery(&mut self) {
         let sealed = std::mem::take(&mut self.sealed_at_recovery);
-        if sealed.seals == 0 && sealed.unread == 0 {
+        if sealed.seals == 0 && sealed.unread == 0 && sealed.left_recordings == 0 {
             return;
         }
         tracing::warn!(
@@ -1012,12 +1084,10 @@ impl DaemonArchive {
             seals = sealed.seals,
             bytes = sealed.bytes,
             unread = sealed.unread,
-            "archive start sealed the tails of recordings that an earlier run left open \
-             and unsealed: these seals attest the bytes as this start found them, not as \
-             they were written, and `karyos-catalog verify` marks their ranges \
-             `sealed_at_recovery`; `unread` counts the recordings left with an unsealed \
-             tail, which the directory did not serve or whose bytes do not match the \
-             checksums of the recording's index"
+            left_recordings = sealed.left_recordings,
+            left_bytes = sealed.left_bytes,
+            "{}",
+            sealed_at_recovery_text(&sealed, self.seal_budget)
         );
     }
 
@@ -1296,7 +1366,10 @@ fn start_agent(
         .with_retention_policy(options.retention)
         // A clean shutdown waits for the last heads' signatures, so
         // the final range gets its evidence.
-        .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT);
+        .with_shutdown_signing_wait(SHUTDOWN_SIGNING_WAIT)
+        // The start stops sealing what earlier runs left unsealed when
+        // its time for that is over, and goes on (karyos#1420).
+        .with_recovery_seal_budget(options.recovery_seal_budget);
     let agent = match &options.signer {
         None => ArchiveHandle::spawn(StdDisk, &options.dir, config),
         Some(signer) => {
@@ -1796,6 +1869,60 @@ mod tests {
 
     use super::*;
 
+    /// karyos#1420: the sealing's warning says that the next start goes on
+    /// only when the start kept seals of the recording its time was over
+    /// at; when it kept none of that one, though it kept seals of others,
+    /// it names it, says that the next start begins it again, and that only
+    /// a --startup-timeout leaving room to read its index files and seal a
+    /// range gets past it. A start that left nothing says neither.
+    #[test]
+    fn the_sealing_warning_says_what_the_next_start_does_with_what_is_left() {
+        let budget = Some(std::time::Duration::from_secs(15));
+        let mut sealed = SealedAtRecovery::default();
+        sealed.recordings = 1;
+        sealed.seals = 2;
+        sealed.bytes = 8192;
+        let all = sealed_at_recovery_text(&sealed, budget);
+        assert!(
+            all.ends_with("they stay unsealed, as `karyos-catalog verify` reports them"),
+            "{all}"
+        );
+
+        sealed.left_recordings = 2;
+        sealed.left_bytes = 4096;
+        sealed.over_at = Some(7);
+        sealed.over_at_seals = 1;
+        let kept = sealed_at_recovery_text(&sealed, budget);
+        assert!(
+            kept.ends_with(
+                "reports them; this start's time for the sealing, 15s, was over at recording 7 \
+                 after it kept seals of it, and the next start reads its index files again \
+                 and goes on from where they end, if its time leaves room for that read and \
+                 a range"
+            ),
+            "{kept}"
+        );
+
+        // Seals of another recording kept, none of this one.
+        sealed.over_at_seals = 0;
+        let none = sealed_at_recovery_text(&sealed, budget);
+        assert!(
+            none.ends_with(
+                "reports them; this start's time for the sealing, 15s, was over at recording 7 \
+                 before it kept any seal of it, so the next start begins it again, reading its \
+                 index files again, and a start that reaches it as late stops there again: \
+                 only a start whose --startup-timeout leaves room to read its index files and \
+                 seal a range of it gets past it"
+            ),
+            "{none}"
+        );
+        assert!(!none.contains("goes on"), "{none}");
+        sealed.recordings = 0;
+        sealed.seals = 0;
+        sealed.bytes = 0;
+        assert_eq!(sealed_at_recovery_text(&sealed, budget), none);
+    }
+
     /// A host over an IPC driver whose admission socket is in `dir`.
     fn host(dir: &std::path::Path, archive: &std::path::Path, min_free: u64) -> DaemonHost {
         let mut options = crate::args::Options::new(dir.to_path_buf());
@@ -1981,6 +2108,7 @@ mod tests {
             trusted_network: false,
             trace: None,
             time_requirements: Vec::new(),
+            recovery_seal_budget: None,
         };
         let unreadable = || Err(std::io::ErrorKind::NotFound.into());
         assert_eq!(declared_trace_clock_of(&archive, unreadable()), Ok(None));

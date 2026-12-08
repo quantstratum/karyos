@@ -12,7 +12,7 @@ deterministic simulator. The libraries' `unsafe` code is confined to
 (the crate table below; `karyos-ffi`'s tests also call its C ABI through
 `unsafe`), and the default build compiles no C.
 
-## Status: 0.1.0-alpha.6
+## Status: 0.1.0-alpha.7
 
 This is an early alpha for evaluation, not for production. APIs, wire
 formats, shared-memory layouts and the C ABI will change without notice.
@@ -21,10 +21,10 @@ Eleven crates are published to crates.io at this version, in dependency
 order: `karyos-sys`, `karyos-protocol`, `karyos-trace`, `karyos-codec`,
 `karyos-codec-derive`, `karyos-client`, `karyos-io`, `karyos-archive`,
 `karyos-cluster`, `karyos-cluster-sim` and `karyos`. Depend on them by the
-exact pre-release, for example `karyos = "=0.1.0-alpha.6"`: a Cargo
+exact pre-release, for example `karyos = "=0.1.0-alpha.7"`: a Cargo
 pre-release does not match a plain `0.1` requirement. The `libkaryos` and
 `karyosd` archives for aarch64 and x86_64 Linux and aarch64 macOS are
-attached to the GitHub release of `v0.1.0-alpha.6`, each with a detached
+attached to the GitHub release of `v0.1.0-alpha.7`, each with a detached
 OpenPGP signature that `scripts/verify-release.sh` checks.
 
 What the alpha contains:
@@ -67,13 +67,19 @@ the analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
 rule; `karyos-cluster-sim` is the public simulation surface of the Cluster.
 The facade's `karyos::embedded` module is excepted: it gives the driver's
 in-process handles and is not part of the supported surface (owner
-decision D83 of 2026-12-05). Every other crate is internal and unstable in
-alpha, with no compatibility promise.
+decision D83 of 2026-12-05). Behind two features that are off by default,
+the facade also exports the Archive's client (`karyos::archive`, feature
+`archive`) and the Cluster's client (`karyos::cluster`, feature
+`cluster`), the APIs the C ABI's Archive and Cluster client calls wrap, for
+a product or a language binding on the facade alone (karyos#1427).
+`karyos::archive` is supported as `karyos-archive`'s client surface is;
+`karyos::cluster` is alpha, with no compatibility promise yet. Every other
+crate is internal and unstable in alpha, with no compatibility promise.
 
-The release notes list what is new since 0.1.0-alpha.5, what changes for
+The release notes list what is new since 0.1.0-alpha.6, what changes for
 an operator, the compatibility with it, the known limits and the evidence
 behind each claim:
-[RELEASE-NOTES-0.1.0-alpha.6.md](RELEASE-NOTES-0.1.0-alpha.6.md). The
+[RELEASE-NOTES-0.1.0-alpha.7.md](RELEASE-NOTES-0.1.0-alpha.7.md). The
 limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 
 ## Platforms
@@ -81,7 +87,7 @@ limits of each feature above are in [CHANGELOG.md](CHANGELOG.md).
 | Platform | What runs | Evidence for this alpha |
 | --- | --- | --- |
 | Linux, aarch64 | All alpha features, including cross-process IPC, the UDP transport, the Archive in `karyosd` and the conformance suite's Linux scenarios | Not run by this alpha's release gates; the conformance run on the released aarch64 Linux `libkaryos` archive is recorded after the tag (release notes, Evidence) |
-| Linux, x86_64 | All alpha features | Docker (`rust:1.99`) on kernel 7.0.0-44-generic x86_64: the workspace tests with every feature, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.5 pass (release notes, Evidence) |
+| Linux, x86_64 | All alpha features | Docker (`rust:1.99`) on kernel 7.0.0-44-generic x86_64: the workspace tests with every feature, Clippy, the netem tests, the conformance suite and the two-build wire compatibility gate against 0.1.0-alpha.6 pass (release notes, Evidence) |
 | macOS, arm64 | Embedded driver, the UDP transport and `libkaryos`; cross-process IPC and the Archive daemon are Linux only | macOS 27.2 on Apple silicon: `make pre-push`, the Loom models, Miri on `karyos-sys` and `karyos-ffi`, the simulator sweep and the `libkaryos` checks pass (release notes, Evidence) |
 
 Docker and virtual machines give functional evidence only. No latency or
@@ -167,7 +173,7 @@ serves it from `do_work`; a client process attaches with
 | `karyos-tiering` | The Archive's object storage client (S3 over TLS 1.3) and the `karyos-tiering` binary, offline tiering of an Archive directory | Implemented |
 | `karyos-cluster` | Consensus, the Cluster node, service container, snapshots, replicated guards, standby | Implemented; a product's own process hosts the node, `karyosd` does not |
 | `karyos-cluster-sim` | Deterministic simulation of a Cluster | The public simulation surface |
-| `karyos` | Public facade | Re-exports the client API only; no Archive or Cluster API |
+| `karyos` | Public facade | Re-exports the client API, with the clocks of timed publications (`karyos::schedule`); behind the `archive` and `cluster` features, off by default, the Archive's client (supported, as `karyos-archive`'s client surface is) and the Cluster's client (alpha, no compatibility promise yet); never the Archive's server side or the Cluster's node |
 | `karyos-ffi` | The C ABI, `libkaryos`; allowed `unsafe` in its boundary module `abi` only | ABI 0.1.9: clients, publications, subscriptions, the Archive's client and the Cluster client |
 | `karyos-tools` | `karyosd` and the operational binaries (`karyos-stat`, `karyos-errors`, `karyos-trace`, `karyos-catalog`, `karyos-replay`, `karyos-backup`, and `karyos-tools` with `probe`, `calibrate`, `compat`, `upgrade-evidence` and `replay diff`) | Implemented |
 | `karyos-agent` | Per-host management agent, API v1, Prometheus exporter (`karyos-agent`, `karyos-exporter`) | Implemented; attach is Linux only |

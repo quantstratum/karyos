@@ -140,6 +140,17 @@ pub struct Adapter {
     replays: Vec<(usize, u64)>,
 }
 
+/// A scenario that fails, a negative control's on purpose, panics before
+/// `close_all`: its objects are closed here, or each such scenario would
+/// keep its drivers open for the rest of the process and fill the driver
+/// table, `KARYOS_MAX_DRIVERS` (karyos#1429). `close_all` closes each
+/// object once, so after it this closes nothing.
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
 impl Adapter {
     /// An adapter whose status names come from the header's `statuses`.
     pub fn new(statuses: &BTreeMap<String, i32>) -> Self {
@@ -173,17 +184,19 @@ impl Adapter {
     /// (FORMAT.md, The provided driver). The reference runner provides it
     /// from its own embedded driver.
     pub fn provided_driver(&mut self) -> Value {
-        let (status, driver) = abi::driver_create();
+        let (status, handle) = abi::driver_create();
         assert_eq!(status, 0, "the provided driver: karyos_driver_create");
+        // Held by the adapter at once, so a failing step below leaves it to
+        // the adapter's drop to close (karyos#1429).
+        let driver = self.insert(Kind::Driver, handle, None);
         for stream_id in 1..=15 {
             let (status, options) = abi::stream_options(stream_id);
             assert_eq!(status, 0, "the provided driver: karyos_stream_options_init");
-            let (status, _) = abi::driver_add_stream(driver, &options);
+            let (status, _) = abi::driver_add_stream(handle, &options);
             assert_eq!(status, 0, "the provided driver: stream {stream_id}");
         }
         // The ABI's declared default idle strategy, yield then sleep.
-        assert_eq!(abi::driver_start(driver, 3, 0), 0, "the provided driver");
-        let driver = self.insert(Kind::Driver, driver, None);
+        assert_eq!(abi::driver_start(handle, 3, 0), 0, "the provided driver");
         if let Value::Object(index) = driver {
             self.objects[index].started = true;
         }
@@ -746,14 +759,31 @@ impl Adapter {
                 }
                 let handle = self.objects[publication].handle;
                 let (lane, limit) = (args.narrow("lane", Some(0)), args.narrow("limit", Some(1)));
+                // The last record delivered, by the last poll that delivered
+                // one (karyos#1429).
+                let mut last: Option<abi::Outcome> = None;
                 let poll = || {
                     let (status, delivered, records) =
                         abi::publication_poll_outcomes(handle, lane, limit);
                     assert_eq!(usize::try_from(delivered).unwrap(), records.len(), "{at}");
+                    if let Some(record) = records.last() {
+                        last = Some(*record);
+                    }
                     (status, delivered)
                 };
                 let (status, delivered) = self.poll_until(&args, publication, poll, at);
-                self.counted(status, "delivered", delivered, at)
+                let mut answer = self.counted(status, "delivered", delivered, at);
+                if let (Answer::Ok(results), Some(record)) = (&mut answer, last) {
+                    results.insert(
+                        "last_kind".to_owned(),
+                        Value::Text(outcome_kind(record.kind).to_owned()),
+                    );
+                    results.insert(
+                        "last_start".to_owned(),
+                        Value::Integer(i128::from(record.start)),
+                    );
+                }
+                answer
             }
             "subscription.add" => {
                 let client = args.object("client");
@@ -820,17 +850,18 @@ impl Adapter {
                 let handle = self.objects[subscription].handle;
                 let limit = args.narrow("limit", Some(1));
                 // With `until`, polled until that many arrived (FORMAT.md,
-                // Remote driver); the last message is the last poll's.
-                let mut last: Option<Vec<u8>> = None;
+                // Remote driver); the last message, and its lane, are the
+                // last poll's.
+                let mut last: Option<(Vec<u8>, u32)> = None;
                 let (status, delivered) = self.poll_until(
                     &args,
                     subscription,
                     || {
-                        let (status, delivered, messages, _) =
-                            abi::subscription_poll(handle, limit, abi::OnMessage::Keep);
+                        let (status, delivered, messages, lanes, _) =
+                            abi::subscription_poll_lanes(handle, limit, abi::OnMessage::Keep);
                         assert_eq!(usize::try_from(delivered).unwrap(), messages.len(), "{at}");
-                        if let Some(message) = messages.last() {
-                            last = Some(message.clone());
+                        if let (Some(message), Some(lane)) = (messages.last(), lanes.last()) {
+                            last = Some((message.clone(), *lane));
                         }
                         (status, delivered)
                     },
@@ -848,10 +879,15 @@ impl Adapter {
                     );
                 }
                 let mut answer = self.counted(status, "delivered", delivered, at);
-                if let (Answer::Ok(results), Some(last)) = (&mut answer, last.as_ref()) {
+                if let (Answer::Ok(results), Some((last, lane))) = (&mut answer, last.as_ref()) {
                     let text = String::from_utf8(last.clone())
                         .unwrap_or_else(|_| panic!("{at}: a message that is not UTF-8"));
                     results.insert("last".to_owned(), Value::Text(text));
+                    results.insert("last_lane".to_owned(), Value::Integer(i128::from(*lane)));
+                    results.insert(
+                        "last_length".to_owned(),
+                        Value::Integer(i128::try_from(last.len()).unwrap()),
+                    );
                 }
                 answer
             }
@@ -1168,6 +1204,24 @@ impl Adapter {
             ("lane", Value::Integer(i128::from(lane))),
             ("position", Value::Integer(i128::from(position))),
         ]))
+    }
+}
+
+/// An outcome record's kind as `poll_outcomes` answers it: the header's
+/// `KARYOS_OUTCOME_*` name in lower case without its prefix, or `"other"`
+/// for a kind a newer library added (FORMAT.md, Ops).
+fn outcome_kind(kind: u32) -> &'static str {
+    match kind {
+        1 => "submitted",
+        2 => "confirmed_cancelled",
+        3 => "unknown",
+        4 => "rejected",
+        5 => "aborted",
+        16 => "range",
+        17 => "interrupted",
+        18 => "ended",
+        19 => "outcomes_lost",
+        _ => "other",
     }
 }
 

@@ -269,12 +269,27 @@ impl From<&ConflationError> for Failure {
     }
 }
 
+/// `ENAMETOOLONG`: the value of `KARYOS_E_SYSTEM` for a socket path too
+/// long for a socket address (karyos#1421).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const ENAMETOOLONG: u64 = 36;
+
+/// `ENAMETOOLONG`: the value of `KARYOS_E_SYSTEM` for a socket path too
+/// long for a socket address (karyos#1421).
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const ENAMETOOLONG: u64 = 63;
+
 impl From<&SysError> for Failure {
     fn from(error: &SysError) -> Self {
         match error {
             SysError::Os { errno, .. } => {
                 Self::with(Status::System, 0, u64::from(errno.cast_unsigned()))
             }
+            // karyos#1421: the status is unchanged; the detail of
+            // KARYOS_E_SYSTEM for a socket path too long changes from 2
+            // (ENOENT, the client's stat of a socket that cannot exist
+            // there) to ENAMETOOLONG, 36 on Linux, which names the cause.
+            SysError::SocketPath { .. } => Self::with(Status::System, 0, ENAMETOOLONG),
             SysError::MaxPositionExceeded { count } => {
                 Self::with(Status::PositionsExhausted, 0, *count)
             }

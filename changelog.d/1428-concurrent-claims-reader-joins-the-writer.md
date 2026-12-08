@@ -1,3 +1,0 @@
-### Fixed
-
-- The `karyos-sys` test `concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer` (heap and shared) no longer stops its reader one record early. The reader took a finished writer whose `written` flag read `false` for one that had failed, and stopped; but `is_finished` is a relaxed load that orders nothing, so the flag could still read its older value after a writer that succeeded, and the hosted Miri job failed on main with the writer's last record missing from what the reader saw. The reader now joins a finished writer before it reads anything the writer stored, and stops early only when that join reports a panic. No product code changes: every record the reader saw matched the writer's decision (karyos#1428).

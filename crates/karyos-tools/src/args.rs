@@ -78,7 +78,11 @@ Driver limits:
   --heartbeat-interval <duration>   driver heartbeat period [100ms]
   --client-liveness-timeout <duration>  silence before a client times out [10s]
   --startup-timeout <duration>      time the start may take; karyosd exits with
-                                    status 2 when it is not complete by then [30s]
+                                    status 2 when it is not complete by then. With
+                                    --archive, the start seals what earlier runs
+                                    left unsealed until half of it has passed, then
+                                    goes on and logs what is left for the next
+                                    start [30s]
   --counters-capacity <n>           cells of the counters region [1024]
   --client-counters-capacity <n>    cells of the client counters region [1024]
   --max-counters-per-client <n>     client counter cells per client [64]
@@ -122,12 +126,15 @@ Streams:
                                     a conflation table on a configured stream: an
                                     offer's reserved value is its key, below keys;
                                     the capacities are sizes; repeatable
-  --guard <name>:<stream_id>:<session_id>:<messages>
+  --guard <name>:<stream_id>:<session_id>:<messages>[:<per_second>:<burst>]
                                     guard a configured stream with guard name (one
                                     guard however many streams name it), its outcome
                                     records holding messages; the guard is opened once
                                     at start (audited); closing it remains an operator
-                                    action (owner item 59); repeatable
+                                    action (owner item 59); per_second and burst, both
+                                    nonzero, limit each publication of the stream to
+                                    that many messages a second, burst at once (an
+                                    offer past them answers rate limited); repeatable
   --term-length <size>              term length of every stream [1m]
   --mtu <n>                         frame bytes per fragment [1408]
   --max-reserved <size>             bytes one message may reserve [term length / 8]
@@ -354,6 +361,9 @@ pub struct GuardOption {
     pub session_id: i32,
     /// Messages the guard's outcome records hold open at once.
     pub messages: u64,
+    /// The message rate limit of each publication of the stream, both
+    /// nonzero; `None`: no limit (karyos#1429).
+    pub rate: Option<karyos_sys::rate_limit::Rate>,
 }
 
 /// A recording the daemon starts at boot (`--record`), through the
@@ -462,6 +472,29 @@ pub struct ArchiveOptions {
     /// (`--archive-time-requirement`): the trace recording carries them,
     /// and verify judges its entries against them (karyos#1128).
     pub time_requirements: Vec<karyos_trace::stream::TimeRequirement>,
+    /// How long the agent's start may have run when it stops sealing the
+    /// tails earlier runs left unsealed
+    /// (`karyos_archive::agent::AgentConfig::recovery_seal_budget`;
+    /// karyos#1420): [`recovery_seal_budget`] of `--startup-timeout`, set
+    /// by [`parse`]. `None` seals them all, however long that takes.
+    pub recovery_seal_budget: Option<Duration>,
+}
+
+/// How long the Archive's start may have run when it stops sealing the
+/// tails that earlier runs left unsealed, for a daemon whose startup
+/// deadline is `startup_timeout` nanoseconds (`--startup-timeout`): half
+/// of it (karyos#1420). The sealing reads every byte it seals, so an
+/// archive with many crashed recordings would otherwise keep the start
+/// past its deadline, at which `karyosd` exits. The other half is for
+/// what the start does after the sealing and for what the daemon did
+/// before the agent's thread began, which the agent does not count.
+///
+/// It bounds the sealing and nothing else of the start: the journal's
+/// open, the repair of the chain and the settle of the recordings a crash
+/// left open take what they take.
+#[must_use]
+pub const fn recovery_seal_budget(startup_timeout: u64) -> Duration {
+    Duration::from_nanos(startup_timeout / 2)
 }
 
 /// The daemon's trace recording (`--archive-trace-record`, ADR-0117): the
@@ -877,6 +910,10 @@ where
     idle_image_timeout(&mut options)?;
     io_config(&mut options, schema, io).map_err(ArgsError::Config)?;
     options.archive = archive.finish()?;
+    // The sealing at recovery has half the startup deadline (karyos#1420).
+    if let Some(archive) = options.archive.as_mut() {
+        archive.recovery_seal_budget = Some(recovery_seal_budget(options.driver.startup_timeout));
+    }
     // A replication forwards over UDP: refused with the network off,
     // rather than started to fail forever.
     if let Some(archive) = options.archive.as_ref()
@@ -1252,20 +1289,24 @@ fn conflation(value: &str) -> Option<ConflationOption> {
     parts.next().is_none().then_some(option)
 }
 
-/// `<name>:<stream_id>:<session_id>:<messages>`, a nonempty name and a
-/// nonzero count.
+/// `<name>:<stream_id>:<session_id>:<messages>[:<per_second>:<burst>]`, a
+/// nonempty name and nonzero counts.
 fn guard(value: &str) -> Option<GuardOption> {
     let mut parts = value.split(':');
-    let option = GuardOption {
+    let nonzero = |part: &str| part.parse::<u64>().ok().filter(|count| *count > 0);
+    let mut option = GuardOption {
         name: parts.next().filter(|name| !name.is_empty())?.to_owned(),
         stream_id: parts.next()?.parse().ok()?,
         session_id: parts.next()?.parse().ok()?,
-        messages: parts
-            .next()?
-            .parse()
-            .ok()
-            .filter(|messages| *messages > 0)?,
+        messages: nonzero(parts.next()?)?,
+        rate: None,
     };
+    if let Some(per_second) = parts.next() {
+        option.rate = Some(karyos_sys::rate_limit::Rate {
+            per_second: nonzero(per_second)?,
+            burst: nonzero(parts.next()?)?,
+        });
+    }
     parts.next().is_none().then_some(option)
 }
 
@@ -1668,6 +1709,8 @@ impl Archive {
             trusted_network: self.trusted_network,
             trace,
             time_requirements: self.time_requirements,
+            // Set by `parse`, which knows the startup deadline.
+            recovery_seal_budget: None,
         }))
     }
 }
@@ -2365,6 +2408,35 @@ mod tests {
         }
     }
 
+    /// karyos#1420: the Archive's start has half the startup deadline for
+    /// the sealing at recovery, whatever the deadline; no Archive, no
+    /// budget.
+    #[test]
+    fn the_archive_seals_at_recovery_within_half_the_startup_timeout() {
+        let budget = |args: &[&str]| {
+            let mut all = vec![
+                "--dir",
+                "/d",
+                "--archive",
+                "/a",
+                "--archive-control",
+                "100,101",
+                "--archive-anchor-interval",
+                "3600s",
+            ];
+            all.extend_from_slice(args);
+            options(&all).archive.unwrap().recovery_seal_budget
+        };
+        assert_eq!(budget(&[]), Some(Duration::from_secs(15)));
+        assert_eq!(
+            budget(&["--startup-timeout", "8s"]),
+            Some(Duration::from_secs(4))
+        );
+        assert_eq!(budget(&["--startup-timeout", "1ns"]), Some(Duration::ZERO));
+        assert_eq!(recovery_seal_budget(9), Duration::from_nanos(4));
+        assert_eq!(options(&["--dir", "/d"]).archive, None);
+    }
+
     /// karyos#1355 (owner decision D82): the startup deadline is the
     /// driver's 30 s unless `--startup-timeout` sets it, in either
     /// spelling and in any of the duration units. Given twice, the last
@@ -2663,6 +2735,7 @@ mod tests {
                 replications: Vec::new(),
                 replicas: Vec::new(),
                 trusted_network: false,
+                recovery_seal_budget: Some(Duration::from_secs(15)),
             })
         );
         let guarded = options(&[
@@ -3017,7 +3090,7 @@ mod tests {
                     "10:1:4:16:4k",
                     "--guard=orders:10:1:4",
                     "--guard",
-                    "orders:11:1:8",
+                    "orders:11:1:8:5:2",
                 ],
             ]
             .concat(),
@@ -3036,9 +3109,25 @@ mod tests {
             parsed
                 .guards
                 .iter()
-                .map(|guard| (guard.name.as_str(), guard.stream_id, guard.messages))
+                .map(|guard| (
+                    guard.name.as_str(),
+                    guard.stream_id,
+                    guard.messages,
+                    guard.rate
+                ))
                 .collect::<Vec<_>>(),
-            [("orders", 10, 4), ("orders", 11, 8)]
+            [
+                ("orders", 10, 4, None),
+                (
+                    "orders",
+                    11,
+                    8,
+                    Some(karyos_sys::rate_limit::Rate {
+                        per_second: 5,
+                        burst: 2
+                    })
+                )
+            ]
         );
         for (option, value) in [
             ("--conflation", "10:1"),
@@ -3050,6 +3139,12 @@ mod tests {
             ("--guard", "orders:10:1:0"),
             ("--guard", "orders:10:1"),
             ("--guard", "orders:10:1:4:x"),
+            // A rate needs both its numbers, nonzero, and nothing after.
+            ("--guard", "orders:10:1:4:5"),
+            ("--guard", "orders:10:1:4:0:2"),
+            ("--guard", "orders:10:1:4:5:0"),
+            ("--guard", "orders:10:1:4:5:x"),
+            ("--guard", "orders:10:1:4:5:2:1"),
         ] {
             assert_eq!(
                 with(&[option, value]),

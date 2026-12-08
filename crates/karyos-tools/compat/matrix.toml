@@ -45,6 +45,9 @@ config = 1
 # its two-build gate ran against v0.1.0-alpha.5 with `main` as the old
 # column (RELEASE-NOTES-0.1.0-alpha.6.md, Evidence), and the column copied
 # from `main` when its tuple first differs is the column of both.
+# 0.1.0-alpha.7 has that tuple too, so `main` is the three releases: its
+# two-build gate runs against v0.1.0-alpha.6 with `main` as the old column
+# (RELEASE-NOTES-0.1.0-alpha.7.md, Evidence).
 [[column]]
 name = "main"
 [column.versions]
