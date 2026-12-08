@@ -333,6 +333,8 @@ mod tests {
     /// segment's is. Without support or `CAP_LINUX_IMMUTABLE` nothing is
     /// set or cleared: the test says so on a `KARYOS-SKIP` line and
     /// returns, unless `KARYOS_IMMUTABLE_REQUIRED` is set, when it fails.
+    /// With that variable it also fails unless each file carries
+    /// `EXTENTS_FL`, so the required run holds the flag the bug dropped.
     #[cfg(not(miri))]
     #[test]
     #[cfg_attr(miri, ignore = "host syscalls")]
@@ -355,6 +357,13 @@ mod tests {
             file.sync_all().unwrap();
             drop(file);
             let before = flags(&path);
+            let extents = 0x0008_0000;
+            assert!(
+                std::env::var_os("KARYOS_IMMUTABLE_REQUIRED").is_none()
+                    || before.is_some_and(|before| before & extents != 0),
+                "KARYOS_IMMUTABLE_REQUIRED is set and the {size} B file carries no \
+                 EXTENTS_FL ({before:x?}): the test needs ext4 under the temporary directory"
+            );
             match set_immutable(&path, true).unwrap() {
                 Immutability::Applied => {
                     assert_eq!(

@@ -77,7 +77,8 @@ fi
 # KARYOS_URING_EXPECT_DENIED, KARYOS_XDP_REQUIRED (the XDP load test
 # fails instead of skipping) and KARYOS_IMMUTABLE_REQUIRED (the karyos-sys
 # immutable attribute test fails instead of skipping without
-# CAP_LINUX_IMMUTABLE; karyos#1434) pass through to the container.
+# CAP_LINUX_IMMUTABLE, and unless its files carry ext4's EXTENTS_FL;
+# karyos#1434) pass through to the container.
 env_args=()
 for name in KARYOS_SIM_SEED KARYOS_SIM_SEEDS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_IMMUTABLE_REQUIRED; do
     if [ -n "${!name+set}" ]; then
