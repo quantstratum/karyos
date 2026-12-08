@@ -353,6 +353,16 @@ impl Rig {
 
     fn finish(self) {
         self.server.shutdown().unwrap();
+        // Under the capability a sealed close sets the attribute
+        // (karyos#1407): released first, so the directory can go.
+        #[cfg(target_os = "linux")]
+        for entry in std::fs::read_dir(&self.dir).unwrap() {
+            crate::integrity::copies::ImmutabilityBackend::release(
+                &mut crate::integrity::copies::ImmutableAttribute,
+                &entry.unwrap().path(),
+            )
+            .unwrap();
+        }
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
 }

@@ -1852,8 +1852,8 @@ fn a_unicast_subscription_on_port_zero_reports_its_ephemeral_port() {
 #[test]
 fn a_network_subscription_reports_its_bound_ipv6_address() {
     let loopback = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0));
-    if UdpSocket::bind(loopback).is_err() {
-        // Skipped: no IPv6 loopback on this host.
+    if let Err(error) = UdpSocket::bind(loopback) {
+        crate::test_ports::skipped("host", format_args!("no IPv6 loopback: {error}"));
         return;
     }
     let port = loop {
@@ -1889,9 +1889,12 @@ fn a_multicast_subscription_reports_its_group_and_port() {
             bound,
             Some(SocketAddr::from((Ipv4Addr::new(239, 255, 0, 26), port)))
         ),
-        // Skipped: the host cannot join the group on the loopback, and the
-        // driver refused the subscription.
-        Outcome::Refused { .. } => {}
+        // The host cannot join the group on the loopback, and the driver
+        // refused the subscription.
+        Outcome::Refused { .. } => crate::test_ports::skipped(
+            "host",
+            "the host cannot join a group on its loopback: the subscription was refused",
+        ),
         other => panic!("not a network subscription: {other:?}"),
     }
 }

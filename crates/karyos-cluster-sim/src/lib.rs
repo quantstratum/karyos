@@ -28,7 +28,7 @@
 //!
 //! The guard kill is checked up to its delivery to the consumer's port
 //! and no further (design §3.6, owner decision D67): this crate has no
-//! driver, since `karyos-driver` is not published, so proving that sends
+//! driver and does not depend on `karyos-driver`, so proving that sends
 //! stop after a kill is the consumer's, with its own driver behind its
 //! port ([`run::check`] states what is and is not checked).
 //!

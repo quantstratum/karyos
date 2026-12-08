@@ -237,6 +237,27 @@ pub enum SyncPolicy {
     },
 }
 
+impl SyncPolicy {
+    /// How many of a recording's last segments a crash can have left
+    /// holding writes that were never synced, under this policy (ADR-0134):
+    /// the one being written under [`SyncPolicy::PerSegment`], since a roll
+    /// syncs the finished segment's data and index before it creates the
+    /// next; under [`SyncPolicy::Every`], the `MAX_FINISHED` finished ones a
+    /// roll keeps open for the next tick and the one being written, since a
+    /// roll syncs them inline once more than that many wait; every one under
+    /// [`SyncPolicy::None`] (`None`), whose roll syncs nothing. The settle
+    /// of a recording a crash left open reads these whole
+    /// ([`SegmentStore::recover_settling`]).
+    #[must_use]
+    pub const fn unsynced_segments(self) -> Option<usize> {
+        match self {
+            Self::None => None,
+            Self::PerSegment => Some(1),
+            Self::Every { .. } => Some(MAX_FINISHED + 1),
+        }
+    }
+}
+
 /// What an index entry covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -530,9 +551,172 @@ pub enum SegmentError {
         /// The floor.
         floor: u64,
     },
+    /// A write to a store opened with [`SegmentStore::open_stopped`]
+    /// without a recovery: its segment files are open for reading only,
+    /// and nothing was written (karyos#1407).
+    #[error("recording {recording} was opened stopped, for reading: it takes no write")]
+    Stopped {
+        /// The recording.
+        recording: u64,
+    },
+    /// [`SegmentStore::open_stopped`] found that the recording needs a
+    /// recovery write (a cut, a truncation, a segment dropped, or the
+    /// removal of a purge's or a restore's leftover temporary file), and
+    /// the system refused it for lack of permission. What was read of the
+    /// recording's segment files' immutable attribute is named; the
+    /// attribute is never released to repair (karyos#1407).
+    #[error(
+        "recording {recording} needs a recovery write, which was refused ({error}): {attribute}; {}",
+        begun(.changed)
+    )]
+    NotWritable {
+        /// The recording.
+        recording: u64,
+        /// The refusal.
+        error: io::Error,
+        /// What was read of the attribute.
+        attribute: AttributeRead,
+        /// The recovery had begun changing the recording's files.
+        changed: bool,
+    },
     /// The operating system's error.
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Whether a refused recovery had begun changing the files.
+const fn begun(changed: &bool) -> &'static str {
+    if *changed {
+        "the recovery had begun changing its files"
+    } else {
+        "nothing was changed"
+    }
+}
+
+/// What was read of the immutable attribute of a recording's segment
+/// files when a recovery write was refused (karyos#1407).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AttributeRead {
+    /// Set on these files, in order.
+    Set(Vec<PathBuf>),
+    /// Set on none of them.
+    NotSet,
+    /// Not read: this disk has no such attribute (off Linux, or a file
+    /// system without it).
+    NotRead,
+    /// It could not be read on this file (or, when no file could be
+    /// listed, the directory).
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// The error.
+        error: String,
+    },
+}
+
+impl std::fmt::Display for AttributeRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set(paths) => {
+                let first = paths
+                    .first()
+                    .map_or_else(String::new, |path| path.display().to_string());
+                match paths.len() {
+                    0 | 1 => write!(f, "the immutable attribute is set on {first}"),
+                    more => write!(
+                        f,
+                        "the immutable attribute is set on {first} and {} other segment files",
+                        more - 1
+                    ),
+                }
+            }
+            Self::NotSet => {
+                f.write_str("the immutable attribute is set on none of its segment files")
+            }
+            Self::NotRead => {
+                f.write_str("the immutable attribute was not read: this disk has none")
+            }
+            Self::Unreadable { path, error } => write!(
+                f,
+                "the immutable attribute of {} could not be read: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// `error` as [`SegmentError::NotWritable`] where the system refused a
+/// recovery write of `recording` for lack of permission, with what is
+/// read of its attribute through `disk` and whether its files had
+/// `changed`; any other error as it is (karyos#1407).
+fn not_writable<D: Disk>(
+    error: SegmentError,
+    changed: bool,
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+) -> SegmentError {
+    match error {
+        SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            SegmentError::NotWritable {
+                recording,
+                error,
+                attribute: attribute_of(disk, dir, recording),
+                changed,
+            }
+        }
+        error => error,
+    }
+}
+
+/// What is read of the immutable attribute of `recording`'s segment
+/// files in `dir`: those that carry it, else the first that could not be
+/// read, else whether any file has such an attribute at all.
+fn attribute_of<D: Disk>(disk: &mut D, dir: &Path, recording: u64) -> AttributeRead {
+    let names = match disk.list(dir) {
+        Ok(names) => names,
+        Err(error) => {
+            return AttributeRead::Unreadable {
+                path: dir.to_path_buf(),
+                error: error.to_string(),
+            };
+        }
+    };
+    let mut set = Vec::new();
+    let mut unreadable = None;
+    let mut read = false;
+    for base in bases(recording, &names) {
+        for name in [data_name(recording, base), index_name(recording, base)] {
+            let path = dir.join(name);
+            match disk.immutable(&path) {
+                Ok(Some(true)) => {
+                    read = true;
+                    set.push(path);
+                }
+                Ok(Some(false)) => read = true,
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    if unreadable.is_none() {
+                        unreadable = Some(AttributeRead::Unreadable {
+                            path,
+                            error: error.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !set.is_empty() {
+        AttributeRead::Set(set)
+    } else if let Some(unreadable) = unreadable {
+        unreadable
+    } else if read {
+        AttributeRead::NotSet
+    } else {
+        AttributeRead::NotRead
+    }
 }
 
 /// What is wrong with an index header recovery refuses.
@@ -640,6 +824,10 @@ pub struct SegmentStore<D: Disk> {
     /// A sync ran since the last tick (explicit, or a roll's).
     synced_since_tick: bool,
     failed: bool,
+    /// Opened by [`SegmentStore::open_stopped`] without a recovery: its
+    /// segment files are open for reading only, so every write is refused
+    /// with [`SegmentError::Stopped`] (karyos#1407).
+    stopped: bool,
     /// The record time stamped on the next entries ([`SegmentStore::stamp`]).
     time_ns: u64,
     /// Test only: the index is not synced (a negative control).
@@ -1103,6 +1291,7 @@ impl<D: Disk> SegmentStore<D> {
             last_sync_ns: 0,
             synced_since_tick: false,
             failed: false,
+            stopped: false,
             time_ns: 0,
             #[cfg(test)]
             skip_index_sync: false,
@@ -1372,6 +1561,7 @@ impl<D: Disk> SegmentStore<D> {
             kept: None,
             dropped: Vec::new(),
             gaps: Vec::new(),
+            stopped: false,
         };
         let kept = match scan_segment(
             &mut self.disk,
@@ -1381,6 +1571,7 @@ impl<D: Disk> SegmentStore<D> {
             base,
             false,
             Access::Read,
+            &mut || false,
             &mut scan,
         ) {
             Ok(Ok(kept)) => kept,
@@ -1485,6 +1676,11 @@ impl<D: Disk> SegmentStore<D> {
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn append(&mut self, position: u64, bytes: &[u8]) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1590,6 +1786,11 @@ impl<D: Disk> SegmentStore<D> {
         record: &[u8; FILL_RECORD],
         extent: u32,
     ) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1636,6 +1837,11 @@ impl<D: Disk> SegmentStore<D> {
     ///
     /// As [`SegmentStore::append`].
     pub fn append_gap(&mut self, position: u64, to: u64) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -1862,10 +2068,14 @@ impl<D: Disk> SegmentStore<D> {
     /// created, or the written end on a segment boundary, whose segment
     /// the purge creates first when that end is also durable (karyos#1398).
     /// Checked before a purge's intent is journalled, so
-    /// the deletion never fails after it.
+    /// the deletion never fails after it. Never on a store
+    /// [`SegmentStore::open_stopped`] returned on read-only handles, without
+    /// a recovery, whose purge is refused with [`SegmentError::Stopped`]
+    /// (karyos#1407); one it returned after a recovery is as any other.
     #[must_use]
     pub fn can_purge_to(&self, position: u64) -> bool {
         !self.failed
+            && !self.stopped
             && position >= self.start
             && position <= self.durable
             && (position == self.start
@@ -1956,9 +2166,17 @@ impl<D: Disk> SegmentStore<D> {
     /// # Errors
     ///
     /// [`SegmentError::InvalidPurge`], which changes nothing;
+    /// [`SegmentError::Stopped`] on a store opened by
+    /// [`SegmentStore::open_stopped`] without a recovery;
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn purge_before(&mut self, position: u64) -> Result<u64, SegmentError> {
+        // A store opened stopped is read, not purged (karyos#1407).
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         self.purge_before_inner(position)
     }
 
@@ -2169,6 +2387,11 @@ impl<D: Disk> SegmentStore<D> {
     /// [`SegmentError::Failed`] after an earlier failure; the operating
     /// system's errors, after which the store fails until recovered.
     pub fn truncate(&mut self, position: u64) -> Result<u64, SegmentError> {
+        if self.stopped {
+            return Err(SegmentError::Stopped {
+                recording: self.recording,
+            });
+        }
         if self.failed {
             return Err(SegmentError::Failed);
         }
@@ -2647,43 +2870,74 @@ impl<D: Disk> SegmentStore<D> {
         policy: SyncPolicy,
     ) -> Result<Recovered<D>, RecoverFailure> {
         let mut changed = false;
-        Self::recover_marking(disk, dir, recording, geometry, policy, &mut changed)
+        Self::recover_marking(disk, dir, recording, geometry, policy, None, &mut changed)
             .map_err(|error| RecoverFailure { error, changed })
     }
 
+    /// [`SegmentStore::recover_reporting`] for the settle of a recording a
+    /// crash left open (ADR-0134; karyos#1422): only the last segments
+    /// `policy` can have left with writes never synced are read whole, each
+    /// write checked against its entry's checksum as a recovery checks it.
+    /// The segments before them, which `policy` synced before it created
+    /// the next ones, are checked from their index alone: every entry as a
+    /// verification checks it, and the data file for its length, never
+    /// read. Under [`SyncPolicy::None`] every segment is read whole.
+    ///
+    /// A byte of data changed in one of those older segments after its
+    /// sync is not found here: [`SegmentStore::verify`] finds it, and so
+    /// does a seal's check of the range. A restore's scan of its files
+    /// reads them whole all the same (ADR-0104, decision 6).
+    ///
+    /// `policy` must be the policy the recording was written under, as the
+    /// catalog records it with the recording: the bound is only as sound
+    /// as that. Given a policy that syncs more than the recording's did, a
+    /// segment that can hold writes never synced is checked from its index
+    /// alone, and zeros a crash left under valid entries there are kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`SegmentStore::recover`].
+    pub fn recover_settling(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Recovered<D>, RecoverFailure> {
+        let mut changed = false;
+        Self::recover_marking(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            policy.unsynced_segments(),
+            &mut changed,
+        )
+        .map_err(|error| RecoverFailure { error, changed })
+    }
+
     /// [`SegmentStore::recover`], setting `changed` before its first
-    /// removal or truncation.
+    /// removal or truncation, and reading whole only the recording's last
+    /// `whole_last` segments when that is bounded ([`scan_recording`]).
     fn recover_marking(
         mut disk: D,
         dir: &Path,
         recording: u64,
         geometry: Geometry,
         policy: SyncPolicy,
+        whole_last: Option<usize>,
         changed: &mut bool,
     ) -> Result<Recovered<D>, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, Access::Write)?;
-        // A purge's floor record not renamed yet: the purge never began.
-        // Only where there is one: a recovery that writes nothing else runs
-        // on a read-only directory too.
-        let temporary = format!("{}.tmp", floor_name(recording));
-        let names = disk.list(dir)?;
-        // A restore's files not renamed into place: it never began
-        // (ADR-0104, decision 6).
-        let prefix = format!("{recording:016x}-");
-        let mut stale: Vec<&String> = names
-            .iter()
-            .filter(|name| {
-                **name == temporary || (name.starts_with(&prefix) && name.ends_with(".restoring"))
-            })
-            .collect();
-        stale.sort();
-        for name in &stale {
-            *changed = true;
-            disk.remove(&dir.join(name))?;
-        }
-        if !stale.is_empty() {
-            disk.sync_dir(dir)?;
-        }
+        let (plan, files) = scan_recording(
+            &mut disk,
+            dir,
+            recording,
+            geometry,
+            Access::Write,
+            whole_last,
+        )?;
+        remove_stale(&mut disk, dir, recording, changed)?;
         if let (Some(kept), Some((_, index))) = (plan.kept, &files)
             && let Some(length) = kept.index_length
         {
@@ -2743,7 +2997,16 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
     ) -> Result<Self, SegmentError> {
-        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Read)
+        Self::open_scanned(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            Access::Read,
+            &mut || false,
+        )?
+        .ok_or(SegmentError::NotFound { recording })
     }
 
     /// Opens recording `recording` in `dir` for reading from its index
@@ -2772,10 +3035,121 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
     ) -> Result<Self, SegmentError> {
-        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Index)
+        Self::open_scanned(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            Access::Index,
+            &mut || false,
+        )?
+        .ok_or(SegmentError::NotFound { recording })
     }
 
-    /// The store a read-only scan of the recording leaves.
+    /// Opens stopped recording `recording` in `dir` as
+    /// [`SegmentStore::recover`] leaves it, opening its segment files for
+    /// writing only where the recovery must change one (karyos#1407).
+    ///
+    /// The scan is [`SegmentStore::recover`]'s, read-only, with the same
+    /// checks and refusals. When its plan cuts nothing, truncates no file
+    /// and drops no segment at or above the floor, the store is returned
+    /// on read-only handles, after the same syncs, with a purge's or a
+    /// restore's leftover temporary files removed as recovery removes
+    /// them. Segments left below the floor stay for the caller, which
+    /// releases and removes them as a purge does (ADR-0104, decision 4).
+    /// Such a store takes no write ([`SegmentError::Stopped`]); the
+    /// floor record, the files below the floor and a restore's new files
+    /// are what it changes. Otherwise the recovery runs, read-write, as
+    /// [`SegmentStore::recover`].
+    ///
+    /// So a stopped recording whose segment files carry the immutable
+    /// attribute opens, and the attribute is never released to repair
+    /// one that needs a recovery write.
+    ///
+    /// # Errors
+    ///
+    /// [`SegmentStore::recover`]'s, and [`SegmentError::NotWritable`]
+    /// when the recovery's write, or on the read-only path the removal
+    /// of a leftover temporary file, is refused for lack of permission,
+    /// saying whether a file had changed before.
+    pub fn open_stopped(
+        mut disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+    ) -> Result<Self, SegmentError>
+    where
+        D: Clone,
+    {
+        let (plan, files) =
+            scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)?;
+        let mut probe = disk.clone();
+        // An index is shortened only at a cut (`scan_segment`), so no cut
+        // means no index truncation; the data file can still hold bytes
+        // past the last write.
+        if let (Some(kept), Some((data, index))) = (plan.kept, files)
+            && plan.cut.is_none()
+            && kept.data_length.is_none()
+            && plan
+                .dropped
+                .iter()
+                .all(|dropped| dropped.reason == DropReason::Purged)
+        {
+            // A refusal after a leftover was removed says so, as
+            // recovery's does.
+            let mut changed = false;
+            let removed = remove_stale(&mut disk, dir, recording, &mut changed);
+            if let Err(error) = removed {
+                return Err(not_writable(error, changed, &mut probe, dir, recording));
+            }
+            // As recovery: the kept files and then the names, so the
+            // durable position never rests on a directory entry a crash
+            // can still take.
+            disk.sync(&data)?;
+            disk.sync(&index)?;
+            disk.sync_dir(dir)?;
+            let mut store = Self::recovered(
+                disk,
+                dir,
+                recording,
+                geometry,
+                policy,
+                kept,
+                (data, index),
+                plan.gaps,
+                plan.offloaded,
+            );
+            store.stopped = true;
+            return Ok(store);
+        }
+        Self::recover_reporting(disk, dir, recording, geometry, policy)
+            .map(|recovered| recovered.store)
+            .map_err(|failure| {
+                not_writable(failure.error, failure.changed, &mut probe, dir, recording)
+            })
+    }
+
+    /// [`SegmentStore::open_indexed`], asking `spent` before each segment
+    /// and every [`SCAN_ASK_ENTRIES`] entries of its index: once it has
+    /// said the caller's time is over, nothing more is read and the store
+    /// is not opened (`None`). The sealing at recovery opens a recording
+    /// this way, inside its budget (karyos#1420): the index files of a
+    /// large recording are many reads.
+    pub(crate) fn open_indexed_until(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+        spent: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Self>, SegmentError> {
+        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Index, spent)
+    }
+
+    /// The store a read-only scan of the recording leaves; `None` when
+    /// `spent` stopped the scan.
     fn open_scanned(
         mut disk: D,
         dir: &Path,
@@ -2783,12 +3157,17 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
         access: Access,
-    ) -> Result<Self, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, access)?;
+        spent: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Self>, SegmentError> {
+        let Some((plan, files)) =
+            scan_recording_until(&mut disk, dir, recording, geometry, access, None, spent)?
+        else {
+            return Ok(None);
+        };
         let (Some(kept), Some(files)) = (plan.kept, files) else {
             return Err(SegmentError::NotFound { recording });
         };
-        Ok(Self::recovered(
+        Ok(Some(Self::recovered(
             disk,
             dir,
             recording,
@@ -2798,7 +3177,7 @@ impl<D: Disk> SegmentStore<D> {
             files,
             plan.gaps,
             plan.offloaded,
-        ))
+        )))
     }
 
     /// The store a recovery plan leaves, its newest segment `kept` open.
@@ -2840,6 +3219,7 @@ impl<D: Disk> SegmentStore<D> {
             last_sync_ns: 0,
             synced_since_tick: false,
             failed: false,
+            stopped: false,
             time_ns: 0,
             #[cfg(test)]
             skip_index_sync: false,
@@ -2880,7 +3260,8 @@ impl<D: Disk> SegmentStore<D> {
         recording: u64,
         geometry: Geometry,
     ) -> Result<RecoveryPlan, SegmentError> {
-        scan_recording(&mut disk, dir, recording, geometry, Access::Read).map(|(plan, _)| plan)
+        scan_recording(&mut disk, dir, recording, geometry, Access::Read, None)
+            .map(|(plan, _)| plan)
     }
 }
 
@@ -2895,22 +3276,139 @@ enum Access {
     Index,
     /// For reading and writing: a recovery, which then applies the plan.
     Write,
+    /// For reading and writing, and checked from the index alone as
+    /// [`Access::Index`] checks: a settle's recovery of a segment the
+    /// recording's sync policy synced before the crash (ADR-0134).
+    WriteIndex,
+}
+
+impl Access {
+    /// This access, checking from the index alone.
+    const fn index_only(self) -> Self {
+        match self {
+            Self::Read | Self::Index => Self::Index,
+            Self::Write | Self::WriteIndex => Self::WriteIndex,
+        }
+    }
 }
 
 /// The kept segment's data and index files.
 type KeptFiles<D> = (<D as Disk>::File, <D as Disk>::File);
 
+/// Removes `recording`'s leftover temporary files in `dir`, setting
+/// `changed` before the first: a purge's floor record not renamed yet (the
+/// purge never began) and a restore's files not renamed into place (it
+/// never began; ADR-0104, decision 6). Only where there are some: a
+/// recovery that writes nothing else runs on a read-only directory too.
+fn remove_stale<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    changed: &mut bool,
+) -> Result<(), SegmentError> {
+    let temporary = format!("{}.tmp", floor_name(recording));
+    let names = disk.list(dir)?;
+    let prefix = format!("{recording:016x}-");
+    let mut stale: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            **name == temporary || (name.starts_with(&prefix) && name.ends_with(".restoring"))
+        })
+        .collect();
+    stale.sort();
+    for name in &stale {
+        *changed = true;
+        disk.remove(&dir.join(name))?;
+    }
+    if !stale.is_empty() {
+        disk.sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// The base from which [`scan_recording`] scans every segment with its
+/// access, under a bound of `whole_last` segments (ADR-0134): the base of
+/// the `whole_last`-th last of the recording's own segments. Those are the
+/// segments a scan from the index alone keeps, read once more for this.
+/// A stray a crash left after the end (a segment whose files were created
+/// and never written, or one after a cut) is dropped by that scan, so it
+/// takes no place among them and cannot leave a segment of the recording
+/// that may hold unsynced bytes to be checked from its index. Every
+/// segment is scanned whole (`0`) with no bound or no more segments than
+/// it.
+fn whole_from<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    geometry: Geometry,
+    access: Access,
+    whole_last: Option<usize>,
+    bases: &[u64],
+) -> Result<u64, SegmentError> {
+    let Some(whole) = whole_last.filter(|whole| bases.len() > *whole) else {
+        return Ok(0);
+    };
+    let (plan, _) = scan_recording(disk, dir, recording, geometry, access.index_only(), None)?;
+    let dropped: std::collections::BTreeSet<u64> =
+        plan.dropped.iter().map(|dropped| dropped.base).collect();
+    let own: Vec<u64> = bases
+        .iter()
+        .copied()
+        .filter(|base| !dropped.contains(base))
+        .collect();
+    Ok(own
+        .len()
+        .checked_sub(whole)
+        .and_then(|from| own.get(from))
+        .copied()
+        .unwrap_or(0))
+}
+
+/// What a scan of a recording finds: its plan and the files it kept open.
+type Scanned<D> = (RecoveryPlan, Option<KeptFiles<D>>);
+
 /// Scans recording `recording`'s segments in order, changing nothing:
-/// the plan, and the kept segment's data and index files.
+/// the plan, and the kept segment's data and index files. With
+/// `whole_last` of `Some(n)`, only the recording's last `n` segments, and
+/// any stray after them, are scanned with `access`; those before them are
+/// checked from their index alone ([`Access::index_only`], [`whole_from`];
+/// ADR-0134).
 fn scan_recording<D: Disk>(
     disk: &mut D,
     dir: &Path,
     recording: u64,
     geometry: Geometry,
     access: Access,
-) -> Result<(RecoveryPlan, Option<KeptFiles<D>>), SegmentError> {
+    whole_last: Option<usize>,
+) -> Result<Scanned<D>, SegmentError> {
+    // Never stopped: no time is ever over.
+    scan_recording_until(
+        disk,
+        dir,
+        recording,
+        geometry,
+        access,
+        whole_last,
+        &mut || false,
+    )?
+    .ok_or(SegmentError::NotFound { recording })
+}
+
+/// [`scan_recording`], asking `spent` before each segment and every
+/// [`SCAN_ASK_ENTRIES`] entries of an index: `None` once it has said the
+/// caller's time is over, with nothing more read (karyos#1420).
+fn scan_recording_until<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    geometry: Geometry,
+    access: Access,
+    whole_last: Option<usize>,
+    spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<Scanned<D>>, SegmentError> {
     let floor = read_floor(disk, dir, recording)?;
     let bases = bases(recording, &disk.list(dir)?);
+    let whole_from = whole_from(disk, dir, recording, geometry, access, whole_last, &bases)?;
     let mut scan = Scan {
         start: None,
         written: None,
@@ -2918,6 +3416,7 @@ fn scan_recording<D: Disk>(
         kept: None,
         dropped: Vec::new(),
         gaps: Vec::new(),
+        stopped: false,
     };
     let last = bases.last().copied();
     // Every segment from the floor's on is the recording; the floor's own
@@ -2930,7 +3429,13 @@ fn scan_recording<D: Disk>(
     {
         return Err(SegmentError::FloorMissing { floor });
     }
+    // The segments before `whole_from` are checked from their index.
     for base in bases {
+        // Asked before each segment; inside one, `scan_segment` asks.
+        if scan.stopped || spent() {
+            scan.stopped = true;
+            break;
+        }
         if floor_base.is_some_and(|floor_base| base < floor_base) {
             scan.dropped.push(DroppedSegment {
                 base,
@@ -2958,13 +3463,21 @@ fn scan_recording<D: Disk>(
             geometry,
             base,
             is_last,
-            access,
+            if base < whole_from {
+                access.index_only()
+            } else {
+                access
+            },
+            spent,
             &mut scan,
         )? {
             // The previous kept segment is finished; this one is the newest.
             Ok(kept) => scan.kept = Some(kept),
             Err(reason) => scan.dropped.push(DroppedSegment { base, reason }),
         }
+    }
+    if scan.stopped {
+        return Ok(None);
     }
     // A purged recording starts at its floor, inside the floor's segment.
     let start = match (scan.start, floor) {
@@ -3012,7 +3525,7 @@ fn scan_recording<D: Disk>(
         }
         _ => (None, None),
     };
-    Ok((
+    Ok(Some((
         RecoveryPlan {
             kept,
             cut: scan.cut,
@@ -3022,7 +3535,7 @@ fn scan_recording<D: Disk>(
                 .and_then(|floor| floor.offloaded.map(|offloaded| (offloaded, floor.restored))),
         },
         files,
-    ))
+    )))
 }
 
 /// A segment recovery keeps.
@@ -3045,7 +3558,21 @@ struct Scan<F> {
     kept: Option<Kept<F>>,
     dropped: Vec<DroppedSegment>,
     gaps: Vec<(u64, u64)>,
+    /// The caller's time ran out during the scan (karyos#1420): what the
+    /// scan holds is partial, and nothing is made of it.
+    stopped: bool,
 }
+
+/// How many entries of an index a scan reads between two questions to its
+/// caller's `spent` ([`SegmentStore::open_indexed_until`]; karyos#1420): 32
+/// KiB of index, so a scan stops within that much of reading once it is
+/// told to.
+#[cfg(not(test))]
+const SCAN_ASK_ENTRIES: u64 = 1024;
+
+/// In this crate's tests, every entry: their indexes are short.
+#[cfg(test)]
+const SCAN_ASK_ENTRIES: u64 = 1;
 
 /// Adds the lost range `[from, to)` to `gaps`, joining it to the last one
 /// when they touch; `false`, with nothing added, past [`MAX_GAPS`].
@@ -3091,6 +3618,7 @@ fn scan_segment<D: Disk>(
     base: u64,
     last: bool,
     access: Access,
+    spent: &mut dyn FnMut() -> bool,
     scan: &mut Scan<D::File>,
 ) -> Result<Result<Kept<D::File>, DropReason>, SegmentError> {
     let bad = |problem| SegmentError::BadHeader { base, problem };
@@ -3099,7 +3627,7 @@ fn scan_segment<D: Disk>(
     // segment with no entry, that is a creation cut short.
     let open = |disk: &mut D, path: &Path| match access {
         Access::Read | Access::Index => disk.open_read(path),
-        Access::Write => disk.open(path),
+        Access::Write | Access::WriteIndex => disk.open(path),
     };
     let data = match open(disk, data_path) {
         Ok(data) => Some(data),
@@ -3208,10 +3736,15 @@ fn scan_segment<D: Disk>(
     let mut buffer = Vec::new();
     // An index-only scan holds an entry's data to its length alone.
     let data_length = match access {
-        Access::Index => Some(disk.len(&data)?),
+        Access::Index | Access::WriteIndex => Some(disk.len(&data)?),
         Access::Read | Access::Write => None,
     };
     for index_entry in 0..whole {
+        // The caller's time, asked inside a long index too (karyos#1420).
+        if index_entry > 0 && index_entry.is_multiple_of(SCAN_ASK_ENTRIES) && spent() {
+            scan.stopped = true;
+            break;
+        }
         let at = entry_offset(index_entry).ok_or(SegmentError::PositionOverflow)?;
         let mut bytes = [0u8; 32];
         disk.read_at(&index, at, &mut bytes)?;

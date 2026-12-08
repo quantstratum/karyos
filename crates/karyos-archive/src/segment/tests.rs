@@ -188,9 +188,80 @@ fn check(
     start: u64,
     total: usize,
 ) -> Result<(), String> {
-    let disk = crashed.after_crash(survives);
+    check_with(
+        crashed,
+        survives,
+        reported,
+        policy,
+        start,
+        total,
+        Recovery::Whole,
+    )
+}
+
+/// How [`check_with`] recovers.
+#[derive(Clone, Copy, Debug)]
+enum Recovery {
+    /// [`SegmentStore::recover`], every segment read whole.
+    Whole,
+    /// The settle's bounded recovery ([`SegmentStore::recover_settling`]),
+    /// after a stray segment is added past the last one the crash left
+    /// when `stray` is set ([`add_stray`]).
+    Settle { stray: bool },
+}
+
+/// Adds a stray segment to [`RECORDING`] after the last one in [`DIR`],
+/// an empty data file and an empty index file, durable: a segment whose
+/// files were created and never written. It is added by hand. The store
+/// makes that shape only at a roll, after it has synced the segment
+/// before, so this checks how the settle counts its window, not a path of
+/// the store. None where the crash left no segment, or left one with a
+/// file missing or an index header that is not whole: that one is the
+/// stray already, and a store refuses those anywhere but in the last
+/// segment.
+fn add_stray(disk: &mut FaultDisk) {
     let dir = Path::new(DIR);
-    let recovered = match recover_checked(disk, dir, RECORDING, geometry(), policy) {
+    let Some(last) = bases(RECORDING, &disk.list(dir).unwrap()).last().copied() else {
+        return;
+    };
+    let (Ok(_), Ok(index)) = (
+        disk.open(&dir.join(data_name(RECORDING, last))),
+        disk.open(&dir.join(index_name(RECORDING, last))),
+    ) else {
+        return;
+    };
+    if disk.len(&index).unwrap() < HEADER {
+        return;
+    }
+    let base = last + 128;
+    disk.create(&dir.join(data_name(RECORDING, base))).unwrap();
+    disk.create(&dir.join(index_name(RECORDING, base))).unwrap();
+    disk.sync_dir(dir).unwrap();
+}
+
+/// [`check`], recovering as `recovery` says.
+fn check_with(
+    crashed: &FaultDisk,
+    survives: Survives,
+    reported: Reported,
+    policy: SyncPolicy,
+    start: u64,
+    total: usize,
+    recovery: Recovery,
+) -> Result<(), String> {
+    let mut disk = crashed.after_crash(survives);
+    let dir = Path::new(DIR);
+    let recovered = match recovery {
+        Recovery::Whole => recover_checked(disk, dir, RECORDING, geometry(), policy),
+        Recovery::Settle { stray } => {
+            if stray {
+                add_stray(&mut disk);
+            }
+            SegmentStore::recover_settling(disk, dir, RECORDING, geometry(), policy)
+                .map_err(|failure| failure.error)
+        }
+    };
+    let recovered = match recovered {
         Ok(recovered) => recovered,
         Err(SegmentError::NotFound { .. }) if !reported.created => return Ok(()),
         Err(error) => return Err(format!("recovery failed: {error}")),
@@ -243,6 +314,17 @@ fn crash_everywhere(
     start: u64,
     skip_index_sync: bool,
 ) -> Vec<String> {
+    crash_everywhere_with(steps, policy, start, skip_index_sync, Recovery::Whole)
+}
+
+/// [`crash_everywhere`], recovering as `recovery` says ([`check_with`]).
+fn crash_everywhere_with(
+    steps: &[Step],
+    policy: SyncPolicy,
+    start: u64,
+    skip_index_sync: bool,
+    recovery: Recovery,
+) -> Vec<String> {
     let total: usize = steps
         .iter()
         .map(|step| match step {
@@ -256,8 +338,15 @@ fn crash_everywhere(
     for budget in 0..=free.used() {
         let disk = FaultDisk::with_budget(budget);
         let reported = run(disk.clone(), steps, policy, start, skip_index_sync);
-        for survives in [Survives::Everything, Survives::Synced, Survives::TornData] {
-            if let Err(failure) = check(&disk, survives, reported, policy, start, total) {
+        for survives in [
+            Survives::Everything,
+            Survives::Synced,
+            Survives::TornData,
+            Survives::ZeroedData,
+        ] {
+            if let Err(failure) =
+                check_with(&disk, survives, reported, policy, start, total, recovery)
+            {
                 failures.push(format!("budget {budget}, {survives:?}: {failure}"));
             }
         }
@@ -2947,4 +3036,855 @@ fn a_listing_holds_the_segments_whose_two_files_are_listed() {
         listed.into_iter().collect::<Vec<_>>(),
         [(3, vec![0, 0x2000]), (10, vec![0])]
     );
+}
+
+/// A stopped recording of three segments on `disk`, closed synced: its
+/// stream.
+fn stopped_recording(disk: &FaultDisk) -> Vec<u8> {
+    let dir = Path::new(DIR);
+    let mut store = SegmentStore::create(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::None,
+        0,
+    )
+    .unwrap();
+    let bytes = stream(320);
+    for (index, chunk) in bytes.chunks(64).enumerate() {
+        store
+            .append(u64::try_from(index * 64).unwrap(), chunk)
+            .unwrap();
+    }
+    store.close_synced().unwrap();
+    bytes
+}
+
+/// The stopped recording's segment files on an [`Immutable`] disk.
+fn immutable(disk: &FaultDisk, reads: crate::fault::Reads) -> crate::fault::Immutable<FaultDisk> {
+    crate::fault::Immutable {
+        disk: disk.clone(),
+        reads,
+        refused_removal: None,
+    }
+}
+
+/// karyos#1407: a stopped recording that needs no recovery write opens
+/// with its segment files read-only, where recovery's read-write open is
+/// refused, and changes nothing on the disk.
+#[test]
+fn a_stopped_recording_that_needs_no_recovery_opens_read_only() {
+    use crate::fault::Reads;
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let dir = Path::new(DIR);
+    // The control: recovery opens the files for writing.
+    let refused = SegmentStore::recover(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&refused, SegmentError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied),
+        "{refused:?}"
+    );
+    let before = disk.snapshot();
+    let mut store = SegmentStore::open_stopped(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    assert_eq!(
+        (store.start(), store.written(), store.durable()),
+        (0, 320, 320)
+    );
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+    drop(store);
+    assert!(
+        disk.snapshot().same_files(&before),
+        "the open changed the disk"
+    );
+}
+
+/// karyos#1407 condition 1: a store opened read-only by
+/// [`SegmentStore::open_stopped`] refuses every write with the named
+/// error, and the disk is as it was.
+#[test]
+fn a_store_opened_stopped_refuses_every_write() {
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let before = disk.snapshot();
+    // On the fault disk a read handle writes too: only the mark refuses.
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    let stopped = |result: Result<u64, SegmentError>| {
+        matches!(
+            result,
+            Err(SegmentError::Stopped {
+                recording: RECORDING
+            })
+        )
+    };
+    assert!(stopped(store.append(320, &[1u8; 16])), "append");
+    assert!(stopped(store.append_gap(320, 336)), "append_gap");
+    assert!(
+        stopped(store.append_fill(320, &[0u8; FILL_RECORD], 64)),
+        "append_fill"
+    );
+    assert!(stopped(store.truncate(256)), "truncate");
+    assert!(stopped(store.purge_before(128)), "purge_before");
+    assert_eq!(store.written(), 320);
+    drop(store);
+    assert!(
+        disk.snapshot().same_files(&before),
+        "the open or a refused write changed the disk"
+    );
+    assert_eq!(
+        SegmentError::Stopped {
+            recording: RECORDING
+        }
+        .to_string(),
+        "recording 7 was opened stopped, for reading: it takes no write"
+    );
+    // A store recovery opened takes the same write.
+    let mut recovered = SegmentStore::recover(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap()
+    .store;
+    assert_eq!(recovered.append(320, &[1u8; 16]).unwrap(), 336);
+}
+
+/// karyos#1407: a stopped recording that needs a recovery write (bytes
+/// past its last write in the data file) falls back to recovery, whose
+/// refused open is named with what was read of the attribute, and
+/// nothing on the disk changes. Each answer of the attribute is named.
+#[test]
+fn a_stopped_recording_that_needs_a_recovery_write_is_refused_with_the_attribute_read() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    for (reads, attribute) in [
+        (
+            Reads::Set,
+            "the immutable attribute is set on /archive/0000000000000007-0000000000000000.seg and 5 other segment files",
+        ),
+        (
+            Reads::NotSet,
+            "the immutable attribute is set on none of its segment files",
+        ),
+        (
+            Reads::Unreadable,
+            "the immutable attribute of /archive/0000000000000007-0000000000000000.seg could not be read: flags unreadable",
+        ),
+        (
+            Reads::NotRead,
+            "the immutable attribute was not read: this disk has none",
+        ),
+    ] {
+        let disk = FaultDisk::default();
+        let _ = stopped_recording(&disk);
+        // Bytes past the last write: recovery shortens the data file.
+        let mut raw = disk.clone();
+        let last = dir.join(format!("{RECORDING:016x}-{:016x}.seg", 256));
+        let file = raw.open(&last).unwrap();
+        let length = raw.len(&file).unwrap();
+        raw.write_at(&file, length, &[9u8; 8]).unwrap();
+        raw.sync(&file).unwrap();
+        let before = disk.snapshot();
+        let refused = SegmentStore::open_stopped(
+            immutable(&disk, reads),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                &refused,
+                SegmentError::NotWritable {
+                    recording: RECORDING,
+                    changed: false,
+                    ..
+                }
+            ),
+            "{reads:?}: {refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "recording 7 needs a recovery write, which was refused (Operation not permitted (os error 1)): {attribute}; nothing was changed"
+            ),
+            "{reads:?}"
+        );
+        assert_eq!(
+            disk.snapshot(),
+            before,
+            "{reads:?}: the refusal changed the disk"
+        );
+        // Writable, the same open recovers it.
+        let store = SegmentStore::open_stopped(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .unwrap();
+        assert_eq!(store.written(), 320, "{reads:?}");
+        assert_ne!(disk.snapshot(), before, "{reads:?}: nothing was recovered");
+    }
+}
+
+/// karyos#1407 review: each plan that changes a segment file falls back
+/// to recovery, whose open for writing the immutable disk refuses: a torn
+/// index tail (a cut, which shortens the index) and, with no cut, a
+/// segment being created where the recording ends (a segment dropped
+/// above the floor, which recovery removes). Nothing on the disk
+/// changes.
+#[test]
+fn every_recovery_write_a_stopped_recording_needs_is_refused_where_its_files_are_immutable() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    for case in ["a torn index tail", "a segment being created"] {
+        let disk = FaultDisk::default();
+        let _ = stopped_recording(&disk);
+        let mut raw = disk.clone();
+        match case {
+            "a torn index tail" => {
+                let path = dir.join(format!("{RECORDING:016x}-{:016x}.idx", 256));
+                let file = raw.open(&path).unwrap();
+                let length = raw.len(&file).unwrap();
+                raw.write_at(&file, length, &[7u8; 5]).unwrap();
+                raw.sync(&file).unwrap();
+            }
+            _ => {
+                // The recording ends at 384, the new segment's base: its
+                // creation cut short is dropped without a cut.
+                let mut store = SegmentStore::recover(
+                    disk.clone(),
+                    dir,
+                    RECORDING,
+                    geometry(),
+                    SyncPolicy::None,
+                )
+                .unwrap()
+                .store;
+                store.append(320, &stream(384)[320..]).unwrap();
+                store.close_synced().unwrap();
+                let path = dir.join(format!("{RECORDING:016x}-{:016x}.idx", 384));
+                let file = raw.create(&path).unwrap();
+                raw.write_at(&file, 0, &[0u8; 5]).unwrap();
+                raw.sync(&file).unwrap();
+                raw.sync_dir(dir).unwrap();
+            }
+        }
+        let plan = SegmentStore::verify(disk.clone(), dir, RECORDING, geometry()).unwrap();
+        if case == "a torn index tail" {
+            assert!(plan.cut.is_some(), "{case}: {plan:?}");
+        } else {
+            assert!(plan.cut.is_none(), "{case}: {plan:?}");
+            assert!(
+                plan.dropped
+                    .iter()
+                    .any(|dropped| dropped.reason != DropReason::Purged),
+                "{case}: {plan:?}"
+            );
+        }
+        let before = disk.snapshot();
+        let refused = SegmentStore::open_stopped(
+            immutable(&disk, Reads::Set),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(
+                refused,
+                SegmentError::NotWritable {
+                    recording: RECORDING,
+                    changed: false,
+                    ..
+                }
+            ),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(
+            disk.snapshot(),
+            before,
+            "{case}: the refusal changed the disk"
+        );
+    }
+}
+
+/// karyos#1407 review: a purge's floor record and a restore's files a
+/// crash left under their temporary names are removed by the read-only
+/// open, as recovery removes them; they are new files, never immutable.
+#[test]
+fn a_read_only_open_removes_what_a_purge_or_a_restore_left_unrenamed() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    let leftovers = [
+        dir.join(format!("{RECORDING:016x}.floor.tmp")),
+        dir.join(format!("{RECORDING:016x}-{:016x}.seg.restoring", 384)),
+    ];
+    for path in &leftovers {
+        let file = raw.create(path).unwrap();
+        raw.write_at(&file, 0, &[1u8; 4]).unwrap();
+        raw.sync(&file).unwrap();
+    }
+    raw.sync_dir(dir).unwrap();
+    let mut store = SegmentStore::open_stopped(
+        immutable(&disk, Reads::Set),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+    drop(store);
+    for path in &leftovers {
+        assert!(raw.open_read(path).is_err(), "{} is left", path.display());
+    }
+}
+
+/// karyos#1407 review: a refusal on the read-only path after a leftover
+/// was removed is named as recovery's refusal is, saying the files had
+/// changed. The restore's leftover sorts first and is removed; the
+/// removal of the purge's floor record is then refused.
+#[test]
+fn a_refusal_after_a_leftover_was_removed_says_the_files_changed() {
+    use crate::fault::Reads;
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    let restoring = dir.join(format!("{RECORDING:016x}-{:016x}.seg.restoring", 384));
+    let floor = dir.join(format!("{RECORDING:016x}.floor.tmp"));
+    for path in [&restoring, &floor] {
+        let file = raw.create(path).unwrap();
+        raw.write_at(&file, 0, &[1u8; 4]).unwrap();
+        raw.sync(&file).unwrap();
+    }
+    raw.sync_dir(dir).unwrap();
+    let refused = SegmentStore::open_stopped(
+        crate::fault::Immutable {
+            disk: disk.clone(),
+            reads: Reads::Set,
+            refused_removal: Some(floor.clone()),
+        },
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(
+            &refused,
+            SegmentError::NotWritable {
+                recording: RECORDING,
+                changed: true,
+                ..
+            }
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .ends_with("; the recovery had begun changing its files"),
+        "{refused}"
+    );
+    assert!(
+        raw.open_read(&restoring).is_err(),
+        "the restore's leftover is left"
+    );
+    assert!(
+        raw.open_read(&floor).is_ok(),
+        "the floor record was removed"
+    );
+}
+
+/// karyos#1407 with karyos#1398: [`SegmentStore::can_purge_to`] agrees
+/// with [`SegmentStore::purge_before`] on a store opened stopped: no
+/// position, though a store recovery opens takes the same ones.
+#[test]
+fn can_purge_to_agrees_with_purge_before_on_a_store_opened_stopped() {
+    let disk = FaultDisk::default();
+    let _ = stopped_recording(&disk);
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    for position in [0, 128, 256, 320] {
+        assert!(!store.can_purge_to(position), "{position}");
+        assert!(
+            matches!(
+                store.purge_before(position),
+                Err(SegmentError::Stopped {
+                    recording: RECORDING
+                })
+            ),
+            "{position}"
+        );
+    }
+    drop(store);
+    let recovered = SegmentStore::recover(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap()
+    .store;
+    for position in [128, 256] {
+        assert!(recovered.can_purge_to(position), "{position}");
+    }
+}
+
+/// karyos#1407 review: the read-only open syncs the directory after the
+/// kept files, as recovery does, so it claims durable only what it has
+/// made durable itself. No path of the store was found that leaves a name
+/// of the recording not yet durable there: every create, rename and
+/// remove of segment.rs is followed by a directory sync, whatever the
+/// sync policy, and a restore's renames that a crash cuts short before
+/// theirs lie below a floor not yet lowered. This test makes such a name
+/// by hand (a rename without its directory sync): it is durable once the
+/// store is returned, and a crash right after keeps every segment.
+#[test]
+fn a_read_only_open_makes_the_segment_names_durable() {
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stopped_recording(&disk);
+    let mut raw = disk.clone();
+    // The last segment's files renamed aside durably, then back without
+    // the directory's sync: visible under their names, not durable there.
+    for extension in ["seg", "idx"] {
+        let name = dir.join(format!("{RECORDING:016x}-{:016x}.{extension}", 256));
+        let aside = dir.join(format!("{RECORDING:016x}-{:016x}.{extension}.aside", 256));
+        raw.rename(&name, &aside).unwrap();
+        raw.sync_dir(dir).unwrap();
+        raw.rename(&aside, &name).unwrap();
+    }
+    let before = disk.snapshot();
+    assert!(
+        !before.names_durable(),
+        "a name not yet durable is this test's premise"
+    );
+    let mut store = SegmentStore::open_stopped(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            store.append(320, &[1u8; 16]),
+            Err(SegmentError::Stopped { .. })
+        ),
+        "the read-only path, not a recovery"
+    );
+    drop(store);
+    let after = disk.after_crash(Survives::Synced);
+    let mut store =
+        SegmentStore::open_stopped(after, dir, RECORDING, geometry(), SyncPolicy::PerSegment)
+            .unwrap();
+    assert_eq!(store.written(), 320);
+    let mut read = vec![0u8; bytes.len()];
+    store.read(0, &mut read).unwrap();
+    assert_eq!(read, bytes);
+}
+
+/// A workload of seven segments and more, so the settle's bound leaves
+/// segments to be checked from their index under every policy that has
+/// one: appends that span rolls, an explicit sync, and a tick.
+fn long_workload() -> Vec<Step> {
+    vec![
+        Step::Append(50),
+        Step::Append(100),
+        Step::Sync,
+        Step::Append(130),
+        Step::Append(120),
+        Step::Tick(5),
+        Step::Append(200),
+        Step::Append(150),
+        Step::Append(90),
+        Step::Append(60),
+    ]
+}
+
+/// karyos#1422 (ADR-0134): the settle's recovery, which reads whole only
+/// the segments the sync policy can have left unsynced, keeps the gate's
+/// properties at every crash point and under every crash model: at least
+/// the reported durable position, the stream read back exactly, and
+/// continued. Under [`Survives::ZeroedData`] an unsynced segment keeps its
+/// length and reads zeros, which its index does not show: a window one
+/// segment short of the policy's keeps those zeros, and this test fails.
+#[test]
+fn every_crash_point_settles_the_durable_prefix_within_the_sync_policy() {
+    for (policy, start) in [
+        (SyncPolicy::PerSegment, 0),
+        (SyncPolicy::PerSegment, 200),
+        (SyncPolicy::None, 0),
+        (SyncPolicy::Every { interval_ns: 1 }, 64),
+        // Never ticked in time: the finished segments wait for the cap.
+        (
+            SyncPolicy::Every {
+                interval_ns: u64::MAX,
+            },
+            0,
+        ),
+    ] {
+        let failures = crash_everywhere_with(
+            &long_workload(),
+            policy,
+            start,
+            false,
+            Recovery::Settle { stray: false },
+        );
+        assert!(
+            failures.is_empty(),
+            "{policy:?} from {start}: {failures:#?}"
+        );
+    }
+}
+
+/// karyos#1422 (ADR-0134, decision 1): the settle's window counts the
+/// recording's own segments, those a scan from the index keeps. After
+/// every crash a stray segment, an empty data file and an empty index
+/// file, is added by hand after the last segment ([`add_stray`]). It takes
+/// no place in the window: under [`Survives::ZeroedData`], a window that
+/// counted it would check the recording's last segment, which can hold
+/// zeros under valid entries, from its index alone and keep the zeros,
+/// and this test fails.
+#[test]
+fn strays_after_the_end_take_no_place_in_the_settles_window() {
+    for (policy, start) in [
+        (SyncPolicy::PerSegment, 0),
+        (SyncPolicy::PerSegment, 200),
+        (SyncPolicy::Every { interval_ns: 1 }, 64),
+        (
+            SyncPolicy::Every {
+                interval_ns: u64::MAX,
+            },
+            0,
+        ),
+    ] {
+        let failures = crash_everywhere_with(
+            &long_workload(),
+            policy,
+            start,
+            false,
+            Recovery::Settle { stray: true },
+        );
+        assert!(
+            failures.is_empty(),
+            "{policy:?} from {start}: {failures:#?}"
+        );
+    }
+}
+
+/// A closed recording of `segments` whole segments and half of one more,
+/// written in 64-byte appends under `policy`: its length.
+fn closed_recording(disk: &FaultDisk, policy: SyncPolicy, segments: u64) -> u64 {
+    let mut store = SegmentStore::create(
+        disk.clone(),
+        Path::new(DIR),
+        RECORDING,
+        geometry(),
+        policy,
+        0,
+    )
+    .unwrap();
+    let length = segments * 128 + 64;
+    let bytes = stream(usize::try_from(length).unwrap());
+    for (at, chunk) in (0u64..).step_by(64).zip(bytes.chunks(64)) {
+        store.append(at, chunk).unwrap();
+    }
+    drop(store);
+    length
+}
+
+/// Changes one byte of segment `base`'s data, under its first entry,
+/// which stays valid: damage only a read of the data finds.
+fn damage_data(disk: &FaultDisk, base: u64) {
+    let mut raw = disk.clone();
+    let data = raw
+        .open(&Path::new(DIR).join(data_name(RECORDING, base)))
+        .unwrap();
+    let mut byte = [0u8; 1];
+    raw.read_at(&data, 10, &mut byte).unwrap();
+    raw.write_at(&data, 10, &[!byte[0]]).unwrap();
+}
+
+/// karyos#1422 (ADR-0134, decisions 1 to 3): the settle finds damage in
+/// the segments the sync policy can have left unsynced (the last under
+/// per segment, the last five under the interval policy, every one under
+/// no sync) and cuts there. In a segment before those, synced before the
+/// crash, it is not found by the settle, which keeps the whole recording,
+/// and a verification finds it.
+#[test]
+fn the_settle_reads_whole_only_what_the_sync_policy_can_have_left_unsynced() {
+    let dir = Path::new(DIR);
+    let never_ticked = SyncPolicy::Every {
+        interval_ns: u64::MAX,
+    };
+    // (policy, whole segments, the damaged segment's base, found by the settle)
+    let cases = [
+        (SyncPolicy::PerSegment, 6, 6 * 128, true),
+        (SyncPolicy::PerSegment, 6, 5 * 128, false),
+        (SyncPolicy::PerSegment, 6, 0, false),
+        (never_ticked, 8, 8 * 128, true),
+        (never_ticked, 8, 4 * 128, true),
+        (never_ticked, 8, 3 * 128, false),
+        (never_ticked, 8, 0, false),
+        (SyncPolicy::None, 6, 0, true),
+        (SyncPolicy::None, 6, 3 * 128, true),
+    ];
+    for (policy, segments, damaged, found) in cases {
+        let case = format!("{policy:?}, segment {damaged}");
+        let disk = FaultDisk::default();
+        let length = closed_recording(&disk, policy, segments);
+        damage_data(&disk, damaged);
+        let at_damage = Some(Cut {
+            position: damaged,
+            reason: CutReason::DataChecksum,
+        });
+        // A verification reads every byte: it finds the damage wherever.
+        let plan = SegmentStore::verify(disk.clone(), dir, RECORDING, geometry()).unwrap();
+        assert_eq!(plan.cut, at_damage, "{case}");
+        let settled =
+            SegmentStore::recover_settling(disk.clone(), dir, RECORDING, geometry(), policy)
+                .map_err(|failure| failure.error)
+                .unwrap();
+        if found {
+            assert_eq!(settled.cut, at_damage, "{case}");
+            assert_eq!(settled.store.written(), damaged, "{case}");
+        } else {
+            assert_eq!(settled.cut, None, "{case}");
+            assert_eq!(settled.store.written(), length, "{case}");
+            assert_eq!(settled.dropped_segments, 0, "{case}");
+        }
+    }
+}
+
+/// karyos#1422 (ADR-0134, decision 2): a segment before the bound is
+/// still checked from its index. A short data file there, and a torn
+/// entry, are found and cut as before.
+#[test]
+fn the_settle_checks_older_segments_from_their_index() {
+    let dir = Path::new(DIR);
+    for short in [true, false] {
+        let disk = FaultDisk::default();
+        let length = closed_recording(&disk, SyncPolicy::PerSegment, 6);
+        let mut raw = disk.clone();
+        if short {
+            let data = raw.open(&dir.join(data_name(RECORDING, 128))).unwrap();
+            raw.set_len(&data, 100).unwrap();
+        } else {
+            let index = raw.open(&dir.join(index_name(RECORDING, 128))).unwrap();
+            let entries = raw.len(&index).unwrap();
+            raw.set_len(&index, entries - 1).unwrap();
+        }
+        let settled = SegmentStore::recover_settling(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry(),
+            SyncPolicy::PerSegment,
+        )
+        .map_err(|failure| failure.error)
+        .unwrap();
+        let cut = settled.cut.expect("a cut");
+        assert_eq!(cut.position, 128 + 64, "short {short}");
+        assert_eq!(
+            cut.reason,
+            if short {
+                CutReason::DataChecksum
+            } else {
+                CutReason::TornEntry
+            },
+            "short {short}"
+        );
+        assert!(settled.store.written() < length, "short {short}");
+    }
+}
+
+/// karyos#1422 (ADR-0134, decision 4; ADR-0104, decision 6): a restore
+/// still reads its segment's data whole and refuses it damaged under a
+/// valid entry, where the settle would check that segment from its index
+/// alone. Restored whole, the segment settles as any other older one, and
+/// the recording reads back as it was written.
+#[test]
+fn a_restore_still_reads_its_segment_whole_and_a_restored_one_settles_as_any_other() {
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let mut store = SegmentStore::create(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+        0,
+    )
+    .unwrap();
+    let bytes = stream(6 * 128 + 64);
+    for (at, chunk) in (0u64..).step_by(64).zip(bytes.chunks(64)) {
+        store.append(at, chunk).unwrap();
+    }
+    let _ = store.sync().unwrap();
+    let (data_path, index_path) = store.segment_paths(0);
+    let mut probe = disk.clone();
+    let read = |probe: &mut FaultDisk, path: &Path| {
+        let file = probe.open_read(path).unwrap();
+        let mut bytes = vec![0u8; usize::try_from(probe.len(&file).unwrap()).unwrap()];
+        probe.read_at(&file, 0, &mut bytes).unwrap();
+        bytes
+    };
+    let (data, index) = (read(&mut probe, &data_path), read(&mut probe, &index_path));
+    assert_eq!(store.raise_start_for_offload().unwrap(), 128);
+    let left = store.files_left_below_floor().unwrap();
+    let bases: Vec<u64> = left.iter().map(|(base, _, _)| *base).collect();
+    store.remove_left_below_floor(&bases).unwrap();
+
+    let mut damaged = data.clone();
+    damaged[10] ^= 1;
+    let before = probe.list(dir).unwrap();
+    assert!(matches!(
+        store.restore_below(&damaged, &index),
+        Err(SegmentError::InvalidRestore { .. })
+    ));
+    assert_eq!(probe.list(dir).unwrap(), before);
+    assert_eq!(store.start(), 128);
+    assert_eq!(store.restore_below(&data, &index).unwrap(), 0);
+    drop(store);
+
+    let settled = SegmentStore::recover_settling(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry(),
+        SyncPolicy::PerSegment,
+    )
+    .map_err(|failure| failure.error)
+    .unwrap();
+    assert_eq!(settled.cut, None);
+    let mut store = settled.store;
+    assert_eq!(
+        (store.start(), store.written()),
+        (0, u64::try_from(bytes.len()).unwrap())
+    );
+    let mut back = vec![0u8; bytes.len()];
+    store.read(0, &mut back).unwrap();
+    assert_eq!(back, bytes);
+}
+
+/// karyos#1420: `open_indexed_until` asks before each segment and, in
+/// these tests, before each entry of an index after its first. The first
+/// time it is told the time is over it opens nothing and asks no more,
+/// wherever that falls; a scan never told so opens what `open_indexed`
+/// opens.
+#[test]
+fn an_indexed_open_stops_where_its_time_is_over_inside_an_index() {
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stream(22528);
+    {
+        let mut store = SegmentStore::create(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::PerSegment,
+            0,
+        )
+        .unwrap();
+        for at in (0..22528_usize).step_by(2048) {
+            store
+                .append(u64::try_from(at).unwrap(), &bytes[at..at + 2048])
+                .unwrap();
+        }
+        store.close().unwrap();
+    }
+    let view =
+        |store: &SegmentStore<FaultDisk>| (store.start(), store.written(), store.gaps().to_vec());
+    let whole =
+        SegmentStore::open_indexed(disk.clone(), dir, RECORDING, geometry, SyncPolicy::None)
+            .unwrap();
+    let mut asked = 0u64;
+    let never = SegmentStore::open_indexed_until(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry,
+        SyncPolicy::None,
+        &mut || {
+            asked += 1;
+            false
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(view(&never), view(&whole));
+    assert_eq!(view(&never), (0, 22528, Vec::new()));
+    // Three segments of 4, 4 and 3 entries: asked before each segment and
+    // before every entry but each index's first.
+    assert_eq!(asked, 3 + 3 + 3 + 2);
+    for at in 1..=asked {
+        let mut calls = 0u64;
+        let stopped = SegmentStore::open_indexed_until(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::None,
+            &mut || {
+                calls += 1;
+                calls >= at
+            },
+        )
+        .unwrap();
+        assert!(stopped.is_none(), "{at}");
+        assert_eq!(calls, at, "{at}");
+    }
 }

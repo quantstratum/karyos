@@ -939,6 +939,10 @@ fn a_subscription_holds_an_endpoint_per_path() {
     // A host without multicast on its default interface cannot join the
     // first path either: nothing to check there.
     let Ok(subscription) = driver.add_network_subscription(6, &channel) else {
+        crate::test_ports::skipped(
+            "host",
+            "no multicast on the default interface: the first path cannot join",
+        );
         return;
     };
     let (refused, failed) = driver.network_path_counters();
@@ -947,10 +951,9 @@ fn a_subscription_holds_an_endpoint_per_path() {
         // The later path cannot join here (macOS std sockets bind no two
         // sockets to one port, and loopback may refuse the membership):
         // only its failure was exercised.
-        use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "SKIPPED the second path of a_subscription_holds_an_endpoint_per_path: its join failed on this host"
+        crate::test_ports::skipped(
+            "host",
+            "the second path of a_subscription_holds_an_endpoint_per_path: its join failed on this host",
         );
         // Its first path and the SOLICIT endpoint (plan 164).
         assert_eq!(driver.network_held_endpoints(), 2);
@@ -987,6 +990,10 @@ fn every_path_of_a_subscription_carries_its_identity() {
     };
     // As above: a host without multicast has nothing to check.
     let Ok(subscription) = driver.add_network_subscription_as(6, &channel, identity(77, 5)) else {
+        crate::test_ports::skipped(
+            "host",
+            "no multicast on the default interface: the first path cannot join",
+        );
         return;
     };
     for _ in 0..4 {
@@ -1216,6 +1223,10 @@ fn every_path_of_a_conflated_subscription_finds_its_view() {
     let Ok(subscription) =
         driver.add_network_subscription_conflated(6, &channel, Lane::ZERO, CONFIG)
     else {
+        crate::test_ports::skipped(
+            "host",
+            "no multicast on the default interface: the first path cannot join",
+        );
         return;
     };
     let net = driver.net.as_ref().unwrap();
@@ -2324,6 +2335,10 @@ fn a_default_interface_publication_does_not_share_the_solicit_endpoint() {
     // A host without multicast on its default interface cannot join the
     // group: nothing to check there.
     if driver.add_network_subscription(6, &multicast).is_err() {
+        crate::test_ports::skipped(
+            "host",
+            "no multicast on the default interface: the group cannot be joined",
+        );
         return;
     }
     let solicit = driver.network_solicit_endpoints();
@@ -2479,7 +2494,7 @@ fn multicast_joins() -> bool {
             socket.join_multicast_v4(&Ipv4Addr::new(239, 8, 99, 1), &Ipv4Addr::UNSPECIFIED)
         });
     if let Err(error) = &joined {
-        eprintln!("SKIP: no multicast ({error})");
+        crate::test_ports::skipped("host", format_args!("no multicast: {error}"));
     }
     joined.is_ok()
 }
@@ -2822,6 +2837,7 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
             _ => None,
         })
     else {
+        crate::test_ports::skipped("host", "no IPv4 address other than the loopback");
         return;
     };
     let group = SocketAddr::from(([239, 7, 9, 7], free_port()));
@@ -2833,6 +2849,10 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
         karyos_io::sockets::path_interface::path_interface(lan, Ipv4Addr::new(239, 7, 9, 7));
     if via_group.is_none() || via_group != of_lan {
         // The group routes elsewhere on this host: no single interface here.
+        crate::test_ports::skipped(
+            "host",
+            "the group does not route through the interface of this host's address",
+        );
         return;
     }
     let mut driver = driver(ThreadingMode::Shared);

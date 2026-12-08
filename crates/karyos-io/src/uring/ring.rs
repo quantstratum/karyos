@@ -35,7 +35,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use io_uring::{IoUring, Probe, opcode, squeue, types};
 use rustix::net::{AddressFamily, SendFlags, SocketFlags, SocketType};
@@ -44,6 +44,7 @@ use super::ops::{
     CONTROL_SLOTS, CQE_F_MORE, CancelTarget, Cqe, Errno, PushError, RX_NAME_LEN, RingOps,
     RxRingOps, UserData, buffer_id,
 };
+use super::parking::{self, Parking};
 use super::rx::UringRxConfig;
 use super::tx::UringTxConfig;
 use crate::backend::{CapabilityState, OpenError, Reason};
@@ -597,55 +598,83 @@ const PROBE_FILL: u32 = 64;
 /// `-ECANCELED`) or completes with `-EAGAIN`. Control path only.
 ///
 /// `ProbeFailed` carries the errno of the call that failed, or of the
-/// send's completion when it did not park. Its errno is 0 when no call
-/// failed and the kernel gave no answer to report: the sender's buffer
-/// did not fill, the probe's own ring took no entry, or no completion
-/// of the cancelled send came within the probe's wait. None of the
-/// three says that the kernel does not park a send.
+/// send's completion where the kernel refused the send instead of
+/// parking it. A probe that could not conclude is `Inconclusive`, which
+/// says nothing of the kernel: the sender's buffer did not fill, the
+/// probe's own ring took no entry, the send went out (the buffer was not
+/// full after all), or no completion of the cancelled send came within
+/// the probe's wait. For the last two the probe is run once more, on a
+/// pair and a ring of its own; it waits 240 ms at most in all, 20 ms
+/// for a completion before the cancel and 100 ms after it, for each of
+/// its two runs (karyos#1401).
 #[must_use]
 pub fn probe_send_parking() -> CapabilityState {
-    match send_parks() {
-        Ok(()) => CapabilityState::Active,
-        Err(errno) => CapabilityState::Fallback(Reason::ProbeFailed { errno }),
+    probe_with(fill)
+}
+
+/// The probe, its sender filled by `fill` at each of its runs.
+pub(crate) fn probe_with(
+    mut fill: impl FnMut(&OwnedFd) -> Result<u32, Parking>,
+) -> CapabilityState {
+    parking::conclude(|| send_parks(&mut fill)).state()
+}
+
+/// The longest [`probe_send_parking`] waits for completions in all, on
+/// the control path of an open: 240 ms (karyos#1401).
+pub const PROBE_WAIT_BOUND: Duration = parking::WAIT_BOUND;
+
+/// One run of the probe, its sender filled by `fill`.
+pub(crate) fn send_parks(fill: impl FnOnce(&OwnedFd) -> Result<u32, Parking>) -> Parking {
+    match try_send_parks(fill) {
+        Ok(seen) | Err(seen) => seen,
     }
 }
 
-fn send_parks() -> Result<(), i32> {
+fn try_send_parks(fill: impl FnOnce(&OwnedFd) -> Result<u32, Parking>) -> Result<Parking, Parking> {
+    let failed = |errno: i32| Parking::Failed { errno };
     let (sender, _receiver) = rustix::net::socketpair(
         AddressFamily::UNIX,
         SocketType::DGRAM,
         SocketFlags::CLOEXEC,
         None,
     )
-    .map_err(|errno| errno.raw_os_error())?;
+    .map_err(|errno| failed(errno.raw_os_error()))?;
     fill(&sender)?;
-    let ring = IoUring::new(4).map_err(|error| io_errno(&error))?;
+    let ring = IoUring::new(4).map_err(|error| failed(io_errno(&error)))?;
     let mut ring = OsRing::with_ring(ring, sender, false, 1, 64);
     let send = UserData::new(0, 1);
-    ring.push_message(0, 64, None, send).map_err(|_| 0)?;
-    ring.enter().map_err(|errno| errno.0)?;
-    std::thread::sleep(Duration::from_millis(20));
+    ring.push_message(0, 64, None, send)
+        .map_err(|_| Parking::NoEntry)?;
+    ring.enter().map_err(|errno| failed(errno.0))?;
+    std::thread::sleep(parking::PARK_WAIT);
+    let before = completion_of(&mut ring, send);
+    let mut after = None;
+    if before.is_none() {
+        // No completion yet: the send is taken as parked, and cancelled.
+        ring.push_cancel(CancelTarget::One(send), UserData::new(1, 1))
+            .map_err(|_| Parking::NoEntry)?;
+        ring.enter().map_err(|errno| failed(errno.0))?;
+        let deadline = Instant::now() + parking::CANCEL_WAIT;
+        loop {
+            after = completion_of(&mut ring, send);
+            if after.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    // The one place a run's outcome is made (karyos#1401).
+    Ok(Parking::seen(before, after))
+}
+
+/// The result of the completion of `send`, where `ring` holds it now.
+fn completion_of(ring: &mut OsRing, send: UserData) -> Option<i32> {
     let mut cqes = [Cqe::EMPTY; 4];
     let reaped = ring.reap(&mut cqes);
-    if let Some(cqe) = cqes.iter().take(reaped).find(|cqe| cqe.user_data == send) {
-        // Completed without a cancel: it did not park.
-        return Err(cqe.result.checked_neg().unwrap_or(0));
-    }
-    ring.push_cancel(CancelTarget::One(send), UserData::new(1, 1))
-        .map_err(|_| 0)?;
-    ring.enter().map_err(|errno| errno.0)?;
-    for _ in 0..100 {
-        let reaped = ring.reap(&mut cqes);
-        if let Some(cqe) = cqes.iter().take(reaped).find(|cqe| cqe.user_data == send) {
-            return if cqe.result == -125 {
-                Ok(())
-            } else {
-                Err(cqe.result.checked_neg().unwrap_or(0))
-            };
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Err(0)
+    cqes.iter()
+        .take(reaped)
+        .find(|cqe| cqe.user_data == send)
+        .map(|cqe| cqe.result)
 }
 
 /// Fills the send buffer of the probe's `sender` and returns the
@@ -659,20 +688,23 @@ fn send_parks() -> Result<(), i32> {
 ///
 /// # Errors
 ///
-/// The errno of the call that failed; 0 when [`PROBE_FILL`] datagrams
-/// did not fill the buffer.
-pub(crate) fn fill(sender: &OwnedFd) -> Result<u32, i32> {
-    rustix::net::sockopt::set_socket_send_buffer_size(sender, PROBE_SEND_BUFFER)
-        .map_err(|errno| errno.raw_os_error())?;
+/// [`Parking::Failed`] with the errno of the call that failed;
+/// [`Parking::NotFilled`] when [`PROBE_FILL`] datagrams did not fill the
+/// buffer.
+pub(crate) fn fill(sender: &OwnedFd) -> Result<u32, Parking> {
+    let failed = |errno: rustix::io::Errno| Parking::Failed {
+        errno: errno.raw_os_error(),
+    };
+    rustix::net::sockopt::set_socket_send_buffer_size(sender, PROBE_SEND_BUFFER).map_err(failed)?;
     let filler = [0_u8; 64];
     for taken in 0..PROBE_FILL {
         match rustix::net::send(sender, &filler, SendFlags::DONTWAIT) {
             Ok(_) => {}
             Err(rustix::io::Errno::AGAIN) => return Ok(taken),
-            Err(errno) => return Err(errno.raw_os_error()),
+            Err(errno) => return Err(failed(errno)),
         }
     }
-    Err(0)
+    Err(Parking::NotFilled)
 }
 
 /// The buffer group of every RX ring: one group per ring (design 6.2).

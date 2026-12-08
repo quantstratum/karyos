@@ -21,10 +21,14 @@
 //! their protocol, such as `karyos_archive::control`. A derive macro is to
 //! generate them later from schema definitions.
 //!
-//! Internal to the Karyos workspace and unstable in alpha, with no
-//! compatibility promise. The supported API is the `karyos` facade,
-//! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
-//! under its own `0.y.z` rule.
+//! Published on crates.io because `karyos-archive` and `karyos-cluster`
+//! depend on it. It is internal to Karyos and unstable in alpha, with no
+//! compatibility promise, and not supported surface. The supported API, as
+//! the Karyos README lists it: the `karyos` facade, `karyos-client`,
+//! `karyos-archive` and the analysis surface of `karyos-trace`, and the C
+//! ABI under its own `0.y.z` rule; `karyos-cluster-sim` is the public
+//! simulation surface of the Cluster. Depend on the `karyos` facade rather
+//! than on this crate.
 
 #![forbid(unsafe_code)]
 

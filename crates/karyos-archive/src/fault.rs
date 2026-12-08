@@ -49,6 +49,13 @@ pub(crate) enum Survives {
     /// written survive, but a segment's data file keeps only what was
     /// synced. An entry can then outlive the data it covers.
     TornData,
+    /// As [`Survives::TornData`], but a segment's data file keeps the
+    /// length it was written to, and every byte past what was synced reads
+    /// as zeros: a file whose size reached the disk and whose data did not,
+    /// as delayed allocation can leave it (XFS; ext4 without
+    /// `data=ordered`). An entry can then cover zeros of its full length,
+    /// which only a read of the data finds (karyos#1422, ADR-0134).
+    ZeroedData,
 }
 
 /// The bytes under each name, by view, and the units spent.
@@ -60,6 +67,20 @@ pub(crate) struct Snapshot {
     names: Files,
     durable_names: Files,
     used: u64,
+}
+
+impl Snapshot {
+    /// Whether `other` holds the same names and bytes, in both views,
+    /// whatever units were spent between them: a sync of what was synced
+    /// already costs a unit and changes no file.
+    pub(crate) fn same_files(&self, other: &Self) -> bool {
+        self.names == other.names && self.durable_names == other.durable_names
+    }
+
+    /// Whether every name is durable: a crash keeps each file it sees.
+    pub(crate) fn names_durable(&self) -> bool {
+        self.names.keys().eq(self.durable_names.keys())
+    }
 }
 
 /// A shared handle on the in-memory disk.
@@ -126,7 +147,7 @@ impl FaultDisk {
     pub(crate) fn after_crash(&self, survives: Survives) -> Self {
         let fs = self.0.borrow();
         let names = match survives {
-            Survives::Everything | Survives::TornData => &fs.names,
+            Survives::Everything | Survives::TornData | Survives::ZeroedData => &fs.names,
             Survives::Synced => &fs.durable_names,
         };
         let mut restarted = Fs::default();
@@ -139,7 +160,12 @@ impl FaultDisk {
                 Survives::Everything => old.data.clone(),
                 Survives::Synced => old.synced.clone(),
                 Survives::TornData if data_file => old.synced.clone(),
-                Survives::TornData => old.data.clone(),
+                Survives::ZeroedData if data_file => {
+                    let mut kept = old.synced.clone();
+                    kept.resize(old.data.len(), 0);
+                    kept
+                }
+                Survives::TornData | Survives::ZeroedData => old.data.clone(),
             };
             restarted.inodes.push(Inode {
                 synced: data.clone(),
@@ -313,5 +339,122 @@ impl Disk for FaultDisk {
         let inode = fs.names.remove(from).ok_or_else(not_found)?;
         fs.names.insert(to.to_path_buf(), inode);
         Ok(())
+    }
+}
+
+/// What [`Immutable`] answers when asked for a segment file's immutable
+/// attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// It is set.
+    Set,
+    /// It is not set.
+    NotSet,
+    /// It cannot be read.
+    Unreadable,
+    /// The disk has no such attribute.
+    NotRead,
+}
+
+/// Another disk whose segment files (`.seg`, `.idx`) are immutable, as
+/// Linux's attribute makes them, off Linux and without the capability:
+/// opening one for writing fails with `EPERM`; it still opens for
+/// reading, and the other files are as on the disk below. Its answer for
+/// their attribute is `reads` (karyos#1407). The removal of
+/// `refused_removal`, when it names a file, fails with `EPERM` too: a
+/// refusal after an earlier change (karyos#1407 review).
+#[derive(Debug, Clone)]
+pub(crate) struct Immutable<D> {
+    pub(crate) disk: D,
+    pub(crate) reads: Reads,
+    pub(crate) refused_removal: Option<PathBuf>,
+}
+
+/// A segment file: a data or an index file.
+fn is_segment_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "seg" || extension == "idx")
+}
+
+impl<D: Disk> Disk for Immutable<D> {
+    type File = D::File;
+
+    fn create(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.disk.create(path)
+    }
+
+    fn create_new(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.disk.create_new(path)
+    }
+
+    fn open(&mut self, path: &Path) -> io::Result<Self::File> {
+        if is_segment_file(path) {
+            // EPERM, as the kernel answers for an immutable file.
+            return Err(io::Error::from_raw_os_error(1));
+        }
+        self.disk.open(path)
+    }
+
+    fn open_read(&mut self, path: &Path) -> io::Result<Self::File> {
+        self.disk.open_read(path)
+    }
+
+    fn write_at(&mut self, file: &Self::File, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.disk.write_at(file, offset, bytes)
+    }
+
+    fn read_at(&mut self, file: &Self::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.disk.read_at(file, offset, buf)
+    }
+
+    fn len(&mut self, file: &Self::File) -> io::Result<u64> {
+        self.disk.len(file)
+    }
+
+    fn set_len(&mut self, file: &Self::File, len: u64) -> io::Result<()> {
+        self.disk.set_len(file, len)
+    }
+
+    fn sync(&mut self, file: &Self::File) -> io::Result<()> {
+        self.disk.sync(file)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        self.disk.sync_dir(dir)
+    }
+
+    fn list(&mut self, dir: &Path) -> io::Result<Vec<String>> {
+        self.disk.list(dir)
+    }
+
+    fn remove(&mut self, path: &Path) -> io::Result<()> {
+        if self.refused_removal.as_deref() == Some(path) {
+            return Err(io::Error::from_raw_os_error(1));
+        }
+        self.disk.remove(path)
+    }
+
+    fn modified(&mut self, path: &Path) -> io::Result<u64> {
+        self.disk.modified(path)
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn lock(&mut self, file: &Self::File) -> io::Result<()> {
+        self.disk.lock(file)
+    }
+
+    fn immutable(&mut self, path: &Path) -> io::Result<Option<bool>> {
+        if !is_segment_file(path) {
+            return self.disk.immutable(path);
+        }
+        match self.reads {
+            Reads::Set => Ok(Some(true)),
+            Reads::NotSet => Ok(Some(false)),
+            Reads::Unreadable => Err(io::Error::other("flags unreadable")),
+            Reads::NotRead => Ok(None),
+        }
     }
 }

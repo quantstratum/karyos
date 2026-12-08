@@ -47,10 +47,55 @@ const TARGET: i32 = 300;
 /// 30 s (karyos#1355). The two tests of the deadline set their own.
 const STARTUP_TIMEOUT: &str = "120s";
 
+/// The directory of the test `name`, which is the driver's `--dir`.
+///
+/// Its name is short, `kda-<pid>-<eight hex digits of name>`, not the
+/// test's own name: the driver's socket path under it must fit in a Unix
+/// socket address ([`karyos_sys::ipc::SOCKET_PATH_MAX`] bytes), and
+/// with the test's name it did not under a TMPDIR of 43 bytes
+/// (karyos#1421). The socket path is now TMPDIR and at most 33 bytes
+/// (a pid has at most seven digits on Linux), so a TMPDIR of up to 74
+/// bytes fits there; under a longer one that does not fit the test fails
+/// here and says so, by its name. The digits are a hash of `name`, the
+/// same in every run.
 fn dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("karyosd-archive-{}-{name}", std::process::id()));
+    // FNV-1a, 32 bits.
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    let dir = std::env::temp_dir().join(format!("kda-{}-{hash:08x}", std::process::id()));
+    let socket = dir.join(karyos_sys::ipc::SOCKET_NAME);
+    let length = socket.as_os_str().len();
+    assert!(
+        length <= karyos_sys::ipc::SOCKET_PATH_MAX,
+        "test {name}: the driver's socket path {} is {length} bytes long and a Unix socket \
+         address holds {}: run it with a shorter TMPDIR",
+        socket.display(),
+        karyos_sys::ipc::SOCKET_PATH_MAX
+    );
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// Whether this host has no time identity (macOS), in which case the
+/// calling test cannot run and returns. It says so with the line the
+/// Linux gate counts (karyos#1401), written straight to standard error:
+/// libtest keeps an `eprintln!` to itself for a test that passes, so a
+/// silent return read as `ok` in every log. The thread's name is the
+/// test's.
+fn no_time_identity() -> bool {
+    use std::io::Write as _;
+
+    if karyos_sys::host_clock::time_identity().is_ok() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let line = format!(
+        "KARYOS-SKIP host: {}: no time identity on this host\n",
+        thread.name().unwrap_or("?")
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    true
 }
 
 /// A `karyosd` process, killed when the test ends however it ends.
@@ -1249,7 +1294,7 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
     use karyos_archive::integrity::anchor::{LedgerAnchorStore, publish_due};
     use karyos_archive::integrity::time_evidence::{NO_BOUND, entries_dir, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("trace-evidence");
@@ -1485,7 +1530,7 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     use karyos_archive::integrity::anchor::LedgerAnchorStore;
     use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("past-granularity");
@@ -1838,7 +1883,7 @@ fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
     use karyos_archive::disk::StdDisk;
     use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, entries_dir, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     // The wait is longer than this test's feed takes to publish past a
@@ -1953,7 +1998,7 @@ fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
 /// its uncovered ranges.
 #[test]
 fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let granularity = trace_granularity_ns();
@@ -2116,7 +2161,7 @@ enum StartJournal {
 fn karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration() {
     use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     // (the calibration wait, the journal before the start, what the
@@ -2202,7 +2247,7 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     use karyos_archive::disk::StdDisk;
     use karyos_archive::integrity::anchor::LedgerAnchorStore;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("ring-overwrite");
@@ -2687,7 +2732,14 @@ fn karyosd_seals_at_its_start_the_tail_a_crash_left_unsealed() {
         if sealed {
             assert_eq!(lines.len(), 1, "{run}:\n{logged}");
             assert!(lines[0].contains("WARN"), "{run}: {}", lines[0]);
-            for field in ["recordings=2 ", "seals=4 ", "bytes=24576 ", "unread=0"] {
+            for field in [
+                "recordings=2 ",
+                "seals=4 ",
+                "bytes=24576 ",
+                "unread=0 ",
+                "left_recordings=0 ",
+                "left_bytes=0",
+            ] {
                 assert!(lines[0].contains(field), "{run}: {field}: {}", lines[0]);
             }
         } else {
@@ -3748,8 +3800,12 @@ fn karyosd_exits_at_its_startup_deadline_and_starts_again_afterwards() {
         text.starts_with("karyosd: startup deadline missed: the start was not complete after "),
         "{text}"
     );
+    // The step under way: the trust file is read before the agent's
+    // catalog is opened (karyos#1422).
     assert!(
-        text.trim_end().ends_with("past --startup-timeout 2s"),
+        text.trim_end().ends_with(
+            "past --startup-timeout 2s, during the Archive's start, before the open of its catalog"
+        ),
         "{text}"
     );
     assert!(!text.contains(STARTED), "{text}");
@@ -4069,7 +4125,7 @@ fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
     use karyos_protocol::frame::TraceExtension;
     use karyos_sys::log_buffer::AppendOptions;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return None;
     }
     let dir = dir(name);
@@ -4341,4 +4397,59 @@ fn karyosd_reports_its_own_network_trace_records_past_the_granularity() {
         )),
         "{shown}"
     );
+}
+
+/// karyos#1422 (ADR-0134, decision 6): a start whose deadline passes after
+/// the Archive's own start, while `karyosd` reads the calibration journal,
+/// names that read on its deadline line, not the Archive's last step. The
+/// journal's committed position file is a FIFO nobody writes, so the read
+/// waits until `karyosd` exits at its deadline, with status 2. The seal
+/// interval is long so that the agent never reads the journal itself.
+#[test]
+fn karyosd_names_the_calibration_read_when_its_deadline_passes_there() {
+    use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
+
+    if no_time_identity() {
+        return;
+    }
+    let run = TraceClocked::new(
+        "deadline-calibration-read",
+        &[
+            "--startup-timeout",
+            "2s",
+            "--archive-seal-interval",
+            "3600s",
+        ],
+    );
+    std::fs::create_dir_all(&run.journal).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(run.journal.join(DURABLE_FILE))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let log_path = run.root.join("daemon.log");
+    let spawned = Instant::now();
+    let mut daemon = run.start(&run.dir, &log_path);
+    let status = loop {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            spawned.elapsed() < Duration::from_secs(40),
+            "karyosd did not exit at its startup deadline:\n{}",
+            log(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let text = log(&log_path);
+    assert_eq!(status.code(), Some(2), "{text}");
+    assert!(
+        text.trim_end().ends_with(
+            "past --startup-timeout 2s, during the read of the calibration journal, after the Archive's start"
+        ),
+        "{text}"
+    );
+    run.remove();
 }

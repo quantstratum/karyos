@@ -30,7 +30,7 @@ thiserror.workspace = true
 # `client` above for the issuer's discovery document and key set.
 graviola = { version = "=0.4.2", default-features = false }
 serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Signing the tests' tokens, as the issuer stand-in does.
@@ -38,7 +38,7 @@ graviola = { version = "=0.4.2", default-features = false }
 hyper = { version = "=1.12.0", default-features = false, features = ["server", "http1", "client"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
 tokio-rustls = { version = "=0.26.6", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 # The tests' client and the component's runtime on a thread of its own:
 # the same crates and features as above, nothing more.
 rustls = { version = "=0.23.46", default-features = false, features = ["std"] }

@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 ///
 /// The base clock of a [`crate::cluster::ClusterSim`] run. The unpublished
 /// `karyos-sim` has its own `SimClock` for its single-driver simulator,
-/// which also implements the driver's `MonotonicClock`: this crate cannot,
-/// since `karyos-driver` is not published.
+/// which also implements the driver's `MonotonicClock`: this crate does
+/// not, since it has no driver and does not depend on `karyos-driver`.
 #[derive(Debug, Clone, Default)]
 pub struct SimClock {
     now: Arc<AtomicU64>,

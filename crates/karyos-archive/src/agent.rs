@@ -160,6 +160,29 @@ pub struct AgentConfig {
     /// agent stops with those heads pending, reported untrusted by verify
     /// until a later run signs them. Zero waits for nothing.
     pub shutdown_signing_wait: Duration,
+    /// How long the agent's start may have run when it stops sealing the
+    /// tails of the recordings stopped as recovered (karyos#1420;
+    /// [`ArchiveHandle::sealed_at_recovery`]). The sealing asks before it
+    /// opens each recording, while it reads the recording's index files
+    /// to open it, and before it reads each range: once that long has
+    /// passed it seals nothing more, counts what it leaves
+    /// ([`SealedAtRecovery::left_recordings`]) and the start goes on. What
+    /// is left stays unsealed, and later starts go on from where its seals
+    /// end, each within its own budget. A start makes progress only if its
+    /// budget leaves time to open a recording and seal a range of it: an
+    /// open cut by the budget is not resumed, so a recording whose index
+    /// files alone take longer to read than the budget leaves is left
+    /// again, unsealed, by every start with that budget, until a start
+    /// with a longer one (for `karyosd`, a larger `--startup-timeout`)
+    /// opens it. It is counted from the start of the agent's thread, so what
+    /// the start does before the sealing spends it too, and a start that
+    /// has already run that long seals nothing. A range begun is
+    /// finished, so the sealing can run past its time by one range (at
+    /// most 16 MiB) and, when that range is the first of a write longer
+    /// than a range, by one more read of that whole write, which can be
+    /// as long as a segment; an open stops within 1024 index entries.
+    /// `None` seals every tail, however long it takes.
+    pub recovery_seal_budget: Option<Duration>,
 }
 
 impl AgentConfig {
@@ -168,6 +191,14 @@ impl AgentConfig {
     #[inline]
     pub const fn with_shutdown_signing_wait(mut self, wait: Duration) -> Self {
         self.shutdown_signing_wait = wait;
+        self
+    }
+
+    /// This configuration with `recovery_seal_budget` set (karyos#1420).
+    #[must_use]
+    #[inline]
+    pub const fn with_recovery_seal_budget(mut self, budget: Option<Duration>) -> Self {
+        self.recovery_seal_budget = budget;
         self
     }
 
@@ -222,6 +253,7 @@ impl Default for AgentConfig {
             copy_location: None,
             retention_policy: None,
             shutdown_signing_wait: Duration::ZERO,
+            recovery_seal_budget: None,
         }
     }
 }
@@ -1134,6 +1166,130 @@ impl Command {
     }
 }
 
+/// A step of the agent's start, in the order the start runs them
+/// (karyos#1422; ADR-0134, decision 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StartStep {
+    /// The catalog's open, which reads its whole log.
+    Catalog,
+    /// The retention log's open.
+    Retention,
+    /// The integrity journal's open, which reads and checks its whole
+    /// chain.
+    IntegrityJournal,
+    /// The chaining of catalog records an earlier run left unchained.
+    ChainRepair,
+    /// The reconcile of offloaded recordings, which recovers each one's
+    /// store whole.
+    OffloadReconcile,
+    /// The retention policy book's open.
+    PolicyBook,
+    /// The settle of a recording a crash left open.
+    Settle {
+        /// The recording.
+        recording: u64,
+        /// Its sync policy, which bounds what the settle reads whole.
+        policy: SyncPolicy,
+    },
+    /// The chaining of the settle's stops.
+    SettleChained,
+    /// The reconcile of purges a crash cut short.
+    PurgeReconcile,
+    /// The check of every recording's seals against its files.
+    SealedRanges,
+    /// The sealing of the recordings stopped as recovered (ADR-0132).
+    SealRecovered,
+    /// The check of the recordings sealed up to a recorded loss.
+    UnsealedLosses,
+    /// The chaining of the configured retention policy.
+    ConfiguredPolicy,
+}
+
+impl core::fmt::Display for StartStep {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Catalog => write!(f, "the open of the catalog"),
+            Self::Retention => write!(f, "the open of the retention log"),
+            Self::IntegrityJournal => write!(
+                f,
+                "the open of the integrity journal, which reads and checks its whole chain"
+            ),
+            Self::ChainRepair => write!(
+                f,
+                "the chaining of catalog records an earlier run left unchained"
+            ),
+            Self::OffloadReconcile => write!(
+                f,
+                "the reconcile of offloaded recordings, which reads each one's local segments whole"
+            ),
+            Self::PolicyBook => write!(f, "the open of the retention policy book"),
+            Self::Settle { recording, policy } => {
+                write!(
+                    f,
+                    "the settle of recording {recording}, left open by a crash, "
+                )?;
+                match policy.unsynced_segments() {
+                    Some(1) => write!(
+                        f,
+                        "which reads its last segment whole and the indexes of the others"
+                    )?,
+                    Some(whole) => write!(
+                        f,
+                        "which reads its last {whole} segments whole and the indexes of the others"
+                    )?,
+                    None => write!(f, "which reads it whole (sync policy none)")?,
+                }
+                write!(
+                    f,
+                    "; the recordings settled before it stay settled, and the next start reads this one again"
+                )
+            }
+            Self::SettleChained => write!(f, "the chaining of the settle's stops"),
+            Self::PurgeReconcile => write!(f, "the reconcile of purges a crash cut short"),
+            Self::SealedRanges => {
+                write!(f, "the check of every recording's seals against its files")
+            }
+            Self::SealRecovered => {
+                write!(f, "the sealing of the recordings stopped as recovered")
+            }
+            Self::UnsealedLosses => {
+                write!(
+                    f,
+                    "the check of the recordings sealed up to a recorded loss"
+                )
+            }
+            Self::ConfiguredPolicy => {
+                write!(f, "the chaining of the configured retention policy")
+            }
+        }
+    }
+}
+
+/// The step the agent's start is in, for a caller that stops waiting for
+/// the start ([`ArchiveHandle::spawn_observed`]; karyos#1422). Cloned, it
+/// is the same: the agent sets it as its start goes on.
+#[derive(Debug, Clone, Default)]
+pub struct StartProgress(Arc<std::sync::Mutex<Option<StartStep>>>);
+
+impl StartProgress {
+    /// The step the start is in, or `None` before its first.
+    #[must_use]
+    pub fn step(&self) -> Option<StartStep> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn set(&self, step: StartStep) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(step);
+    }
+}
+
 /// The host's handle on a running agent.
 #[derive(Debug)]
 pub struct ArchiveHandle {
@@ -1456,7 +1612,7 @@ impl ArchiveHandle {
         D: Disk + Clone + Send + 'static,
         D::File: Send,
     {
-        Self::spawn_with(disk, dir, config, None)
+        Self::spawn_with(disk, dir, config, None, StartProgress::default())
     }
 
     /// As [`ArchiveHandle::spawn`], with the heads of the integrity journal
@@ -1478,7 +1634,29 @@ impl ArchiveHandle {
         D: Disk + Clone + Send + 'static,
         D::File: Send,
     {
-        Self::spawn_with(disk, dir, config, Some(signing))
+        Self::spawn_with(disk, dir, config, Some(signing), StartProgress::default())
+    }
+
+    /// As [`ArchiveHandle::spawn`], or [`ArchiveHandle::spawn_signing`]
+    /// with `signing`, setting `progress` to each step of the start as it
+    /// begins: a caller that stops waiting can say which step was under
+    /// way (karyos#1422).
+    ///
+    /// # Errors
+    ///
+    /// As [`ArchiveHandle::spawn_signing`].
+    pub fn spawn_observed<D>(
+        disk: D,
+        dir: &Path,
+        config: AgentConfig,
+        signing: Option<ArchiveSigning>,
+        progress: StartProgress,
+    ) -> Result<Self, AgentError>
+    where
+        D: Disk + Clone + Send + 'static,
+        D::File: Send,
+    {
+        Self::spawn_with(disk, dir, config, signing, progress)
     }
 
     fn spawn_with<D>(
@@ -1486,6 +1664,7 @@ impl ArchiveHandle {
         dir: &Path,
         config: AgentConfig,
         signing: Option<ArchiveSigning>,
+        progress: StartProgress,
     ) -> Result<Self, AgentError>
     where
         D: Disk + Clone + Send + 'static,
@@ -1515,6 +1694,7 @@ impl ArchiveHandle {
             events: events_in,
             replay_ends: replay_ends_in,
             counts: Arc::clone(&counts),
+            progress,
         };
         let thread = std::thread::Builder::new()
             .name("karyos-archive".to_owned())
@@ -2077,6 +2257,13 @@ impl ArchiveHandle {
     /// up to the loss, and listed by
     /// [`ArchiveHandle::sealing_stopped_at_start`]. A failure of the
     /// journal ends the start. All zero without a `seal_interval`.
+    ///
+    /// With [`AgentConfig::recovery_seal_budget`] the start seals only
+    /// until it has run that long: the recordings it did not seal to
+    /// their end by then stay unsealed, are counted in `left_recordings`
+    /// with at most their bytes in `left_bytes`, and a later start goes
+    /// on from them (karyos#1420). The sealing then never keeps a start
+    /// from completing; it is not all there is to a start.
     #[must_use]
     pub fn sealed_at_recovery(&self) -> SealedAtRecovery {
         self.counts
@@ -2307,6 +2494,8 @@ struct Outbox {
     events: SyncSender<Event>,
     replay_ends: SyncSender<ReplayEnded>,
     counts: Arc<Counts>,
+    /// The step the start is in (karyos#1422).
+    progress: StartProgress,
 }
 
 impl Outbox {
@@ -2629,6 +2818,8 @@ fn run<D>(
 {
     let epoch = Instant::now();
     let now = || u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    let progress = &outbox.progress;
+    progress.set(StartStep::Catalog);
     let mut catalog = match Catalog::open(disk.clone(), &dir) {
         Ok(opened) => opened.catalog,
         Err(error) => {
@@ -2636,6 +2827,7 @@ fn run<D>(
             return;
         }
     };
+    progress.set(StartStep::Retention);
     let mut retention = match retention::open(&disk, &dir) {
         Ok(retention) => retention,
         Err(error) => {
@@ -2653,6 +2845,7 @@ fn run<D>(
     let _ = &mut retention;
     // Collected before the settle, so the stops recovery appends are
     // chained too, before the start is reported.
+    progress.set(StartStep::IntegrityJournal);
     let mut integrity = match config.seal_interval.map(|interval| {
         Integrity::open(
             disk.clone(),
@@ -2674,6 +2867,7 @@ fn run<D>(
     // A catalog record an earlier run left without its chain record is
     // chained before the catalog changes again (karyos#1365).
     if let Some(integrity) = integrity.as_mut() {
+        progress.set(StartStep::ChainRepair);
         match chain_unchained(&mut catalog, &mut integrity.journal) {
             Ok(repair) => {
                 let counts = &outbox.counts;
@@ -2705,6 +2899,7 @@ fn run<D>(
     if let Some(integrity) = integrity.as_mut()
         && integrity.journal.tiered()
     {
+        progress.set(StartStep::OffloadReconcile);
         match reconcile_offloads(&disk, &dir, integrity, &catalog) {
             Ok(pending) => {
                 for one in pending {
@@ -2730,6 +2925,7 @@ fn run<D>(
     let mut config = config;
     let mut book = None;
     if let (Some(policy), Some(integrity)) = (config.retention_policy, integrity.as_mut()) {
+        progress.set(StartStep::PolicyBook);
         match crate::integrity::retention::PolicyBook::open(
             disk.clone(),
             &dir,
@@ -2758,7 +2954,8 @@ fn run<D>(
     // read once, only if one is found.
     let mut found = Vec::new();
     let mut records: Option<Vec<crate::integrity::SealRecord>> = None;
-    let settled = catalog.settle_checked(now(), |id, position, reason| {
+    let starting = |recording, policy| progress.set(StartStep::Settle { recording, policy });
+    let settled = catalog.settle_reporting(now(), starting, |id, position, reason| {
         let Some(integrity) = integrity.as_mut() else {
             return Ok::<_, AgentError>(());
         };
@@ -2811,6 +3008,7 @@ fn run<D>(
         outbox.send(Event::IndexShortened(damage));
     }
     if let Some(integrity) = integrity.as_mut() {
+        progress.set(StartStep::SettleChained);
         for change in catalog.take_changes() {
             if let Err(error) = integrity.journal.record_catalog_change(
                 change.recording,
@@ -2853,6 +3051,7 @@ fn run<D>(
     };
     // Before the first command: a purge a crash cut short is completed or
     // cancelled before any retry reaches it (karyos#1121 review).
+    progress.set(StartStep::PurgeReconcile);
     unrecovered.extend(state.reconcile_purges());
     unrecovered.sort_by_key(|one| (one.recording, one.cause));
     if let Ok(mut reported) = outbox.counts.unrecovered_at_start.lock() {
@@ -2862,6 +3061,7 @@ fn run<D>(
     // directory lists, after the settle and the purges, which both change
     // them: reported, and never a condition of the start (karyos#1376).
     if let Some(integrity) = state.integrity.as_mut() {
+        progress.set(StartStep::SealedRanges);
         let purging = state.retention.outstanding();
         match sealed_missing_at_start(
             &mut state.disk,
@@ -2886,11 +3086,16 @@ fn run<D>(
     // the catalog's records are chained, so each seal follows its
     // recording's stop in the chain, and after the purges.
     if let Some(integrity) = state.integrity.as_mut() {
+        progress.set(StartStep::SealRecovered);
+        // Counted from the start of this thread: what the start did
+        // before the sealing has spent its time too (karyos#1420).
+        let budget = config.recovery_seal_budget;
         match seal_recovered(
             &state.disk,
             &state.dir,
             &state.catalog,
             &mut integrity.journal,
+            || budget.is_some_and(|budget| epoch.elapsed() >= budget),
         ) {
             Ok(sealed) => {
                 if let Ok(mut reported) = outbox.counts.sealed_at_recovery.lock() {
@@ -2906,6 +3111,7 @@ fn run<D>(
     // The stopped recordings whose seals end at a loss they recorded:
     // reported at every start, and never a condition of it (karyos#1380).
     if let Some(integrity) = state.integrity.as_ref() {
+        progress.set(StartStep::UnsealedLosses);
         let unsealed =
             unsealed_past_a_loss(&state.disk, &state.dir, &state.catalog, &integrity.journal);
         if let Ok(mut reported) = outbox.counts.unsealed_at_start.lock() {
@@ -2915,6 +3121,7 @@ fn run<D>(
     if let Some((mut book, policy)) = book
         && let Some(integrity) = state.integrity.as_mut()
     {
+        progress.set(StartStep::ConfiguredPolicy);
         match book.record_configured(policy, &mut integrity.journal) {
             Ok(recorded) => state.config.retention_policy = Some(recorded),
             Err(error) => {
@@ -5637,7 +5844,10 @@ struct OffloadPending {
 /// Finishes, at start, every offload of a tiered Archive a crash cut
 /// short (ADR-0104, decision 4): each offloaded recording's data files
 /// below its offloaded end are released from immutability first, then,
-/// with a copy catalog, its store is recovered and
+/// with a copy catalog, its store is opened as
+/// [`SegmentStore::open_stopped`] opens it (read-only where nothing needs
+/// a recovery write, so immutable segments above the floor stay as they
+/// are; karyos#1407) and
 /// [`crate::integrity::tiering::Tiering::reconcile`] uncounts the local
 /// copy, raises the start and removes the files; without one, only the
 /// start is raised. A recording whose release, recovery or reconcile
@@ -5715,14 +5925,15 @@ fn reconcile_offloads<D: Disk + Clone>(
                 crate::integrity::copies::ImmutabilityBackend::release(&mut backend, path)?;
             }
             if let Some((copies, local)) = integrity.copies.as_mut() {
-                let mut store = SegmentStore::recover(
+                // Read-only where no recovery write is needed: the segments
+                // above the floor may be immutable (karyos#1407).
+                let mut store = SegmentStore::open_stopped(
                     disk.clone(),
                     dir,
                     id,
                     recording.geometry,
                     recording.policy,
-                )?
-                .store;
+                )?;
                 // The destination plays no part after the offload record.
                 Tiering {
                     local: *local,
@@ -6419,6 +6630,28 @@ const RECOVERY_SEAL_RANGE: u64 = 4096;
 /// before its seal, not when the write ends. The memory a start uses is
 /// one range, whatever the writes are.
 ///
+/// `spent` says whether the start's time for this sealing is over
+/// ([`AgentConfig::recovery_seal_budget`]; karyos#1420). It is asked
+/// before each recording's store is opened, while it is opened (before
+/// each segment's index file and every 1024 entries of one: the open
+/// reads every index file of the recording), and before each range is
+/// read, and once it has said so nothing more is opened, read or sealed:
+/// the recordings left, and at most how many bytes of them, are counted
+/// ([`SealedAtRecovery::left_recordings`]) with the recording it was at
+/// and the seals it kept of it ([`SealedAtRecovery::over_at`],
+/// [`SealedAtRecovery::over_at_seals`]), and they stay unsealed until a later
+/// start goes on from where the journal says their seals end. An
+/// open the budget cuts is not resumed: the next start reads the
+/// recording's index files again from the first, so a recording whose
+/// index files alone outlast the time a start leaves for them is left by
+/// every start with that time. A
+/// range begun is finished, so the sealing can run past its time by one
+/// range and, when that range is the first of a write longer than a
+/// range, by one more read of that whole write (up to a segment). A
+/// recording not reached is counted to its stop: only its
+/// store says where a loss it recorded is, so the count of what is left
+/// is an upper bound.
+///
 /// # Errors
 ///
 /// The journal's: nothing more is sealed, and the start ends.
@@ -6427,8 +6660,11 @@ fn seal_recovered<D: Disk + Clone>(
     dir: &Path,
     catalog: &Catalog<D>,
     journal: &mut IntegrityJournal<D>,
+    mut spent: impl FnMut() -> bool,
 ) -> Result<SealedAtRecovery, AgentError> {
     let mut done = SealedAtRecovery::default();
+    // Once the time is over it stays over, and nothing asks again.
+    let mut over = false;
     for recording in catalog.recordings() {
         let Some(stop) = recording
             .stop
@@ -6440,15 +6676,45 @@ fn seal_recovered<D: Disk + Clone>(
         if sealed >= stop.position {
             continue;
         }
-        let Ok(mut store) = SegmentStore::open_indexed(
+        over = over || spent();
+        if over {
+            done.over_at = done.over_at.or(Some(recording.id));
+            // Not opened: to its stop, whatever loss it recorded.
+            done.left_recordings = done.left_recordings.saturating_add(1);
+            done.left_bytes = done
+                .left_bytes
+                .saturating_add(stop.position.saturating_sub(sealed));
+            continue;
+        }
+        // The open reads the recording's index files, and asks too: a
+        // large recording's indexes are not read past the time.
+        let opened = SegmentStore::open_indexed_until(
             disk.clone(),
             dir,
             recording.id,
             recording.geometry,
             SyncPolicy::None,
-        ) else {
-            done.unread = done.unread.saturating_add(1);
-            continue;
+            &mut || {
+                over = over || spent();
+                over
+            },
+        );
+        let mut store = match opened {
+            Ok(Some(store)) => store,
+            // The time ran out while its indexes were read: not opened,
+            // and counted as one not reached, to its stop.
+            Ok(None) => {
+                done.over_at = done.over_at.or(Some(recording.id));
+                done.left_recordings = done.left_recordings.saturating_add(1);
+                done.left_bytes = done
+                    .left_bytes
+                    .saturating_add(stop.position.saturating_sub(sealed));
+                continue;
+            }
+            Err(_) => {
+                done.unread = done.unread.saturating_add(1);
+                continue;
+            }
         };
         let end = store
             .gaps()
@@ -6457,7 +6723,19 @@ fn seal_recovered<D: Disk + Clone>(
             .map_or(stop.position, |(from, _)| stop.position.min(*from));
         let segment_length = recording.geometry.segment_length();
         let mut at = sealed;
+        // The seals of this recording this start keeps.
+        let mut kept = 0u64;
         while at < end {
+            over = over || spent();
+            if over {
+                if done.over_at.is_none() {
+                    done.over_at = Some(recording.id);
+                    done.over_at_seals = kept;
+                }
+                done.left_recordings = done.left_recordings.saturating_add(1);
+                done.left_bytes = done.left_bytes.saturating_add(end.saturating_sub(at));
+                break;
+            }
             let boundary = recording
                 .geometry
                 .base_of(at)
@@ -6478,6 +6756,7 @@ fn seal_recovered<D: Disk + Clone>(
                 done.recordings = done.recordings.saturating_add(1);
             }
             done.seals = done.seals.saturating_add(1);
+            kept = kept.saturating_add(1);
             done.bytes = done.bytes.saturating_add(next.saturating_sub(at));
             at = next;
         }

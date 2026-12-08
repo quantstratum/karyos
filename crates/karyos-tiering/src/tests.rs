@@ -55,12 +55,23 @@ struct Seen {
     heads: Vec<String>,
     /// The query of each GET.
     gets: Vec<String>,
+    /// PUTs answered before every later one fails with a 500, if set.
+    fail_puts_after: Option<u64>,
 }
 
 /// An S3 stand-in: PUT stores (only with the right SHA-256 checksum, as
 /// S3 checks it and requires one under object lock), GET answers, over
 /// TLS 1.3. Returns its port.
 fn stand_in(seen: Arc<Mutex<Seen>>) -> u16 {
+    serve(seen, Arc::default()).0
+}
+
+/// [`stand_in`], ending once `stop` is set and a connection wakes it:
+/// its port and its thread.
+fn serve(
+    seen: Arc<Mutex<Seen>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> (u16, std::thread::JoinHandle<()>) {
     let config =
         rustls::ServerConfig::builder_with_provider(Arc::new(rustls_graviola::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -74,8 +85,11 @@ fn stand_in(seen: Arc<Mutex<Seen>>) -> u16 {
     let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let Ok(mut tcp) = stream else { return };
             let mut tls = rustls::ServerConnection::new(Arc::clone(&config)).unwrap();
             let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
@@ -126,6 +140,9 @@ fn stand_in(seen: Arc<Mutex<Seen>>) -> u16 {
                 "PUT" if checksum.as_deref() != Some(checksum_sha256(&body).as_str()) => {
                     seen.bad_checksums += 1;
                     ("400 Bad Request", Vec::new())
+                }
+                "PUT" if seen.fail_puts_after.is_some_and(|after| seen.puts >= after) => {
+                    ("500 Internal Server Error", Vec::new())
                 }
                 "PUT" => {
                     seen.puts += 1;
@@ -180,7 +197,40 @@ fn stand_in(seen: Arc<Mutex<Seen>>) -> u16 {
             let _ = tls.complete_io(&mut tcp);
         }
     });
-    port
+    (port, thread)
+}
+
+/// A stand-in that ends when dropped (the Linux tests' only).
+#[cfg(target_os = "linux")]
+struct StandIn {
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl StandIn {
+    fn start(seen: Arc<Mutex<Seen>>) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (port, thread) = serve(seen, Arc::clone(&stop));
+        Self {
+            port,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        // The connection that wakes its accept.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 fn config(port: u16, object_lock: bool) -> S3Config {
@@ -411,4 +461,397 @@ fn a_read_back_names_the_version_the_put_wrote() {
         gets[0].split('&').any(|pair| pair == "versionId=v1"),
         "{gets:?}"
     );
+}
+
+/// karyos#1407: `karyos-tiering offload` and `restore` of a recording
+/// whose segment data files carry the immutable attribute, as a sealed
+/// close leaves them, and one that needs a recovery write. The tool runs
+/// in this process, from its command line through [`tool::run`] to the S3
+/// stand-in: not the binary. Ignored by default: run them with
+/// `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE scripts/linux-test.sh -p
+/// karyos-tiering --lib -- --ignored immutable`. They fail, rather than
+/// skip, without the capability or on a file system with no immutable
+/// flag (ext4, xfs and btrfs have it; tmpfs does not).
+#[cfg(target_os = "linux")]
+mod immutable {
+    use std::num::NonZeroU32;
+    use std::path::Path;
+
+    use karyos_archive::catalog::{
+        Catalog, NewRecording, SourceIncarnation, StopReason, StreamFormat,
+    };
+    use karyos_archive::disk::{Disk as _, StdDisk};
+    use karyos_archive::integrity::SealKind;
+    use karyos_archive::integrity::copies::{
+        ArrivalProfile, CopyCatalog, CopyRecord, CopyState, Enforcement, ImmutabilityBackend as _,
+        ImmutableAttribute,
+    };
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::segment::{Geometry, SegmentStore, SyncPolicy};
+
+    use super::*;
+
+    const LOCAL: [u8; 32] = [10; 32];
+    const REPLICA: [u8; 32] = [30; 32];
+
+    /// Releases every file's attribute and removes the directory and the
+    /// credentials, whether the test passes or fails.
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(entries) = std::fs::read_dir(&self.0) {
+                for entry in entries.flatten() {
+                    let _ = ImmutableAttribute.release(&entry.path());
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_file(self.0.with_extension("credentials"));
+        }
+    }
+
+    /// An Archive in a new directory with one stopped recording of six
+    /// 64-byte writes over three 128-byte segments, each sealed, its
+    /// local copy at [`LOCAL`] and one replica, as `karyos-archive`'s
+    /// offline tests build it, on the operating system's files. `damage`
+    /// puts bytes past the last write, which a recovery cuts. Each data
+    /// file then takes the immutable attribute, as a sealed close gives
+    /// it. The directory and the recording's id.
+    fn archive(name: &str, damage: bool) -> (PathBuf, u64) {
+        archive_with(name, damage, true)
+    }
+
+    /// The archive of [`archive`], its segments' attribute set only with
+    /// `attribute` (which needs `CAP_LINUX_IMMUTABLE`).
+    fn archive_with(name: &str, damage: bool, attribute: bool) -> (PathBuf, u64) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "karyos-tiering-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let geometry = Geometry::new(64, 128).unwrap();
+        let mut catalog = Catalog::open(StdDisk, &dir).unwrap().catalog;
+        let id = catalog
+            .start(NewRecording {
+                stream_id: 1,
+                session_id: 7,
+                channel: b"tiering",
+                start: 0,
+                start_time_ns: 5,
+                geometry,
+                policy: SyncPolicy::PerSegment,
+                format: StreamFormat {
+                    lane: Default::default(),
+                    initial_term_id: -3,
+                    mtu: NonZeroU32::new(1408).unwrap(),
+                    source: SourceIncarnation {
+                        driver: [1, 2],
+                        registration: 3,
+                        incarnation: 1,
+                    },
+                },
+                required: false,
+            })
+            .unwrap();
+        let mut store =
+            SegmentStore::create(StdDisk, &dir, id, geometry, SyncPolicy::None, 0).unwrap();
+        for index in 0..6u8 {
+            store.append(u64::from(index) * 64, &[index; 64]).unwrap();
+        }
+        store.close_synced().unwrap();
+        catalog.stop(id, 384, 9, StopReason::Normal, false).unwrap();
+        drop(catalog);
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        for segment in 0..3u8 {
+            let mut bytes = vec![segment * 2; 64];
+            bytes.extend([segment * 2 + 1; 64]);
+            journal
+                .seal_segment(id, u64::from(segment) * 128, &bytes, true)
+                .unwrap();
+        }
+        let mut copies = CopyCatalog::open(StdDisk, &dir, &mut journal).unwrap();
+        for (location, enforcement) in [
+            (LOCAL, Enforcement::ImmutableAttribute),
+            (REPLICA, Enforcement::Unsupported),
+        ] {
+            copies
+                .record(
+                    CopyRecord {
+                        sequence: 0,
+                        recording: id,
+                        start: 0,
+                        end: 384,
+                        location,
+                        digest: [1; 32],
+                        retain_until_ns: 0,
+                        state: CopyState::Verified,
+                        enforcement,
+                        profile: ArrivalProfile::Local,
+                    },
+                    &mut journal,
+                )
+                .unwrap();
+        }
+        drop(copies);
+        drop(journal);
+        if damage {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(segment(&dir, id, 256))
+                .unwrap();
+            file.write_all(&[9u8; 8]).unwrap();
+        }
+        for base in [0, 128, 256].into_iter().filter(|_| attribute) {
+            assert_eq!(
+                ImmutableAttribute
+                    .enforce(&segment(&dir, id, base), 0)
+                    .unwrap(),
+                Enforcement::ImmutableAttribute,
+                "the process needs CAP_LINUX_IMMUTABLE and {} on a file system with the immutable flag",
+                dir.display()
+            );
+        }
+        std::fs::write(dir.with_extension("credentials"), "AKIDEXAMPLE\nsecret\n").unwrap();
+        (dir, id)
+    }
+
+    /// The data file of `id`'s segment at `base`.
+    fn segment(dir: &Path, id: u64, base: u64) -> PathBuf {
+        dir.join(format!("{id:016x}-{base:016x}.seg"))
+    }
+
+    /// The tool's command line for `command` on `dir`'s recording `id`,
+    /// against the stand-in on `port`.
+    fn line(command: &str, dir: &Path, id: u64, port: u16) -> Vec<String> {
+        vec![
+            command.to_owned(),
+            "--dir".to_owned(),
+            dir.display().to_string(),
+            "--recording".to_owned(),
+            id.to_string(),
+            "--location".to_owned(),
+            "0a".repeat(32),
+            "--endpoint".to_owned(),
+            format!("https://localhost:{port}"),
+            "--path-style".to_owned(),
+            "--bucket".to_owned(),
+            "archive".to_owned(),
+            "--region".to_owned(),
+            "test-1".to_owned(),
+            "--roots".to_owned(),
+            fixture("ca.pem").display().to_string(),
+            "--credentials".to_owned(),
+            dir.with_extension("credentials").display().to_string(),
+            "--min-copies".to_owned(),
+            "2".to_owned(),
+            "--accept-downgrade-break".to_owned(),
+        ]
+    }
+
+    /// The tool's exit status and report.
+    fn run(args: &[String]) -> (i32, String) {
+        let mut out = Vec::new();
+        let code = tool::run(args, &mut out);
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    /// `id`'s records of `kind`, as ranges.
+    fn records(dir: &Path, id: u64, kind: SealKind) -> Vec<(u64, u64)> {
+        let mut journal = IntegrityJournal::open(StdDisk, dir).unwrap().journal;
+        let mut ranges: Vec<(u64, u64)> = journal
+            .records()
+            .unwrap()
+            .iter()
+            .filter(|record| record.kind == kind && record.subject == id)
+            .map(|record| (record.start, record.end))
+            .collect();
+        ranges.sort_unstable();
+        ranges
+    }
+
+    /// Every file of `dir`: its name, its bytes and whether it carries
+    /// the immutable attribute.
+    fn directory(dir: &Path) -> Vec<(String, Vec<u8>, Option<bool>)> {
+        let mut files: Vec<(String, Vec<u8>, Option<bool>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    std::fs::read(&path).unwrap(),
+                    StdDisk.immutable(&path).unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// `id`'s segment files in `dir`, by name.
+    fn segment_files(dir: &Path, id: u64) -> Vec<String> {
+        let prefix = format!("{id:016x}-");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| {
+                name.starts_with(&prefix) && (name.ends_with(".seg") || name.ends_with(".idx"))
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Conditions 2 and 3: the offload works, chains one offload record
+    /// per segment it moved, removes those segments' files and leaves the
+    /// attribute on the segment that stays; the restore brings them back,
+    /// without the attribute, and leaves it on the segment that stayed.
+    #[test]
+    #[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+    fn the_tool_offloads_and_restores_a_recording_whose_segments_are_immutable() {
+        let (dir, id) = archive("offload-immutable", false);
+        let _cleanup = Cleanup(dir.clone());
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let stand_in = StandIn::start(Arc::clone(&seen));
+
+        let (code, text) = run(&line("offload", &dir, id, stand_in.port));
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+        for (start, end) in [(0, 128), (128, 256)] {
+            assert!(
+                text.contains(&format!("offloaded recording {id} [{start}, {end})")),
+                "{text}"
+            );
+        }
+        assert_eq!(records(&dir, id, SealKind::Offload), [(0, 128), (128, 256)]);
+        assert_eq!(records(&dir, id, SealKind::Restore), []);
+        assert_eq!(
+            segment_files(&dir, id),
+            [
+                format!("{id:016x}-{:016x}.idx", 256),
+                format!("{id:016x}-{:016x}.seg", 256)
+            ]
+        );
+        assert_eq!(
+            StdDisk.immutable(&segment(&dir, id, 256)).unwrap(),
+            Some(true)
+        );
+        assert!(seen.lock().unwrap().puts > 0);
+
+        let (code, text) = run(&line("restore", &dir, id, stand_in.port));
+        assert_eq!(code, 0, "{text}");
+        for (start, end) in [(0, 128), (128, 256)] {
+            assert!(
+                text.contains(&format!("restored recording {id} [{start}, {end})")),
+                "{text}"
+            );
+        }
+        assert_eq!(records(&dir, id, SealKind::Restore), [(0, 128), (128, 256)]);
+        assert_eq!(segment_files(&dir, id).len(), 6);
+        for (base, set) in [(0, false), (128, false), (256, true)] {
+            assert_eq!(
+                StdDisk.immutable(&segment(&dir, id, base)).unwrap(),
+                Some(set),
+                "{base}"
+            );
+        }
+    }
+
+    /// The tool's note that the directory is now tiered.
+    const NOTE: &str =
+        "note: this directory becomes unreadable by builds before ADR-0104 (seal kinds 9 and 10)\n";
+
+    /// karyos#1407 review: an offload that chains its first segment and then
+    /// fails an upload is refused, and its report still says the directory
+    /// became tiered. Needs no capability: no attribute is set.
+    #[test]
+    fn an_offload_that_tiers_the_directory_and_then_fails_still_prints_the_note() {
+        let (dir, id) = archive_with("offload-fails-after-one", false, false);
+        let _cleanup = Cleanup(dir.clone());
+        // Two PUTs a segment: the second segment's fail.
+        let seen = Arc::new(Mutex::new(Seen {
+            fail_puts_after: Some(2),
+            ..Seen::default()
+        }));
+        let stand_in = StandIn::start(Arc::clone(&seen));
+
+        let (code, text) = run(&line("offload", &dir, id, stand_in.port));
+        assert_eq!(code, tool::EXIT_REFUSED, "{text}");
+        assert!(text.starts_with(NOTE), "{text}");
+        assert_eq!(text.matches(NOTE).count(), 1, "{text}");
+        assert!(text.contains("karyos-tiering: refused: "), "{text}");
+        assert_eq!(records(&dir, id, SealKind::Offload), [(0, 128)]);
+        assert_eq!(seen.lock().unwrap().puts, 2);
+    }
+
+    /// Condition 4, in the tool: a recording that needs a recovery write
+    /// and whose data files are immutable is refused, named with what was
+    /// read of the attribute, and its report is that refusal alone;
+    /// nothing is put, and the directory is as it was, every name, byte
+    /// and attribute (once the first open has created the empty ledgers a
+    /// karyosd start leaves).
+    #[test]
+    #[ignore = "needs CAP_LINUX_IMMUTABLE: scripts/linux-test.sh with KARYOS_LINUX_CAPS=LINUX_IMMUTABLE"]
+    fn the_tool_refuses_a_recovery_write_on_immutable_segments_and_keeps_the_attribute() {
+        let (dir, id) = archive("offload-immutable-damaged", true);
+        let _cleanup = Cleanup(dir.clone());
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let stand_in = StandIn::start(Arc::clone(&seen));
+        let length = std::fs::metadata(segment(&dir, id, 256)).unwrap().len();
+        // The first open of a directory no karyosd has run in creates the
+        // retention ledgers it reads, empty: what a karyosd start leaves.
+        let fixture = directory(&dir);
+        drop(
+            karyos_archive::integrity::tiering_offline::Offline::open(
+                StdDisk,
+                &dir,
+                Box::new(ImmutableAttribute),
+            )
+            .unwrap(),
+        );
+        let opened = directory(&dir);
+        let created: Vec<(String, Vec<u8>, Option<bool>)> = opened
+            .iter()
+            .filter(|file| !fixture.contains(file))
+            .cloned()
+            .collect();
+        assert_eq!(
+            created,
+            [
+                ("holds.kyp".to_owned(), Vec::new(), Some(false)),
+                ("operations.kyo".to_owned(), Vec::new(), Some(false)),
+                ("policies.kyl".to_owned(), Vec::new(), Some(false)),
+            ]
+        );
+        assert_eq!(opened.len(), fixture.len() + 3);
+
+        let (code, text) = run(&line("offload", &dir, id, stand_in.port));
+        assert_eq!(code, tool::EXIT_REFUSED, "{text}");
+        assert_eq!(
+            text,
+            format!(
+                "karyos-tiering: refused: recording {id} needs a recovery write, which was refused (Operation not permitted (os error 1)): the immutable attribute is set on {} and 2 other segment files; nothing was changed\n",
+                segment(&dir, id, 0).display()
+            )
+        );
+        assert_eq!(seen.lock().unwrap().puts, 0);
+        // Nothing in the directory changed: every name, byte and attribute.
+        assert_eq!(directory(&dir), opened);
+        assert_eq!(records(&dir, id, SealKind::Offload), []);
+        assert_eq!(segment_files(&dir, id).len(), 6);
+        assert_eq!(
+            std::fs::metadata(segment(&dir, id, 256)).unwrap().len(),
+            length
+        );
+        for base in [0, 128, 256] {
+            assert_eq!(
+                StdDisk.immutable(&segment(&dir, id, base)).unwrap(),
+                Some(true),
+                "{base}"
+            );
+        }
+    }
 }
