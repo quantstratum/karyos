@@ -126,6 +126,21 @@ fn remove_released(dir: &std::path::Path) {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Says that the running test did not run its assertions because the
+/// local copy took the immutable attribute, which what it tests does not
+/// cover (karyos#1407): one write of the line `scripts/linux-gate.sh`
+/// counts (karyos#1401), on standard error directly, since libtest keeps
+/// what a passing test prints to itself.
+fn skipped_where_the_attribute_took() {
+    use std::io::Write as _;
+    let thread = std::thread::current();
+    let line = format!(
+        "KARYOS-SKIP host: {}: the local copy took the immutable attribute, which this test does not cover\n",
+        thread.name().unwrap_or("?")
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
+
 fn format() -> crate::catalog::StreamFormat {
     crate::catalog::StreamFormat {
         lane: karyos_sys::frame::Lane::ZERO,
@@ -6081,6 +6096,7 @@ fn a_closed_sealed_recording_is_recorded_as_a_local_copy() {
         drop(copies);
         drop(journal);
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     assert_eq!(copies.verified_copies(id, 0, end).unwrap(), 1);
@@ -6851,6 +6867,7 @@ fn a_configured_policy_purges_through_the_engine() {
         drop(copies);
         drop(journal);
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     copies
@@ -7131,6 +7148,7 @@ fn a_purge_opens_immutable_segments_read_only() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     let probe = Probe::default();
@@ -7254,6 +7272,7 @@ fn a_start_records_a_purge_a_crash_left_unrecorded() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     journal_intent(&dir, 1, id, end);
@@ -7465,6 +7484,7 @@ fn a_resumed_purge_rechecks_the_segment_times() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     // The intent saved a close time long past.
@@ -7586,6 +7606,7 @@ fn a_start_removes_the_segments_a_crash_left_below_the_floor() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, cutoff) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     journal_intent(&dir, 1, id, cutoff);
@@ -7675,6 +7696,7 @@ fn a_recovered_purge_is_chained_before_a_new_policy_version() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     journal_intent(&dir, 1, id, end);
@@ -8110,6 +8132,7 @@ fn two_segments_copied(name: &str) -> Option<(PathBuf, u64, u64)> {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return None;
     }
     Some((dir, id, end))
@@ -8320,6 +8343,7 @@ fn a_purge_intent_whose_store_does_not_open_is_named_and_stays_outstanding() {
     // that path under the capability.
     if !copy_elsewhere(&dir, id, end) {
         remove_released(&dir);
+        skipped_where_the_attribute_took();
         return;
     }
     journal_intent(&dir, 1, id, end);
