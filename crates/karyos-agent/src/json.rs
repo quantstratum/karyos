@@ -1513,6 +1513,17 @@ fn export_journal(out: &mut Out<'_>, journal: &ExportJournal) {
             fields
                 .key("join")
                 .option(entry.join, |out, value| out.number(value));
+            // The final delivery boundary the table holds, from the
+            // client's `CloseJournal` (trace-journal-region.md J3), for a
+            // subscriber or a publisher journal alike; `null` while the
+            // table holds none: a journal whose client has not sent
+            // `CloseJournal` (open before its close, or writer lost
+            // without one, J4), and every network journal, which has none
+            // in words 4 and 5 and states its boundaries in `network`
+            // (karyos#1452).
+            fields
+                .key("boundary")
+                .option(entry.boundary, |out, value| out.number(value));
             if entry.kind.is_network() {
                 // NT-4: a fact whose validity flag is clear is unknown,
                 // `null`, never 0 (karyos#931).

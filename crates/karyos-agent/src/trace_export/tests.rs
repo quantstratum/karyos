@@ -1132,3 +1132,35 @@ fn a_point_referenced_from_a_journal_with_no_client_is_unnamed() {
         .collect();
     assert_eq!(names, vec![(5, None), (6, None), (7, Some("seven"))]);
 }
+
+/// karyos#1452: a page whose records come from a closed subscriber
+/// journal names that journal live with its final delivery boundary, so
+/// a reader that reads forward only learns the boundary from the page
+/// that carries the journal's last records, never from a later one.
+#[test]
+fn a_closed_subscriber_journal_is_named_with_its_final_delivery_boundary() {
+    let mut mirror = mirror(16);
+    let mut closed = JournalEntry::open(20, 3, JournalKind::Subscriber, 2, 16);
+    closed.join = Some(100);
+    closed.boundary = Some(4096);
+    closed.state = JournalState::Closed;
+    assert!(mirror.write_entry(1, Some(&closed)));
+    for sequence in 0..3 {
+        let _ = mirror.append(20, sequence, &[sequence, !sequence]).unwrap();
+    }
+    let page = read_page(&mirror.reader(), EPOCH, 0, 16, None).unwrap();
+    assert_eq!(page.records.len(), 3);
+    assert_eq!(page.journals.len(), 1, "{:?}", page.journals);
+    assert!(
+        matches!(&page.journals[0], ExportJournal::Live(entry)
+            if entry.journal == 20 && entry.boundary == Some(4096)),
+        "{:?}",
+        page.journals
+    );
+    let text = crate::json::trace_export(&page);
+    assert!(
+        text.contains(r#""state":"closed","kind":"subscriber","#),
+        "{text}"
+    );
+    assert!(text.contains(r#""join":100,"boundary":4096,"#), "{text}");
+}
