@@ -51,10 +51,26 @@ if [ -n "${KARYOS_LINUX_PLATFORM:-}" ]; then
     platform_args=(--platform "$KARYOS_LINUX_PLATFORM")
     target="$target-$(printf '%s' "$KARYOS_LINUX_PLATFORM" | tr -c 'A-Za-z0-9_.-' '-')"
 fi
-# KARYOS_LINUX_NAME names the container, so a caller can stop it.
+# KARYOS_LINUX_NAME names the container. KARYOS_LINUX_CIDFILE is a path
+# that does not exist yet, where Docker writes the id of the container it
+# creates: a caller stops the container by that id, which no other
+# container ever has, and never by its name, which another container can
+# take once this one is gone (karyos#1425).
 name_args=()
 if [ -n "${KARYOS_LINUX_NAME:-}" ]; then
     name_args=(--name "$KARYOS_LINUX_NAME")
+fi
+# With --clean the script stops the container itself on a termination, by
+# its id, so it takes a file of its own when the caller gives none.
+cidfile="${KARYOS_LINUX_CIDFILE:-}"
+work=''
+if [ "$clean" = 1 ]; then
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    cidfile="${cidfile:-$work/cid}"
+fi
+if [ -n "$cidfile" ]; then
+    name_args+=(--cidfile "$cidfile")
 fi
 # The simulator's seed selection, KARYOS_URING_REQUIRED (the io_uring
 # tests fail instead of skipping where io_uring is denied),
@@ -113,19 +129,56 @@ if [ "$clean" != 1 ]; then
     exec "${run[@]}"
 fi
 # With --clean the script outlives the container to remove its volume, so
-# it forwards a termination to the Docker client (which stops the
-# container) and still cleans up once the client has exited.
-"${run[@]}" &
+# on a termination it stops the container, by the id Docker wrote for it
+# (scripts/container-id.sh; never by signalling the client's `$!`, which
+# bash may have reaped already: karyos#1425), and still cleans up once the
+# client has exited. A container not created yet is stopped as soon as it
+# is. The client's job writes its status to a file when it ends: how the
+# script knows it ended, with no pid probed.
+# shellcheck source=scripts/container-id.sh
+. "$root/scripts/container-id.sh"
+(
+    # A termination sent to the whole process group must not end this
+    # job before it writes the status, which the script waits for; the
+    # client, which does not inherit a handler, still ends by it.
+    trap ':' TERM HUP
+    status=0
+    "${run[@]}" || status=$?
+    echo "$status" >"$work/status.tmp" && mv "$work/status.tmp" "$work/status"
+) &
 pid=$!
 stopped=0
-trap 'stopped=1; kill -TERM "$pid" 2> /dev/null || true' TERM INT HUP
-status=0
-wait "$pid" || status=$?
-while kill -0 "$pid" 2> /dev/null; do
-    status=0
-    wait "$pid" || status=$?
+signals=0
+trap 'stopped=1; signals=$((signals + 1))' TERM INT HUP
+stop_sent=0
+# Every way out ends the loop: the status written, or the job gone without
+# it (killed, or a status it could not write), which reads as a failure.
+while [ ! -e "$work/status" ]; do
+    if [ "$stopped" = 1 ] && [ "$stop_sent" = 0 ]; then
+        # The container has no id until Docker creates it, and a stop can
+        # fail: retried each second while the client's job runs, then
+        # waited for as below.
+        if karyos_container_stop "$cidfile"; then
+            stop_sent=1
+            continue
+        fi
+        karyos_job_running "$work/jobs" || break
+        sleep 1
+    else
+        # `wait` returns when the job ends or when a trap runs; a return
+        # with no new signal counted is the job's end.
+        seen="$signals"
+        wait "$pid" || true
+        [ "$signals" != "$seen" ] || break
+    fi
 done
 trap - TERM INT HUP
+if [ -e "$work/status" ]; then
+    status="$(cat "$work/status")"
+else
+    echo 'linux-test: the client job ended without writing its status' >&2
+    status=1
+fi
 # A stopped run never reads as a pass, whatever the client returned.
 if [ "$stopped" = 1 ] && [ "$status" -eq 0 ]; then
     status=143

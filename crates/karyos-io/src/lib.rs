@@ -33,6 +33,8 @@ pub mod lanes;
 )]
 mod linux_sys;
 pub mod sockets;
+#[cfg(test)]
+mod test_skip;
 #[cfg(any(feature = "uring", feature = "test-hooks", test))]
 pub mod uring;
 #[cfg(any(feature = "xdp", feature = "test-hooks", test))]

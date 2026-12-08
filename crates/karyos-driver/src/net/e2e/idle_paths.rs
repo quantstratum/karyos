@@ -21,7 +21,6 @@
     reason = "a measurement printed to the job's log (ADR-0007 allows these in tests)"
 )]
 
-use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -59,7 +58,7 @@ fn channel(group: SocketAddr, paths: Vec<Interface>) -> UdpConfig {
 
 fn measure(label: &str, routed: bool) {
     if let Err(why) = multicast_probe() {
-        let _ = writeln!(std::io::stderr(), "SKIPPED idle_paths {label}: {why}");
+        crate::test_ports::skipped("host", format_args!("idle_paths {label}: {why}"));
         return;
     }
     let two = vec![

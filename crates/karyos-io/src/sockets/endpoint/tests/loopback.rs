@@ -27,13 +27,10 @@ mod privileged;
 /// How long a test waits for loopback traffic that should already be there.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// Records a skipped case with its reason (section 9).
-#[expect(
-    clippy::print_stderr,
-    reason = "section 9 records every skip with its reason in the test log"
-)]
+/// Records a skipped case with its reason (section 9), on a line that a
+/// log of the run holds (karyos#1401).
 fn skip(reason: &str) {
-    eprintln!("skip: {reason}");
+    crate::test_skip::skipped("host", reason);
 }
 
 fn loopback_any_port() -> SocketAddr {
@@ -126,11 +123,16 @@ fn finish(nodes: impl IntoIterator<Item = Node>, skipped: Option<String>) {
     match skipped {
         None => nodes.into_iter().for_each(Node::shutdown),
         Some(reason) => {
-            for node in nodes {
-                node.retire();
-            }
+            retire_skipped(nodes);
             skip(&reason);
         }
+    }
+}
+
+/// The retirement of a case that skipped: an item may be left pending.
+fn retire_skipped(nodes: impl IntoIterator<Item = Node>) {
+    for node in nodes {
+        node.retire();
     }
 }
 
@@ -719,10 +721,8 @@ fn a_skip_retires_a_pending_item() {
             options: TxOptions::none(),
         })
         .unwrap();
-    finish(
-        [node],
-        Some("a forced skip with an item pending".to_owned()),
-    );
+    // The retirement alone: this test runs, so it records no skip.
+    retire_skipped([node]);
 }
 
 /// The checks of [`multicast_loopback_on_the_default_interface`], returning

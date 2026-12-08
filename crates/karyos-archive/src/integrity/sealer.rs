@@ -422,6 +422,31 @@ pub struct SealedAtRecovery {
     /// open or did not serve it, or a range of it did not match the
     /// checksums the recording's index holds of its writes.
     pub unread: u64,
+    /// The recordings this start did not seal to their end because its
+    /// time for the sealing was over
+    /// ([`AgentConfig::recovery_seal_budget`](crate::agent::AgentConfig::recovery_seal_budget);
+    /// karyos#1420): they stay unsealed from where their seals end, and
+    /// a later start goes on from there if its time reaches them
+    /// ([`Self::over_at`]). An upper bound: a recording the start did
+    /// not reach is counted, and to its stop, though one that recorded a
+    /// loss is sealed only up to it and may have nothing left to seal.
+    pub left_recordings: u64,
+    /// At most the bytes of those recordings still to seal.
+    pub left_bytes: u64,
+    /// The recording the start was at when its time for the sealing was
+    /// over (karyos#1420): the one it was about to open, was opening
+    /// (reading its index files) or was sealing; `None` when its time was
+    /// not over. When this start kept no seal of it
+    /// ([`Self::over_at_seals`] zero) it made no progress on it: the next
+    /// start begins it again, reading its index files again, and if it
+    /// reaches it as late it stops there again, until a start with a
+    /// longer time gets past it.
+    pub over_at: Option<u64>,
+    /// The seals this start kept of the [`Self::over_at`] recording
+    /// before its time was over: zero when it was over before that
+    /// recording was opened, while it was opened, or before its first
+    /// range.
+    pub over_at_seals: u64,
 }
 
 impl SealingStopped {

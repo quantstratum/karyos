@@ -63,13 +63,11 @@ fn spawn(scenario: &str, dir: &Path) -> (Guard, Receiver<String>) {
     (Guard(child), receiver)
 }
 
-/// Sends a signal by name with the system `kill` tool (no libc).
-fn signal(child: &Child, name: &str) {
-    let status = Command::new("kill")
-        .args([format!("-{name}"), child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+/// Sends `SIG<name>` to `child`, which must still run: only an unreaped
+/// child is signalled (karyos#1425).
+fn signal(child: &mut Child, name: &str) {
+    let exited = karyos_sys::test_signal::signal(child, name).unwrap();
+    assert_eq!(exited, None, "the child exited before SIG{name}");
 }
 
 fn image_table(b: &IpcDriver) -> (ImageCounters, u64) {
@@ -205,7 +203,7 @@ fn a_stopped_remote_subscriber_keeps_an_image_charged_past_its_liveness() {
     let (mut child, reports) = spawn("hold-image", &dir);
     pump_until_report(&mut a, &mut b, &reports, "holding");
     let timed_out = b.counters.value(crate::counters::Event::ClientsTimedOut);
-    signal(&child.0, "STOP");
+    signal(&mut child.0, "STOP");
     a.remove_aggregate(&publication).unwrap();
     pump(&mut a, &mut b, |b| {
         image_table(b).0.retired == counters.retired + 1

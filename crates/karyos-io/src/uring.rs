@@ -21,6 +21,8 @@
 #![deny(unsafe_code)]
 
 pub mod ops;
+#[cfg(any(test, all(feature = "uring", target_os = "linux")))]
+pub(crate) mod parking;
 #[cfg(all(feature = "uring", target_os = "linux"))]
 #[expect(
     unsafe_code,

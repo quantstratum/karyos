@@ -1,3 +1,0 @@
-### Fixed
-
-- The `io_uring` send parking probe (`uring_send_parks`, reported at every ring open) fills its sender whatever the host's default send buffer: it asks for a send buffer of its own before the fill. On a host whose `net.core.wmem_default` is 128 MiB the probe's 65,536 datagrams did not fill the socket (174,763 do), and a kernel that parks sends was reported as `Fallback(ProbeFailed { errno: 0 })`; `uring::tx::tests::kernel::a_send_on_a_full_buffer_parks_and_is_cancelled` failed on every run there. The probe's documentation now says what an errno of 0 means: no call failed and the kernel gave no answer to report (karyos#1395).

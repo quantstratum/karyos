@@ -47,13 +47,11 @@ impl Process {
         }
     }
 
-    /// Sends `SIGTERM` (no libc: the system `kill` tool).
-    fn terminate(&self) {
-        let status = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
+    /// Sends `SIGTERM`, only while the process is unreaped (karyos#1425):
+    /// it must still run.
+    fn terminate(&mut self) {
+        let exited = karyos_sys::test_signal::signal(&mut self.0, "TERM").unwrap();
+        assert_eq!(exited, None, "the process exited before SIGTERM");
     }
 }
 

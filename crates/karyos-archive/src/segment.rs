@@ -1515,6 +1515,7 @@ impl<D: Disk> SegmentStore<D> {
             kept: None,
             dropped: Vec::new(),
             gaps: Vec::new(),
+            stopped: false,
         };
         let kept = match scan_segment(
             &mut self.disk,
@@ -1524,6 +1525,7 @@ impl<D: Disk> SegmentStore<D> {
             base,
             false,
             Access::Read,
+            &mut || false,
             &mut scan,
         ) {
             Ok(Ok(kept)) => kept,
@@ -2897,7 +2899,16 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
     ) -> Result<Self, SegmentError> {
-        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Read)
+        Self::open_scanned(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            Access::Read,
+            &mut || false,
+        )?
+        .ok_or(SegmentError::NotFound { recording })
     }
 
     /// Opens recording `recording` in `dir` for reading from its index
@@ -2926,7 +2937,16 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
     ) -> Result<Self, SegmentError> {
-        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Index)
+        Self::open_scanned(
+            disk,
+            dir,
+            recording,
+            geometry,
+            policy,
+            Access::Index,
+            &mut || false,
+        )?
+        .ok_or(SegmentError::NotFound { recording })
     }
 
     /// Opens stopped recording `recording` in `dir` as
@@ -3012,7 +3032,25 @@ impl<D: Disk> SegmentStore<D> {
             })
     }
 
-    /// The store a read-only scan of the recording leaves.
+    /// [`SegmentStore::open_indexed`], asking `spent` before each segment
+    /// and every [`SCAN_ASK_ENTRIES`] entries of its index: once it has
+    /// said the caller's time is over, nothing more is read and the store
+    /// is not opened (`None`). The sealing at recovery opens a recording
+    /// this way, inside its budget (karyos#1420): the index files of a
+    /// large recording are many reads.
+    pub(crate) fn open_indexed_until(
+        disk: D,
+        dir: &Path,
+        recording: u64,
+        geometry: Geometry,
+        policy: SyncPolicy,
+        spent: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Self>, SegmentError> {
+        Self::open_scanned(disk, dir, recording, geometry, policy, Access::Index, spent)
+    }
+
+    /// The store a read-only scan of the recording leaves; `None` when
+    /// `spent` stopped the scan.
     fn open_scanned(
         mut disk: D,
         dir: &Path,
@@ -3020,12 +3058,17 @@ impl<D: Disk> SegmentStore<D> {
         geometry: Geometry,
         policy: SyncPolicy,
         access: Access,
-    ) -> Result<Self, SegmentError> {
-        let (plan, files) = scan_recording(&mut disk, dir, recording, geometry, access)?;
+        spent: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Self>, SegmentError> {
+        let Some((plan, files)) =
+            scan_recording_until(&mut disk, dir, recording, geometry, access, spent)?
+        else {
+            return Ok(None);
+        };
         let (Some(kept), Some(files)) = (plan.kept, files) else {
             return Err(SegmentError::NotFound { recording });
         };
-        Ok(Self::recovered(
+        Ok(Some(Self::recovered(
             disk,
             dir,
             recording,
@@ -3035,7 +3078,7 @@ impl<D: Disk> SegmentStore<D> {
             files,
             plan.gaps,
             plan.offloaded,
-        ))
+        )))
     }
 
     /// The store a recovery plan leaves, its newest segment `kept` open.
@@ -3169,6 +3212,9 @@ fn remove_stale<D: Disk>(
     Ok(())
 }
 
+/// What a scan of a recording finds: its plan and the files it kept open.
+type Scanned<D> = (RecoveryPlan, Option<KeptFiles<D>>);
+
 /// Scans recording `recording`'s segments in order, changing nothing:
 /// the plan, and the kept segment's data and index files.
 fn scan_recording<D: Disk>(
@@ -3177,7 +3223,23 @@ fn scan_recording<D: Disk>(
     recording: u64,
     geometry: Geometry,
     access: Access,
-) -> Result<(RecoveryPlan, Option<KeptFiles<D>>), SegmentError> {
+) -> Result<Scanned<D>, SegmentError> {
+    // Never stopped: no time is ever over.
+    scan_recording_until(disk, dir, recording, geometry, access, &mut || false)?
+        .ok_or(SegmentError::NotFound { recording })
+}
+
+/// [`scan_recording`], asking `spent` before each segment and every
+/// [`SCAN_ASK_ENTRIES`] entries of an index: `None` once it has said the
+/// caller's time is over, with nothing more read (karyos#1420).
+fn scan_recording_until<D: Disk>(
+    disk: &mut D,
+    dir: &Path,
+    recording: u64,
+    geometry: Geometry,
+    access: Access,
+    spent: &mut dyn FnMut() -> bool,
+) -> Result<Option<Scanned<D>>, SegmentError> {
     let floor = read_floor(disk, dir, recording)?;
     let bases = bases(recording, &disk.list(dir)?);
     let mut scan = Scan {
@@ -3187,6 +3249,7 @@ fn scan_recording<D: Disk>(
         kept: None,
         dropped: Vec::new(),
         gaps: Vec::new(),
+        stopped: false,
     };
     let last = bases.last().copied();
     // Every segment from the floor's on is the recording; the floor's own
@@ -3200,6 +3263,11 @@ fn scan_recording<D: Disk>(
         return Err(SegmentError::FloorMissing { floor });
     }
     for base in bases {
+        // Asked before each segment; inside one, `scan_segment` asks.
+        if scan.stopped || spent() {
+            scan.stopped = true;
+            break;
+        }
         if floor_base.is_some_and(|floor_base| base < floor_base) {
             scan.dropped.push(DroppedSegment {
                 base,
@@ -3228,12 +3296,16 @@ fn scan_recording<D: Disk>(
             base,
             is_last,
             access,
+            spent,
             &mut scan,
         )? {
             // The previous kept segment is finished; this one is the newest.
             Ok(kept) => scan.kept = Some(kept),
             Err(reason) => scan.dropped.push(DroppedSegment { base, reason }),
         }
+    }
+    if scan.stopped {
+        return Ok(None);
     }
     // A purged recording starts at its floor, inside the floor's segment.
     let start = match (scan.start, floor) {
@@ -3281,7 +3353,7 @@ fn scan_recording<D: Disk>(
         }
         _ => (None, None),
     };
-    Ok((
+    Ok(Some((
         RecoveryPlan {
             kept,
             cut: scan.cut,
@@ -3291,7 +3363,7 @@ fn scan_recording<D: Disk>(
                 .and_then(|floor| floor.offloaded.map(|offloaded| (offloaded, floor.restored))),
         },
         files,
-    ))
+    )))
 }
 
 /// A segment recovery keeps.
@@ -3314,7 +3386,21 @@ struct Scan<F> {
     kept: Option<Kept<F>>,
     dropped: Vec<DroppedSegment>,
     gaps: Vec<(u64, u64)>,
+    /// The caller's time ran out during the scan (karyos#1420): what the
+    /// scan holds is partial, and nothing is made of it.
+    stopped: bool,
 }
+
+/// How many entries of an index a scan reads between two questions to its
+/// caller's `spent` ([`SegmentStore::open_indexed_until`]; karyos#1420): 32
+/// KiB of index, so a scan stops within that much of reading once it is
+/// told to.
+#[cfg(not(test))]
+const SCAN_ASK_ENTRIES: u64 = 1024;
+
+/// In this crate's tests, every entry: their indexes are short.
+#[cfg(test)]
+const SCAN_ASK_ENTRIES: u64 = 1;
 
 /// Adds the lost range `[from, to)` to `gaps`, joining it to the last one
 /// when they touch; `false`, with nothing added, past [`MAX_GAPS`].
@@ -3360,6 +3446,7 @@ fn scan_segment<D: Disk>(
     base: u64,
     last: bool,
     access: Access,
+    spent: &mut dyn FnMut() -> bool,
     scan: &mut Scan<D::File>,
 ) -> Result<Result<Kept<D::File>, DropReason>, SegmentError> {
     let bad = |problem| SegmentError::BadHeader { base, problem };
@@ -3481,6 +3568,11 @@ fn scan_segment<D: Disk>(
         Access::Read | Access::Write => None,
     };
     for index_entry in 0..whole {
+        // The caller's time, asked inside a long index too (karyos#1420).
+        if index_entry > 0 && index_entry.is_multiple_of(SCAN_ASK_ENTRIES) && spent() {
+            scan.stopped = true;
+            break;
+        }
         let at = entry_offset(index_entry).ok_or(SegmentError::PositionOverflow)?;
         let mut bytes = [0u8; 32];
         disk.read_at(&index, at, &mut bytes)?;
