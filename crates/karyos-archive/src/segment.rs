@@ -3087,8 +3087,16 @@ fn scan_recording<D: Disk>(
     whole_last: Option<usize>,
 ) -> Result<Scanned<D>, SegmentError> {
     // Never stopped: no time is ever over.
-    scan_recording_until(disk, dir, recording, geometry, access, whole_last, &mut || false)?
-        .ok_or(SegmentError::NotFound { recording })
+    scan_recording_until(
+        disk,
+        dir,
+        recording,
+        geometry,
+        access,
+        whole_last,
+        &mut || false,
+    )?
+    .ok_or(SegmentError::NotFound { recording })
 }
 
 /// [`scan_recording`], asking `spent` before each segment and every
