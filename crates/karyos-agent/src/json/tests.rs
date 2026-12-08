@@ -738,7 +738,9 @@ fn the_largest_record_and_journal_encode_within_their_bounds() {
         text.len()
     );
     // A network receiver journal, which carries the most: its join and
-    // every NT-4 fact (karyos#931).
+    // every NT-4 fact (karyos#931), and a final delivery boundary
+    // (karyos#1452), which no valid network entry holds, so that the bound
+    // covers any entry the encoder is given.
     let mut entry = JournalEntry::open(
         u64::MAX,
         u64::MAX,
@@ -747,6 +749,7 @@ fn the_largest_record_and_journal_encode_within_their_bounds() {
         u64::MAX,
     );
     entry.join = Some(u64::MAX);
+    entry.boundary = Some(u64::MAX);
     entry.network = Some(karyos_sys::trace_mirror::NetworkFacts {
         sender_driver: [u64::MAX; 2],
         start: Some(u64::MAX),
@@ -1013,13 +1016,14 @@ fn a_rate_limits_read_tells_zero_refusals_from_not_counted() {
     );
 }
 
-/// karyos#1452: a live subscriber journal carries its final delivery
-/// boundary beside its join, as the table holds it, and `null` when the
-/// table holds none: open before its close, or writer lost without one.
-/// The text is pinned field for field, the shape a forward-only reader
-/// (quantstratum/karyos-insights#30) decodes the closed entry from.
+/// karyos#1452: a live journal carries its final delivery boundary
+/// beside its join, as the table holds it, and `null` when the table
+/// holds none: open before its close, or writer lost without one. A
+/// publisher journal whose client sent `CloseJournal` holds one too, with
+/// no join. The text is pinned field for field, the shape a forward-only
+/// reader (quantstratum/karyos-insights#30) decodes the closed entry from.
 #[test]
-fn a_live_subscriber_journal_exports_its_final_delivery_boundary() {
+fn a_live_journal_exports_its_final_delivery_boundary() {
     use crate::api::ExportJournal;
     use karyos_sys::trace_mirror::{JournalEntry, JournalKind, JournalState, TimeNamespace};
 
@@ -1064,5 +1068,19 @@ fn a_live_subscriber_journal_exports_its_final_delivery_boundary() {
     assert_eq!(
         text(JournalState::Closed, Some(u64::MAX)),
         pinned("closed", "18446744073709551615")
+    );
+    let mut publisher = entry;
+    publisher.kind = JournalKind::Publisher;
+    publisher.join = None;
+    publisher.state = JournalState::Closed;
+    publisher.boundary = Some(4096);
+    let mut text = String::new();
+    export_journal(
+        &mut Out(&mut text),
+        &ExportJournal::Live(Box::new(publisher)),
+    );
+    assert_eq!(
+        text,
+        r#"{"journal":7,"table":"live","client":9,"state":"closed","kind":"publisher","registration":5,"stream":4,"lane":0,"incarnation":3,"time_namespace":"same","provenance":11,"join":null,"boundary":4096,"payload_words":26,"sequence":2,"attempted":40,"stored":40,"mirrored":40,"lost_before":null,"unstable":0,"drops":[]}"#
     );
 }
