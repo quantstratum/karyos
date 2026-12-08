@@ -34,6 +34,8 @@ use support::abi;
 const INCOMPATIBLE_DRIVER: i32 = 400;
 /// `KARYOS_E_CLOSED`.
 const CLOSED: i32 = 200;
+/// `KARYOS_E_SYSTEM`.
+const SYSTEM: i32 = 307;
 
 /// The tests share the process's descriptors and threads: one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -344,4 +346,28 @@ fn a_remote_client_reads_a_conflated_view_until_its_close() {
     assert_eq!(abi::conflated_close(view), CLOSED);
     let _ = driver.do_work().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1421: a client whose driver directory is too long for its
+/// socket's path gets `KARYOS_E_SYSTEM` with `ENAMETOOLONG`, 36, in
+/// detail->value. The detail was 2 (`ENOENT`, from the stat of a socket
+/// that cannot be there), which hid the cause; the status is unchanged.
+#[test]
+fn a_directory_too_long_for_its_socket_path_is_system_with_enametoolong() {
+    let _serial = serial();
+    let long = dir(&"long-".repeat(18));
+    // The listener makes the private directory, then refuses the path.
+    assert!(
+        matches!(
+            ipc::listen(&long, 4),
+            Err(karyos_sys::SysError::SocketPath { .. })
+        ),
+        "{}",
+        long.display()
+    );
+    let (status, client, detail) = abi::client_connect(&c_path(&long));
+    assert_eq!(status, SYSTEM);
+    assert_eq!(client, 0);
+    assert_eq!((detail.code, detail.value), (0, 36));
+    let _ = std::fs::remove_dir_all(&long);
 }

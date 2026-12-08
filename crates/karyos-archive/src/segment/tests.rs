@@ -3321,3 +3321,74 @@ fn a_restore_still_reads_its_segment_whole_and_a_restored_one_settles_as_any_oth
     store.read(0, &mut back).unwrap();
     assert_eq!(back, bytes);
 }
+
+/// karyos#1420: `open_indexed_until` asks before each segment and, in
+/// these tests, before each entry of an index after its first. The first
+/// time it is told the time is over it opens nothing and asks no more,
+/// wherever that falls; a scan never told so opens what `open_indexed`
+/// opens.
+#[test]
+fn an_indexed_open_stops_where_its_time_is_over_inside_an_index() {
+    let geometry = Geometry::new(4096, 8192).unwrap();
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let bytes = stream(22528);
+    {
+        let mut store = SegmentStore::create(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::PerSegment,
+            0,
+        )
+        .unwrap();
+        for at in (0..22528_usize).step_by(2048) {
+            store
+                .append(u64::try_from(at).unwrap(), &bytes[at..at + 2048])
+                .unwrap();
+        }
+        store.close().unwrap();
+    }
+    let view =
+        |store: &SegmentStore<FaultDisk>| (store.start(), store.written(), store.gaps().to_vec());
+    let whole =
+        SegmentStore::open_indexed(disk.clone(), dir, RECORDING, geometry, SyncPolicy::None)
+            .unwrap();
+    let mut asked = 0u64;
+    let never = SegmentStore::open_indexed_until(
+        disk.clone(),
+        dir,
+        RECORDING,
+        geometry,
+        SyncPolicy::None,
+        &mut || {
+            asked += 1;
+            false
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(view(&never), view(&whole));
+    assert_eq!(view(&never), (0, 22528, Vec::new()));
+    // Three segments of 4, 4 and 3 entries: asked before each segment and
+    // before every entry but each index's first.
+    assert_eq!(asked, 3 + 3 + 3 + 2);
+    for at in 1..=asked {
+        let mut calls = 0u64;
+        let stopped = SegmentStore::open_indexed_until(
+            disk.clone(),
+            dir,
+            RECORDING,
+            geometry,
+            SyncPolicy::None,
+            &mut || {
+                calls += 1;
+                calls >= at
+            },
+        )
+        .unwrap();
+        assert!(stopped.is_none(), "{at}");
+        assert_eq!(calls, at, "{at}");
+    }
+}
