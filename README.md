@@ -20,7 +20,10 @@ formats, shared-memory layouts and the C ABI will change without notice.
 Eleven crates are published to crates.io at this version, in dependency
 order: `karyos-sys`, `karyos-protocol`, `karyos-trace`, `karyos-codec`,
 `karyos-codec-derive`, `karyos-client`, `karyos-io`, `karyos-archive`,
-`karyos-cluster`, `karyos-cluster-sim` and `karyos`. Depend on them by the
+`karyos-cluster`, `karyos-cluster-sim` and `karyos`. From 0.1.0-alpha.8,
+`karyos-driver` is the twelfth, after `karyos-io`: internal and unstable,
+for a driver in the consumer's own process, and not supported surface
+(karyos#1447). Depend on them by the
 exact pre-release, for example `karyos = "=0.1.0-alpha.7"`: a Cargo
 pre-release does not match a plain `0.1` requirement. The `libkaryos` and
 `karyosd` archives for aarch64 and x86_64 Linux and aarch64 macOS are

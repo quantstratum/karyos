@@ -12,10 +12,16 @@
 //! [`net`]), over `karyos-io`'s backends. The media driver process is
 //! `karyosd`, in `karyos-tools`.
 //!
-//! Internal to the Karyos workspace and unstable in alpha, with no
-//! compatibility promise. The supported API is the `karyos` facade,
-//! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
-//! under its own `0.y.z` rule.
+//! Internal to Karyos and unstable in alpha, with no compatibility
+//! promise, and not supported surface. The supported API, as the Karyos
+//! README lists it: the `karyos` facade, `karyos-client`, `karyos-archive`
+//! and the analysis surface of `karyos-trace`, and the C ABI under its own
+//! `0.y.z` rule; `karyos-cluster-sim` is the public simulation surface of
+//! the Cluster. The crate is published for
+//! consumers that run a driver in their own process from Rust, such as
+//! the Python binding (karyos#1447). The public items hidden from this
+//! documentation exist for the workspace's tests and are not for use, and
+//! the `test-hooks` feature is never enabled outside tests.
 
 #[cfg(target_os = "linux")]
 pub mod admission;
