@@ -22,10 +22,14 @@
 //! steps. The future capability types that hand out payload references must
 //! enforce those properties; these helpers alone are not that capability.
 //!
-//! Internal to the Karyos workspace and unstable in alpha, with no
-//! compatibility promise. The supported API is the `karyos` facade,
-//! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
-//! under its own `0.y.z` rule.
+//! Published on crates.io because the other published Karyos crates depend
+//! on it. It is internal to Karyos and unstable in alpha, with no
+//! compatibility promise, and not supported surface. The supported API, as
+//! the Karyos README lists it: the `karyos` facade, `karyos-client`,
+//! `karyos-archive` and the analysis surface of `karyos-trace`, and the C
+//! ABI under its own `0.y.z` rule; `karyos-cluster-sim` is the public
+//! simulation surface of the Cluster. Depend on the `karyos` facade rather
+//! than on this crate.
 
 #[cfg(feature = "alloc-count")]
 pub mod alloc_count;
