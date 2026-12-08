@@ -155,6 +155,30 @@ ABI manifest is added. `cargo deny check` runs at the release head for
 `bpf/karyos-xdp/Cargo.lock`, which is outside the workspace and which
 neither of the other two runs reads.
 
+### 0.1.0-alpha.8 (prerelease)
+
+0.1.0-alpha.8 publishes twelve crates: the eleven of 0.1.0-alpha.7 and,
+for the first time, `karyos-driver` (owner decisions of 2026-12-08,
+ADR-0135, karyos#1447). It is gated by every gate of "Release gates"
+below and by the joint `cargo publish --dry-run` of the twelve published
+crates, run twice: with the default features and with the facade's
+features `karyos/archive,karyos/cluster`. Its release notes record each
+one as an Evidence row; no gate is excepted. The Linux tests row is
+`scripts/linux-gate.sh --clean` from this release on (karyos#1401). The
+row "The immutable attribute's tests" is not yet required: neither
+karyos#1424 nor karyos#1444 is in this release.
+
+Its release branch starts from main `976f2e93` with nothing merged into
+it; main is frozen at that commit until the release pull request merges.
+Its versions tuple is that of 0.1.0-alpha.5 to 0.1.0-alpha.7, so `main`
+is the four releases in the wire compatibility matrix, and the two-build
+gate runs as `scripts/compat-test.sh <worktree of v0.1.0-alpha.7> main`.
+No released ABI manifest is added.
+
+The upload of `karyos-driver` waits until its crates.io owners list is
+`joaquinbejar` alone ("Publishing to crates.io", step 3). On 2026-12-08
+at 14:39Z it named only `Gusmtnz78`, with 0.1.0-alpha.4 not yanked.
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
@@ -427,6 +451,7 @@ defect fix is a new `alpha.N`.
 | 2026-12-04 | release branch for `v0.1.0-alpha.5` (main `f7119f41`; main `844fb48d`, merged later for karyos#1348, changes no manifest and no lockfile; the lockfiles then moved `curve25519-dalek` and `pin-project-lite` in this branch, karyos#1345), `karyos-cluster-sim` added (karyos#748) | the 2026-11-23 row's packages, each at the same version except `curve25519-dalek`, which moves from 5.0.0 to 5.1.0 for RUSTSEC-2026-0620 (published 2026-11-29: the AVX-512 IFMA backend of 5.0.0 can return a wrong point; 5.1.0 is admitted in its place by owner decision D78 of 2026-12-04; karyos#1345), less `hmac` 0.13.0, which is now a dev dependency only (`karyos-protocol` writes its HMAC over `sha2`), plus: through `karyos-protocol`, `aes-gcm-siv` 0.12.1, `aes` 0.9.4 and `polyval` 0.7.3 with their graph (`aead` 0.6.1, `cipher` 0.5.2, `inout` 0.2.6, `cpubits` 0.1.1, `ctr` 0.10.1, `universal-hash` 0.6.1; `ctutils` 0.4.8 and `cmov` 0.5.4 now enter under `aes-gcm-siv` and `universal-hash`); `karyos-cluster-sim` reaches `karyos-archive`, `karyos-cluster` (both published) and `thiserror`, and no package of its own; all from crates.io: `cargo tree --locked -e normal,build -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos` (aarch64 macOS; with `--target x86_64-unknown-linux-gnu` or `--target aarch64-unknown-linux-gnu` the graph adds `rustix` 1.1.6, `bitflags` 2.13.2 and `linux-raw-sys` 0.12.1, locked at the same versions at `v0.1.0-alpha.4`, and on x86_64 the proc macro `curve25519-dalek-derive` 0.1.1 with `syn` 2.0.119) | Admitted: `aes-gcm-siv`, with `aes` and `polyval` declared beside it only to enable `zeroize`, enters `karyos-protocol` under its R8 record, owner decision D53 (2026-11-25, `karyos/reviews/dependency-admission-aead-gcm-siv.md`, ADR-0114), which names `aead`, `cipher`, `inout`, `cpubits`, `ctr` and `universal-hash` as the transitive crates admitted with it; `deps/dependencies.md` had the three direct rows, and this pull request adds the six transitive crates, which were missing from the record. No other package is outside the 2026-11-23 row, and `karyos-cluster-sim` adds no family. `rustix`, with `bitflags` and `linux-raw-sys`, is an ADR-0033 family on Linux (`deps/dependencies.md`). Licences: those of the 2026-11-23 row; the nine crates added are MIT OR Apache-2.0 or Apache-2.0 OR MIT. None of the nine has a build script (`deps/dependency-inventory.json`). The optional `uring` and `xdp` features of `karyos-io`, off by default, are outside this default feature graph, as in the earlier rows; their graphs are recorded in `deps/dependencies.md`: the `io-uring` and `aya` rows, and the paragraph on the eight transitive crates of `aya`, which this pull request adds. `cargo deny check` (cargo-deny 0.20.2, advisory database `8dd68b7` of 2026-12-04) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock`. Before the update it failed on advisories, at trees `9bfae167` and `df61a956`, with RUSTSEC-2026-0620 on `curve25519-dalek` 5.0.0 and with `pin-project-lite` 0.2.17, yanked on 2026-12-02 (outside the published graph: it enters under `tracing` and the HTTP stack of the unpublished crates); `cargo update -p curve25519-dalek --precise 5.1.0` and `cargo update -p pin-project-lite` (to 0.2.19) each moved that one package in both lockfiles. 5.1.0 has the licence, the dependencies and the build script of 5.0.0 |
 | 2026-12-06 | release branch for `v0.1.0-alpha.6` (main `b23f4269`) | the 2026-12-04 row's packages, each at the same version. Since `v0.1.0-alpha.5` no `Cargo.toml` and no lockfile changed but for the workspace version, and the command of that row, `cargo tree --locked -e normal,build` over the eleven published packages, lists the same packages at `v0.1.0-alpha.5` and at this tree, the workspace version apart: 39 outside the workspace on the x86_64 Linux host, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin` | Admitted: no package outside the 2026-12-04 row; the published graph gains no family. `cargo deny check` (cargo-deny 0.20.2, advisory database `7720381` of 2026-12-05) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock` |
 | 2026-12-07 | release branch for `v0.1.0-alpha.7` (main `cc28e11a` with karyos#1440's head `86f36a4f` merged into it, `312c3311`) | the 2026-12-06 row's packages, each at the same version. Since `v0.1.0-alpha.6` the lockfiles move only the workspace version and `serde_json`, 1.0.154 to 1.0.157 (karyos#1438), which is in no published crate's normal or build graph; the `karyos` facade's manifest now depends by default on `karyos-client` and `thiserror` alone and names `karyos-archive` and `karyos-cluster` as optional dependencies behind its features `archive` and `cluster` (karyos#1416, karyos#1432). The command of the 2026-12-04 row, `cargo tree --locked -e normal,build` over the eleven published packages, lists the same packages at `v0.1.0-alpha.6` and at this tree, the workspace version apart, with the default features and with `--features karyos/archive,karyos/cluster`: 39 outside the workspace on the x86_64 Linux host, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin`; none is `serde_json` | Admitted: no package outside the 2026-12-04 row; the published graph gains no family. `cargo deny check` (cargo-deny 0.20.2, advisory database `3fb8d8a3` of 2026-12-07) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock`, for `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock` |
+| 2026-12-08 | release branch for `v0.1.0-alpha.8` (main `976f2e93`), `karyos-driver` added (karyos#1447) | the 2026-12-07 row's packages, each at the same version. Since `v0.1.0-alpha.7` no lockfile changes a package outside the workspace. `karyos-driver`'s normal dependencies outside the workspace are `ed25519-dalek`, `sha2`, `zeroize` and `thiserror`, already in the published graph. The command of the 2026-12-04 row over the twelve published packages, `karyos-driver` included, at this tree lists the same packages outside the workspace as over the eleven at `v0.1.0-alpha.7`, with the default features and with `--features karyos/archive,karyos/cluster`: 39 on the x86_64 Linux target, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin` (`--target <triple>`, on studiom4) | Admitted: no package outside the 2026-12-04 row; the published graph gains no family (ADR-0135). `cargo deny check` (cargo-deny 0.20.2, advisory database `35cac1c5` of 2026-12-08) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock`, for `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock` |
 
 Main after `v0.1.0-alpha.3` adds the ADR-0086 wire authentication
 families (`ed25519-dalek`, `sha2` and their graph) to the published
@@ -447,6 +472,11 @@ with `archive` (karyos#1427) and `karyos-sys` with `test-hooks`
 (karyos#1425). Of these only the facade is published; the 2026-12-07 row
 records that for `v0.1.0-alpha.7`.
 
+Main after `v0.1.0-alpha.7` makes `karyos-driver` published
+(`publish = true`, karyos#1448) and changes no other manifest and no
+lockfile but for the workspace version; the 2026-12-08 row records that
+for `v0.1.0-alpha.8`.
+
 ### Crate name check
 
 | Checked | Names | Result |
@@ -460,6 +490,7 @@ records that for `v0.1.0-alpha.7`.
 | 2026-12-06 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.5 as its newest version, with no version yanked and no 0.1.0-alpha.6 (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 13:51Z) |
 | 2026-12-07 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.6 as its newest version (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 15:01Z) |
 | 2026-12-08 | `karyos-driver` | not free and not the owner's: `https://crates.io/api/v1/crates/karyos-driver/owners` names only `Gusmtnz78`, who uploaded its one version, 0.1.0-alpha.4, on 2026-11-28; it has no reverse dependencies (anonymous, read only). By the owner's decision of 2026-12-08 its upload waits until the owners list is `joaquinbejar` alone, and the 0.1.0-alpha.4 is yanked (step 3; ADR-0135; karyos#1447) |
+| 2026-12-08 | the twelve crates of `v0.1.0-alpha.8` | the eleven of 0.1.0-alpha.7 each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.7 as its newest version; `karyos-driver` still owned only by `Gusmtnz78`, its one version 0.1.0-alpha.4 not yanked (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 14:39Z). Its upload waits for the owners list of step 3 |
 
 ## After the tag
 
