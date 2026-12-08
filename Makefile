@@ -213,9 +213,11 @@ cluster-backup-graph-check:
 
 # karyos-cluster never reaches karyos-sim or karyos-cluster-sim, which
 # drive it (karyos#713, karyos#748), and karyos-cluster-sim reaches only
-# published crates.
+# published crates; so does karyos-driver, published from 0.1.0-alpha.8
+# (karyos#1447).
 cluster-sim-graph-check:
 	scripts/check-cluster-sim-graph.sh
+	python3 -I scripts/check-published-graph.py karyos-driver
 	scripts/check-published-graph-selftest.sh
 
 # The codec derive's crates stay compiler-side and add no `syn` major

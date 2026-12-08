@@ -12,13 +12,14 @@
 //! and `xdp` features, the `io_uring` datagram backend and the AF_XDP
 //! copy-mode backend (`uring`, `xdp`).
 //!
-//! Published on crates.io because `karyos-archive` depends on it. It is
-//! internal to Karyos and unstable in alpha, with no compatibility promise,
-//! and not supported surface. The supported API, as the Karyos README lists
-//! it: the `karyos` facade, `karyos-client`, `karyos-archive` and the
-//! analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
-//! rule; `karyos-cluster-sim` is the public simulation surface of the
-//! Cluster. Depend on the `karyos` facade rather than on this crate.
+//! Published on crates.io because `karyos-driver` and `karyos-archive`
+//! depend on it. It is internal to Karyos and unstable in alpha, with no
+//! compatibility promise, and not supported surface. The supported API, as
+//! the Karyos README lists it: the `karyos` facade, `karyos-client`,
+//! `karyos-archive` and the analysis surface of `karyos-trace`, and the C
+//! ABI under its own `0.y.z` rule; `karyos-cluster-sim` is the public
+//! simulation surface of the Cluster. Depend on the `karyos` facade rather
+//! than on this crate.
 
 /// Counts this test binary's allocations, for the data calls that must not
 /// allocate (`karyos_sys::alloc_count`).
