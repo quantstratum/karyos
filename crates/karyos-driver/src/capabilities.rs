@@ -14,8 +14,8 @@
 //!   bits 7 to 0 (0 not requested, 1 active, 2 fallback, 3 unavailable),
 //!   the reason in bits 15 to 8 (0 none, 1 not built, 2 platform, 3 library
 //!   API, 4 unsupported, 5 denied, 6 probe failed, 7 below request, 8
-//!   unverified) and the reason's detail in bits 63 to 32: the OS error
-//!   number, or the effective value below the request.
+//!   unverified, 9 inconclusive) and the reason's detail in bits 63 to 32:
+//!   the OS error number, or the effective value below the request.
 //! - **Degradations.** `capability fallback` counts, once per endpoint
 //!   epoch, every capability whose state is a fallback; `capability
 //!   missing` counts opens and reopens refused because a required
@@ -152,6 +152,7 @@ pub(crate) fn state_code(state: CapabilityState) -> u64 {
         Some(Reason::ProbeFailed { errno }) => (6, errno.unsigned_abs()),
         Some(Reason::BelowRequest { effective }) => (7, effective),
         Some(Reason::Unverified) => (8, 0),
+        Some(Reason::Inconclusive) => (9, 0),
     };
     code | reason << 8 | u64::from(detail) << 32
 }

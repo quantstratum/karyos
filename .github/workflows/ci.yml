@@ -178,7 +178,9 @@ jobs:
   # The two Docker jobs of io-uring-backend.md IU-10 (karyos#641): the
   # functional io_uring suite under the narrow profile, which fails instead
   # of skipping, and Docker's default profile, under which the setup must be
-  # denied with EPERM.
+  # denied with EPERM. Each is a step of scripts/linux-gate.sh, which holds
+  # its environment, its arguments and the least number of tests that must
+  # pass in it (karyos#1401).
   uring:
     name: io_uring (${{ matrix.name }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -187,22 +189,22 @@ jobs:
       matrix:
         include:
           - name: narrow seccomp profile
-            env: KARYOS_URING_REQUIRED=1 KARYOS_LINUX_SECCOMP=ci/seccomp/io-uring.json
-            filter: uring
+            step: uring-narrow
           - name: default seccomp profile
-            env: KARYOS_URING_EXPECT_DENIED=1
-            filter: a_denying_seccomp_profile_is_reported_as_denied
+            step: uring-denied
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: env ${{ matrix.env }} scripts/linux-test.sh -p karyos-io --features uring --locked ${{ matrix.filter }}
+      - run: scripts/linux-gate.sh --only ${{ matrix.step }}
 
   # The AF_XDP jobs of karyos#643 (af-xdp-backend.md section 10): the
   # backend's tests with the narrow privileges it needs (CAP_BPF,
-  # CAP_NET_ADMIN, CAP_NET_RAW, CAP_PERFMON, CAP_IPC_LOCK; Docker's default
-  # seccomp profile, which allows bpf with CAP_BPF; never --privileged),
+  # CAP_NET_ADMIN and CAP_PERFMON beside Docker's default set, which holds
+  # CAP_NET_RAW; Docker's default seccomp profile, which allows bpf with
+  # CAP_BPF; never --privileged),
   # failing instead of skipping, and Docker's default capabilities, under
-  # which loading the program must be denied.
+  # which loading the program must be denied. Steps of scripts/linux-gate.sh,
+  # as the io_uring jobs are.
   xdp:
     name: AF_XDP (${{ matrix.name }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -211,12 +213,10 @@ jobs:
       matrix:
         include:
           - name: narrow capabilities
-            env: KARYOS_XDP_REQUIRED=1 KARYOS_LINUX_CAPS=BPF,NET_ADMIN,NET_RAW,PERFMON,IPC_LOCK
-            filter: xdp
+            step: xdp-narrow
           - name: default capabilities
-            env: KARYOS_XDP_EXPECT_DENIED=1
-            filter: a_missing_privilege_is_reported_as_denied
+            step: xdp-denied
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: env ${{ matrix.env }} scripts/linux-test.sh -p karyos-io --features xdp --locked ${{ matrix.filter }}
+      - run: scripts/linux-gate.sh --only ${{ matrix.step }}

@@ -2204,7 +2204,6 @@ mod tests {
     /// uses kernel buffer memory and stops at 256 MiB: a buffer that holds
     /// that much answers `None`, and the test skips its blocking assertions
     /// with a logged reason rather than fill further.
-    #[allow(clippy::print_stderr, reason = "a skipped test logs why")]
     fn fill_socket(writer: &UnixStream) -> Option<usize> {
         writer.set_nonblocking(true).unwrap();
         let chunk = [0u8; 64 << 10];
@@ -2216,7 +2215,16 @@ mod tests {
                 other => panic!("filling the socket: {other:?}"),
             }
             if held >= FILL_CAP {
-                eprintln!("skipped: this host's socket buffer holds {FILL_CAP} bytes or more");
+                // On the process's standard error directly: libtest keeps
+                // what a passing test prints to itself, and a skip must be
+                // in the log of the run (karyos#1401;
+                // `scripts/linux-gate.sh` counts these lines).
+                let thread = std::thread::current();
+                let line = format!(
+                    "KARYOS-SKIP host: {}: this host's socket buffer holds {FILL_CAP} bytes or more\n",
+                    thread.name().unwrap_or("?")
+                );
+                let _ = std::io::stderr().write_all(line.as_bytes());
                 return None;
             }
         }

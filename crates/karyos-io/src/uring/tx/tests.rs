@@ -627,17 +627,14 @@ fn the_cq_is_never_smaller_than_the_sq() {
 /// each test says so and returns, unless `KARYOS_URING_REQUIRED` is set,
 /// which the Linux gate run sets.
 #[cfg(all(feature = "uring", target_os = "linux"))]
-#[expect(
-    clippy::print_stderr,
-    reason = "a skipped kernel test says why on the test output"
-)]
 mod kernel {
     use std::net::UdpSocket;
     use std::time::{Duration, Instant};
 
     use super::*;
     use crate::backend::Reason;
-    use crate::uring::ring::{OsRing, probe_send_parking};
+    use crate::uring::parking::Parking;
+    use crate::uring::ring::{OsRing, probe_send_parking, probe_with, send_parks};
 
     fn required() -> bool {
         std::env::var_os("KARYOS_URING_REQUIRED").is_some()
@@ -651,7 +648,10 @@ mod kernel {
                 operation: "io_uring_setup",
                 errno,
             }) if !required() => {
-                eprintln!("io_uring unavailable here (io_uring_setup errno {errno}); skipped");
+                crate::test_skip::skipped(
+                    "io_uring",
+                    format_args!("io_uring unavailable: io_uring_setup errno {errno}"),
+                );
                 None
             }
             Err(error) => panic!("open: {error}"),
@@ -766,7 +766,7 @@ mod kernel {
                 CapabilityState::Fallback(Reason::ProbeFailed { errno: 1 | 38 })
             )
         {
-            eprintln!("io_uring unavailable here; skipped");
+            crate::test_skip::skipped("io_uring", format_args!("io_uring unavailable"));
             return;
         }
         assert_eq!(
@@ -776,12 +776,64 @@ mod kernel {
         );
     }
 
+    /// karyos#1401, its fourth report: the probe's send goes out because
+    /// its sender's buffer has room (here the fill sends nothing), and the
+    /// run says so. It was `ProbeFailed { errno: -64 }`, the negated count
+    /// of the bytes sent, which reads as a kernel that does not park.
+    #[test]
+    fn a_probe_whose_send_goes_out_did_not_conclude() {
+        let seen = send_parks(|_sender| Ok(0));
+        if !required() && matches!(seen, Parking::Failed { errno: 1 | 38 }) {
+            crate::test_skip::skipped("io_uring", "io_uring unavailable");
+            return;
+        }
+        assert_eq!(seen, Parking::Completed { result: 64 });
+        assert_eq!(
+            seen.state(),
+            CapabilityState::Fallback(Reason::Inconclusive)
+        );
+    }
+
+    /// The probe's second run (karyos#1401), through the probe itself: a
+    /// first run whose send goes out, its sender left with room, and a
+    /// second whose sender is full. The capability is the second run's
+    /// answer, and the probe ran twice.
+    #[test]
+    fn a_probe_whose_first_send_goes_out_runs_once_more() {
+        let mut runs = 0;
+        let state = probe_with(|sender| {
+            runs += 1;
+            if runs == 1 {
+                Ok(0)
+            } else {
+                crate::uring::ring::fill(sender)
+            }
+        });
+        if !required()
+            && matches!(
+                state,
+                CapabilityState::Fallback(Reason::ProbeFailed { errno: 1 | 38 })
+            )
+        {
+            crate::test_skip::skipped("io_uring", "io_uring unavailable");
+            return;
+        }
+        assert_eq!(state, CapabilityState::Active);
+        assert_eq!(runs, 2);
+    }
+
     /// The default Docker profile job of IU-10: with
     /// `KARYOS_URING_EXPECT_DENIED` set, the setup must be denied with
-    /// `EPERM`, distinct from `ENOSYS` (design section 9).
+    /// `EPERM`, distinct from `ENOSYS` (design section 9). Without it the
+    /// test checks nothing, and says so: the `uring-denied` step of
+    /// `scripts/linux-gate.sh` sets it.
     #[test]
     fn a_denying_seccomp_profile_is_reported_as_denied() {
         if std::env::var_os("KARYOS_URING_EXPECT_DENIED").is_none() {
+            crate::test_skip::skipped(
+                "io_uring",
+                "KARYOS_URING_EXPECT_DENIED is not set: the denial is not checked",
+            );
             return;
         }
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));

@@ -344,11 +344,9 @@ fn deliver(
 fn an_authenticated_multicast_publication_reaches_its_roster() {
     use karyos_sys::log_buffer::Role;
     if let Err(why) = loopback_multicast() {
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "SKIPPED an_authenticated_multicast_publication_reaches_its_roster: {why}\n"
-            ),
+        crate::test_ports::skipped(
+            "host",
+            format_args!("an_authenticated_multicast_publication_reaches_its_roster: {why}"),
         );
         return;
     }
@@ -446,9 +444,9 @@ fn an_authenticated_multicast_publication_reaches_its_roster() {
 fn two_publishers_on_one_group_each_bind_their_own_image() {
     use karyos_sys::log_buffer::Role;
     if let Err(why) = loopback_multicast() {
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!("SKIPPED two_publishers_on_one_group_each_bind_their_own_image: {why}\n"),
+        crate::test_ports::skipped(
+            "host",
+            format_args!("two_publishers_on_one_group_each_bind_their_own_image: {why}"),
         );
         return;
     }
@@ -580,11 +578,9 @@ fn group_key_at(key_id: u32, publisher_id: u64, epoch: u32) -> String {
 fn a_revoked_member_verifies_nothing_of_the_fresh_incarnation() {
     use karyos_sys::log_buffer::Role;
     if let Err(why) = loopback_multicast() {
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!(
-                "SKIPPED a_revoked_member_verifies_nothing_of_the_fresh_incarnation: {why}\n"
-            ),
+        crate::test_ports::skipped(
+            "host",
+            format_args!("a_revoked_member_verifies_nothing_of_the_fresh_incarnation: {why}"),
         );
         return;
     }

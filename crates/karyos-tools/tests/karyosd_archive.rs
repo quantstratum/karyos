@@ -77,6 +77,27 @@ fn dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Whether this host has no time identity (macOS), in which case the
+/// calling test cannot run and returns. It says so with the line the
+/// Linux gate counts (karyos#1401), written straight to standard error:
+/// libtest keeps an `eprintln!` to itself for a test that passes, so a
+/// silent return read as `ok` in every log. The thread's name is the
+/// test's.
+fn no_time_identity() -> bool {
+    use std::io::Write as _;
+
+    if karyos_sys::host_clock::time_identity().is_ok() {
+        return false;
+    }
+    let thread = std::thread::current();
+    let line = format!(
+        "KARYOS-SKIP host: {}: no time identity on this host\n",
+        thread.name().unwrap_or("?")
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+    true
+}
+
 /// A `karyosd` process, killed when the test ends however it ends.
 struct Daemon(Child);
 
@@ -1273,7 +1294,7 @@ fn karyosd_records_its_trace_journal_with_time_evidence() {
     use karyos_archive::integrity::anchor::{LedgerAnchorStore, publish_due};
     use karyos_archive::integrity::time_evidence::{NO_BOUND, entries_dir, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("trace-evidence");
@@ -1509,7 +1530,7 @@ fn a_record_past_the_declared_granularity_gets_no_evidence() {
     use karyos_archive::integrity::anchor::LedgerAnchorStore;
     use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("past-granularity");
@@ -1862,7 +1883,7 @@ fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
     use karyos_archive::disk::StdDisk;
     use karyos_archive::integrity::time_evidence::{Entry, NO_BOUND, entries_dir, read_sealed};
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     // The wait is longer than this test's feed takes to publish past a
@@ -1977,7 +1998,7 @@ fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
 /// its uncovered ranges.
 #[test]
 fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let granularity = trace_granularity_ns();
@@ -2140,7 +2161,7 @@ enum StartJournal {
 fn karyosd_warns_at_its_start_of_a_trace_clock_without_a_recent_calibration() {
     use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     // (the calibration wait, the journal before the start, what the
@@ -2226,7 +2247,7 @@ fn a_ring_overwrite_reaches_verify_as_no_evidence() {
     use karyos_archive::disk::StdDisk;
     use karyos_archive::integrity::anchor::LedgerAnchorStore;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let dir = dir("ring-overwrite");
@@ -4104,7 +4125,7 @@ fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
     use karyos_protocol::frame::TraceExtension;
     use karyos_sys::log_buffer::AppendOptions;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return None;
     }
     let dir = dir(name);

@@ -202,7 +202,7 @@ fn a_datagram_past_its_txtime_is_dropped_and_reported_with_its_time() {
         if required() {
             panic!("veth setup failed with errno {errno}");
         }
-        eprintln!("veth unavailable here (errno {errno}); skipped");
+        crate::test_skip::skipped("etf", format_args!("veth unavailable: errno {errno}"));
         return;
     }
     let _pair = rtnl::Pair(a.clone());
@@ -215,7 +215,7 @@ fn a_datagram_past_its_txtime_is_dropped_and_reported_with_its_time() {
         if required() {
             panic!("address, neighbour or etf qdisc setup failed with errno {errno}");
         }
-        eprintln!("etf qdisc unavailable here (errno {errno}); skipped");
+        crate::test_skip::skipped("etf", format_args!("etf qdisc unavailable: errno {errno}"));
         return;
     }
     let socket = EtfSocket::open(SocketAddr::from((Ipv4Addr::new(10, 78, 0, 1), 0))).unwrap();
@@ -260,7 +260,9 @@ fn so_txtime_is_set_on_the_route_socket() {
             assert_eq!(clock, ClockId::Tai);
             assert!(flags.contains(TxTimeFlags::REPORT_ERRORS));
         }
-        Err(error) if !required() => eprintln!("SO_TXTIME unavailable here ({error}); skipped"),
+        Err(error) if !required() => {
+            crate::test_skip::skipped("etf", format_args!("SO_TXTIME unavailable: {error}"))
+        }
         Err(error) => panic!("{error}"),
     }
 }
@@ -302,7 +304,7 @@ mod route {
         let b = format!("j{tag}{:x}", std::process::id());
         if let Err(errno) = rtnl::veth(&a, &b) {
             assert!(!required(), "veth setup failed with errno {errno}");
-            eprintln!("veth unavailable here (errno {errno}); skipped");
+            crate::test_skip::skipped("etf", format_args!("veth unavailable: errno {errno}"));
             return None;
         }
         let pair = rtnl::Pair(a.clone());
@@ -315,7 +317,7 @@ mod route {
                 !required(),
                 "address, neighbour or etf qdisc setup failed with errno {errno}"
             );
-            eprintln!("etf qdisc unavailable here (errno {errno}); skipped");
+            crate::test_skip::skipped("etf", format_args!("etf qdisc unavailable: errno {errno}"));
             return None;
         }
         let mut config = SocketsConfig::new(SocketAddr::from((Ipv4Addr::new(10, 79, net, 1), 0)));
@@ -553,7 +555,7 @@ fn steering_in_group(local: SocketAddr) {
     let etf = match EtfSocket::open_in_group(local, u32::from(route::PRIORITY)) {
         Ok(etf) => etf,
         Err(error) if !required() => {
-            eprintln!("SO_TXTIME unavailable here ({error}); skipped");
+            crate::test_skip::skipped("etf", format_args!("SO_TXTIME unavailable: {error}"));
             return;
         }
         Err(error) => panic!("{error}"),
@@ -582,7 +584,7 @@ fn the_program_steers_an_ipv6_group_and_the_hash_alone_does_not() {
     let probe = std::net::UdpSocket::bind("[::1]:0");
     if let Err(error) = probe {
         assert!(!required(), "IPv6 loopback unavailable: {error}");
-        eprintln!("IPv6 loopback unavailable here ({error}); skipped");
+        crate::test_skip::skipped("etf", format_args!("IPv6 loopback unavailable: {error}"));
         return;
     }
     steering_in_group(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)));
@@ -597,7 +599,7 @@ fn an_ipv6_etf_socket_joins_the_endpoint_group() {
     use crate::sockets::linux::LinuxSocket;
     if std::net::UdpSocket::bind("[::1]:0").is_err() {
         assert!(!required(), "IPv6 loopback unavailable");
-        eprintln!("IPv6 loopback unavailable here; skipped");
+        crate::test_skip::skipped("etf", format_args!("IPv6 loopback unavailable"));
         return;
     }
     let mut config = SocketsConfig::new(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)));
@@ -620,7 +622,7 @@ fn an_ipv6_etf_socket_joins_the_endpoint_group() {
     });
     if let Err(error) = opened {
         assert!(!required(), "the IPv6 etf queue opens: {error}");
-        eprintln!("IPv6 etf queue unavailable here ({error}); skipped");
+        crate::test_skip::skipped("etf", format_args!("IPv6 etf queue unavailable: {error}"));
         return;
     }
     // The endpoint's receive buffer holds all 256 (the etf route's RX
