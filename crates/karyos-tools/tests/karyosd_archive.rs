@@ -4409,7 +4409,7 @@ fn karyosd_reports_its_own_network_trace_records_past_the_granularity() {
 fn karyosd_names_the_calibration_read_when_its_deadline_passes_there() {
     use karyos_archive::integrity::calibration_journal::DURABLE_FILE;
 
-    if karyos_sys::host_clock::time_identity().is_err() {
+    if no_time_identity() {
         return;
     }
     let run = TraceClocked::new(
