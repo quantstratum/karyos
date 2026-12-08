@@ -355,9 +355,18 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 3. Check the crate names. A name not yet published by the owner account
    must be free on crates.io; a published name must be owned by the
    owner account. Record the result below. `karyos-driver` is neither:
-   another account uploaded its 0.1.0-alpha.4. Its first upload by this
-   project waits until its owners list names the owner account
-   (karyos#1447).
+   another account (`Gusmtnz78`) uploaded its 0.1.0-alpha.4 and is its
+   only owner. Its first upload by this project waits for the owner's two
+   answers in ADR-0135 (karyos#1447), and for the owners list they require:
+   - Who owns it. Either only the owner account, as for every other
+     published crate (the current owner adds the owner account and is then
+     removed), or both accounts. With both, the other account can publish
+     and yank versions of the crate outside the tag, the gates and the
+     signature of a release.
+   - What becomes of 0.1.0-alpha.4. Either its uploader yanks it, or it
+     stays on the registry before 0.1.0-alpha.8.
+   Either way, this project's first version of the crate is 0.1.0-alpha.8,
+   and the notes of 0.1.0-alpha.8 say so.
 4. Run one dry run over all the published crates together:
    `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`.
    Cargo packages them as one set and verifies each against the others'
@@ -400,9 +409,10 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    dependency is not yet indexed fails to publish; rerun it once the
    index has it, never skip it.
 6. From a scratch project outside the workspace, `cargo new`, add
-   `karyos = "=<version>"` and run `cargo build`: the published graph
-   resolves and builds from the registry alone. Record the result as an
-   Evidence row.
+   `karyos = "=<version>"` and, from 0.1.0-alpha.8,
+   `karyos-driver = "=<version>"`, which no path from `karyos` reaches,
+   then run `cargo build`: the published graph resolves and builds from
+   the registry alone. Record the result as an Evidence row.
 
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.
@@ -449,7 +459,7 @@ records that for `v0.1.0-alpha.7`.
 | 2026-12-04 | the eleven published crates | `karyos-cluster-sim` free before publication: `https://crates.io/api/v1/crates/karyos-cluster-sim` answers 404 (karyos#748); the other ten owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.4 as its newest version |
 | 2026-12-06 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.5 as its newest version, with no version yanked and no 0.1.0-alpha.6 (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 13:51Z) |
 | 2026-12-07 | the eleven published crates | each owned only by `joaquinbejar` (`/api/v1/crates/<crate>/owners`), each answering 0.1.0-alpha.6 as its newest version (`https://crates.io/api/v1/crates/<crate>`, anonymous, read only, at 15:01Z) |
-| 2026-12-08 | `karyos-driver` | not free and not the owner's: `https://crates.io/api/v1/crates/karyos-driver/owners` names only `Gusmtnz78`, who uploaded its one version, 0.1.0-alpha.4, on 2026-11-28; it has no reverse dependencies (anonymous, read only). Its upload waits until the owners list names `joaquinbejar` (karyos#1447) |
+| 2026-12-08 | `karyos-driver` | not free and not the owner's: `https://crates.io/api/v1/crates/karyos-driver/owners` names only `Gusmtnz78`, who uploaded its one version, 0.1.0-alpha.4, on 2026-11-28; it has no reverse dependencies (anonymous, read only). Its upload waits for the owner's answers on its owners and on 0.1.0-alpha.4 (step 3; ADR-0135; karyos#1447) |
 
 ## After the tag
 
