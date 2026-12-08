@@ -392,5 +392,90 @@ See the `0.1.0-alpha.8` section of `CHANGELOG.md`.
 
 ## Evidence
 
-The gates run at the release head `2c9a033e`. This section gains its
-table when they end.
+Functional evidence only. Docker and virtual machines say nothing about
+latency on physical hosts.
+
+**The gated head.** The release-gate rows were run at the release head R,
+`2c9a033e` (`2c9a033eff878531adbb4f7103a2c43ce57b9e09`, tree
+`1cb62dcc4545bca0b81645166ade8ca786c6887e`). R is main `976f2e93` with one
+signed commit, `chore(release): prepare 0.1.0-alpha.8`, which changes:
+- the workspace version;
+- the two lockfiles' workspace packages, and the dependency inventory's;
+- the changelog fold;
+- one comment in the compatibility matrix.
+
+Nothing was merged into the release branch.
+
+**What differs at the release head.** The release head differs from R
+only in documentation, in three files:
+- this file, which R does not have;
+- `README.md`: the status, the crate list, the version in its example,
+  and the links to this release;
+- `RELEASING.md`: the 0.1.0-alpha.8 paragraph, the 2026-12-08 rows of the
+  admission review and of the crate name check, and the paragraph on main
+  after `v0.1.0-alpha.7`.
+
+No crate compiles or packages any of them. No gate reads them but the
+changelog check. `make fmt-check`, `make lint-sync`, `make deps-check`
+and `CHANGELOG_RELEASE=1 make changelog-check` pass on the release head.
+
+**Every row is for R; none is historical.** Each job ran under its host's
+gate lock, with its timeout inside the lock, at the pinned toolchain:
+Rust 1.99.0 on the hosts, with `RUSTUP_AUTO_INSTALL=0`, and in the
+`rust:1.99` image, which installs 1.99.0 from `rust-toolchain.toml`.
+
+**Clones and hosts.**
+- **studiom4:** the jobs ran in two clones of R, each made fresh with no
+  target directory. Miri ran in one. In the other, the local gate ran
+  first, and the later rows of that host reuse its target directory. The
+  gate of studiom4 has two slots: Miri held one from 13:38Z, beside the
+  chain of the other. The local gate waited 27 minutes outside the lock
+  for a 1-minute load under 8 (load 7.08, 16.62, 18.19 when it started at
+  14:05Z).
+- **flumix:** the Linux gate ran in a clone of R made from a git bundle
+  of R, checked by its sha256. Its head and tree were R's.
+- **swarmer03:** the other Linux rows ran one after another in one clone
+  of R.
+
+In Docker each job started from a fresh or cleaned target volume:
+`--clean`, or a volume of its own removed before the run. The two dry
+runs each had a target directory of their own, removed before each.
+
+**The Linux tests row is the Linux gate.** From this release that row is
+`scripts/linux-gate.sh --clean` (karyos#1401). Its steps run the
+`io_uring`, AF_XDP, etf and immutable tests with what they need, and
+require them, so the `io_uring` row that 0.1.0-alpha.7 added beside the
+gates is now a step of that row. Four rows below are additional to the
+gates of `RELEASING.md`:
+- the release artifact check;
+- the test hook, archive and run path checks made directly
+  (karyos#1408);
+- the joint package dry run with the facade's features;
+- the admission review, which is the procedure's step 2 and not a gate
+  of the table.
+
+The row "The immutable attribute's tests" of `RELEASING.md` is not
+required for this release ("Known limits").
+
+| Check | Command | Platform | Head | Result |
+| --- | --- | --- | --- | --- |
+| The local gate | `CHANGELOG_RELEASE=1 make pre-push` | studiom4, macOS 27.2.1 (Darwin 27.2.0) arm64 | R `2c9a033e` | Exit 0: 334 test suites, 7581 passed, 0 failed, 48 ignored; no warning; `abi manifest: 0.1.9, 22 structs, 172 constants, 84 declarations: matches; the same as released ABI 0.1.9`; `xdp manifest: lock, source and object digests match`; `sign-release-selftest: ok`; `linux-gate-selftest: ok (110 controls)`; `check-published-graph-selftest: ok` and `check-published-graph.py karyos-driver`; `check-facade-surface: 143 names checked (52 in karyos::archive, karyos::cluster and karyos::schedule), all they name is nameable (4 only through karyos::embedded, each listed; 1 exported by its name only, its API not read)`; 3014 s, started at a load average of 7.08. Log sha256 `0e05f4645fb7246b1c4a2611f668028637609fccb32c2d25cc9d327a84d6251a` |
+| The Loom models marked `#[ignore]` | `make loom-full` | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0: 212 passed, 0 failed, 0 ignored over the 40 `loom_*` binaries; 1752 s |
+| Miri, `karyos-sys` | `cargo +nightly-2026-10-11 miri test -p karyos-sys --lib --locked`, Miri 0.1.0 (`6f5da406b5`, 2026-10-10), rustc 1.101.0-nightly (`6f5da406b`), in 10 shards of `--exact` names: the 1021 names of `-- --list`, sorted bytewise (`LC_ALL=C sort`), name `i` from 0 to shard `i mod 10 + 1`. The shards ran 5 at a time inside one hold of the host lock, each with its own timeout of 3600 s | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0 on every shard: 1019 passed, 0 failed, 2 ignored. Shard 1: 102 passed, 1 ignored, 1582 s; shards 2 to 9: 102 passed each, in 514 s, 569 s, 433 s, 483 s, 748 s, 786 s, 736 s and 1371 s; shard 10: 101 passed, 1 ignored, 910 s. The names the shards ran are exactly the 1021 of the list, none missing and none twice. 2342 s under the lock, beside the local gate's low-load wait and run. Log sha256 `58f4143006b10190d4a5e8ab43e15fea5037a3b046f3a028ddc18d1577f172f9` |
+| Miri, `karyos-ffi` | `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked`, same Miri and rustc, in shards per `crates/karyos-ffi/MIRI.md`: 6 library shards of `--exact` names (the 199 names of `-- --list`, sorted bytewise, name `i` from 0 to shard `i mod 6 + 1`), one shard for the integration tests (`--test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes`) and one for the doc tests (`--doc`). The 8 shards ran 4 at a time inside one hold of the host lock, each with its own timeout of 3600 s | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0 on every shard: 155 passed, 0 failed, 72 ignored. Library, 139 passed and 60 ignored: shard 1, 25 passed, 9 ignored, 298 s; shard 2, 25 and 8, 634 s; shard 3, 21 and 12, 154 s; shard 4, 23 and 10, 822 s; shard 5, 22 and 11, 384 s; shard 6, 23 and 10, 263 s. The names the library shards ran are exactly the 199 of the list, none missing and none twice. Integration, 16 passed and 12 ignored in 269 s: `abi` 5 passed; `cluster_alloc` 1; `conformance` 4 passed, 9 ignored; `driver` 6 passed, 3 ignored; `connect` and `outcomes` run nothing on macOS. Doc tests: none. The ignored tests are the ones the crate marks `ignore` under Miri (`MIRI.md`). 907 s under the lock. Log sha256 `f66d2059bca876e9458f6198372bcc14264995cd4e243c47602c3b722c68758b` |
+| The simulator sweep | `make sim` (seeds 1 to 2000) | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0: 18 passed, 0 failed, 0 ignored over 3 binaries; 28 s |
+| The Linux tests | `scripts/linux-gate.sh --clean` (`make linux-gate`) | flumix, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Exit 0, every step `ok`. `workspace`: 7883 passed, 0 failed, 63 ignored, 25 skipped (etf 9, io_uring 12, xdp 4), 2924 s. `uring-narrow`: 59 passed (floor 59). `uring-denied`: 1 (floor 1). `xdp-narrow`: 29 (floor 29). `xdp-denied`: 1 (floor 1). `etf`: 17 (floor 17). `immutable`: 2 (floor 2). 0 failed and 0 skipped in each step after `workspace`. The tree is the same clean head before and after. 3036 s in all. Log sha256 `e34c1c7f9173e576e0c09c8e6de77a344b0465784d114f1f891dad59ba4077ce` |
+| Clippy with every feature | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, clippy 0.1.99 (`b940084d7e`) | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Exit 0, no warnings; 62 s |
+| The netem tests | `scripts/netem-test.sh` | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Exit 0: 13 passed, 0 failed, 0 ignored; 87 s |
+| The C library package | `make libkaryos`, `make libkaryos-static-check`, `make libkaryos-copies-check` | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0 each: libkaryos 0.1.9, soname `@rpath/libkaryos.0.1.dylib`, protocol 7, 79 functions, pkg-config checked (`karyos`, `karyos-static`); links statically through `karyos-static.pc` (plain and `--static`); two loaded copies each refuse the other's handles with `KARYOS_E_CLOSED`; 34 s, 2 s and 2 s. The static link prints `ld: warning: ignoring duplicate libraries: '-lSystem', '-lc'` |
+| The binding conformance suite | `scripts/linux-test.sh --clean -p karyos-ffi --all-features --locked --test conformance` | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Exit 0: 17 passed, 0 failed, 0 ignored; 109 s |
+| The wire compatibility matrix | `env KARYOS_COMPAT_TARGET=karyos-compat-target-raft-f3-a7 scripts/compat-test.sh <clone of v0.1.0-alpha.7> main` | swarmer03, Docker `rust:1.99`, kernel 7.0.0-44-generic x86_64 | R `2c9a033e` against `v0.1.0-alpha.7` (`3da6ef30`, clean) | Exit 0, 0 failures. Every pair is expected to `interoperate` as two builds of the `main` column. Admission: each release's client attaches to the other's driver, in both directions, and the negative check with no driver is not an attach (`stat(dir)`, errno 2). Frame: 200 of 200 in order in both directions, and in both same-build controls. C ABI: a 0.1.9 header's client runs on the 0.1.9 library in both directions. 243 s |
+| Forward-compatible error codes | `cargo test -p karyos-protocol --lib --locked -- an_undefined_refusal_code_decodes_as_unknown every_defined_code_round_trips_to_its_variant` | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0: 2 passed, 0 failed (`cnc::journal_tests`); 7 s |
+| Advisories, bans, licences and sources | `cargo deny check`, `cargo deny --manifest-path eval/raft-candidates/Cargo.toml check` and `cargo deny --manifest-path bpf/karyos-xdp/Cargo.toml check`, from the repository root, cargo-deny 0.20.2, advisory database `35cac1c5` of 2026-12-08 | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` | Exit 0 each: `advisories ok, bans ok, licenses ok, sources ok`; no error, only `warning[duplicate]` diagnostics (3, 18 and 0); 1 to 2 s each |
+| Admission review of the published graph | `cargo tree --locked --offline -e normal,build` over the twelve published packages at R and over the eleven at `v0.1.0-alpha.7`, with the default features and with `--features karyos/archive,karyos/cluster`, each with `--target x86_64-unknown-linux-gnu`, `--target aarch64-unknown-linux-gnu` and `--target aarch64-apple-darwin`; distinct packages outside the workspace | studiom4, macOS 27.2.1 arm64 | R `2c9a033e` against `v0.1.0-alpha.7` (`3da6ef30`) | The same packages at both trees, with either feature set: 39, 37 and 34 for the three targets; `karyos-driver` adds none. No lockfile line since `v0.1.0-alpha.7` is other than a workspace version. `RELEASING.md`, the 2026-12-08 row |
+| Joint package dry run | `cargo publish --dry-run --locked -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`, cargo 1.99.0 | swarmer03, Linux 7.0.0-44-generic x86_64, clean clone | R `2c9a033e` | Exit 0: 12 crates packaged and verified against one another's packaged sources, each upload aborted by the dry run; 63 s. The packaged `karyos-driver` (sha256 `440349cf2b176451180505e552c154efaf4fe242248f6aab666bf2ede2c119b4`) is among them |
+| Packaged requirements of the codec pair | `tar -xzOf target/package/tmp-crate/<crate>-0.1.0-alpha.8.crate <crate>-0.1.0-alpha.8/Cargo.toml` for each of the 12 | swarmer03 | R `2c9a033e` | `karyos-archive` requires `karyos-codec` and `karyos-codec-derive` as `=0.1.0-alpha.8`; `karyos-cluster` requires `karyos-codec` as `=0.1.0-alpha.8`; no other packaged manifest names either (ADR-0108) |
+| Crate names | `https://crates.io/api/v1/crates/<crate>` and `/owners`, anonymous, read only | crates.io, 2026-12-08 14:39Z | n/a | The eleven crates of 0.1.0-alpha.7 are each owned only by `joaquinbejar` and each answer 0.1.0-alpha.7 as their newest version. `karyos-driver` is owned only by `Gusmtnz78`, with one version, 0.1.0-alpha.4, not yanked: its upload waits for the owners list of `RELEASING.md` step 3 |
+| The release artifact check (additional) | `make libkaryos-release-check`: `scripts/release-libkaryos.sh` into `target/release-artifacts`, then `scripts/conformance-package.sh` on the library archive; it signs and publishes nothing. On Linux with `LC_ALL=C` in the command's environment | studiom4, macOS 27.2.1 arm64; swarmer03, Docker `rust:1.99` (GNU coreutils 9.7), kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Exit 0 on each: the library archive, the daemon archive and `SHA256SUMS` for `aarch64-apple-darwin` and for `x86_64-unknown-linux-gnu`; the conformance suite against the packaged library, ABI 0.1.9, core `2c9a033e`: 13 passed, 0 failed on macOS and 17 passed, 0 failed on Linux; 25 s and 267 s. These archives are not the release's, which are built at the tag |
+| The test hook, archive and run path checks, made directly (additional; karyos#1408) | The commands of the row of that name in RELEASE-NOTES-0.1.0-alpha.6.md, on the archives of the row above and on the libraries unpacked from the library archive and of the build that packaged them | studiom4, macOS 27.2.1 arm64 (the `llvm-nm` of Homebrew LLVM 23.1.6, bsdtar 3.5.3); swarmer03, Docker `rust:1.99` (GNU nm 2.44, GNU tar 1.35), kernel 7.0.0-44-generic x86_64 | R `2c9a033e` | Every count that must be 0 is 0. macOS: the library archive (sha256 `b1b4d5bb094759a5a14dda378bc370f6c84a1b121fe2a517a9ad10afce53f0e1`) has 98 entries, none with `karyosd`; the daemon archive (sha256 `ded14e368ce8da0a8361ff684473d5c656eeaa9d4b7aa926901ebc52feec1568`) has 5, none with `libkaryos`; `libkaryos.a` has 17,545 symbol lines with `karyos_`, none with `karyos_test_`, and `llvm-nm` writes only 7 `no symbols` lines on standard error; `libkaryos.0.1.dylib` has 79 with `karyos_`, none with `karyos_test_`, and 16 load commands, none an `LC_RPATH`. Linux: the library archive (sha256 `0b7b26fffeed33de99258ceacd4077ec0832f2a6c505837d072ca4027af6c1a2`) has 99 entries, none with `karyosd`; the daemon archive (sha256 `8be4dd562e981f3e32a2556105a42872387e21fc87a8016e95ebbb6b22fcd17e`) has 5, none with `libkaryos`; `libkaryos.a` has 30,988 symbol lines, 20,039 with `karyos_`, none with `karyos_test_`; `libkaryos.so.0.1.9` has 162, 79 with `karyos_`, none with `karyos_test_`, and one `SONAME`, three `NEEDED` and no `RPATH` or `RUNPATH`; `nm -g` writes nothing on standard error. The libraries unpacked from each archive are byte for byte those of the build (sha256). The hook's panic text is in none of the four libraries |
+| Joint package dry run with the facade's features (additional; karyos#1427) | The command of "Joint package dry run" with `--features karyos/archive,karyos/cluster`, then the packaged `karyos` manifest read from its `.crate` | swarmer03, Linux 7.0.0-44-generic x86_64, clean clone | R `2c9a033e` | Exit 0: 12 crates packaged and verified, each upload aborted by the dry run; 52 s. The packaged `karyos` manifest (sha256 of its `.crate` `2fb567da59bd56498effd3cb9992ff0dafbb5214440ec0e513313f1b06de034b`) has `archive = ["dep:karyos-archive"]` and `cluster = ["dep:karyos-cluster"]` in `[features]`, and `karyos-archive` and `karyos-cluster` as optional dependencies, `version = "0.1.0-alpha.8"` |
