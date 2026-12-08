@@ -1386,8 +1386,11 @@ struct Attach {
     cancelled: bool,
 }
 
-/// The image handles a network subscription let go of: at most
-/// `max_images` at a time, since each held a slot.
+/// The image handles a network subscription let go of, which the
+/// client releases at its next poll. Reserved for `max_images`; a
+/// retirement held for its clean end's position no longer holds a slot,
+/// so more can come between two polls of the client, and the bin then
+/// grows (karyos#1431).
 type Released<T> = Arc<Mutex<Vec<ClientSubscription<T>>>>;
 
 /// What a waited request found.
@@ -2533,23 +2536,26 @@ struct Images<T: TermBytes> {
     max_changes: usize,
     /// The changes dropped from a full queue.
     changes_lost: u64,
-    /// Changes waiting behind a retired image whose clean end is sealed
-    /// but not positioned yet, in order: the retirement waits for the
-    /// position, so it never reports a clean end at position 0 that is
-    /// not, and every later change waits behind it, so none overtakes it
-    /// (karyos#1067). Reserved for `max_changes`.
+    /// The changes that wait, in order, behind the queue: behind a retired
+    /// image whose clean end is sealed but not positioned yet, which waits
+    /// for the position so that it never reports a clean end at position 0
+    /// that is not (karyos#1067), and behind a full queue. They go to the
+    /// queue in order while it has room, up to a retirement that still
+    /// waits, so none overtakes another (karyos#1419). Bounded by
+    /// `max_changes`, or by what was reserved if that is less: a change
+    /// that finds it at its bound sends its front to the queue first, the
+    /// one way a change is lost (from a full queue). It never grows.
     held: std::collections::VecDeque<Held<T>>,
 }
 
-/// A change held in order behind a retirement waiting for its seal's
-/// position.
+/// A change waiting in the hold, in order.
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
     reason = "held in a queue reserved at creation: boxing the image would allocate on the poll path"
 )]
 enum Held<T: TermBytes> {
-    /// A change ready, queued behind an earlier retirement.
+    /// A change ready, waiting behind an earlier one or for room.
     Change(ImageChange),
     /// A retired image and the adoptions it has waited.
     Retiring(Image<T>, u32),
@@ -2595,7 +2601,12 @@ impl<T: TermBytes> Subscription<T> {
         }
     }
 
-    /// The images attached; 1 for a stream.
+    /// The images attached, which is what a poll reads now; 1 for a
+    /// stream. The count can move before the change that reports it: an
+    /// image leaves it as its retirement is adopted and joins it as it
+    /// arrives, while the change may still wait, as
+    /// [`Subscription::image_changes`] says. To know that an image was
+    /// reported, drain the changes; do not wait for the count.
     #[must_use]
     pub fn image_count(&self) -> usize {
         match &self.kind {
@@ -2617,9 +2628,47 @@ impl<T: TermBytes> Subscription<T> {
     /// Presents to `each`, oldest first, the images attached and retired
     /// since the last call, and forgets them: a network subscription's
     /// images as it adopts them, each with its attach id. Nothing for a
-    /// stream. It allocates nothing; changes beyond the queue's room
-    /// (three times [`Context::max_images`]) drop the oldest, counted by
-    /// [`Subscription::image_changes_lost`].
+    /// stream. It allocates nothing.
+    ///
+    /// The changes come in the order they happened, always. A change can
+    /// come after [`Subscription::image_count`] moved: the change of a
+    /// retired image whose clean end is sealed waits until that end is
+    /// positioned, so that it carries the position (the driver announces
+    /// the retirement first), and every later change waits behind it, an
+    /// arrival's too. A change also waits while the queue is full; the
+    /// queue holds `max_changes`, three times [`Context::max_images`],
+    /// changes. What waits goes to the queue in order as it has room, at
+    /// an adoption: the subscription adopts at each poll and at each call
+    /// that takes a change.
+    ///
+    /// What waits is bounded by `max_changes` too. A change that finds it
+    /// full first sends the oldest that waits to the queue, and if the
+    /// queue is full its oldest change is dropped, counted by
+    /// [`Subscription::image_changes_lost`]. That is the only way an
+    /// adopted change is lost: an application that has taken every change
+    /// loses none in an adoption unless that adoption brings more than
+    /// `2 * max_changes` changes less the changes still waiting. (The count
+    /// also takes in the join losses dropped before an adoption: an
+    /// image's that retires before it is taken, and those the client has
+    /// no room or no attach to keep for.)
+    ///
+    /// A retirement can be reported without its position in three cases:
+    /// when it has been the first of those that wait through 10 000
+    /// adoptions (one behind it starts that count when it becomes the
+    /// first); when it is the oldest that waits and a change finds what
+    /// waits full; and when the subscription closes: then no retirement
+    /// waits for its position, and every change of the close goes by the
+    /// same rule, waiting only for room. In each, the retirement goes as
+    /// it is: if its end was positioned meanwhile, the change carries the
+    /// position.
+    ///
+    /// So the count and the changes answer two questions. The count at 0
+    /// says that no image is polled now, not that the retirements were
+    /// reported; one image's retirement, known by its `image_id`, says
+    /// that this image is reported, not that no other is attached. An
+    /// application that needs both checks both, and minds
+    /// [`Subscription::image_changes_lost`], since a dropped change is
+    /// not seen.
     pub fn image_changes(&mut self, each: &mut dyn FnMut(ImageChange)) {
         while let Some(change) = self.next_image_change() {
             each(change);
@@ -2628,7 +2677,12 @@ impl<T: TermBytes> Subscription<T> {
 
     /// The oldest image change not yet drained, taken: one at a time, as
     /// [`Subscription::image_changes`] gives them all. `None` for a
-    /// stream or once none is left.
+    /// stream or once none is left, which is not to say that
+    /// [`Subscription::image_count`] has no move still to be reported:
+    /// a change that waits comes at a later call. They come in the order
+    /// they happened; [`Subscription::image_changes`] says when one waits,
+    /// when one is lost and when a retirement can be reported without its
+    /// position.
     pub fn next_image_change(&mut self) -> Option<ImageChange> {
         match &mut self.kind {
             Kind::Stream(_) => None,
@@ -2639,8 +2693,10 @@ impl<T: TermBytes> Subscription<T> {
         }
     }
 
-    /// Image changes dropped from a full queue before they were drained;
-    /// it holds at `u64::MAX`.
+    /// Image changes dropped before they were taken: from a full queue
+    /// while what waits is full too, and join losses that never reached
+    /// an adoption ([`Subscription::image_changes`]); it holds at
+    /// `u64::MAX`.
     #[must_use]
     pub fn image_changes_lost(&self) -> u64 {
         match &self.kind {
@@ -2878,28 +2934,119 @@ impl<T: TermBytes> Images<T> {
         }
     }
 
-    /// Queues `image`'s change, behind any held one so that none
-    /// overtakes another: never allocates.
+    /// Places `image`'s change ([`Self::place`]): never allocates.
     fn change(
         changes: &mut std::collections::VecDeque<ImageChange>,
         held: &mut std::collections::VecDeque<Held<T>>,
         max: usize,
         lost: &mut u64,
+        released: &mut Vec<ClientSubscription<T>>,
         image: &Image<T>,
         available: bool,
     ) {
         let change = Self::change_of(image, available);
-        if !held.is_empty() && held.len() < held.capacity() {
-            held.push_back(Held::Change(change));
-        } else {
-            Self::queue(changes, max, lost, change);
+        Self::place(changes, held, max, lost, released, Held::Change(change));
+    }
+
+    /// Puts `entry` where it belongs, the one way into the queue and the
+    /// hold (karyos#1419): behind what waits in the hold, which then moves
+    /// to the queue in order while the queue has room ([`Self::advance`]).
+    /// So no change overtakes an earlier one.
+    ///
+    /// The hold's bound is `max`, or what was reserved for it if that is
+    /// less. A change that finds the hold at its bound first sends the
+    /// hold's front to the queue, the one forced move: a retirement goes
+    /// as it is, without the position it waited for unless that came
+    /// meanwhile, and a full queue drops its oldest, counted. That is the
+    /// only place a change is lost, so none is while the queue and the
+    /// hold have room between them. Neither grows: the push comes after
+    /// the forced move, within what was reserved.
+    fn place(
+        changes: &mut std::collections::VecDeque<ImageChange>,
+        held: &mut std::collections::VecDeque<Held<T>>,
+        max: usize,
+        lost: &mut u64,
+        released: &mut Vec<ClientSubscription<T>>,
+        entry: Held<T>,
+    ) {
+        let bound = max.min(held.capacity());
+        if bound == 0 {
+            // Nothing can wait: every entry is a forced move.
+            Self::out(changes, max, lost, released, entry);
+            return;
+        }
+        if held.len() >= bound
+            && let Some(front) = held.pop_front()
+        {
+            Self::out(changes, max, lost, released, front);
+        }
+        held.push_back(entry);
+        Self::advance(changes, held, max, lost, released);
+    }
+
+    /// Moves the hold's front to the queue, in order, while the queue has
+    /// room and the front does not wait ([`Self::moves`]). Never drops a
+    /// change.
+    fn advance(
+        changes: &mut std::collections::VecDeque<ImageChange>,
+        held: &mut std::collections::VecDeque<Held<T>>,
+        max: usize,
+        lost: &mut u64,
+        released: &mut Vec<ClientSubscription<T>>,
+    ) {
+        while changes.len() < max && held.front().is_some_and(Self::moves) {
+            if let Some(entry) = held.pop_front() {
+                Self::out(changes, max, lost, released, entry);
+            }
+        }
+    }
+
+    /// Whether a held entry can go to the queue once it has room: a
+    /// change, or a retirement whose clean end is positioned, or that has
+    /// waited [`ENDING_ADOPTIONS`] adoptions at the front of the hold.
+    fn moves(entry: &Held<T>) -> bool {
+        match entry {
+            Held::Change(_) => true,
+            Held::Retiring(image, waited) => {
+                *waited >= ENDING_ADOPTIONS || !Self::unpositioned(image)
+            }
+        }
+    }
+
+    /// Whether `image`'s clean end is sealed and still not positioned.
+    fn unpositioned(image: &Image<T>) -> bool {
+        image
+            .subscription
+            .terminal_seal()
+            .is_some_and(|end| end.position.is_none())
+    }
+
+    /// Queues what `entry` reports, dropping the queue's oldest when it is
+    /// full; a retired image's handle goes to the client's bin.
+    fn out(
+        changes: &mut std::collections::VecDeque<ImageChange>,
+        max: usize,
+        lost: &mut u64,
+        released: &mut Vec<ClientSubscription<T>>,
+        entry: Held<T>,
+    ) {
+        match entry {
+            Held::Change(change) => Self::queue(changes, max, lost, change),
+            Held::Retiring(image, _) => {
+                Self::queue(changes, max, lost, Self::change_of(&image, false));
+                released.push(image.subscription);
+            }
         }
     }
 
     /// Reports the pending join losses whose image is attached (taken),
     /// each as a change of that image, available, carrying the range; the
     /// others stay pending until their image arrives.
-    fn report_losses(&mut self, pending: &mut Vec<PendingLoss>) {
+    fn report_losses(
+        &mut self,
+        pending: &mut Vec<PendingLoss>,
+        released: &mut Vec<ClientSubscription<T>>,
+    ) {
         let mut index = 0;
         while let Some(loss) = pending.get(index).copied() {
             if !self.images.iter().any(|image| image.id == loss.id) {
@@ -2916,16 +3063,14 @@ impl<T: TermBytes> Images<T> {
                 end: None,
                 join_loss: Some(loss.loss),
             };
-            if !self.held.is_empty() && self.held.len() < self.held.capacity() {
-                self.held.push_back(Held::Change(change));
-            } else {
-                Self::queue(
-                    &mut self.changes,
-                    self.max_changes,
-                    &mut self.changes_lost,
-                    change,
-                );
-            }
+            Self::place(
+                &mut self.changes,
+                &mut self.held,
+                self.max_changes,
+                &mut self.changes_lost,
+                released,
+                Held::Change(change),
+            );
         }
     }
 
@@ -2945,15 +3090,19 @@ impl<T: TermBytes> Images<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Keyed by attach id: a session retired and announced again is a
         // new image, whatever the order of the two. What it lets go of goes
-        // straight to the client's bin, reserved for `max_images`, so the
-        // poll path allocates nothing.
-        // An attach's join loss (ADR-0100) goes after its image's attach
-        // and before its retirement: those of images taken earlier first.
-        self.report_losses(&mut state.join_losses);
+        // straight to the client's bin, reserved for `max_images` (more can
+        // come: karyos#1431).
+        // The bin is locked before the first report of losses, since a
+        // change that finds the hold at its bound can send a held image's
+        // handle there (karyos#1419): the inbox's state, then the bin, as
+        // before.
         let bin = Arc::clone(&self.released);
         let mut released = bin
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An attach's join loss (ADR-0100) goes after its image's attach
+        // and before its retirement: those of images taken earlier first.
+        self.report_losses(&mut state.join_losses, &mut released);
         for id in state.retired.drain(..) {
             if let Some(index) = self.images.iter().position(|image| image.id == id) {
                 let image = self.images.remove(index);
@@ -2963,8 +3112,15 @@ impl<T: TermBytes> Images<T> {
                     .subscription
                     .terminal_seal()
                     .is_some_and(|end| end.position.is_none());
-                if unpositioned && self.held.len() < self.held.capacity() {
-                    self.held.push_back(Held::Retiring(image, 0));
+                if unpositioned {
+                    Self::place(
+                        &mut self.changes,
+                        &mut self.held,
+                        self.max_changes,
+                        &mut self.changes_lost,
+                        &mut released,
+                        Held::Retiring(image, 0),
+                    );
                     continue;
                 }
                 Self::change(
@@ -2972,6 +3128,7 @@ impl<T: TermBytes> Images<T> {
                     &mut self.held,
                     self.max_changes,
                     &mut self.changes_lost,
+                    &mut released,
                     &image,
                     false,
                 );
@@ -2984,13 +3141,14 @@ impl<T: TermBytes> Images<T> {
                 &mut self.held,
                 self.max_changes,
                 &mut self.changes_lost,
+                &mut released,
                 image,
                 true,
             );
         }
         self.images.append(&mut state.arrived);
         // Join losses of images attached by now, the new ones included.
-        self.report_losses(&mut state.join_losses);
+        self.report_losses(&mut state.join_losses, &mut released);
         if state.join_losses_dropped > 0 {
             self.changes_lost = self.changes_lost.saturating_add(state.join_losses_dropped);
             state.join_losses_dropped = 0;
@@ -3000,32 +3158,35 @@ impl<T: TermBytes> Images<T> {
         }
         drop(state);
         if self.closed.is_some() {
-            // Closed: every held change goes now, in order.
-            while let Some(held) = self.held.pop_front() {
-                match held {
-                    Held::Change(change) => Self::queue(
-                        &mut self.changes,
-                        self.max_changes,
-                        &mut self.changes_lost,
-                        change,
-                    ),
-                    Held::Retiring(image, _) => {
-                        Self::queue(
-                            &mut self.changes,
-                            self.max_changes,
-                            &mut self.changes_lost,
-                            Self::change_of(&image, false),
-                        );
-                        released.push(image.subscription);
-                    }
+            // Closed: no retirement waits for a position any more. Each
+            // held one becomes its change, as it is, and its handle goes to
+            // the client's bin with the images left, so the hold keeps
+            // change records alone; what waits goes to the queue as it has
+            // room, and the images left follow by the same way in
+            // (karyos#1419).
+            for held in &mut self.held {
+                let Held::Retiring(image, _) = held else {
+                    continue;
+                };
+                let change = Self::change_of(image, false);
+                if let Held::Retiring(image, _) = core::mem::replace(held, Held::Change(change)) {
+                    released.push(image.subscription);
                 }
             }
+            Self::advance(
+                &mut self.changes,
+                &mut self.held,
+                self.max_changes,
+                &mut self.changes_lost,
+                &mut released,
+            );
             for image in self.images.drain(..) {
                 Self::change(
                     &mut self.changes,
                     &mut self.held,
                     self.max_changes,
                     &mut self.changes_lost,
+                    &mut released,
                     &image,
                     false,
                 );
@@ -3038,50 +3199,34 @@ impl<T: TermBytes> Images<T> {
         }
     }
 
-    /// Moves the held changes to the queue, in order, up to the first
-    /// retirement whose seal is still not positioned and that has waited
-    /// fewer than [`ENDING_ADOPTIONS`] adoptions. Allocates nothing.
+    /// At the start of each adoption: a retirement at the front of the
+    /// hold that still waits for its position counts one more adoption
+    /// (it goes without the position after [`ENDING_ADOPTIONS`]), and
+    /// what can move goes to the queue, in order, while it has room: the
+    /// room the application made by taking changes. Neither the queue
+    /// nor the hold grows.
     fn settle_held(&mut self) {
-        if self.held.is_empty() {
+        if let Some(Held::Retiring(image, waited)) = self.held.front_mut()
+            && *waited < ENDING_ADOPTIONS
+            && Self::unpositioned(image)
+        {
+            *waited += 1;
+            return;
+        }
+        if self.held.is_empty() || self.changes.len() >= self.max_changes {
             return;
         }
         let mut released = self
             .released
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(front) = self.held.front_mut() {
-            match front {
-                Held::Change(_) => {}
-                Held::Retiring(image, waited) => {
-                    let positioned = image
-                        .subscription
-                        .terminal_seal()
-                        .is_none_or(|end| end.position.is_some());
-                    if !positioned && *waited < ENDING_ADOPTIONS {
-                        *waited = waited.saturating_add(1);
-                        return;
-                    }
-                }
-            }
-            match self.held.pop_front() {
-                Some(Held::Change(change)) => Self::queue(
-                    &mut self.changes,
-                    self.max_changes,
-                    &mut self.changes_lost,
-                    change,
-                ),
-                Some(Held::Retiring(image, _)) => {
-                    Self::queue(
-                        &mut self.changes,
-                        self.max_changes,
-                        &mut self.changes_lost,
-                        Self::change_of(&image, false),
-                    );
-                    released.push(image.subscription);
-                }
-                None => return,
-            }
-        }
+        Self::advance(
+            &mut self.changes,
+            &mut self.held,
+            self.max_changes,
+            &mut self.changes_lost,
+            &mut released,
+        );
     }
 
     /// Polls the adopted images; adopts none. With `hold`, an image at a
@@ -3301,6 +3446,7 @@ mod tests {
     use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, Role};
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
     use karyos_sys::term::TermId;
+    use karyos_sys::term_bytes::HeapTerms;
 
     /// An image of attach id `id`, session `session`, over its own log.
     fn image(id: u64, session: i32) -> Image<karyos_sys::term_bytes::HeapTerms> {
@@ -3402,6 +3548,729 @@ mod tests {
         let arrived = images.changes.pop_front().unwrap();
         assert_eq!((arrived.image_id, arrived.available), (2, true));
         assert!(images.held.is_empty());
+    }
+
+    /// An image whose log is sealed for a clean end and not positioned
+    /// yet, as the driver leaves a retiring image's until its next duty,
+    /// and what positions it.
+    fn unpositioned(id: u64) -> (Image<HeapTerms>, Box<dyn FnMut()>) {
+        let buffer = Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 2,
+                max_subscribers: 2,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 1,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: karyos_sys::log_buffer::PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        conductor
+            .seal_with_reason(karyos_sys::log_buffer::SealReason::EndOfStream)
+            .unwrap();
+        let image = Image {
+            id,
+            registration: id,
+            session_id: 1,
+            lane: Lane::ZERO,
+            subscription,
+        };
+        let position = move || {
+            let _ = conductor.duty_cycle().unwrap();
+        };
+        (image, Box::new(position))
+    }
+
+    /// What is still to come, oldest first: the queue, then the hold.
+    fn to_come(images: &Images<HeapTerms>) -> Vec<(u64, bool)> {
+        images
+            .changes
+            .iter()
+            .map(|change| (change.image_id, change.available))
+            .chain(images.held.iter().map(|held| match held {
+                Held::Change(change) => (change.image_id, change.available),
+                Held::Retiring(image, _) => (image.id, false),
+            }))
+            .collect()
+    }
+
+    /// What holds after every adoption (karyos#1419): what is still to
+    /// come, the queue and then the hold, is what `happened` after the
+    /// `gone` changes already taken or dropped, so none overtook another;
+    /// neither the queue nor the hold is past its bound; and the hold's
+    /// front is an entry that could move only while the queue is full.
+    #[track_caller]
+    fn in_order(images: &Images<HeapTerms>, happened: &[(u64, bool)], gone: usize) {
+        let bound = images.max_changes.min(images.held.capacity());
+        assert!(images.held.len() <= bound, "{}", images.held.len());
+        assert!(images.changes.len() <= images.max_changes);
+        if images.held.front().is_some_and(Images::moves) {
+            assert_eq!(
+                images.changes.len(),
+                images.max_changes,
+                "what could move waits beside room"
+            );
+        }
+        assert_eq!(to_come(images), happened[gone..]);
+    }
+
+    /// The images of a network subscription.
+    fn images_of(network: &mut Subscription<HeapTerms>) -> &mut Images<HeapTerms> {
+        let Kind::Images(images) = &mut network.kind else {
+            unreachable!("a network subscription")
+        };
+        images
+    }
+
+    /// One more image arrives and is adopted.
+    fn arrive(
+        images: &mut Images<HeapTerms>,
+        inbox: &Inbox<HeapTerms>,
+        happened: &mut Vec<(u64, bool)>,
+        id: u64,
+    ) {
+        inbox.update(|state| state.arrived.push(image(id, 2)));
+        images.adopt();
+        happened.push((id, true));
+    }
+
+    /// Takes every change in the queue; how many.
+    fn take_all(images: &mut Images<HeapTerms>) -> usize {
+        let mut taken = 0;
+        while images.changes.pop_front().is_some() {
+            taken += 1;
+        }
+        taken
+    }
+
+    /// What [`one_short`] gives: a network subscription, its inbox and
+    /// what happened so far.
+    type Short = (
+        Subscription<HeapTerms>,
+        Arc<Inbox<HeapTerms>>,
+        Vec<(u64, bool)>,
+    );
+
+    /// A network subscription whose hold is one short of its bound, with
+    /// an empty queue: the retirement of image 1, sealed and not
+    /// positioned, and behind it the arrivals of `two` and of images 3, 4
+    /// and 5.
+    fn one_short(two: Image<HeapTerms>) -> Short {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        images.images.push(unpositioned(1).0);
+        let mut happened = vec![(1, false), (two.id, true)];
+        inbox.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(two);
+        });
+        images.adopt();
+        in_order(images, &happened, 0);
+        for id in 3..=5 {
+            arrive(images, &inbox, &mut happened, id);
+            in_order(images, &happened, 0);
+        }
+        assert!(images.changes.is_empty(), "{:?}", images.changes);
+        assert_eq!(images.held.len(), 5);
+        (network, inbox, happened)
+    }
+
+    /// The end of the change at the front of the queue: (image, its
+    /// position is known).
+    fn front_end(images: &Images<HeapTerms>) -> (u64, bool) {
+        let change = images.changes.front().unwrap();
+        (change.image_id, change.end.unwrap().position.is_some())
+    }
+
+    /// karyos#1418 review at cc79981e (rev-b7's probe): an empty queue,
+    /// five changes waiting behind an unpositioned retirement, and ONE
+    /// adoption that brings a retirement and an arrival, as a replaced
+    /// session does. Nothing is lost: the retirement of image 1 goes to
+    /// the queue without its position, what fits follows, and the rest
+    /// waits for room and comes once the application has taken changes.
+    #[test]
+    fn a_full_hold_and_one_more_change_in_one_adoption_lose_nothing() {
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        inbox.update(|state| {
+            state.retired.push(5);
+            state.arrived.push(image(6, 2));
+        });
+        images.adopt();
+        happened.extend([(5, false), (6, true)]);
+        in_order(images, &happened, 0);
+        assert_eq!(images.changes_lost, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        assert_eq!(front_end(images), (1, false));
+        let gone = take_all(images);
+        images.adopt();
+        in_order(images, &happened, gone);
+        assert_eq!(to_come(images), [(6, true)]);
+        assert!(images.held.is_empty());
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419: the changes keep their order whatever number of them
+    /// waits. The hold rests at its bound; the change that finds it there
+    /// sends its front to the queue, the retirement without the position
+    /// it waited for, and what follows moves as the queue has room.
+    /// Before, the next change was queued ahead of the retirement and of
+    /// all behind it.
+    #[test]
+    fn a_change_that_finds_the_hold_at_its_bound_sends_its_front_first() {
+        use karyos_sys::log_buffer::SealReason;
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (0, 6));
+        assert_eq!(images.released.lock().unwrap().len(), 0);
+        arrive(images, &inbox, &mut happened, 7);
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        assert_eq!(images.changes_lost, 0);
+        let retired = images.changes.front().unwrap();
+        assert_eq!((retired.image_id, retired.available), (1, false));
+        let end = retired.end.unwrap();
+        assert_eq!((end.reason, end.position), (SealReason::EndOfStream, None));
+        assert_eq!(images.released.lock().unwrap().len(), 1, "its handle");
+        // Taken between adoptions: what waited comes, then the next.
+        let gone = take_all(images);
+        arrive(images, &inbox, &mut happened, 8);
+        in_order(images, &happened, gone);
+        assert_eq!(to_come(images), [(7, true), (8, true)]);
+        assert!(images.held.is_empty());
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419: with nothing taken, changes wait for room until the
+    /// hold is at its bound too; only then does a change drop one, the
+    /// queue's oldest, counted, and the order holds. Taking changes lets
+    /// what waits move.
+    #[test]
+    fn a_change_is_lost_only_with_the_queue_and_the_hold_full() {
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        for id in 6..=12 {
+            arrive(images, &inbox, &mut happened, id);
+            in_order(images, &happened, 0);
+        }
+        assert_eq!((images.changes.len(), images.held.len()), (6, 6));
+        assert_eq!(images.changes_lost, 0);
+        arrive(images, &inbox, &mut happened, 13);
+        in_order(images, &happened, 1);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 6));
+        assert_eq!(images.changes_lost, 1, "the retirement of 1");
+        images.changes.pop_front();
+        images.changes.pop_front();
+        images.adopt();
+        in_order(images, &happened, 3);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 4));
+        assert_eq!(images.changes_lost, 1);
+    }
+
+    /// karyos#1419: a forced move stops at the next retirement that still
+    /// waits, which becomes the front and keeps waiting for its own
+    /// position; the next change that finds the hold at its bound sends
+    /// that one. The order holds over both, and nothing is lost.
+    #[test]
+    fn a_second_waiting_retirement_becomes_the_front_and_goes_next() {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        images.images.push(unpositioned(1).0);
+        images.images.push(unpositioned(2).0);
+        let mut happened = vec![(1, false), (2, false), (3, true)];
+        inbox.update(|state| {
+            state.retired.extend([1, 2]);
+            state.arrived.push(image(3, 2));
+        });
+        images.adopt();
+        in_order(images, &happened, 0);
+        for id in 4..=6 {
+            arrive(images, &inbox, &mut happened, id);
+            in_order(images, &happened, 0);
+        }
+        assert_eq!((images.changes.len(), images.held.len()), (0, 6));
+        // The first: the retirement of 1 goes, alone.
+        arrive(images, &inbox, &mut happened, 7);
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (1, 6));
+        assert!(
+            matches!(images.held.front(), Some(Held::Retiring(image, _)) if image.id == 2),
+            "the retirement of 2 is the front"
+        );
+        assert_eq!(front_end(images), (1, false));
+        // The second: the retirement of 2, and what fits behind it.
+        arrive(images, &inbox, &mut happened, 8);
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 2));
+        assert_eq!(images.changes_lost, 0);
+        let ends: Vec<_> = images
+            .changes
+            .iter()
+            .take(2)
+            .map(|change| (change.image_id, change.end.unwrap().position.is_some()))
+            .collect();
+        assert_eq!(ends, [(1, false), (2, false)]);
+    }
+
+    /// karyos#1419: what moves after a forced move goes on past a
+    /// retirement whose end was positioned meanwhile; that one carries its
+    /// position.
+    #[test]
+    fn a_retirement_positioned_meanwhile_moves_with_its_position() {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        let (two, mut position_two) = unpositioned(2);
+        images.images.push(unpositioned(1).0);
+        images.images.push(two);
+        let mut happened = vec![(1, false), (2, false), (3, true)];
+        inbox.update(|state| {
+            state.retired.extend([1, 2]);
+            state.arrived.push(image(3, 2));
+        });
+        images.adopt();
+        for id in 4..=6 {
+            arrive(images, &inbox, &mut happened, id);
+        }
+        in_order(images, &happened, 0);
+        assert_eq!(images.held.len(), 6);
+        position_two();
+        arrive(images, &inbox, &mut happened, 7);
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        let ends: Vec<_> = images
+            .changes
+            .iter()
+            .take(2)
+            .map(|change| change.end.unwrap().position.is_some())
+            .collect();
+        assert_eq!(ends, [false, true]);
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419, a way in: a retirement whose end is positioned is a
+    /// plain change; finding the hold at its bound it sends the front and
+    /// keeps its place, with its position.
+    #[test]
+    fn a_positioned_retirement_at_the_bound_keeps_its_place() {
+        use karyos_sys::log_buffer::SealReason;
+        let (mut network, inbox, mut happened) =
+            one_short(sealed_image(2, 2, Some(SealReason::EndOfStream)));
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        inbox.update(|state| state.retired.push(2));
+        images.adopt();
+        happened.push((2, false));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        let Some(Held::Change(last)) = images.held.back() else {
+            unreachable!("a change waits")
+        };
+        assert!(last.end.unwrap().position.is_some(), "{last:?}");
+        assert_eq!(images.released.lock().unwrap().len(), 2, "both handles");
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419, a way in: a join loss of an attached image.
+    #[test]
+    fn a_join_loss_at_the_bound_keeps_its_place() {
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        let loss = JoinLoss::new(0, 64);
+        inbox.update(|state| {
+            state.join_losses.push(PendingLoss {
+                id: 2,
+                session_id: 2,
+                registration: 2,
+                lane: Lane::ZERO,
+                loss,
+            });
+        });
+        images.adopt();
+        happened.push((2, true));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        let Some(Held::Change(last)) = images.held.back() else {
+            unreachable!("a change waits")
+        };
+        assert_eq!(last.join_loss, Some(loss));
+        assert_eq!(front_end(images), (1, false));
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419, a way in: a second retirement that has to wait. It
+    /// finds the hold at its bound, the first goes with what fits behind
+    /// it, and it stays, the front, waiting for its position.
+    #[test]
+    fn a_waiting_retirement_at_the_bound_stays_in_the_hold() {
+        let (mut network, inbox, mut happened) = one_short(unpositioned(2).0);
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        inbox.update(|state| state.retired.push(2));
+        images.adopt();
+        happened.push((2, false));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        assert!(
+            matches!(images.held.front(), Some(Held::Retiring(image, _)) if image.id == 2),
+            "the retirement of 2 waits"
+        );
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419: the hold's bound is `max_changes`, or what was
+    /// reserved for it if that is less (a queue may reserve more than it
+    /// was asked); it never grows.
+    #[test]
+    fn the_hold_is_bounded_by_what_was_reserved() {
+        for reserved in [3, 16] {
+            let (mut network, inbox) = network();
+            let images = images_of(&mut network);
+            images.held = std::collections::VecDeque::with_capacity(reserved);
+            let capacity = images.held.capacity();
+            assert_ne!(capacity, images.max_changes, "{reserved}");
+            let bound = capacity.min(images.max_changes);
+            images.images.push(unpositioned(1).0);
+            let mut happened = vec![(1, false), (2, true)];
+            inbox.update(|state| {
+                state.retired.push(1);
+                state.arrived.push(image(2, 2));
+            });
+            images.adopt();
+            let mut id = 3;
+            while happened.len() < bound {
+                arrive(images, &inbox, &mut happened, id);
+                id += 1;
+            }
+            in_order(images, &happened, 0);
+            assert_eq!((images.changes.len(), images.held.len()), (0, bound));
+            arrive(images, &inbox, &mut happened, id);
+            in_order(images, &happened, 0);
+            let moved = (bound + 1).min(images.max_changes);
+            assert_eq!(
+                (images.changes.len(), images.held.len()),
+                (moved, bound + 1 - moved),
+                "{reserved}"
+            );
+            assert_eq!(images.held.capacity(), capacity, "{reserved}");
+        }
+    }
+
+    /// karyos#1419: with nothing reserved for the hold nothing waits and
+    /// nothing is pushed past what was reserved: a retirement goes at
+    /// once, without its position.
+    #[test]
+    fn a_hold_of_no_room_holds_nothing() {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        images.held = std::collections::VecDeque::new();
+        images.images.push(unpositioned(1).0);
+        inbox.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(image(2, 2));
+        });
+        images.adopt();
+        assert_eq!(to_come(images), [(1, false), (2, true)]);
+        assert_eq!(images.changes.len(), 2);
+        assert_eq!(images.held.capacity(), 0);
+    }
+
+    /// karyos#1067, as the review of karyos#1418 read it: a retirement at
+    /// the front of the hold goes without its position after 10 000
+    /// adoptions there, and what waited behind it follows.
+    #[test]
+    fn a_retirement_goes_after_ten_thousand_adoptions_at_the_front() {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        images.images.push(unpositioned(1).0);
+        inbox.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(image(2, 2));
+        });
+        images.adopt();
+        for _ in 0..ENDING_ADOPTIONS {
+            images.adopt();
+        }
+        assert_eq!((images.changes.len(), images.held.len()), (0, 2));
+        images.adopt();
+        assert_eq!(to_come(images), [(1, false), (2, true)]);
+        assert!(images.held.is_empty());
+        assert_eq!(front_end(images), (1, false));
+    }
+
+    /// karyos#1419: a close lets no retirement wait for its position any
+    /// more: what waits goes to the queue, then the images left are
+    /// reported, in order.
+    #[test]
+    fn a_close_reports_what_waits_and_then_the_images_left() {
+        let (mut network, inbox) = network();
+        let images = images_of(&mut network);
+        images.images.push(unpositioned(1).0);
+        inbox.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(image(2, 2));
+        });
+        images.adopt();
+        assert_eq!((images.changes.len(), images.held.len()), (0, 2));
+        inbox.update(|state| state.closed = Some(ClientError::EmptyMessage));
+        images.adopt();
+        assert_eq!(to_come(images), [(1, false), (2, true), (2, false)]);
+        assert!(images.held.is_empty(), "{}", images.held.len());
+        assert_eq!(front_end(images), (1, false));
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1419: a close with the hold at its bound and an empty queue.
+    /// What waits and the five images left are more than the queue's
+    /// room; what does not fit waits for room, not for a position, and an
+    /// application that takes every change gets them all, in order.
+    #[test]
+    fn a_close_with_the_hold_at_its_bound_loses_nothing() {
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        inbox.update(|state| state.closed = Some(ClientError::EmptyMessage));
+        images.adopt();
+        happened.extend((2..=6).map(|id| (id, false)));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 5));
+        assert!(
+            images
+                .held
+                .iter()
+                .all(|held| matches!(held, Held::Change(_)))
+        );
+        let mut taken = Vec::new();
+        while let Some(change) = network.next_image_change() {
+            taken.push((change.image_id, change.available));
+        }
+        assert_eq!(taken, happened);
+        assert_eq!(network.image_changes_lost(), 0);
+        let images = images_of(&mut network);
+        assert!(images.changes.is_empty() && images.held.is_empty());
+    }
+
+    /// karyos#1419: a close with a retirement still waiting for its
+    /// position behind a full queue. The retirement stops waiting and
+    /// becomes its change, without the position; its handle goes to the
+    /// client's bin with the images left, so the hold owns no handle; a
+    /// loop that takes changes gets every one, in order, and `None` only
+    /// when the queue and the hold are both empty.
+    #[test]
+    fn a_close_lets_nothing_wait_and_keeps_no_handle() {
+        let (mut network, inbox, mut happened) = one_short(unpositioned(2).0);
+        let images = images_of(&mut network);
+        arrive(images, &inbox, &mut happened, 6);
+        inbox.update(|state| state.retired.push(2));
+        images.adopt();
+        happened.push((2, false));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        let binned = images.released.lock().unwrap().len();
+        inbox.update(|state| state.closed = Some(ClientError::EmptyMessage));
+        images.adopt();
+        happened.extend((3..=6).map(|id| (id, false)));
+        in_order(images, &happened, 0);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 5));
+        assert!(
+            images
+                .held
+                .iter()
+                .all(|held| matches!(held, Held::Change(_)))
+        );
+        let Some(Held::Change(retired)) = images.held.front() else {
+            unreachable!("the retirement of 2 waits for room")
+        };
+        assert_eq!((retired.image_id, retired.end.unwrap().position), (2, None));
+        assert_eq!(
+            images.released.lock().unwrap().len(),
+            binned + 5,
+            "the retirement's handle and the four images left"
+        );
+        let mut taken = Vec::new();
+        while let Some(change) = network.next_image_change() {
+            taken.push((change.image_id, change.available));
+        }
+        assert_eq!(taken, happened);
+        assert_eq!(network.image_changes_lost(), 0);
+        let images = images_of(&mut network);
+        assert!(images.changes.is_empty() && images.held.is_empty());
+    }
+
+    /// karyos#1419: a close in an adoption that brings more than the
+    /// queue's and the hold's free room together: the excess, and only
+    /// that, is dropped, the oldest first, counted.
+    #[test]
+    fn a_close_past_both_bounds_drops_only_the_excess() {
+        let (mut network, inbox, mut happened) = one_short(image(2, 2));
+        let images = images_of(&mut network);
+        for id in 6..=7 {
+            arrive(images, &inbox, &mut happened, id);
+        }
+        assert_eq!((images.changes.len(), images.held.len()), (6, 1));
+        inbox.update(|state| state.closed = Some(ClientError::EmptyMessage));
+        images.adopt();
+        happened.extend((2..=7).map(|id| (id, false)));
+        assert_eq!(images.changes_lost, 1, "six left, room for five");
+        in_order(images, &happened, 1);
+        assert_eq!((images.changes.len(), images.held.len()), (6, 6));
+    }
+
+    /// karyos#1418 review (rev-b7's model, in the tree): random adoptions
+    /// (join losses, retirements of positioned, plain and unpositioned
+    /// images, arrivals, ends positioned at random, changes taken or not,
+    /// a close) and after each one what [`in_order`] checks, the count of
+    /// what is gone (taken plus lost), the loss itself (exactly what the
+    /// adoption brought beyond the queue's and the hold's free room), no
+    /// growth, and nothing waiting for a position after a close.
+    #[test]
+    fn a_model_of_random_adoptions_keeps_the_rule() {
+        use karyos_sys::log_buffer::SealReason;
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+            }
+        }
+        for seed in 1..=100_u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let (mut network, inbox) = network();
+            let images = images_of(&mut network);
+            let rooms = (images.held.capacity(), images.changes.capacity());
+            let bound = images.max_changes.min(rooms.0);
+            let mut happened: Vec<(u64, bool)> = Vec::new();
+            let mut attached: Vec<u64> = Vec::new();
+            let mut positioners: Vec<Box<dyn FnMut()>> = Vec::new();
+            let mut taken = 0_usize;
+            let mut next_id = 1_u64;
+            for step in 0..300_u32 {
+                let at = format!("seed {seed} step {step}");
+                if !positioners.is_empty() && rng.below(3) == 0 {
+                    let index = rng.below(positioners.len());
+                    let mut position = positioners.swap_remove(index);
+                    position();
+                }
+                let mut losses: Vec<u64> = Vec::new();
+                if !attached.is_empty() && rng.below(5) == 0 {
+                    losses.push(attached[rng.below(attached.len())]);
+                }
+                let mut retire: Vec<u64> = Vec::new();
+                for _ in 0..rng.below(3) {
+                    if attached.is_empty() {
+                        break;
+                    }
+                    let index = rng.below(attached.len());
+                    retire.push(attached.remove(index));
+                }
+                let mut arrivals: Vec<Image<HeapTerms>> = Vec::new();
+                for _ in 0..rng.below(3) {
+                    let id = next_id;
+                    next_id += 1;
+                    match rng.below(3) {
+                        0 => arrivals.push(image(id, 2)),
+                        1 => arrivals.push(sealed_image(id, 2, Some(SealReason::EndOfStream))),
+                        _ => {
+                            let (image, position) = unpositioned(id);
+                            positioners.push(position);
+                            arrivals.push(image);
+                        }
+                    }
+                }
+                let close = rng.below(120) == 0;
+                let before = happened.len();
+                happened.extend(losses.iter().map(|id| (*id, true)));
+                happened.extend(retire.iter().map(|id| (*id, false)));
+                for image in &arrivals {
+                    happened.push((image.id, true));
+                    attached.push(image.id);
+                }
+                if close {
+                    happened.extend(attached.drain(..).map(|id| (id, false)));
+                }
+                let brought = happened.len() - before;
+                inbox.update(move |state| {
+                    for id in losses {
+                        state.join_losses.push(PendingLoss {
+                            id,
+                            session_id: 2,
+                            registration: id,
+                            lane: Lane::ZERO,
+                            loss: JoinLoss::new(0, 64),
+                        });
+                    }
+                    state.retired.extend(retire);
+                    state.arrived.extend(arrivals);
+                    if close {
+                        state.closed = Some(ClientError::EmptyMessage);
+                    }
+                });
+                let free =
+                    (images.max_changes - images.changes.len()) + (bound - images.held.len());
+                let lost_before = images.changes_lost;
+                images.adopt();
+                assert_eq!(
+                    images.changes_lost - lost_before,
+                    u64::try_from(brought.saturating_sub(free)).unwrap(),
+                    "{at}: lost exactly what did not fit"
+                );
+                let gone = happened.len() - to_come(images).len();
+                in_order(images, &happened, gone);
+                assert_eq!(
+                    u64::try_from(gone).unwrap(),
+                    u64::try_from(taken).unwrap() + images.changes_lost,
+                    "{at}"
+                );
+                assert_eq!(
+                    (images.held.capacity(), images.changes.capacity()),
+                    rooms,
+                    "{at}"
+                );
+                if close {
+                    assert!(
+                        images
+                            .held
+                            .iter()
+                            .all(|held| matches!(held, Held::Change(_))),
+                        "{at}: a handle held after a close"
+                    );
+                }
+                let take = match seed % 4 {
+                    0 => 0,
+                    1 => usize::MAX,
+                    2 => rng.below(4),
+                    _ => usize::from(step % 7 == 0) * usize::MAX,
+                };
+                let mut n = 0;
+                while n < take {
+                    let Some(change) = images.changes.pop_front() else {
+                        break;
+                    };
+                    let expected = happened[happened.len() - to_come(images).len() - 1];
+                    assert_eq!((change.image_id, change.available), expected, "{at}: taken");
+                    taken += 1;
+                    n += 1;
+                }
+                if close {
+                    break;
+                }
+            }
+        }
     }
 
     /// #440 review F1: one adoption's worst case, every image retired, as

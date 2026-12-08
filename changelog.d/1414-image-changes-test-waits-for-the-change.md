@@ -1,0 +1,4 @@
+### Fixed
+
+- Tests: `karyos-driver`'s `a_network_subscription_reports_its_image_changes` waits for the image changes it asserts, not for the image count. The count moves as a retirement is adopted, while the retirement's change waits for the image's clean end to be positioned (karyos#1067), so on a loaded host the test read the queue one change short (karyos#1414).
+- `karyos-client`: the documentation of `Subscription::image_count`, `Subscription::image_changes` and `Subscription::next_image_change` says that the count can move before the change that reports it, that the changes come in the order they happened, the three cases in which a retirement can be reported without its position, which it carries if it came meanwhile (10 000 adoptions as the first that waits, a change finding what waits full, a close), and that the count at 0 and an image's retirement are two things, which an application that needs both checks apart (karyos#1414).
