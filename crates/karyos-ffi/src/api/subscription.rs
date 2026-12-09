@@ -165,8 +165,17 @@ impl Reader {
 ///
 /// A network subscription's stops are its images': one image's end does not
 /// end the subscription, whose image changes report it, so they give none.
+/// That is so for each lane of a subscription of every lane as for lane 0
+/// (karyos#1433): a lane's end and a lane's join loss are image changes
+/// that name the lane, and an overrun the reader rejoined after or a
+/// skipped range answers `Ok` and is reported to C by nothing but the jump
+/// in that lane's positions.
 fn stop_status(poll: &SubscriptionPoll, network: bool) -> Option<Status> {
-    let summary = &poll.stopped.as_ref()?.summary;
+    summary_status(&poll.stopped.as_ref()?.summary, network)
+}
+
+/// [`stop_status`], of the summary of the poll's stop.
+fn summary_status(summary: &karyos_client::PollSummary, network: bool) -> Option<Status> {
     if network {
         return None;
     }
@@ -627,5 +636,36 @@ mod tests {
         assert_eq!(copy.len(), 16);
         fit(&mut copy, 64).unwrap();
         assert_eq!(copy.len(), 64);
+    }
+
+    /// karyos#1433: what a poll answers for the stop of an image of a
+    /// network subscription, lane 0's as any lane's: nothing, `KARYOS_OK`,
+    /// for an overrun the reader rejoined after, for a close by the rejoin
+    /// policy and for the image's seal. The image changes report an end
+    /// and a join loss with their lane; nothing reports a rejoined overrun
+    /// to C. A stream subscription's end is a status.
+    #[test]
+    fn a_network_subscriptions_stop_gives_no_status() {
+        let with = |set: fn(&mut karyos_client::PollSummary)| {
+            let mut summary = karyos_client::PollSummary::default();
+            set(&mut summary);
+            summary
+        };
+        let rejoined =
+            with(|summary| summary.overrun = Some(karyos_client::Overrun::new(0, 64, 128)));
+        let closed_by_overrun = with(|summary| {
+            summary.closed_by_overrun = Some(karyos_client::Overrun::new(0, 64, 128));
+        });
+        let sealed = with(|summary| summary.closed = Some(64));
+        let code = |summary, network| summary_status(summary, network).map(Status::code);
+        for summary in [&rejoined, &closed_by_overrun, &sealed] {
+            assert_eq!(code(summary, true), None);
+        }
+        assert_eq!(code(&rejoined, false), None);
+        assert_eq!(
+            code(&closed_by_overrun, false),
+            Some(Status::ClosedByOverrun.code())
+        );
+        assert_eq!(code(&sealed, false), Some(Status::Closed.code()));
     }
 }

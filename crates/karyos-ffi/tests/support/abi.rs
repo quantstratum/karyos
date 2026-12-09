@@ -138,6 +138,8 @@ pub struct SubscriptionOptions {
     pub archive_client_id: u64,
     pub replay_stream_id: i32,
     pub secondary: u32,
+    pub lanes: u32,
+    pub reserved1: u32,
 }
 
 /// `karyos_offer_options`.

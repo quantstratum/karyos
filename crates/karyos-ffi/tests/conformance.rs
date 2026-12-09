@@ -131,9 +131,13 @@ const MINIMUM_ABI: [u32; 3] = [0, 1, 3];
 /// Versions): a runner offers one only on a library at its floor or
 /// later, and declares it absent otherwise, so the rest of the suite still
 /// runs. `embedded-network` needs 0.1.4's `karyos_driver_options.network`
-/// (karyos#735), and `stream-cap` 0.1.5's `max_stream_bytes` (karyos#818).
-const FEATURE_ABI: [(&str, [u32; 3]); 2] =
-    [("embedded-network", [0, 1, 4]), ("stream-cap", [0, 1, 5])];
+/// (karyos#735), `every-lane` 0.1.10's `karyos_subscription_options.lanes`
+/// (karyos#1433), and `stream-cap` 0.1.5's `max_stream_bytes` (karyos#818).
+const FEATURE_ABI: [(&str, [u32; 3]); 3] = [
+    ("embedded-network", [0, 1, 4]),
+    ("every-lane", [0, 1, 10]),
+    ("stream-cap", [0, 1, 5]),
+];
 
 /// Whether a library of ABI `library` has what `feature` needs: its
 /// floor in [`FEATURE_ABI`], or the suite's.
@@ -182,7 +186,7 @@ fn test_port() -> u16 {
 const STEPS: [&str; 6] = ["B0", "B1", "B2", "B3", "B4", "B5"];
 
 /// The features a format 2 scenario may need (FORMAT.md, Features).
-const FEATURES: [&str; 14] = [
+const FEATURES: [&str; 15] = [
     "archive-replay",
     "claim-retry",
     "cluster",
@@ -190,6 +194,7 @@ const FEATURES: [&str; 14] = [
     "conflation",
     "embedded-driver",
     "embedded-network",
+    "every-lane",
     "fault-hook",
     "guarded-publication",
     "image-wait",
@@ -383,6 +388,15 @@ const OPS: &[Op] = &[
         &["uri", "role", "rejoin"],
         &["subscription"],
         &[],
+    ),
+    // A subscription of every lane of each image (karyos#1433; ABI
+    // 0.1.10).
+    op(
+        "subscription.add_every_lane",
+        &["client", "stream_id"],
+        &["uri", "role", "rejoin"],
+        &["subscription"],
+        &["every-lane"],
     ),
     op(
         "subscription.poll",
@@ -1732,6 +1746,8 @@ fn call(step: &Step, at: &str) -> Returned {
                     "archive_client_id",
                     "replay_stream_id",
                     "secondary",
+                    "lanes",
+                    "reserved1",
                 ],
                 at,
             );
@@ -1760,6 +1776,8 @@ fn call(step: &Step, at: &str) -> Returned {
             options.replay_stream_id =
                 arguments.narrow("replay_stream_id", options.replay_stream_id);
             options.secondary = arguments.narrow("secondary", options.secondary);
+            options.lanes = arguments.narrow("lanes", options.lanes);
+            options.reserved1 = arguments.narrow("reserved1", options.reserved1);
             let (status, subscription) = abi::client_add_subscription_with(
                 arguments.handle("client"),
                 &uri,
@@ -2448,10 +2466,23 @@ fn run(
     // run in parallel (karyos#1429). The guard is dropped after the
     // adapter, whose drop closes what the scenario opened, passed or
     // panicked, and a panic (a negative control's) leaves it usable.
+    //
+    // The wait for it serves the runner's karyosd client (karyos#820):
+    // another test's scenario may hold the guard as long as a deadline of
+    // the suite, as a negative control that waits for a message which
+    // never comes does (karyos#1433), and a client left unserved that
+    // long is released by karyosd.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = ONE_AT_A_TIME
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one_at_a_time = loop {
+        match ONE_AT_A_TIME.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                runner.serve_provided();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    };
     let mut adapter = semantic::Adapter::new(statuses);
     let mut variables: BTreeMap<String, Value> = BTreeMap::new();
     let semantic = scenario
@@ -2925,7 +2956,7 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
     // that break what it checks: (the behaviour broken, `from`, `to`),
     // every `from` occurring in the scenario and becoming `to`.
     type Breaks = &'static [(&'static str, &'static str, &'static str)];
-    let controls: [(&str, bool, Breaks); 4] = [
+    let controls: [(&str, bool, Breaks); 5] = [
         (
             "op-network-channel.kcs",
             false,
@@ -2980,6 +3011,38 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                 "stream_id=28",
                 "stream_id=26",
             )],
+        ),
+        // karyos#1433: delivery on lanes 1 to 3, to a subscription of
+        // every lane. Last of the controls, and its first break last of
+        // its own: a subscription of lane 0 alone waits the whole deadline
+        // of `until` for a message of lane 1, and through that wait
+        // nothing serves the runner's karyosd client, which the scenarios
+        // above need.
+        (
+            "op-network-lanes-every.kcs",
+            false,
+            &[
+                (
+                    "a message read on another lane than it was offered on",
+                    "last=\"two first\" last_lane=2",
+                    "last=\"two first\" last_lane=1",
+                ),
+                (
+                    "a lane's order reversed",
+                    "payload=\"two second\"\nexpect ok lane=2\nop publication.offer publication=$publication lane=2 payload=\"two third\"",
+                    "payload=\"two third\"\nexpect ok lane=2\nop publication.offer publication=$publication lane=2 payload=\"two second\"",
+                ),
+                (
+                    "a fragmented message cut to its first fragment",
+                    "lane=3 length=4000",
+                    "lane=3 length=1000",
+                ),
+                (
+                    "a subscription of lane 0 alone",
+                    "op subscription.add_every_lane",
+                    "op subscription.add",
+                ),
+            ],
         ),
     ];
     for (file, needs_remote, breaks) in controls {
@@ -3476,6 +3539,8 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
     assert!(feature_runs_on("embedded-network", [0, 1, 4]));
     assert!(!feature_runs_on("stream-cap", [0, 1, 4]));
     assert!(feature_runs_on("stream-cap", [0, 1, 5]));
+    assert!(!feature_runs_on("every-lane", [0, 1, 9]));
+    assert!(feature_runs_on("every-lane", [0, 1, 10]));
     assert!(feature_runs_on("conflation", [0, 1, 3]));
     assert!(suite_runs_on([0, 1, 7]));
     assert!(!suite_runs_on([0, 2, 0]));
@@ -3492,6 +3557,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
             "concurrent-publication",
             "conflation",
             "embedded-network",
+            "every-lane",
             "fault-hook",
             "guarded-publication",
             "image-wait",
@@ -3504,7 +3570,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
     assert_eq!(
         b1.declaration(),
         "step B1 offers embedded-driver absent archive-replay claim-retry cluster \
-         concurrent-publication conflation embedded-network fault-hook guarded-publication image-wait incompatible-driver \
+         concurrent-publication conflation embedded-network every-lane fault-hook guarded-publication image-wait incompatible-driver \
          remote-driver stream-cap tai-clock"
     );
     assert_eq!(

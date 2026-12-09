@@ -5,9 +5,11 @@
 # offer is at the same position as lane 0's first, whatever lane 0 took
 # since. A lane the publication does not have is refused. Lane 0 keeps
 # its order, and a message above the MTU (1408 bytes) travels in
-# fragments and arrives whole. A client's network subscription reads lane
-# 0 of each image (karyos-client, per-source images), so delivery on lanes
-# 1 to 3 is not reached through a binding (index.txt, lanes; karyos#1433).
+# fragments and arrives whole. A subscription that does not ask for every
+# lane reads lane 0 of each image: what was offered on lanes 1 to 3 is not
+# delivered to it, so a poll that would take four messages takes the one
+# of lane 0. Delivery on lanes 1 to 3 is op-network-lanes-every.kcs
+# (index.txt, lanes; karyos#1433).
 format 2
 id op.network.lanes
 abi 0.1
@@ -49,6 +51,10 @@ op publication.offer publication=$publication lane=3 payload="three"
 expect ok lane=3 position=$start
 op publication.offer publication=$publication lane=4 payload="none"
 expect status=invalid_lane
+op publication.offer publication=$publication lane=0 payload="zero last"
+expect ok lane=0
+op subscription.poll subscription=$reading limit=4 until=1
+expect ok delivered=1 last="zero last" last_lane=0
 op publication.close publication=$publication
 expect ok
 op subscription.close subscription=$reading

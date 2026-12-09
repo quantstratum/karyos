@@ -11,7 +11,7 @@
 //! Built: the ABI version, the status codes and their text, the bounded
 //! handle tables and the panic boundary (F1); clients (F2); publications
 //! and subscriptions (F3, F4); and the Archive's client with replay and
-//! the Cluster client, at ABI 0.1.9 (`include/karyos.h`).
+//! the Cluster client, at ABI 0.1.10 (`include/karyos.h`).
 //!
 //! Its Rust items are internal to the Karyos workspace and unstable in
 //! alpha, with no compatibility promise; its C ABI is supported under its

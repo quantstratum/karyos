@@ -860,6 +860,12 @@ fn the_header_states_the_subscription_option_constants() {
     // The wire codes of the roles (karyos_protocol::cnc), which the C codes
     // keep.
     assert_eq!([ROLE_REQUIRED, ROLE_OPTIONAL, ROLE_OBSERVER], [0, 1, 2]);
+    // karyos#1433: the lanes a subscription reads. Lane 0 alone is 0, what
+    // a struct too small for the field reads.
+    use crate::abi::{LANES_EVERY, LANES_FIRST};
+    assert_eq!(defines["KARYOS_LANES_FIRST"], i64::from(LANES_FIRST));
+    assert_eq!(defines["KARYOS_LANES_EVERY"], i64::from(LANES_EVERY));
+    assert_eq!([LANES_FIRST, LANES_EVERY], [0, 1]);
 }
 
 /// karyos#637: the strategy codes of

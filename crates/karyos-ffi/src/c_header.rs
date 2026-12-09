@@ -13,7 +13,7 @@ pub const KARYOS_ABI_VERSION_MAJOR: u32 = 0;
 /// The ABI minor version.
 pub const KARYOS_ABI_VERSION_MINOR: u32 = 1;
 /// The ABI patch version.
-pub const KARYOS_ABI_VERSION_PATCH: u32 = 9;
+pub const KARYOS_ABI_VERSION_PATCH: u32 = 10;
 
 /// No handle names an object with this value.
 pub const KARYOS_NULL_HANDLE: u64 = 0;
@@ -206,6 +206,15 @@ pub const KARYOS_REJOIN_AT_HEAD: u32 = 0;
 pub const KARYOS_REJOIN_CLOSE: u32 = 1;
 /// What follows an overrun: archive (see the group above).
 pub const KARYOS_REJOIN_ARCHIVE: u32 = 2;
+
+/// The lanes a subscription reads (karyos_subscription_options.lanes; ABI
+/// 0.1.10): lane 0 alone, which is what karyos_client_add_subscription
+/// reads and what a struct without the field means; or, for a karyos:udp
+/// subscription, every lane of each image
+/// (karyos_client_add_subscription_with).
+pub const KARYOS_LANES_FIRST: u32 = 0;
+/// The lanes a subscription reads: every lane (see the group above).
+pub const KARYOS_LANES_EVERY: u32 = 1;
 
 /// karyos_subscription_rejoin merge failures: none; an epoch change; a
 /// replay that ended short; a mismatch at the cutover; another lane; the

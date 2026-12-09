@@ -47,10 +47,10 @@ embedded network: op.embedded.network
 # released core reads those files.
 network channels: op.network.channel
 # A network publication's lanes, and delivery on lane 0. A client's network
-# subscription reads lane 0 of each image, so delivery on lanes 1 to 3 is
-# not reached through a binding until the aggregate subscriber is exposed
-# (karyos#1433).
-lanes: op.network.lanes
+# subscription reads lane 0 of each image unless it asks for every lane
+# (karyos#1433; feature every-lane, ABI 0.1.10): op.network.lanes.every
+# covers delivery on lanes 1 to 3, each lane in its own order.
+lanes: op.network.lanes op.network.lanes.every
 # A guarded publication's rate limit, on the runner's karyosd. A closed
 # guard's `gated` is not covered through a binding: no op closes a guard,
 # and karyosd opens each guard at start, closing it being an operator's

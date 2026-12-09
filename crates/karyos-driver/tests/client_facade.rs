@@ -1068,6 +1068,80 @@ mod remote {
             .unwrap();
     }
 
+    /// karyos#1433 remote: a remote client's subscription of every lane
+    /// (`SubscriptionLanes::Every`) reads each lane of the image of a
+    /// remote `karyos:udp` publication of four lanes, whose lanes it
+    /// fetched as regions: every lane whole and in its own order, each
+    /// message with its lane, and the image dropped once it ends.
+    #[test]
+    fn a_remote_subscription_of_every_lane_reads_each_lane_of_a_udp_image() {
+        use karyos_client::{SubscriptionLanes, SubscriptionOptions};
+
+        const PER_LANE: u32 = 48;
+        let (_a, a_dir) = ipc_network_driver("udp-lanes-pub", 500_000_000);
+        // A minute: within the wait below, the image can end only at its
+        // EOS, never at its liveness timeout.
+        let (_b, b_dir) = ipc_network_driver("udp-lanes-sub", 60_000_000_000);
+        let mut publisher = connect(&a_dir);
+        let mut subscriber = connect(&b_dir);
+        let port = port();
+        let mut reading = subscriber
+            .add_subscription_with(
+                &format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4"),
+                StreamId::new(7),
+                SubscriptionOptions::default().with_lanes(SubscriptionLanes::Every),
+            )
+            .unwrap();
+        let mut publication = publisher
+            .add_exclusive_publication(
+                &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1|lanes=4"),
+                StreamId::new(7),
+            )
+            .unwrap();
+        assert_eq!(publication.lane_count(), 4);
+        until(&mut [&mut subscriber, &mut publisher], || {
+            let _ = reading.poll(|_, _| {}, MessageLimit::new(0));
+            reading.image_count() == 1
+        });
+        let (mut sent, mut seen) = ([0u32; 4], [0u32; 4]);
+        let start = Instant::now();
+        while seen != [PER_LANE; 4] {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "sent {sent:?}, seen {seen:?}"
+            );
+            let _ = publisher.poll();
+            let _ = subscriber.poll();
+            offer_on_each_lane(&mut publication, &mut sent, PER_LANE);
+            let _ = reading
+                .poll(
+                    |bytes, info| {
+                        // Each lane in its own order.
+                        let lane = usize::from(info.lane.get());
+                        assert_eq!(
+                            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                            seen[lane],
+                            "lane {lane}"
+                        );
+                        seen[lane] += 1;
+                    },
+                    MessageLimit::new(16),
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert_eq!(reading.image_count(), 1);
+        assert_eq!(reading.images_refused(), 0);
+        // The publication goes, its client stays: the image ends at its
+        // EOS on every lane and leaves the subscription.
+        publisher.remove_publication(publication);
+        until(&mut [&mut subscriber, &mut publisher], || {
+            let _ = reading.poll(|_, _| {}, MessageLimit::new(16));
+            reading.image_count() == 0
+        });
+        assert_eq!(reading.image_changes_lost(), 0);
+    }
+
     /// Releasing a remote client's `karyos:ipc` publication removes only its
     /// registration: the stream stays, and a subscription of it reads every
     /// message offered before the release.
@@ -2743,8 +2817,8 @@ fn four_lane_pair() -> (
 /// Offers `per_lane` messages on each of the four lanes of `publication`,
 /// each its lane's count so far as four little-endian bytes, as far as the
 /// publication accepts them now; `sent` keeps each lane's count.
-fn offer_on_each_lane(
-    publication: &mut karyos_client::Publication<karyos_sys::term_bytes::HeapTerms>,
+fn offer_on_each_lane<T: karyos_sys::term_bytes::TermBytes>(
+    publication: &mut karyos_client::Publication<T>,
     sent: &mut [u32; 4],
     per_lane: u32,
 ) {
@@ -2864,6 +2938,27 @@ fn a_subscription_of_every_lane_reads_each_lane_of_a_udp_image() {
         "one change, or one per lane in lane order: {retired:?}"
     );
     assert_eq!(reading.image_changes_lost(), 0);
+}
+
+/// karyos#1433: every lane is read of a network image. On `karyos:ipc` a
+/// `Client`'s subscription reads lane 0 of its stream, so asking it for
+/// every lane is refused with `InvalidOptions`.
+#[test]
+fn a_subscription_of_every_lane_is_refused_on_karyos_ipc() {
+    use karyos_client::{SubscriptionLanes, SubscriptionOptions};
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let mut client = Client::with_conductor(driver.connect().unwrap(), context());
+    let refused = client.add_subscription_with(
+        "karyos:ipc",
+        StreamId::new(1),
+        SubscriptionOptions::default().with_lanes(SubscriptionLanes::Every),
+    );
+    assert!(
+        matches!(refused, Err(ClientError::InvalidOptions { .. })),
+        "{refused:?}"
+    );
+    let _ = driver.do_work();
 }
 
 /// karyos#1433, the control: a subscription that asks for no lanes reads

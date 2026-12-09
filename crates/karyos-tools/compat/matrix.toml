@@ -48,15 +48,35 @@ config = 1
 # 0.1.0-alpha.7 has that tuple too, so `main` is the three releases: its
 # two-build gate runs against v0.1.0-alpha.6 with `main` as the old column
 # (RELEASE-NOTES-0.1.0-alpha.7.md, Evidence).
-# 0.1.0-alpha.8 has that tuple too, so `main` is the four releases: its
-# two-build gate runs against v0.1.0-alpha.7 with `main` as the old column
+# 0.1.0-alpha.8 has that tuple too, so `main` was the four releases: its
+# two-build gate ran against v0.1.0-alpha.7 with `main` as the old column
 # (RELEASE-NOTES-0.1.0-alpha.8.md, Evidence).
+# karyos#1433 makes main's C ABI 0.1.10 (a subscription's lanes), the
+# first difference from that tuple: the column below, copied from `main`
+# as it was, is the column of 0.1.0-alpha.5, 0.1.0-alpha.6, 0.1.0-alpha.7
+# and 0.1.0-alpha.8, and takes the first one's name. The entries that
+# name `main` with an older column were observed while `main` had this
+# tuple, and stay as written (karyos/design/versions.md, "Not covered": a
+# main snapshot other than the one the matrix was written at).
+[[column]]
+name = "0.1.0-alpha.5"
+[column.versions]
+admission = 7
+frame = 1
+c_abi = "0.1.9"
+archive_control = 1
+cluster_log = 1
+group_record = 2
+capture_contract = 1
+archive_durable = 1
+config = 1
+
 [[column]]
 name = "main"
 [column.versions]
 admission = 7
 frame = 1
-c_abi = "0.1.9"
+c_abi = "0.1.10"
 archive_control = 1
 cluster_log = 1
 group_record = 2
@@ -319,3 +339,27 @@ reason = "an unreleased schema can change before its release; only the tuple of 
 [[not_covered]]
 case = "Windows"
 reason = "no Karyos build runs on Windows"
+
+# 0.1.0-alpha.5 to 0.1.0-alpha.8 (one tuple, the column 0.1.0-alpha.5) and
+# main since karyos#1433, whose tuple differs in the C ABI alone: 0.1.10,
+# additive over 0.1.9 (`karyos_subscription_options` grows from 40 to 48
+# bytes; no symbol added or changed). The C ABI entries state the
+# header's rule (exactly the 0.y line, a library patch at least the
+# header's), which scripts/compat-probe/c_abi.c applies; no two-build run
+# of this pair exists yet, so they are not covered until the next
+# release's gate observes them (scripts/compat-test.sh). The other
+# surfaces have no entry: the pair is not covered on them either, though
+# every other version of the two tuples is equal.
+[[entry]]
+surface = "c_abi"
+from = "0.1.0-alpha.5"
+to = "main"
+outcome = "not_covered"
+reason = "not observed yet: by the header's rule a 0.1.9 header's client accepts the 0.1.10 library (same 0.1 line, a higher patch); the next release's two-build gate observes it (scripts/compat-test.sh)"
+
+[[entry]]
+surface = "c_abi"
+from = "main"
+to = "0.1.0-alpha.5"
+outcome = "not_covered"
+reason = "not observed yet: by the header's rule a 0.1.10 header's client refuses the 0.1.9 library at karyos_abi_version (patch 9 below the header's); the next release's two-build gate observes it (scripts/compat-test.sh)"

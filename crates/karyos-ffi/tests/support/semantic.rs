@@ -785,7 +785,7 @@ impl Adapter {
                 }
                 answer
             }
-            "subscription.add" => {
+            "subscription.add" | "subscription.add_every_lane" => {
                 let client = args.object("client");
                 if let Some(answer) = self.open(client, Kind::Client, at) {
                     return answer;
@@ -794,6 +794,10 @@ impl Adapter {
                 assert_eq!(status, 0, "{at}: karyos_subscription_options_init");
                 options.role = args.narrow("role", Some(options.role));
                 options.rejoin = args.narrow("rejoin", Some(options.rejoin));
+                if op == "subscription.add_every_lane" {
+                    // KARYOS_LANES_EVERY (karyos#1433; ABI 0.1.10).
+                    options.lanes = 1;
+                }
                 let uri = args.uri();
                 let stream_id = args.narrow("stream_id", None);
                 let (status, subscription) = abi::client_add_subscription_with(

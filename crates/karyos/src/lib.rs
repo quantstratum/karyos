@@ -268,9 +268,9 @@ pub use karyos_client::{
     ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
     ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, SealReason, Secondary,
     SecondaryOutcome, SharedTerms, SkipReason, Skipped, SnapshotFailed, SnapshotSource, Strategy,
-    StreamId, SubscriberRole, Subscription, SubscriptionError, SubscriptionOptions,
-    SubscriptionPoll, SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
-    ViewClosed, ViewTerminal,
+    StreamId, SubscriberRole, Subscription, SubscriptionError, SubscriptionLanes,
+    SubscriptionOptions, SubscriptionPoll, SysError, TermBytes, TraceExtension, TracePointHandle,
+    UnknownCode, ViewClosed, ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with
