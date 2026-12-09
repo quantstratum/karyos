@@ -11,9 +11,15 @@
  * or later also adds a subscription with its own
  * karyos_subscription_options (40 bytes in 0.1.9, 48 since 0.1.10 and its
  * `lanes`, karyos#1433) and reads a message of lane 0 through it: what a
- * struct of an older size asks of a later library. It prints one line,
+ * struct of an older size asks of a later library. That stream has one
+ * lane, so the step cannot tell lane 0 from every lane. A second step
+ * can: a karyos:udp channel of four lanes on the same driver, a
+ * subscription added with the same options, and messages offered on lane
+ * 1 and on lane 0, lane 1 first. The subscription must read lane 0's and
+ * none of lane 1's: a library that took an older struct for "every lane"
+ * would deliver lane 1's. It prints one line,
  * `c_abi <outcome> library <x.y.z> header <x.y.z>`, with what the
- * subscription read after it, and exits 0; any call that fails prints
+ * subscriptions read after it, and exits 0; any call that fails prints
  * `c_abi misbehave ...`.
  */
 
@@ -178,6 +184,145 @@ static int subscribes(uint64_t driver, char *said, size_t room) {
     return 0;
 }
 
+#define PROBE_LANES_STREAM 7321
+/* Loopback, on a port the gate's frame step does not use (40501 to 40504). */
+#define PROBE_LANES_URI "karyos:udp?endpoint=127.0.0.1:40520|lanes=4"
+/* Rounds of offers on both lanes after the first message of lane 0 came. */
+#define PROBE_ROUNDS_AFTER 200
+
+struct lanes_seen {
+    uint32_t zero;
+    uint32_t other;
+};
+
+static void on_lane(void *context, const uint8_t *data, size_t length,
+                    const struct karyos_message_info *info) {
+    struct lanes_seen *seen = context;
+    if (info->lane == 0 && length == 1 && data[0] == '0') {
+        seen->zero += 1;
+    } else {
+        seen->other += 1;
+    }
+}
+
+/*
+ * One offer of the byte mark on lane. Returns 1 when it was accepted, 0
+ * when the publication had no room or no subscriber yet (status is then
+ * KARYOS_OK), and -1 with the answer in status otherwise.
+ */
+static int offered(uint64_t publication, uint32_t lane, uint8_t mark, int32_t *status) {
+    *status = karyos_publication_offer(publication, lane, &mark, 1, NULL);
+    if (*status == KARYOS_OK) {
+        return 1;
+    }
+    if (*status == KARYOS_E_BACK_PRESSURED || *status == KARYOS_E_NOT_CONNECTED ||
+        *status == KARYOS_E_ADMIN_ACTION) {
+        *status = KARYOS_OK;
+        return 0;
+    }
+    return -1;
+}
+
+/*
+ * The negative control of the lanes: a karyos:udp publication of four
+ * lanes, and a subscription of its channel added with this header's
+ * options as karyos_subscription_options_init leaves them. Each round
+ * offers a message on lane 1, then one on lane 0, and polls. Once lane
+ * 0's first message has come the image is attached, and the rounds go on
+ * PROBE_ROUNDS_AFTER times more: every message read must be lane 0's, at
+ * least two of them, with messages of lane 1 accepted meanwhile. Writes
+ * what it read to said and returns 0, or writes what failed and returns
+ * 1. The driver is started (subscribes) and has its network on.
+ */
+static int reads_lane_0_alone(uint64_t driver, char *said, size_t room) {
+    karyos_detail detail;
+    memset(&detail, 0, sizeof detail);
+    detail.size = (uint32_t)sizeof detail;
+    karyos_subscription_options options;
+    memset(&options, 0xA5, sizeof options);
+    uint64_t client = KARYOS_NULL_HANDLE;
+    uint64_t publication = KARYOS_NULL_HANDLE;
+    uint64_t subscription = KARYOS_NULL_HANDLE;
+    struct lanes_seen seen;
+    memset(&seen, 0, sizeof seen);
+    uint32_t of_lane_1 = 0;
+    const char *step = "karyos_driver_connect";
+    int32_t status = karyos_driver_connect(driver, &client, &detail);
+    if (status == KARYOS_OK) {
+        step = "karyos_subscription_options_init";
+        status = karyos_subscription_options_init(&options);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_client_add_subscription_with (lanes)";
+        status = karyos_client_add_subscription_with(client, PROBE_LANES_URI, PROBE_LANES_STREAM,
+                                                     &options, &subscription, &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_client_add_publication (lanes)";
+        status = karyos_client_add_publication(client, PROBE_LANES_URI, PROBE_LANES_STREAM,
+                                               &publication, &detail);
+    }
+    int after = 0;
+    for (int tries = 0; status == KARYOS_OK && tries < PROBE_TRIES && after < PROBE_ROUNDS_AFTER;
+         tries++) {
+        uint32_t served = 0;
+        uint32_t delivered = 0;
+        /* Lane 1 first: a reader of every lane would meet it first. */
+        step = "karyos_publication_offer (lanes)";
+        int one = offered(publication, 1, '1', &status);
+        if (one >= 0) {
+            (void)offered(publication, 0, '0', &status);
+        }
+        if (status == KARYOS_OK) {
+            step = "karyos_client_poll (lanes)";
+            status = karyos_client_poll(client, &served);
+        }
+        if (status == KARYOS_OK) {
+            step = "karyos_subscription_poll (lanes)";
+            status = karyos_subscription_poll(subscription, on_lane, &seen, 8, &delivered);
+        }
+        if (status == KARYOS_OK) {
+            if (seen.zero > 0) {
+                after += 1;
+                if (one > 0) {
+                    of_lane_1 += 1;
+                }
+            }
+            pause_a_millisecond();
+        }
+    }
+    const uint64_t opened[] = {subscription, publication, client};
+    const char *const closes[] = {"karyos_subscription_close", "karyos_publication_close",
+                                  "karyos_client_close"};
+    for (size_t index = 0; index < sizeof opened / sizeof opened[0]; index++) {
+        if (opened[index] == KARYOS_NULL_HANDLE) {
+            continue;
+        }
+        int32_t closed = index == 0   ? karyos_subscription_close(opened[index])
+                         : index == 1 ? karyos_publication_close(opened[index])
+                                      : karyos_client_close(opened[index]);
+        if (status == KARYOS_OK && closed != KARYOS_OK) {
+            step = closes[index];
+            status = closed;
+        }
+    }
+    if (status != KARYOS_OK) {
+        snprintf(said, room, " %s status %d (%s)", step, status, karyos_status_message(status));
+        return 1;
+    }
+    if (seen.other != 0 || seen.zero < 2 || of_lane_1 == 0) {
+        snprintf(said, room,
+                 " of 4 lanes: %u messages of lane 0 and %u others read, %u of lane 1 offered "
+                 "since lane 0's first",
+                 seen.zero, seen.other, of_lane_1);
+        return 1;
+    }
+    snprintf(said, room,
+             " and lane 0 alone of 4 lanes (%u read; %u of lane 1 offered and none read)",
+             seen.zero, of_lane_1);
+    return 0;
+}
+
 #endif
 
 int main(void) {
@@ -201,8 +346,14 @@ int main(void) {
     detail.size = (uint32_t)sizeof detail;
     uint64_t driver = KARYOS_NULL_HANDLE;
     uint32_t work = 0;
-    char said[160] = "";
+    char said[320] = "";
     int32_t status = karyos_driver_options_init(&options);
+#if PROBE_SUBSCRIBES
+    /* The channel of four lanes (reads_lane_0_alone) is a karyos:udp one. */
+    if (status == KARYOS_OK) {
+        options.network = KARYOS_NETWORK_ON;
+    }
+#endif
     if (status == KARYOS_OK) {
         status = karyos_driver_create(&options, &driver, &detail);
     }
@@ -213,6 +364,13 @@ int main(void) {
     if (status == KARYOS_OK && subscribes(driver, said, sizeof said) != 0) {
         printf("c_abi misbehave %s %s\n", versions, said);
         return 0;
+    }
+    if (status == KARYOS_OK) {
+        size_t used = strlen(said);
+        if (reads_lane_0_alone(driver, said + used, sizeof said - used) != 0) {
+            printf("c_abi misbehave %s%s\n", versions, said);
+            return 0;
+        }
     }
 #endif
     if (status == KARYOS_OK) {

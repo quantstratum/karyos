@@ -1491,8 +1491,14 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
 /// karyos_message_info names its lane and its position in that lane. Each
 /// lane keeps its own order; a poll serves an image's lanes in deficit
 /// round robin order over their frames, lane 0 first, and no order holds
-/// between two messages of different lanes. What a lane reports comes
-/// with its lane. A lane that fails ends the reading of its image as a
+/// between two messages of different lanes. What a C caller is told of a
+/// lane names that lane: each message, and the image changes below (a
+/// join loss, and the lane's end at the image's retirement). An overrun
+/// the lane's reader rejoined after, a range it skipped and an aborted
+/// block have no event and no status in this ABI, for any lane as for
+/// lane 0 before: the poll answers KARYOS_OK and the caller sees only
+/// that the positions of the lane's messages jump. A lane that fails
+/// ends the reading of its image as a
 /// failed image read on lane 0 does: the poll that reaches the image
 /// fails with that failure's status, after the messages delivered before
 /// it, nothing more of any lane of the image is delivered or reported,
@@ -1517,9 +1523,14 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
 /// them of a subscription of one lane: a seal's code and position,
 /// KARYOS_END_REVOKED with the lane's read position, or
 /// KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
-/// A lane that reports (an overrun, a skipped range, its end) is read no
-/// further until a poll has said it, one lane's report per poll, in turn;
-/// the other lanes are read on meanwhile. A lane that fails ends the
+/// That record is all a C caller is told of a lane besides its messages:
+/// an overrun the lane's reader rejoined after, a range it skipped and an
+/// aborted block have no event and no status in this ABI, here as on
+/// karyos:udp, and show only as a jump in the positions of the lane's
+/// messages. The library still takes them one lane per poll, in turn,
+/// and reads a lane no further until its turn has come, while the other
+/// lanes are read on; so a poll may deliver nothing of a lane that has
+/// messages, and the next delivers them. A lane that fails ends the
 /// subscription as the failure of a subscription of one lane does: the
 /// poll fails with that failure's status, after the messages it
 /// delivered, and so does every later poll, which delivers nothing; no
