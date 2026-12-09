@@ -2987,12 +2987,44 @@ impl<C: Connection> Client<C> {
             return;
         };
         // A lane past the image's last is refused as an unknown
-        // registration (the driver finds no such lane of the image): the
-        // end of a lane count the URI does not name. An image that retired
-        // meanwhile is refused alike, so the refusal alone does not say
-        // that every lane is attached: the image is handed over after the
-        // events of this service ([`Client::hand_over_complete`]), and
-        // never if its `ImageUnavailable` is among them.
+        // registration: the end of a lane count the URI does not name. The
+        // driver gives that answer whenever it finds no live parent of the
+        // image's lane (`image_parent` in `karyos-driver`), so the refusal
+        // alone does not say that every lane is attached. Its reasons, for
+        // lane 1 and above of an image whose lane 0 was granted:
+        //
+        // - The image has no such lane. Every lane it has is attached, and
+        //   the image is handed over.
+        // - The image retired. The driver announces `ImageUnavailable` to
+        //   this subscription and then marks every lane of the image
+        //   retiring, in one step, so the event precedes the refusal in the
+        //   broadcast, which responses and events share
+        //   (`a_retired_images_unavailable_precedes_the_refusal_of_its_lanes`
+        //   in `karyos-driver`). The event cannot go unsent while the
+        //   refusal is sent: an event is dropped only by a broadcast that
+        //   is closed or out of positions, each for good, and the driver
+        //   serves no command without room for its response. So the event
+        //   was served in this service or an earlier one and took the
+        //   image's slot: the grant is released above, or the image is not
+        //   handed over below. A client that lost events is lapped, which
+        //   closes the subscription and releases its lanes.
+        // - The parent is no live subscription of this client. The driver
+        //   removes one at this client's own request, which took the
+        //   network entry above, or once it no longer serves the client,
+        //   which then reads no response.
+        // - The parent is of another endpoint or stream id than the image,
+        //   or the id names no image. Neither can be: the driver announced
+        //   the image, by that id, to this parent by that same match.
+        // - The driver's embedder removed the image's aggregate itself
+        //   (`EmbeddedDriver::remove_aggregate` on the handle of
+        //   `network_image`; no command reaches it). Its lanes are sealed
+        //   as removed with no `ImageUnavailable` first, so the image is
+        //   handed over with the lanes attached, and each ends at its seal
+        //   and says so. No test holds this case.
+        //
+        // Hence the image is handed over after the events of this service
+        // ([`Client::hand_over_complete`]), and never if its
+        // `ImageUnavailable` is among them.
         let past_last = attach.lane != karyos_sys::frame::Lane::ZERO
             && network.reads == Reads::Every { named: None }
             && matches!(

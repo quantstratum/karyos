@@ -6346,7 +6346,12 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     let handle = self.net.as_ref().and_then(|net| net.image_aggregate(slot));
                     let endpoint = self.net.as_ref().and_then(|net| net.image_endpoint(slot));
                     if let (Some(handle), Some(endpoint)) = (handle, endpoint) {
-                        // Announced while its streams still name the alias.
+                        // Announced while its streams still name the alias,
+                        // and before its lanes are marked retiring below: a
+                        // client that reads every lane takes the refusal of
+                        // a later lane's attach for the image's last lane
+                        // only when no `ImageUnavailable` preceded it
+                        // (karyos#1433).
                         self.announce_image(endpoint, &handle, false);
                     }
                     if let Some(handle) = handle {
