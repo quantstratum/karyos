@@ -4453,3 +4453,183 @@ fn karyosd_names_the_calibration_read_when_its_deadline_passes_there() {
     );
     run.remove();
 }
+
+/// karyos#1409: a recording that `--record` starts with no sync of its own
+/// is durable at each seal interval, so it is sealed while the daemon
+/// runs; one that asks for `segment` is still durable per segment, so
+/// beside it, with the same bytes written, it has no seal before its stop.
+/// The orderly stop seals both. The bound the daemon states is about two
+/// seal intervals; the test waits up to a hundred of them (10 s) for the
+/// seal, so that a loaded host does not fail it, and what fails it is a
+/// recording that is not sealed while the daemon runs.
+///
+/// `karyos-catalog verify` runs beside the daemon with no trust file, so
+/// it reports a sealed range `inconsistent` for want of trusted evidence
+/// and exits 1: what is read from it is only whether a seal covers a range
+/// (`seal=`) or none does (`unsealed`).
+#[test]
+fn a_recording_that_names_no_sync_is_sealed_while_karyosd_runs() {
+    /// The stream recorded per segment, beside [`STREAM`].
+    const PER_SEGMENT: i32 = 3;
+
+    fn verify(archive: &Path) -> String {
+        let output = Command::new(env!("CARGO_BIN_EXE_karyos-catalog"))
+            .arg("verify")
+            .arg(archive)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    /// `[start, end)` of each line of `shown` about `recording` that
+    /// holds `mark`, in position order.
+    fn ranges(shown: &str, recording: u64, mark: &str) -> Vec<(u64, u64)> {
+        let prefix = format!("recording {recording} [");
+        let mut found: Vec<(u64, u64)> = shown
+            .lines()
+            .filter(|line| line.starts_with(&prefix) && line.contains(mark))
+            .map(|line| {
+                let inside = line
+                    .split_once('[')
+                    .and_then(|(_, rest)| rest.split_once(')'))
+                    .map(|(inside, _)| inside)
+                    .unwrap_or_else(|| panic!("{line}"));
+                let (start, end) = inside.split_once(", ").unwrap_or_else(|| panic!("{line}"));
+                (start.parse().unwrap(), end.parse().unwrap())
+            })
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// Whether seals cover `[0, written)` of `recording` with no gap, and
+    /// nothing of it is unsealed.
+    fn sealed_to(shown: &str, recording: u64, written: u64) -> bool {
+        let mut end = 0;
+        for (start, next) in ranges(shown, recording, " seal=") {
+            if start != end {
+                return false;
+            }
+            end = next;
+        }
+        end == written && ranges(shown, recording, " unsealed").is_empty()
+    }
+
+    /// The id of the live recording of `stream` and what it wrote.
+    fn recorded(listing: &Listing, stream: i32) -> Option<(u64, u64)> {
+        listing
+            .recordings
+            .iter()
+            .find(|recorded| recorded.stream_id == stream)
+            .and_then(|recorded| match recorded.state {
+                RecordingState::Recording { written, .. } => Some((recorded.recording_id, written)),
+                _ => None,
+            })
+    }
+
+    let dir = dir("sync-default");
+    let archive = dir.with_extension("archive");
+    let _ = std::fs::remove_dir_all(&archive);
+    std::fs::create_dir_all(&archive).unwrap();
+    let per_segment_stream = format!("{PER_SEGMENT}:{SESSION}");
+    let by_default = format!("{STREAM}:{SESSION}");
+    let per_segment = format!("{PER_SEGMENT}:{SESSION}:segment");
+    let extra = [
+        "--archive-seal-interval",
+        "100ms",
+        "--stream",
+        &per_segment_stream,
+        "--record",
+        &by_default,
+        "--record",
+        &per_segment,
+    ];
+    let log_path = dir.with_extension("sync-default.log");
+    let mut daemon = Daemon::start(&dir, &archive, &extra, &log_path);
+    let mut client = connect(&dir);
+    let message = [7u8; 1024];
+    for stream in [STREAM, PER_SEGMENT] {
+        let mut publication = client
+            .add_exclusive_publication("karyos:ipc", StreamId::new(stream))
+            .unwrap();
+        // Each recording is its stream's required subscriber, so offers
+        // are accepted once it has started.
+        let (mut sent, start) = (0u32, Instant::now());
+        while sent < MESSAGES {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "sent {sent}: {}",
+                log(&log_path)
+            );
+            let _ = client.poll();
+            match publication.offer(&message) {
+                Ok(_) => sent += 1,
+                Err(
+                    OfferError::NotConnected | OfferError::BackPressured | OfferError::AdminAction,
+                ) => std::thread::sleep(Duration::from_millis(1)),
+                Err(error) => panic!("offer: {error}"),
+            }
+        }
+    }
+    // Listed until both recorders have caught up: the same bytes in each,
+    // and no more between two listings.
+    let start = Instant::now();
+    let mut before = list(&mut client);
+    let ((default_id, written), (segment_id, _)) = loop {
+        assert!(start.elapsed() < Duration::from_secs(10), "{before:?}");
+        std::thread::sleep(Duration::from_millis(50));
+        let again = list(&mut client);
+        let stable = |stream| {
+            recorded(&again, stream)
+                .filter(|(_, written)| *written > 0)
+                .filter(|now| recorded(&before, stream) == Some(*now))
+        };
+        if let (Some(default), Some(segment)) = (stable(STREAM), stable(PER_SEGMENT))
+            && default.1 == segment.1
+        {
+            break (default, segment);
+        }
+        before = again;
+    };
+
+    // While the daemon runs: the recording that names no sync is sealed
+    // to its last byte.
+    let start = Instant::now();
+    let running = loop {
+        let shown = verify(&archive);
+        if sealed_to(&shown, default_id, written) {
+            break shown;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "recording {default_id} is not sealed to {written} while the daemon runs:\n{shown}\n{}",
+            log(&log_path)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // Beside it, the recording that asked for `segment` has the same
+    // bytes written and no seal: its one segment has not ended.
+    assert_eq!(
+        ranges(&running, segment_id, " unsealed"),
+        [(0, written)],
+        "{running}"
+    );
+    assert!(
+        ranges(&running, segment_id, " seal=").is_empty(),
+        "{running}"
+    );
+    assert!(
+        daemon.0.try_wait().unwrap().is_none(),
+        "the daemon had exited: {}",
+        log(&log_path)
+    );
+
+    // The orderly stop seals both.
+    drop(client);
+    assert!(daemon.stop().success(), "{}", log(&log_path));
+    let stopped = verify(&archive);
+    assert!(sealed_to(&stopped, default_id, written), "{stopped}");
+    assert!(sealed_to(&stopped, segment_id, written), "{stopped}");
+    let _ = std::fs::remove_dir_all(&archive);
+    let _ = std::fs::remove_dir_all(&dir);
+}

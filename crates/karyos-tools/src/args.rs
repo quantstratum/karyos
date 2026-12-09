@@ -151,8 +151,16 @@ Archive:
                                     Archive answers retention state queries on (ADR-0101)
   --record <stream_id>:<session_id>[:<sync>]
                                     start recording a configured stream at boot, through the
-                                    control path; sync is none, segment or a duration
-                                    [segment]; repeatable; needs --archive
+                                    control path; repeatable; needs --archive. sync is when
+                                    the recording is made durable, and the Archive seals
+                                    only what is durable. With no sync: at each
+                                    --archive-seal-interval, so a recorded byte is sealed
+                                    within about two of them while the daemon runs, for
+                                    one sync of the recording per interval on the
+                                    Archive's thread. A duration: at that interval.
+                                    segment: when a segment (128 MiB) ends and when the
+                                    recording stops, so nothing is sealed before either.
+                                    none: only when the recording stops
                                     Under same-uid admission every admitted client may
                                     control the Archive: the trust boundary is the daemon's
                                     uid. Per-client authorization comes with owner item 43.
@@ -173,8 +181,9 @@ Archive:
                                     less free space [1g]
   --archive-seal-interval <duration>
                                     seal each recorded byte in the integrity journal within
-                                    this time, once it is durable; the trace recording
-                                    (--archive-trace-record) is made durable at this
+                                    this time, once it is durable; a --record recording
+                                    that names no sync and the trace recording
+                                    (--archive-trace-record) are made durable at this
                                     interval too [1s]
   --archive-anchor-interval <duration>
                                     the anchor interval (SPEC 8.4, X14): required with
@@ -375,8 +384,39 @@ pub struct RecordOption {
     pub stream_id: i32,
     /// Its session alias.
     pub session_id: i32,
-    /// The store's sync policy.
+    /// The store's sync policy: the option's third field, or, without
+    /// one, a sync at each seal interval ([`seal_interval_sync`];
+    /// karyos#1409).
     pub sync: karyos_archive::segment::SyncPolicy,
+}
+
+/// A `--record` as written: its sync policy is its third field's, or
+/// `None` without one, which the archive options resolve against the seal
+/// interval once every option is read, since `--archive-seal-interval`
+/// may follow it (karyos#1409).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordArg {
+    stream_id: i32,
+    session_id: i32,
+    sync: Option<karyos_archive::segment::SyncPolicy>,
+}
+
+/// The sync policy of a recording that names none, a `--record` with no
+/// third field and the trace recording: durable at each seal interval
+/// (karyos#1409, karyos#1390). The Archive seals what is durable, so such
+/// a recording is sealed within about two seal intervals while the daemon
+/// runs, at the cost of one sync of its open segment per interval on the
+/// Archive's thread. Durable per segment, a recording has no seal before
+/// its first segment of 128 MiB ends or it stops. A zero `seal_interval`,
+/// which `--archive-seal-interval` refuses, would be one nanosecond here:
+/// the control path refuses an interval of zero.
+#[must_use]
+pub fn seal_interval_sync(seal_interval: Duration) -> karyos_archive::segment::SyncPolicy {
+    karyos_archive::segment::SyncPolicy::Every {
+        interval_ns: u64::try_from(seal_interval.as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1),
+    }
 }
 
 /// A replication this source pushes (`--replicate`, ADR-0102 decision 1):
@@ -1496,7 +1536,7 @@ fn stream(value: &str) -> Option<StreamOption> {
 struct Archive {
     dir: Option<PathBuf>,
     control: Option<(i32, i32, Option<i32>)>,
-    records: Vec<RecordOption>,
+    records: Vec<RecordArg>,
     min_free: Option<u64>,
     seal_interval: Option<Duration>,
     anchor_interval: Option<Duration>,
@@ -1690,14 +1730,27 @@ impl Archive {
                 });
             }
         };
+        let seal_interval = self.seal_interval.unwrap_or(DEFAULT_ARCHIVE_SEAL_INTERVAL);
         Ok(Some(ArchiveOptions {
             dir,
             requests,
             responses,
             retention_responses,
-            records: self.records,
+            // A recording that names no sync is durable at each seal
+            // interval, whichever option came first (karyos#1409).
+            records: self
+                .records
+                .into_iter()
+                .map(|record| RecordOption {
+                    stream_id: record.stream_id,
+                    session_id: record.session_id,
+                    sync: record
+                        .sync
+                        .unwrap_or_else(|| seal_interval_sync(seal_interval)),
+                })
+                .collect(),
             min_free: self.min_free.unwrap_or(DEFAULT_ARCHIVE_MIN_FREE),
-            seal_interval: self.seal_interval.unwrap_or(DEFAULT_ARCHIVE_SEAL_INTERVAL),
+            seal_interval,
             anchor_interval,
             signer,
             copy_location: self.copy_location,
@@ -1873,21 +1926,25 @@ fn replicate(value: &str) -> Option<ReplicateOption> {
 }
 
 /// `<stream_id>:<session_id>[:<sync>]`, the sync `none`, `segment` or a
-/// duration (`Every`), `segment` by default.
-fn record(value: &str) -> Option<RecordOption> {
+/// duration (`Every`). Without one the recording is durable at each seal
+/// interval, which is known once every option is read (karyos#1409: it
+/// was `segment`, which seals nothing before a segment ends or the
+/// recording stops).
+fn record(value: &str) -> Option<RecordArg> {
     use karyos_archive::segment::SyncPolicy;
 
     let mut parts = value.splitn(3, ':');
     let stream_id = parts.next()?.parse().ok()?;
     let session_id = parts.next()?.parse().ok()?;
     let sync = match parts.next() {
-        None | Some("segment") => SyncPolicy::PerSegment,
-        Some("none") => SyncPolicy::None,
-        Some(interval) => SyncPolicy::Every {
+        None => None,
+        Some("segment") => Some(SyncPolicy::PerSegment),
+        Some("none") => Some(SyncPolicy::None),
+        Some(interval) => Some(SyncPolicy::Every {
             interval_ns: nanos(interval).filter(|nanos| *nanos > 0)?,
-        },
+        }),
     };
-    Some(RecordOption {
+    Some(RecordArg {
         stream_id,
         session_id,
         sync,
@@ -2677,7 +2734,8 @@ mod tests {
     }
 
     /// H3 (archive-host.md): `--archive` with its control streams and
-    /// boot recordings, each sync form, in any order.
+    /// boot recordings, each sync form, in any order. A recording that
+    /// names no sync is durable at each seal interval (karyos#1409).
     #[test]
     fn the_archive_options_parse() {
         use karyos_archive::segment::SyncPolicy;
@@ -2711,7 +2769,13 @@ mod tests {
                 responses: 101,
                 retention_responses: None,
                 records: vec![
-                    record(7, 1, SyncPolicy::PerSegment),
+                    record(
+                        7,
+                        1,
+                        SyncPolicy::Every {
+                            interval_ns: 1_000_000_000
+                        }
+                    ),
                     record(8, 2, SyncPolicy::None),
                     record(
                         9,
@@ -2747,13 +2811,32 @@ mod tests {
             "1,2",
             "--archive-min-free=64m",
             "--archive-anchor-interval=600s",
+            "--record",
+            "7:1",
             "--archive-seal-interval=250ms",
+            "--record",
+            "8:1:segment",
         ])
         .archive
         .unwrap();
         assert_eq!(guarded.min_free, 64 << 20);
         assert_eq!(guarded.anchor_interval, Duration::from_secs(600));
         assert_eq!(guarded.seal_interval, Duration::from_millis(250));
+        // karyos#1409: the default follows the seal interval, also one
+        // set after the recording; an explicit `segment` stays per segment.
+        assert_eq!(
+            guarded.records,
+            vec![
+                record(
+                    7,
+                    1,
+                    SyncPolicy::Every {
+                        interval_ns: 250_000_000
+                    }
+                ),
+                record(8, 1, SyncPolicy::PerSegment),
+            ]
+        );
         assert_eq!(options(&["--dir", "/run/k"]).archive, None);
     }
 
