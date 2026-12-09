@@ -142,6 +142,18 @@ pub enum StartError {
         /// Why it was refused.
         error: DriverError,
     },
+    /// A configured stream's lanes were refused: a count that is not from
+    /// 1 to the lanes a stream can have, or a stream of several lanes that
+    /// a conflation table, a guard or a recording names, each of which is
+    /// configured for a stream of one lane only (karyos#1433). The command
+    /// line refuses both when it is read; this is what options built in
+    /// code meet, at the start and in the sizing report alike.
+    Lanes {
+        /// The stream as given.
+        stream: StreamOption,
+        /// What its lanes need.
+        reason: &'static str,
+    },
     /// A `--conflation` table's capacity does not fit this platform's
     /// sizes.
     Conflation {
@@ -201,6 +213,11 @@ impl fmt::Display for StartError {
                 f,
                 "stream {}:{} refused: {error}",
                 stream.stream_id, stream.session_id
+            ),
+            Self::Lanes { stream, reason } => write!(
+                f,
+                "stream {}:{} of {} lanes refused: {reason}",
+                stream.stream_id, stream.session_id, stream.lanes
             ),
             Self::Conflation { table } => write!(
                 f,
@@ -319,18 +336,68 @@ pub fn sizing_report(options: &Options) -> Result<String, StartError> {
 ///
 /// # Errors
 ///
-/// As [`stream_config`] and [`conflation_of`].
+/// As [`lanes_of`], [`stream_config`] and [`conflation_of`].
 #[cfg(target_os = "linux")]
 fn declared_streams(options: &Options) -> Result<Vec<(StreamOption, StreamConfig)>, StartError> {
     options
         .streams
         .iter()
         .map(|stream| {
+            lanes_of(options, *stream)?;
             let mut config = stream_config(&options.terms, *stream)?;
             config.conflation = conflation_of(options, *stream)?;
             Ok((*stream, config))
         })
         .collect()
+}
+
+/// Checks the lanes of `stream` where every path that declares the
+/// streams passes: the start and the sizing report, for options the
+/// command line read and for options built in code, which its checks
+/// never saw. Without it a count of 0 was counted as no stream by the
+/// report and started as one lane, and a count above the maximum was
+/// truncated by the report and refused by the start.
+///
+/// # Errors
+///
+/// Returns [`StartError::Lanes`] for a count that is not from 1 to
+/// [`Lane::COUNT`], and for a stream of several lanes that a conflation
+/// table, a guard or a recording names.
+#[cfg(target_os = "linux")]
+fn lanes_of(options: &Options, stream: StreamOption) -> Result<(), StartError> {
+    let refused = |reason| Err(StartError::Lanes { stream, reason });
+    if stream.lanes == 0 || stream.lanes > Lane::COUNT {
+        return refused("a stream has 1 to 4 lanes");
+    }
+    if stream.lanes == 1 {
+        return Ok(());
+    }
+    let named = |stream_id: i32, session_id: i32| {
+        (stream_id, session_id) == (stream.stream_id, stream.session_id)
+    };
+    if options
+        .conflations
+        .iter()
+        .any(|table| named(table.stream_id, table.session_id))
+    {
+        return refused("a conflation table needs a stream of one lane");
+    }
+    if options
+        .guards
+        .iter()
+        .any(|guard| named(guard.stream_id, guard.session_id))
+    {
+        return refused("a guard needs a stream of one lane");
+    }
+    if options
+        .archive
+        .iter()
+        .flat_map(|archive| archive.records.iter())
+        .any(|record| named(record.stream_id, record.session_id))
+    {
+        return refused("a recording needs a stream of one lane");
+    }
+    Ok(())
 }
 
 /// The configuration of a stream started from `terms`: exclusive
@@ -1292,6 +1359,55 @@ mod tests {
         }
         let stop = AtomicBool::new(true);
         assert_eq!(daemon.run(&stop), Shutdown::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// karyos#1433: a stream's lanes are checked where the streams are
+    /// declared, so options built in code, which the command line's
+    /// checks never saw, are refused, and the sizing report and the start
+    /// refuse the same input: a count of 0 or above the maximum, and a
+    /// stream of several lanes that a guard names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_streams_lanes_are_refused_by_the_report_and_the_start_alike() {
+        let dir =
+            std::env::temp_dir().join(format!("karyosd-unit-lanes-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut base = Options::new(dir.clone());
+        base.terms.term_length = karyos_sys::sizing::MIN_TERM_LENGTH;
+        let refused = |options: &Options, lanes: u8| {
+            let report = matches!(
+                sizing_report(options),
+                Err(StartError::Lanes { stream, .. }) if stream.lanes == lanes
+            );
+            let start = matches!(
+                Daemon::start(options),
+                Err(StartError::Lanes { stream, .. }) if stream.lanes == lanes
+            );
+            (report, start)
+        };
+        for lanes in [0, Lane::COUNT + 1, u8::MAX] {
+            let mut options = base.clone();
+            options.streams.push(StreamOption { lanes, ..STREAM });
+            assert_eq!(refused(&options, lanes), (true, true), "{lanes} lanes");
+        }
+        // A guard on a stream of two lanes would guard no lane of it.
+        let mut guarded = base.clone();
+        guarded.streams.push(StreamOption { lanes: 2, ..STREAM });
+        guarded.guards.push(crate::args::GuardOption {
+            name: "orders".to_owned(),
+            stream_id: STREAM.stream_id,
+            session_id: STREAM.session_id,
+            messages: 4,
+            rate: None,
+        });
+        assert_eq!(refused(&guarded, 2), (true, true));
+        // The same stream with one lane, and the count at its bounds, pass.
+        for lanes in [1, Lane::COUNT] {
+            let mut options = base.clone();
+            options.streams.push(StreamOption { lanes, ..STREAM });
+            assert!(sizing_report(&options).is_ok(), "{lanes} lanes");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
