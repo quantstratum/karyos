@@ -600,6 +600,108 @@ fn the_lanes_reports_are_said_in_turn() {
     );
 }
 
+/// A lane's writer: its publication and its conductor.
+type Writer = (
+    karyos_sys::log_buffer::Publication<Arc<LogBuffer>>,
+    karyos_sys::log_buffer::Conductor<Arc<LogBuffer>>,
+);
+
+/// Two lanes of an image, both overrun: the facade's aggregate over them
+/// and their writers, lane 0's first.
+fn two_lanes_overrun() -> (AggregateSubscription, Vec<Writer>) {
+    let mut writers = Vec::new();
+    let mut lanes = Vec::new();
+    for lane in [Lane::ZERO, Lane::try_new(1).unwrap()] {
+        let buffer = publication_lane(lane);
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+        let mut publication = buffer.publication_owned().unwrap().unwrap();
+        lap(&mut publication, &mut conductor);
+        writers.push((publication, conductor));
+        lanes.push((lane, subscription));
+    }
+    (facade(lanes, true), writers)
+}
+
+/// karyos#1433: a lane whose report waits to be said is served no
+/// further. Both lanes are overrun and the first poll says lane 0's; a
+/// message is then offered on lane 1. The next poll says lane 1's overrun
+/// and delivers nothing, and the message comes with the poll after it:
+/// never before the overrun it follows.
+#[test]
+fn a_lane_with_a_report_not_said_yet_is_served_no_further() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let one = Lane::try_new(1).unwrap();
+    let (mut aggregate, mut writers) = two_lanes_overrun();
+    let first = aggregate.poll_image(|_, _, _| true, 16, false);
+    assert_eq!(first.stopped.map(|(lane, _)| lane), Some(Lane::ZERO));
+    let (publication, conductor) = &mut writers[1];
+    let mut offered = false;
+    for _ in 0..64 {
+        // Back pressure or an admin action only delays the offer.
+        offered = matches!(
+            publication.append(&[7; 100], AppendOptions::default()),
+            Ok(AppendOutcome::Appended { .. })
+        );
+        let _ = conductor.duty_cycle().unwrap();
+        if offered {
+            break;
+        }
+    }
+    assert!(offered);
+    let mut delivered = Vec::new();
+    let second = aggregate.poll_image(
+        |bytes, lane, _| {
+            delivered.push((lane, bytes.first().copied()));
+            true
+        },
+        16,
+        false,
+    );
+    let (lane, summary) = second.stopped.expect("lane 1 was overrun");
+    assert_eq!(lane, one);
+    assert!(summary.overrun.is_some(), "{summary:?}");
+    assert_eq!(second.delivered, 0);
+    assert!(delivered.is_empty(), "{delivered:?}");
+    let third = aggregate.poll_image(
+        |bytes, lane, _| {
+            delivered.push((lane, bytes.first().copied()));
+            true
+        },
+        16,
+        false,
+    );
+    assert!(third.stopped.is_none(), "{:?}", third.stopped);
+    assert_eq!(delivered, [(one, Some(7))]);
+}
+
+/// karyos#1433: an overrun not said yet is not replaced by the lane's
+/// next. Both lanes are overrun and the first poll says lane 0's; lane 1
+/// is overrun again before the second poll. The second poll says lane 1's
+/// first overrun and the third its second, each once.
+#[test]
+fn an_overrun_not_said_yet_is_not_replaced_by_the_next() {
+    let one = Lane::try_new(1).unwrap();
+    let (mut aggregate, mut writers) = two_lanes_overrun();
+    let first = aggregate.poll_image(|_, _, _| true, 16, false);
+    assert_eq!(first.stopped.map(|(lane, _)| lane), Some(Lane::ZERO));
+    let (publication, conductor) = &mut writers[1];
+    lap(publication, conductor);
+    let mut said = Vec::new();
+    for _ in 0..2 {
+        let poll = aggregate.poll_image(|_, _, _| true, 16, false);
+        let (lane, summary) = poll.stopped.expect("lane 1 was overrun twice");
+        assert_eq!(lane, one);
+        said.push(summary.overrun.expect("an overrun"));
+    }
+    assert!(
+        said[0].resume <= said[1].from && said[1].from < said[1].resume,
+        "{said:?}"
+    );
+    let fourth = aggregate.poll_image(|_, _, _| true, 16, false);
+    assert!(fourth.stopped.is_none(), "{:?}", fourth.stopped);
+}
+
 /// One lane of a facade's aggregate over `buffer`, with its bin.
 fn one_lane(
     subscription: ClientSubscription,
