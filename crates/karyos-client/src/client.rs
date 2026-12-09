@@ -81,7 +81,7 @@ use karyos_protocol::cnc::{ErrorCode, Event, StreamId, StreamKey, SubscriberRole
 use karyos_sys::term_bytes::TermBytes;
 use thiserror::Error;
 
-use crate::aggregate::AggregateSubscription;
+use crate::aggregate::{AggregateSubscription, Leftover};
 use crate::concurrent::ClientConcurrentPublication;
 use crate::conductor::{
     ClientConductor, Completion, ConductorError, ConductorPoll, EVENT_QUEUE, Outcome,
@@ -184,9 +184,12 @@ impl SubscriptionOptions {
     /// - an image's attach is one image change, naming lane 0, and a
     ///   lane's join loss is a change naming that lane;
     /// - a poll that reports more than deliveries (an overrun, a skipped
-    ///   range, a lane's end) names the lane ([`ImageStop::lane`]); an
-    ///   image's poll ends at the first lane that reports, so the next
-    ///   lane's report is a later poll's and none is dropped;
+    ///   range, a lane's end) names the lane ([`ImageStop::lane`]). A
+    ///   poll says one lane's report. A lane with a report is read no
+    ///   further until a poll has said it, while that poll serves the
+    ///   other lanes, and the reports are said in turn, starting after
+    ///   the lane named last: none is dropped, and a lane that reports at
+    ///   every poll starves no other;
     /// - an image's retirement is one image change, naming lane 0 with
     ///   that lane's end. Unless every lane ended at a clean end of
     ///   stream, one more change follows per further lane, in lane order:
@@ -202,9 +205,9 @@ impl SubscriptionOptions {
     /// - each message names its lane and its position in that lane;
     /// - a poll that reports more than deliveries for one lane (an
     ///   overrun, a skipped range, that lane's end) names the lane
-    ///   ([`ImageStop::lane`]) and ends there, so each lane's report is
-    ///   some poll's and none is dropped. A lane that ended leaves the
-    ///   other lanes reading;
+    ///   ([`ImageStop::lane`]), one lane a poll and in turn, as an
+    ///   image's, so each lane's report is some poll's and none is
+    ///   dropped. A lane that ended leaves the other lanes reading;
     /// - a lane's end is also an image change
     ///   ([`Subscription::next_image_change`]): `image_id` 0, which no
     ///   image has, that lane, retired, with the lane's end when it ended
@@ -1876,6 +1879,13 @@ struct Building<T: TermBytes> {
     id: u64,
     /// The lanes attached so far, in lane order.
     lanes: Vec<(karyos_sys::frame::Lane, ClientSubscription<T>)>,
+    /// The driver refused the lane after these as past the image's last,
+    /// with a URI that names no count: every lane it has is attached,
+    /// unless the image retired and was refused alike. It is handed over
+    /// after the events of the service that took the refusal
+    /// ([`Client::hand_over_complete`]), which hold that retirement if
+    /// there was one.
+    complete: bool,
 }
 
 /// An image holding a slot of its network subscription.
@@ -1994,6 +2004,12 @@ pub struct Client<C: Connection> {
     targets: Vec<Arc<Mutex<targets::Target<C::Terms>>>>,
     /// Their requests in flight.
     target_asks: Vec<targets::TargetAsk<C::Terms>>,
+    /// The bins of the every-lane readers made here, each alive while its
+    /// reader is: what their polls left, which a poll must not free, is
+    /// dropped at each service ([`Client::remove_dropped`]).
+    bins: Vec<crate::aggregate::WeakLeftovers<C::Terms>>,
+    /// Where a bin is emptied to, kept for its capacity: a whole bin's.
+    emptied: Vec<Leftover<C::Terms>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -2051,6 +2067,11 @@ impl<C: Connection> Client<C> {
             points: Vec::new(),
             targets: Vec::new(),
             target_asks: Vec::new(),
+            bins: Vec::new(),
+            emptied: Vec::with_capacity(
+                crate::aggregate::LEFT_PER_LANE
+                    .saturating_mul(usize::from(karyos_sys::frame::Lane::COUNT)),
+            ),
         }
     }
 
@@ -2299,7 +2320,7 @@ impl<C: Connection> Client<C> {
         {
             refused = Some(ClientError::Refused {
                 code: ErrorCode::LaneMismatch,
-                detail: lanes.len() as u64,
+                detail: u64::try_from(lanes.len()).unwrap_or(u64::MAX),
             });
         }
         // The lanes are served as an image's are: each with a quantum of
@@ -2308,14 +2329,23 @@ impl<C: Connection> Client<C> {
             None => crate::aggregate::image_profile(&lanes).ok_or(ClientError::Unknown),
             Some(error) => Err(error),
         };
-        match profile {
-            Ok(profile) => Ok(Subscription {
-                kind: Kind::Lanes(Box::new(Lanes::new(AggregateSubscription::new(
-                    profile, lanes,
-                )?))),
-            }),
-            Err(error) => {
-                for (_, subscription) in lanes {
+        let reader = match profile {
+            Ok(profile) => AggregateSubscription::of_stream(profile, lanes),
+            Err(error) => Err(crate::aggregate::Refused { error, lanes }),
+        };
+        match reader {
+            Ok(reader) => {
+                if let Some(bin) = reader.leftovers() {
+                    self.bins.push(Arc::downgrade(bin));
+                }
+                Ok(Subscription {
+                    kind: Kind::Lanes(Box::new(Lanes::new(reader))),
+                })
+            }
+            // Whatever refused it, a lane, the count or the reader, the
+            // lanes granted are released: none is dropped unsaid.
+            Err(refused) => {
+                for (_, subscription) in refused.lanes {
                     release_handle(
                         &mut self.connection,
                         &mut self.pending_releases,
@@ -2323,7 +2353,7 @@ impl<C: Connection> Client<C> {
                         subscription,
                     );
                 }
-                Err(error)
+                Err(refused.error)
             }
         }
     }
@@ -2829,6 +2859,19 @@ impl<C: Connection> Client<C> {
         for event in events.drain(..) {
             self.event(event);
         }
+        let lapped = self.connection.events_dropped() != self.events_dropped
+            || self.connection.laps() != self.laps;
+        // The images whose last lane was refused as past their last, in
+        // this service: handed over only now, after its events, and only
+        // if none was lost. The driver answers a lane the image lacks and
+        // a lane of an image that retired alike, and announces the
+        // retirement first: its `ImageUnavailable` precedes that refusal
+        // in the one ordered broadcast, so it was among the events above,
+        // or of an earlier service, and took the image's slot and its
+        // lanes with it.
+        if !lapped {
+            self.hand_over_complete();
+        }
         // A lap lost what was broadcast meanwhile, image events included:
         // no network subscription can know its images any more.
         let (dropped, laps) = (self.connection.events_dropped(), self.connection.laps());
@@ -2940,8 +2983,10 @@ impl<C: Connection> Client<C> {
         // A lane past the image's last is refused as an unknown
         // registration (the driver finds no such lane of the image): the
         // end of a lane count the URI does not name. An image that retired
-        // meanwhile is refused alike; its `ImageUnavailable` then retires
-        // what is handed over here, as it retires any image.
+        // meanwhile is refused alike, so the refusal alone does not say
+        // that every lane is attached: the image is handed over after the
+        // events of this service ([`Client::hand_over_complete`]), and
+        // never if its `ImageUnavailable` is among them.
         let past_last = attach.lane != karyos_sys::frame::Lane::ZERO
             && network.reads == Reads::Every { named: None }
             && matches!(
@@ -3014,6 +3059,7 @@ impl<C: Connection> Client<C> {
                 network.building.push(Building {
                     id: slot.id,
                     lanes: Vec::with_capacity(usize::from(karyos_sys::frame::Lane::COUNT)),
+                    complete: false,
                 });
             }
             let attached = network
@@ -3059,48 +3105,108 @@ impl<C: Connection> Client<C> {
                 return;
             }
         }
-        // Every lane the image has is attached: one reader over them all,
-        // under the profile the driver gives the image's aggregate.
-        let lanes = network.take_building(slot.id);
-        let Some(profile) = crate::aggregate::image_profile(&lanes) else {
-            for (_, subscription) in lanes {
-                release_handle(
+        if past_last {
+            // Not handed over on the refusal alone: see `past_last`.
+            match network
+                .building
+                .iter_mut()
+                .find(|building| building.id == slot.id)
+            {
+                Some(building) => building.complete = true,
+                None => give_up(
                     &mut self.connection,
                     &mut self.pending_releases,
                     &mut self.subscription_releases_failed,
-                    subscription,
-                );
+                    network,
+                    &inbox,
+                    slot.id,
+                ),
             }
-            give_up(
-                &mut self.connection,
-                &mut self.pending_releases,
-                &mut self.subscription_releases_failed,
-                network,
-                &inbox,
-                slot.id,
-            );
+            return;
+        }
+        // Every lane the URI names, or a stream can have, was granted.
+        self.hand_over_image(attach.registration, slot.id);
+    }
+
+    /// Hands over each image that waited for the events of this service
+    /// with every lane it has attached ([`Building::complete`]).
+    fn hand_over_complete(&mut self) {
+        while let Some((registration, id)) = self.networks.iter().find_map(|network| {
+            network
+                .building
+                .iter()
+                .find(|building| building.complete)
+                .map(|building| (network.registration, building.id))
+        }) {
+            self.hand_over_image(registration, id);
+        }
+    }
+
+    /// Hands the image `id` of the network subscription `registration`,
+    /// every lane it has being attached, to its subscription: one reader
+    /// over them all, under the profile the driver gives the image's
+    /// aggregate. All or nothing: when the reader cannot be made, or the
+    /// image's slot or its subscription is gone, each lane attached is
+    /// released, and none is dropped.
+    fn hand_over_image(&mut self, registration: u64, id: u64) {
+        let Some(network) = self.networks.iter_mut().find(|network| {
+            network.registration == registration
+                && network.building.iter().any(|building| building.id == id)
+        }) else {
             return;
         };
-        // Refused only for a lane already closed or a count that is not
-        // the profile's, neither of which a set of lanes just attached is:
-        // its handles would be dropped, which ends their leases in process
-        // and detaches their exports for a remote client.
-        let Ok(reader) = AggregateSubscription::of_image(profile, lanes) else {
-            give_up(
-                &mut self.connection,
-                &mut self.pending_releases,
-                &mut self.subscription_releases_failed,
-                network,
-                &inbox,
-                slot.id,
-            );
+        let lanes = network.take_building(id);
+        let slot = network.slots.iter().find(|slot| slot.id == id).copied();
+        let inbox = network.inbox.upgrade();
+        let profile = crate::aggregate::image_profile(&lanes);
+        let built = match (slot, inbox.as_ref(), profile) {
+            (Some(slot), Some(_), Some(profile)) => {
+                // Refused only for a lane already closed or a count that
+                // is not the profile's, neither of which a set of lanes
+                // just attached is.
+                AggregateSubscription::of_image(profile, lanes)
+                    .map(|reader| (slot, reader))
+                    .map_err(|refused| refused.lanes)
+            }
+            _ => Err(lanes),
+        };
+        let (slot, reader) = match built {
+            Ok(built) => built,
+            Err(lanes) => {
+                for (_, subscription) in lanes {
+                    release_handle(
+                        &mut self.connection,
+                        &mut self.pending_releases,
+                        &mut self.subscription_releases_failed,
+                        subscription,
+                    );
+                }
+                // Its slot is freed and it counts as refused, when it
+                // still holds one and its subscription is there to count.
+                if let (Some(_), Some(inbox)) = (slot, inbox.as_ref()) {
+                    give_up(
+                        &mut self.connection,
+                        &mut self.pending_releases,
+                        &mut self.subscription_releases_failed,
+                        network,
+                        inbox,
+                        id,
+                    );
+                }
+                return;
+            }
+        };
+        let Some(inbox) = inbox else {
             return;
         };
-        if let Some(slot) = network.slots.iter_mut().find(|held| held.id == slot.id) {
-            slot.attached = true;
+        if let Some(bin) = reader.leftovers() {
+            self.bins.push(Arc::downgrade(bin));
+        }
+        if let Some(held) = network.slots.iter_mut().find(|held| held.id == id) {
+            held.attached = true;
         }
         let image = Image {
-            id: slot.id,
+            id,
             registration: slot.image,
             session_id: slot.session_id,
             lane: karyos_sys::frame::Lane::ZERO,
@@ -3323,6 +3429,17 @@ impl<C: Connection> Client<C> {
     /// the network subscriptions whose handle was dropped.
     fn remove_dropped(&mut self) {
         self.retry_releases();
+        // What the polls of the every-lane readers left, which a poll
+        // never frees: dropped here, on the control path, outside each
+        // bin's lock. A reader that is gone took its bin with it.
+        let emptied = &mut self.emptied;
+        self.bins.retain(|bin| match bin.upgrade() {
+            Some(bin) => {
+                crate::aggregate::empty_leftovers(&bin, emptied);
+                true
+            }
+            None => false,
+        });
         for network in &self.networks {
             // Drained in place: the bin keeps its reserved capacity, so a
             // later poll that releases an image never allocates.
@@ -4888,10 +5005,254 @@ mod tests {
             })
             .collect();
         let profile = crate::aggregate::image_profile(&lanes).unwrap();
-        let reader = AggregateSubscription::new(profile, lanes).unwrap();
+        let reader = AggregateSubscription::of_stream(profile, lanes).unwrap();
         Subscription {
             kind: Kind::Lanes(Box::new(Lanes::new(reader))),
         }
+    }
+
+    /// karyos#1433, all or nothing per image against a retirement while
+    /// its lanes are attached. The URI names no lane count, so the client
+    /// asks for lane after lane until the driver refuses one as an unknown
+    /// registration, which it also answers for an image that retired. The
+    /// test plays the driver: it grants lane 0, then either retires the
+    /// image and refuses lane 1 (in the driver's order: `ImageUnavailable`
+    /// first), or only refuses lane 1 (the image has one lane). A retired
+    /// image is never handed over, not even for the length of one service:
+    /// its subscription is told nothing, its slot is freed and the lane
+    /// attached is released. The image of one lane is handed over whole.
+    #[test]
+    fn an_image_that_retires_while_its_lanes_are_attached_is_never_handed_over() {
+        use crate::link::{
+            Capability, ClientLink, HandOverEntry, Lease, LeaseEnd, Owner, StreamLeases,
+        };
+        use karyos_protocol::cnc::{MAX_EVENT_LENGTH, MAX_RESPONSE_LENGTH, RequestId, Response};
+        for retires in [true, false] {
+            let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+            let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+            let link = Arc::new(ClientLink::new());
+            let conductor = ClientConductor::new(
+                Owner {
+                    driver: 1,
+                    client: 1,
+                },
+                producer,
+                transmitter.receiver(),
+                Arc::clone(&link),
+                4,
+            );
+            let mut client = Client::with_conductor(conductor, Context::builder().build().unwrap());
+            macro_rules! transmit {
+                ($message:expr, $max:expr) => {{
+                    let message = $message;
+                    let mut payload = [0u8; $max];
+                    let length = message.encode(&mut payload).unwrap();
+                    let _ = transmitter
+                        .transmit(message.type_id(), &payload[..length])
+                        .unwrap();
+                }};
+            }
+            let (mut subscription, inbox) = network();
+            let stream = StreamKey {
+                stream_id: 2,
+                session_id: 2,
+            };
+            let image = 21;
+            let first = client
+                .connection
+                .add_image_subscription(stream, image, 1, Lane::ZERO, SubscriberRole::Required)
+                .unwrap();
+            client.networks.push(Network {
+                registration: 1,
+                inbox: Arc::downgrade(&inbox),
+                released: Arc::clone(&images_of(&mut subscription).released),
+                slots: vec![Slot {
+                    id: first,
+                    image,
+                    session_id: 2,
+                    attached: false,
+                }],
+                closed: false,
+                role: SubscriberRole::Required,
+                rejoin: RejoinPolicy::default(),
+                reads: Reads::Every { named: None },
+                building: Vec::new(),
+            });
+            client.attaches.push(Attach {
+                sequence: first,
+                registration: 1,
+                cancelled: false,
+                image: first,
+                lane: Lane::ZERO,
+                stream,
+            });
+            // The driver grants lane 0.
+            let buffer = Arc::new(
+                LogBuffer::new(LogBufferConfig {
+                    term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                    spare_slots: 2,
+                    max_subscribers: 2,
+                    mtu: DEFAULT_MTU,
+                    max_reserved: MIN_TERM_LENGTH / 8,
+                    initial_term_id: TermId::new(7),
+                    lane: Lane::ZERO,
+                    session_id: 2,
+                    stream_id: 2,
+                    claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                    publication: karyos_sys::log_buffer::PublicationMode::Exclusive,
+                    schedule_capacity: 0,
+                })
+                .unwrap(),
+            );
+            let mut log = buffer.conductor_owned().unwrap();
+            let leases = Arc::new(StreamLeases::default());
+            link.hold(HandOverEntry {
+                key: 5,
+                capability: Capability::Subscription(log.subscribe(Role::Required).unwrap()),
+                lease: Lease::acquire(&leases, &Arc::new(LeaseEnd::default())),
+                generation: None,
+                publication: None,
+            });
+            transmit!(
+                Response::SubscriptionReady {
+                    request: RequestId {
+                        client: 1,
+                        sequence: first,
+                    },
+                    registration: 31,
+                    key: 5,
+                },
+                MAX_RESPONSE_LENGTH
+            );
+            let _ = client.service(None);
+            assert_eq!(leases.live(), 1, "lane 0 is attached");
+            assert_eq!(client.networks[0].building.len(), 1);
+            assert!(!inbox.changed.load(Ordering::Acquire));
+            // The client asked for lane 1.
+            let second = client
+                .attaches
+                .iter()
+                .find(|attach| attach.lane != Lane::ZERO)
+                .map(|attach| attach.sequence)
+                .expect("lane 1 is asked for");
+            if retires {
+                transmit!(
+                    Event::ImageUnavailable {
+                        stream,
+                        registration: 1,
+                        image,
+                    },
+                    MAX_EVENT_LENGTH
+                );
+            }
+            transmit!(
+                Response::Error {
+                    request: RequestId {
+                        client: 1,
+                        sequence: second,
+                    },
+                    code: ErrorCode::UnknownRegistration,
+                    detail: 1,
+                },
+                MAX_RESPONSE_LENGTH
+            );
+            // One service takes both, the refusal first, as it takes
+            // every completion before any event.
+            let _ = client.service(None);
+            let arrived = inbox.state.lock().unwrap().arrived.len();
+            assert!(client.networks[0].building.is_empty());
+            assert!(client.attaches.is_empty());
+            if retires {
+                assert_eq!(arrived, 0, "a subset of its lanes was handed over");
+                assert!(
+                    !inbox.changed.load(Ordering::Acquire),
+                    "its subscription was told of the image"
+                );
+                assert!(client.networks[0].slots.is_empty());
+                assert_eq!(client.pending_releases(), 0);
+                assert_eq!(client.subscription_releases_failed(), 0);
+                assert_eq!(leases.live(), 0, "the lane attached was not released");
+            } else {
+                assert_eq!(arrived, 1);
+                assert!(client.networks[0].slots[0].attached);
+                assert_eq!(leases.live(), 1);
+                assert_eq!(client.bins.len(), 1);
+            }
+            drop(subscription);
+        }
+    }
+
+    /// karyos#1433: the refusal of a lane past the last does not hand the
+    /// image over by itself: between it and the events of the same
+    /// service, which may hold the image's retirement, the subscription
+    /// has nothing to adopt. What `attached` does with the refusal, apart
+    /// from the service around it.
+    #[test]
+    fn a_refusal_past_the_last_lane_hands_nothing_over_before_the_events() {
+        let transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+        let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+        let conductor = ClientConductor::new(
+            crate::link::Owner {
+                driver: 1,
+                client: 1,
+            },
+            producer,
+            transmitter.receiver(),
+            Arc::new(crate::link::ClientLink::new()),
+            4,
+        );
+        let mut client = Client::with_conductor(conductor, Context::builder().build().unwrap());
+        let (mut subscription, inbox) = network();
+        let stream = StreamKey {
+            stream_id: 2,
+            session_id: 2,
+        };
+        let one = Lane::try_new(1).unwrap();
+        client.networks.push(Network {
+            registration: 1,
+            inbox: Arc::downgrade(&inbox),
+            released: Arc::clone(&images_of(&mut subscription).released),
+            slots: vec![Slot {
+                id: 8,
+                image: 21,
+                session_id: 2,
+                attached: false,
+            }],
+            closed: false,
+            role: SubscriberRole::Required,
+            rejoin: RejoinPolicy::default(),
+            reads: Reads::Every { named: None },
+            building: vec![Building {
+                id: 8,
+                lanes: vec![(Lane::ZERO, sealed_lane(2, Lane::ZERO, None))],
+                complete: false,
+            }],
+        });
+        client.attaches.push(Attach {
+            sequence: 9,
+            registration: 1,
+            cancelled: false,
+            image: 8,
+            lane: one,
+            stream,
+        });
+        client.attached(Completion {
+            sequence: 9,
+            outcome: Outcome::Refused {
+                code: ErrorCode::UnknownRegistration,
+                detail: 1,
+            },
+        });
+        assert!(inbox.state.lock().unwrap().arrived.is_empty());
+        assert!(!inbox.changed.load(Ordering::Acquire));
+        assert!(client.networks[0].building[0].complete);
+        assert!(!client.networks[0].slots[0].attached);
+        // With no retirement among the events, it is handed over whole.
+        client.hand_over_complete();
+        assert_eq!(inbox.state.lock().unwrap().arrived.len(), 1);
+        assert!(client.networks[0].building.is_empty());
+        assert!(client.networks[0].slots[0].attached);
+        drop(subscription);
     }
 
     /// karyos#1433: a subscription of every lane of a `karyos:ipc` stream

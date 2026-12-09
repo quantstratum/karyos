@@ -1689,7 +1689,227 @@ mod tests {
     fn one_lane(subscription: ClientSubscription) -> crate::aggregate::AggregateSubscription {
         let lanes = vec![(karyos_sys::frame::Lane::ZERO, subscription)];
         let profile = crate::aggregate::image_profile(&lanes).unwrap();
-        crate::aggregate::AggregateSubscription::new(profile, lanes).unwrap()
+        crate::aggregate::AggregateSubscription::of_stream(profile, lanes)
+            .map_err(|refused| refused.error)
+            .unwrap()
+    }
+
+    /// What the polls of `lanes` left in its bin.
+    fn left(lanes: &crate::aggregate::AggregateSubscription) -> usize {
+        lanes.leftovers().unwrap().lock().unwrap().len()
+    }
+
+    /// Empties the bin of `lanes`, as the client's service does.
+    fn empty(lanes: &crate::aggregate::AggregateSubscription) {
+        let mut emptied = Vec::new();
+        crate::aggregate::empty_leftovers(lanes.leftovers().unwrap(), &mut emptied);
+    }
+
+    /// karyos#1433: a lane of an aggregate read in process moves to the
+    /// successor its link offers with the buffer the driver allocated for
+    /// it. The poll that crosses the seal neither allocates nor frees: the
+    /// predecessor's cell and its assembly go to the bin, for the client's
+    /// next service.
+    #[test]
+    fn an_in_process_lane_moves_to_its_successor_and_frees_nothing() {
+        let (subscription, mut later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        let max = later.offer();
+        let mut seen = None;
+        let (poll, operations) = karyos_sys::alloc_count::count(|| {
+            lanes.poll_image(
+                |bytes, _, info| {
+                    seen = Some((bytes.len(), info.position));
+                    true
+                },
+                8,
+                false,
+            )
+        });
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none(), "{:?}", poll.stopped);
+        assert!(poll.failed.is_none(), "{:?}", poll.failed);
+        assert_eq!(seen, Some((max as usize, testing::BASE)));
+        assert_eq!(left(&lanes), 1);
+        empty(&lanes);
+        assert_eq!(left(&lanes), 0);
+    }
+
+    /// karyos#1433: an in-process lane whose cutover the driver fenced
+    /// ends at its seal, and the poll frees nothing.
+    #[test]
+    fn an_in_process_lane_whose_cutover_was_fenced_ends_and_frees_nothing() {
+        let (subscription, later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        later.fence();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert!(summary.closed.is_some(), "{summary:?}");
+        assert_eq!(left(&lanes), 1);
+    }
+
+    /// karyos#1433, the bound of what a lane holds for the control path:
+    /// one predecessor. While the bin has not taken it (here its lock is
+    /// held, as while the client empties it), the lane moved once and
+    /// waits at its next seal, dropping nothing and delivering nothing;
+    /// once the bin takes it the lane moves on. No poll allocates or
+    /// frees.
+    #[test]
+    fn an_in_process_lane_waits_at_its_seal_until_its_last_predecessor_is_taken() {
+        let first = buffer();
+        let mut first_conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let subscription =
+            ClientSubscription::new(first_conductor.subscribe(Role::Required).unwrap())
+                .with_generation(Arc::clone(&link), 0)
+                .unwrap();
+        let mut lanes = one_lane(subscription);
+        let bin = Arc::clone(lanes.leftovers().unwrap());
+        let mut first_publication = first.publication_owned().unwrap().unwrap();
+        let second = buffer();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        let mut second_publication = second.publication_owned().unwrap().unwrap();
+        let third = buffer();
+        let mut third_conductor = third.conductor_owned().unwrap();
+        let mut third_publication = third.publication_owned().unwrap().unwrap();
+        // The first cutover: the first mapping seals, the second is offered.
+        first_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            first_publication
+                .append(b"late", AppendOptions::default())
+                .unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        assert!(link.set_pending());
+        let _ = first_conductor.duty_cycle().unwrap();
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        let inner = second_conductor.subscribe(Role::Required).unwrap();
+        let _ = second_publication
+            .append(b"second", AppendOptions::default())
+            .unwrap();
+        assert!(
+            link.offer(1 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        let mut seen = Vec::new();
+        let emptying = bin.lock().unwrap();
+        let poll = |lanes: &mut crate::aggregate::AggregateSubscription,
+                    seen: &mut Vec<Vec<u8>>| {
+            let (poll, operations) = karyos_sys::alloc_count::count(|| {
+                let mut taken = None;
+                let poll = lanes.poll_image(
+                    |bytes, _, _| {
+                        taken = Some(bytes.first().copied());
+                        true
+                    },
+                    1,
+                    false,
+                );
+                (poll, taken)
+            });
+            assert_eq!(operations, 0, "a poll allocated or freed");
+            let (poll, taken) = poll;
+            if let Some(first) = taken {
+                seen.push(first.into_iter().collect());
+            }
+            poll
+        };
+        // The lane reads up to its seal and moves, in one poll or two; its
+        // predecessor stays with it, the bin being held.
+        let mut moved = poll(&mut lanes, &mut seen);
+        if moved.delivered == 0 {
+            assert!(moved.stopped.is_none(), "{:?}", moved.stopped);
+            moved = poll(&mut lanes, &mut seen);
+        }
+        assert_eq!(moved.delivered, 1);
+        assert_eq!(seen, [b"s".to_vec()]);
+        assert!(emptying.is_empty());
+        // The second cutover, offered while that predecessor still waits.
+        second_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            second_publication
+                .append(b"late", AppendOptions::default())
+                .unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        assert!(link.set_pending());
+        let _ = second_conductor.duty_cycle().unwrap();
+        let scratch = vec![0u8; third.max_message_length() as usize].into_boxed_slice();
+        let inner = third_conductor.subscribe(Role::Required).unwrap();
+        let _ = third_publication
+            .append(b"third", AppendOptions::default())
+            .unwrap();
+        assert!(
+            link.offer(2 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        for _ in 0..3 {
+            let waiting = poll(&mut lanes, &mut seen);
+            assert_eq!(waiting.delivered, 0);
+            assert!(waiting.stopped.is_none(), "{:?}", waiting.stopped);
+            assert!(waiting.failed.is_none(), "{:?}", waiting.failed);
+        }
+        assert_eq!(link.status(), crate::LinkStatus::Offered);
+        assert!(emptying.is_empty());
+        // The bin is free again: it takes the predecessor, and the lane moves.
+        drop(emptying);
+        let mut moved = poll(&mut lanes, &mut seen);
+        if moved.delivered == 0 {
+            moved = poll(&mut lanes, &mut seen);
+        }
+        assert_eq!(moved.delivered, 1);
+        assert_eq!(seen, [b"s".to_vec(), b"t".to_vec()]);
+        assert_eq!(left(&lanes), 2);
+        drop((first_publication, second_publication, third_publication));
+    }
+
+    /// karyos#1433: a lane that ends while its link holds a successor it
+    /// never moved to (here it is revoked with one offered) frees neither
+    /// in the poll: its reader and the successor go to the bin.
+    #[test]
+    fn a_lane_that_ends_with_a_successor_offered_frees_nothing() {
+        let first = buffer();
+        let mut conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let inner = conductor.subscribe_as(Role::Required, false, 7).unwrap();
+        let cell = inner.cell();
+        let subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        let mut lanes = one_lane(subscription);
+        let second = buffer();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        assert!(link.set_pending());
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        let inner = second_conductor.subscribe(Role::Required).unwrap();
+        assert!(
+            link.offer(1 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        assert!(
+            conductor
+                .revoke_participant(cell, 7, karyos_sys::log_buffer::LossPolicy::Abort)
+                .is_ok()
+        );
+        let held = (Arc::strong_count(&first), Arc::strong_count(&second));
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert!(summary.revoked.is_some(), "{summary:?}");
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            held
+        );
+        assert_eq!(left(&lanes), 2);
+        empty(&lanes);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            (held.0 - 1, held.1 - 1)
+        );
     }
 
     /// karyos#1433: a lane of an aggregate that a remote client reads
@@ -1754,10 +1974,10 @@ mod tests {
     }
 
     /// karyos#1433: a remote lane whose successor the driver fenced ends
-    /// at its seal. A lane's end is its last step and frees what it held,
-    /// as it does for any lane: the prepared handle and its export, which
-    /// waited in the link, go with it; the lane's own export stays with
-    /// its handle until that is released.
+    /// at its seal, and the poll neither allocates nor frees: its reader
+    /// goes to the bin, and so do the prepared handle and its export, for
+    /// the client's next service. The lane's own export stays with its
+    /// handle until that is released.
     #[test]
     fn a_remote_lane_whose_successor_was_fenced_ends() {
         let RemoteCutover {
@@ -1783,13 +2003,19 @@ mod tests {
             },
         )
         .unwrap();
-        let poll = lanes.poll_image(|_, _, _| true, 8, false);
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
         let (lane, summary) = poll.stopped.unwrap();
         assert_eq!(lane, karyos_sys::frame::Lane::ZERO);
         assert!(summary.closed.is_some(), "{summary:?}");
         assert_eq!(link.status(), crate::LinkStatus::Closed);
-        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The lane took what the link kept, for the bin.
         assert!(link.take_retired().is_none());
+        assert_eq!(left(&lanes), 2);
+        empty(&lanes);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
         drop(lanes);
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 2);
     }

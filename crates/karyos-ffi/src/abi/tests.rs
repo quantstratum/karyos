@@ -2107,6 +2107,139 @@ fn a_timed_lane_takes_a_timed_offer() {
     assert_eq!(read(&mut subscriber, &mut reading, 1), [b"timed".to_vec()]);
 }
 
+/// karyos#1433: the record of one lane's end of a `karyos:ipc`
+/// subscription of every lane carries the end its poll saw, in place of a
+/// seal's: `KARYOS_END_REVOKED` with the read position and
+/// `KARYOS_END_CLOSED_BY_OVERRUN` with the first position not delivered,
+/// neither with a seal code; a sealed lane's is its seal. Runs with no
+/// driver, under Miri too.
+#[test]
+fn a_lanes_record_carries_the_end_its_poll_saw() {
+    use crate::api::subscription::End;
+    use karyos_sys::log_buffer::SealReason;
+    let lane = karyos_sys::frame::Lane::try_new(1).unwrap();
+    let written = |change: &karyos_client::ImageChange, lane_end| {
+        let mut written = ImageChange {
+            size: size_of_u32::<ImageChange>(),
+            session_id: 7,
+            image_id: 7,
+            lane: 7,
+            available: 7,
+            end_reason: 7,
+            reserved: 7,
+            end_position: 7,
+            seal_code: 7,
+            join_loss_from: 7,
+            join_loss_to: 7,
+        };
+        // SAFETY: `written` is live, aligned and of its size.
+        unsafe { write_image_change(&raw mut written, change, lane_end) };
+        assert_eq!(
+            (written.image_id, written.lane, written.available),
+            (0, 1, 0)
+        );
+        (written.end_reason, written.end_position, written.seal_code)
+    };
+    // Revoked, or closed by its rejoin policy: the change has no seal.
+    let unsealed = karyos_client::ImageChange::new(0, 5, lane, false);
+    assert_eq!(
+        written(&unsealed, Some(End::Revoked { position: 96 })),
+        (END_REVOKED, 96, 0)
+    );
+    assert_eq!(
+        written(&unsealed, Some(End::ClosedByOverrun { position: 64 })),
+        (END_CLOSED_BY_OVERRUN, 64, 0)
+    );
+    // Sealed: the poll's end and the change's agree.
+    let seal = karyos_client::ImageEnd::new(SealReason::StreamRemoved, Some(32));
+    let sealed = unsealed.with_end(Some(seal));
+    let end = End::Sealed {
+        reason: SealReason::StreamRemoved,
+        position: 32,
+    };
+    assert_eq!(written(&sealed, Some(end)), (END_STREAM_REMOVED, 32, 3));
+    assert_eq!(written(&sealed, None), (END_STREAM_REMOVED, 32, 3));
+}
+
+/// karyos#1433: a lane of a `karyos:ipc` subscription of every lane that
+/// its rejoin policy closes after an overrun. The poll answers `KARYOS_OK`
+/// and the other lanes read on; the lane's record carries
+/// `KARYOS_END_CLOSED_BY_OVERRUN` and the first position not delivered, as
+/// `karyos_subscription_end_state` gives of a subscription of lane 0, and
+/// the subscription itself has not ended.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn a_lane_closed_by_its_rejoin_policy_carries_that_end_in_its_record() {
+    use karyos_sys::frame::Lane;
+    use std::time::{Duration, Instant};
+    let (_driven, _remove, ours, theirs) = driven_lanes();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        role: ROLE_OPTIONAL,
+        rejoin: REJOIN_CLOSE,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM_LANES, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let mut publisher = Client::with_conductor(theirs, test_context());
+    let mut publication = publisher
+        .add_exclusive_publication("karyos:ipc", karyos_client::StreamId::new(STREAM_LANES))
+        .unwrap();
+    let one = Lane::try_new(1).unwrap();
+    let (start, long) = (Instant::now(), Duration::from_secs(60));
+    let mut offer = |lane: Lane, message: &[u8]| {
+        while publication.offer_on(lane, message).is_err() {
+            assert!(start.elapsed() < long, "lane {}", lane.get());
+            let _ = publisher.poll();
+            idle();
+        }
+    };
+    // Four terms of the largest messages on lane 1, none read: its
+    // publisher's limit moves on without the optional reader.
+    let message = vec![7u8; 8000];
+    let terms = karyos_sys::sizing::MIN_TERM_LENGTH as usize * 4;
+    for _ in 0..terms / message.len() {
+        offer(one, &message);
+    }
+    offer(Lane::ZERO, b"zero");
+    let mut seen = Seen::default();
+    let mut ends = Vec::new();
+    while ends.is_empty() || seen.messages.is_empty() {
+        assert!(start.elapsed() < long, "{} ends", ends.len());
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        take_image_changes(subscription, &mut ends);
+        idle();
+    }
+    assert_eq!(seen.messages, [b"zero".to_vec()]);
+    assert_eq!(ends.len(), 1);
+    let change = &ends[0];
+    assert_eq!((change.image_id, change.available, change.lane), (0, 0, 1));
+    // Nothing of lane 1 was delivered: its first position.
+    assert_eq!(
+        (change.end_reason, change.end_position, change.seal_code),
+        (END_CLOSED_BY_OVERRUN, 0, 0)
+    );
+    assert_eq!(replay::subscription_end(subscription).1.reason, END_NONE);
+    // Lane 0 reads on, and no other record follows.
+    offer(Lane::ZERO, b"again");
+    while seen.messages.len() < 2 {
+        assert!(start.elapsed() < long);
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        idle();
+    }
+    assert_eq!(seen.messages[1], b"again");
+    take_image_changes(subscription, &mut ends);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
 /// `karyos_image_change`'s write is by the caller's size: a 24-byte struct
 /// of the first header takes no end fields and keeps what follows it; a
 /// 48-byte one takes a retired image's end, or `KARYOS_END_NONE` for an
@@ -2134,7 +2267,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     // The first header's struct: the end fields are past its size.
     let mut first = filled(IMAGE_CHANGE_SIZE_0_1);
     // SAFETY: `first` is live, aligned and larger than its size.
-    unsafe { write_image_change(&raw mut first, &retired) };
+    unsafe { write_image_change(&raw mut first, &retired, None) };
     assert_eq!(
         (
             first.size,
@@ -2157,7 +2290,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     // This header's: the end.
     let mut current = filled(IMAGE_CHANGE_SIZE_ENDS);
     // SAFETY: `current` is live, aligned and of its size.
-    unsafe { write_image_change(&raw mut current, &retired) };
+    unsafe { write_image_change(&raw mut current, &retired, None) };
     assert_eq!(
         (
             current.size,
@@ -2183,11 +2316,11 @@ fn an_image_change_is_written_by_the_callers_size() {
         .with_join_loss(Some(karyos_client::JoinLoss::new(64, 4096)));
     let mut joined = filled(IMAGE_CHANGE_SIZE_JOIN_LOSS);
     // SAFETY: `joined` is live, aligned and of its size.
-    unsafe { write_image_change(&raw mut joined, &lost) };
+    unsafe { write_image_change(&raw mut joined, &lost, None) };
     assert_eq!((joined.join_loss_from, joined.join_loss_to), (64, 4096));
     let mut plain = filled(IMAGE_CHANGE_SIZE_JOIN_LOSS);
     // SAFETY: as above.
-    unsafe { write_image_change(&raw mut plain, &retired) };
+    unsafe { write_image_change(&raw mut plain, &retired, None) };
     assert_eq!((plain.join_loss_from, plain.join_loss_to), (0, 0));
     // A clean end, an end whose seal is not positioned, and an arrival.
     for (change, fields) in [
@@ -2210,7 +2343,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     ] {
         let mut written = filled(IMAGE_CHANGE_SIZE_ENDS);
         // SAFETY: `written` is live, aligned and of its size.
-        unsafe { write_image_change(&raw mut written, &change) };
+        unsafe { write_image_change(&raw mut written, &change, None) };
         assert_eq!(
             (written.end_reason, written.end_position, written.seal_code),
             fields
@@ -2228,7 +2361,7 @@ fn an_image_change_is_written_by_the_callers_size() {
         tail: 0xA5A5,
     };
     // SAFETY: `newer` is live, aligned and 72 bytes, its size.
-    unsafe { write_image_change(&raw mut newer.change, &retired) };
+    unsafe { write_image_change(&raw mut newer.change, &retired, None) };
     assert_eq!(
         (newer.change.size, newer.change.end_position, newer.tail),
         (72, 4096, 0xA5A5)

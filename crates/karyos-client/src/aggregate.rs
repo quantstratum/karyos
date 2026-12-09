@@ -20,7 +20,7 @@
 //! removal, or an image's at its remote EOS bound, and no lane has a first
 //! loss (L6, GU-13).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use karyos_protocol::lanes::drr::{Budget, Drr, DrrConfig, LaneSource, Probe, Report, Service};
 use karyos_sys::error::SysError;
@@ -121,28 +121,60 @@ struct Progress {
     /// The handler declined a message: it stays complete on its lane, and
     /// the poll serves nothing more.
     declined: bool,
-    /// The poll ends at the first lane that reports more than deliveries
-    /// (an image's poll): that lane's report is the poll's, and what
-    /// another lane has to report waits for a later poll, so none is
-    /// dropped.
-    one_stop: bool,
-    /// Under `one_stop`, a lane reported: the poll serves nothing more.
-    stopped: bool,
+    /// Each poll says one lane's report (an image's poll): a lane that
+    /// reports more than deliveries is served no more until a poll has
+    /// said its report, so none is dropped and none is overwritten, and
+    /// the other lanes are served on meanwhile.
+    one_report: bool,
 }
 
 impl Progress {
     /// Whether the poll may deliver one more message.
     fn open(&self) -> bool {
-        !self.declined && !self.stopped && self.delivered < self.limit
-    }
-
-    /// Ends a poll that stops at the first report, if a lane `reported`.
-    fn note(&mut self, reported: bool) {
-        if self.one_stop && reported {
-            self.stopped = true;
-        }
+        !self.declined && self.delivered < self.limit
     }
 }
+
+/// What a lane's poll no longer needs and must not free: the reader of a
+/// lane that ended, or what a cutover or a closed link left. A poll
+/// neither frees nor unmaps (SPEC.md §2 principle 4), so each is handed
+/// to the control path through the aggregate's bin ([`Leftovers`]).
+#[allow(dead_code, reason = "held only for its drop")]
+pub(crate) enum Leftover<T: TermBytes> {
+    /// An ended lane's reader: its cell, its mapping and its assembly.
+    Reader(FrameReader<Arc<LogBuffer<T>>>),
+    /// A predecessor's handle after a move, a successor never used, or
+    /// what a closed link kept.
+    Retired(Retired<T>),
+}
+
+impl<T: TermBytes> core::fmt::Debug for Leftover<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Reader(_) => "Leftover::Reader",
+            Self::Retired(_) => "Leftover::Retired",
+        })
+    }
+}
+
+/// The bin of a facade's aggregate: what its polls left, which the client
+/// drops at its next service (control path). Reserved for
+/// [`LEFT_PER_LANE`] entries per lane, so a push never reallocates. A
+/// poll only tries its lock: while the client empties it, or while it is
+/// full, what a lane left stays in the lane, and a lane at a seal with a
+/// successor waits there.
+pub(crate) type Leftovers<T> = Arc<Mutex<Vec<Leftover<T>>>>;
+
+/// A bin as the client keeps it: alive while its aggregate is.
+pub(crate) type WeakLeftovers<T> = std::sync::Weak<Mutex<Vec<Leftover<T>>>>;
+
+/// What a lane can leave: its reader, the successor its closed link held
+/// and what that link kept, once each at its end, and the predecessor of
+/// its last move.
+pub(crate) const LEFT_PER_LANE: usize = 4;
+
+/// The slot of [`LaneState::left`] a move's predecessor waits in.
+const LEFT_BY_MOVE: usize = 3;
 
 /// What one poll of an image's lanes did
 /// ([`AggregateSubscription::poll_image`]).
@@ -150,11 +182,13 @@ impl Progress {
 pub(crate) struct ImagePoll {
     /// Messages delivered and accepted, over every lane.
     pub(crate) delivered: u32,
-    /// The lane that reported more than deliveries in this poll (an
-    /// overrun, a skipped range or its end), with what it reports. The
-    /// poll ends at the first such lane, so each lane's report is some
-    /// poll's and none is dropped. Once every lane has ended, each later
-    /// poll reports the first lane's end again, as a stream's poll does.
+    /// The lane whose report this poll says (an overrun, a skipped range
+    /// or its end), with what it reports. Each poll says one, taken in
+    /// turn from the lane after the last one said, so each lane's report
+    /// is some poll's, none is dropped, and a lane that reports at every
+    /// poll hides no other's. Once every lane has ended and every report
+    /// is said, each later poll reports the first lane's end again, as a
+    /// stream's poll does.
     pub(crate) stopped: Option<(Lane, PollSummary)>,
     /// `stopped` is the first lane's end said again, every lane having
     /// ended: a later poll says it again, where a lane's own report is
@@ -182,6 +216,34 @@ pub(crate) fn image_profile<T: TermBytes>(
     let first = lanes.first()?.1.mtu()?;
     let charge = karyos_sys::sizing::align_frame(first).ok()?;
     DrrConfig::new(slots, u64::from(charge)).ok()
+}
+
+/// Empties `bin` (control path): what the polls left moves to `emptied`
+/// under the bin's lock, which a poll's own try then never finds held for
+/// long, and is dropped once the lock is released. `emptied` comes back
+/// empty, with its capacity.
+pub(crate) fn empty_leftovers<T: TermBytes>(
+    bin: &Mutex<Vec<Leftover<T>>>,
+    emptied: &mut Vec<Leftover<T>>,
+) {
+    {
+        let mut bin = bin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        emptied.extend(bin.drain(..));
+    }
+    emptied.clear();
+}
+
+/// The lanes an aggregate was refused, back with the reason, for their
+/// owner to release: dropping a handle ends its lease in process and
+/// detaches its export for a remote client, with no removal sent.
+#[derive(Debug)]
+pub(crate) struct Refused<T: TermBytes> {
+    /// Why.
+    pub(crate) error: ClientError,
+    /// The lanes, as they were given.
+    pub(crate) lanes: Vec<(Lane, ClientSubscription<T>)>,
 }
 
 /// The aggregate's terminal: every configured lane ended.
@@ -234,13 +296,26 @@ struct LaneState<T: TermBytes> {
     ended_now: bool,
     /// Where a handed-over handle came from, kept for its release.
     origin: Option<Origin>,
+    /// The aggregate's bin, if it has one (the facade's): where what the
+    /// lane leaves goes. Without one it is dropped where it is left.
+    bin: Option<Leftovers<T>>,
+    /// What the lane left and its bin has not taken yet, held here so
+    /// that a poll never drops it: the reader, the closed link's
+    /// successor and what the link kept, then a move's predecessor
+    /// ([`LEFT_BY_MOVE`]).
+    left: [Option<Leftover<T>>; LEFT_PER_LANE],
     _lease: Option<Lease>,
     /// Last: dropped after the mapping.
     _export: Option<Export>,
 }
 
 impl<T: TermBytes> LaneState<T> {
-    fn new(lane: Lane, subscription: ClientSubscription<T>, keep_sealed: bool) -> Self {
+    fn new(
+        lane: Lane,
+        subscription: ClientSubscription<T>,
+        keep_sealed: bool,
+        bin: Option<Leftovers<T>>,
+    ) -> Self {
         let LaneParts {
             inner,
             rejoin,
@@ -274,6 +349,8 @@ impl<T: TermBytes> LaneState<T> {
             no_successor: false,
             ended_now: false,
             origin,
+            bin,
+            left: [None, None, None, None],
             _lease: lease,
             _export: export,
         }
@@ -301,25 +378,87 @@ impl<T: TermBytes> LaneState<T> {
         self.first_loss.get_or_insert(position);
     }
 
-    /// Ends the lane: its cell detaches, unless it closed at its seal and
-    /// keeps its mapping (`keep_sealed`), and its link closes. The closed
-    /// link stays with the lane: it names the handle at its release.
+    /// Ends the lane: it gives up its reader, unless it closed at its
+    /// seal and keeps its mapping (`keep_sealed`), and its link closes.
+    /// The closed link stays with the lane: it names the handle at its
+    /// release. What the lane gives up is left for the control path
+    /// ([`LaneState::leave`]): its cell detaches when that drops it.
     fn finish(&mut self, end: LaneEnd) {
-        if !(self.keep_sealed && matches!(end, LaneEnd::Closed { .. })) {
-            drop(self.reader.take());
+        let keeps = self.keep_sealed && matches!(end, LaneEnd::Closed { .. });
+        let reader = if keeps { None } else { self.reader.take() };
+        let (successor, kept) = match self.link.as_ref() {
+            Some(link) => (link.close(), link.take_retired()),
+            None => (None, None),
+        };
+        if let Some(slot) = self.left.get_mut(0) {
+            *slot = reader.map(Leftover::Reader);
         }
-        if let Some(link) = self.link.as_ref() {
-            drop(link.close());
-            drop(link.take_retired());
+        if let Some(slot) = self.left.get_mut(1) {
+            *slot = successor.map(|successor| {
+                Leftover::Retired(Retired {
+                    _handle: Some(RetiredHandle::Successor(successor)),
+                    _export: None,
+                })
+            });
         }
+        if let Some(slot) = self.left.get_mut(2) {
+            *slot = kept.map(Leftover::Retired);
+        }
+        self.leave();
         self.end = Some(end);
         self.ended_now = true;
     }
 
-    /// Whether the lane reported more than deliveries in the poll that
-    /// runs: an overrun, a skipped range or its end.
+    /// Hands what the lane left to the control path. An aggregate with a
+    /// bin (the facade's) pushes it there, within the bin's reserve, when
+    /// the bin's lock is free: otherwise it stays in the lane for a later
+    /// poll to hand over, or for the lane's release. Never allocates,
+    /// frees or waits. An aggregate with no bin drops it here, as
+    /// [`AggregateSubscription::poll`] always did.
+    fn leave(&mut self) {
+        let Some(bin) = self.bin.as_ref() else {
+            self.left = [None, None, None, None];
+            return;
+        };
+        let mut bin = match bin.try_lock() {
+            Ok(bin) => bin,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // The client is emptying it.
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        for slot in &mut self.left {
+            if bin.len() < bin.capacity()
+                && let Some(left) = slot.take()
+            {
+                bin.push(left);
+            }
+        }
+    }
+
+    /// Whether the lane reported more than deliveries and no poll has said
+    /// it yet: an overrun, a skipped range or its end.
     fn reported(&self) -> bool {
         self.poll.overrun.is_some() || self.poll.skipped.is_some() || self.ended_now
+    }
+
+    /// Starts a poll. One that says a single lane's report keeps what the
+    /// lane reported until a poll says it ([`LaneState::said`]); any other
+    /// starts from nothing.
+    fn begin(&mut self, one_report: bool) {
+        if one_report {
+            self.poll.delivered = 0;
+            self.poll.stopped_at_seal = false;
+        } else {
+            self.poll = LanePoll::default();
+            self.ended_now = false;
+        }
+    }
+
+    /// A poll said the lane's report: the lane is served again.
+    fn said(&mut self) {
+        self.poll.overrun = None;
+        self.poll.skipped = None;
+        self.ended_now = false;
     }
 
     /// The terminal seal of the mapping the lane reads, as an image's
@@ -459,6 +598,15 @@ impl<T: TermBytes> LaneState<T> {
         H: FnMut(&[u8], Lane, MessageInfo) -> bool,
     {
         if self.end.is_some() {
+            // What its end left and the bin could not take then.
+            if self.left.iter().any(Option::is_some) {
+                self.leave();
+            }
+            return 0;
+        }
+        // Its report waits to be said: nothing more is read of it, so no
+        // second report replaces the first.
+        if progress.one_report && self.reported() {
             return 0;
         }
         let Some(reader) = self.reader.as_mut() else {
@@ -539,18 +687,46 @@ impl<T: TermBytes> LaneState<T> {
 
     /// At the seal of the lane's mapping: moves to an offered successor
     /// (`Some(true)`) or finds a pending cutover (`Some(false)`); `None`
-    /// when no successor will come.
+    /// when no successor will come. Never allocates or frees: the reader
+    /// moves with the buffer the successor came with, and what it leaves
+    /// goes to the control path.
     fn move_to_successor(&mut self) -> Option<bool> {
+        // The predecessor of its last move is still here (the bin was
+        // full, or the client was emptying it): the lane waits at its
+        // seal rather than drop it.
+        if self.left.get(LEFT_BY_MOVE).is_some_and(Option::is_some) {
+            self.leave();
+            if self.left.get(LEFT_BY_MOVE).is_some_and(Option::is_some) {
+                return Some(false);
+            }
+        }
         let link = self.link.as_ref()?;
-        let reader = self.reader.as_ref()?;
+        let reader = self.reader.as_mut()?;
         match link.next(reader.subscription().buffer().sealed_with_successor()) {
             Next::Wait => Some(false),
+            // An in-process successor: its cell and the buffer the driver
+            // allocated for it on the control path.
             Next::Moved {
                 base,
-                successor: Successor::Subscription { inner, .. },
+                successor: Successor::Subscription { inner, scratch },
             } => {
-                // The predecessor's cell detaches with its reader.
-                self.reader = Some(FrameReader::new(inner));
+                let (moved, inner, scratch) = match reader.replace(inner, scratch) {
+                    Ok(predecessor) => (true, predecessor.subscription, predecessor.assembly),
+                    // A buffer too short for the successor is a driver
+                    // bug: the successor is never used, and this mapping
+                    // is the last.
+                    Err(unused) => (false, unused.subscription, unused.assembly),
+                };
+                if let Some(slot) = self.left.get_mut(LEFT_BY_MOVE) {
+                    *slot = Some(Leftover::Retired(Retired {
+                        _handle: Some(RetiredHandle::Subscription { inner, scratch }),
+                        _export: None,
+                    }));
+                }
+                self.leave();
+                if !moved {
+                    return None;
+                }
                 self.base = base;
                 Some(true)
             }
@@ -569,20 +745,33 @@ impl<T: TermBytes> LaneState<T> {
                         export,
                     },
             } => match prepared.activate() {
-                Ok(inner) => {
-                    let reader = self.reader.as_mut()?;
-                    let (predecessor, assembly) = reader.replace(inner, scratch);
-                    let predecessor_export = self._export.replace(export);
-                    self.base = base;
-                    link.retire(Retired {
-                        _handle: Some(RetiredHandle::Subscription {
-                            inner: predecessor,
-                            scratch: assembly,
-                        }),
-                        _export: predecessor_export,
-                    });
-                    Some(true)
-                }
+                Ok(inner) => match reader.replace(inner, scratch) {
+                    Ok(predecessor) => {
+                        let predecessor_export = self._export.replace(export);
+                        self.base = base;
+                        link.retire(Retired {
+                            _handle: Some(RetiredHandle::Subscription {
+                                inner: predecessor.subscription,
+                                scratch: predecessor.assembly,
+                            }),
+                            _export: predecessor_export,
+                        });
+                        Some(true)
+                    }
+                    // A buffer too short for the successor is a driver
+                    // bug: the successor is never used, and waits in the
+                    // closed link for the control path.
+                    Err(unused) => {
+                        link.fail_activation(Retired {
+                            _handle: Some(RetiredHandle::Subscription {
+                                inner: unused.subscription,
+                                scratch: unused.assembly,
+                            }),
+                            _export: Some(export),
+                        });
+                        None
+                    }
+                },
                 // The driver's fence won: this mapping is the last.
                 Err(refused) => {
                     link.fail_activation(match refused.prepared {
@@ -615,6 +804,12 @@ impl<T: TermBytes> LaneState<T> {
 pub struct AggregateSubscription<T: TermBytes = HeapTerms> {
     lanes: Vec<LaneState<T>>,
     drr: Drr,
+    /// The facade's bin ([`Leftovers`]); `None` for an aggregate made with
+    /// [`AggregateSubscription::new`].
+    bin: Option<Leftovers<T>>,
+    /// The lane an image's poll looks at first for the report it says:
+    /// the one after the lane whose report the last poll said.
+    next_report: usize,
     /// Run at the start of each DRR serve step: tests reproduce a race
     /// between a probe's peek and the serve there.
     #[cfg(test)]
@@ -643,38 +838,66 @@ impl<T: TermBytes> AggregateSubscription<T> {
     ///
     /// Returns [`SysError::Protocol`] when `lanes` does not hold one
     /// subscription per configured lane.
+    ///
+    /// # Allocation
+    ///
+    /// [`AggregateSubscription::poll`] builds its report, and frees what a
+    /// lane's end or its move to a successor mapping leaves, where it
+    /// finds it. The facade's subscription of every lane is the data-path
+    /// reader: its polls do neither.
     pub fn new(
         config: DrrConfig,
         lanes: Vec<(Lane, ClientSubscription<T>)>,
     ) -> Result<Self, ClientError> {
-        Self::with_lanes(config, lanes, false)
+        Self::with_lanes(config, lanes, false, false).map_err(|refused| refused.error)
     }
 
     /// The aggregate subscription over the lanes of one network image, for
     /// the facade's subscription of every lane: as
-    /// [`AggregateSubscription::new`], and a lane closed at its seal keeps
-    /// its cell, so the image's end is read from its mapping until the
-    /// image is released.
+    /// [`AggregateSubscription::new`], with a bin
+    /// ([`AggregateSubscription::leftovers`]) so that its polls free
+    /// nothing, and a lane closed at its seal keeps its cell, so the
+    /// image's end is read from its mapping until the image is released.
     ///
     /// # Errors
     ///
-    /// As [`AggregateSubscription::new`].
+    /// As [`AggregateSubscription::new`], with the lanes back for their
+    /// owner to release.
     pub(crate) fn of_image(
         config: DrrConfig,
         lanes: Vec<(Lane, ClientSubscription<T>)>,
-    ) -> Result<Self, ClientError> {
-        Self::with_lanes(config, lanes, true)
+    ) -> Result<Self, Refused<T>> {
+        Self::with_lanes(config, lanes, true, true)
+    }
+
+    /// The aggregate subscription over the lanes of one `karyos:ipc`
+    /// stream, for the facade's subscription of every lane: as
+    /// [`AggregateSubscription::of_image`], and a lane that ends gives up
+    /// its cell.
+    ///
+    /// # Errors
+    ///
+    /// As [`AggregateSubscription::of_image`].
+    pub(crate) fn of_stream(
+        config: DrrConfig,
+        lanes: Vec<(Lane, ClientSubscription<T>)>,
+    ) -> Result<Self, Refused<T>> {
+        Self::with_lanes(config, lanes, false, true)
     }
 
     fn with_lanes(
         config: DrrConfig,
         lanes: Vec<(Lane, ClientSubscription<T>)>,
         keep_sealed: bool,
-    ) -> Result<Self, ClientError> {
+        with_bin: bool,
+    ) -> Result<Self, Refused<T>> {
         if lanes.len() != config.lanes() {
-            return Err(ClientError::Sys(SysError::Protocol {
-                reason: "one subscription per configured lane",
-            }));
+            return Err(Refused {
+                error: ClientError::Sys(SysError::Protocol {
+                    reason: "one subscription per configured lane",
+                }),
+                lanes,
+            });
         }
         // A subscription its rejoin policy already closed has no cell, so
         // its lane could never report a terminal.
@@ -682,19 +905,38 @@ impl<T: TermBytes> AggregateSubscription<T> {
             .iter()
             .any(|(_, subscription)| subscription.is_closed_by_overrun())
         {
-            return Err(ClientError::ClosedByOverrun);
+            return Err(Refused {
+                error: ClientError::ClosedByOverrun,
+                lanes,
+            });
         }
+        let bin = with_bin.then(|| {
+            Arc::new(Mutex::new(Vec::with_capacity(
+                lanes.len().saturating_mul(LEFT_PER_LANE),
+            )))
+        });
         Ok(Self {
             lanes: lanes
                 .into_iter()
-                .map(|(lane, subscription)| LaneState::new(lane, subscription, keep_sealed))
+                .map(|(lane, subscription)| {
+                    LaneState::new(lane, subscription, keep_sealed, bin.clone())
+                })
                 .collect(),
             drr: Drr::new(config),
+            bin,
+            next_report: 0,
             #[cfg(test)]
             between: None,
             #[cfg(test)]
             before_zero_charge: None,
         })
+    }
+
+    /// The bin its polls leave things in, for the client to empty at each
+    /// service; `None` for an aggregate made with
+    /// [`AggregateSubscription::new`].
+    pub(crate) fn leftovers(&self) -> Option<&Leftovers<T>> {
+        self.bin.as_ref()
     }
 
     /// The DRR state, for diagnostics.
@@ -744,42 +986,36 @@ impl<T: TermBytes> AggregateSubscription<T> {
     /// The control step and the DRR of one poll: at most `limit` messages
     /// are delivered, `handler` may decline one (it stays complete on its
     /// lane and nothing more is served), and with `hold` no lane moves to
-    /// a successor mapping. With `one_stop` the poll ends at the first
-    /// lane that reports more than deliveries, and no other lane's report
-    /// is taken in it. Never allocates.
+    /// a successor mapping. With `one_report` a lane that reports more
+    /// than deliveries is served no more until a poll has said its report
+    /// ([`AggregateSubscription::poll_image`]), and the other lanes are
+    /// served on. Never allocates; an aggregate with a bin never frees
+    /// either ([`LaneState::leave`]).
     fn run<H>(
         &mut self,
         handler: &mut H,
         budget: Budget,
         limit: u64,
         hold: bool,
-        one_stop: bool,
+        one_report: bool,
     ) -> (Report, Progress)
     where
         H: FnMut(&[u8], Lane, MessageInfo) -> bool,
     {
         for lane in &mut self.lanes {
-            lane.poll = LanePoll::default();
-            lane.ended_now = false;
+            lane.begin(one_report);
         }
         let mut progress = Progress {
             delivered: 0,
             limit,
             declined: false,
-            one_stop,
-            stopped: false,
+            one_report,
         };
         // The control step, outside DRR service.
         // Its units come out of the call's work before the DRR runs.
         let mut spent = 0u32;
         for lane in &mut self.lanes {
-            // A lane reported and the poll ends there: the lanes after it
-            // keep what they have to report for a later poll.
-            if progress.stopped {
-                break;
-            }
             spent = spent.saturating_add(lane.control(handler, &mut progress, hold));
-            progress.note(lane.reported());
         }
         let budget = Budget {
             work: budget.work.saturating_sub(spent),
@@ -809,9 +1045,21 @@ impl<T: TermBytes> AggregateSubscription<T> {
     /// may decline a message, which ends the poll and waits on its lane
     /// for the next one. With `hold`, no lane moves to a successor
     /// mapping. The DRR's budget is not what bounds it: the poll ends at
-    /// `limit`, at a declined message, at the first lane that reports
-    /// more than deliveries (an overrun, a skipped range or its end), or
-    /// when no lane has a frame. Never allocates.
+    /// `limit`, at a declined message, or when no lane it serves has a
+    /// frame.
+    ///
+    /// A lane that reports more than deliveries (an overrun, a skipped
+    /// range or its end) is served no more until a poll has said its
+    /// report, so what it delivers next comes after its report, as a
+    /// stream subscription's does. The other lanes are served on, so a
+    /// lane overrun before every poll starves none. Each poll says one
+    /// report, of the first lane that has one from the lane after the
+    /// last one said, so no lane's report waits behind another's for
+    /// more polls than there are lanes.
+    ///
+    /// Never allocates, frees or unmaps, at a lane's end and at a cutover
+    /// included: what a lane leaves goes to the bin
+    /// ([`AggregateSubscription::leftovers`]).
     pub(crate) fn poll_image<H>(&mut self, mut handler: H, limit: u32, hold: bool) -> ImagePoll
     where
         H: FnMut(&[u8], Lane, MessageInfo) -> bool,
@@ -830,7 +1078,6 @@ impl<T: TermBytes> AggregateSubscription<T> {
             stopped_at_seal: false,
             failed: None,
         };
-        let mut reported = None;
         let mut every_lane_ended = true;
         for lane in &self.lanes {
             poll.stopped_at_seal |= lane.poll.stopped_at_seal;
@@ -838,15 +1085,33 @@ impl<T: TermBytes> AggregateSubscription<T> {
                 poll.failed.get_or_insert(error);
             }
             every_lane_ended &= lane.end.is_some();
-            if reported.is_none() && lane.reported() {
-                reported = Some(lane);
-            }
         }
-        // Every lane ended: the stream is over, and each poll says so
-        // again with its first lane's end, as a stream's poll does.
-        poll.again = reported.is_none() && every_lane_ended;
-        let reported = reported.or_else(|| self.lanes.first().filter(|_| every_lane_ended));
-        poll.stopped = reported.map(|lane| (lane.lane, lane.summary(delivered)));
+        // The report this poll says: in turn, from the lane after the one
+        // whose report the last poll said.
+        let count = self.lanes.len();
+        let first = self.next_report;
+        let said = (0..count)
+            .filter_map(|step| first.checked_add(step)?.checked_rem(count))
+            .find(|&at| self.lanes.get(at).is_some_and(LaneState::reported));
+        if let Some(at) = said {
+            if let Some(lane) = self.lanes.get_mut(at) {
+                poll.stopped = Some((lane.lane, lane.summary(delivered)));
+                lane.said();
+            }
+            self.next_report = at
+                .checked_add(1)
+                .and_then(|next| next.checked_rem(count))
+                .unwrap_or(0);
+        } else if every_lane_ended {
+            // Every lane ended and every report is said: the stream is
+            // over, and each poll says so again with its first lane's
+            // end, as a stream's poll does.
+            poll.again = true;
+            poll.stopped = self
+                .lanes
+                .first()
+                .map(|lane| (lane.lane, lane.summary(delivered)));
+        }
         poll
     }
 
@@ -917,17 +1182,7 @@ where
     H: FnMut(&[u8], Lane, MessageInfo) -> bool,
 {
     fn probe(&mut self, lane: usize) -> Probe {
-        // A lane reported and the poll ends there: no other lane is looked
-        // at, so what it has to report is not taken in this poll.
-        if self.progress.stopped {
-            return Probe::Ineligible;
-        }
-        let probe = self.probe_lane(lane);
-        if self.note(lane) {
-            Probe::Ineligible
-        } else {
-            probe
-        }
+        self.probe_lane(lane)
     }
 
     fn serve(&mut self, lane: usize) -> Service {
@@ -935,15 +1190,12 @@ where
         if let Some(between) = self.between.as_mut() {
             between();
         }
-        // The poll's bound is reached, its handler declined a message, or
-        // a lane reported in a poll that ends there: nothing more is
-        // served, and the visit is kept for the next poll.
+        // The poll's bound is reached or its handler declined a message:
+        // nothing more is served, and the visit is kept for the next poll.
         if !self.progress.open() {
             return Service::Halt;
         }
-        let service = self.serve_lane(lane);
-        let _ = self.note(lane);
-        service
+        self.serve_lane(lane)
     }
 }
 
@@ -951,14 +1203,6 @@ impl<T: TermBytes, H> Source<'_, T, H>
 where
     H: FnMut(&[u8], Lane, MessageInfo) -> bool,
 {
-    /// Notes whether `lane` reported more than deliveries, for a poll that
-    /// ends at the first lane that does; returns whether the poll is over.
-    fn note(&mut self, lane: usize) -> bool {
-        let reported = self.lanes.get(lane).is_some_and(LaneState::reported);
-        self.progress.note(reported);
-        self.progress.stopped
-    }
-
     /// The probe of `lane` ([`LaneSource::probe`]).
     fn probe_lane(&mut self, lane: usize) -> Probe {
         let Some(state) = self.lanes.get_mut(lane) else {
@@ -966,6 +1210,11 @@ where
         };
         for _ in 0..PEEKS_PER_PROBE {
             if state.end.is_some() {
+                return Probe::Ineligible;
+            }
+            // Its report waits to be said: the lane is not served, so no
+            // second report replaces the first.
+            if self.progress.one_report && state.reported() {
                 return Probe::Ineligible;
             }
             let Some(reader) = state.reader.as_mut() else {

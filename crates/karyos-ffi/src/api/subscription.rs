@@ -231,7 +231,25 @@ fn end_of(poll: &SubscriptionPoll, network: bool) -> Option<End> {
     if network || stop.lane.is_some() {
         return None;
     }
-    let summary = &stop.summary;
+    summary_end(&stop.summary)
+}
+
+/// The end one lane of a `karyos:ipc` subscription of every lane reports
+/// in a stopped poll, with the lane: what [`end_of`] gives of a
+/// subscription of lane 0, so the lane's record carries the reason and
+/// the position lane 0's end state would (sealed, revoked, or closed by
+/// its rejoin policy).
+fn lane_end_of(poll: &SubscriptionPoll, network: bool) -> Option<(usize, End)> {
+    let stop = poll.stopped.as_ref()?;
+    if network {
+        return None;
+    }
+    let lane = usize::from(stop.lane?.get());
+    Some((lane, summary_end(&stop.summary)?))
+}
+
+/// The end a stop's summary reports, if it reports one.
+fn summary_end(summary: &karyos_client::PollSummary) -> Option<End> {
     if let Some(overrun) = summary.closed_by_overrun {
         Some(End::ClosedByOverrun {
             position: overrun.from,
@@ -261,7 +279,16 @@ pub(crate) struct Entry {
     copy: Vec<u8>,
     /// How it ended, once a poll saw it end (F9c).
     end: Option<End>,
+    /// How each lane of a `karyos:ipc` subscription of every lane ended,
+    /// once a poll saw it end: what the lane's image change carries
+    /// ([`next_image_change`]). All `None` for any other subscription.
+    lane_ends: [Option<End>; LANES],
 }
+
+/// The lanes a stream can have.
+const LANES: usize = 4;
+
+const _: () = assert!(karyos_sys::frame::Lane::COUNT == 4);
 
 impl Entry {
     /// Releases the subscription to `client`.
@@ -433,6 +460,7 @@ fn insert(
         reader,
         copy,
         end: None,
+        lane_ends: [None; LANES],
     };
     match table().insert_or_return(subscription) {
         Ok(handle) => {
@@ -493,7 +521,11 @@ pub(crate) fn poll(
                     .map_err(|status| (Failure::from(status), 0))?;
             }
             let Entry {
-                reader, copy, end, ..
+                reader,
+                copy,
+                end,
+                lane_ends,
+                ..
             } = entry;
             let mut delivered = 0u32;
             for _ in 0..ROUNDS {
@@ -537,6 +569,12 @@ pub(crate) fn poll(
                 match polled {
                     Ok(poll) => {
                         delivered = delivered.checked_add(poll.delivered).unwrap_or(limit);
+                        // One lane's end: kept for the lane's image change.
+                        if let Some((lane, ended)) = lane_end_of(&poll, reader.is_network())
+                            && let Some(slot) = lane_ends.get_mut(lane)
+                        {
+                            *slot = Some(ended);
+                        }
                         if let Some(status) = stop_status(&poll, reader.is_network()) {
                             if end.is_none() {
                                 *end = end_of(&poll, reader.is_network());
@@ -562,13 +600,30 @@ pub(crate) fn poll(
         .map_err(|status| (Failure::from(status), 0))?
 }
 
-/// The next image change of `subscription`, if one is queued.
+/// The next image change of `subscription`, if one is queued. The end of
+/// one lane of a `karyos:ipc` subscription of every lane (a change of
+/// image 0) comes with the end its poll saw, which names what a seal does
+/// not: a lane revoked, or closed by its rejoin policy.
 ///
 /// # Errors
 ///
 /// The handle's failures.
-pub(crate) fn next_image_change(subscription: Handle) -> Result<Option<ImageChange>, Status> {
-    table().with(subscription, |entry| entry.reader.next_image_change())
+pub(crate) fn next_image_change(
+    subscription: Handle,
+) -> Result<Option<(ImageChange, Option<End>)>, Status> {
+    table().with(subscription, |entry| {
+        let change = entry.reader.next_image_change()?;
+        let lane_end = if entry.reader.is_network() || change.image_id != 0 || change.available {
+            None
+        } else {
+            entry
+                .lane_ends
+                .get(usize::from(change.lane.get()))
+                .copied()
+                .flatten()
+        };
+        Some((change, lane_end))
+    })
 }
 
 /// The image changes `subscription` dropped from its full queue.

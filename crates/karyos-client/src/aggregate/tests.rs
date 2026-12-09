@@ -363,9 +363,9 @@ fn a_lane_ends_cleanly_at_a_removal_or_an_images_eos() {
     assert!(!LaneEnd::Revoked { position: 0 }.clean());
 }
 
-/// karyos#1433: an image's poll ends at the first lane that reports more
-/// than deliveries, so each lane's end is some poll's report, with its
-/// lane, and none hides another's. Once every lane has ended, each poll
+/// karyos#1433: an image's poll says one lane's report of more than
+/// deliveries, so each lane's end is some poll's report, with its lane,
+/// and none hides another's. Once every lane has ended, each poll
 /// reports the first lane's end again.
 #[test]
 fn an_images_poll_reports_each_lanes_end_with_its_lane() {
@@ -491,4 +491,258 @@ fn an_images_poll_keeps_a_later_lanes_overrun_for_the_next_poll() {
     let third = poll(&mut aggregate);
     assert!(third.stopped.is_none(), "{:?}", third.stopped);
     assert_eq!(third.delivered, 1);
+}
+
+/// Laps the optional reader of a lane: more is published than its buffer
+/// holds.
+fn lap(
+    publication: &mut karyos_sys::log_buffer::Publication<Arc<LogBuffer>>,
+    conductor: &mut karyos_sys::log_buffer::Conductor<Arc<LogBuffer>>,
+) {
+    for _ in 0..300 {
+        // Back pressure or an admin action only delays the lap.
+        let _ = publication.append(&[1; 3000], karyos_sys::log_buffer::AppendOptions::default());
+        let _ = conductor.duty_cycle().unwrap();
+    }
+}
+
+/// The facade's aggregate over the lanes of an image, or of a `karyos:ipc`
+/// stream.
+fn facade(lanes: Vec<(Lane, ClientSubscription)>, image: bool) -> AggregateSubscription {
+    let profile = image_profile(&lanes).unwrap();
+    let built = if image {
+        AggregateSubscription::of_image(profile, lanes)
+    } else {
+        AggregateSubscription::of_stream(profile, lanes)
+    };
+    built.map_err(|refused| refused.error).unwrap()
+}
+
+/// karyos#1433: a lane that reports at every poll starves no other. Lane
+/// 0 is overrun before every poll and lane 1 has one message for each:
+/// every poll says lane 0's overrun and delivers lane 1's message. A poll
+/// that ended at the first lane that reports delivered none of them.
+#[test]
+fn a_lane_overrun_before_every_poll_starves_no_other() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let one = Lane::try_new(1).unwrap();
+    let lapped = publication_lane(Lane::ZERO);
+    let mut lapped_conductor = lapped.conductor_owned().unwrap();
+    let first = ClientSubscription::new(lapped_conductor.subscribe(Role::Optional).unwrap());
+    let mut lapping = lapped.publication_owned().unwrap().unwrap();
+    let steady = publication_lane(one);
+    let mut steady_conductor = steady.conductor_owned().unwrap();
+    let second = ClientSubscription::new(steady_conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = steady.publication_owned().unwrap().unwrap();
+    let mut aggregate = facade(vec![(Lane::ZERO, first), (one, second)], true);
+    for round in 0..8u8 {
+        lap(&mut lapping, &mut lapped_conductor);
+        assert!(matches!(
+            publication.append(&[round; 100], AppendOptions::default()),
+            Ok(AppendOutcome::Appended { .. })
+        ));
+        let _ = steady_conductor.duty_cycle().unwrap();
+        let mut delivered = Vec::new();
+        let poll = aggregate.poll_image(
+            |bytes, lane, _| {
+                delivered.push((lane, bytes.first().copied()));
+                true
+            },
+            16,
+            false,
+        );
+        assert_eq!(delivered, [(one, Some(round))], "round {round}");
+        let (lane, summary) = poll.stopped.expect("lane 0 was overrun");
+        assert_eq!(lane, Lane::ZERO, "round {round}");
+        assert!(summary.overrun.is_some(), "round {round}: {summary:?}");
+        assert_eq!(summary.delivered, 1);
+    }
+}
+
+/// karyos#1433: each poll says one lane's report, in turn. Both lanes are
+/// overrun before every poll: the polls name them alternately, so the
+/// lane after the first is heard, and a lane whose report waits is not
+/// read meanwhile, so no overrun of it replaces the one not said yet.
+#[test]
+fn the_lanes_reports_are_said_in_turn() {
+    let one = Lane::try_new(1).unwrap();
+    let mut writers = Vec::new();
+    let mut lanes = Vec::new();
+    for lane in [Lane::ZERO, one] {
+        let buffer = publication_lane(lane);
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+        let publication = buffer.publication_owned().unwrap().unwrap();
+        writers.push((publication, conductor));
+        lanes.push((lane, subscription));
+    }
+    let mut aggregate = facade(lanes, true);
+    let mut named = Vec::new();
+    let mut resumes = Vec::new();
+    for _ in 0..6 {
+        for (publication, conductor) in &mut writers {
+            lap(publication, conductor);
+        }
+        let poll = aggregate.poll_image(|_, _, _| true, 16, false);
+        let (lane, summary) = poll.stopped.expect("both lanes were overrun");
+        named.push(lane);
+        resumes.push(summary.overrun.expect("an overrun").resume);
+    }
+    assert_eq!(named, [Lane::ZERO, one, Lane::ZERO, one, Lane::ZERO, one]);
+    // Each lane's overruns come in order: none was replaced unsaid.
+    assert!(
+        resumes[0] < resumes[2] && resumes[2] < resumes[4],
+        "{resumes:?}"
+    );
+    assert!(
+        resumes[1] < resumes[3] && resumes[3] < resumes[5],
+        "{resumes:?}"
+    );
+}
+
+/// One lane of a facade's aggregate over `buffer`, with its bin.
+fn one_lane(
+    subscription: ClientSubscription,
+    profile: Option<DrrConfig>,
+) -> (AggregateSubscription, Leftovers<HeapTerms>) {
+    let lanes = vec![(Lane::ZERO, subscription)];
+    let aggregate = match profile {
+        Some(profile) => AggregateSubscription::of_stream(profile, lanes)
+            .map_err(|refused| refused.error)
+            .unwrap(),
+        None => facade(lanes, false),
+    };
+    let bin = Arc::clone(aggregate.leftovers().unwrap());
+    (aggregate, bin)
+}
+
+/// The poll in which the one lane of `aggregate` ends: it neither
+/// allocates nor frees, and the lane's reader, which holds `buffer`, is in
+/// the bin until the control path empties it.
+fn ends_freeing_nothing(
+    aggregate: &mut AggregateSubscription,
+    bin: &Leftovers<HeapTerms>,
+    buffer: &Arc<LogBuffer>,
+) -> ImagePoll {
+    let held = Arc::strong_count(buffer);
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "the lane's end allocated or freed");
+    assert_eq!(Arc::strong_count(buffer), held, "the reader was dropped");
+    assert_eq!(bin.lock().unwrap().len(), 1);
+    let mut emptied = Vec::new();
+    empty_leftovers(bin, &mut emptied);
+    assert_eq!(Arc::strong_count(buffer), held - 1);
+    assert!(bin.lock().unwrap().is_empty());
+    poll
+}
+
+/// karyos#1433: a lane's end frees nothing in the poll, however it ends:
+/// closed at its seal, closed by its rejoin policy after an overrun,
+/// revoked, or failed. Its reader goes to the aggregate's bin, which the
+/// client empties at its next service.
+#[test]
+fn a_lanes_end_frees_nothing_in_the_poll() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, LossPolicy, SealReason};
+    // Closed at its seal.
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    conductor.seal_with_reason(SealReason::EndOfStream).unwrap();
+    let _ = conductor.duty_cycle().unwrap();
+    let (mut aggregate, bin) = one_lane(subscription, None);
+    let poll = ends_freeing_nothing(&mut aggregate, &bin, &buffer);
+    let (_, summary) = poll.stopped.unwrap();
+    assert_eq!(summary.close_reason, Some(SealReason::EndOfStream));
+
+    // Closed by its rejoin policy.
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap())
+        .with_rejoin(RejoinPolicy::Close);
+    let mut publication = buffer.publication_owned().unwrap().unwrap();
+    lap(&mut publication, &mut conductor);
+    let (mut aggregate, bin) = one_lane(subscription, None);
+    let poll = ends_freeing_nothing(&mut aggregate, &bin, &buffer);
+    let (_, summary) = poll.stopped.unwrap();
+    assert!(summary.closed_by_overrun.is_some(), "{summary:?}");
+
+    // Revoked.
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let inner = conductor.subscribe_as(Role::Required, false, 7).unwrap();
+    let cell = inner.cell();
+    let (mut aggregate, bin) = one_lane(ClientSubscription::new(inner), None);
+    assert!(
+        conductor
+            .revoke_participant(cell, 7, LossPolicy::Abort)
+            .is_ok()
+    );
+    let poll = ends_freeing_nothing(&mut aggregate, &bin, &buffer);
+    let (_, summary) = poll.stopped.unwrap();
+    assert!(summary.revoked.is_some(), "{summary:?}");
+
+    // Failed: a charge above every frame of the profile.
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = buffer.publication_owned().unwrap().unwrap();
+    assert!(matches!(
+        publication
+            .append(&[7; 1000], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    let profile = DrrConfig::new(&[256], 256).unwrap();
+    let (mut aggregate, bin) = one_lane(subscription, Some(profile));
+    let poll = ends_freeing_nothing(&mut aggregate, &bin, &buffer);
+    assert!(poll.failed.is_some());
+}
+
+/// karyos#1433: a poll only tries the bin's lock. While the client holds
+/// it, what a lane's end left stays in the lane, dropped by nobody, and a
+/// later poll hands it over; neither poll allocates, frees or waits.
+#[test]
+fn a_lanes_end_waits_in_the_lane_while_the_bin_is_being_emptied() {
+    use karyos_sys::log_buffer::SealReason;
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    conductor.seal_with_reason(SealReason::EndOfStream).unwrap();
+    let _ = conductor.duty_cycle().unwrap();
+    let (mut aggregate, bin) = one_lane(subscription, None);
+    let held = Arc::strong_count(&buffer);
+    let emptying = bin.lock().unwrap();
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0);
+    assert!(poll.stopped.is_some());
+    assert!(emptying.is_empty());
+    assert_eq!(Arc::strong_count(&buffer), held);
+    drop(emptying);
+    let (_, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0);
+    assert_eq!(bin.lock().unwrap().len(), 1);
+    assert_eq!(Arc::strong_count(&buffer), held);
+}
+
+/// The aggregate anyone builds with [`AggregateSubscription::new`] has no
+/// bin, and frees what a lane's end leaves where it finds it, as it
+/// always did.
+#[test]
+fn an_aggregate_with_no_bin_drops_a_lanes_reader_at_its_end() {
+    use karyos_sys::log_buffer::SealReason;
+    let buffer = publication_buffer();
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    conductor.seal_with_reason(SealReason::EndOfStream).unwrap();
+    let _ = conductor.duty_cycle().unwrap();
+    let lanes = vec![(Lane::ZERO, subscription)];
+    let profile = image_profile(&lanes).unwrap();
+    let mut aggregate = AggregateSubscription::new(profile, lanes).unwrap();
+    assert!(aggregate.leftovers().is_none());
+    let held = Arc::strong_count(&buffer);
+    let _ = aggregate.poll_image(|_, _, _| true, 8, false);
+    assert_eq!(Arc::strong_count(&buffer), held - 1);
 }

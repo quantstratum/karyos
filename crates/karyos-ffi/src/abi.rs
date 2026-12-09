@@ -1151,12 +1151,16 @@ pub struct ImageChange {
     /// 1 when it was attached, 0 when it was retired.
     pub available: u32,
     /// A retired image's end, a `KARYOS_END_*` code: `KARYOS_END_NONE` for
-    /// an attached image, and for one released unsealed.
+    /// an attached image, and for one released unsealed. For image 0 (one
+    /// lane of a karyos:ipc subscription of every lane), the lane's end:
+    /// any code but `KARYOS_END_NONE`.
     pub end_reason: u32,
     /// Zero.
     pub reserved: u32,
     /// 0 with no end, for a seal not positioned yet, and for a seal at
-    /// position 0: 0 alone does not tell them apart.
+    /// position 0: 0 alone does not tell them apart. For a lane revoked,
+    /// its read position; for one closed by its rejoin policy, the first
+    /// position not delivered.
     pub end_position: u64,
     /// The seal's raw reason code; 0 with no end.
     pub seal_code: u64,
@@ -1504,8 +1508,13 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
 /// reading and karyos_subscription_poll answering KARYOS_OK; its end is
 /// one record of karyos_subscription_next_image_change with image_id 0,
 /// which no image has, available 0, that lane, and its end_reason,
-/// end_position and seal_code (KARYOS_END_NONE for a lane revoked, or
-/// closed by its rejoin policy, which ends without a seal). Once every
+/// end_position and seal_code, as karyos_subscription_end_state gives
+/// them of a subscription of one lane: a seal's code and position,
+/// KARYOS_END_REVOKED with the lane's read position, or
+/// KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
+/// A lane that reports (an overrun, a skipped range, its end) is read no
+/// further until a poll has said it, one lane's report per poll, in turn;
+/// the other lanes are read on meanwhile. Once every
 /// lane has ended the poll answers as a subscription of one lane does at
 /// its end, by the end of lane 0 (KARYOS_E_CLOSED, or
 /// KARYOS_E_CLOSED_BY_OVERRUN), and karyos_subscription_end_state gives
@@ -2038,10 +2047,10 @@ pub unsafe extern "C" fn karyos_subscription_next_image_change(
         }
         match api::subscription::next_image_change(Handle::from_raw(subscription)) {
             Ok(next) => {
-                if let Some(next) = next {
+                if let Some((next, lane_end)) = next {
                     // SAFETY: the caller's contract on `change`, whose
                     // size was read above.
-                    unsafe { write_image_change(change, &next) };
+                    unsafe { write_image_change(change, &next, lane_end) };
                 }
                 // SAFETY: `has` is non-null and aligned, and the caller's
                 // contract makes it a writable `uint32_t`.
@@ -2055,16 +2064,26 @@ pub unsafe extern "C" fn karyos_subscription_next_image_change(
 
 /// Writes `next` through `change` by its size: the sized write of
 /// `karyos_subscription_next_image_change`, apart so that it runs under
-/// Miri with no driver. A 24-byte struct takes no end fields.
+/// Miri with no driver. A 24-byte struct takes no end fields. `lane_end`
+/// is the end of one lane of a `karyos:ipc` subscription of every lane, as
+/// its poll saw it: it is written in place of the change's own, a seal's,
+/// so that a lane revoked or closed by its rejoin policy reads as a
+/// subscription of lane 0 does.
 ///
 /// # Safety
 ///
 /// `change` is non-null, aligned and points to a writable
 /// `karyos_image_change` of at least its `size` bytes.
-unsafe fn write_image_change(change: *mut ImageChange, next: &karyos_client::ImageChange) {
-    let ended = next.end.map(|end| api::subscription::End::Sealed {
-        reason: end.reason,
-        position: end.position.unwrap_or(0),
+unsafe fn write_image_change(
+    change: *mut ImageChange,
+    next: &karyos_client::ImageChange,
+    lane_end: Option<api::subscription::End>,
+) {
+    let ended = lane_end.or_else(|| {
+        next.end.map(|end| api::subscription::End::Sealed {
+            reason: end.reason,
+            position: end.position.unwrap_or(0),
+        })
     });
     let (end_reason, end_position, seal_code) = end_fields(ended);
     // The caller's size stays, as every sized output's does.

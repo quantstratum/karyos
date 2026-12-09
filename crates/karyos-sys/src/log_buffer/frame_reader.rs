@@ -200,6 +200,25 @@ enum State {
     Ended(Result<FrameEnd, SysError>),
 }
 
+/// A subscription and the assembly that went with it, out of a
+/// [`FrameReader`] ([`FrameReader::replace`]): the predecessor's, from a
+/// reader that moved, or the successor's as they were given, from one
+/// that did not. Its owner drops it on the control path.
+pub struct Detached<O: BufferOwner> {
+    /// The subscription.
+    pub subscription: Subscription<O>,
+    /// Its assembly.
+    pub assembly: Box<[u8]>,
+}
+
+impl<O: BufferOwner> core::fmt::Debug for Detached<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Detached")
+            .field("assembly", &self.assembly.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A resumable frame-level reader over one subscription.
 ///
 /// It owns the subscription exclusively, so no `poll` runs beside it, and
@@ -231,34 +250,49 @@ impl<O: BufferOwner> FrameReader<O> {
     /// Moves the reader to `subscription`, the handle of a successor
     /// mapping, with `assembly` for its messages, and gives back the
     /// subscription and the assembly it held, for the control path to
-    /// drop. It is for a reader at its mapping's seal, where no message
-    /// is in assembly. As [`FrameReader::new`], a message `subscription`
-    /// copied and did not acknowledge is served again from its first
-    /// fragment.
+    /// drop. As [`FrameReader::new`], a message `subscription` copied and
+    /// did not acknowledge is served again from its first fragment.
     ///
-    /// The move neither allocates nor frees when `assembly` holds the
-    /// successor's largest message, as the buffer prepared with a
-    /// successor does. A shorter one is replaced by one of that length.
-    #[must_use]
+    /// It moves only a reader that [`FrameReader::serve_frame`] answered
+    /// [`FrameEnd::Closed`], and only with an `assembly` that holds the
+    /// successor's largest message; both are checked. A reader anywhere
+    /// else may hold a message in assembly or one complete and not taken,
+    /// which a move would drop unseen, and a shorter assembly could not
+    /// hold a message of the successor.
+    ///
+    /// Never allocates and never frees, moved or not: it is called from a
+    /// poll, at a cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns `subscription` and `assembly` as they were given when the
+    /// reader is not closed at its seal or `assembly` is shorter than the
+    /// successor's `max_message_length`. The reader is then unchanged.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error gives back what was given, by value: a box would allocate in a poll"
+    )]
     pub fn replace(
         &mut self,
         mut subscription: Subscription<O>,
         assembly: Box<[u8]>,
-    ) -> (Subscription<O>, Box<[u8]>) {
+    ) -> Result<Detached<O>, Detached<O>> {
+        let at_seal = matches!(self.state, State::Ended(Ok(FrameEnd::Closed { .. })));
+        let length = subscription.buffer.max_message_length as usize;
+        if !at_seal || assembly.len() < length {
+            return Err(Detached {
+                subscription,
+                assembly,
+            });
+        }
         if subscription.cursor.pending.take().is_some() {
             subscription.cursor.position = subscription.cursor.acknowledged;
         }
-        let length = subscription.buffer.max_message_length as usize;
-        let assembly = if assembly.len() < length {
-            vec![0u8; length].into_boxed_slice()
-        } else {
-            assembly
-        };
         self.state = State::Idle;
-        (
-            core::mem::replace(&mut self.subscription, subscription),
-            core::mem::replace(&mut self.assembly, assembly),
-        )
+        Ok(Detached {
+            subscription: core::mem::replace(&mut self.subscription, subscription),
+            assembly: core::mem::replace(&mut self.assembly, assembly),
+        })
     }
 
     /// The subscription it reads.
