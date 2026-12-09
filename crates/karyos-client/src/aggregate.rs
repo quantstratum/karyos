@@ -35,8 +35,8 @@ use crate::generation::{GenerationLink, Next, Retired, RetiredHandle, Successor}
 use crate::link::{Export, Lease, Origin};
 use crate::loss::LossReporter;
 use crate::subscription::{
-    ClientSubscription, LaneParts, MessageInfo, Overrun, PollSummary, RejoinOutcome, RejoinPolicy,
-    Skipped, apply_rejoin,
+    Aborted, ClientSubscription, LaneParts, MessageInfo, Overrun, PollSummary, RejoinOutcome,
+    RejoinPolicy, Skipped, apply_rejoin,
 };
 use crate::trace::DeliveryTrace;
 
@@ -102,6 +102,9 @@ pub struct LanePoll {
     pub overrun: Option<(Overrun, RejoinOutcome)>,
     /// The last range skipped.
     pub skipped: Option<Skipped>,
+    /// The last aborted block stepped over: the claim that reserved it
+    /// never committed, so it carries no message and is no loss.
+    pub aborted: Option<Aborted>,
     /// The lane's first loss since its join, if any (never cleared).
     pub first_loss: Option<u64>,
     /// How the lane ended, once it did.
@@ -119,7 +122,8 @@ struct Progress {
     /// The most the poll delivers.
     limit: u64,
     /// The handler declined a message: it stays complete on its lane, and
-    /// the poll serves nothing more.
+    /// the poll serves nothing more and reads nothing more of any lane,
+    /// so no overrun is applied and no block is stepped over after it.
     declined: bool,
     /// Each poll says one lane's report (an image's poll): a lane that
     /// reports more than deliveries is served no more until a poll has
@@ -182,8 +186,8 @@ const LEFT_BY_MOVE: usize = 3;
 pub(crate) struct ImagePoll {
     /// Messages delivered and accepted, over every lane.
     pub(crate) delivered: u32,
-    /// The lane whose report this poll says (an overrun, a skipped range
-    /// or its end), with what it reports. Each poll says one, taken in
+    /// The lane whose report this poll says (an overrun, a skipped range,
+    /// an aborted block or its end), with what it reports. Each poll says one, taken in
     /// turn from the lane after the last one said, so each lane's report
     /// is some poll's, none is dropped, and a lane that reports at every
     /// poll hides no other's. Once every lane has ended and every report
@@ -199,7 +203,9 @@ pub(crate) struct ImagePoll {
     /// The first failed lane and the error it ended with; reported by
     /// every poll. A failed lane ends the subscription: the poll in which
     /// it failed says no lane's report (`stopped` is `None`), and each
-    /// later poll serves nothing and says nothing.
+    /// later poll serves nothing and says nothing. In that poll every
+    /// lane still open gives up its reader to the control path, so none
+    /// goes on holding its publisher at a cursor that will not move.
     pub(crate) failed: Option<(Lane, ClientError)>,
 }
 
@@ -388,7 +394,21 @@ impl<T: TermBytes> LaneState<T> {
     /// ([`LaneState::leave`]): its cell detaches when that drops it.
     fn finish(&mut self, end: LaneEnd) {
         let keeps = self.keep_sealed && matches!(end, LaneEnd::Closed { .. });
-        let reader = if keeps { None } else { self.reader.take() };
+        self.give_up(!keeps);
+        self.end = Some(end);
+        self.ended_now = true;
+    }
+
+    /// The lane reads no more: it gives up its reader, if `reader`, and
+    /// its link closes. What it gives up is left for the control path
+    /// ([`LaneState::leave`]). Besides a lane's own end
+    /// ([`LaneState::finish`]), this is what a lane still open does when
+    /// another lane failed and the subscription is over: it has no end of
+    /// its own to report, and its cell must not stay at a cursor that
+    /// will never move, where a required reader would hold its publisher
+    /// until the application let the subscription go.
+    fn give_up(&mut self, reader: bool) {
+        let reader = if reader { self.reader.take() } else { None };
         let (successor, kept) = match self.link.as_ref() {
             Some(link) => (link.close(), link.take_retired()),
             None => (None, None),
@@ -408,8 +428,6 @@ impl<T: TermBytes> LaneState<T> {
             *slot = kept.map(Leftover::Retired);
         }
         self.leave();
-        self.end = Some(end);
-        self.ended_now = true;
     }
 
     /// Hands what the lane left to the control path. An aggregate with a
@@ -439,9 +457,12 @@ impl<T: TermBytes> LaneState<T> {
     }
 
     /// Whether the lane reported more than deliveries and no poll has said
-    /// it yet: an overrun, a skipped range or its end.
+    /// it yet: an overrun, a skipped range, an aborted block or its end.
     fn reported(&self) -> bool {
-        self.poll.overrun.is_some() || self.poll.skipped.is_some() || self.ended_now
+        self.poll.overrun.is_some()
+            || self.poll.skipped.is_some()
+            || self.poll.aborted.is_some()
+            || self.ended_now
     }
 
     /// Starts a poll. One that says a single lane's report keeps what the
@@ -461,6 +482,7 @@ impl<T: TermBytes> LaneState<T> {
     fn said(&mut self) {
         self.poll.overrun = None;
         self.poll.skipped = None;
+        self.poll.aborted = None;
         self.ended_now = false;
     }
 
@@ -492,6 +514,7 @@ impl<T: TermBytes> LaneState<T> {
             summary.rejoin = Some(outcome);
         }
         summary.skipped = self.poll.skipped;
+        summary.aborted = self.poll.aborted;
         match self.end {
             Some(LaneEnd::Closed { position, reason }) => {
                 summary.closed = Some(position);
@@ -523,23 +546,30 @@ impl<T: TermBytes> LaneState<T> {
     }
 
     /// Records a stepped record: a skipped range is a loss unless the
-    /// reader joined in the middle of a message.
+    /// reader joined in the middle of a message, and an aborted block is
+    /// reported as a stream's poll reports it ([`PollSummary::aborted`]),
+    /// with no loss: it never held a message.
     fn stepped(&mut self, kind: Stepped) {
-        if let Stepped::Skipped {
-            position,
-            extent,
-            reason,
-        } = kind
-        {
-            let position = self.base + position;
-            self.poll.skipped = Some(Skipped {
+        match kind {
+            Stepped::Skipped {
                 position,
                 extent,
                 reason,
-            });
-            if reason != SkipReason::JoinedMidMessage {
-                self.lost(position);
+            } => {
+                let position = self.base + position;
+                self.poll.skipped = Some(Skipped {
+                    position,
+                    extent,
+                    reason,
+                });
+                if reason != SkipReason::JoinedMidMessage {
+                    self.lost(position);
+                }
             }
+            Stepped::Aborted { position, extent } => {
+                self.poll.aborted = Some(Aborted::new(self.base + position, extent));
+            }
+            Stepped::Pad { .. } => {}
         }
     }
 
@@ -600,11 +630,19 @@ impl<T: TermBytes> LaneState<T> {
     where
         H: FnMut(&[u8], Lane, MessageInfo) -> bool,
     {
+        // What the lane left and the bin could not take then: at its end,
+        // or the predecessor of a move, which an open lane would otherwise
+        // hold until its next cutover or its end.
+        if self.left.iter().any(Option::is_some) {
+            self.leave();
+        }
         if self.end.is_some() {
-            // What its end left and the bin could not take then.
-            if self.left.iter().any(Option::is_some) {
-                self.leave();
-            }
+            return 0;
+        }
+        // The handler declined a message of an earlier lane in this poll:
+        // nothing more is read of any lane, so no overrun is applied and
+        // no message is looked at after it. The next poll does it.
+        if progress.declined {
             return 0;
         }
         // Its report waits to be said: nothing more is read of it, so no
@@ -914,9 +952,15 @@ impl<T: TermBytes> AggregateSubscription<T> {
             });
         }
         let bin = with_bin.then(|| {
-            Arc::new(Mutex::new(Vec::with_capacity(
+            let bin: Leftovers<T> = Arc::new(Mutex::new(Vec::with_capacity(
                 lanes.len().saturating_mul(LEFT_PER_LANE),
-            )))
+            )));
+            // The lock is taken once here, on the control path. std's
+            // mutex may allocate its lock at the first use (on macOS it
+            // does), and the first use must not be a poll's try: a poll
+            // never allocates (`the_bins_first_try_allocates_nothing`).
+            drop(bin.lock());
+            bin
         });
         Ok(Self {
             lanes: lanes
@@ -1120,8 +1164,17 @@ impl<T: TermBytes> AggregateSubscription<T> {
         }
         // A lane failed in this poll: it says no lane's report, which its
         // caller would read as the failed lane's, and no later poll says
-        // one.
+        // one. No lane is read again, so each lane still open gives up
+        // its reader now, to the bin: a required reader left at its
+        // cursor would hold its publisher for as long as the application
+        // kept the failed subscription. A lane that ended at its seal
+        // keeps what it kept.
         if poll.failed.is_some() {
+            for lane in &mut self.lanes {
+                if lane.end.is_none() {
+                    lane.give_up(true);
+                }
+            }
             return poll;
         }
         // The report this poll says: in turn, from the lane after the one
@@ -1246,6 +1299,16 @@ where
         let Some(state) = self.lanes.get_mut(lane) else {
             return Probe::Ineligible;
         };
+        // The handler declined a message in this poll: nothing more is
+        // read of any lane, so the probe applies no skip and no overrun.
+        // It asks for a serve instead, of the smallest charge there is:
+        // the serve halts the DRR before it reads or debits anything, and
+        // the visit is kept for the next poll ([`Service::Halt`]). A
+        // probe that answered `Ineligible` here would forfeit the deficit
+        // of a lane that has frames.
+        if self.progress.declined {
+            return Probe::Eligible { charge: 1 };
+        }
         for _ in 0..PEEKS_PER_PROBE {
             if state.end.is_some() {
                 return Probe::Ineligible;

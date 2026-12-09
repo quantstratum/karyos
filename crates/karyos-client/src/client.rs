@@ -204,7 +204,8 @@ impl SubscriptionOptions {
     ///
     /// - each message names its lane and its position in that lane;
     /// - a poll that reports more than deliveries for one lane (an
-    ///   overrun, a skipped range, that lane's end) names the lane
+    ///   overrun, a skipped range, an aborted block, that lane's end)
+    ///   names the lane
     ///   ([`ImageStop::lane`]), one lane a poll and in turn, as an
     ///   image's, so each lane's report is some poll's and none is
     ///   dropped. A lane that ended leaves the other lanes reading;
@@ -219,8 +220,12 @@ impl SubscriptionOptions {
     ///   error and neither delivers nor reports anything of any lane. The
     ///   error names the lane ([`PollError::lane`]) and its summary counts
     ///   deliveries alone: a report another lane had not had said yet is
-    ///   not said, and no image change is queued for the failed lane. The
-    ///   same holds of the lanes of an image;
+    ///   not said, and no image change is queued for the failed lane. In
+    ///   the poll in which it fails, the lanes still open give up their
+    ///   readers to the client's next service, so a required reader does
+    ///   not go on holding its publisher while the failed subscription
+    ///   is kept. The same holds of the lanes of an image, whose
+    ///   retirement then carries no end for the lanes released so;
     /// - once every lane has ended the subscription is over: each later
     ///   poll reports the end of lane 0 with no lane, as the poll of a
     ///   subscription of one lane reports its stream's end;
@@ -1703,7 +1708,9 @@ fn release_image<C: Connection>(
 }
 
 /// Gives up the attach of the image `id` of `network`: the lanes already
-/// attached are released, its slot is freed and it counts as refused.
+/// attached are released, its slot is freed and it counts as refused. A
+/// join loss one of those lanes reported goes with the slot, counted as a
+/// lost change: no change of this image will carry it.
 fn give_up<C: Connection>(
     connection: &mut C,
     pending: &mut Vec<ClientSubscription<C::Terms>>,
@@ -1716,10 +1723,40 @@ fn give_up<C: Connection>(
         release_handle(connection, pending, failed, subscription);
     }
     network.slots.retain(|slot| slot.id != id);
-    inbox.update(|state| bump(&mut state.refused));
+    inbox.update(|state| {
+        bump(&mut state.refused);
+        state.forget_losses(id);
+    });
+}
+
+impl<T: TermBytes> InboxState<T> {
+    /// Forgets the join losses of the attach `id`, whose image will never
+    /// be reported attached: no change will carry them, so they leave the
+    /// bounded list, each counted as a lost change.
+    fn forget_losses(&mut self, id: u64) {
+        let before = self.join_losses.len();
+        self.join_losses.retain(|pending| pending.id != id);
+        let dropped = u64::try_from(before - self.join_losses.len()).unwrap_or(u64::MAX);
+        self.join_losses_dropped = self.join_losses_dropped.saturating_add(dropped);
+    }
 }
 
 impl<T: TermBytes> Inbox<T> {
+    /// [`InboxState::forget_losses`] for an image whose slot went before
+    /// it was handed over. The subscription is told only when a loss was
+    /// dropped: it then counts it at its next adoption.
+    fn forget_losses(&self, id: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = state.join_losses_dropped;
+        state.forget_losses(id);
+        if state.join_losses_dropped != before {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
     #[cfg(test)]
     fn new(max_images: usize) -> Self {
         Self::with_losses(max_images, max_images)
@@ -1767,10 +1804,7 @@ impl<T: TermBytes> Inbox<T> {
                 removed = Some(state.arrived.swap_remove(index));
                 // Never taken, so never reported attached: its loss goes
                 // with it, counted as a lost change.
-                let before = state.join_losses.len();
-                state.join_losses.retain(|pending| pending.id != id);
-                let dropped = u64::try_from(before - state.join_losses.len()).unwrap_or(u64::MAX);
-                state.join_losses_dropped = state.join_losses_dropped.saturating_add(dropped);
+                state.forget_losses(id);
             } else {
                 state.retired.push(id);
             }
@@ -3401,6 +3435,15 @@ impl<C: Connection> Client<C> {
                 self.release_reader(reader);
             }
         } else {
+            // Never handed over, so never reported attached. A lane of it
+            // attached before the retirement may have reported a join
+            // loss (an image read on every lane waits for its last lane):
+            // the loss goes with the slot, counted as a lost change. Left
+            // in the inbox it would be reported by nothing and hold its
+            // place in the bounded list for good.
+            if let Some(inbox) = network.inbox.upgrade() {
+                inbox.forget_losses(slot.id);
+            }
             // Its attach in flight is cancelled: of its first lane, or of
             // a later one, whose earlier lanes are released here.
             if let Some(attach) = self
@@ -5132,13 +5175,18 @@ mod tests {
     /// image is never handed over, not even for the length of one service:
     /// its subscription is told nothing, its slot is freed and the lane
     /// attached is released. The image of one lane is handed over whole.
+    ///
+    /// With `loss`, lane 0's attach reported a join loss before the image
+    /// retired. The loss waits for the image's arrival, which never
+    /// comes: it leaves the inbox with the slot, counted as a lost
+    /// change, and holds no place in the inbox's bounded list.
     #[test]
     fn an_image_that_retires_while_its_lanes_are_attached_is_never_handed_over() {
         use crate::link::{
             Capability, ClientLink, HandOverEntry, Lease, LeaseEnd, Owner, StreamLeases,
         };
         use karyos_protocol::cnc::{MAX_EVENT_LENGTH, MAX_RESPONSE_LENGTH, RequestId, Response};
-        for retires in [true, false] {
+        for (retires, loss) in [(true, false), (true, true), (false, false)] {
             let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
             let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
             let link = Arc::new(ClientLink::new());
@@ -5246,6 +5294,20 @@ mod tests {
                 .find(|attach| attach.lane != Lane::ZERO)
                 .map(|attach| attach.sequence)
                 .expect("lane 1 is asked for");
+            if loss {
+                transmit!(
+                    Event::ImageJoinLoss {
+                        parent: 1,
+                        image,
+                        lane: Lane::ZERO,
+                        from: 0,
+                        to: 64,
+                    },
+                    MAX_EVENT_LENGTH
+                );
+                let _ = client.service(None);
+                assert_eq!(inbox.state.lock().unwrap().join_losses.len(), 1);
+            }
             if retires {
                 transmit!(
                     Event::ImageUnavailable {
@@ -5275,10 +5337,25 @@ mod tests {
             assert!(client.attaches.is_empty());
             if retires {
                 assert_eq!(arrived, 0, "a subset of its lanes was handed over");
-                assert!(
-                    !inbox.changed.load(Ordering::Acquire),
-                    "its subscription was told of the image"
-                );
+                if loss {
+                    let state = inbox.state.lock().unwrap();
+                    assert!(
+                        state.join_losses.is_empty(),
+                        "the loss outlived its image's slot"
+                    );
+                    assert_eq!(state.join_losses_dropped, 1);
+                    drop(state);
+                    // The subscription counts it and reports no change.
+                    let mut changes = 0;
+                    subscription.image_changes(&mut |_| changes += 1);
+                    assert_eq!(changes, 0);
+                    assert_eq!(subscription.image_changes_lost(), 1);
+                } else {
+                    assert!(
+                        !inbox.changed.load(Ordering::Acquire),
+                        "its subscription was told of the image"
+                    );
+                }
                 assert!(client.networks[0].slots.is_empty());
                 assert_eq!(client.pending_releases(), 0);
                 assert_eq!(client.subscription_releases_failed(), 0);

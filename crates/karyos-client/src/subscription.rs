@@ -1763,6 +1763,34 @@ mod tests {
         assert_eq!(left(&lanes), 1);
     }
 
+    /// karyos#1433: what a move left with the lane is handed over by the
+    /// next poll that finds the bin free, with no further cutover and no
+    /// end. The bin's lock is held at the move (as while the client
+    /// empties it), so the predecessor stays with the lane; once the lock
+    /// is free, an ordinary poll of the lane, open and at no seal, hands
+    /// it over. Neither poll allocates or frees.
+    #[test]
+    fn an_open_lane_hands_its_predecessor_over_once_the_bin_is_free() {
+        let (subscription, mut later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        let bin = Arc::clone(lanes.leftovers().unwrap());
+        let _ = later.offer();
+        let emptying = bin.lock().unwrap();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none() && poll.failed.is_none());
+        assert_eq!(poll.delivered, 1, "the lane moved and read its successor");
+        assert!(emptying.is_empty());
+        drop(emptying);
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the hand-over allocated or freed");
+        assert!(poll.stopped.is_none() && poll.failed.is_none());
+        assert_eq!(poll.delivered, 0);
+        assert_eq!(left(&lanes), 1, "the predecessor stayed with the open lane");
+    }
+
     /// karyos#1433, the bound of what a lane holds for the control path:
     /// one predecessor. While the bin has not taken it (here its lock is
     /// held, as while the client empties it), the lane moved once and
