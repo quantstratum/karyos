@@ -229,8 +229,10 @@ static int offered(uint64_t publication, uint32_t lane, uint8_t mark, int32_t *s
  * options as karyos_subscription_options_init leaves them. Each round
  * offers a message on lane 1, then one on lane 0, and polls. Once lane
  * 0's first message has come the image is attached, and the rounds go on
- * PROBE_ROUNDS_AFTER times more: every message read must be lane 0's, at
- * least two of them, with messages of lane 1 accepted meanwhile. Writes
+ * PROBE_ROUNDS_AFTER times more, each counted only if it began after that
+ * message: every message read must be lane 0's, at least two of them,
+ * with messages of lane 1 accepted in those rounds, and all of those
+ * rounds must have run (the tries running out first is a failure). Writes
  * what it read to said and returns 0, or writes what failed and returns
  * 1. The driver is started (subscribes) and has its network on.
  */
@@ -267,6 +269,8 @@ static int reads_lane_0_alone(uint64_t driver, char *said, size_t room) {
          tries++) {
         uint32_t served = 0;
         uint32_t delivered = 0;
+        /* Whether the image was attached before this round's offers. */
+        const int attached = seen.zero > 0;
         /* Lane 1 first: a reader of every lane would meet it first. */
         step = "karyos_publication_offer (lanes)";
         int one = offered(publication, 1, '1', &status);
@@ -282,7 +286,7 @@ static int reads_lane_0_alone(uint64_t driver, char *said, size_t room) {
             status = karyos_subscription_poll(subscription, on_lane, &seen, 8, &delivered);
         }
         if (status == KARYOS_OK) {
-            if (seen.zero > 0) {
+            if (attached) {
                 after += 1;
                 if (one > 0) {
                     of_lane_1 += 1;
@@ -310,11 +314,11 @@ static int reads_lane_0_alone(uint64_t driver, char *said, size_t room) {
         snprintf(said, room, " %s status %d (%s)", step, status, karyos_status_message(status));
         return 1;
     }
-    if (seen.other != 0 || seen.zero < 2 || of_lane_1 == 0) {
+    if (seen.other != 0 || seen.zero < 2 || of_lane_1 == 0 || after != PROBE_ROUNDS_AFTER) {
         snprintf(said, room,
                  " of 4 lanes: %u messages of lane 0 and %u others read, %u of lane 1 offered "
-                 "since lane 0's first",
-                 seen.zero, seen.other, of_lane_1);
+                 "in the %d rounds of %d after lane 0's first",
+                 seen.zero, seen.other, of_lane_1, after, PROBE_ROUNDS_AFTER);
         return 1;
     }
     snprintf(said, room,
