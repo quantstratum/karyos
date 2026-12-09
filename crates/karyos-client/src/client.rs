@@ -463,8 +463,14 @@ pub enum SubscriptionError {
 pub struct SubscriptionPoll {
     /// Messages delivered, over every image.
     pub delivered: u32,
-    /// The first image whose poll reported more than deliveries (an
-    /// overrun, an abort, a skip, a seal or a revocation).
+    /// The image whose poll reported more than deliveries (an overrun, an
+    /// abort, a skip, a seal or a revocation). A poll ends at the first
+    /// image that reports what it reports once (an overrun it rejoined
+    /// after, an abort, a skip, or, of an image read on every lane, one
+    /// lane's end), so the next image's report is a later poll's and none
+    /// is dropped. An end that every later poll reports again does not
+    /// end the poll: the first such is kept, unless an image after it
+    /// reports once, which is kept instead.
     pub stopped: Option<ImageStop>,
     /// A handle stopped at its mapping's seal without moving to its
     /// successor ([`Subscription::poll_adopted`] only): adopt, then poll
@@ -615,6 +621,32 @@ pub struct ImageStop {
 fn bump(count: &mut u64) {
     if let Some(next) = count.checked_add(1) {
         *count = next;
+    }
+}
+
+/// What an image's poll says of the stop its summary reports.
+#[derive(Debug, Clone, Copy)]
+struct Reported {
+    /// The lane it is of, for an image read on every lane.
+    lane: Option<karyos_sys::frame::Lane>,
+    /// Every later poll of the image reports it again.
+    again: bool,
+}
+
+impl Reported {
+    /// Of a stream's poll: its end (a seal, a revocation, a close by its
+    /// rejoin policy) is reported again by every later poll, unless the
+    /// same summary reports something once beside it.
+    fn of_stream(summary: &PollSummary) -> Self {
+        let ended = summary.closed.is_some()
+            || summary.revoked.is_some()
+            || summary.closed_by_overrun.is_some();
+        let once =
+            summary.overrun.is_some() || summary.aborted.is_some() || summary.skipped.is_some();
+        Self {
+            lane: None,
+            again: ended && !once,
+        }
     }
 }
 
@@ -1464,15 +1496,15 @@ impl<T: TermBytes> ImageReader<T> {
     }
 
     /// Polls the image: with `hold`, without moving to a successor
-    /// mapping. Returns the poll's summary and, for an image read on every
-    /// lane, the lane the summary reports.
+    /// mapping. Returns the poll's summary and what it says of the stop
+    /// the summary reports: for an image read on every lane, its lane.
     #[expect(clippy::result_large_err, reason = "as ClientSubscription::poll")]
     fn poll<H>(
         &mut self,
         handler: &mut H,
         limit: MessageLimit,
         hold: bool,
-    ) -> Result<(PollSummary, Option<karyos_sys::frame::Lane>), PollError>
+    ) -> Result<(PollSummary, Reported), PollError>
     where
         H: FnMut(&[u8], MessageInfo),
     {
@@ -1482,7 +1514,7 @@ impl<T: TermBytes> ImageReader<T> {
             } else {
                 subscription.poll(handler, limit)
             }
-            .map(|summary| (summary, None)),
+            .map(|summary| (summary, Reported::of_stream(&summary))),
             Self::Every(lanes) => Self::poll_lanes(
                 lanes,
                 |bytes, info| {
@@ -1502,14 +1534,14 @@ impl<T: TermBytes> ImageReader<T> {
         &mut self,
         handler: H,
         limit: MessageLimit,
-    ) -> Result<(PollSummary, Option<karyos_sys::frame::Lane>), PollError>
+    ) -> Result<(PollSummary, Reported), PollError>
     where
         H: FnMut(&[u8], MessageInfo) -> bool,
     {
         match self {
             Self::First(subscription) => subscription
                 .poll_taking(handler, limit)
-                .map(|summary| (summary, None)),
+                .map(|summary| (summary, Reported::of_stream(&summary))),
             Self::Every(lanes) => Self::poll_lanes(lanes, handler, limit, false),
         }
     }
@@ -1524,7 +1556,7 @@ impl<T: TermBytes> ImageReader<T> {
         mut handler: H,
         limit: MessageLimit,
         hold: bool,
-    ) -> Result<(PollSummary, Option<karyos_sys::frame::Lane>), PollError>
+    ) -> Result<(PollSummary, Reported), PollError>
     where
         H: FnMut(&[u8], MessageInfo) -> bool,
     {
@@ -1542,7 +1574,13 @@ impl<T: TermBytes> ImageReader<T> {
         summary.stopped_at_seal = poll.stopped_at_seal;
         match poll.failed {
             Some(cause) => Err(PollError::new(summary, cause)),
-            None => Ok((summary, lane)),
+            None => Ok((
+                summary,
+                Reported {
+                    lane,
+                    again: poll.again,
+                },
+            )),
         }
     }
 
@@ -1746,6 +1784,32 @@ enum Reads {
         /// The lane count the subscription's URI names.
         named: Option<u8>,
     },
+}
+
+impl Reads {
+    /// The lanes of an image that each report for themselves: one, or
+    /// every lane a stream can have.
+    fn lanes_per_image(self) -> usize {
+        match self {
+            Self::First => 1,
+            Self::Every { .. } => usize::from(karyos_sys::frame::Lane::COUNT),
+        }
+    }
+
+    /// The image changes a subscription of `max_images` images queues:
+    /// `CHANGES_PER_IMAGE` for each lane that reports, since a retirement
+    /// may be reported lane by lane. `None` beyond `usize`.
+    fn max_changes(self, max_images: usize) -> Option<usize> {
+        CHANGES_PER_IMAGE
+            .checked_mul(self.lanes_per_image())?
+            .checked_mul(max_images)
+    }
+
+    /// The join losses its inbox keeps: each attach may report one, so
+    /// one per image, or one per lane of an image read on every lane.
+    fn join_losses(self, max_images: usize) -> usize {
+        max_images.saturating_mul(self.lanes_per_image())
+    }
 }
 
 /// An image of a subscription of every lane whose lanes are being
@@ -2302,17 +2366,12 @@ impl<C: Connection> Client<C> {
         // The context's build checked it for a subscription of the first
         // lane; one of every lane may report a retirement lane by lane,
         // and queues that many more changes per image.
-        let per_image = match reads {
-            Reads::First => Some(CHANGES_PER_IMAGE),
-            Reads::Every { .. } => {
-                CHANGES_PER_IMAGE.checked_mul(usize::from(karyos_sys::frame::Lane::COUNT))
-            }
-        };
-        let max_changes = per_image
-            .and_then(|per_image| self.context.max_images.checked_mul(per_image))
-            .ok_or(ClientError::InvalidContext {
-                reason: "too many images to queue their changes",
-            })?;
+        let max_changes =
+            reads
+                .max_changes(self.context.max_images)
+                .ok_or(ClientError::InvalidContext {
+                    reason: "too many images to queue their changes",
+                })?;
         let sequence = match identity {
             Some(identity) => {
                 self.connection
@@ -2643,13 +2702,7 @@ impl<C: Connection> Client<C> {
                 ));
                 // Each attach may report a join loss: one per image, or
                 // one per lane of an image read on every lane.
-                let losses = match reads {
-                    Reads::First => self.context.max_images,
-                    Reads::Every { .. } => self
-                        .context
-                        .max_images
-                        .saturating_mul(usize::from(karyos_sys::frame::Lane::COUNT)),
-                };
+                let losses = reads.join_losses(self.context.max_images);
                 let inbox = Arc::new(Inbox::with_losses(self.context.max_images, losses));
                 let released = Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(
                     self.context.max_images,
@@ -3788,7 +3841,8 @@ impl<T: TermBytes> Images<T> {
     }
 
     /// Reports the pending join losses whose image is attached (taken),
-    /// each as a change of that image, available, carrying the range; the
+    /// each as a change of that image, available, carrying the range, in
+    /// the order they came, so the lanes of one image keep theirs; the
     /// others stay pending until their image arrives.
     fn report_losses(
         &mut self,
@@ -3801,7 +3855,8 @@ impl<T: TermBytes> Images<T> {
                 index += 1;
                 continue;
             }
-            let _ = pending.swap_remove(index);
+            // Order kept: a control path over a bounded list.
+            let _ = pending.remove(index);
             let change = ImageChange {
                 image_id: loss.id,
                 session_id: loss.session_id,
@@ -4000,7 +4055,7 @@ impl<T: TermBytes> Images<T> {
             };
             image
                 .poll(&mut named, limit, hold)
-                .map(|(summary, lane)| (summary, false, lane))
+                .map(|(summary, reported)| (summary, false, reported))
         })
     }
 
@@ -4026,7 +4081,7 @@ impl<T: TermBytes> Images<T> {
                     },
                     limit,
                 )
-                .map(|(summary, lane)| (summary, declined, lane))
+                .map(|(summary, reported)| (summary, declined, reported))
         })
     }
 
@@ -4044,8 +4099,7 @@ impl<T: TermBytes> Images<T> {
             &mut ImageReader<T>,
             MessageLimit,
             u64,
-        )
-            -> Result<(PollSummary, bool, Option<karyos_sys::frame::Lane>), PollError>,
+        ) -> Result<(PollSummary, bool, Reported), PollError>,
     ) -> Result<SubscriptionPoll, SubscriptionError> {
         // The callers adopt first, or not (`poll_adopted`).
         if let Some(error) = self.closed {
@@ -4083,18 +4137,23 @@ impl<T: TermBytes> Images<T> {
                 .and_then(|next| next.checked_rem(count))
                 .unwrap_or(0);
             match poll(image, MessageLimit::new(remaining), *registration) {
-                Ok((summary, declined, stopped_lane)) => {
+                Ok((summary, declined, reported)) => {
                     // Within the limit, a u32.
                     if let Some(delivered) = result.delivered.checked_add(summary.delivered) {
                         result.delivered = delivered;
                     }
                     result.stopped_at_seal |= summary.stopped_at_seal;
-                    if result.stopped.is_none() && stopped(&summary) {
+                    // What an image reports once ends the poll: the next
+                    // image's report is then a later poll's, and none is
+                    // dropped. An end every later poll reports again does
+                    // not, and gives way to a report made once.
+                    let once = stopped(&summary) && !reported.again;
+                    if once || (result.stopped.is_none() && stopped(&summary)) {
                         result.stopped = Some(ImageStop {
                             session_id: Some(*session_id),
                             // The lane that stopped, of an image read on
                             // every lane; otherwise the image's.
-                            lane: Some(stopped_lane.unwrap_or(*lane)),
+                            lane: Some(reported.lane.unwrap_or(*lane)),
                             image: Some(*registration),
                             summary,
                         });
@@ -4102,6 +4161,9 @@ impl<T: TermBytes> Images<T> {
                     if declined {
                         // The declined message is this image's next.
                         self.next = index;
+                        break;
+                    }
+                    if once {
                         break;
                     }
                 }
@@ -4402,6 +4464,137 @@ mod tests {
             )
         );
         assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1433: the bounds are sized per lane for a subscription of
+    /// every lane. With one image allowed, its arrival, a join loss of
+    /// each of its four lanes and its retirement reported lane by lane are
+    /// nine changes waiting at once: the inbox keeps the four losses and
+    /// the queue the nine changes, where a subscription of the first lane
+    /// has room for one loss and three changes.
+    #[test]
+    fn the_bounds_of_every_lane_hold_each_lanes_changes() {
+        use karyos_sys::log_buffer::SealReason;
+        let every = Reads::Every { named: None };
+        assert_eq!(
+            (Reads::First.max_changes(1), Reads::First.join_losses(1)),
+            (Some(3), 1)
+        );
+        assert_eq!((every.max_changes(1), every.join_losses(1)), (Some(12), 4));
+        assert_eq!(every.max_changes(usize::MAX), None);
+        let (max_changes, losses) = (every.max_changes(1).unwrap(), every.join_losses(1));
+        let inbox = Arc::new(Inbox::with_losses(1, losses));
+        let mut network = Subscription {
+            kind: Kind::Images(Images {
+                registration: 1,
+                bound: None,
+                inbox: Arc::clone(&inbox),
+                released: Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(1)))),
+                images: Vec::with_capacity(1),
+                next: 0,
+                closed: None,
+                changes: std::collections::VecDeque::with_capacity(max_changes),
+                max_changes,
+                changes_lost: 0,
+                held: std::collections::VecDeque::with_capacity(max_changes),
+            }),
+        };
+        let retired = Some(SealReason::ImageRetired);
+        inbox.update(|state| {
+            assert!(state.join_losses.capacity() >= losses);
+            state.arrived.push(every_lane_image(1, 1, &[retired; 4]));
+            for lane in 0..4 {
+                state.join_losses.push(PendingLoss {
+                    id: 1,
+                    session_id: 1,
+                    registration: 1,
+                    lane: Lane::try_new(lane).unwrap(),
+                    loss: JoinLoss::new(0, 64),
+                });
+            }
+        });
+        let images = images_of(&mut network);
+        images.adopt();
+        inbox.update(|state| state.retired.push(1));
+        images.adopt();
+        let changes: Vec<ImageChange> = images.changes.iter().copied().collect();
+        let lanes = |keep: fn(&ImageChange) -> bool| -> Vec<u8> {
+            changes
+                .iter()
+                .filter(|change| keep(change))
+                .map(|change| change.lane.get())
+                .collect()
+        };
+        assert_eq!(lanes(|change| change.join_loss.is_some()), [0, 1, 2, 3]);
+        assert_eq!(
+            lanes(|change| !change.available && change.join_loss.is_none()),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(changes.len(), 9, "{changes:?}");
+        assert_eq!((images.changes_lost, images.held.len()), (0, 0));
+        inbox.update(|state| assert_eq!(state.join_losses_dropped, 0));
+    }
+
+    /// karyos#1433: a poll ends at the first image that reports what it
+    /// reports once, so the next image's report is the next poll's. Two
+    /// images read on every lane, one lane of each ended: each poll
+    /// reports one end, with its image and its lane, and none is dropped.
+    #[test]
+    fn a_poll_ends_at_the_first_image_that_reports_once() {
+        use karyos_sys::log_buffer::SealReason;
+        let retired = Some(SealReason::ImageRetired);
+        let (mut network, _inbox) = network();
+        let images = images_of(&mut network);
+        images
+            .images
+            .push(every_lane_image(1, 1, &[None, retired, None, None]));
+        images
+            .images
+            .push(every_lane_image(2, 2, &[None, None, retired, None]));
+        let mut stops = Vec::new();
+        for _ in 0..4 {
+            let poll = network
+                .poll_adopted(|_, _| {}, MessageLimit::new(8))
+                .unwrap();
+            stops.push(
+                poll.stopped
+                    .map(|stop| (stop.image, stop.lane.map(Lane::get))),
+            );
+        }
+        assert_eq!(
+            stops,
+            [
+                Some((Some(1), Some(1))),
+                Some((Some(2), Some(2))),
+                None,
+                None
+            ]
+        );
+    }
+
+    /// karyos#1433: an image's end that every later poll reports again
+    /// does not end the poll, and gives way to what an image after it
+    /// reports once; the polls after that one report it again.
+    #[test]
+    fn an_end_reported_again_gives_way_to_a_report_made_once() {
+        use karyos_sys::log_buffer::SealReason;
+        let retired = Some(SealReason::ImageRetired);
+        let (mut network, _inbox) = network();
+        let images = images_of(&mut network);
+        images.images.push(sealed_image(1, 1, retired));
+        images
+            .images
+            .push(every_lane_image(2, 2, &[None, retired, None, None]));
+        let mut stop = || {
+            network
+                .poll_adopted(|_, _| {}, MessageLimit::new(8))
+                .unwrap()
+                .stopped
+                .map(|stop| (stop.image, stop.lane.map(Lane::get)))
+        };
+        assert_eq!(stop(), Some((Some(2), Some(1))));
+        assert_eq!(stop(), Some((Some(1), Some(0))));
+        assert_eq!(stop(), Some((Some(1), Some(0))));
     }
 
     /// karyos#1067 (Codex review of #1164): a retirement whose clean end is

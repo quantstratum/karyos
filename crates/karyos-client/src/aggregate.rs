@@ -156,6 +156,10 @@ pub(crate) struct ImagePoll {
     /// poll's and none is dropped. Once every lane has ended, each later
     /// poll reports the first lane's end again, as a stream's poll does.
     pub(crate) stopped: Option<(Lane, PollSummary)>,
+    /// `stopped` is the first lane's end said again, every lane having
+    /// ended: a later poll says it again, where a lane's own report is
+    /// one poll's alone.
+    pub(crate) again: bool,
     /// A lane stopped at the seal of a mapping that has a successor.
     pub(crate) stopped_at_seal: bool,
     /// The error the first failed lane ended with; reported by every poll.
@@ -774,6 +778,7 @@ impl<T: TermBytes> AggregateSubscription<T> {
         let mut poll = ImagePoll {
             delivered,
             stopped: None,
+            again: false,
             stopped_at_seal: false,
             failed: None,
         };
@@ -791,6 +796,7 @@ impl<T: TermBytes> AggregateSubscription<T> {
         }
         // Every lane ended: the stream is over, and each poll says so
         // again with its first lane's end, as a stream's poll does.
+        poll.again = reported.is_none() && every_lane_ended;
         let reported = reported.or_else(|| self.lanes.first().filter(|_| every_lane_ended));
         poll.stopped = reported.map(|lane| (lane.lane, lane.summary(delivered)));
         poll
