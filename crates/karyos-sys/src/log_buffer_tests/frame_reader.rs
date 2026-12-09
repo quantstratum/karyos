@@ -233,6 +233,31 @@ fn a_reader_gives_its_subscription_back_before_a_message_it_did_not_take() {
     assert_eq!(delivered[0].bytes, second);
 }
 
+/// karyos#1433: a released subscription frees its registry cell at once,
+/// while its mapping is still owned. The buffer has one subscriber cell:
+/// a second required subscriber is refused while the subscription holds
+/// it, and is admitted after the release, before what was released is
+/// dropped; that drop does not free the cell again.
+#[test]
+fn a_released_subscription_frees_its_cell_before_it_is_dropped() {
+    let buffer = new_buffer(config(3, 1)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let subscription = conductor.subscribe(Role::Required).unwrap();
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the only cell is the subscription's"
+    );
+    let released = subscription.release();
+    let second = conductor.subscribe(Role::Required);
+    assert!(second.is_ok(), "the release did not free the cell");
+    drop(released);
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the drop freed the next occupant's cell"
+    );
+    drop(second);
+}
+
 /// karyos#1433: a released reader frees its registry cell at once, while
 /// what it held is still owned. The buffer has one subscriber cell: a
 /// second required subscriber is refused while the reader holds it, with

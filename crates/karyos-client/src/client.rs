@@ -224,7 +224,9 @@ impl SubscriptionOptions {
     ///   the poll in which it fails, the lanes still open give up their
     ///   readers, which let go of their publishers in that poll: a
     ///   required reader does not go on holding its publisher while the
-    ///   failed subscription is kept, polled again or not. The readers'
+    ///   failed subscription is kept, polled again or not, and neither
+    ///   does the cell of a successor that a reconfiguration under way
+    ///   had offered the lane. The readers'
     ///   memory is freed by the client's next service after a poll could
     ///   hand it over, or with the subscription. The same holds of the
     ///   lanes of an image, whose

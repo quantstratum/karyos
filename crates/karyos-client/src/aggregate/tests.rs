@@ -1377,3 +1377,288 @@ fn a_poll_with_no_room_reads_nothing_of_any_lane() {
     assert_eq!(lane, one);
     assert!(summary.overrun.is_some(), "{summary:?}");
 }
+
+/// A lane 1 whose first frame is above every charge of a profile of
+/// `[256, 256]` with a quantum of 256, so that the poll that looks at it
+/// fails the lane: its subscription, and its writer to keep.
+fn a_lane_that_fails() -> (ClientSubscription, Writer) {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let corrupt = publication_lane(Lane::try_new(1).unwrap());
+    let mut conductor = corrupt.conductor_owned().unwrap();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = corrupt.publication_owned().unwrap().unwrap();
+    assert!(matches!(
+        publication
+            .append(&[7; 1000], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    (subscription, (publication, conductor))
+}
+
+/// Counts the drops of the exports it marks.
+struct Dropped(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for Dropped {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// karyos#1433: a lane still open when another fails holds, besides its
+/// reader, the successor a cutover under way offered it: a cell of the
+/// successor's buffer with the lane's role, here required. The successor's
+/// publisher is filled to back pressure behind that cell. The bin's lock
+/// is held through the failing poll and no poll follows: the poll frees
+/// the offered cell all the same, with no allocation and no free, and the
+/// successor's publisher appends again.
+#[test]
+fn a_failed_lanes_sibling_lets_go_of_its_offered_successor_while_the_bin_is_locked() {
+    use crate::generation::{GenerationLink, Successor};
+    let one = Lane::try_new(1).unwrap();
+    let open = publication_lane(Lane::ZERO);
+    let mut open_conductor = open.conductor_owned().unwrap();
+    let link = GenerationLink::new();
+    let first = ClientSubscription::new(open_conductor.subscribe(Role::Required).unwrap())
+        .with_generation(Arc::clone(&link), 0)
+        .unwrap();
+    let successor = publication_lane(Lane::ZERO);
+    let mut successor_conductor = successor.conductor_owned().unwrap();
+    let inner = successor_conductor.subscribe(Role::Required).unwrap();
+    let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+    assert!(link.set_pending());
+    assert!(
+        link.offer(1 << 20, Successor::Subscription { inner, scratch })
+            .is_ok()
+    );
+    let mut writer: Writer = (
+        successor.publication_owned().unwrap().unwrap(),
+        successor_conductor,
+    );
+    let (filled, free) = fill(&mut writer, 100_000);
+    assert!(!free, "the offered cell does not hold its publisher");
+    assert!(filled > 16);
+    let (second, _corrupt) = a_lane_that_fails();
+    let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+    let mut aggregate =
+        AggregateSubscription::of_stream(profile, vec![(Lane::ZERO, first), (one, second)])
+            .map_err(|refused| refused.error)
+            .unwrap();
+    let bin = Arc::clone(aggregate.leftovers().unwrap());
+    let held = Arc::strong_count(&successor);
+    let emptying = bin.lock().unwrap();
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "the failing poll allocated or freed");
+    assert!(matches!(poll.failed, Some((lane, _)) if lane == one));
+    assert!(emptying.is_empty(), "the bin was locked");
+    assert_eq!(Arc::strong_count(&successor), held, "it was dropped");
+    // No poll follows, and the bin is still locked.
+    let _ = writer.1.duty_cycle().unwrap();
+    assert_eq!(
+        fill(&mut writer, filled),
+        (filled, true),
+        "the offered successor still holds its publisher"
+    );
+    drop(emptying);
+    let _ = aggregate.poll_image(|_, _, _| true, 8, false);
+    assert_eq!(
+        bin.lock().unwrap().len(),
+        3,
+        "both readers and the successor"
+    );
+    let mut emptied = Vec::new();
+    empty_leftovers(&bin, &mut emptied);
+    assert_eq!(Arc::strong_count(&successor), held - 1);
+}
+
+/// karyos#1433: the same for a remote client's lane, whose offered
+/// successor is prepared: a cell the driver registered for the grant's
+/// export, which the driver frees only at the `Detach` the export's drop
+/// sends. The failing poll adopts the cell and lets it go, and keeps the
+/// export for the control path: no `Detach` is sent in the poll, nothing
+/// is allocated or freed, and the successor's publisher appends again
+/// with the bin still locked.
+#[test]
+fn a_failed_lanes_sibling_lets_go_of_its_prepared_successor_while_the_bin_is_locked() {
+    use crate::generation::{GenerationLink, Successor};
+    use crate::link::Export;
+    use karyos_sys::log_buffer::Subscription;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let one = Lane::try_new(1).unwrap();
+    let detached = Arc::new(AtomicUsize::new(0));
+    let open = publication_lane(Lane::ZERO);
+    let mut open_conductor = open.conductor_owned().unwrap();
+    let link = GenerationLink::new_remote();
+    let first = ClientSubscription::new(open_conductor.subscribe(Role::Required).unwrap())
+        .with_generation(Arc::clone(&link), 0)
+        .unwrap()
+        .with_export(Export::new(Dropped(Arc::clone(&detached))));
+    let successor = publication_lane(Lane::ZERO);
+    let mut successor_conductor = successor.conductor_owned().unwrap();
+    let cell = successor_conductor
+        .register_subscriber_with(Role::Required, false, 7)
+        .unwrap();
+    let prepared =
+        Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+    let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+    link.offer(
+        1 << 20,
+        Successor::PreparedSubscription {
+            prepared,
+            scratch,
+            export: Export::new(Dropped(Arc::clone(&detached))),
+        },
+    )
+    .unwrap();
+    let mut writer: Writer = (
+        successor.publication_owned().unwrap().unwrap(),
+        successor_conductor,
+    );
+    let (filled, free) = fill(&mut writer, 100_000);
+    assert!(!free, "the registered cell does not hold its publisher");
+    assert!(filled > 16);
+    let (second, _corrupt) = a_lane_that_fails();
+    let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+    let mut aggregate =
+        AggregateSubscription::of_stream(profile, vec![(Lane::ZERO, first), (one, second)])
+            .map_err(|refused| refused.error)
+            .unwrap();
+    let bin = Arc::clone(aggregate.leftovers().unwrap());
+    let emptying = bin.lock().unwrap();
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "the failing poll allocated or freed");
+    assert!(matches!(poll.failed, Some((lane, _)) if lane == one));
+    assert!(emptying.is_empty(), "the bin was locked");
+    assert_eq!(
+        detached.load(Ordering::Relaxed),
+        0,
+        "an export was dropped in the poll"
+    );
+    let _ = writer.1.duty_cycle().unwrap();
+    assert_eq!(
+        fill(&mut writer, filled),
+        (filled, true),
+        "the prepared successor still holds its publisher"
+    );
+    drop(emptying);
+    let _ = aggregate.poll_image(|_, _, _| true, 8, false);
+    let mut emptied = Vec::new();
+    empty_leftovers(&bin, &mut emptied);
+    assert_eq!(
+        detached.load(Ordering::Relaxed),
+        1,
+        "the successor's export goes with the bin, the lane's own stays"
+    );
+}
+
+/// karyos#1433: a lane that ends holding a successor it adopted and could
+/// not use (the buffer prepared for it is too short, a driver bug) lets
+/// go of that cell in the poll too. The link keeps the adopted
+/// subscription for the control path; the lane ends at its seal with the
+/// bin's lock held, and the successor's publisher, back-pressured behind
+/// the registered cell, appends again.
+#[test]
+fn a_lane_that_ends_lets_go_of_the_successor_its_link_kept_while_the_bin_is_locked() {
+    use crate::generation::{GenerationLink, Successor};
+    use crate::link::Export;
+    use karyos_sys::log_buffer::Subscription;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let detached = Arc::new(AtomicUsize::new(0));
+    let predecessor = publication_lane(Lane::ZERO);
+    let mut conductor = predecessor.conductor_owned().unwrap();
+    let link = GenerationLink::new_remote();
+    let subscription = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap())
+        .with_generation(Arc::clone(&link), 0)
+        .unwrap()
+        .with_export(Export::new(Dropped(Arc::clone(&detached))));
+    conductor.seal_for_cutover().unwrap();
+    let _ = conductor.duty_cycle().unwrap();
+    let successor = publication_lane(Lane::ZERO);
+    let mut successor_conductor = successor.conductor_owned().unwrap();
+    let cell = successor_conductor
+        .register_subscriber_with(Role::Required, false, 7)
+        .unwrap();
+    let prepared =
+        Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+    link.offer(
+        1 << 20,
+        Successor::PreparedSubscription {
+            prepared,
+            // Too short for the successor's largest message.
+            scratch: vec![0u8; 1].into_boxed_slice(),
+            export: Export::new(Dropped(Arc::clone(&detached))),
+        },
+    )
+    .unwrap();
+    let mut writer: Writer = (
+        successor.publication_owned().unwrap().unwrap(),
+        successor_conductor,
+    );
+    let (filled, free) = fill(&mut writer, 100_000);
+    assert!(!free, "the registered cell does not hold its publisher");
+    assert!(filled > 16);
+    let mut aggregate = facade(vec![(Lane::ZERO, subscription)], false);
+    let bin = Arc::clone(aggregate.leftovers().unwrap());
+    let emptying = bin.lock().unwrap();
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "the poll allocated or freed");
+    assert!(poll.failed.is_none(), "{:?}", poll.failed);
+    assert!(poll.stopped.is_some(), "the lane did not end");
+    assert!(emptying.is_empty(), "the bin was locked");
+    assert_eq!(detached.load(Ordering::Relaxed), 0);
+    let _ = writer.1.duty_cycle().unwrap();
+    assert_eq!(
+        fill(&mut writer, filled),
+        (filled, true),
+        "the successor the link kept still holds its publisher"
+    );
+    drop(emptying);
+}
+
+/// karyos#1433: a prepared successor whose cell the driver's fence took
+/// is not the handle's to free: the entry stays as it is, its export is
+/// not dropped, and nothing is allocated or freed.
+#[test]
+fn a_prepared_successor_the_fence_took_is_left_as_it_is() {
+    use crate::generation::Successor;
+    use crate::link::Export;
+    use karyos_sys::log_buffer::Subscription;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let detached = Arc::new(AtomicUsize::new(0));
+    let successor = publication_lane(Lane::ZERO);
+    let mut conductor = successor.conductor_owned().unwrap();
+    let cell = conductor
+        .register_subscriber_with(Role::Required, false, 7)
+        .unwrap();
+    // Prepared for an export the cell is not registered for.
+    let prepared: karyos_sys::log_buffer::PreparedSubscription<Arc<LogBuffer>> =
+        Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 8).unwrap();
+    let retired = Retired {
+        _handle: Some(RetiredHandle::Successor(Successor::PreparedSubscription {
+            prepared,
+            scratch: vec![0u8; 64].into_boxed_slice(),
+            export: Export::new(Dropped(Arc::clone(&detached))),
+        })),
+        _export: None,
+    };
+    let (kept, operations) = karyos_sys::alloc_count::count(|| retired.released());
+    assert_eq!(operations, 0);
+    assert!(matches!(
+        kept._handle,
+        Some(RetiredHandle::Successor(
+            Successor::PreparedSubscription { .. }
+        ))
+    ));
+    assert!(kept._export.is_none());
+    assert_eq!(detached.load(Ordering::Relaxed), 0);
+    // The cell is still the driver's registration: export 7 adopts it.
+    assert!(
+        Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7)
+            .unwrap()
+            .activate()
+            .is_ok()
+    );
+}

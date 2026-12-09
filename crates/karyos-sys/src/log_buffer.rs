@@ -3459,6 +3459,22 @@ impl<O: BufferOwner> Subscription<O> {
         self.detach();
     }
 
+    /// Frees the registry cell now, so that the subscription holds its
+    /// publisher no longer, and gives back what it held for the control
+    /// path to drop: the buffer stays mapped until then.
+    ///
+    /// For a data call that lets go of a subscription it will not read
+    /// again, and may neither unmap nor wait for the control path:
+    /// freeing the cell is one atomic step, the one a drop takes first.
+    /// Never allocates, frees or waits.
+    #[must_use]
+    pub fn release(mut self) -> ReleasedSubscription<O> {
+        self.detach();
+        ReleasedSubscription {
+            _subscription: self,
+        }
+    }
+
     fn detach(&mut self) {
         SubscriptionContext {
             buffer: &self.buffer,
@@ -3471,6 +3487,23 @@ impl<O: BufferOwner> Subscription<O> {
 impl<O: BufferOwner> Drop for Subscription<O> {
     fn drop(&mut self) {
         self.detach();
+    }
+}
+
+/// What a [`Subscription`] held, once [`Subscription::release`] freed its
+/// registry cell: the buffer's mapping. It reads nothing and gives
+/// nothing back, since the cell may be another subscriber's by now: its
+/// field is private and it has no method. Its owner drops it on the
+/// control path, which is what unmaps.
+pub struct ReleasedSubscription<O: BufferOwner> {
+    /// Held only for its drop, which unmaps; the cell is already free.
+    _subscription: Subscription<O>,
+}
+
+impl<O: BufferOwner> core::fmt::Debug for ReleasedSubscription<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReleasedSubscription")
+            .finish_non_exhaustive()
     }
 }
 

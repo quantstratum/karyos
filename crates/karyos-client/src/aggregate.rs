@@ -411,6 +411,11 @@ impl<T: TermBytes> LaneState<T> {
     /// its own to report, and its cell must not stay at a cursor that
     /// will never move, where a required reader would hold its publisher
     /// until the application let the subscription go.
+    ///
+    /// Every subscriber cell the lane holds is freed here, in the poll:
+    /// the reader's, the cell of a successor its link was offered and the
+    /// cell of a successor its link kept. What stays for the control path
+    /// is memory, and a remote grant's export.
     fn give_up(&mut self, reader: bool) {
         let reader = if reader { self.reader.take() } else { None };
         let (successor, kept) = match self.link.as_ref() {
@@ -424,16 +429,24 @@ impl<T: TermBytes> LaneState<T> {
             // when the lane is released. Only memory waits for the bin.
             *slot = reader.map(|reader| Leftover::Reader(reader.release()));
         }
+        // The offered successor, and a successor the link kept, hold a
+        // cell of the successor's buffer, with the lane's role: left as
+        // they are they would hold the replacement's publisher as the
+        // reader held this mapping's. Their cells are freed here too
+        // ([`Retired::released`]).
         if let Some(slot) = self.left.get_mut(1) {
             *slot = successor.map(|successor| {
-                Leftover::Retired(Retired {
-                    _handle: Some(RetiredHandle::Successor(successor)),
-                    _export: None,
-                })
+                Leftover::Retired(
+                    Retired {
+                        _handle: Some(RetiredHandle::Successor(successor)),
+                        _export: None,
+                    }
+                    .released(),
+                )
             });
         }
         if let Some(slot) = self.left.get_mut(2) {
-            *slot = kept.map(Leftover::Retired);
+            *slot = kept.map(|kept| Leftover::Retired(kept.released()));
         }
         self.leave();
     }

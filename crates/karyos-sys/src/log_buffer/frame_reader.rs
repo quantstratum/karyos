@@ -227,7 +227,7 @@ impl<O: BufferOwner> core::fmt::Debug for Detached<O> {
 /// unmaps and frees.
 pub struct ReleasedReader<O: BufferOwner> {
     /// Held only for its drop, which unmaps.
-    _subscription: Subscription<O>,
+    _subscription: super::ReleasedSubscription<O>,
     assembly: Box<[u8]>,
 }
 
@@ -343,13 +343,12 @@ impl<O: BufferOwner> FrameReader<O> {
     #[must_use]
     pub fn release(self) -> ReleasedReader<O> {
         let Self {
-            mut subscription,
+            subscription,
             assembly,
             state: _,
         } = self;
-        subscription.detach();
         ReleasedReader {
-            _subscription: subscription,
+            _subscription: subscription.release(),
             assembly,
         }
     }
