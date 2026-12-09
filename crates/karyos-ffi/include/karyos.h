@@ -2446,7 +2446,12 @@ int32_t karyos_subscription_options_init_sized(struct karyos_subscription_option
  * lane keeps its own order; a poll serves an image's lanes in deficit
  * round robin order over their frames, lane 0 first, and no order holds
  * between two messages of different lanes. What a lane reports comes
- * with its lane. A join loss is an image change that names that lane. An
+ * with its lane. A lane that fails ends the reading of its image as a
+ * failed image read on lane 0 does: the poll that reaches the image
+ * fails with that failure's status, after the messages delivered before
+ * it, nothing more of any lane of the image is delivered or reported,
+ * and the other images are read on. A join loss is an image change that
+ * names that lane. An
  * image's retirement is one image change that names lane 0 and carries
  * that lane's end; unless every lane ended at KARYOS_END_END_OF_STREAM,
  * one more change follows it for each further lane, in lane order: the
@@ -2468,7 +2473,12 @@ int32_t karyos_subscription_options_init_sized(struct karyos_subscription_option
  * KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
  * A lane that reports (an overrun, a skipped range, its end) is read no
  * further until a poll has said it, one lane's report per poll, in turn;
- * the other lanes are read on meanwhile. Once every
+ * the other lanes are read on meanwhile. A lane that fails ends the
+ * subscription as the failure of a subscription of one lane does: the
+ * poll fails with that failure's status, after the messages it
+ * delivered, and so does every later poll, which delivers nothing; no
+ * lane's end is queued after it, and a report another lane had not had
+ * said yet is not said. Once every
  * lane has ended the poll answers as a subscription of one lane does at
  * its end, by the end of lane 0 (KARYOS_E_CLOSED, or
  * KARYOS_E_CLOSED_BY_OVERRUN), and karyos_subscription_end_state gives

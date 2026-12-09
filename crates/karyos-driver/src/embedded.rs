@@ -6347,11 +6347,15 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     let endpoint = self.net.as_ref().and_then(|net| net.image_endpoint(slot));
                     if let (Some(handle), Some(endpoint)) = (handle, endpoint) {
                         // Announced while its streams still name the alias,
-                        // and before its lanes are marked retiring below: a
-                        // client that reads every lane takes the refusal of
-                        // a later lane's attach for the image's last lane
-                        // only when no `ImageUnavailable` preceded it
-                        // (karyos#1433).
+                        // and in the step that retires its lanes, in which
+                        // no command is served: a client that reads every
+                        // lane takes the refusal of a later lane's attach
+                        // for the image's last lane only when no
+                        // `ImageUnavailable` preceded it in the broadcast
+                        // (karyos#1433). An announcement put off to a later
+                        // step would let a refusal precede it;
+                        // `a_retired_images_unavailable_precedes_the_refusal_of_its_lanes`
+                        // holds that, not the order within this arm.
                         self.announce_image(endpoint, &handle, false);
                     }
                     if let Some(handle) = handle {

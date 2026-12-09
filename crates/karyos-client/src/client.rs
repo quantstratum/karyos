@@ -3001,9 +3001,10 @@ impl<C: Connection> Client<C> {
         // - The image has no such lane. Every lane it has is attached, and
         //   the image is handed over.
         // - The image retired. The driver announces `ImageUnavailable` to
-        //   this subscription and then marks every lane of the image
-        //   retiring, in one step, so the event precedes the refusal in the
-        //   broadcast, which responses and events share
+        //   this subscription in the step that retires the image's lanes,
+        //   and serves no command within that step, so the event precedes
+        //   every refusal the retirement causes in the broadcast, which
+        //   responses and events share
         //   (`a_retired_images_unavailable_precedes_the_refusal_of_its_lanes`
         //   in `karyos-driver`). The event cannot go unsent while the
         //   refusal is sent: an event is dropped only by a broadcast that

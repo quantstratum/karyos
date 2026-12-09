@@ -3052,11 +3052,41 @@ fn a_subscription_of_every_lane_reads_each_lane_of_a_udp_image() {
         "{retired:?}"
     );
     assert_eq!(retired[0].lane, Lane::ZERO);
+    // A retirement's changes enter the queue together: one reported lane
+    // by lane waits as one entry and moves to the queue whole, and a drain
+    // takes all that is queued (`a_retirement_of_every_lane_enters_the_queue_whole`
+    // of `karyos-client` holds that). So this first drain that brings a
+    // change brings the whole retirement, never a prefix of it: one change
+    // when no lane ended otherwise than at a clean end of stream, or one
+    // per lane in lane order, each with its lane's end, when one did.
     let lanes: Vec<u8> = retired.iter().map(|change| change.lane.get()).collect();
-    assert!(
-        lanes == [0] || lanes == [0, 1, 2, 3],
-        "one change, or one per lane in lane order: {retired:?}"
-    );
+    let ends: Vec<_> = retired
+        .iter()
+        .map(|change| change.end.map(|end| end.reason))
+        .collect();
+    let clean = |end: &Option<karyos_sys::log_buffer::SealReason>| {
+        matches!(end, Some(karyos_sys::log_buffer::SealReason::EndOfStream))
+    };
+    if lanes == [0] {
+        assert!(
+            ends[0].is_none() || clean(&ends[0]),
+            "one change for an end that is not a clean end of stream: {retired:?}"
+        );
+    } else {
+        assert_eq!(lanes, [0, 1, 2, 3], "{retired:?}");
+        assert!(
+            !ends.iter().all(clean),
+            "a change per lane for a clean end of stream: {retired:?}"
+        );
+    }
+    // Nothing follows it: more services and drains bring no further change.
+    let mut rounds = 0u32;
+    until(&mut [&mut subscriber, &mut publisher], || {
+        reading.image_changes(&mut |change| retired.push(change));
+        rounds += 1;
+        rounds > 200
+    });
+    assert_eq!(retired.len(), lanes.len(), "{retired:?}");
     assert_eq!(reading.image_changes_lost(), 0);
 }
 
