@@ -197,7 +197,9 @@ pub(crate) struct ImagePoll {
     /// A lane stopped at the seal of a mapping that has a successor.
     pub(crate) stopped_at_seal: bool,
     /// The first failed lane and the error it ended with; reported by
-    /// every poll.
+    /// every poll. A failed lane ends the subscription: the poll in which
+    /// it failed says no lane's report (`stopped` is `None`), and each
+    /// later poll serves nothing and says nothing.
     pub(crate) failed: Option<(Lane, ClientError)>,
 }
 
@@ -1058,6 +1060,14 @@ impl<T: TermBytes> AggregateSubscription<T> {
     /// last one said, so no lane's report waits behind another's for
     /// more polls than there are lanes.
     ///
+    /// A lane that fails ends the subscription with its error, as a failed
+    /// subscription of one lane ends: the poll in which it failed reports
+    /// what the lanes delivered and the failure, and no lane's report;
+    /// each later poll serves nothing, says nothing and reports the
+    /// failure again. So no other lane's overrun, skipped range or end is
+    /// said by a poll that fails, where its caller would read it as the
+    /// failed lane's.
+    ///
     /// Never allocates, frees or unmaps, at a lane's end and at a cutover
     /// included: what a lane leaves goes to the bin
     /// ([`AggregateSubscription::leftovers`]).
@@ -1069,6 +1079,27 @@ impl<T: TermBytes> AggregateSubscription<T> {
             work: u32::MAX,
             bytes: u64::MAX,
         };
+        // A lane failed in an earlier poll: the subscription is over with
+        // that error. Nothing more is served or said of any lane; what a
+        // lane left and the bin could not take then is still handed to it.
+        let failed = self.lanes.iter().find_map(|lane| match lane.end {
+            Some(LaneEnd::Failed(error)) => Some((lane.lane, error)),
+            _ => None,
+        });
+        if failed.is_some() {
+            for lane in &mut self.lanes {
+                if lane.left.iter().any(Option::is_some) {
+                    lane.leave();
+                }
+            }
+            return ImagePoll {
+                delivered: 0,
+                stopped: None,
+                again: false,
+                stopped_at_seal: false,
+                failed,
+            };
+        }
         let (_, progress) = self.run(&mut handler, budget, u64::from(limit), hold, true);
         // Within `limit`, a u32.
         let delivered = u32::try_from(progress.delivered).unwrap_or(u32::MAX);
@@ -1086,6 +1117,12 @@ impl<T: TermBytes> AggregateSubscription<T> {
                 poll.failed.get_or_insert((lane.lane, error));
             }
             every_lane_ended &= lane.end.is_some();
+        }
+        // A lane failed in this poll: it says no lane's report, which its
+        // caller would read as the failed lane's, and no later poll says
+        // one.
+        if poll.failed.is_some() {
+            return poll;
         }
         // The report this poll says: in turn, from the lane after the one
         // whose report the last poll said.

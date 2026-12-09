@@ -448,8 +448,9 @@ pub struct PollError {
     /// The failure.
     pub cause: ClientError,
     /// The lane that failed, for a subscription of every lane
-    /// (karyos#1433): its other lanes delivered what `summary` counts.
-    /// `None` for a subscription of one lane.
+    /// (karyos#1433): its other lanes delivered what `summary` counts,
+    /// and `summary` reports nothing else. `None` for a subscription of
+    /// one lane.
     pub lane: Option<Lane>,
 }
 

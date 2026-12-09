@@ -702,6 +702,75 @@ fn an_overrun_not_said_yet_is_not_replaced_by_the_next() {
     assert!(fourth.stopped.is_none(), "{:?}", fourth.stopped);
 }
 
+/// karyos#1433: once a lane has failed the subscription is over with its
+/// error, as a failed subscription of one lane is. Lane 1 fails (a frame
+/// above every charge of its profile). What lane 0 then holds is not
+/// delivered, and its overrun and its end are said by no poll, so nothing
+/// of lane 0 is read as the failed lane's.
+#[test]
+fn after_a_lane_failed_no_poll_serves_or_says_anything_of_another() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, SealReason};
+    let one = Lane::try_new(1).unwrap();
+    let open = publication_lane(Lane::ZERO);
+    let mut open_conductor = open.conductor_owned().unwrap();
+    let first = ClientSubscription::new(open_conductor.subscribe(Role::Optional).unwrap());
+    let mut open_publication = open.publication_owned().unwrap().unwrap();
+    let corrupt = publication_lane(one);
+    let mut corrupt_conductor = corrupt.conductor_owned().unwrap();
+    let second = ClientSubscription::new(corrupt_conductor.subscribe(Role::Optional).unwrap());
+    let mut corrupt_publication = corrupt.publication_owned().unwrap().unwrap();
+    assert!(matches!(
+        corrupt_publication
+            .append(&[7; 1000], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+    let mut aggregate =
+        AggregateSubscription::of_stream(profile, vec![(Lane::ZERO, first), (one, second)])
+            .map_err(|refused| refused.error)
+            .unwrap();
+    let mut delivered = 0u32;
+    let mut poll = |aggregate: &mut AggregateSubscription<_>| {
+        aggregate.poll_image(
+            |_, _, _| {
+                delivered += 1;
+                true
+            },
+            8,
+            false,
+        )
+    };
+    let over = |poll: &ImagePoll| {
+        matches!(
+            poll.failed,
+            Some((lane, ClientError::Sys(SysError::CorruptTerm { .. }))) if lane == one
+        ) && poll.stopped.is_none()
+            && !poll.again
+            && poll.delivered == 0
+    };
+    assert!(over(&poll(&mut aggregate)));
+    // A message its profile would serve waits on lane 0: not delivered.
+    assert!(matches!(
+        open_publication
+            .append(&[1; 100], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    let _ = open_conductor.duty_cycle().unwrap();
+    assert!(over(&poll(&mut aggregate)));
+    // Lane 0 is overrun: not said.
+    lap(&mut open_publication, &mut open_conductor);
+    assert!(over(&poll(&mut aggregate)));
+    // Lane 0 ends: not said.
+    open_conductor
+        .seal_with_reason(SealReason::EndOfStream)
+        .unwrap();
+    let _ = open_conductor.duty_cycle().unwrap();
+    assert!(over(&poll(&mut aggregate)));
+    assert_eq!(delivered, 0);
+}
+
 /// One lane of a facade's aggregate over `buffer`, with its bin.
 fn one_lane(
     subscription: ClientSubscription,

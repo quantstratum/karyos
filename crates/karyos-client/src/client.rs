@@ -213,10 +213,14 @@ impl SubscriptionOptions {
     ///   image has, that lane, retired, with the lane's end when it ended
     ///   at a seal;
     /// - a lane that fails (an error the poll of a subscription of one
-    ///   lane would return) fails the subscription's poll, and each later
-    ///   one, after what the other lanes delivered: the error names the
-    ///   lane ([`PollError::lane`]), and no image change is queued for
-    ///   it. The same holds of a lane of an image;
+    ///   lane would return) fails the subscription's poll, after what the
+    ///   other lanes delivered in it, and the subscription is over, as a
+    ///   failed subscription of one lane is: each later poll returns that
+    ///   error and neither delivers nor reports anything of any lane. The
+    ///   error names the lane ([`PollError::lane`]) and its summary counts
+    ///   deliveries alone: a report another lane had not had said yet is
+    ///   not said, and no image change is queued for the failed lane. The
+    ///   same holds of the lanes of an image;
     /// - once every lane has ended the subscription is over: each later
     ///   poll reports the end of lane 0 with no lane, as the poll of a
     ///   subscription of one lane reports its stream's end;
@@ -1614,7 +1618,8 @@ impl<T: TermBytes> ImageReader<T> {
     /// messages delivered over all the lanes, and what the first lane with
     /// more to report than deliveries reports, with that lane. A lane that
     /// failed fails the poll, after the deliveries of the others, and the
-    /// error names it ([`PollError::lane`]).
+    /// error names it ([`PollError::lane`]); its summary counts those
+    /// deliveries and reports nothing of another lane.
     #[expect(clippy::result_large_err, reason = "as ClientSubscription::poll")]
     fn poll_lanes<H>(
         lanes: &mut AggregateSubscription<T>,
@@ -5053,7 +5058,9 @@ mod tests {
     /// of every lane with its error, which names the lane, on that poll
     /// and on each later one. Lane 1 holds a frame above every charge of
     /// its profile, which a poll of that lane alone reports as a corrupt
-    /// term.
+    /// term. Lane 0 ends at its seal in the poll in which lane 1 fails:
+    /// the error's summary says nothing of that end, which its caller
+    /// would read as the failed lane's.
     #[test]
     fn a_failed_lane_fails_the_poll_and_the_error_names_it() {
         use karyos_protocol::lanes::drr::DrrConfig;
@@ -5085,8 +5092,9 @@ mod tests {
                 .unwrap(),
             AppendOutcome::Appended { .. }
         ));
+        let ended = Some(karyos_sys::log_buffer::SealReason::EndOfStream);
         let lanes = vec![
-            (Lane::ZERO, sealed_lane(2, Lane::ZERO, None)),
+            (Lane::ZERO, sealed_lane(2, Lane::ZERO, ended)),
             (one, failing),
         ];
         let profile = DrrConfig::new(&[256, 256], 256).unwrap();
@@ -5101,7 +5109,7 @@ mod tests {
                 panic!("a poll over a failed lane did not fail");
             };
             assert_eq!(error.lane, Some(one));
-            assert_eq!(error.summary.delivered, 0);
+            assert_eq!(error.summary, PollSummary::default());
             assert!(matches!(
                 error.cause,
                 ClientError::Sys(karyos_sys::SysError::CorruptTerm { .. })
