@@ -170,8 +170,18 @@ impl Reader {
 /// that name the lane, and an overrun the reader rejoined after or a
 /// skipped range answers `Ok` and is reported to C by nothing but the jump
 /// in that lane's positions.
+///
+/// A subscription of every lane of a `karyos:ipc` stream (karyos#1433)
+/// reports one lane's stop with that lane: the other lanes go on, so it
+/// gives none, and the lane's end is an image change of image 0. Once
+/// every lane has ended the stop is the subscription's own, lane 0's,
+/// with no lane, and gives its status as a stream subscription's does.
 fn stop_status(poll: &SubscriptionPoll, network: bool) -> Option<Status> {
-    summary_status(&poll.stopped.as_ref()?.summary, network)
+    let stop = poll.stopped.as_ref()?;
+    if !network && stop.lane.is_some() {
+        return None;
+    }
+    summary_status(&stop.summary, network)
 }
 
 /// [`stop_status`], of the summary of the poll's stop.
@@ -216,10 +226,12 @@ pub(crate) enum End {
 
 /// The end a stopped poll reports, for a stream subscription.
 fn end_of(poll: &SubscriptionPoll, network: bool) -> Option<End> {
-    let summary = &poll.stopped.as_ref()?.summary;
-    if network {
+    let stop = poll.stopped.as_ref()?;
+    // One lane's stop of a subscription of every lane is not its end.
+    if network || stop.lane.is_some() {
         return None;
     }
+    let summary = &stop.summary;
     if let Some(overrun) = summary.closed_by_overrun {
         Some(End::ClosedByOverrun {
             position: overrun.from,

@@ -31,7 +31,7 @@ use karyos_sys::log_buffer::{
 use karyos_sys::term_bytes::{HeapTerms, TermBytes};
 
 use crate::error::ClientError;
-use crate::generation::{GenerationLink, Next, Successor};
+use crate::generation::{GenerationLink, Next, Retired, RetiredHandle, Successor};
 use crate::link::{Export, Lease, Origin};
 use crate::loss::LossReporter;
 use crate::subscription::{
@@ -554,9 +554,57 @@ impl<T: TermBytes> LaneState<T> {
                 self.base = base;
                 Some(true)
             }
-            // A remote successor needs the IPC path, outside l3 (a network
-            // image, the one aggregate a remote client reads, is never
-            // reconfigured); a successor of another kind is a driver bug.
+            // A remote successor is activated here, as a stream
+            // subscription's is (karyos#1433: a remote client reads every
+            // lane of a `karyos:ipc` stream, which is reconfigured). The
+            // reader moves to it with the buffer prepared for it, and the
+            // predecessor waits in the link for the control path, so the
+            // move neither allocates nor frees.
+            Next::Moved {
+                base,
+                successor:
+                    Successor::PreparedSubscription {
+                        prepared,
+                        scratch,
+                        export,
+                    },
+            } => match prepared.activate() {
+                Ok(inner) => {
+                    let reader = self.reader.as_mut()?;
+                    let (predecessor, assembly) = reader.replace(inner, scratch);
+                    let predecessor_export = self._export.replace(export);
+                    self.base = base;
+                    link.retire(Retired {
+                        _handle: Some(RetiredHandle::Subscription {
+                            inner: predecessor,
+                            scratch: assembly,
+                        }),
+                        _export: predecessor_export,
+                    });
+                    Some(true)
+                }
+                // The driver's fence won: this mapping is the last.
+                Err(refused) => {
+                    link.fail_activation(match refused.prepared {
+                        Some(prepared) => Retired {
+                            _handle: Some(RetiredHandle::Successor(
+                                Successor::PreparedSubscription {
+                                    prepared,
+                                    scratch,
+                                    export,
+                                },
+                            )),
+                            _export: None,
+                        },
+                        None => Retired {
+                            _handle: None,
+                            _export: Some(export),
+                        },
+                    });
+                    None
+                }
+            },
+            // A successor of another kind is a driver bug: never used.
             Next::Moved { .. } | Next::End => None,
         }
     }
@@ -800,6 +848,11 @@ impl<T: TermBytes> AggregateSubscription<T> {
         let reported = reported.or_else(|| self.lanes.first().filter(|_| every_lane_ended));
         poll.stopped = reported.map(|lane| (lane.lane, lane.summary(delivered)));
         poll
+    }
+
+    /// The session of the stream its lanes are of; 0 with no lane.
+    pub(crate) fn session_id(&self) -> i32 {
+        self.lanes.first().map_or(0, |lane| lane.session_id)
     }
 
     /// Moves each lane a holding poll left at its mapping's seal to its

@@ -43,7 +43,9 @@
 //! cutovers, the heartbeats and the images of network subscriptions are
 //! served there.
 //!
-//! A `karyos:ipc` subscription reads the only stream of its id. A
+//! A `karyos:ipc` subscription reads the only stream of its id: lane 0,
+//! or every lane the stream configures
+//! ([`SubscriptionLanes::Every`]). A
 //! `karyos:udp` subscription reads the images the driver announces for it
 //! (`ImageAvailable`), each attached by its registration as it arrives
 //! and dropped when it retires (`ImageUnavailable`), and polls them in
@@ -110,14 +112,14 @@ pub const DEFAULT_MAX_IMAGES: usize = 8;
 pub const DEFAULT_MAX_PENDING: usize = 64;
 
 /// How a subscription reads ([`Client::add_subscription_with`]): its
-/// role, what follows an overrun, and which lanes of a network
-/// subscription's images it reads. The default is what
+/// role, what follows an overrun, and which lanes of its stream, or of a
+/// network subscription's images, it reads. The default is what
 /// [`Client::add_subscription`] takes: a required reader of the first
 /// lane, rejoining at the head.
-/// A network subscription refuses a snapshot policy (or a replay
-/// whose secondary is one) with [`ClientError::InvalidOptions`]: each of
-/// its images takes a copy of the policy, and a snapshot source serves one
-/// subscription.
+/// A network subscription, and a subscription of every lane, refuse a
+/// snapshot policy (or a replay whose secondary is one) with
+/// [`ClientError::InvalidOptions`]: each image, and each lane, takes a
+/// copy of the policy, and a snapshot source serves one subscription.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct SubscriptionOptions {
@@ -141,12 +143,12 @@ pub enum SubscriptionLanes {
     /// delivered to it.
     #[default]
     First,
-    /// Every lane, of each image of a `karyos:udp` subscription. Each lane
-    /// keeps its own order; a poll serves the lanes of an image in deficit
-    /// round robin order over their frames, lane 0 first, and no order is
-    /// promised between two messages of different lanes. A `karyos:ipc`
-    /// subscription reads lane 0 of its stream and refuses this
-    /// ([`ClientError::InvalidOptions`]).
+    /// Every lane: of each image of a `karyos:udp` subscription, or of the
+    /// stream of a `karyos:ipc` one. Each lane keeps its own order; a poll
+    /// serves the lanes of an image, or of the stream, in deficit round
+    /// robin order over their frames, lane 0 first, each lane with a
+    /// quantum of four of its largest frames, and no order is promised
+    /// between two messages of different lanes.
     Every,
 }
 
@@ -190,10 +192,31 @@ impl SubscriptionOptions {
     ///   stream, one more change follows per further lane, in lane order:
     ///   the same image, retired, naming that lane and carrying its end.
     ///
-    /// [`Client::add_subscription_with`] refuses
-    /// [`SubscriptionLanes::Every`] on a `karyos:ipc` URI with
-    /// [`ClientError::InvalidOptions`]: a `karyos:ipc` subscription reads
-    /// lane 0 of its stream.
+    /// With [`SubscriptionLanes::Every`] a `karyos:ipc` subscription
+    /// attaches every lane its stream configures, all of them or none. A
+    /// URI that names a count (`lanes=`) names the stream's: another
+    /// count is refused ([`ClientError::Refused`] with `LaneMismatch`,
+    /// its detail the lanes the stream configures) and nothing stays
+    /// attached. It is one stream, with no image:
+    ///
+    /// - each message names its lane and its position in that lane;
+    /// - a poll that reports more than deliveries for one lane (an
+    ///   overrun, a skipped range, that lane's end) names the lane
+    ///   ([`ImageStop::lane`]) and ends there, so each lane's report is
+    ///   some poll's and none is dropped. A lane that ended leaves the
+    ///   other lanes reading;
+    /// - a lane's end is also an image change
+    ///   ([`Subscription::next_image_change`]): `image_id` 0, which no
+    ///   image has, that lane, retired, with the lane's end when it ended
+    ///   at a seal;
+    /// - once every lane has ended the subscription is over: each later
+    ///   poll reports the end of lane 0 with no lane, as the poll of a
+    ///   subscription of one lane reports its stream's end;
+    /// - each lane follows a reconfiguration of the stream to its
+    ///   successor mapping, as a subscription of one lane does;
+    /// - it cannot recover an overrun from an Archive
+    ///   ([`Subscription::rejoin_with`] refuses it): a replay serves one
+    ///   lane.
     #[must_use]
     pub fn with_lanes(mut self, lanes: SubscriptionLanes) -> Self {
         self.lanes = lanes;
@@ -484,7 +507,9 @@ pub struct SubscriptionPoll {
 #[non_exhaustive]
 pub struct ImageChange {
     /// The image's attach id: a session retired and announced again is
-    /// another image.
+    /// another image. It is never 0 for an image; 0 is the change of a
+    /// lane's end of a subscription of every lane of a `karyos:ipc`
+    /// stream ([`SubscriptionLanes::Every`]), which has no image.
     pub image_id: u64,
     /// Its session.
     pub session_id: i32,
@@ -607,7 +632,9 @@ pub struct ImageStop {
     pub session_id: Option<i32>,
     /// The image's lane, for a network subscription: lane 0, or, for a
     /// subscription of every lane ([`SubscriptionLanes::Every`]), the lane whose
-    /// poll stopped.
+    /// poll stopped. For a subscription of every lane of a `karyos:ipc`
+    /// stream, the lane that reports; `None` once every lane has ended,
+    /// when the stop is the subscription's own end, lane 0's.
     pub lane: Option<karyos_sys::frame::Lane>,
     /// The image's registration, for a network subscription (ADR-0089):
     /// it tells two images of one alias apart, which `session_id` does not.
@@ -754,6 +781,17 @@ pub trait Connection: sealed::Sealed {
     fn add_subscription(
         &mut self,
         stream: StreamKey,
+        role: SubscriberRole,
+    ) -> Result<u64, ConductorError>;
+
+    /// Attaches to lane `lane` of the aggregate of the `karyos:ipc`
+    /// stream `stream`. A lane the stream does not configure is refused
+    /// as an unknown stream.
+    #[doc(hidden)]
+    fn add_subscription_on_lane(
+        &mut self,
+        stream: StreamKey,
+        lane: karyos_sys::frame::Lane,
         role: SubscriberRole,
     ) -> Result<u64, ConductorError>;
 
@@ -937,6 +975,15 @@ impl Connection for ClientConductor {
         role: SubscriberRole,
     ) -> Result<u64, ConductorError> {
         ClientConductor::add_subscription(self, stream, role)
+    }
+
+    fn add_subscription_on_lane(
+        &mut self,
+        stream: StreamKey,
+        lane: karyos_sys::frame::Lane,
+        role: SubscriberRole,
+    ) -> Result<u64, ConductorError> {
+        ClientConductor::add_subscription_on_lane(self, stream, lane, role)
     }
 
     fn add_image_subscription(
@@ -1138,6 +1185,15 @@ impl Connection for crate::ipc::RemoteClient {
         role: SubscriberRole,
     ) -> Result<u64, ConductorError> {
         crate::ipc::RemoteClient::add_subscription(self, stream, role)
+    }
+
+    fn add_subscription_on_lane(
+        &mut self,
+        stream: StreamKey,
+        lane: karyos_sys::frame::Lane,
+        role: SubscriberRole,
+    ) -> Result<u64, ConductorError> {
+        crate::ipc::RemoteClient::add_subscription_on_lane(self, stream, lane, role)
     }
 
     fn add_image_subscription(
@@ -2191,6 +2247,110 @@ impl<C: Connection> Client<C> {
         }
     }
 
+    /// The subscription of every lane of the `karyos:ipc` stream whose
+    /// lane 0 is `first` (karyos#1433): lanes 1 and above are attached
+    /// one after another until the stream configures no more. A count the
+    /// URI named must be the stream's: the driver checks it for a
+    /// publication alone, so it is checked here, with the driver's code
+    /// and detail (`LaneMismatch`, the lanes the stream configures). All
+    /// or nothing: when a lane or the count is refused, the lanes already
+    /// granted are released. Each lane takes a copy of `rejoin`.
+    fn every_lane(
+        &mut self,
+        first: ClientSubscription<C::Terms>,
+        role: SubscriberRole,
+        rejoin: Option<&RejoinPolicy>,
+        named: Option<u8>,
+    ) -> Result<Subscription<C::Terms>, ClientError> {
+        let with_policy = |subscription: ClientSubscription<C::Terms>| match rejoin
+            .and_then(RejoinPolicy::duplicate)
+        {
+            Some(policy) => subscription.with_rejoin(policy),
+            None => subscription,
+        };
+        let stream = first.stream_key();
+        let count = karyos_sys::frame::Lane::COUNT;
+        let mut lanes = Vec::with_capacity(usize::from(count));
+        lanes.push((karyos_sys::frame::Lane::ZERO, with_policy(first)));
+        let mut refused = stream.is_none().then_some(ClientError::Unknown);
+        for index in 1..count {
+            let Some(stream) = stream else {
+                break;
+            };
+            let granted = match karyos_sys::frame::Lane::try_new(index) {
+                Ok(lane) => self
+                    .lane_subscription(stream, lane, role)
+                    .map(|granted| granted.map(|subscription| (lane, subscription))),
+                Err(_) => Err(ClientError::Unknown),
+            };
+            match granted {
+                Ok(Some((lane, subscription))) => lanes.push((lane, with_policy(subscription))),
+                // The stream configures no more lanes.
+                Ok(None) => break,
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+            }
+        }
+        if refused.is_none()
+            && let Some(named) = named
+            && usize::from(named) != lanes.len()
+        {
+            refused = Some(ClientError::Refused {
+                code: ErrorCode::LaneMismatch,
+                detail: lanes.len() as u64,
+            });
+        }
+        // The lanes are served as an image's are: each with a quantum of
+        // four of its largest frames.
+        let profile = match refused {
+            None => crate::aggregate::image_profile(&lanes).ok_or(ClientError::Unknown),
+            Some(error) => Err(error),
+        };
+        match profile {
+            Ok(profile) => Ok(Subscription {
+                kind: Kind::Lanes(Box::new(Lanes::new(AggregateSubscription::new(
+                    profile, lanes,
+                )?))),
+            }),
+            Err(error) => {
+                for (_, subscription) in lanes {
+                    release_handle(
+                        &mut self.connection,
+                        &mut self.pending_releases,
+                        &mut self.subscription_releases_failed,
+                        subscription,
+                    );
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The subscription of `lane` of the `karyos:ipc` stream `stream`;
+    /// `None` when the stream does not configure the lane.
+    fn lane_subscription(
+        &mut self,
+        stream: StreamKey,
+        lane: karyos_sys::frame::Lane,
+        role: SubscriberRole,
+    ) -> Result<Option<ClientSubscription<C::Terms>>, ClientError> {
+        let sequence = self
+            .connection
+            .add_subscription_on_lane(stream, lane, role)?;
+        match self.wait(sequence)? {
+            Found::Outcome(outcome) => match *outcome {
+                Outcome::Refused {
+                    code: ErrorCode::UnknownStream,
+                    ..
+                } => Ok(None),
+                other => self.connection.subscription(other).map(Some),
+            },
+            Found::Network(..) => Err(ClientError::Unknown),
+        }
+    }
+
     /// The exclusive publication of `lane` of `stream`; `None` when the
     /// stream does not configure the lane.
     fn lane_grant(
@@ -2265,6 +2425,16 @@ impl<C: Connection> Client<C> {
         match subscription.kind {
             Kind::Stream(subscription) => {
                 self.release(*subscription);
+            }
+            Kind::Lanes(lanes) => {
+                for subscription in lanes.lanes.into_subscriptions() {
+                    release_handle(
+                        &mut self.connection,
+                        &mut self.pending_releases,
+                        &mut self.subscription_releases_failed,
+                        subscription,
+                    );
+                }
             }
             // Its images go to the client's release bin as it drops.
             Kind::Images(images) => drop(images),
@@ -2345,11 +2515,6 @@ impl<C: Connection> Client<C> {
         let network = uri.starts_with("karyos:udp");
         let reads = match lanes {
             SubscriptionLanes::First => Reads::First,
-            SubscriptionLanes::Every if !network => {
-                return Err(ClientError::InvalidOptions {
-                    reason: "every lane is read of a network image, not of a karyos:ipc stream",
-                });
-            }
             // The URI's lane count when it names one; a URI that does not
             // parse is refused by the driver below.
             SubscriptionLanes::Every => Reads::Every {
@@ -2361,6 +2526,11 @@ impl<C: Connection> Client<C> {
         if network && rejoin.duplicate().is_none() {
             return Err(ClientError::InvalidOptions {
                 reason: "a snapshot rejoin serves one stream, not a network subscription's images",
+            });
+        }
+        if reads != Reads::First && rejoin.duplicate().is_none() {
+            return Err(ClientError::InvalidOptions {
+                reason: "a snapshot rejoin serves one lane, not every lane of a stream",
             });
         }
         // The context's build checked it for a subscription of the first
@@ -2390,8 +2560,12 @@ impl<C: Connection> Client<C> {
         match found? {
             Found::Outcome(outcome) => {
                 let subscription = self.connection.subscription(*outcome)?;
-                let subscription = match unclaimed {
-                    Some((_, rejoin, _)) => subscription.with_rejoin(rejoin),
+                let rejoin = unclaimed.map(|(_, rejoin, _)| rejoin);
+                if let Reads::Every { named } = reads {
+                    return self.every_lane(subscription, role, rejoin.as_ref(), named);
+                }
+                let subscription = match rejoin {
+                    Some(rejoin) => subscription.with_rejoin(rejoin),
                     None => subscription,
                 };
                 Ok(Subscription {
@@ -3241,7 +3415,94 @@ pub struct Subscription<T: TermBytes> {
 #[derive(Debug)]
 enum Kind<T: TermBytes> {
     Stream(Box<ClientSubscription<T>>),
+    /// Every lane of one `karyos:ipc` stream.
+    Lanes(Box<Lanes<T>>),
     Images(Images<T>),
+}
+
+/// Every lane of one `karyos:ipc` stream, read as one subscription
+/// ([`SubscriptionLanes::Every`]).
+#[derive(Debug)]
+struct Lanes<T: TermBytes> {
+    lanes: AggregateSubscription<T>,
+    /// The ends of its lanes not yet taken as image changes
+    /// ([`Subscription::next_image_change`]), oldest first: one per lane
+    /// at most, so reserved for them all and never full.
+    ends: std::collections::VecDeque<ImageChange>,
+}
+
+impl<T: TermBytes> Lanes<T> {
+    fn new(lanes: AggregateSubscription<T>) -> Self {
+        Self {
+            lanes,
+            ends: std::collections::VecDeque::with_capacity(usize::from(
+                karyos_sys::frame::Lane::COUNT,
+            )),
+        }
+    }
+
+    /// One poll of the lanes: with `hold`, without moving to a successor
+    /// mapping. What one lane reports names it, and its end is queued as
+    /// an image change; the stream's end, said again by each poll once
+    /// every lane has ended, is lane 0's and names no lane, as a stream
+    /// subscription's. Never allocates.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error carries the poll error by value, as ClientSubscription::poll does, so a failed poll reports its progress"
+    )]
+    fn poll<H>(
+        &mut self,
+        handler: H,
+        limit: MessageLimit,
+        hold: bool,
+    ) -> Result<SubscriptionPoll, SubscriptionError>
+    where
+        H: FnMut(&[u8], MessageInfo) -> bool,
+    {
+        let (summary, reported) =
+            match ImageReader::poll_lanes(&mut self.lanes, handler, limit, hold) {
+                Ok(polled) => polled,
+                Err(error) => {
+                    return Err(SubscriptionError::Poll {
+                        session_id: None,
+                        image: None,
+                        delivered: error.summary.delivered,
+                        error,
+                    });
+                }
+            };
+        let lane = reported.lane.filter(|_| !reported.again);
+        let ended = summary.closed.is_some()
+            || summary.revoked.is_some()
+            || summary.closed_by_overrun.is_some();
+        if let Some(lane) = lane
+            && ended
+            && self.ends.len() < self.ends.capacity()
+        {
+            self.ends.push_back(ImageChange {
+                image_id: 0,
+                session_id: self.lanes.session_id(),
+                lane,
+                available: false,
+                registration: None,
+                end: summary
+                    .closed
+                    .zip(summary.close_reason)
+                    .map(|(position, reason)| ImageEnd::new(reason, Some(position))),
+                join_loss: None,
+            });
+        }
+        Ok(SubscriptionPoll {
+            delivered: summary.delivered,
+            stopped_at_seal: summary.stopped_at_seal,
+            stopped: stopped(&summary).then_some(ImageStop {
+                session_id: None,
+                lane,
+                image: None,
+                summary,
+            }),
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -3319,7 +3580,7 @@ impl<T: TermBytes> Subscription<T> {
     #[must_use]
     pub fn registration(&self) -> Option<u64> {
         match &self.kind {
-            Kind::Stream(_) => None,
+            Kind::Stream(_) | Kind::Lanes(_) => None,
             Kind::Images(images) => Some(images.registration),
         }
     }
@@ -3333,7 +3594,7 @@ impl<T: TermBytes> Subscription<T> {
     #[must_use]
     pub fn bound_address(&self) -> Option<SocketAddr> {
         match &self.kind {
-            Kind::Stream(_) => None,
+            Kind::Stream(_) | Kind::Lanes(_) => None,
             Kind::Images(images) => images.bound,
         }
     }
@@ -3347,7 +3608,7 @@ impl<T: TermBytes> Subscription<T> {
     #[must_use]
     pub fn image_count(&self) -> usize {
         match &self.kind {
-            Kind::Stream(_) => 1,
+            Kind::Stream(_) | Kind::Lanes(_) => 1,
             Kind::Images(images) => images.images.len(),
         }
     }
@@ -3357,7 +3618,7 @@ impl<T: TermBytes> Subscription<T> {
     #[must_use]
     pub fn images_refused(&self) -> u64 {
         match &self.kind {
-            Kind::Stream(_) => 0,
+            Kind::Stream(_) | Kind::Lanes(_) => 0,
             Kind::Images(images) => images.inbox.refused(),
         }
     }
@@ -3416,8 +3677,11 @@ impl<T: TermBytes> Subscription<T> {
     }
 
     /// The oldest image change not yet drained, taken: one at a time, as
-    /// [`Subscription::image_changes`] gives them all. `None` for a
-    /// stream or once none is left, which is not to say that
+    /// [`Subscription::image_changes`] gives them all. A subscription of
+    /// every lane of a `karyos:ipc` stream gives each lane's end here,
+    /// once, as a change of image 0 that names the lane
+    /// ([`SubscriptionOptions::with_lanes`]). `None` for a subscription
+    /// of one lane of a stream, or once none is left, which is not to say that
     /// [`Subscription::image_count`] has no move still to be reported:
     /// a change that waits comes at a later call. They come in the order
     /// they happened; [`Subscription::image_changes`] says when one waits,
@@ -3426,6 +3690,7 @@ impl<T: TermBytes> Subscription<T> {
     pub fn next_image_change(&mut self) -> Option<ImageChange> {
         match &mut self.kind {
             Kind::Stream(_) => None,
+            Kind::Lanes(lanes) => lanes.ends.pop_front(),
             Kind::Images(images) => {
                 images.adopt();
                 images.changes.pop_front()
@@ -3440,7 +3705,7 @@ impl<T: TermBytes> Subscription<T> {
     #[must_use]
     pub fn image_changes_lost(&self) -> u64 {
         match &self.kind {
-            Kind::Stream(_) => 0,
+            Kind::Stream(_) | Kind::Lanes(_) => 0,
             Kind::Images(images) => images.changes_lost,
         }
     }
@@ -3484,6 +3749,7 @@ impl<T: TermBytes> Subscription<T> {
                     error,
                 }),
             },
+            Kind::Lanes(lanes) => lanes.poll(&mut handler, limit, false),
             Kind::Images(images) => images.poll_taking(&mut handler, limit),
         }
     }
@@ -3524,6 +3790,7 @@ impl<T: TermBytes> Subscription<T> {
     pub fn adopt(&mut self) {
         match &mut self.kind {
             Kind::Stream(subscription) => subscription.advance(),
+            Kind::Lanes(lanes) => lanes.lanes.advance(),
             Kind::Images(images) => {
                 images.adopt();
                 for image in &mut images.images {
@@ -3544,6 +3811,7 @@ impl<T: TermBytes> Subscription<T> {
     pub fn max_message_length(&self) -> u32 {
         match &self.kind {
             Kind::Stream(subscription) => subscription.max_message_length(),
+            Kind::Lanes(lanes) => lanes.lanes.max_message_length(),
             Kind::Images(images) => images
                 .images
                 .iter()
@@ -3618,6 +3886,14 @@ impl<T: TermBytes> Subscription<T> {
                     error,
                 }),
             },
+            Kind::Lanes(lanes) => lanes.poll(
+                |bytes, info| {
+                    handler(bytes, info);
+                    true
+                },
+                limit,
+                hold,
+            ),
             Kind::Images(images) => {
                 if !hold {
                     images.adopt();
@@ -4595,6 +4871,131 @@ mod tests {
         assert_eq!(stop(), Some((Some(2), Some(1))));
         assert_eq!(stop(), Some((Some(1), Some(0))));
         assert_eq!(stop(), Some((Some(1), Some(0))));
+    }
+
+    /// A subscription of every lane of one `karyos:ipc` stream of session
+    /// `session`: one lane per entry of `seals`, as [`every_lane_image`]
+    /// makes them.
+    fn every_lane_stream(
+        session: i32,
+        seals: &[Option<karyos_sys::log_buffer::SealReason>],
+    ) -> Subscription<HeapTerms> {
+        let lanes: Vec<_> = (0u8..)
+            .zip(seals)
+            .map(|(lane, seal)| {
+                let lane = Lane::try_new(lane).unwrap();
+                (lane, sealed_lane(session, lane, *seal))
+            })
+            .collect();
+        let profile = crate::aggregate::image_profile(&lanes).unwrap();
+        let reader = AggregateSubscription::new(profile, lanes).unwrap();
+        Subscription {
+            kind: Kind::Lanes(Box::new(Lanes::new(reader))),
+        }
+    }
+
+    /// karyos#1433: a subscription of every lane of a `karyos:ipc` stream
+    /// reports a lane's end with its lane, one end per poll, and as an
+    /// image change of image 0 that names the lane. Three lanes ended
+    /// before the first poll and none is dropped; the lane still open
+    /// keeps the subscription open, so the polls after them report
+    /// nothing.
+    #[test]
+    fn a_stream_of_every_lane_reports_each_lanes_end_with_its_lane() {
+        use karyos_sys::log_buffer::SealReason;
+        let removed = Some(SealReason::StreamRemoved);
+        let mut reading = every_lane_stream(5, &[removed, None, removed, removed]);
+        let mut stops = Vec::new();
+        for _ in 0..5 {
+            let poll = reading.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+            stops.push(poll.stopped.map(|stop| {
+                assert_eq!((stop.session_id, stop.image), (None, None));
+                assert_eq!(stop.summary.close_reason, Some(SealReason::StreamRemoved));
+                stop.lane.map(Lane::get)
+            }));
+        }
+        assert_eq!(
+            stops,
+            [Some(Some(0)), Some(Some(2)), Some(Some(3)), None, None]
+        );
+        let mut ends = Vec::new();
+        while let Some(change) = reading.next_image_change() {
+            assert_eq!(
+                (change.image_id, change.session_id, change.available),
+                (0, 5, false)
+            );
+            assert!(change.registration.is_none() && change.join_loss.is_none());
+            assert_eq!(
+                change.end,
+                Some(ImageEnd::new(SealReason::StreamRemoved, Some(0)))
+            );
+            ends.push(change.lane.get());
+        }
+        assert_eq!(ends, [0, 2, 3]);
+        assert_eq!(
+            (reading.image_count(), reading.image_changes_lost()),
+            (1, 0)
+        );
+    }
+
+    /// karyos#1433: once every lane has ended the subscription is over.
+    /// The poll in which the last lane ends still names that lane; each
+    /// poll after it reports the end of lane 0 with no lane, as the poll
+    /// of a subscription of one lane reports its stream's end, and adds
+    /// no change.
+    #[test]
+    fn a_stream_of_every_lane_ends_once_every_lane_has_ended() {
+        use karyos_sys::log_buffer::SealReason;
+        let mut reading = every_lane_stream(
+            5,
+            &[
+                Some(SealReason::StreamRemoved),
+                Some(SealReason::EndOfStream),
+            ],
+        );
+        let stop = |reading: &mut Subscription<HeapTerms>| {
+            let stop = reading
+                .poll(|_, _| {}, MessageLimit::new(8))
+                .unwrap()
+                .stopped
+                .unwrap();
+            (stop.lane.map(Lane::get), stop.summary.close_reason)
+        };
+        assert_eq!(
+            stop(&mut reading),
+            (Some(0), Some(SealReason::StreamRemoved))
+        );
+        assert_eq!(stop(&mut reading), (Some(1), Some(SealReason::EndOfStream)));
+        for _ in 0..3 {
+            assert_eq!(stop(&mut reading), (None, Some(SealReason::StreamRemoved)));
+        }
+        let lanes: Vec<u8> = core::iter::from_fn(|| reading.next_image_change())
+            .map(|change| change.lane.get())
+            .collect();
+        assert_eq!(lanes, [0, 1]);
+    }
+
+    /// karyos#1433: a subscription of every lane cannot recover an overrun
+    /// from a replay, which serves one lane: `rejoin_with` refuses it and
+    /// hands it back, still reading.
+    #[test]
+    fn a_stream_of_every_lane_is_not_rejoinable() {
+        let reading = every_lane_stream(5, &[None, None]);
+        let refused = reading
+            .rejoin_with(
+                Box::new(Never),
+                crate::subscription::Secondary::RejoinAtHead,
+            )
+            .err()
+            .unwrap();
+        assert!(
+            matches!(refused.error, ClientError::InvalidOptions { .. }),
+            "{:?}",
+            refused.error
+        );
+        let mut reading = refused.subscription;
+        let poll = reading.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(poll.stopped.is_none());
     }
 
     /// karyos#1067 (Codex review of #1164): a retirement whose clean end is

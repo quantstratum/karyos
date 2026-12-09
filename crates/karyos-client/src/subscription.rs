@@ -991,6 +991,18 @@ impl<T: TermBytes> ClientSubscription<T> {
         self.inner.as_ref().map(|inner| inner.buffer().lane())
     }
 
+    /// The stream it reads, as the driver names it; `None` once it holds
+    /// no mapping.
+    pub(crate) fn stream_key(&self) -> Option<karyos_protocol::cnc::StreamKey> {
+        self.inner.as_ref().map(|inner| {
+            let config = inner.buffer().config();
+            karyos_protocol::cnc::StreamKey {
+                stream_id: config.stream_id,
+                session_id: config.session_id,
+            }
+        })
+    }
+
     /// Whether the rejoin policy closed the subscription.
     #[must_use]
     pub fn is_closed_by_overrun(&self) -> bool {
@@ -1670,6 +1682,116 @@ mod tests {
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
         drop(link.take_retired());
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// The remote subscription of [`remote_cutover`] as the one lane of an
+    /// aggregate, as a subscription of every lane holds it.
+    fn one_lane(subscription: ClientSubscription) -> crate::aggregate::AggregateSubscription {
+        let lanes = vec![(karyos_sys::frame::Lane::ZERO, subscription)];
+        let profile = crate::aggregate::image_profile(&lanes).unwrap();
+        crate::aggregate::AggregateSubscription::new(profile, lanes).unwrap()
+    }
+
+    /// karyos#1433: a lane of an aggregate that a remote client reads
+    /// activates its prepared successor at the seal, as a stream
+    /// subscription does. The poll that crosses the seal neither
+    /// allocates nor frees: the predecessor's handle, its assembly and its
+    /// export wait in the link for the control path.
+    #[test]
+    fn a_remote_lane_activates_its_prepared_successor_at_the_seal() {
+        let RemoteCutover {
+            link,
+            subscription,
+            successor,
+            mut publication,
+            cell,
+            detached,
+            ..
+        } = remote_cutover();
+        let mut lanes = one_lane(subscription);
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+        let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+        link.offer(
+            1 << 20,
+            Successor::PreparedSubscription {
+                prepared,
+                scratch,
+                export: Export::new(DropMark(Arc::clone(&detached))),
+            },
+        )
+        .unwrap();
+        let _ = publication
+            .append(b"after", AppendOptions::default())
+            .unwrap();
+        let mut seen = None;
+        let (poll, operations) = karyos_sys::alloc_count::count(|| {
+            lanes.poll_image(
+                |bytes, lane, info| {
+                    if bytes == b"after" {
+                        seen = Some((lane, info.position));
+                    }
+                    true
+                },
+                8,
+                false,
+            )
+        });
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none(), "{:?}", poll.stopped);
+        assert!(poll.failed.is_none(), "{:?}", poll.failed);
+        assert_eq!(poll.delivered, 1);
+        assert_eq!(seen, Some((karyos_sys::frame::Lane::ZERO, 1 << 20)));
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(link.take_retired());
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The lane reads on from the successor.
+        let _ = publication
+            .append(b"later", AppendOptions::default())
+            .unwrap();
+        let poll = lanes.poll_image(|bytes, _, _| bytes == b"later", 8, false);
+        assert_eq!(poll.delivered, 1);
+    }
+
+    /// karyos#1433: a remote lane whose successor the driver fenced ends
+    /// at its seal. A lane's end is its last step and frees what it held,
+    /// as it does for any lane: the prepared handle and its export, which
+    /// waited in the link, go with it; the lane's own export stays with
+    /// its handle until that is released.
+    #[test]
+    fn a_remote_lane_whose_successor_was_fenced_ends() {
+        let RemoteCutover {
+            link,
+            subscription,
+            successor,
+            mut conductor,
+            cell,
+            detached,
+            ..
+        } = remote_cutover();
+        let mut lanes = one_lane(subscription);
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+        assert!(conductor.fence_subscriber(cell, 7));
+        let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+        link.offer(
+            1 << 20,
+            Successor::PreparedSubscription {
+                prepared,
+                scratch,
+                export: Export::new(DropMark(Arc::clone(&detached))),
+            },
+        )
+        .unwrap();
+        let poll = lanes.poll_image(|_, _, _| true, 8, false);
+        let (lane, summary) = poll.stopped.unwrap();
+        assert_eq!(lane, karyos_sys::frame::Lane::ZERO);
+        assert!(summary.closed.is_some(), "{summary:?}");
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(link.take_retired().is_none());
+        drop(lanes);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]

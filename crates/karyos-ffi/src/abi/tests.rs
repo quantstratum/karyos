@@ -340,6 +340,59 @@ const STREAM_CONFLATED: i32 = 1005;
 /// handles.
 const STREAM_CONFLATED_CONCURRENT: i32 = 1006;
 
+/// A stream of four lanes, of the driver [`driven_lanes`] drives.
+const STREAM_LANES: i32 = 1011;
+
+/// A driven driver with [`STREAM_LANES`], an aggregate of four lanes, and
+/// two conductors of it. The driver removes the aggregate once the
+/// returned flag is set, and clears the flag when it has.
+fn driven_lanes() -> (
+    Driven,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    karyos_client::ClientConductor,
+    karyos_client::ClientConductor,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut driver = EmbeddedDriver::with_config(karyos_driver::DriverConfig {
+        client_liveness_timeout: 3_600_000_000_000,
+        ..karyos_driver::DriverConfig::default()
+    })
+    .unwrap();
+    let stream = stream_config(STREAM_LANES);
+    let aggregate = driver
+        .add_aggregate(karyos_driver::AggregateConfig {
+            quanta: vec![u64::from(stream.buffer.mtu) * 4; 4],
+            stream,
+        })
+        .unwrap();
+    let ours = patient(driver.connect().unwrap());
+    let theirs = patient(driver.connect().unwrap());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let remove = std::sync::Arc::new(AtomicBool::new(false));
+    let (flag, asked) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&remove));
+    let thread = std::thread::spawn(move || {
+        while !flag.load(Ordering::Acquire) {
+            if asked.load(Ordering::Acquire) {
+                driver.remove_aggregate(&aggregate).unwrap();
+                asked.store(false, Ordering::Release);
+            }
+            let work = driver.do_work().unwrap();
+            if work == 0 {
+                idle();
+            }
+        }
+    });
+    (
+        Driven {
+            stop,
+            thread: Some(thread),
+        },
+        remove,
+        ours,
+        theirs,
+    )
+}
+
 /// A driven driver with the streams, and two conductors of it. Its clients
 /// are timed out only after an hour without a heartbeat: under Miri, a
 /// client a test has not used yet would otherwise be retired first.
@@ -2509,12 +2562,40 @@ fn an_older_headers_stream_options_are_filled_within_their_size() {
     }
 }
 
-/// karyos#1433: every lane is read of a network image. On `karyos:ipc` the
-/// client refuses `KARYOS_LANES_EVERY` (`InvalidOptions`):
-/// INVALID_ARGUMENT, and the same client then takes a subscription of the
-/// first lane of that stream.
+/// The image changes `subscription` has queued, taken into `changes`.
+fn take_image_changes(subscription: u64, changes: &mut Vec<ImageChange>) {
+    loop {
+        let mut change = ImageChange {
+            size: size_of_u32::<ImageChange>(),
+            session_id: 7,
+            image_id: 7,
+            lane: 7,
+            available: 7,
+            end_reason: 7,
+            reserved: 7,
+            end_position: 7,
+            seal_code: 7,
+            join_loss_from: 7,
+            join_loss_to: 7,
+        };
+        let mut has = 0;
+        // SAFETY: live, aligned out-parameters.
+        let status =
+            unsafe { karyos_subscription_next_image_change(subscription, &mut change, &mut has) };
+        assert_eq!(status, Status::Ok.code());
+        if has == 0 {
+            return;
+        }
+        changes.push(change);
+    }
+}
+
+/// karyos#1433: `KARYOS_LANES_EVERY` on a `karyos:ipc` stream of one lane
+/// reads that lane by the same calls, each message with lane 0, and
+/// queues no image change. It runs under Miri: the lanes' reader behind
+/// the C poll.
 #[test]
-fn add_with_refuses_every_lane_on_karyos_ipc() {
+fn add_with_every_lane_reads_a_one_lane_karyos_ipc_stream() {
     let (_driven, ours, _theirs) = driven();
     let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
         .unwrap()
@@ -2524,12 +2605,130 @@ fn add_with_refuses_every_lane_on_karyos_ipc() {
         ..subscription_defaults()
     };
     // SAFETY: a live local of its stated size.
-    let (status, _) = unsafe { add_subscription_with(client, STREAM, &every) };
-    assert_eq!(status, Status::InvalidArgument.code());
-    let first = subscription_defaults();
-    // SAFETY: as above.
-    let (status, subscription) = unsafe { add_subscription_with(client, STREAM, &first) };
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM, &every) };
     assert_eq!(status, Status::Ok.code());
+    let (_, publication) = add_publication(client);
+    assert_eq!(offer(publication, b"one").0, Status::Ok.code());
+    let mut seen = Seen::default();
+    let start = std::time::Instant::now();
+    while seen.messages.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3600));
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 1).0, Status::Ok.code());
+        idle();
+    }
+    assert_eq!(seen.messages, [b"one".to_vec()]);
+    assert_eq!(seen.infos[0].lane, 0);
+    let mut changes = Vec::new();
+    take_image_changes(subscription, &mut changes);
+    assert!(changes.is_empty());
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
+/// karyos#1433: `KARYOS_LANES_EVERY` on a `karyos:ipc` stream of four
+/// lanes. Each message comes with its lane. Once the stream is removed,
+/// the poll answers `KARYOS_OK` while a lane is still to end, and each
+/// lane's end is an image change of image 0 that names the lane and
+/// carries its end. Once every lane has ended the poll answers
+/// `KARYOS_E_CLOSED`, again and again, no change follows, and the end
+/// state is lane 0's.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn every_lane_of_a_karyos_ipc_stream_ends_once_every_lane_has_ended() {
+    use karyos_sys::frame::Lane;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let (_driven, remove, ours, theirs) = driven_lanes();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM_LANES, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let mut publisher = Client::with_conductor(theirs, test_context());
+    let mut publication = publisher
+        .add_exclusive_publication("karyos:ipc", karyos_client::StreamId::new(STREAM_LANES))
+        .unwrap();
+    assert_eq!(publication.lane_count(), 4);
+    let lanes = [0u8, 1, 2, 3].map(|lane| Lane::try_new(lane).unwrap());
+    let (start, long) = (Instant::now(), Duration::from_secs(60));
+    // One message per lane, its payload its lane.
+    for lane in lanes {
+        while publication.offer_on(lane, &[lane.get()]).is_err() {
+            assert!(start.elapsed() < long, "lane {}", lane.get());
+            let _ = publisher.poll();
+            idle();
+        }
+    }
+    let mut seen = Seen::default();
+    while seen.messages.len() < 4 {
+        assert!(start.elapsed() < long, "{} messages", seen.messages.len());
+        let _ = (publisher.poll(), poll(client));
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        idle();
+    }
+    for (message, info) in seen.messages.iter().zip(&seen.infos) {
+        assert_eq!(u32::from(message[0]), info.lane);
+    }
+    assert_eq!(replay::subscription_end(subscription).1.reason, END_NONE);
+    remove.store(true, Ordering::Release);
+    while remove.load(Ordering::Acquire) {
+        assert!(start.elapsed() < long, "not removed");
+        idle();
+    }
+    // Each lane's publisher finds its lane closed and releases it, which
+    // completes that lane's seal.
+    for lane in lanes {
+        assert!(publication.offer_on(lane, b"late").is_err());
+    }
+    publisher.remove_publication(publication);
+    let mut ends = Vec::new();
+    let status = loop {
+        assert!(start.elapsed() < long, "{} lanes ended", ends.len());
+        let _ = (publisher.poll(), poll(client));
+        let (status, delivered) = poll_into(subscription, &mut seen, 8);
+        assert_eq!(delivered, 0);
+        take_image_changes(subscription, &mut ends);
+        if status != Status::Ok.code() {
+            break status;
+        }
+        idle();
+    };
+    assert_eq!(status, Status::Closed.code());
+    assert_eq!(ends.len(), 4, "every lane ended before the subscription");
+    let mut named: Vec<u32> = ends.iter().map(|change| change.lane).collect();
+    named.sort_unstable();
+    assert_eq!(named, [0, 1, 2, 3]);
+    for change in &ends {
+        assert_eq!(
+            (change.image_id, change.available, change.reserved),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (change.end_reason, change.seal_code),
+            (END_STREAM_REMOVED, 3)
+        );
+        assert!(change.end_position > 0);
+        assert_eq!((change.join_loss_from, change.join_loss_to), (0, 0));
+    }
+    assert_eq!(
+        poll_into(subscription, &mut seen, 8),
+        (Status::Closed.code(), 0),
+        "sticky"
+    );
+    take_image_changes(subscription, &mut ends);
+    assert_eq!(ends.len(), 4, "no change after the end");
+    // How it ended: the end of lane 0.
+    let (status, end) = replay::subscription_end(subscription);
+    assert_eq!(status, Status::Ok.code());
+    assert_eq!((end.reason, end.seal_code), (END_STREAM_REMOVED, 3));
+    let first = ends.iter().find(|change| change.lane == 0).unwrap();
+    assert_eq!(end.position, first.end_position);
     assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
     assert_eq!(karyos_client_close(client), Status::Ok.code());
 }

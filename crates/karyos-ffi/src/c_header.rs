@@ -209,9 +209,9 @@ pub const KARYOS_REJOIN_ARCHIVE: u32 = 2;
 
 /// The lanes a subscription reads (karyos_subscription_options.lanes; ABI
 /// 0.1.10): lane 0 alone, which is what karyos_client_add_subscription
-/// reads and what a struct without the field means; or, for a karyos:udp
-/// subscription, every lane of each image
-/// (karyos_client_add_subscription_with).
+/// reads and what a struct without the field means; or every lane, of
+/// each image of a karyos:udp subscription and of the stream of a
+/// karyos:ipc one (karyos_client_add_subscription_with).
 pub const KARYOS_LANES_FIRST: u32 = 0;
 /// The lanes a subscription reads: every lane (see the group above).
 pub const KARYOS_LANES_EVERY: u32 = 1;

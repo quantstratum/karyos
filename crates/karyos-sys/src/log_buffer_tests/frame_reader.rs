@@ -325,6 +325,55 @@ fn a_reader_at_the_seal_is_closed() {
     assert_eq!(reader.serve_frame().unwrap(), closed);
 }
 
+/// karyos#1433: a reader at the end of what its mapping holds moves to the
+/// handle of a successor mapping and gives back the subscription and the
+/// assembly it held. It then serves the successor's messages from the
+/// assembly it was given, and an assembly too short for its mapping is
+/// replaced by one that holds its largest message.
+#[test]
+fn a_reader_moves_to_a_successor_and_gives_its_predecessor_back() {
+    let buffer = new_buffer(config(3, 2)).unwrap();
+    let successor = new_buffer(config(3, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut successor_conductor = successor.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let before = fr_message(7, 100);
+    let _ = append_retrying(&mut publication, &mut conductor, &before, || {});
+    let mut delivered = Vec::new();
+    fr_drain(&mut reader, &mut 0, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    let taken = reader.subscription().acknowledged_position();
+    let next = successor_conductor.subscribe(Role::Required).unwrap();
+    let mut successor_publication = successor.publication().unwrap().unwrap();
+    let after = fr_message(8, 3000);
+    let _ = append_retrying(
+        &mut successor_publication,
+        &mut successor_conductor,
+        &after,
+        || {},
+    );
+    let assembly = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+    let given = assembly.as_ptr();
+    let (predecessor, held) = reader.replace(next, assembly);
+    assert_eq!(held.len(), buffer.max_message_length() as usize);
+    assert_eq!(predecessor.acknowledged_position(), taken);
+    delivered.clear();
+    fr_drain(&mut reader, &mut 0, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes, after);
+    // Back to the first mapping with no assembly: the reader takes one
+    // of its own, and gives back the one it was given.
+    let (_, held) = reader.replace(predecessor, Box::default());
+    assert_eq!(held.as_ptr(), given);
+    let again = fr_message(9, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &again, || {});
+    delivered.clear();
+    fr_drain(&mut reader, &mut 0, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes, again);
+}
+
 /// One step of the equivalence test: append a message of this length, then
 /// serve the frame reader this many times.
 fn fr_ops() -> impl Strategy<Value = Vec<(usize, usize)>> {

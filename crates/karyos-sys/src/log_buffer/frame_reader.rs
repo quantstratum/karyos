@@ -228,6 +228,39 @@ impl<O: BufferOwner> FrameReader<O> {
         }
     }
 
+    /// Moves the reader to `subscription`, the handle of a successor
+    /// mapping, with `assembly` for its messages, and gives back the
+    /// subscription and the assembly it held, for the control path to
+    /// drop. It is for a reader at its mapping's seal, where no message
+    /// is in assembly. As [`FrameReader::new`], a message `subscription`
+    /// copied and did not acknowledge is served again from its first
+    /// fragment.
+    ///
+    /// The move neither allocates nor frees when `assembly` holds the
+    /// successor's largest message, as the buffer prepared with a
+    /// successor does. A shorter one is replaced by one of that length.
+    #[must_use]
+    pub fn replace(
+        &mut self,
+        mut subscription: Subscription<O>,
+        assembly: Box<[u8]>,
+    ) -> (Subscription<O>, Box<[u8]>) {
+        if subscription.cursor.pending.take().is_some() {
+            subscription.cursor.position = subscription.cursor.acknowledged;
+        }
+        let length = subscription.buffer.max_message_length as usize;
+        let assembly = if assembly.len() < length {
+            vec![0u8; length].into_boxed_slice()
+        } else {
+            assembly
+        };
+        self.state = State::Idle;
+        (
+            core::mem::replace(&mut self.subscription, subscription),
+            core::mem::replace(&mut self.assembly, assembly),
+        )
+    }
+
     /// The subscription it reads.
     #[must_use]
     pub fn subscription(&self) -> &Subscription<O> {

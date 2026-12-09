@@ -50,8 +50,9 @@ impl<T: TermBytes> Subscription<T> {
     /// [`NotRejoinable`] (boxed: it holds the subscription), with the
     /// subscription unchanged and
     /// `ClientError::InvalidOptions`, for a network subscription (its
-    /// images are several publications) and for a subscription that names
-    /// no publication to recover (one its driver handed over without an
+    /// images are several publications), for a subscription of every lane
+    /// (a replay serves one lane) and for a subscription that names no
+    /// publication to recover (one its driver handed over without an
     /// identity).
     pub fn rejoin_with(
         self,
@@ -75,6 +76,10 @@ impl<T: TermBytes> Subscription<T> {
                     "the subscription names no publication to recover from",
                 )),
             },
+            Kind::Lanes(lanes) => Err(refused(
+                Kind::Lanes(lanes),
+                "a subscription of every lane reads several lanes: a replay serves one",
+            )),
             Kind::Images(images) => Err(refused(
                 Kind::Images(images),
                 "a network subscription's images are several publications: no replay source",
