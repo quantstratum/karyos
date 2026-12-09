@@ -1366,7 +1366,8 @@ mod tests {
     /// declared, so options built in code, which the command line's
     /// checks never saw, are refused, and the sizing report and the start
     /// refuse the same input: a count of 0 or above the maximum, and a
-    /// stream of several lanes that a guard names.
+    /// stream of several lanes that a guard, a conflation table or a
+    /// recording names.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_streams_lanes_are_refused_by_the_report_and_the_start_alike() {
@@ -1402,6 +1403,60 @@ mod tests {
             rate: None,
         });
         assert_eq!(refused(&guarded, 2), (true, true));
+        // So would a conflation table: it would conflate lane 0 alone.
+        let mut conflated = base.clone();
+        conflated.streams.push(StreamOption { lanes: 2, ..STREAM });
+        conflated.conflations.push(ConflationOption {
+            stream_id: STREAM.stream_id,
+            session_id: STREAM.session_id,
+            keys: 4,
+            value_capacity: 64,
+            journal_capacity: 4096,
+        });
+        assert_eq!(refused(&conflated, 2), (true, true));
+        // And a recording, which would record lane 0 alone.
+        let mut recorded = base.clone();
+        recorded.streams.push(StreamOption { lanes: 2, ..STREAM });
+        recorded.archive = Some(crate::args::ArchiveOptions {
+            dir: dir.join("archive"),
+            requests: 100,
+            responses: 101,
+            retention_responses: None,
+            records: vec![crate::args::RecordOption {
+                stream_id: STREAM.stream_id,
+                session_id: STREAM.session_id,
+                sync: karyos_archive::segment::SyncPolicy::PerSegment,
+            }],
+            min_free: 0,
+            seal_interval: crate::args::DEFAULT_ARCHIVE_SEAL_INTERVAL,
+            anchor_interval: std::time::Duration::from_secs(3600),
+            signer: None,
+            copy_location: None,
+            retention: None,
+            time_evidence: false,
+            calibration_journal: None,
+            trace: None,
+            time_requirements: Vec::new(),
+            recovery_seal_budget: None,
+            replications: Vec::new(),
+            replicas: Vec::new(),
+            trusted_network: false,
+        });
+        assert_eq!(refused(&recorded, 2), (true, true));
+        // Each names its own reason.
+        for (options, reason) in [
+            (&guarded, "a guard needs a stream of one lane"),
+            (&conflated, "a conflation table needs a stream of one lane"),
+            (&recorded, "a recording needs a stream of one lane"),
+        ] {
+            assert!(
+                matches!(
+                    sizing_report(options),
+                    Err(StartError::Lanes { reason: said, .. }) if said == reason
+                ),
+                "{reason}"
+            );
+        }
         // The same stream with one lane, and the count at its bounds, pass.
         for lanes in [1, Lane::COUNT] {
             let mut options = base.clone();

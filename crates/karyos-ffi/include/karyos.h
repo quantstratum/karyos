@@ -2456,7 +2456,10 @@ int32_t karyos_subscription_options_init_sized(struct karyos_subscription_option
  * failed image read on lane 0 does: the poll that reaches the image
  * fails with that failure's status, after the messages delivered before
  * it, nothing more of any lane of the image is delivered or reported,
- * and the other images are read on. A join loss is an image change that
+ * and the other images are read on. The lanes of that image still open
+ * when it failed are released then, before any end: at the image's
+ * retirement their changes carry KARYOS_END_NONE. A join loss is an
+ * image change that
  * names that lane. An
  * image's retirement is one image change that names lane 0 and carries
  * that lane's end; unless every lane ended at KARYOS_END_END_OF_STREAM,
