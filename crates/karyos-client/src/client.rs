@@ -5399,6 +5399,34 @@ mod tests {
         }
     }
 
+    /// karyos#1433: a replay target's lock is made with the target. An
+    /// Archive's client makes the first `subscribe` inside the poll of a
+    /// subscription, at a rejoin, and the standard library's mutex
+    /// allocates at its first lock on macOS: the first `subscribe`, which
+    /// asks for the target and returns nothing yet, neither allocates nor
+    /// frees.
+    #[test]
+    fn a_replay_targets_first_subscribe_allocates_nothing() {
+        let transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+        let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+        let conductor = ClientConductor::new(
+            crate::link::Owner {
+                driver: 1,
+                client: 1,
+            },
+            producer,
+            transmitter.receiver(),
+            Arc::new(crate::link::ClientLink::new()),
+            4,
+        );
+        let mut client = Client::with_conductor(conductor, Context::builder().build().unwrap());
+        let mut targets = client.replay_targets();
+        let (granted, operations) =
+            karyos_sys::alloc_count::count(|| targets.subscribe(2, 3).is_some());
+        assert!(!granted, "nothing is granted before the client's poll");
+        assert_eq!(operations, 0, "the target's first lock allocated");
+    }
+
     /// karyos#1433: an image that arrived and retires before its
     /// subscription took it was never reported attached, so the join loss
     /// queued for it goes with it, counted as a lost change. Another
