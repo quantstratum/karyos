@@ -222,9 +222,12 @@ impl SubscriptionOptions {
     ///   deliveries alone: a report another lane had not had said yet is
     ///   not said, and no image change is queued for the failed lane. In
     ///   the poll in which it fails, the lanes still open give up their
-    ///   readers to the client's next service, so a required reader does
-    ///   not go on holding its publisher while the failed subscription
-    ///   is kept. The same holds of the lanes of an image, whose
+    ///   readers, which let go of their publishers in that poll: a
+    ///   required reader does not go on holding its publisher while the
+    ///   failed subscription is kept, polled again or not. The readers'
+    ///   memory is freed by the client's next service after a poll could
+    ///   hand it over, or with the subscription. The same holds of the
+    ///   lanes of an image, whose
     ///   retirement then carries no end for the lanes released so;
     /// - once every lane has ended the subscription is over: each later
     ///   poll reports the end of lane 0 with no lane, as the poll of a
@@ -5198,7 +5201,16 @@ mod tests {
             Capability, ClientLink, HandOverEntry, Lease, LeaseEnd, Owner, StreamLeases,
         };
         use karyos_protocol::cnc::{MAX_EVENT_LENGTH, MAX_RESPONSE_LENGTH, RequestId, Response};
-        for (retires, loss) in [(true, false), (true, true), (false, false)] {
+        // The last case is an attach given up: lane 1 is refused for a
+        // reason that is not "no such lane", after lane 0 reported a join
+        // loss.
+        for (retires, loss, code) in [
+            (true, false, ErrorCode::UnknownRegistration),
+            (true, true, ErrorCode::UnknownRegistration),
+            (false, false, ErrorCode::UnknownRegistration),
+            (false, true, ErrorCode::ResourcesUnavailable),
+        ] {
+            let given_up = code != ErrorCode::UnknownRegistration;
             let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
             let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
             let link = Arc::new(ClientLink::new());
@@ -5336,7 +5348,7 @@ mod tests {
                         client: 1,
                         sequence: second,
                     },
-                    code: ErrorCode::UnknownRegistration,
+                    code,
                     detail: 1,
                 },
                 MAX_RESPONSE_LENGTH
@@ -5347,7 +5359,10 @@ mod tests {
             let arrived = inbox.state.lock().unwrap().arrived.len();
             assert!(client.networks[0].building.is_empty());
             assert!(client.attaches.is_empty());
-            if retires {
+            if given_up {
+                assert_eq!(inbox.refused(), 1, "the attach counts as refused");
+            }
+            if retires || given_up {
                 assert_eq!(arrived, 0, "a subset of its lanes was handed over");
                 if loss {
                     let state = inbox.state.lock().unwrap();
@@ -5380,6 +5395,35 @@ mod tests {
             }
             drop(subscription);
         }
+    }
+
+    /// karyos#1433: an image that arrived and retires before its
+    /// subscription took it was never reported attached, so the join loss
+    /// queued for it goes with it, counted as a lost change. Another
+    /// image's loss stays.
+    #[test]
+    fn an_image_retired_before_it_was_taken_takes_its_join_loss_with_it() {
+        let inbox: Inbox<HeapTerms> = Inbox::new(2);
+        inbox.update(|state| {
+            state.arrived.push(image(7, 2));
+            for id in [7, 8] {
+                state.join_losses.push(PendingLoss {
+                    id,
+                    session_id: 2,
+                    registration: id,
+                    lane: Lane::ZERO,
+                    loss: JoinLoss { from: 0, to: 64 },
+                });
+            }
+        });
+        assert!(
+            inbox.retire(7).is_some(),
+            "never taken: the client releases it"
+        );
+        let state = inbox.state.lock().unwrap();
+        let left: Vec<u64> = state.join_losses.iter().map(|pending| pending.id).collect();
+        assert_eq!(left, [8]);
+        assert_eq!(state.join_losses_dropped, 1);
     }
 
     /// karyos#1433: the refusal of a lane past the last does not hand the

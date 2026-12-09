@@ -79,8 +79,8 @@ mod sender_read;
 mod skip_policy;
 
 pub use frame_reader::{
-    Detached, FrameEnd, FrameReader, FrameStep, MessageInfo, Peek, SKIP_WALK_FRAMES, STEP_CHARGE,
-    Stepped,
+    Detached, FrameEnd, FrameReader, FrameStep, MessageInfo, Peek, ReleasedReader,
+    SKIP_WALK_FRAMES, STEP_CHARGE, Stepped,
 };
 pub use read_lease::{LeaseCopyError, LeaseOutcome, ReadLease, StageReason};
 pub use receive_owner::{

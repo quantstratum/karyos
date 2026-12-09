@@ -26,7 +26,8 @@ use karyos_protocol::lanes::drr::{Budget, Drr, DrrConfig, LaneSource, Probe, Rep
 use karyos_sys::error::SysError;
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{
-    FrameEnd, FrameReader, FrameStep, LogBuffer, Peek, SealReason, SkipReason, Stepped,
+    FrameEnd, FrameReader, FrameStep, LogBuffer, Peek, ReleasedReader, SealReason, SkipReason,
+    Stepped,
 };
 use karyos_sys::term_bytes::{HeapTerms, TermBytes};
 
@@ -145,8 +146,10 @@ impl Progress {
 /// to the control path through the aggregate's bin ([`Leftovers`]).
 #[allow(dead_code, reason = "held only for its drop")]
 pub(crate) enum Leftover<T: TermBytes> {
-    /// An ended lane's reader: its cell, its mapping and its assembly.
-    Reader(FrameReader<Arc<LogBuffer<T>>>),
+    /// What the reader of a lane that reads no more held: its mapping and
+    /// its assembly. Its registry cell was freed in the poll that gave
+    /// the reader up ([`FrameReader::release`]).
+    Reader(ReleasedReader<Arc<LogBuffer<T>>>),
     /// A predecessor's handle after a move, a successor never used, or
     /// what a closed link kept.
     Retired(Retired<T>),
@@ -391,8 +394,8 @@ impl<T: TermBytes> LaneState<T> {
     /// Ends the lane: it gives up its reader, unless it closed at its
     /// seal and keeps its mapping (`keep_sealed`), and its link closes.
     /// The closed link stays with the lane: it names the handle at its
-    /// release. What the lane gives up is left for the control path
-    /// ([`LaneState::leave`]): its cell detaches when that drops it.
+    /// release. The reader it gives up frees its registry cell here, and
+    /// what it held is left for the control path ([`LaneState::leave`]).
     fn finish(&mut self, end: LaneEnd) {
         let keeps = self.keep_sealed && matches!(end, LaneEnd::Closed { .. });
         self.give_up(!keeps);
@@ -415,7 +418,11 @@ impl<T: TermBytes> LaneState<T> {
             None => (None, None),
         };
         if let Some(slot) = self.left.get_mut(0) {
-            *slot = reader.map(Leftover::Reader);
+            // The reader's cell is freed here, in the poll, by one atomic
+            // step: from now it holds its publisher no more, whether the
+            // bin takes what is left of it now, at a later poll, or only
+            // when the lane is released. Only memory waits for the bin.
+            *slot = reader.map(|reader| Leftover::Reader(reader.release()));
         }
         if let Some(slot) = self.left.get_mut(1) {
             *slot = successor.map(|successor| {
@@ -640,10 +647,13 @@ impl<T: TermBytes> LaneState<T> {
         if self.end.is_some() {
             return 0;
         }
-        // The handler declined a message of an earlier lane in this poll:
-        // nothing more is read of any lane, so no overrun is applied and
-        // no message is looked at after it. The next poll does it.
-        if progress.declined {
+        // The poll may deliver no more: its handler declined a message of
+        // an earlier lane, or its limit is reached. Nothing more is read
+        // of any lane, so no overrun is applied and no message is looked
+        // at after it. The next poll does it. No lane is starved by this:
+        // this step delivers only a message an earlier poll left
+        // complete, so it does not fill the limit poll after poll.
+        if !progress.open() {
             return 0;
         }
         // Its report waits to be said: nothing more is read of it, so no
@@ -655,12 +665,8 @@ impl<T: TermBytes> LaneState<T> {
             return 0;
         };
         match reader.peek() {
-            // A message waits: taken while the poll has room for one.
-            Ok(Peek::Ready) => {
-                if progress.open() {
-                    self.take(handler, progress);
-                }
-            }
+            // A message waits: taken, since the poll has room for one.
+            Ok(Peek::Ready) => self.take(handler, progress),
             Ok(Peek::Ended) => match reader.serve_frame() {
                 Ok(FrameStep::Ended(end)) => self.ended(end, hold),
                 Ok(_) => {}
@@ -1125,6 +1131,10 @@ impl<T: TermBytes> AggregateSubscription<T> {
         // A lane failed in an earlier poll: the subscription is over with
         // that error. Nothing more is served or said of any lane; what a
         // lane left and the bin could not take then is still handed to it.
+        // This guard is also what keeps a later poll from giving the lanes
+        // up a second time, which would drop in the poll what they still
+        // hold for a bin that was locked
+        // (`a_failed_lanes_siblings_free_their_publishers_while_the_bin_is_locked`).
         let failed = self.lanes.iter().find_map(|lane| match lane.end {
             Some(LaneEnd::Failed(error)) => Some((lane.lane, error)),
             _ => None,
@@ -1298,14 +1308,15 @@ where
         let Some(state) = self.lanes.get_mut(lane) else {
             return Probe::Ineligible;
         };
-        // The handler declined a message in this poll: nothing more is
+        // The poll may deliver no more (its handler declined a message, or
+        // its limit is reached): nothing more is
         // read of any lane, so the probe applies no skip and no overrun.
         // It asks for a serve instead, of the smallest charge there is:
         // the serve halts the DRR before it reads or debits anything, and
         // the visit is kept for the next poll ([`Service::Halt`]). A
         // probe that answered `Ineligible` here would forfeit the deficit
         // of a lane that has frames.
-        if self.progress.declined {
+        if !self.progress.open() {
             return Probe::Eligible { charge: 1 };
         }
         for _ in 0..PEEKS_PER_PROBE {

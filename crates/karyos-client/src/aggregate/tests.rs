@@ -1161,3 +1161,219 @@ fn a_failed_lane_releases_the_readers_of_the_lanes_still_open() {
     assert!(matches!(later.failed, Some((lane, _)) if lane == one));
     assert_eq!(later.delivered, 0);
 }
+
+/// Lane 0 with a required reader beside a lane 1 whose first frame is
+/// above every charge of the profile, so that the poll that looks at it
+/// fails the lane: the aggregate, its bin, lane 0's writer and buffer,
+/// and lane 1's writer, to keep.
+fn a_required_lane_beside_one_that_fails() -> (
+    AggregateSubscription,
+    Leftovers<HeapTerms>,
+    Writer,
+    Arc<LogBuffer>,
+    Writer,
+) {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let open = publication_lane(Lane::ZERO);
+    let mut open_conductor = open.conductor_owned().unwrap();
+    let first = ClientSubscription::new(open_conductor.subscribe(Role::Required).unwrap());
+    let open_publication = open.publication_owned().unwrap().unwrap();
+    let corrupt = publication_lane(Lane::try_new(1).unwrap());
+    let mut corrupt_conductor = corrupt.conductor_owned().unwrap();
+    let second = ClientSubscription::new(corrupt_conductor.subscribe(Role::Optional).unwrap());
+    let mut corrupt_publication = corrupt.publication_owned().unwrap().unwrap();
+    assert!(matches!(
+        corrupt_publication
+            .append(&[7; 1000], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+    let aggregate = AggregateSubscription::of_stream(
+        profile,
+        vec![(Lane::ZERO, first), (Lane::try_new(1).unwrap(), second)],
+    )
+    .map_err(|refused| refused.error)
+    .unwrap();
+    let bin = Arc::clone(aggregate.leftovers().unwrap());
+    (
+        aggregate,
+        bin,
+        (open_publication, open_conductor),
+        open,
+        (corrupt_publication, corrupt_conductor),
+    )
+}
+
+/// Offers messages of 100 bytes on `writer` until `count` are appended,
+/// with a duty cycle after each: how many were, and `false` at the first
+/// back pressure.
+fn fill(writer: &mut Writer, count: u32) -> (u32, bool) {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let (publication, conductor) = writer;
+    let mut appended = 0;
+    for _ in 0..count.saturating_mul(4) {
+        let outcome = publication
+            .append(&[1; 100], AppendOptions::default())
+            .unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        match outcome {
+            AppendOutcome::Appended { .. } => appended += 1,
+            AppendOutcome::BackPressured => return (appended, false),
+            _ => {}
+        }
+        if appended == count {
+            break;
+        }
+    }
+    (appended, true)
+}
+
+/// karyos#1433: a lane still open when another fails lets its publisher
+/// go in the failing poll itself, whatever the bin can take then. The
+/// bin's lock is held through that poll, as the client's service holds it
+/// while it empties the bin, so nothing is handed over and the readers'
+/// memory stays in their lanes. No later poll comes, and the failed
+/// aggregate is still owned. Lane 0's required reader holds its publisher
+/// no more: its cell was freed in the poll. A later poll under the same
+/// lock drops nothing of what the lanes hold, and one with the bin free
+/// hands it over.
+#[test]
+fn a_failed_lanes_siblings_free_their_publishers_while_the_bin_is_locked() {
+    let one = Lane::try_new(1).unwrap();
+    let (mut aggregate, bin, mut writer, open, _corrupt) = a_required_lane_beside_one_that_fails();
+    // The required reader holds its publisher.
+    let (filled, free) = fill(&mut writer, 100_000);
+    assert!(!free, "lane 0 was never back-pressured");
+    assert!(filled > 16);
+    let held = Arc::strong_count(&open);
+    let emptying = bin.lock().unwrap();
+    let (poll, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "the failing poll allocated or freed");
+    assert!(matches!(poll.failed, Some((lane, _)) if lane == one));
+    assert!(emptying.is_empty(), "the bin was locked");
+    assert_eq!(Arc::strong_count(&open), held, "a reader was dropped");
+    // No poll follows. The conductor sees the cell freed at its duty
+    // cycle, and the publisher appends more than the eight messages the
+    // failing poll could have read.
+    let _ = writer.1.duty_cycle().unwrap();
+    assert_eq!(
+        fill(&mut writer, filled),
+        (filled, true),
+        "lane 0's reader still holds its publisher"
+    );
+    // A later poll under the same lock gives nothing up a second time.
+    let (later, operations) =
+        karyos_sys::alloc_count::count(|| aggregate.poll_image(|_, _, _| true, 8, false));
+    assert_eq!(operations, 0, "a later poll dropped what the lanes held");
+    assert!(matches!(later.failed, Some((lane, _)) if lane == one));
+    assert_eq!(Arc::strong_count(&open), held);
+    drop(emptying);
+    let _ = aggregate.poll_image(|_, _, _| true, 8, false);
+    assert_eq!(bin.lock().unwrap().len(), 2, "both lanes' readers");
+    let mut emptied = Vec::new();
+    empty_leftovers(&bin, &mut emptied);
+    assert_eq!(Arc::strong_count(&open), held - 1);
+}
+
+/// karyos#1433: once a poll has delivered its limit, its control step
+/// reads nothing more of any lane, as after a declined message. Lane 0's
+/// message was declined by an earlier poll and waits complete; lane 1 is
+/// then overrun. A poll with a limit of one takes the message in lane 0's
+/// control step and applies no overrun to lane 1: it says none. The next
+/// poll applies it and says it.
+#[test]
+fn at_its_limit_the_control_step_advances_no_other_lane() {
+    let one = Lane::try_new(1).unwrap();
+    let (first, _zero) = lane_with_a_message(Lane::ZERO, Role::Optional);
+    let buffer = publication_lane(one);
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let second = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = buffer.publication_owned().unwrap().unwrap();
+    let mut aggregate = facade(vec![(Lane::ZERO, first), (one, second)], false);
+    // Declined by the serve: the message is complete on lane 0 from now.
+    let declined = aggregate.poll_image(|_, _, _| false, 8, false);
+    assert_eq!(declined.delivered, 0);
+    lap(&mut publication, &mut conductor);
+    let full = aggregate.poll_image(|_, _, _| true, 1, false);
+    assert_eq!(full.delivered, 1);
+    assert!(
+        full.stopped.is_none(),
+        "lane 1's overrun was applied at the limit: {:?}",
+        full.stopped
+    );
+    let next = aggregate.poll_image(|_, _, _| true, 1, false);
+    let (lane, summary) = next.stopped.expect("lane 1 was overrun");
+    assert_eq!(lane, one);
+    assert!(summary.overrun.is_some(), "{summary:?}");
+}
+
+/// karyos#1433: once a poll has delivered its limit, the probe reads
+/// nothing more of any lane either. Lane 0's message is delivered by the
+/// DRR's serve, which reaches the limit of one; lane 1 holds a frame
+/// above every charge of the profile, which the probe that looks at it
+/// fails the lane for. The poll at its limit does not look: no lane fails
+/// in it. The next poll finds the failure.
+#[test]
+fn at_its_limit_the_probe_advances_no_other_lane() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+    let one = Lane::try_new(1).unwrap();
+    let (first, _zero) = lane_with_a_message(Lane::ZERO, Role::Optional);
+    let corrupt = publication_lane(one);
+    let mut corrupt_conductor = corrupt.conductor_owned().unwrap();
+    let second = ClientSubscription::new(corrupt_conductor.subscribe(Role::Optional).unwrap());
+    let mut corrupt_publication = corrupt.publication_owned().unwrap().unwrap();
+    assert!(matches!(
+        corrupt_publication
+            .append(&[7; 1000], AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ));
+    let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+    let mut aggregate =
+        AggregateSubscription::of_stream(profile, vec![(Lane::ZERO, first), (one, second)])
+            .map_err(|refused| refused.error)
+            .unwrap();
+    let full = aggregate.poll_image(|_, _, _| true, 1, false);
+    assert_eq!(full.delivered, 1);
+    assert!(
+        full.failed.is_none(),
+        "lane 1 was looked at after the limit: {:?}",
+        full.failed
+    );
+    assert!(full.stopped.is_none(), "{:?}", full.stopped);
+    let next = aggregate.poll_image(|_, _, _| true, 1, false);
+    assert_eq!(next.delivered, 0);
+    assert!(
+        matches!(next.failed, Some((lane, _)) if lane == one),
+        "{:?}",
+        next.failed
+    );
+}
+
+/// karyos#1433: a poll with a limit of 0 reads nothing of any lane, as a
+/// poll of a subscription of one lane with no room reads nothing. Lane 0
+/// has a message and lane 1 is overrun: the poll delivers nothing, says
+/// nothing and applies no overrun. The next poll delivers the message,
+/// applies the overrun and says it.
+#[test]
+fn a_poll_with_no_room_reads_nothing_of_any_lane() {
+    let one = Lane::try_new(1).unwrap();
+    let (first, _zero) = lane_with_a_message(Lane::ZERO, Role::Optional);
+    let buffer = publication_lane(one);
+    let mut conductor = buffer.conductor_owned().unwrap();
+    let second = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = buffer.publication_owned().unwrap().unwrap();
+    let mut aggregate = facade(vec![(Lane::ZERO, first), (one, second)], false);
+    lap(&mut publication, &mut conductor);
+    let none = aggregate.poll_image(|_, _, _| true, 0, false);
+    assert_eq!(none.delivered, 0);
+    assert!(none.stopped.is_none(), "{:?}", none.stopped);
+    assert!(none.failed.is_none(), "{:?}", none.failed);
+    let next = aggregate.poll_image(|_, _, _| true, 8, false);
+    assert_eq!(next.delivered, 1);
+    let (lane, summary) = next.stopped.expect("lane 1 was overrun");
+    assert_eq!(lane, one);
+    assert!(summary.overrun.is_some(), "{summary:?}");
+}

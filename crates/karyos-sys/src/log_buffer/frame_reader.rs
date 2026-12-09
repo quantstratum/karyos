@@ -219,6 +219,26 @@ impl<O: BufferOwner> core::fmt::Debug for Detached<O> {
     }
 }
 
+/// What a [`FrameReader`] held, once [`FrameReader::release`] freed its
+/// registry cell: the subscription, which keeps the buffer mapped, and
+/// the assembly. It reads nothing and gives nothing back, since the cell
+/// may be another subscriber's by now: its fields are private and it has
+/// no method. Its owner drops it on the control path, which is what
+/// unmaps and frees.
+pub struct ReleasedReader<O: BufferOwner> {
+    /// Held only for its drop, which unmaps.
+    _subscription: Subscription<O>,
+    assembly: Box<[u8]>,
+}
+
+impl<O: BufferOwner> core::fmt::Debug for ReleasedReader<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReleasedReader")
+            .field("assembly", &self.assembly.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A resumable frame-level reader over one subscription.
 ///
 /// It owns the subscription exclusively, so no `poll` runs beside it, and
@@ -308,6 +328,30 @@ impl<O: BufferOwner> FrameReader<O> {
     #[must_use]
     pub fn into_subscription(self) -> Subscription<O> {
         self.subscription
+    }
+
+    /// Ends the reading and frees the subscription's registry cell now,
+    /// so that the reader holds its publisher no longer, and gives back
+    /// what it held for the control path to drop: the buffer stays mapped
+    /// and the assembly allocated until then. A message in assembly, or
+    /// complete and not taken, is abandoned, as a drop abandons it.
+    ///
+    /// For a poll that lets go of a reader it will not read again, and
+    /// may neither free nor wait for the control path: freeing the cell
+    /// is one atomic step, the one a drop takes first. Never allocates,
+    /// frees or waits.
+    #[must_use]
+    pub fn release(self) -> ReleasedReader<O> {
+        let Self {
+            mut subscription,
+            assembly,
+            state: _,
+        } = self;
+        subscription.detach();
+        ReleasedReader {
+            _subscription: subscription,
+            assembly,
+        }
     }
 
     /// Whether the reader holds a terminal end, which every later serve

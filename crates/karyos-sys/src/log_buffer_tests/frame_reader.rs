@@ -233,6 +233,40 @@ fn a_reader_gives_its_subscription_back_before_a_message_it_did_not_take() {
     assert_eq!(delivered[0].bytes, second);
 }
 
+/// karyos#1433: a released reader frees its registry cell at once, while
+/// what it held is still owned. The buffer has one subscriber cell: a
+/// second required subscriber is refused while the reader holds it, with
+/// a message in assembly, and is admitted after the release, before the
+/// released reader is dropped. The publisher appends on.
+#[test]
+fn a_released_reader_frees_its_cell_before_it_is_dropped() {
+    let buffer = new_buffer(config(3, 1)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let _ = append_retrying(&mut publication, &mut conductor, &fr_message(3, 5000), || {});
+    assert!(matches!(
+        reader.serve_frame().unwrap(),
+        FrameStep::Copied { .. }
+    ));
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the only cell is the reader's"
+    );
+    let released = reader.release();
+    let second = conductor.subscribe(Role::Required);
+    assert!(second.is_ok(), "the release did not free the cell");
+    let _ = append_retrying(&mut publication, &mut conductor, &fr_message(4, 3000), || {});
+    drop(released);
+    // The drop of what the reader held does not free the cell again: it
+    // is the second subscriber's now.
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the drop freed the next occupant's cell"
+    );
+    drop(second);
+}
+
 #[test]
 fn a_required_reader_revoked_mid_assembly_ends_without_delivery() {
     let buffer = new_buffer(config(3, 3)).unwrap();
