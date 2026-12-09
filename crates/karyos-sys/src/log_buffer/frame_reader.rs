@@ -234,6 +234,15 @@ impl<O: BufferOwner> FrameReader<O> {
         &self.subscription
     }
 
+    /// Gives the subscription back and frees the assembly (control path).
+    /// A message in assembly, or complete and not taken, was never
+    /// acknowledged: the subscription's cursor is before its first
+    /// fragment, so a poll of the subscription reads it again.
+    #[must_use]
+    pub fn into_subscription(self) -> Subscription<O> {
+        self.subscription
+    }
+
     /// Whether the reader holds a terminal end, which every later serve
     /// answers again without a loan, for the tests (karyos#1067).
     #[cfg(test)]
@@ -352,13 +361,26 @@ impl<O: BufferOwner> FrameReader<O> {
     /// message complete before the revocation is delivered, as `poll`
     /// delivers a message it copied before one.
     pub fn take(&mut self, deliver: impl FnOnce(&[u8], MessageInfo)) -> bool {
+        self.take_if(|bytes, info| {
+            deliver(bytes, info);
+            true
+        })
+    }
+
+    /// [`FrameReader::take`] with a `deliver` that may decline the message
+    /// by returning `false`: the message then stays complete, the cursor
+    /// does not move, nothing is acknowledged, and the next take delivers
+    /// it again. Returns whether a message was delivered and accepted.
+    pub fn take_if(&mut self, deliver: impl FnOnce(&[u8], MessageInfo) -> bool) -> bool {
         let State::Ready(info, next) = self.state else {
             return false;
         };
-        deliver(
+        if !deliver(
             self.assembly.get(..info.length as usize).unwrap_or(&[]),
             info,
-        );
+        ) {
+            return false;
+        }
         self.state = State::Idle;
         let mut context = SubscriptionContext {
             buffer: &self.subscription.buffer,

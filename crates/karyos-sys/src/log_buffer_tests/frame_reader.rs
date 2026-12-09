@@ -183,6 +183,57 @@ fn a_panicking_handler_gets_the_message_again() {
 }
 
 #[test]
+fn a_declined_message_stays_complete_and_is_delivered_again() {
+    let buffer = new_buffer(config(2, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let data = fr_message(3, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &data, || {});
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let mut seen = 0;
+    assert!(!reader.take_if(|bytes, _| {
+        assert_eq!(bytes, &data[..]);
+        seen += 1;
+        false
+    }));
+    // Declined: still complete, charged nothing more and not acknowledged.
+    assert!(reader.ready());
+    assert_eq!(reader.serve_frame().unwrap(), FrameStep::Ready);
+    assert_eq!(reader.subscription().acknowledged_position(), 0);
+    assert!(reader.take_if(|bytes, _| {
+        seen += 1;
+        bytes == &data[..]
+    }));
+    assert_eq!(seen, 2);
+    assert!(reader.subscription().acknowledged_position() > 0);
+    assert!(!reader.take_if(|_, _| panic!("delivered after it was taken")));
+}
+
+#[test]
+fn a_reader_gives_its_subscription_back_before_a_message_it_did_not_take() {
+    let buffer = new_buffer(config(2, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let first = fr_message(4, 3000);
+    let second = fr_message(5, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &first, || {});
+    let _ = append_retrying(&mut publication, &mut conductor, &second, || {});
+    // The first is taken, the second complete and not taken.
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    assert!(reader.take(|bytes, _| assert_eq!(bytes, &first[..])));
+    let taken = reader.subscription().acknowledged_position();
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let mut subscription = reader.into_subscription();
+    assert_eq!(subscription.acknowledged_position(), taken);
+    let mut delivered = Vec::new();
+    fr_poll_all(&mut subscription, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes, second);
+}
+
+#[test]
 fn a_required_reader_revoked_mid_assembly_ends_without_delivery() {
     let buffer = new_buffer(config(3, 3)).unwrap();
     let mut conductor = buffer.conductor().unwrap();

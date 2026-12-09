@@ -2722,3 +2722,208 @@ fn a_second_live_counter_of_the_same_label_and_kind_is_refused() {
         drop((gauge, again));
     });
 }
+
+/// A `karyos:udp` publication of four lanes on a driver of its own and a
+/// subscriber's client on another, for the tests of karyos#1433: the
+/// drivers, the two clients and the endpoint's port.
+fn four_lane_pair() -> (
+    (Driven, Driven),
+    Client<ClientConductor>,
+    Client<ClientConductor>,
+    u16,
+) {
+    let (a, mut a_clients) = driven(1, None);
+    // The receiver retires an image half a second after its sender goes.
+    let (b, mut b_clients) = driven(1, Some(500_000_000));
+    let publisher = Client::with_conductor(a_clients.remove(0), context());
+    let subscriber = Client::with_conductor(b_clients.remove(0), context());
+    ((a, b), publisher, subscriber, port())
+}
+
+/// Offers `per_lane` messages on each of the four lanes of `publication`,
+/// each its lane's count so far as four little-endian bytes, as far as the
+/// publication accepts them now; `sent` keeps each lane's count.
+fn offer_on_each_lane(
+    publication: &mut karyos_client::Publication<karyos_sys::term_bytes::HeapTerms>,
+    sent: &mut [u32; 4],
+    per_lane: u32,
+) {
+    for (lane, sent) in (0u8..).zip(sent.iter_mut()) {
+        let lane = karyos_sys::frame::Lane::try_new(lane).unwrap();
+        while *sent < per_lane {
+            match publication.offer_on(lane, &sent.to_le_bytes()) {
+                Ok(accepted) => {
+                    assert_eq!(accepted.lane(), lane);
+                    *sent += 1;
+                }
+                Err(
+                    OfferError::BackPressured | OfferError::AdminAction | OfferError::NotConnected,
+                ) => break,
+                Err(error) => panic!("lane {}: {error}", lane.get()),
+            }
+        }
+    }
+}
+
+/// karyos#1433: a subscription of every lane
+/// (`SubscriptionLanes::Every`) reads what a `karyos:udp` publication of
+/// four lanes offers on each of them: every message names its lane, each
+/// lane arrives whole and in its own order, the image is reported once,
+/// naming lane 0, and it retires as one image.
+#[test]
+fn a_subscription_of_every_lane_reads_each_lane_of_a_udp_image() {
+    use karyos_client::{SubscriptionLanes, SubscriptionOptions};
+    use karyos_sys::frame::Lane;
+
+    const PER_LANE: u32 = 48;
+    let (_drivers, mut publisher, mut subscriber, port) = four_lane_pair();
+    let mut reading = subscriber
+        .add_subscription_with(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4"),
+            StreamId::new(7),
+            SubscriptionOptions::default().with_lanes(SubscriptionLanes::Every),
+        )
+        .unwrap();
+    assert!(reading.registration().is_some());
+    let mut publication = publisher
+        .add_exclusive_publication(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1|lanes=4"),
+            StreamId::new(7),
+        )
+        .unwrap();
+    assert_eq!(publication.lane_count(), 4);
+    until(&mut [&mut subscriber, &mut publisher], || {
+        let _ = reading.poll(|_, _| {}, MessageLimit::new(0));
+        reading.image_count() == 1
+    });
+    let (mut sent, mut seen) = ([0u32; 4], [0u32; 4]);
+    let start = Instant::now();
+    while seen != [PER_LANE; 4] {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "sent {sent:?}, seen {seen:?}"
+        );
+        let _ = publisher.poll();
+        let _ = subscriber.poll();
+        offer_on_each_lane(&mut publication, &mut sent, PER_LANE);
+        let polled = reading
+            .poll(
+                |bytes, info| {
+                    // Each lane in its own order, whatever the others did.
+                    let lane = usize::from(info.lane.get());
+                    assert_eq!(
+                        u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+                        seen[lane],
+                        "lane {lane}"
+                    );
+                    seen[lane] += 1;
+                },
+                MessageLimit::new(16),
+            )
+            .unwrap();
+        assert!(polled.delivered <= 16);
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert_eq!(reading.image_count(), 1);
+    assert_eq!(reading.images_refused(), 0);
+    // The image was reported once, as attached, naming lane 0; a lane's
+    // join loss, if an attach started above its join, names its lane.
+    let mut changes = Vec::new();
+    reading.image_changes(&mut |change| changes.push(change));
+    let attached: Vec<_> = changes
+        .iter()
+        .filter(|change| change.join_loss.is_none())
+        .collect();
+    assert_eq!(attached.len(), 1, "{changes:?}");
+    assert!(attached[0].available);
+    assert_eq!(attached[0].lane, Lane::ZERO);
+    let image_id = attached[0].image_id;
+    // The publication goes: its image retires and leaves the subscription,
+    // and every change of the retirement is of that image, the first
+    // naming lane 0.
+    drop(publication);
+    until(&mut [&mut subscriber, &mut publisher], || {
+        let _ = reading.poll(|_, _| {}, MessageLimit::new(16));
+        reading.image_count() == 0
+    });
+    let mut retired = Vec::new();
+    until(&mut [&mut subscriber, &mut publisher], || {
+        reading.image_changes(&mut |change| retired.push(change));
+        !retired.is_empty()
+    });
+    assert!(
+        retired
+            .iter()
+            .all(|change| !change.available && change.image_id == image_id),
+        "{retired:?}"
+    );
+    assert_eq!(retired[0].lane, Lane::ZERO);
+    let lanes: Vec<u8> = retired.iter().map(|change| change.lane.get()).collect();
+    assert!(
+        lanes == [0] || lanes == [0, 1, 2, 3],
+        "one change, or one per lane in lane order: {retired:?}"
+    );
+    assert_eq!(reading.image_changes_lost(), 0);
+}
+
+/// karyos#1433, the control: a subscription that asks for no lanes reads
+/// lane 0 alone, as before. What the same publication offers on lanes 1 to
+/// 3 is not delivered to it, and lane 0 arrives whole and in order.
+#[test]
+fn a_subscription_of_the_first_lane_reads_lane_0_alone_of_a_udp_image() {
+    use karyos_sys::frame::Lane;
+
+    const PER_LANE: u32 = 48;
+    let (_drivers, mut publisher, mut subscriber, port) = four_lane_pair();
+    let mut reading = subscriber
+        .add_subscription(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4"),
+            StreamId::new(7),
+        )
+        .unwrap();
+    let mut publication = publisher
+        .add_exclusive_publication(
+            &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1|lanes=4"),
+            StreamId::new(7),
+        )
+        .unwrap();
+    until(&mut [&mut subscriber, &mut publisher], || {
+        let _ = reading.poll(|_, _| {}, MessageLimit::new(0));
+        reading.image_count() == 1
+    });
+    let (mut sent, mut seen) = ([0u32; 4], 0u32);
+    let start = Instant::now();
+    let mut quiet = 0u32;
+    // Until every lane was offered whole and lane 0 read whole, and then
+    // through 200 more rounds in which nothing else may arrive.
+    while quiet < 200 {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "sent {sent:?}, seen {seen}"
+        );
+        let _ = publisher.poll();
+        let _ = subscriber.poll();
+        offer_on_each_lane(&mut publication, &mut sent, PER_LANE);
+        let _ = reading
+            .poll(
+                |bytes, info| {
+                    assert_eq!(info.lane, Lane::ZERO);
+                    assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), seen);
+                    seen += 1;
+                },
+                MessageLimit::new(16),
+            )
+            .unwrap();
+        if sent == [PER_LANE; 4] && seen == PER_LANE {
+            quiet += 1;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert_eq!(seen, PER_LANE);
+    let mut changes = Vec::new();
+    reading.image_changes(&mut |change| changes.push(change));
+    assert!(
+        changes.iter().all(|change| change.lane == Lane::ZERO),
+        "{changes:?}"
+    );
+}

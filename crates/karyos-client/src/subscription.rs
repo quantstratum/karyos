@@ -1125,6 +1125,8 @@ pub(crate) struct LaneParts<T: TermBytes> {
     pub(crate) base: u64,
     pub(crate) trace: Option<DeliveryTrace>,
     pub(crate) loss: Option<Box<LossReporter>>,
+    /// Where a handed-over handle came from: its release names it.
+    pub(crate) origin: Option<Origin>,
     pub(crate) lease: Option<Lease>,
     pub(crate) export: Option<Export>,
 }
@@ -1140,9 +1142,39 @@ impl<T: TermBytes> ClientSubscription<T> {
             base: self.base,
             trace: self.trace,
             loss: self.loss,
+            origin: self.origin,
             lease: self._lease,
             export: self._export,
         }
+    }
+
+    /// A handle made again from an aggregate lane's parts, for its owner
+    /// to release: it names what the lane's handle named (its origin, its
+    /// link, its lease and its export). Its private copy buffer is empty
+    /// (nothing is allocated here), so it is released, never polled.
+    pub(crate) fn from_lane_parts(parts: LaneParts<T>) -> Self {
+        Self {
+            inner: parts.inner,
+            rejoin: parts.rejoin,
+            closed: None,
+            scratch: Box::default(),
+            origin: parts.origin,
+            link: parts.link,
+            base: parts.base,
+            at_seal: false,
+            ended: false,
+            trace: parts.trace,
+            invalid_extensions: InvalidExtensions::default(),
+            loss: parts.loss,
+            _lease: parts.lease,
+            _export: parts.export,
+        }
+    }
+
+    /// The MTU of the stream it reads; `None` once the rejoin policy
+    /// closed the subscription.
+    pub(crate) fn mtu(&self) -> Option<u32> {
+        self.inner.as_ref().map(|inner| inner.buffer().config().mtu)
     }
 }
 

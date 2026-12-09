@@ -138,6 +138,11 @@ fn an_interrupted_skip_is_applied_by_the_probe() {
 
 /// A publication-mode buffer of 3 spare slots for optional readers.
 fn publication_buffer() -> Arc<LogBuffer> {
+    publication_lane(Lane::ZERO)
+}
+
+/// [`publication_buffer`], of `lane`.
+fn publication_lane(lane: Lane) -> Arc<LogBuffer> {
     Arc::new(
         LogBuffer::new(LogBufferConfig {
             term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
@@ -146,7 +151,7 @@ fn publication_buffer() -> Arc<LogBuffer> {
             mtu: DEFAULT_MTU,
             max_reserved: MIN_TERM_LENGTH / 8,
             initial_term_id: TermId::new(INITIAL),
-            lane: Lane::ZERO,
+            lane,
             session_id: SESSION,
             stream_id: STREAM,
             claim_deadline: DEFAULT_CLAIM_DEADLINE,
@@ -356,4 +361,134 @@ fn a_lane_ends_cleanly_at_a_removal_or_an_images_eos() {
     assert!(!closed(SealReason::ImageRetired).clean());
     assert!(!closed(SealReason::Unspecified).clean());
     assert!(!LaneEnd::Revoked { position: 0 }.clean());
+}
+
+/// karyos#1433: an image's poll ends at the first lane that reports more
+/// than deliveries, so each lane's end is some poll's report, with its
+/// lane, and none hides another's. Once every lane has ended, each poll
+/// reports the first lane's end again.
+#[test]
+fn an_images_poll_reports_each_lanes_end_with_its_lane() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, SealReason};
+    let one = Lane::try_new(1).unwrap();
+    let mut conductors = Vec::new();
+    let mut lanes = Vec::new();
+    for (lane, reason) in [
+        (Lane::ZERO, SealReason::EndOfStream),
+        (one, SealReason::ImageRetired),
+    ] {
+        let buffer = publication_lane(lane);
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+        let mut publication = buffer.publication_owned().unwrap().unwrap();
+        assert!(matches!(
+            publication
+                .append(&[7; 100], AppendOptions::default())
+                .unwrap(),
+            AppendOutcome::Appended { .. }
+        ));
+        drop(publication);
+        conductor.seal_with_reason(reason).unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        conductors.push(conductor);
+        lanes.push((lane, subscription));
+    }
+    let profile = image_profile(&lanes).unwrap();
+    let mut aggregate = AggregateSubscription::of_image(profile, lanes).unwrap();
+    let mut delivered = Vec::new();
+    // What the polls report, in order; a poll that only delivers reports
+    // nothing.
+    let mut reports = Vec::new();
+    for _ in 0..6 {
+        let poll = aggregate.poll_image(
+            |_, lane, _| {
+                delivered.push(lane);
+                true
+            },
+            16,
+            false,
+        );
+        assert!(poll.failed.is_none());
+        reports.extend(
+            poll.stopped
+                .map(|(lane, summary)| (lane, summary.close_reason)),
+        );
+    }
+    assert_eq!(delivered, [Lane::ZERO, one]);
+    let first = (Lane::ZERO, Some(SealReason::EndOfStream));
+    // Each lane's end once, in its own poll, and then the first lane's.
+    assert_eq!(
+        reports.get(..3),
+        Some(&[first, (one, Some(SealReason::ImageRetired)), first][..])
+    );
+    assert!(reports.len() > 3, "{reports:?}");
+    assert!(reports.iter().skip(2).all(|report| *report == first));
+}
+
+/// karyos#1433: what a later lane has to report is kept for the next poll
+/// when an earlier lane reports first. Lane 0 ends and lane 1 was overrun:
+/// the first poll names lane 0 with its end, the second lane 1 with its
+/// overrun, and lane 1 then goes on delivering.
+#[test]
+fn an_images_poll_keeps_a_later_lanes_overrun_for_the_next_poll() {
+    use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, SealReason};
+    let one = Lane::try_new(1).unwrap();
+    let ended = publication_lane(Lane::ZERO);
+    let mut ended_conductor = ended.conductor_owned().unwrap();
+    let first = ClientSubscription::new(ended_conductor.subscribe(Role::Optional).unwrap());
+    ended_conductor
+        .seal_with_reason(SealReason::EndOfStream)
+        .unwrap();
+    let _ = ended_conductor.duty_cycle().unwrap();
+    let lapped = publication_lane(one);
+    let mut conductor = lapped.conductor_owned().unwrap();
+    let second = ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap());
+    let mut publication = lapped.publication_owned().unwrap().unwrap();
+    // The publisher laps lane 1's reader before it reads anything.
+    for _ in 0..300 {
+        // Back pressure or an admin action only delays the lap.
+        let _ = publication.append(&[1; 3000], AppendOptions::default());
+        let _ = conductor.duty_cycle().unwrap();
+    }
+    let lanes = vec![(Lane::ZERO, first), (one, second)];
+    let profile = image_profile(&lanes).unwrap();
+    let mut aggregate = AggregateSubscription::of_image(profile, lanes).unwrap();
+    let mut delivered = 0u32;
+    let mut poll = |aggregate: &mut AggregateSubscription<_>| {
+        aggregate.poll_image(
+            |_, lane, _| {
+                assert_eq!(lane, one);
+                delivered += 1;
+                true
+            },
+            4,
+            false,
+        )
+    };
+    let (lane, summary) = poll(&mut aggregate).stopped.expect("lane 0 ended");
+    assert_eq!(lane, Lane::ZERO);
+    assert_eq!(summary.close_reason, Some(SealReason::EndOfStream));
+    assert!(summary.overrun.is_none());
+    let (lane, summary) = poll(&mut aggregate).stopped.expect("lane 1 was overrun");
+    assert_eq!(lane, one);
+    assert!(summary.overrun.is_some());
+    assert!(summary.close_reason.is_none());
+    // Lane 1 rejoined at the head and reads on: what is offered next is
+    // delivered, and lane 0's end is not said again while a lane is open.
+    let mut offered = false;
+    for _ in 0..64 {
+        // Back pressure or an admin action only delays the offer.
+        offered = matches!(
+            publication.append(&[2; 100], AppendOptions::default()),
+            Ok(AppendOutcome::Appended { .. })
+        );
+        let _ = conductor.duty_cycle().unwrap();
+        if offered {
+            break;
+        }
+    }
+    assert!(offered);
+    let third = poll(&mut aggregate);
+    assert!(third.stopped.is_none(), "{:?}", third.stopped);
+    assert_eq!(third.delivered, 1);
 }
