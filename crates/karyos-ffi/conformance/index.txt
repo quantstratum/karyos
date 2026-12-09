@@ -8,7 +8,7 @@
 #   that no portable runner can be, named after the reason.
 # A scenario's row is the one its `covers` header names, never its
 # `feature` headers: those say what a scenario needs to run, a separate
-# axis (three scenarios need remote-driver, and the remote driver row
+# axis (six scenarios need remote-driver, and the remote driver row
 # lists two; publication.timed.offer covers typed status codes).
 
 abi version: abi.version op.library.version
@@ -49,8 +49,10 @@ network channels: op.network.channel
 # A network publication's lanes, and delivery on lane 0. A client's network
 # subscription reads lane 0 of each image unless it asks for every lane
 # (karyos#1433; feature every-lane, ABI 0.1.10): op.network.lanes.every
-# covers delivery on lanes 1 to 3, each lane in its own order.
-lanes: op.network.lanes op.network.lanes.every
+# covers delivery on lanes 1 to 3, each lane in its own order, and
+# op.remote.lanes.every the same of a karyos:ipc stream of four lanes, on
+# the runner's karyosd.
+lanes: op.network.lanes op.network.lanes.every op.remote.lanes.every
 # A guarded publication's rate limit, on the runner's karyosd. A closed
 # guard's `gated` is not covered through a binding: no op closes a guard,
 # and karyosd opens each guard at start, closing it being an operator's

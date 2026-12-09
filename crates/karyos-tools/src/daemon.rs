@@ -287,7 +287,15 @@ pub fn sizing_report(options: &Options) -> Result<String, StartError> {
     {
         let mut streams: Vec<StreamConfig> = declared_streams(options)?
             .into_iter()
-            .map(|(_, config)| config)
+            // A stream of several lanes is as many streams of its
+            // configuration, each naming its lane.
+            .flat_map(|(stream, config)| {
+                (0..stream.lanes).filter_map(move |lane| {
+                    let mut config = config;
+                    config.buffer.lane = Lane::try_new(lane).ok()?;
+                    Some(config)
+                })
+            })
             .collect();
         if let Some(archive) = &options.archive {
             streams.extend(
@@ -494,6 +502,10 @@ pub struct Daemon {
     serving: Serving,
     #[cfg(target_os = "linux")]
     streams: Vec<StreamHandle>,
+    /// The configured streams of several lanes (`--stream`'s `lanes=`),
+    /// whose lanes are among `streams`: each is removed as one.
+    #[cfg(target_os = "linux")]
+    aggregates: Vec<karyos_driver::embedded::AggregateHandle>,
     #[cfg(target_os = "linux")]
     linger: std::time::Duration,
     /// The duty loop's idle strategy, from the start on: it holds the
@@ -567,12 +579,30 @@ impl Daemon {
                 set_network_trace_hooks(&mut driver, options.driver.max_trace_journals);
             }
             let mut streams = Vec::with_capacity(configs.len().checked_add(2).unwrap_or(0));
+            let mut aggregates = Vec::new();
             for (stream, config) in configs {
-                let handle = driver
-                    .add_stream(config)
-                    .map_err(|error| StartError::Stream { stream, error })?;
-                guard(&mut driver, options, stream, handle)?;
-                streams.push(handle);
+                let refused = |error| StartError::Stream { stream, error };
+                if stream.lanes > 1 {
+                    // One stream of that many lanes (karyos#1433), each
+                    // served with the quantum a network publication's
+                    // lanes get: four MTUs.
+                    let quantum = u64::from(config.buffer.mtu).saturating_mul(4);
+                    let aggregate = driver
+                        .add_aggregate(karyos_driver::AggregateConfig {
+                            stream: config,
+                            quanta: vec![quantum; usize::from(stream.lanes)],
+                        })
+                        .map_err(refused)?;
+                    streams.extend(
+                        (0..stream.lanes)
+                            .filter_map(|lane| aggregate.lane(Lane::try_new(lane).ok()?)),
+                    );
+                    aggregates.push(aggregate);
+                } else {
+                    let handle = driver.add_stream(config).map_err(refused)?;
+                    guard(&mut driver, options, stream, handle)?;
+                    streams.push(handle);
+                }
             }
             // This thread drives the conductor from here on, through the
             // Archive's start and then in `serve`: its spin time is the
@@ -635,6 +665,7 @@ impl Daemon {
             let mut daemon = Self {
                 serving,
                 streams,
+                aggregates,
                 linger: options.shutdown_linger,
                 idle,
                 start,
@@ -765,6 +796,7 @@ impl Daemon {
         let Self {
             serving,
             streams,
+            aggregates,
             linger,
             idle,
             start,
@@ -780,6 +812,7 @@ impl Daemon {
         Self {
             serving: Serving::Plain(driver),
             streams,
+            aggregates,
             linger,
             idle,
             start,
@@ -814,9 +847,17 @@ impl Daemon {
         let linger = self.linger;
         self = self.end_archive(linger);
         self.driver_mut().stop_admitting();
-        for stream in self.streams.clone() {
-            if let Err(error) = self.driver_mut().remove_stream(stream) {
+        // A stream of several lanes is removed as one, all its lanes.
+        for aggregate in self.aggregates.clone() {
+            if let Err(error) = self.driver_mut().remove_aggregate(&aggregate) {
                 tracing::warn!(%error, "stream removal failed");
+            }
+        }
+        for stream in self.streams.clone() {
+            match self.driver_mut().remove_stream(stream) {
+                // A lane of such a stream, removed with it above.
+                Ok(()) | Err(DriverError::LaneOfAggregate { .. }) => {}
+                Err(error) => tracing::warn!(%error, "stream removal failed"),
             }
         }
         self.idle.reset();
@@ -1016,6 +1057,7 @@ mod tests {
         stream_id: 10,
         session_id: 1,
         allow_unconnected: false,
+        lanes: 1,
     };
 
     /// karyos#658: the duty loop sleeps at most the network's
@@ -1161,6 +1203,7 @@ mod tests {
             stream_id: 100,
             session_id: 0,
             allow_unconnected: false,
+            lanes: 1,
         });
         options.archive = Some(crate::args::ArchiveOptions {
             dir: archive.clone(),
@@ -1203,6 +1246,50 @@ mod tests {
         options.streams.push(STREAM);
         let daemon = Daemon::start(&options).unwrap();
         assert_eq!(daemon.streams.len(), 1);
+        let stop = AtomicBool::new(true);
+        assert_eq!(daemon.run(&stop), Shutdown::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// karyos#1433: `--stream`'s `lanes=<n>` configures one stream of n
+    /// lanes. Each lane is a stream of the driver, which its cap and the
+    /// sizing report count, and they are removed together at shutdown,
+    /// which is clean only once every lane is freed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stream_of_several_lanes_is_configured_counted_and_removed_as_one() {
+        let dir = std::env::temp_dir().join(format!("karyosd-unit-lanes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::new(dir.clone());
+        options.terms.term_length = karyos_sys::sizing::MIN_TERM_LENGTH;
+        options.streams.push(StreamOption { lanes: 4, ..STREAM });
+        options.streams.push(StreamOption {
+            stream_id: 11,
+            ..STREAM
+        });
+        // The report counts five streams: a cap of four refuses them.
+        assert!(sizing_report(&options).is_ok());
+        let mut capped = options.clone();
+        capped.driver.max_streams = 4;
+        assert!(matches!(sizing_report(&capped), Err(StartError::Sizing(_))));
+        assert!(matches!(
+            Daemon::start(&capped),
+            Err(StartError::Stream { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::start(&options).unwrap();
+        assert_eq!(daemon.streams.len(), 5);
+        assert_eq!(daemon.aggregates.len(), 1);
+        let aggregate = daemon.aggregates.first().unwrap();
+        assert_eq!(aggregate.lanes(), 4);
+        for lane in 0..4 {
+            let stream = aggregate.lane(Lane::try_new(lane).unwrap()).unwrap();
+            assert!(daemon.streams.contains(&stream), "lane {lane}");
+            assert!(!matches!(
+                daemon.driver().stream_state(stream),
+                Ok(StreamState::Freed) | Err(_)
+            ));
+        }
         let stop = AtomicBool::new(true);
         assert_eq!(daemon.run(&stop), Shutdown::Clean);
         let _ = std::fs::remove_dir_all(&dir);

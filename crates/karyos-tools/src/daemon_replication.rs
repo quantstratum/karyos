@@ -492,6 +492,7 @@ impl Replications {
                         stream_id,
                         session_id: 0,
                         allow_unconnected: false,
+                        lanes: 1,
                     },
                 )
                 .map_err(|_| ReplicationStartError::Stream(DriverError::InvalidConfig))
@@ -924,6 +925,7 @@ impl Replication {
                 stream_id: self.option.stream_id,
                 session_id: session,
                 allow_unconnected: false,
+                lanes: 1,
             },
         )
         .map_err(|_| DriverError::InvalidConfig)?;

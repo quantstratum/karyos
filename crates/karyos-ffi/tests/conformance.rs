@@ -2956,7 +2956,7 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
     // that break what it checks: (the behaviour broken, `from`, `to`),
     // every `from` occurring in the scenario and becoming `to`.
     type Breaks = &'static [(&'static str, &'static str, &'static str)];
-    let controls: [(&str, bool, Breaks); 5] = [
+    let controls: [(&str, bool, Breaks); 6] = [
         (
             "op-network-channel.kcs",
             false,
@@ -3011,6 +3011,36 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                 "stream_id=28",
                 "stream_id=26",
             )],
+        ),
+        // karyos#1433: delivery on lanes 1 to 3 of a karyos:ipc stream of
+        // the runner's karyosd, to a subscription of every lane. Its last
+        // break waits the whole deadline of `until` too, but the client
+        // that waits is the karyosd client, which each poll serves.
+        (
+            "op-remote-lanes-every.kcs",
+            true,
+            &[
+                (
+                    "a message read on another lane than it was offered on",
+                    "last=\"two first\" last_lane=2",
+                    "last=\"two first\" last_lane=1",
+                ),
+                (
+                    "a lane's order reversed",
+                    "payload=\"two second\"\nexpect ok lane=2\nop publication.offer publication=$publication lane=2 payload=\"two third\"",
+                    "payload=\"two third\"\nexpect ok lane=2\nop publication.offer publication=$publication lane=2 payload=\"two second\"",
+                ),
+                (
+                    "a fragmented message cut to its first fragment",
+                    "lane=3 length=4000",
+                    "lane=3 length=1000",
+                ),
+                (
+                    "a subscription of lane 0 alone",
+                    "op subscription.add_every_lane",
+                    "op subscription.add",
+                ),
+            ],
         ),
         // karyos#1433: delivery on lanes 1 to 3, to a subscription of
         // every lane. Last of the controls, and its first break last of
@@ -4001,6 +4031,10 @@ mod archive_host {
         /// scenario (karyos#1429): a stream's publication is added once
         /// per suite run, and TIMED's is publication.timed.offer's.
         const SCHEDULED: i32 = 28;
+        /// The remote driver's stream of four lanes (karyos#1433), which
+        /// `op.remote.lanes.every` reads with a subscription of every
+        /// lane.
+        const LANED: i32 = 29;
         const REQUESTS: i32 = 1030;
         const RESPONSES: i32 = 1031;
         /// What karyosd logs, at its default level, once it has started
@@ -4091,6 +4125,8 @@ mod archive_host {
                     .args(["--timed-network", &format!("{TIMED}:4")])
                     .args(["--timed-network", &format!("{SCHEDULED}:4")])
                     .args(["--stream", &format!("{UNTIMED}:1:allow-unconnected")])
+                    // A stream of four lanes (FORMAT.md, Remote driver).
+                    .args(["--stream", &format!("{LANED}:1:allow-unconnected:lanes=4")])
                     .arg("--archive")
                     .arg(&archive)
                     .args(["--archive-control", &format!("{REQUESTS},{RESPONSES}")])

@@ -732,6 +732,7 @@ impl DaemonArchive {
                             stream_id: trace.stream_id,
                             session_id: trace.session_id,
                             allow_unconnected: false,
+                            lanes: 1,
                         },
                     )?)
                     .map_err(ArchiveStartError::Stream)?,
@@ -1887,6 +1888,7 @@ pub(crate) fn control_configs(
         stream_id,
         session_id: 0,
         allow_unconnected: false,
+        lanes: 1,
     };
     let mut requests = control_config(terms, control(options.requests))?;
     requests.buffer.max_reserved = REQUEST_MAX_RESERVED;

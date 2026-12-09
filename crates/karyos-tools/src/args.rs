@@ -118,10 +118,14 @@ Network:
                                     --network on [60s]
 
 Streams:
-  --stream <stream_id>:<session_id>[:allow-unconnected]
+  --stream <stream_id>:<session_id>[:allow-unconnected][:lanes=<n>]
                                     configure a stream at start; allow-unconnected lets
                                     its publications, a remote client's included, offer
-                                    with no subscriber attached; repeatable
+                                    with no subscriber attached; lanes=<n> gives it n
+                                    lanes, 1 to 4 [1], each with the stream's terms and
+                                    a quantum of four MTUs, and a stream of more than
+                                    one takes no --conflation, --guard or --record;
+                                    repeatable
   --conflation <stream_id>:<session_id>:<keys>:<value_capacity>:<journal_capacity>
                                     a conflation table on a configured stream: an
                                     offer's reserved value is its key, below keys;
@@ -326,8 +330,9 @@ pub struct TermOptions {
     pub claim_deadline: u64,
 }
 
-/// A stream to configure at start: its wire stream id and session, and
-/// whether its publications may offer with no subscriber attached.
+/// A stream to configure at start: its wire stream id and session,
+/// whether its publications may offer with no subscriber attached, and
+/// its lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamOption {
     /// Wire stream id.
@@ -338,6 +343,11 @@ pub struct StreamOption {
     /// a remote client's included, offers with no subscriber attached
     /// (SPEC.md §4 `allow_unconnected`).
     pub allow_unconnected: bool,
+    /// `:lanes=<n>`: the stream's lanes, 1 to 4; 1 without it. With more
+    /// than one the stream is one aggregate of that many lanes
+    /// (karyos#1433), which a client reads whole with a subscription of
+    /// every lane.
+    pub lanes: u8,
 }
 
 /// A configured stream's conflation table (`--conflation`), fed by its
@@ -950,6 +960,7 @@ where
     idle_image_timeout(&mut options)?;
     io_config(&mut options, schema, io).map_err(ArgsError::Config)?;
     options.archive = archive.finish()?;
+    one_lane_only(&options)?;
     // The sealing at recovery has half the startup deadline (karyos#1420).
     if let Some(archive) = options.archive.as_mut() {
         archive.recovery_seal_budget = Some(recovery_seal_budget(options.driver.startup_timeout));
@@ -1514,21 +1525,67 @@ fn level(value: &str) -> Option<LogLevel> {
     })
 }
 
-/// `<stream_id>:<session_id>[:allow-unconnected]`.
+/// `<stream_id>:<session_id>[:allow-unconnected][:lanes=<n>]`, `n` from 1
+/// to the lanes a stream can have.
 fn stream(value: &str) -> Option<StreamOption> {
-    let mut parts = value.splitn(3, ':');
+    let mut parts = value.split(':');
     let stream_id = parts.next()?.parse().ok()?;
     let session_id = parts.next()?.parse().ok()?;
-    let allow_unconnected = match parts.next() {
-        None => false,
-        Some("allow-unconnected") => true,
-        Some(_) => return None,
+    let mut next = parts.next();
+    let allow_unconnected = next == Some("allow-unconnected");
+    if allow_unconnected {
+        next = parts.next();
+    }
+    let lanes = match next {
+        None => 1,
+        Some(count) => {
+            let lanes: u8 = count.strip_prefix("lanes=")?.parse().ok()?;
+            if lanes == 0 || lanes > karyos_sys::frame::Lane::COUNT || parts.next().is_some() {
+                return None;
+            }
+            lanes
+        }
     };
     Some(StreamOption {
         stream_id,
         session_id,
         allow_unconnected,
+        lanes,
     })
+}
+
+/// A stream of several lanes (`lanes=`) takes no `--conflation`, `--guard`
+/// or `--record`: this command line configures them for a stream of one
+/// lane only.
+fn one_lane_only(options: &Options) -> Result<(), ArgsError> {
+    let records = options
+        .archive
+        .iter()
+        .flat_map(|archive| archive.records.iter())
+        .map(|record| ("--record", record.stream_id, record.session_id));
+    let named = options
+        .conflations
+        .iter()
+        .map(|table| ("--conflation", table.stream_id, table.session_id))
+        .chain(
+            options
+                .guards
+                .iter()
+                .map(|guard| ("--guard", guard.stream_id, guard.session_id)),
+        )
+        .chain(records);
+    for (option, stream_id, session_id) in named {
+        let laned = options.streams.iter().any(|stream| {
+            stream.lanes > 1 && (stream.stream_id, stream.session_id) == (stream_id, session_id)
+        });
+        if laned {
+            return Err(ArgsError::Needs {
+                option,
+                needs: "a --stream of one lane",
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The Archive options as the command line gives them, in any order.
@@ -2338,11 +2395,13 @@ mod tests {
                     stream_id: 10,
                     session_id: 1,
                     allow_unconnected: false,
+                    lanes: 1,
                 },
                 StreamOption {
                     stream_id: -2,
                     session_id: 7,
                     allow_unconnected: true,
+                    lanes: 1,
                 },
             ]
         );
@@ -3156,6 +3215,85 @@ mod tests {
                 needs: "--network on"
             })
         );
+    }
+
+    /// karyos#1433: `--stream`'s `lanes=<n>` gives a stream 1 to 4 lanes,
+    /// after `allow-unconnected` when both are given. A stream of more
+    /// than one lane takes no `--conflation`, `--guard` or `--record`; a
+    /// stream of one lane beside it takes them as before.
+    #[test]
+    fn a_stream_option_names_its_lanes() {
+        let stream = |stream_id, allow_unconnected, lanes| StreamOption {
+            stream_id,
+            session_id: 1,
+            allow_unconnected,
+            lanes,
+        };
+        let parsed = options(&[
+            "--dir",
+            "d",
+            "--stream",
+            "10:1:lanes=4",
+            "--stream=11:1:allow-unconnected:lanes=2",
+            "--stream",
+            "12:1:lanes=1",
+            "--stream",
+            "13:1:allow-unconnected",
+        ]);
+        assert_eq!(
+            parsed.streams,
+            [
+                stream(10, false, 4),
+                stream(11, true, 2),
+                stream(12, false, 1),
+                stream(13, true, 1),
+            ]
+        );
+        for value in [
+            "10:1:lanes=0",
+            "10:1:lanes=5",
+            "10:1:lanes=",
+            "10:1:lanes",
+            "10:1:lanes=x",
+            "10:1:lanes=2:allow-unconnected",
+            "10:1:lanes=2:lanes=2",
+            "10:1:allow-unconnected:lanes=2:x",
+            "10:1:allow-unconnected:allow-unconnected",
+        ] {
+            assert_eq!(
+                run(&["--dir", "d", "--stream", value]),
+                Err(ArgsError::InvalidValue {
+                    option: "--stream",
+                    value: value.to_owned()
+                }),
+                "{value}"
+            );
+        }
+        let archive = [
+            "--archive",
+            "a",
+            "--archive-control",
+            "100,101",
+            "--archive-anchor-interval",
+            "3600s",
+        ];
+        let base = ["--dir", "d", "--stream", "10:1:lanes=2", "--stream", "11:1"];
+        let with = |extra: &[&str]| run(&[&base[..], &archive[..], extra].concat());
+        for (option, value, one_lane) in [
+            ("--conflation", "10:1:4:16:4k", "11:1:4:16:4k"),
+            ("--guard", "orders:10:1:4", "orders:11:1:4"),
+            ("--record", "10:1", "11:1"),
+        ] {
+            assert_eq!(
+                with(&[option, value]),
+                Err(ArgsError::Needs {
+                    option,
+                    needs: "a --stream of one lane",
+                }),
+                "{option}"
+            );
+            assert!(with(&[option, one_lane]).is_ok(), "{option}");
+        }
     }
 
     /// `--conflation` and `--guard` parse into their configured stream's

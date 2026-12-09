@@ -1,0 +1,54 @@
+# A subscription of every lane of a karyos:ipc stream (karyos#1433, ABI
+# 0.1.10): stream 29 of the driver in another process (FORMAT.md, Remote
+# driver) has four lanes, and a subscription added for every lane reads
+# them all. A message offered on lane 1, 2 or 3 is delivered with that
+# lane, as one of lane 0 is. Each lane keeps its own order, whatever was
+# offered on another lane between two of its messages, and a message above
+# the MTU (1408 bytes) arrives whole on the lane it was offered on. The
+# stream has no image: the subscription holds every lane once it is added,
+# so nothing is awaited. A subscription that does not ask for every lane
+# reads lane 0 alone.
+format 2
+id op.remote.lanes.every
+abi 0.1
+covers "lanes"
+since B2
+feature remote-driver
+feature every-lane
+
+op subscription.add_every_lane client=$remote_client stream_id=29
+expect ok subscription=$reading
+op publication.add client=$remote_client stream_id=29
+expect ok publication=$publication
+op publication.offer publication=$publication lane=1 payload="one first"
+expect ok lane=1
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="one first" last_lane=1
+op publication.offer publication=$publication lane=2 payload="two first"
+expect ok lane=2
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="two first" last_lane=2
+op publication.offer publication=$publication lane=3 payload="three first"
+expect ok lane=3
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="three first" last_lane=3
+op publication.offer publication=$publication lane=0 payload="zero first"
+expect ok lane=0
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="zero first" last_lane=0
+op publication.offer publication=$publication lane=2 payload="two second"
+expect ok lane=2
+op publication.offer publication=$publication lane=2 payload="two third"
+expect ok lane=2
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="two second" last_lane=2
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last="two third" last_lane=2
+op publication.offer publication=$publication lane=3 length=4000
+expect ok lane=3
+op subscription.poll subscription=$reading limit=1 until=1
+expect ok delivered=1 last_lane=3 last_length=4000
+op publication.close publication=$publication
+expect ok
+op subscription.close subscription=$reading
+expect ok
