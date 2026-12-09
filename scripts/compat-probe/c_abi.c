@@ -7,16 +7,34 @@
  * does what karyos.h tells a caller to do first: karyos_abi_version, and
  * the header's rule (before 1.0, exactly the header's 0.y with at least
  * its patch). A library it accepts then runs a driver through the calls
- * both releases share, with this header's struct sizes. It prints one
- * line, `c_abi <outcome> library <x.y.z> header <x.y.z>`, and exits 0;
- * any call that fails prints `c_abi misbehave ...`.
+ * both releases share, with this header's struct sizes. A header of 0.1.9
+ * or later also adds a subscription with its own
+ * karyos_subscription_options (40 bytes in 0.1.9, 48 since 0.1.10 and its
+ * `lanes`, karyos#1433) and reads a message of lane 0 through it: what a
+ * struct of an older size asks of a later library. It prints one line,
+ * `c_abi <outcome> library <x.y.z> header <x.y.z>`, with what the
+ * subscription read after it, and exits 0; any call that fails prints
+ * `c_abi misbehave ...`.
  */
+
+/* nanosleep, under -std=c11. */
+#define _POSIX_C_SOURCE 200809L
 
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "karyos.h"
+
+/*
+ * Whether this header declares what the subscription step calls. Observed
+ * with the header of 0.1.9 (0.1.0-alpha.5 to 0.1.0-alpha.8); an older
+ * header runs the driver alone, as before.
+ */
+#define PROBE_SUBSCRIBES \
+    (KARYOS_ABI_VERSION_MAJOR > 0 || KARYOS_ABI_VERSION_MINOR > 1 || \
+     KARYOS_ABI_VERSION_PATCH >= 9)
 
 static int accepts(uint32_t major, uint32_t minor, uint32_t patch) {
     if (KARYOS_ABI_VERSION_MAJOR == 0) {
@@ -27,6 +45,140 @@ static int accepts(uint32_t major, uint32_t minor, uint32_t patch) {
            (minor > KARYOS_ABI_VERSION_MINOR ||
             (minor == KARYOS_ABI_VERSION_MINOR && patch >= KARYOS_ABI_VERSION_PATCH));
 }
+
+#if PROBE_SUBSCRIBES
+
+#define PROBE_STREAM 7320
+/* Each wait: up to 5000 pauses of a millisecond. */
+#define PROBE_TRIES 5000
+
+struct seen {
+    uint32_t messages;
+    uint32_t lane;
+    size_t length;
+    uint8_t first;
+};
+
+static void on_message(void *context, const uint8_t *data, size_t length,
+                       const struct karyos_message_info *info) {
+    struct seen *seen = context;
+    seen->messages += 1;
+    seen->lane = info->lane;
+    seen->length = length;
+    seen->first = length > 0 ? data[0] : 0;
+}
+
+static void pause_a_millisecond(void) {
+    struct timespec pause = {0, 1000000};
+    (void)nanosleep(&pause, NULL);
+}
+
+/*
+ * A stream on the driver, a client, a publication, and a subscription
+ * added with this header's options as karyos_subscription_options_init
+ * leaves them; one message offered on lane 0 and read. Writes what it read
+ * to said and returns 0, or writes the step that failed and returns 1.
+ * It starts the driver, which karyos_driver_close stops.
+ */
+static int subscribes(uint64_t driver, char *said, size_t room) {
+    static const uint8_t payload[] = {'l', 'a', 'n', 'e', ' ', '0'};
+    karyos_detail detail;
+    memset(&detail, 0, sizeof detail);
+    detail.size = (uint32_t)sizeof detail;
+    karyos_stream_options stream;
+    memset(&stream, 0xA5, sizeof stream);
+    karyos_subscription_options options;
+    memset(&options, 0xA5, sizeof options);
+    uint64_t client = KARYOS_NULL_HANDLE;
+    uint64_t publication = KARYOS_NULL_HANDLE;
+    uint64_t subscription = KARYOS_NULL_HANDLE;
+    struct seen seen;
+    memset(&seen, 0, sizeof seen);
+    const char *step = "karyos_stream_options_init";
+    int32_t status = karyos_stream_options_init(&stream);
+    if (status == KARYOS_OK) {
+        stream.stream_id = PROBE_STREAM;
+        step = "karyos_driver_add_stream";
+        status = karyos_driver_add_stream(driver, &stream, &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_driver_start";
+        status = karyos_driver_start(driver, KARYOS_IDLE_YIELD_THEN_SLEEP, 0);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_driver_connect";
+        status = karyos_driver_connect(driver, &client, &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_client_add_publication";
+        status = karyos_client_add_publication(client, "karyos:ipc", PROBE_STREAM, &publication,
+                                               &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_subscription_options_init";
+        status = karyos_subscription_options_init(&options);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_client_add_subscription_with";
+        status = karyos_client_add_subscription_with(client, "karyos:ipc", PROBE_STREAM, &options,
+                                                     &subscription, &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_publication_offer";
+        for (int tries = 0; tries < PROBE_TRIES; tries++) {
+            status = karyos_publication_offer(publication, 0, payload, sizeof payload, NULL);
+            if (status != KARYOS_E_BACK_PRESSURED && status != KARYOS_E_NOT_CONNECTED) {
+                break;
+            }
+            pause_a_millisecond();
+        }
+    }
+    for (int tries = 0; status == KARYOS_OK && seen.messages == 0 && tries < PROBE_TRIES;
+         tries++) {
+        uint32_t served = 0;
+        uint32_t delivered = 0;
+        step = "karyos_client_poll";
+        status = karyos_client_poll(client, &served);
+        if (status == KARYOS_OK) {
+            step = "karyos_subscription_poll";
+            status = karyos_subscription_poll(subscription, on_message, &seen, 1, &delivered);
+        }
+        if (status == KARYOS_OK && seen.messages == 0) {
+            pause_a_millisecond();
+        }
+    }
+    /* Whatever was opened is closed, and the first failure is the one said. */
+    const uint64_t opened[] = {subscription, publication, client};
+    const char *const closes[] = {"karyos_subscription_close", "karyos_publication_close",
+                                  "karyos_client_close"};
+    for (size_t index = 0; index < sizeof opened / sizeof opened[0]; index++) {
+        if (opened[index] == KARYOS_NULL_HANDLE) {
+            continue;
+        }
+        int32_t closed = index == 0   ? karyos_subscription_close(opened[index])
+                         : index == 1 ? karyos_publication_close(opened[index])
+                                      : karyos_client_close(opened[index]);
+        if (status == KARYOS_OK && closed != KARYOS_OK) {
+            step = closes[index];
+            status = closed;
+        }
+    }
+    if (status != KARYOS_OK) {
+        snprintf(said, room, "%s status %d (%s)", step, status, karyos_status_message(status));
+        return 1;
+    }
+    if (seen.messages != 1 || seen.lane != 0 || seen.length != sizeof payload ||
+        seen.first != payload[0]) {
+        snprintf(said, room, "subscription options %u bytes read %u messages, lane %u, %zu bytes",
+                 (unsigned)sizeof options, seen.messages, seen.lane, seen.length);
+        return 1;
+    }
+    snprintf(said, room, " subscription options %u bytes read lane %u", (unsigned)sizeof options,
+             seen.lane);
+    return 0;
+}
+
+#endif
 
 int main(void) {
     uint32_t major = 0, minor = 0, patch = 0;
@@ -49,6 +201,7 @@ int main(void) {
     detail.size = (uint32_t)sizeof detail;
     uint64_t driver = KARYOS_NULL_HANDLE;
     uint32_t work = 0;
+    char said[160] = "";
     int32_t status = karyos_driver_options_init(&options);
     if (status == KARYOS_OK) {
         status = karyos_driver_create(&options, &driver, &detail);
@@ -56,6 +209,12 @@ int main(void) {
     if (status == KARYOS_OK) {
         status = karyos_driver_do_work(driver, &work);
     }
+#if PROBE_SUBSCRIBES
+    if (status == KARYOS_OK && subscribes(driver, said, sizeof said) != 0) {
+        printf("c_abi misbehave %s %s\n", versions, said);
+        return 0;
+    }
+#endif
     if (status == KARYOS_OK) {
         status = karyos_driver_close(driver);
     }
@@ -64,6 +223,6 @@ int main(void) {
                karyos_status_message(status));
         return 0;
     }
-    printf("c_abi ok %s\n", versions);
+    printf("c_abi ok %s%s\n", versions, said);
     return 0;
 }

@@ -138,14 +138,14 @@ surface = "c_abi"
 from = "0.1.0-alpha.2"
 to = "main"
 outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a 0.1.1 header's client on the main library (observed at 0.1.5; 0.1.6 since karyos#740 and 0.1.7 since karyos#844 and 0.1.8 since karyos#738 and 0.1.9 since karyos#698 pending observation) accepts it (same 0.1 line, a higher patch) and runs a driver"
+reason = "observed by scripts/compat-test.sh: a 0.1.1 header's client on the main library (observed at 0.1.5; 0.1.6 since karyos#740 and 0.1.7 since karyos#844 and 0.1.8 since karyos#738 and 0.1.9 since karyos#698 and 0.1.10 since karyos#1433 pending observation) accepts it (same 0.1 line, a higher patch) and runs a driver"
 
 [[entry]]
 surface = "c_abi"
 from = "main"
 to = "0.1.0-alpha.2"
 outcome = "refuse"
-reason = "observed by scripts/compat-test.sh: a main header's client (observed at 0.1.5; 0.1.6 since karyos#740 and 0.1.7 since karyos#844 and 0.1.8 since karyos#738 and 0.1.9 since karyos#698 pending observation) on the 0.1.1 library refuses it at karyos_abi_version (patch 1 below the header's)"
+reason = "observed by scripts/compat-test.sh: a main header's client (observed at 0.1.5; 0.1.6 since karyos#740 and 0.1.7 since karyos#844 and 0.1.8 since karyos#738 and 0.1.9 since karyos#698 and 0.1.10 since karyos#1433 pending observation) on the 0.1.1 library refuses it at karyos_abi_version (patch 1 below the header's)"
 
 # The Archive's control messages are reached only through an attached
 # client, which admission refuses for this pair.
@@ -343,23 +343,56 @@ reason = "no Karyos build runs on Windows"
 # 0.1.0-alpha.5 to 0.1.0-alpha.8 (one tuple, the column 0.1.0-alpha.5) and
 # main since karyos#1433, whose tuple differs in the C ABI alone: 0.1.10,
 # additive over 0.1.9 (`karyos_subscription_options` grows from 40 to 48
-# bytes; no symbol added or changed). The C ABI entries state the
-# header's rule (exactly the 0.y line, a library patch at least the
-# header's), which scripts/compat-probe/c_abi.c applies; no two-build run
-# of this pair exists yet, so they are not covered until the next
-# release's gate observes them (scripts/compat-test.sh). The other
-# surfaces have no entry: the pair is not covered on them either, though
-# every other version of the two tuples is equal.
+# bytes; no symbol added or changed). Observed by
+# `scripts/compat-test.sh <worktree of v0.1.0-alpha.8> 0.1.0-alpha.5` (its
+# run, head and command: the pull request of karyos#1433), the build of
+# 0.1.0-alpha.8 standing for the column. The C ABI entry from the column
+# to main is the one the additive change rests on, and every binding
+# built before 0.1.10 with it: the client of the 0.1.9 header
+# (scripts/compat-probe/c_abi.c) accepts the 0.1.10 library by the
+# header's rule, then adds a subscription with that header's own
+# `karyos_subscription_options`, 40 bytes, and reads a message of lane 0
+# through it. The other way the header's rule refuses the library before
+# any other call. The surfaces with no entry are not covered for this
+# pair, though each of their versions is the same in the two tuples.
+[[entry]]
+surface = "admission"
+from = "main"
+to = "0.1.0-alpha.5"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a main client attaches to the karyosd of 0.1.0-alpha.8 (protocol 7 on both)"
+
+[[entry]]
+surface = "admission"
+from = "0.1.0-alpha.5"
+to = "main"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a client of 0.1.0-alpha.8 attaches to the main karyosd (protocol 7 on both)"
+
+[[entry]]
+surface = "frame"
+from = "main"
+to = "0.1.0-alpha.5"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a main sender and a 0.1.0-alpha.8 receiver, 200 of 200 in order"
+
+[[entry]]
+surface = "frame"
+from = "0.1.0-alpha.5"
+to = "main"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a 0.1.0-alpha.8 sender and a main receiver, 200 of 200 in order"
+
 [[entry]]
 surface = "c_abi"
 from = "0.1.0-alpha.5"
 to = "main"
-outcome = "not_covered"
-reason = "not observed yet: by the header's rule a 0.1.9 header's client accepts the 0.1.10 library (same 0.1 line, a higher patch); the next release's two-build gate observes it (scripts/compat-test.sh)"
+outcome = "interoperate"
+reason = "observed by scripts/compat-test.sh: a 0.1.9 header's client on the 0.1.10 library accepts it (same 0.1 line, a higher patch), runs a driver, adds a subscription with its header's options of 40 bytes and reads lane 0 through it"
 
 [[entry]]
 surface = "c_abi"
 from = "main"
 to = "0.1.0-alpha.5"
-outcome = "not_covered"
-reason = "not observed yet: by the header's rule a 0.1.10 header's client refuses the 0.1.9 library at karyos_abi_version (patch 9 below the header's); the next release's two-build gate observes it (scripts/compat-test.sh)"
+outcome = "refuse"
+reason = "observed by scripts/compat-test.sh: a 0.1.10 header's client on the 0.1.9 library refuses it at karyos_abi_version (patch 9 below the header's)"
