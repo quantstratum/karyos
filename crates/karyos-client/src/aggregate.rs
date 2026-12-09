@@ -196,8 +196,9 @@ pub(crate) struct ImagePoll {
     pub(crate) again: bool,
     /// A lane stopped at the seal of a mapping that has a successor.
     pub(crate) stopped_at_seal: bool,
-    /// The error the first failed lane ended with; reported by every poll.
-    pub(crate) failed: Option<ClientError>,
+    /// The first failed lane and the error it ended with; reported by
+    /// every poll.
+    pub(crate) failed: Option<(Lane, ClientError)>,
 }
 
 /// The profile an image's lanes are served under, as the driver gives an
@@ -1082,7 +1083,7 @@ impl<T: TermBytes> AggregateSubscription<T> {
         for lane in &self.lanes {
             poll.stopped_at_seal |= lane.poll.stopped_at_seal;
             if let Some(LaneEnd::Failed(error)) = lane.end {
-                poll.failed.get_or_insert(error);
+                poll.failed.get_or_insert((lane.lane, error));
             }
             every_lane_ended &= lane.end.is_some();
         }

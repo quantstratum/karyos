@@ -447,13 +447,28 @@ pub struct PollError {
     pub summary: PollSummary,
     /// The failure.
     pub cause: ClientError,
+    /// The lane that failed, for a subscription of every lane
+    /// (karyos#1433): its other lanes delivered what `summary` counts.
+    /// `None` for a subscription of one lane.
+    pub lane: Option<Lane>,
 }
 
 impl PollError {
     /// A poll that failed with `cause` after the progress in `summary`.
     #[must_use]
     pub const fn new(summary: PollSummary, cause: ClientError) -> Self {
-        Self { summary, cause }
+        Self {
+            summary,
+            cause,
+            lane: None,
+        }
+    }
+
+    /// The same failure, of `lane` of a subscription of every lane.
+    #[must_use]
+    pub const fn with_lane(mut self, lane: Lane) -> Self {
+        self.lane = Some(lane);
+        self
     }
 }
 
@@ -821,10 +836,7 @@ impl<T: TermBytes> ClientSubscription<T> {
             let outcome = match inner.poll(&mut self.scratch) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    return Err(PollError {
-                        summary,
-                        cause: ClientError::from(error),
-                    });
+                    return Err(PollError::new(summary, ClientError::from(error)));
                 }
             };
             match outcome {

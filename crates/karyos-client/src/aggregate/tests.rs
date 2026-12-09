@@ -696,7 +696,10 @@ fn a_lanes_end_frees_nothing_in_the_poll() {
     let profile = DrrConfig::new(&[256], 256).unwrap();
     let (mut aggregate, bin) = one_lane(subscription, Some(profile));
     let poll = ends_freeing_nothing(&mut aggregate, &bin, &buffer);
-    assert!(poll.failed.is_some());
+    assert!(matches!(
+        poll.failed,
+        Some((lane, ClientError::Sys(SysError::CorruptTerm { .. }))) if lane == Lane::ZERO
+    ));
 }
 
 /// karyos#1433: a poll only tries the bin's lock. While the client holds

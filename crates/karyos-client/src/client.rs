@@ -212,6 +212,11 @@ impl SubscriptionOptions {
     ///   ([`Subscription::next_image_change`]): `image_id` 0, which no
     ///   image has, that lane, retired, with the lane's end when it ended
     ///   at a seal;
+    /// - a lane that fails (an error the poll of a subscription of one
+    ///   lane would return) fails the subscription's poll, and each later
+    ///   one, after what the other lanes delivered: the error names the
+    ///   lane ([`PollError::lane`]), and no image change is queued for
+    ///   it. The same holds of a lane of an image;
     /// - once every lane has ended the subscription is over: each later
     ///   poll reports the end of lane 0 with no lane, as the poll of a
     ///   subscription of one lane reports its stream's end;
@@ -1608,7 +1613,8 @@ impl<T: TermBytes> ImageReader<T> {
     /// One poll of every lane, as a subscription's poll reports it: the
     /// messages delivered over all the lanes, and what the first lane with
     /// more to report than deliveries reports, with that lane. A lane that
-    /// failed fails the poll, after the deliveries of the others.
+    /// failed fails the poll, after the deliveries of the others, and the
+    /// error names it ([`PollError::lane`]).
     #[expect(clippy::result_large_err, reason = "as ClientSubscription::poll")]
     fn poll_lanes<H>(
         lanes: &mut AggregateSubscription<T>,
@@ -1632,7 +1638,7 @@ impl<T: TermBytes> ImageReader<T> {
         };
         summary.stopped_at_seal = poll.stopped_at_seal;
         match poll.failed {
-            Some(cause) => Err(PollError::new(summary, cause)),
+            Some((failed, cause)) => Err(PollError::new(summary, cause).with_lane(failed)),
             None => Ok((
                 summary,
                 Reported {
@@ -5009,6 +5015,70 @@ mod tests {
         Subscription {
             kind: Kind::Lanes(Box::new(Lanes::new(reader))),
         }
+    }
+
+    /// karyos#1433: a lane that fails fails the poll of the subscription
+    /// of every lane with its error, which names the lane, on that poll
+    /// and on each later one. Lane 1 holds a frame above every charge of
+    /// its profile, which a poll of that lane alone reports as a corrupt
+    /// term.
+    #[test]
+    fn a_failed_lane_fails_the_poll_and_the_error_names_it() {
+        use karyos_protocol::lanes::drr::DrrConfig;
+        use karyos_sys::log_buffer::{AppendOptions, AppendOutcome};
+        let one = Lane::try_new(1).unwrap();
+        let buffer = Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 2,
+                max_subscribers: 2,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane: one,
+                session_id: 2,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: karyos_sys::log_buffer::PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let failing = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = buffer.publication_owned().unwrap().unwrap();
+        assert!(matches!(
+            publication
+                .append(&[7; 1000], AppendOptions::default())
+                .unwrap(),
+            AppendOutcome::Appended { .. }
+        ));
+        let lanes = vec![
+            (Lane::ZERO, sealed_lane(2, Lane::ZERO, None)),
+            (one, failing),
+        ];
+        let profile = DrrConfig::new(&[256, 256], 256).unwrap();
+        let mut reader = AggregateSubscription::of_stream(profile, lanes).unwrap();
+        for _ in 0..2 {
+            let Err(error) = ImageReader::<HeapTerms>::poll_lanes(
+                &mut reader,
+                |_, _| true,
+                MessageLimit::new(8),
+                false,
+            ) else {
+                panic!("a poll over a failed lane did not fail");
+            };
+            assert_eq!(error.lane, Some(one));
+            assert_eq!(error.summary.delivered, 0);
+            assert!(matches!(
+                error.cause,
+                ClientError::Sys(karyos_sys::SysError::CorruptTerm { .. })
+            ));
+        }
+        assert_eq!(
+            PollError::new(PollSummary::default(), ClientError::Unknown).lane,
+            None
+        );
     }
 
     /// karyos#1433, all or nothing per image against a retirement while
