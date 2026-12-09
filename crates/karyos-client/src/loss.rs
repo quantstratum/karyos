@@ -44,7 +44,10 @@ pub struct LossReports {
 impl Default for LossReports {
     fn default() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::with_capacity(LOSS_REPORT_QUEUE)),
+            // A subscription's poll queues a report at an overrun, and
+            // may be the first to lock the queue: its lock is made here
+            // (`crate::prelocked`).
+            queue: crate::prelocked::mutex(VecDeque::with_capacity(LOSS_REPORT_QUEUE)),
             dropped: AtomicU64::new(0),
         }
     }
@@ -203,6 +206,17 @@ mod tests {
             applied: RejoinOutcomeCode::ResumedAtHead,
             fallback: None,
         }
+    }
+
+    /// karyos#1433: the first report a poll queues allocates nothing: the
+    /// queue is reserved and its lock is made with it (the standard
+    /// library's mutex allocates at its first lock on macOS).
+    #[test]
+    fn a_fresh_queues_first_report_allocates_nothing() {
+        let reports = LossReports::default();
+        let ((), operations) = karyos_sys::alloc_count::count(|| reports.push(loss(0)));
+        assert_eq!(operations, 0, "the first report allocated");
+        assert_eq!(reports.queued(), 1);
     }
 
     #[test]

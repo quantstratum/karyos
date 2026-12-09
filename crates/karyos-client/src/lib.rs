@@ -34,6 +34,7 @@ pub mod journal;
 pub mod link;
 pub mod loss;
 pub mod merge;
+mod prelocked;
 #[cfg(target_os = "linux")]
 pub mod probe;
 pub mod publication;

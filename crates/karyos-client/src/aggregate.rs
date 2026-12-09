@@ -187,7 +187,8 @@ pub(crate) struct ImagePoll {
     /// Messages delivered and accepted, over every lane.
     pub(crate) delivered: u32,
     /// The lane whose report this poll says (an overrun, a skipped range,
-    /// an aborted block or its end), with what it reports. Each poll says one, taken in
+    /// an aborted block or its end), with what it reports. Each poll says
+    /// one, taken in
     /// turn from the lane after the last one said, so each lane's report
     /// is some poll's, none is dropped, and a lane that reports at every
     /// poll hides no other's. Once every lane has ended and every report
@@ -951,16 +952,14 @@ impl<T: TermBytes> AggregateSubscription<T> {
                 lanes,
             });
         }
-        let bin = with_bin.then(|| {
-            let bin: Leftovers<T> = Arc::new(Mutex::new(Vec::with_capacity(
+        // The bin's lock is made here, on the control path
+        // (`crate::prelocked`): the first use must not be a poll's try,
+        // since a poll never allocates
+        // (`the_bins_first_try_allocates_nothing`).
+        let bin: Option<Leftovers<T>> = with_bin.then(|| {
+            Arc::new(crate::prelocked::mutex(Vec::with_capacity(
                 lanes.len().saturating_mul(LEFT_PER_LANE),
-            )));
-            // The lock is taken once here, on the control path. std's
-            // mutex may allocate its lock at the first use (on macOS it
-            // does), and the first use must not be a poll's try: a poll
-            // never allocates (`the_bins_first_try_allocates_nothing`).
-            drop(bin.lock());
-            bin
+            )))
         });
         Ok(Self {
             lanes: lanes

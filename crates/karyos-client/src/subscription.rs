@@ -1953,6 +1953,62 @@ mod tests {
         );
     }
 
+    /// karyos#1433: a lane whose stream was never reconfigured ends at its
+    /// seal without allocating. Nothing locks the lane's generation link
+    /// before that poll, which closes it: the link's lock is made with the
+    /// link (`crate::prelocked`), since the standard library's mutex
+    /// allocates at its first lock on macOS.
+    #[test]
+    fn a_lane_whose_link_was_never_used_ends_and_allocates_nothing() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let first = buffer();
+        let mut conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap())
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        let mut lanes = one_lane(subscription);
+        conductor
+            .seal_with_reason(SealReason::StreamRemoved)
+            .unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert_eq!(summary.close_reason, Some(SealReason::StreamRemoved));
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+    }
+
+    /// karyos#1433: the same of a subscription of one lane: the poll that
+    /// ends it at its seal is the first to lock its generation link, and
+    /// allocates nothing.
+    #[test]
+    fn a_stream_whose_link_was_never_used_ends_and_allocates_nothing() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let second = buffer();
+        let mut conductor = second.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let mut subscription =
+            ClientSubscription::new(conductor.subscribe(Role::Required).unwrap())
+                .with_generation(Arc::clone(&link), 0)
+                .unwrap();
+        conductor
+            .seal_with_reason(SealReason::StreamRemoved)
+            .unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        let (closed, operations) = karyos_sys::alloc_count::count(|| {
+            subscription
+                .poll(|_, _| {}, MessageLimit::new(8))
+                .ok()
+                .and_then(|summary| summary.close_reason)
+        });
+        assert_eq!(operations, 0, "the stream's end allocated or freed");
+        assert_eq!(closed, Some(SealReason::StreamRemoved));
+    }
+
     /// karyos#1433: a lane of an aggregate that a remote client reads
     /// activates its prepared successor at the seal, as a stream
     /// subscription does. The poll that crosses the seal neither

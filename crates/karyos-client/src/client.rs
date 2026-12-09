@@ -1765,9 +1765,13 @@ impl<T: TermBytes> Inbox<T> {
     /// An inbox for `max_images` images that keeps at most `losses` join
     /// losses not yet reported: one per attach, so one per lane attached.
     fn with_losses(max_images: usize, losses: usize) -> Self {
+        // A poll locks the state only once the client has changed it
+        // under this lock, so the client is always first; the lock is
+        // made here all the same (`crate::prelocked`), so that no order
+        // of calls has to hold for a poll not to allocate.
         Self {
             changed: AtomicBool::new(false),
-            state: Mutex::new(InboxState {
+            state: crate::prelocked::mutex(InboxState {
                 arrived: Vec::with_capacity(max_images),
                 retired: Vec::with_capacity(max_images),
                 closed: None,
@@ -1967,6 +1971,16 @@ struct Attach {
 /// upper bound on what can come between two services, so a push never
 /// reallocates (karyos#1431).
 type Released<T> = Arc<Mutex<Vec<ImageReader<T>>>>;
+
+/// The bin of a network subscription that may attach `max_images` images,
+/// reserved for [`bin_reserve`]. Its lock is made here
+/// (`crate::prelocked`): the poll that adopts the subscription's first
+/// change may be the first to lock it.
+fn image_bin<T: TermBytes>(max_images: usize) -> Released<T> {
+    Arc::new(crate::prelocked::mutex(Vec::with_capacity(bin_reserve(
+        max_images,
+    ))))
+}
 
 /// The image changes a network subscription queues per image it may
 /// attach, `max_changes` being this times `max_images`: one adoption's
@@ -2966,9 +2980,7 @@ impl<C: Connection> Client<C> {
                 // one per lane of an image read on every lane.
                 let losses = reads.join_losses(self.context.max_images);
                 let inbox = Arc::new(Inbox::with_losses(self.context.max_images, losses));
-                let released = Arc::new(Mutex::new(Vec::with_capacity(bin_reserve(
-                    self.context.max_images,
-                ))));
+                let released = image_bin(self.context.max_images);
                 self.networks.push(Network {
                     registration,
                     inbox: Arc::downgrade(&inbox),
@@ -6452,6 +6464,15 @@ mod tests {
     /// capacity. Every image is sealed for a clean end, never positioned.
     #[test]
     fn the_most_adoptions_bring_between_two_drains_stays_within_the_reserve() {
+        // karyos#1433: the locks a network subscription's poll takes at an
+        // adoption are made with the inbox and the bin (the standard
+        // library's mutex allocates at its first lock on macOS).
+        let fresh: Inbox<HeapTerms> = Inbox::new(1);
+        let (refused, operations) = karyos_sys::alloc_count::count(|| fresh.refused());
+        assert_eq!((refused, operations), (0, 0), "the inbox's first lock");
+        let fresh: Released<HeapTerms> = image_bin(1);
+        let (free, operations) = karyos_sys::alloc_count::count(|| fresh.try_lock().is_ok());
+        assert_eq!((free, operations), (true, 0), "the bin's first lock");
         for max_images in [1_usize, 2, 3, 4, 8] {
             let max_changes = CHANGES_PER_IMAGE * max_images;
             let reserve = bin_reserve(max_images);
