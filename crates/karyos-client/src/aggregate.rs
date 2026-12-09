@@ -412,10 +412,16 @@ impl<T: TermBytes> LaneState<T> {
     /// will never move, where a required reader would hold its publisher
     /// until the application let the subscription go.
     ///
-    /// Every subscriber cell the lane holds is freed here, in the poll:
-    /// the reader's, the cell of a successor its link was offered and the
-    /// cell of a successor its link kept. What stays for the control path
-    /// is memory, and a remote grant's export.
+    /// No cell the lane holds can hold a publisher after this: the
+    /// reader's and the cell of a successor its link was offered are
+    /// freed here, in the poll, and a successor the lane adopted and
+    /// could not use was freed where that was found
+    /// ([`LaneState::move_to_successor`]). What the link kept and what a
+    /// move left are then a predecessor, whose cell is one of a sealed
+    /// buffer and holds no publisher, a successor already freed, or a
+    /// prepared successor the driver's fence took, which is no cell of
+    /// the lane's. What stays for the control path is memory, such a
+    /// predecessor, and a remote grant's export.
     fn give_up(&mut self, reader: bool) {
         let reader = if reader { self.reader.take() } else { None };
         let (successor, kept) = match self.link.as_ref() {
@@ -429,11 +435,10 @@ impl<T: TermBytes> LaneState<T> {
             // when the lane is released. Only memory waits for the bin.
             *slot = reader.map(|reader| Leftover::Reader(reader.release()));
         }
-        // The offered successor, and a successor the link kept, hold a
-        // cell of the successor's buffer, with the lane's role: left as
-        // they are they would hold the replacement's publisher as the
-        // reader held this mapping's. Their cells are freed here too
-        // ([`Retired::released`]).
+        // The offered successor holds a cell of the successor's buffer,
+        // with the lane's role: left as it is it would hold the
+        // replacement's publisher as the reader held this mapping's. Its
+        // cell is freed here too ([`Retired::released`]).
         if let Some(slot) = self.left.get_mut(1) {
             *slot = successor.map(|successor| {
                 Leftover::Retired(
@@ -446,7 +451,7 @@ impl<T: TermBytes> LaneState<T> {
             });
         }
         if let Some(slot) = self.left.get_mut(2) {
-            *slot = kept.map(|kept| Leftover::Retired(kept.released()));
+            *slot = kept.map(Leftover::Retired);
         }
         self.leave();
     }
@@ -778,10 +783,19 @@ impl<T: TermBytes> LaneState<T> {
                     // is the last.
                     Err(unused) => (false, unused.subscription, unused.assembly),
                 };
+                let left = Retired {
+                    _handle: Some(RetiredHandle::Subscription { inner, scratch }),
+                    _export: None,
+                };
                 if let Some(slot) = self.left.get_mut(LEFT_BY_MOVE) {
-                    *slot = Some(Leftover::Retired(Retired {
-                        _handle: Some(RetiredHandle::Subscription { inner, scratch }),
-                        _export: None,
+                    // A predecessor's cell is one of a sealed buffer and
+                    // holds no publisher. A successor never used holds a
+                    // live cell of the replacement, and the lane ends
+                    // here: the cell is freed now.
+                    *slot = Some(Leftover::Retired(if moved {
+                        left
+                    } else {
+                        left.released()
                     }));
                 }
                 self.leave();
@@ -821,15 +835,19 @@ impl<T: TermBytes> LaneState<T> {
                     }
                     // A buffer too short for the successor is a driver
                     // bug: the successor is never used, and waits in the
-                    // closed link for the control path.
+                    // closed link for the control path, its cell freed
+                    // here: it was adopted, and is the lane's to free.
                     Err(unused) => {
-                        link.fail_activation(Retired {
-                            _handle: Some(RetiredHandle::Subscription {
-                                inner: unused.subscription,
-                                scratch: unused.assembly,
-                            }),
-                            _export: Some(export),
-                        });
+                        link.fail_activation(
+                            Retired {
+                                _handle: Some(RetiredHandle::Subscription {
+                                    inner: unused.subscription,
+                                    scratch: unused.assembly,
+                                }),
+                                _export: Some(export),
+                            }
+                            .released(),
+                        );
                         None
                     }
                 },
