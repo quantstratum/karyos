@@ -2,7 +2,11 @@
 # (karyos#1455, ABI 0.1.10): an optional subscription added with rejoin 1
 # (KARYOS_REJOIN_CLOSE) is lapped by 300 messages of 1000 bytes. The poll
 # that meets the overrun answers closed_by_overrun and carries the report:
-# the overrun, closed, its lane and the first message not delivered. It is
+# the overrun, closed, its lane, the session id its messages carry
+# (last_session, from the message delivered before), the first message
+# not delivered and a
+# lost range that holds the thirtieth message whole (its end is exclusive,
+# so it is at or past the start of the thirty-first). It is
 # reported once: every later poll answers closed_by_overrun and reports
 # nothing, and the subscription's end state gives the same reason.
 format 2
@@ -21,11 +25,13 @@ expect ok publication=$publication
 op publication.offer publication=$publication payload="first"
 expect ok lane=0
 op subscription.poll_report subscription=$reading
-expect ok delivered=1 last="first" kind="none"
-op publication.offer_repeated publication=$publication count=300 length=1000
+expect ok delivered=1 last="first" last_session=$session kind="none"
+op publication.offer_repeated publication=$publication count=30 length=1000
 expect ok first=$lost
+op publication.offer_repeated publication=$publication count=270 length=1000
+expect ok first=$after
 op subscription.poll_report subscription=$reading
-expect status=closed_by_overrun kind="overrun" detail="closed" lane=0 image_id=0 from=$lost
+expect status=closed_by_overrun kind="overrun" detail="closed" lane=0 image_id=0 session_id=$session from=$lost to>=$after
 op subscription.poll_report subscription=$reading
 expect status=closed_by_overrun kind="none"
 op subscription.end subscription=$reading

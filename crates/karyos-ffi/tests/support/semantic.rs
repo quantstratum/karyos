@@ -906,18 +906,30 @@ impl Adapter {
                 }
                 let handle = self.objects[subscription].handle;
                 let limit = args.narrow("limit", Some(1));
-                let (status, delivered, messages, lanes, report) =
-                    abi::subscription_poll_report(handle, limit);
-                let mut answer = report_results(&report);
-                if status != 0 {
-                    return Answer::StatusWith(self.name(status, at), answer);
+                let polled = abi::subscription_poll_report(handle, limit);
+                let mut answer = report_results(&polled.report);
+                if polled.status != 0 {
+                    return Answer::StatusWith(self.name(polled.status, at), answer);
                 }
-                assert_eq!(usize::try_from(delivered).unwrap(), messages.len(), "{at}");
+                assert_eq!(
+                    usize::try_from(polled.delivered).unwrap(),
+                    polled.messages.len(),
+                    "{at}"
+                );
                 answer.insert(
                     "delivered".to_owned(),
-                    Value::Integer(i128::from(delivered)),
+                    Value::Integer(i128::from(polled.delivered)),
                 );
-                if let (Some(last), Some(lane)) = (messages.last(), lanes.last()) {
+                // The last message's session id, from its
+                // `karyos_message_info`: what a report's `session_id` is
+                // compared with.
+                if let Some(session) = polled.sessions.last() {
+                    answer.insert(
+                        "last_session".to_owned(),
+                        Value::Integer(i128::from(*session)),
+                    );
+                }
+                if let (Some(last), Some(lane)) = (polled.messages.last(), polled.lanes.last()) {
                     let text = String::from_utf8(last.clone())
                         .unwrap_or_else(|_| panic!("{at}: a message that is not UTF-8"));
                     answer.insert("last".to_owned(), Value::Text(text));

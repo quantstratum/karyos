@@ -72,6 +72,10 @@ cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.l
 # (karyos#1455; feature poll-report, ABI 0.1.10). An overrun of a
 # karyos:ipc reader of the provided driver, rejoined and closed by its
 # rejoin policy. A skipped range and an aborted block are reported through
-# the same call and no op reaches them: src/abi/tests/report.rs and
-# src/api/subscription.rs cover them over the C ABI.
+# the same call and no op reaches them. Over the C ABI, a skipped range is
+# read under netem (N12, src/abi/tests/netem.rs), and an aborted block in
+# src/abi/tests/report.rs
+# (an_aborted_block_is_reported_and_the_old_poll_says_nothing): the block
+# is written by a Rust publisher, since a claim aborted over the C ABI
+# writes no block.
 poll report: op.poll.report.resumed op.poll.report.closed

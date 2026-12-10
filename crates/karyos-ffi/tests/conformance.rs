@@ -434,6 +434,7 @@ const OPS: &[Op] = &[
             "last",
             "last_lane",
             "last_length",
+            "last_session",
             "kind",
             "lane",
             "session_id",
@@ -3074,8 +3075,8 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
             &[
                 (
                     "a reader that was not lapped",
-                    "count=270 length=1000\nexpect ok position=$newest",
-                    "count=3 length=1000\nexpect ok position=$newest",
+                    "count=270 length=1000\nexpect ok first=$after position=$newest",
+                    "count=3 length=1000\nexpect ok first=$after position=$newest",
                 ),
                 (
                     "a rejoin told as a close",
@@ -3088,15 +3089,25 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                     "lane=1 image_id=0",
                 ),
                 (
+                    "a report of another session than its messages'",
+                    "session_id=$session",
+                    "session_id=0",
+                ),
+                (
                     "a lost range that starts past its first message",
                     "from=$lost",
                     "from=$newest",
                 ),
-                ("an empty range", "to>=$early", "to=$lost"),
+                ("an empty range", "to>=$after", "to=$lost"),
                 (
-                    "a range that ends below a message the stream no longer holds",
-                    "from=$lost to>=$early",
+                    "a range that ends at the start of a message the stream no longer holds",
+                    "from=$lost to>=$after",
                     "from=$lost to=$early",
+                ),
+                (
+                    "a range that ends with that message",
+                    "from=$lost to>=$after",
+                    "from=$lost to=$after",
                 ),
                 (
                     "a resume below the last message lost",
@@ -3121,8 +3132,24 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                 ),
                 (
                     "a reader that was not lapped",
-                    "count=300 length=1000",
+                    "count=270 length=1000",
                     "count=3 length=1000",
+                ),
+                (
+                    "a lost range that starts past its first message",
+                    "from=$lost to>=$after",
+                    "from=$after to>=$after",
+                ),
+                (
+                    "a report of another session than its messages'",
+                    "session_id=$session",
+                    "session_id=0",
+                ),
+                ("an empty range", "to>=$after", "to=$lost"),
+                (
+                    "a range that ends with the thirtieth message",
+                    "to>=$after",
+                    "to=$after",
                 ),
                 (
                     "a close told as a rejoin",

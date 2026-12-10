@@ -1572,6 +1572,9 @@ struct Polled {
     messages: Vec<Vec<u8>>,
     /// Each message's lane, from its `karyos_message_info`.
     lanes: Vec<u32>,
+    /// Each message's session id, from the same struct, when its size
+    /// covers the field.
+    sessions: Vec<i32>,
     reentered: Option<i32>,
 }
 
@@ -1604,6 +1607,17 @@ unsafe extern "C" fn keep_message(
     // SAFETY: as above, readable and aligned for the call.
     let lane = unsafe { lane_word.read() };
     polled.lanes.push(lane);
+    // The session id is the eighth 32-bit word of the struct (offset 28:
+    // size, lane, position, reserved_value, extent, session_id).
+    if size >= 32 {
+        // SAFETY: the eighth `u32` of the same struct, which the size
+        // covers.
+        let session_word = unsafe { words.add(7) };
+        // SAFETY: as above, readable and aligned for the call; an `i32`
+        // has the layout of a `u32`.
+        let session = unsafe { session_word.cast::<i32>().read() };
+        polled.sessions.push(session);
+    }
     let bytes = if length == 0 {
         Vec::new()
     } else {
@@ -1654,6 +1668,7 @@ pub fn subscription_poll_lanes(
         on_message,
         messages: Vec::new(),
         lanes: Vec::new(),
+        sessions: Vec::new(),
         reentered: None,
     };
     let mut delivered = u32::MAX;
@@ -1696,18 +1711,34 @@ fn unwritten_report() -> PollReport {
     }
 }
 
+/// What [`subscription_poll_report`] answers.
+#[derive(Debug)]
+pub struct ReportedPoll {
+    /// The call's status.
+    pub status: i32,
+    /// The count it wrote.
+    pub delivered: u32,
+    /// The messages the handler saw.
+    pub messages: Vec<Vec<u8>>,
+    /// Their lanes, from each `karyos_message_info`.
+    pub lanes: Vec<u32>,
+    /// Their session ids, from the same struct.
+    pub sessions: Vec<i32>,
+    /// The report the call wrote.
+    pub report: PollReport,
+}
+
 /// `karyos_subscription_poll_with` of at most `limit` messages (ABI
 /// 0.1.10, karyos#1455): the status, the count it wrote, the messages
-/// the handler saw with their lanes, and the report it wrote.
-pub fn subscription_poll_report(
-    subscription: u64,
-    limit: u32,
-) -> (i32, u32, Vec<Vec<u8>>, Vec<u32>, PollReport) {
+/// the handler saw with their lanes and session ids, and the report it
+/// wrote.
+pub fn subscription_poll_report(subscription: u64, limit: u32) -> ReportedPoll {
     let mut polled = Polled {
         subscription,
         on_message: OnMessage::Keep,
         messages: Vec::new(),
         lanes: Vec::new(),
+        sessions: Vec::new(),
         reentered: None,
     };
     let mut delivered = u32::MAX;
@@ -1725,7 +1756,14 @@ pub fn subscription_poll_report(
             &mut report,
         )
     };
-    (status, delivered, polled.messages, polled.lanes, report)
+    ReportedPoll {
+        status,
+        delivered,
+        messages: polled.messages,
+        lanes: polled.lanes,
+        sessions: polled.sessions,
+        report,
+    }
 }
 
 /// What [`tally_message`] keeps of a poll's messages: it allocates
