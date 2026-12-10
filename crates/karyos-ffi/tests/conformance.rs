@@ -3074,8 +3074,8 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
             &[
                 (
                     "a reader that was not lapped",
-                    "count=300 length=1000\nexpect ok first=$lost",
-                    "count=3 length=1000\nexpect ok first=$lost",
+                    "count=270 length=1000\nexpect ok position=$newest",
+                    "count=3 length=1000\nexpect ok position=$newest",
                 ),
                 (
                     "a rejoin told as a close",
@@ -3091,6 +3091,12 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                     "a lost range that starts past its first message",
                     "from=$lost",
                     "from=$newest",
+                ),
+                ("an empty range", "to>=$early", "to=$lost"),
+                (
+                    "a range that ends below a message the stream no longer holds",
+                    "from=$lost to>=$early",
+                    "from=$lost to=$early",
                 ),
                 (
                     "a resume below the last message lost",

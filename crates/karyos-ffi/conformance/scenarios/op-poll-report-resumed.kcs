@@ -4,7 +4,9 @@
 # default stream. Under the default rejoin policy the next poll delivers
 # nothing, rejoins and reports the overrun: its lane, no image (a
 # karyos:ipc subscription has none), a range that starts at the first
-# message not delivered, and a resume past the last one lost. The message
+# message not delivered and runs past the thirtieth, which a stream of
+# four terms no longer holds once 300 were offered, and a resume past the
+# last one lost. The message
 # offered after it is the next one delivered, and that poll reports
 # nothing. The report is said once, to the call that polled: an overrun
 # the old poll meets is not given to a later poll that takes a report.
@@ -25,10 +27,12 @@ op publication.offer publication=$publication payload="first"
 expect ok lane=0
 op subscription.poll_report subscription=$reading
 expect ok delivered=1 last="first" kind="none"
-op publication.offer_repeated publication=$publication count=300 length=1000
-expect ok first=$lost position=$newest
+op publication.offer_repeated publication=$publication count=30 length=1000
+expect ok first=$lost position=$early
+op publication.offer_repeated publication=$publication count=270 length=1000
+expect ok position=$newest
 op subscription.poll_report subscription=$reading
-expect ok delivered=0 kind="overrun" detail="resumed" lane=0 image_id=0 from=$lost to>=$lost resume>=$newest
+expect ok delivered=0 kind="overrun" detail="resumed" lane=0 image_id=0 from=$lost to>=$early resume>=$newest
 op publication.offer publication=$publication payload="after"
 expect ok lane=0
 op subscription.poll_report subscription=$reading
