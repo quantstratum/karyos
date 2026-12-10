@@ -213,6 +213,7 @@ exclude = ["karyos_test_panic_next_duty_cycle", "karyos_client_options_init", "k
 "StreamOptions" = "karyos_stream_options"
 "MessageInfo" = "karyos_message_info"
 "ImageChange" = "karyos_image_change"
+"PollReport" = "karyos_poll_report"
 "Outcome" = "karyos_outcome"
 "SubscriptionOptions" = "karyos_subscription_options"
 "OfferOptions" = "karyos_offer_options"

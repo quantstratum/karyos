@@ -208,6 +208,7 @@ fn report(
                 session_id: None,
                 lane: None,
                 image: None,
+                image_id: None,
                 summary,
             }),
         }),

@@ -661,6 +661,10 @@ pub struct ImageStop {
     /// The image's registration, for a network subscription (ADR-0089):
     /// it tells two images of one alias apart, which `session_id` does not.
     pub image: Option<u64>,
+    /// The image's attach id, for a network subscription: what
+    /// [`ImageChange::image_id`] names it by, where `image` is its
+    /// registration (karyos#1455).
+    pub image_id: Option<u64>,
     /// Its poll's summary.
     pub summary: PollSummary,
 }
@@ -3720,6 +3724,7 @@ impl<T: TermBytes> Lanes<T> {
                 session_id: None,
                 lane,
                 image: None,
+                image_id: None,
                 summary,
             }),
         })
@@ -3803,6 +3808,19 @@ impl<T: TermBytes> Subscription<T> {
         match &self.kind {
             Kind::Stream(_) | Kind::Lanes(_) => None,
             Kind::Images(images) => Some(images.registration),
+        }
+    }
+
+    /// The session id of the stream a `karyos:ipc` subscription reads, of
+    /// one lane or of every lane; `None` for a network subscription, whose
+    /// images each have their own, and for a stream subscription that
+    /// holds no mapping any more (its rejoin policy closed it).
+    #[must_use]
+    pub fn stream_session_id(&self) -> Option<i32> {
+        match &self.kind {
+            Kind::Stream(subscription) => subscription.stream_key().map(|key| key.session_id),
+            Kind::Lanes(lanes) => Some(lanes.lanes.session_id()),
+            Kind::Images(_) => None,
         }
     }
 
@@ -3960,6 +3978,7 @@ impl<T: TermBytes> Subscription<T> {
                         session_id: None,
                         lane: None,
                         image: None,
+                        image_id: None,
                         summary,
                     }),
                 }),
@@ -4097,6 +4116,7 @@ impl<T: TermBytes> Subscription<T> {
                         session_id: None,
                         lane: None,
                         image: None,
+                        image_id: None,
                         summary,
                     }),
                 }),
@@ -4620,11 +4640,11 @@ impl<T: TermBytes> Images<T> {
                 break;
             };
             let Some(Image {
+                id,
                 session_id,
                 lane,
                 registration,
                 subscription: image,
-                ..
             }) = self.images.get_mut(index)
             else {
                 break;
@@ -4652,6 +4672,7 @@ impl<T: TermBytes> Images<T> {
                             // every lane; otherwise the image's.
                             lane: Some(reported.lane.unwrap_or(*lane)),
                             image: Some(*registration),
+                            image_id: Some(*id),
                             summary,
                         });
                     }

@@ -530,3 +530,59 @@ pub const KARYOS_END_REVOKED: u32 = 4;
 pub const KARYOS_END_CLOSED_BY_OVERRUN: u32 = 5;
 /// How a subscription ended: other (see the group above).
 pub const KARYOS_END_OTHER: u32 = 255;
+
+/// What a karyos_subscription_poll_with reported besides its messages
+/// (karyos_poll_report.kind): nothing; an overrun of the lane's reader; a
+/// range of an image that delivers no message; a block its publisher
+/// claimed and aborted, which loses no message. ABI 0.1.10 names this
+/// call and KARYOS_LANES_EVERY together: no release has one without the
+/// other, and a library built from the repository between the two
+/// changes is not a release.
+pub const KARYOS_REPORT_NONE: u32 = 0;
+/// What a poll reported: an overrun (see the group above).
+pub const KARYOS_REPORT_OVERRUN: u32 = 1;
+/// What a poll reported: a skipped range (see the group above).
+pub const KARYOS_REPORT_SKIPPED: u32 = 2;
+/// What a poll reported: an aborted block (see the group above).
+pub const KARYOS_REPORT_ABORTED: u32 = 3;
+
+/// What the rejoin policy did after a reported overrun
+/// (karyos_poll_report.detail): delivery goes on from the report's
+/// resume; the policy closed the lane's reader, whose end is told as an
+/// end is (a poll's status, or an image change); the gap is asked of the
+/// Archive, and karyos_subscription_rejoin_state tells how that went.
+/// KARYOS_OVERRUN_OTHER is an outcome a newer library adds. A binding
+/// keeps a code its header does not define.
+pub const KARYOS_OVERRUN_RESUMED: u32 = 1;
+/// After an overrun: the reader closed (see the group above).
+pub const KARYOS_OVERRUN_CLOSED: u32 = 2;
+/// After an overrun: the gap is being recovered (see the group above).
+pub const KARYOS_OVERRUN_RECOVERING: u32 = 3;
+/// After an overrun: other (see the group above).
+pub const KARYOS_OVERRUN_OTHER: u32 = 255;
+
+/// Why a reported range of an image delivers no message
+/// (karyos_poll_report.detail): a message past the image's length bounds;
+/// a message with no end before the end of its term; a message another
+/// frame interrupted; fragments without their start, a peer's fault; the
+/// rest of a message the reader joined in the middle of; the rest of a
+/// message whose start was lost locally; an interval the receiver sealed
+/// as lost. KARYOS_SKIP_OTHER is a reason a newer library adds.
+pub const KARYOS_SKIP_MESSAGE_TOO_LARGE: u32 = 1;
+/// Why a range was skipped: no end (see the group above).
+pub const KARYOS_SKIP_MISSING_END: u32 = 2;
+/// Why a range was skipped: interrupted (see the group above).
+pub const KARYOS_SKIP_INTERRUPTED: u32 = 3;
+/// Why a range was skipped: orphan fragments (see the group above).
+pub const KARYOS_SKIP_ORPHAN: u32 = 4;
+/// Why a range was skipped: joined mid message (see the group above).
+pub const KARYOS_SKIP_JOINED_MID_MESSAGE: u32 = 5;
+/// Why a range was skipped: after a loss (see the group above).
+pub const KARYOS_SKIP_AFTER_LOSS: u32 = 6;
+/// Why a range was skipped: a local gap (see the group above).
+pub const KARYOS_SKIP_LOCAL_GAP: u32 = 7;
+/// Why a range was skipped: other (see the group above).
+pub const KARYOS_SKIP_OTHER: u32 = 255;
+
+/// The size of the first karyos_poll_report (ABI 0.1.10).
+pub const KARYOS_POLL_REPORT_SIZE: u32 = 56;

@@ -2377,6 +2377,7 @@ mod fault_hook;
 mod outcomes;
 mod rejoin;
 mod replay;
+mod report;
 mod threads;
 
 // Subscription options (F7b).
