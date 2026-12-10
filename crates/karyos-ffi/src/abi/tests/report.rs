@@ -282,8 +282,24 @@ fn poll_with_refuses_a_report_it_cannot_write_and_polls_nothing() {
         );
     };
     refused(core::ptr::null_mut());
+    // Misaligned, with a size the call accepts at an aligned address:
+    // the alignment alone refuses it, and nothing is written through it.
     let mut words = [0u64; 8];
-    refused(words.as_mut_ptr().cast::<u8>().wrapping_add(1).cast());
+    let misaligned = words
+        .as_mut_ptr()
+        .cast::<u8>()
+        .wrapping_add(1)
+        .cast::<PollReport>();
+    // SAFETY: four bytes inside `words`, from its second byte; the write
+    // needs no alignment.
+    unsafe {
+        misaligned
+            .cast::<u32>()
+            .write_unaligned(size_of_u32::<PollReport>());
+    }
+    let before = words;
+    refused(misaligned);
+    assert_eq!(words, before, "written through a misaligned pointer");
     let small = PollReport {
         size: POLL_REPORT_SIZE_0_1 - 1,
         ..unwritten()
@@ -1264,4 +1280,96 @@ fn each_lapped_lane_of_a_network_image_is_one_polls_report() {
         }
         assert_eq!(karyos_client_close(client), Status::Ok.code());
     }
+}
+
+/// karyos#1455: a report ends the call even when another lane stopped at
+/// its seal in the same poll. A `karyos:ipc` subscription of every lane:
+/// lane 1 is lapped, and lane 0 stands at the seal of a cutover with one
+/// message in its successor. One call serves both: lane 1 reports its
+/// overrun, and lane 0 stops at its seal, which alone makes the call
+/// adopt the successor and poll again. A second round would write its
+/// own report, of nothing, over the first, and the caller would never
+/// hear of the loss: the call ends at the report instead, and lane 0's
+/// message past the seal is a later call's.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn a_report_ends_the_call_though_another_lane_stopped_at_its_seal() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::sizing::{MIN_TERM_LENGTH, TermLength};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let (_driven, cut, ours, theirs) = driven_lanes_asked(|driver, aggregate| {
+        let _ = driver
+            .reconfigure_aggregate(
+                aggregate,
+                karyos_driver::Reconfiguration {
+                    term_length: TermLength::try_new(MIN_TERM_LENGTH * 2).unwrap(),
+                    spare_slots: 3,
+                },
+            )
+            .unwrap();
+    });
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        role: ROLE_OPTIONAL,
+        rejoin: REJOIN_AT_HEAD,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM_LANES, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let mut publisher = Client::with_conductor(theirs, test_context());
+    let mut publication = publisher
+        .add_exclusive_publication("karyos:ipc", karyos_client::StreamId::new(STREAM_LANES))
+        .unwrap();
+    let (start, long) = (Instant::now(), Duration::from_secs(60));
+    let mut offer = |lane: u8, message: &[u8]| {
+        let lane = Lane::try_new(lane).unwrap();
+        while publication.offer_on(lane, message).is_err() {
+            assert!(start.elapsed() < long, "lane {}", lane.get());
+            let _ = publisher.poll();
+            idle();
+        }
+    };
+    // Lane 1 is lapped, none of it read.
+    let message = vec![7u8; 8000];
+    let terms = MIN_TERM_LENGTH as usize * 4;
+    for _ in 0..terms / message.len() {
+        offer(1, &message);
+    }
+    // The cutover of every lane. Lane 0's publisher meets its seal, moves,
+    // and its message is its successor's first: the reader of lane 0,
+    // which read nothing, stands at the seal.
+    cut.store(true, Ordering::Release);
+    while cut.load(Ordering::Acquire) {
+        assert!(start.elapsed() < long, "no cutover");
+        idle();
+    }
+    offer(0, b"past the seal");
+    // The subscription's first poll: no earlier one moved a lane.
+    let mut seen = Seen::default();
+    let (status, delivered, report) = poll_with(subscription, &mut seen, 8);
+    assert_eq!((status, delivered), (Status::Ok.code(), 0), "{report:?}");
+    assert_eq!(
+        (report.kind, report.lane, report.image_id, report.detail),
+        (REPORT_OVERRUN, 1, 0, OVERRUN_RESUMED),
+        "the report was written over: {report:?}"
+    );
+    assert!(seen.messages.is_empty());
+    // Later calls adopt lane 0's successor and deliver its message; the
+    // overrun is reported no more.
+    let past = b"past the seal".to_vec();
+    while !seen.messages.contains(&past) {
+        assert!(start.elapsed() < long, "lane 0 never moved");
+        let _ = poll(client);
+        let (status, _, report) = poll_with(subscription, &mut seen, 8);
+        assert_eq!(status, Status::Ok.code());
+        assert_ne!(report.kind, REPORT_OVERRUN, "reported twice: {report:?}");
+        idle();
+    }
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
 }
