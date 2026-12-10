@@ -206,7 +206,8 @@ exactly, so the lock could not move alone. The move is subject to the
 owner's decision on the admitted version (condition 1 of the JWT
 verification record), as `serde_json`'s was. The sources of the three
 crates were compared by hand between the two versions: 1.0.230 raises
-their minimum Rust from 1.56 to 1.71 and removes what served older
+the minimum Rust of `serde` and `serde_core` from 1.56 to 1.71, which
+`serde_derive` 1.0.229 already required, and removes what served older
 compilers (the `no_core_cstr`, `no_std_atomic`, `no_std_atomic64`,
 `no_target_has_atomic` and `no_serde_derive` flags and the code under
 them), inlines format arguments, and no longer marks the inherent
