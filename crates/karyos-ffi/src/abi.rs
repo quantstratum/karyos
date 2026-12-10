@@ -2339,10 +2339,15 @@ pub unsafe extern "C" fn karyos_subscription_poll(
 /// Its size is read once, on entry, and that size bounds the write: a
 /// size the handler stores in it while the call runs is not read.
 ///
+/// The report's size bytes and delivered must not overlap: the report is
+/// written first on entry and last on return, after delivered, so a
+/// count that shares its bytes is overwritten.
+///
 /// # Safety
 ///
 /// As karyos_subscription_poll; `report` points to a writable
-/// `karyos_poll_report` whose `size` is set.
+/// `karyos_poll_report` whose `size` is set, and whose `size` bytes do
+/// not overlap `delivered`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn karyos_subscription_poll_with(
     subscription: u64,
