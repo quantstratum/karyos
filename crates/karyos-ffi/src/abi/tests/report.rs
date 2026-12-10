@@ -42,9 +42,22 @@ fn nothing() -> PollReport {
     }
 }
 
+/// The report's sized write as `karyos_subscription_poll_with` makes it:
+/// the size read once and checked, then the write by that size. Whether
+/// the report could be written.
+fn write(report: *mut PollReport, reported: Option<&api::subscription::Report>) -> bool {
+    // SAFETY: each caller passes a live struct with its size first.
+    let Some(size) = (unsafe { poll_report_size(report) }) else {
+        return false;
+    };
+    // SAFETY: as above, and writable for the size it states.
+    unsafe { write_poll_report(report, size, reported) };
+    true
+}
+
 /// `karyos_subscription_poll_with` into `seen`: the status, the count and
 /// the report.
-fn poll_with(subscription: u64, seen: &mut Seen, limit: u32) -> (i32, u32, PollReport) {
+pub(super) fn poll_with(subscription: u64, seen: &mut Seen, limit: u32) -> (i32, u32, PollReport) {
     let mut delivered = u32::MAX;
     let mut report = unwritten();
     // SAFETY: `record` has the handler's signature; `seen` is a live
@@ -124,13 +137,11 @@ fn a_poll_report_is_written_by_the_callers_size() {
         reserved: 0,
     };
     let mut report = unwritten();
-    // SAFETY: a live, aligned struct of its stated size.
-    unsafe { write_poll_report(&mut report, Some(&overrun)) };
+    assert!(write(&mut report, Some(&overrun)));
     assert_eq!(report, written);
     // Nothing reported: zero in every field after the size.
     let mut report = unwritten();
-    // SAFETY: as above.
-    unsafe { write_poll_report(&mut report, None) };
+    assert!(write(&mut report, None));
     assert_eq!(report, nothing());
     // A newer struct: its later fields read zero, and its size stays.
     let longer = size_of_u32::<Newer>();
@@ -141,8 +152,7 @@ fn a_poll_report_is_written_by_the_callers_size() {
         },
         later: [u64::MAX; 2],
     };
-    // SAFETY: a live, aligned struct of its stated size.
-    unsafe { write_poll_report((&raw mut newer).cast(), Some(&overrun)) };
+    assert!(write((&raw mut newer).cast(), Some(&overrun)));
     assert_eq!(
         newer.report,
         PollReport {
@@ -159,8 +169,7 @@ fn a_poll_report_is_written_by_the_callers_size() {
         },
         later: [u64::MAX; 2],
     };
-    // SAFETY: a live, aligned struct longer than its stated size.
-    unsafe { write_poll_report((&raw mut newer).cast(), None) };
+    assert!(write((&raw mut newer).cast(), None));
     assert_eq!(
         newer.report,
         PollReport {
@@ -175,8 +184,7 @@ fn a_poll_report_is_written_by_the_callers_size() {
         ..unwritten()
     };
     let mut report = small;
-    // SAFETY: a live, aligned struct; its stated size is below its own.
-    unsafe { write_poll_report(&mut report, Some(&overrun)) };
+    assert!(!write(&mut report, Some(&overrun)));
     assert_eq!(report, small);
 }
 
@@ -284,7 +292,9 @@ fn poll_with_refuses_a_report_it_cannot_write_and_polls_nothing() {
     refused(&mut report);
     assert_eq!(report, small, "left as it was");
     assert!(seen.messages.is_empty());
-    // No handler: refused as `karyos_subscription_poll` refuses it.
+    // A report that can be written is written by every return, whatever
+    // else the call refuses. No handler: refused as
+    // `karyos_subscription_poll` refuses it, with a report of nothing.
     let mut report = unwritten();
     // SAFETY: a live report with its size; no handler and no count.
     let status = unsafe {
@@ -298,7 +308,40 @@ fn poll_with_refuses_a_report_it_cannot_write_and_polls_nothing() {
         )
     };
     assert_eq!(status, Status::InvalidArgument.code());
-    assert_eq!(report, unwritten());
+    assert_eq!(report, nothing());
+    // A count the call cannot write: the same.
+    let mut report = unwritten();
+    // SAFETY: a live report with its size, `record` and a live `Seen`;
+    // the misaligned count is checked before it is written.
+    let status = unsafe {
+        karyos_subscription_poll_with(
+            subscription,
+            Some(record),
+            (&raw mut seen).cast(),
+            8,
+            words.as_mut_ptr().cast::<u8>().wrapping_add(1).cast(),
+            &mut report,
+        )
+    };
+    assert_eq!(status, Status::InvalidArgument.code());
+    assert_eq!(report, nothing());
+    // No such subscription: its status, and a report of nothing.
+    let mut report = unwritten();
+    let mut delivered = u32::MAX;
+    // SAFETY: live pointers of their types; the handle names nothing.
+    let status = unsafe {
+        karyos_subscription_poll_with(
+            0,
+            Some(record),
+            (&raw mut seen).cast(),
+            8,
+            &mut delivered,
+            &mut report,
+        )
+    };
+    assert_ne!(status, Status::Ok.code());
+    assert_eq!(report, nothing());
+    assert!(seen.messages.is_empty());
     let start = std::time::Instant::now();
     while seen.messages.is_empty() {
         assert!(start.elapsed() < std::time::Duration::from_secs(3600));
@@ -310,6 +353,90 @@ fn poll_with_refuses_a_report_it_cannot_write_and_polls_nothing() {
         idle();
     }
     assert_eq!(seen.messages, [b"one".to_vec()]);
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
+/// What [`grow`] is given: where it records, and the caller's report,
+/// whose size it changes.
+struct Growing {
+    seen: Seen,
+    size: *mut u32,
+    grown: u32,
+}
+
+/// [`record`], and then a larger size stored in the caller's report while
+/// the call runs.
+unsafe extern "C" fn grow(
+    context: *mut c_void,
+    data: *const u8,
+    length: usize,
+    info: *const MessageInfo,
+) {
+    // SAFETY: the function's contract: `context` is a live `Growing`.
+    let growing = unsafe { &mut *context.cast::<Growing>() };
+    // SAFETY: `record`'s contract, with the `Seen` it is given.
+    unsafe { record((&raw mut growing.seen).cast(), data, length, info) };
+    // SAFETY: `size` is the size field of the caller's live report.
+    unsafe { growing.size.write(growing.grown) };
+}
+
+/// The size read on entry bounds the report's write: a handler that stores
+/// a larger size in the caller's report while the call runs moves nothing.
+/// The report is written by the size the caller set, which it reads back,
+/// and the caller's memory after it is as it was.
+#[test]
+fn the_size_read_on_entry_bounds_the_reports_write() {
+    /// The caller's report, and memory of its own after it.
+    #[repr(C)]
+    struct Guarded {
+        report: PollReport,
+        after: [u64; 4],
+    }
+    let (_driven, ours, _theirs) = driven();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let (status, subscription) = add_subscription_of(client, STREAM);
+    assert_eq!(status, Status::Ok.code());
+    let (status, publication) = add_publication(client);
+    assert_eq!(status, Status::Ok.code());
+    offered(publication, b"one");
+    let mut guarded = Guarded {
+        report: unwritten(),
+        after: [u64::MAX; 4],
+    };
+    let base = &raw mut guarded;
+    let mut growing = Growing {
+        seen: Seen::default(),
+        size: base.cast(),
+        grown: size_of_u32::<Guarded>(),
+    };
+    let start = std::time::Instant::now();
+    while growing.seen.messages.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3600));
+        let _ = poll(client);
+        let mut delivered = u32::MAX;
+        // SAFETY: `grow` and a live `Growing`; a live count; `base` is a
+        // live report with its size, and the struct around it is the
+        // size the handler states.
+        let status = unsafe {
+            karyos_subscription_poll_with(
+                subscription,
+                Some(grow),
+                (&raw mut growing).cast(),
+                8,
+                &mut delivered,
+                base.cast(),
+            )
+        };
+        assert_eq!(status, Status::Ok.code());
+        idle();
+    }
+    assert_eq!(growing.seen.messages, [b"one".to_vec()]);
+    // SAFETY: `base` is the live struct above.
+    let read = unsafe { base.read() };
+    assert_eq!(read.report, nothing(), "by the size read on entry");
+    assert_eq!(read.after, [u64::MAX; 4], "nothing past it");
     assert_eq!(karyos_client_close(client), Status::Ok.code());
 }
 

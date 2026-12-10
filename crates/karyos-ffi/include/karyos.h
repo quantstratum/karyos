@@ -1093,9 +1093,12 @@ extern "C" {
 /**
  * What the rejoin policy did after a reported overrun
  * (karyos_poll_report.detail): delivery goes on from the report's
- * resume; the policy closed the lane's reader, whose end is told as an
- * end is (a poll's status, or an image change); the gap is asked of the
- * Archive, and karyos_subscription_rejoin_state tells how that went.
+ * resume; the policy closed the lane's reader, which does not resume
+ * and whose end is told as an end is (a poll's status, or an image
+ * change); the gap is asked of the Archive, nothing is lost yet, the
+ * recovery delivers below the report's resume, and a recovery that
+ * fails is reported once more with one of the two codes before
+ * (karyos_poll_report).
  * KARYOS_OVERRUN_OTHER is an outcome a newer library adds. A binding
  * keeps a code its header does not define.
  */
@@ -1488,10 +1491,22 @@ typedef void (*karyos_message_handler)(void *context,
  * bytes after them up to size. kind is KARYOS_REPORT_NONE when the poll
  * reported nothing, and every other field is then 0.
  *
- * KARYOS_REPORT_OVERRUN: the lane's reader was overrun. The range [from,
- * to) is known not delivered, delivery goes on from resume, which may be
- * above to (what lies between was not delivered either), and detail is a
- * KARYOS_OVERRUN_* code: what the rejoin policy did.
+ * KARYOS_REPORT_OVERRUN: the lane's reader was overrun, and detail is a
+ * KARYOS_OVERRUN_* code: what the rejoin policy did. Under
+ * KARYOS_OVERRUN_RESUMED the range [from, to) is known not delivered and
+ * delivery goes on from resume, which may be above to (what lies between
+ * was not delivered either). Under KARYOS_OVERRUN_CLOSED the range is
+ * lost and the reader does not resume: nothing more of the lane is
+ * delivered, and resume is only where its stream stood. Under
+ * KARYOS_OVERRUN_RECOVERING (KARYOS_REJOIN_ARCHIVE) nothing is lost yet:
+ * resume is where the live reader stands, the Archive is asked for
+ * [from, resume), and what the recovery delivers lies below resume, from
+ * from on. A recovery that succeeds reports nothing more. One that fails
+ * is reported once more, as this overrun with KARYOS_OVERRUN_RESUMED or
+ * KARYOS_OVERRUN_CLOSED (what the secondary policy did), the same from
+ * and the range lost in the end; after a failed merge that range runs to
+ * where the live reader then stood, and what the recovery had delivered
+ * before it failed lies inside it.
  * KARYOS_REPORT_SKIPPED: the range [from, to) of an image delivers no
  * message; resume is to and detail a KARYOS_SKIP_* code.
  * KARYOS_REPORT_ABORTED: the block [from, to) was claimed by its
@@ -1529,7 +1544,9 @@ typedef struct karyos_poll_report {
      */
     uint64_t to;
     /**
-     * The position of the lane delivery goes on from.
+     * The position of the lane delivery goes on from; a closed reader
+     * does not reach it, and a recovery delivers below it first (see
+     * KARYOS_REPORT_OVERRUN above).
      */
     uint64_t resume;
     /**
@@ -2865,14 +2882,23 @@ int32_t karyos_subscription_poll(uint64_t subscription,
  * image it answers KARYOS_OK, nothing more of that image is delivered,
  * and the report is all that tells it. With KARYOS_REJOIN_ARCHIVE an
  * overrun is reported with KARYOS_OVERRUN_RECOVERING when its gap is
- * asked of the Archive, and karyos_subscription_rejoin_state tells how
- * the recovery went.
+ * asked of the Archive: resume is where the live reader stands, and the
+ * recovery delivers the positions below it first. A recovery that
+ * succeeds reports nothing more; one that fails is reported once more,
+ * by the poll that applied the secondary policy, as the overrun with
+ * what that policy did and the range lost in the end
+ * (karyos_poll_report). karyos_subscription_rejoin_state tells whether
+ * a recovery runs and a failed merge's code.
  *
- * report points to a karyos_poll_report whose size is set. A null one,
- * or one smaller than this version's first, returns
- * KARYOS_E_INVALID_ARGUMENT before anything is polled. Otherwise the
- * report is written whatever the status: KARYOS_REPORT_NONE unless that
- * poll reported something.
+ * report points to a karyos_poll_report whose size is set. It is
+ * checked first: a null one, a misaligned one or one smaller than this
+ * version's first returns KARYOS_E_INVALID_ARGUMENT before any other
+ * argument is looked at and before anything is polled, and is not
+ * written. Otherwise the report is written by every return, whatever
+ * the status and whatever the other arguments (a null handler
+ * included): KARYOS_REPORT_NONE unless that poll reported something.
+ * Its size is read once, on entry, and that size bounds the write: a
+ * size the handler stores in it while the call runs is not read.
  *
  * # Safety
  *

@@ -665,6 +665,13 @@ pub struct ImageStop {
     /// [`ImageChange::image_id`] names it by, where `image` is its
     /// registration (karyos#1455).
     pub image_id: Option<u64>,
+    /// The gap the secondary policy was applied to, when this poll's
+    /// recovery from a recording fell back (`summary.rejoin` is then a
+    /// [`RejoinOutcome::ReplayFallback`]): the range lost in the end,
+    /// which that overrun's first report, with
+    /// [`RejoinOutcome::Replaying`], had not lost yet (karyos#1455).
+    /// `None` for any other stop.
+    pub fallen_back: Option<crate::subscription::Overrun>,
     /// Its poll's summary.
     pub summary: PollSummary,
 }
@@ -3725,6 +3732,7 @@ impl<T: TermBytes> Lanes<T> {
                 lane,
                 image: None,
                 image_id: None,
+                fallen_back: None,
                 summary,
             }),
         })
@@ -3979,6 +3987,7 @@ impl<T: TermBytes> Subscription<T> {
                         lane: None,
                         image: None,
                         image_id: None,
+                        fallen_back: None,
                         summary,
                     }),
                 }),
@@ -4117,6 +4126,7 @@ impl<T: TermBytes> Subscription<T> {
                         lane: None,
                         image: None,
                         image_id: None,
+                        fallen_back: None,
                         summary,
                     }),
                 }),
@@ -4673,6 +4683,7 @@ impl<T: TermBytes> Images<T> {
                             lane: Some(reported.lane.unwrap_or(*lane)),
                             image: Some(*registration),
                             image_id: Some(*id),
+                            fallen_back: None,
                             summary,
                         });
                     }

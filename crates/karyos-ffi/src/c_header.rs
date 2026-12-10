@@ -548,9 +548,12 @@ pub const KARYOS_REPORT_ABORTED: u32 = 3;
 
 /// What the rejoin policy did after a reported overrun
 /// (karyos_poll_report.detail): delivery goes on from the report's
-/// resume; the policy closed the lane's reader, whose end is told as an
-/// end is (a poll's status, or an image change); the gap is asked of the
-/// Archive, and karyos_subscription_rejoin_state tells how that went.
+/// resume; the policy closed the lane's reader, which does not resume
+/// and whose end is told as an end is (a poll's status, or an image
+/// change); the gap is asked of the Archive, nothing is lost yet, the
+/// recovery delivers below the report's resume, and a recovery that
+/// fails is reported once more with one of the two codes before
+/// (karyos_poll_report).
 /// KARYOS_OVERRUN_OTHER is an outcome a newer library adds. A binding
 /// keeps a code its header does not define.
 pub const KARYOS_OVERRUN_RESUMED: u32 = 1;

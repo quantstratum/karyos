@@ -348,6 +348,44 @@ pub(super) mod real {
 #[test]
 #[cfg_attr(miri, ignore = "driver integration; covered natively")]
 fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
+    lapped_beside_a_real_archive(true, false);
+}
+
+/// The same recovery polled with `karyos_subscription_poll_with`
+/// (karyos#1455): the overrun is reported once, before any message, with
+/// `KARYOS_OVERRUN_RECOVERING`, lane 0 and no image; its `resume` is where
+/// the live reader stood, and every message the recovery delivers lies
+/// below it, from the report's `from` on. A recovery that succeeds
+/// reports nothing more.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn a_recovery_is_reported_once_and_delivers_below_its_resume() {
+    lapped_beside_a_real_archive(true, true);
+}
+
+/// A recovery that fails is reported again (karyos#1455): the stream has
+/// no recording, so the Archive has no replay and the secondary policy
+/// (`KARYOS_REJOIN_AT_HEAD`) applies. The first report is the overrun
+/// with `KARYOS_OVERRUN_RECOVERING`; the second, by the poll on which the
+/// recovery fell back, is the same overrun with `KARYOS_OVERRUN_RESUMED`
+/// and the range lost in the end. Nothing below its `resume` is
+/// delivered, and a message published afterwards is, at or past it.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn a_recovery_that_falls_back_is_reported_again_with_the_range_lost() {
+    lapped_beside_a_real_archive(false, true);
+}
+
+/// What is published after a recovery fell back.
+const AFTER: &[u8] = b"after the fallback";
+
+/// The three tests above: a subscription lapped beside a real Archive,
+/// with the stream `recorded` from its start or not at all, polled with
+/// `karyos_subscription_poll_with` (`reporting`) or with
+/// `karyos_subscription_poll`. Without a recording it is polled with the
+/// former.
+fn lapped_beside_a_real_archive(recorded: bool, reporting: bool) {
+    assert!(recorded || reporting, "a fallback is seen by its report");
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
@@ -370,7 +408,10 @@ fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("karyos-ffi-rejoin-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "karyos-ffi-rejoin-{}-{recorded}-{reporting}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let _removed = Removed(dir.clone());
@@ -412,43 +453,46 @@ fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
         let _ = server.host_mut().finish_ended();
     };
 
-    // Record the data stream from its start.
-    let start = control::StartRecording {
-        correlation_id: 1,
-        stream_id: DATA,
-        session_id: 1,
-        mode: Mode::Required,
-        sync_policy: SyncPolicy::PerSegment,
-        segment_length: 0,
-        channel: "karyos:ipc",
-    };
-    let mut out = vec![0u8; MAX_REQUEST];
-    let length = ControlMessage::StartRecording(start)
-        .encode(&mut out)
-        .unwrap();
-    while !matches!(
-        asking.offer(&out[..length]),
-        Ok(ConcurrentOfferOutcome::Accepted { .. })
-    ) {
-        cycle(&mut server);
+    // Record the data stream from its start, or not at all.
+    if recorded {
+        let start = control::StartRecording {
+            correlation_id: 1,
+            stream_id: DATA,
+            session_id: 1,
+            mode: Mode::Required,
+            sync_policy: SyncPolicy::PerSegment,
+            segment_length: 0,
+            channel: "karyos:ipc",
+        };
+        let mut out = vec![0u8; MAX_REQUEST];
+        let length = ControlMessage::StartRecording(start)
+            .encode(&mut out)
+            .unwrap();
+        while !matches!(
+            asking.offer(&out[..length]),
+            Ok(ConcurrentOfferOutcome::Accepted { .. })
+        ) {
+            cycle(&mut server);
+        }
+        let begun = Instant::now();
+        let mut started = None;
+        while started.is_none() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "no answer");
+            cycle(&mut server);
+            let _ = answers.poll(
+                |bytes, _| {
+                    if let Ok(ControlMessage::ControlResponse(response)) =
+                        ControlMessage::decode(bytes)
+                        && response.correlation_id == 1
+                    {
+                        started = Some(response.code);
+                    }
+                },
+                MessageLimit::new(16),
+            );
+        }
+        assert_eq!(started, Some(ResponseCode::Ok));
     }
-    let begun = Instant::now();
-    let mut started = None;
-    while started.is_none() {
-        assert!(begun.elapsed() < Duration::from_secs(20), "no answer");
-        cycle(&mut server);
-        let _ = answers.poll(
-            |bytes, _| {
-                if let Ok(ControlMessage::ControlResponse(response)) = ControlMessage::decode(bytes)
-                    && response.correlation_id == 1
-                {
-                    started = Some(response.code);
-                }
-            },
-            MessageLimit::new(16),
-        );
-    }
-    assert_eq!(started, Some(ResponseCode::Ok));
     drop(answers);
     drop(asking);
 
@@ -487,10 +531,13 @@ fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
     // Poll through the C ABI on a thread of its own, while this one runs
     // the driver, the server and the host.
     let polling = AtomicBool::new(true);
-    let (seen, recovered) = std::thread::scope(|scope| {
+    let fell_back = AtomicBool::new(false);
+    let (seen, recovered, reports) = std::thread::scope(|scope| {
         let poller = scope.spawn(|| {
             let mut seen = Seen::default();
             let mut recovered = false;
+            // Each report, and the messages delivered before it.
+            let mut reports: Vec<(PollReport, usize)> = Vec::new();
             let begun = Instant::now();
             loop {
                 assert!(
@@ -500,20 +547,42 @@ fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
                     sent.len()
                 );
                 let _ = poll(client);
-                let (status, _) = poll_into(subscription, &mut seen, 64);
+                let status = if reporting {
+                    let before = seen.messages.len();
+                    let (status, _, report) = super::report::poll_with(subscription, &mut seen, 64);
+                    if report.kind != REPORT_NONE {
+                        assert_eq!(seen.messages.len(), before, "a report ends its poll");
+                        if report.detail != OVERRUN_RECOVERING {
+                            fell_back.store(true, Ordering::Release);
+                        }
+                        reports.push((report, before));
+                    }
+                    status
+                } else {
+                    poll_into(subscription, &mut seen, 64).0
+                };
                 assert_eq!(status, Status::Ok.code());
                 let (status, read) = state(subscription);
                 assert_eq!(status, Status::Ok.code());
                 assert_eq!(read.merge_failure, MERGE_NONE, "a failed merge");
                 recovered |= read.recovering == 1;
-                if seen.messages.len() >= sent.len() && read.recovering == 0 {
+                let done = if recorded {
+                    seen.messages.len() >= sent.len()
+                } else {
+                    seen.messages.last().is_some_and(|last| last == AFTER)
+                };
+                if done && read.recovering == 0 {
                     polling.store(false, Ordering::Release);
-                    return (seen, recovered);
+                    return (seen, recovered, reports);
                 }
                 std::thread::yield_now();
             }
         });
+        let mut after = false;
         while polling.load(Ordering::Acquire) && !poller.is_finished() {
+            if !after && fell_back.load(Ordering::Acquire) {
+                after = matches!(publication.offer(AFTER), Ok(OfferOutcome::Accepted { .. }));
+            }
             cycle(&mut server);
             std::thread::yield_now();
         }
@@ -526,10 +595,54 @@ fn a_lapped_subscription_recovers_its_gap_through_a_real_archive() {
         .map(|info| info.position)
         .zip(seen.messages)
         .collect();
-    assert!(
-        delivered == sent,
-        "every message once, in order, byte-exact, at its position"
-    );
+    if recorded {
+        assert!(
+            delivered == sent,
+            "every message once, in order, byte-exact, at its position"
+        );
+    }
+    if reporting {
+        let (first, before) = reports[0];
+        assert_eq!(
+            (first.kind, first.detail, first.lane, first.image_id),
+            (REPORT_OVERRUN, OVERRUN_RECOVERING, 0, 0),
+            "{reports:?}"
+        );
+        assert_eq!((first.from, before), (0, 0), "it had read nothing");
+        assert!(
+            first.to > first.from && first.resume >= first.to,
+            "{first:?}"
+        );
+        if recorded {
+            assert_eq!(reports.len(), 1, "a recovery that succeeds: {reports:?}");
+            // What the recovery delivers lies below resume, from `from` on.
+            assert_eq!(
+                delivered.first().map(|(position, _)| *position),
+                Some(first.from)
+            );
+            assert!(
+                delivered
+                    .iter()
+                    .all(|(position, _)| *position < first.resume)
+            );
+        } else {
+            assert_eq!(reports.len(), 2, "{reports:?}");
+            let (second, before) = reports[1];
+            assert_eq!(
+                (second.kind, second.detail, second.lane, second.image_id),
+                (REPORT_OVERRUN, OVERRUN_RESUMED, 0, 0)
+            );
+            assert_eq!(
+                (second.from, second.to, second.resume, second.session_id),
+                (first.from, first.to, first.resume, first.session_id),
+                "the same overrun, and the range lost in the end"
+            );
+            assert_eq!(before, 0, "nothing of the gap was delivered");
+            assert_eq!(delivered.len(), 1, "{delivered:?}");
+            assert_eq!(delivered[0].1, AFTER);
+            assert!(delivered[0].0 >= second.resume);
+        }
+    }
     assert_eq!(karyos_archive_close(archive), Status::Ok.code());
     assert_eq!(karyos_client_close(client), Status::Ok.code());
     drop(publication);

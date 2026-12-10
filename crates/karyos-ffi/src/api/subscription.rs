@@ -315,12 +315,26 @@ pub(crate) enum ReportKind {
 
 /// What `stop` reports once, if it does: its summary's overrun, skipped
 /// range or aborted block, in that order (a poll stops at the first, so a
-/// summary holds one). A stop that is only an end (a seal, a revocation,
+/// summary holds one), or else the gap of a recovery that fell back. A
+/// stop that is only an end (a seal, a revocation,
 /// a subscription already closed by its rejoin policy) reports none: an
 /// end has its own channels. `stream_session` names the stream of a
 /// `karyos:ipc` subscription, whose stops name no session.
 fn report_of(stop: &karyos_client::ImageStop, stream_session: i32) -> Option<Report> {
-    let (kind, from, to, resume) = gap_of(&stop.summary)?;
+    // A recovery from the Archive that failed: its first report, with
+    // `Replaying`, lost nothing yet; this is the gap its secondary policy
+    // was applied to, carried by that poll's stop alone.
+    let fallen_back = || {
+        stop.fallen_back.map(|gap| {
+            (
+                ReportKind::Overrun(stop.summary.rejoin),
+                gap.from,
+                gap.lost_to,
+                gap.resume,
+            )
+        })
+    };
+    let (kind, from, to, resume) = gap_of(&stop.summary).or_else(fallen_back)?;
     Some(Report {
         kind,
         lane: stop.lane.map_or(0, karyos_sys::frame::Lane::get),
