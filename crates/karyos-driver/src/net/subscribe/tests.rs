@@ -2893,6 +2893,11 @@ fn a_one_lane_image_closed_by_its_rejoin_policy_gives_its_mapping_up_at_the_next
         std::sync::Arc::strong_count(&driver.stream(lane).unwrap().buffer)
     }
 
+    /// The head of the image's lane: the end of what the receiver has.
+    fn head(driver: &mut EmbeddedDriver, lane: StreamHandle) -> u64 {
+        driver.stream(lane).unwrap().conductor.head().unwrap()
+    }
+
     let long = Duration::from_secs(120);
     let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
     let port = free_port();
@@ -2947,6 +2952,7 @@ fn a_one_lane_image_closed_by_its_rejoin_policy_gives_its_mapping_up_at_the_next
             .unwrap();
     }
     assert_eq!(reading.image_count(), 1);
+    let placed = head(&mut b, lane);
     // Six terms of the image while the subscription is not polled: the
     // receiver's window moves on without an optional reader (ADR-0100).
     let payload = [7u8; 1000];
@@ -2963,8 +2969,18 @@ fn a_one_lane_image_closed_by_its_rejoin_policy_gives_its_mapping_up_at_the_next
         let _ = a.do_work().unwrap();
         let _ = b.do_work().unwrap();
     }
-    // What is on its way arrives.
-    for _ in 0..500 {
+    // Until the receiver has it all: the image's head is six terms past
+    // the reader, which is lapped whatever the host's pace.
+    let (lapped, start) = (
+        placed + u64::try_from(lap).unwrap(),
+        std::time::Instant::now(),
+    );
+    while head(&mut b, lane) < lapped {
+        assert!(
+            start.elapsed() < long,
+            "received up to {} of {lapped}",
+            head(&mut b, lane)
+        );
         let _ = a.do_work().unwrap();
         let _ = b.do_work().unwrap();
         std::thread::sleep(Duration::from_micros(100));
