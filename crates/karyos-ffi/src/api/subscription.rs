@@ -569,6 +569,14 @@ fn insert(
         entry.client.remove_subscription(reader);
         return Err(status.into());
     }
+    // Read once, here: a cutover's successor is the same stream under a
+    // new geometry, whose session id is its predecessor's (the driver's
+    // `prepare_cutover` changes the term length and the spare slots
+    // alone, which its test
+    // `a_successor_keeps_its_streams_session_and_stream_ids` holds), so
+    // what each message reads from its buffer and this agree for the
+    // handle's life; and a subscription closed by its rejoin policy holds
+    // no mapping to read it from when its poll reports the overrun.
     let session_id = reader.stream_session_id();
     let subscription = Entry {
         client,
@@ -860,8 +868,9 @@ mod tests {
     /// network subscription, lane 0's as any lane's: nothing, `KARYOS_OK`,
     /// for an overrun the reader rejoined after, for a close by the rejoin
     /// policy and for the image's seal. The image changes report an end
-    /// and a join loss with their lane; nothing reports a rejoined overrun
-    /// to C. A stream subscription's end is a status.
+    /// and a join loss with their lane; a rejoined overrun is reported by
+    /// `karyos_subscription_poll_with` alone (karyos#1455). A stream
+    /// subscription's end is a status.
     #[test]
     fn a_network_subscriptions_stop_gives_no_status() {
         let with = |set: fn(&mut karyos_client::PollSummary)| {
@@ -885,5 +894,76 @@ mod tests {
             Some(Status::ClosedByOverrun.code())
         );
         assert_eq!(code(&sealed, false), Some(Status::Closed.code()));
+    }
+
+    /// karyos#1455: what a summary reports once, by kind, with its range
+    /// and where delivery goes on. A skipped range and an aborted block
+    /// end where their extent ends, and delivery goes on from there; an
+    /// overrun comes first and carries its own three positions. A summary
+    /// that only ends (a seal, a close by the rejoin policy) reports none.
+    #[test]
+    fn a_summary_reports_its_overrun_its_skipped_range_or_its_aborted_block() {
+        use karyos_client::{Aborted, Overrun, PollSummary, RejoinOutcome, SkipReason, Skipped};
+
+        let with = |set: fn(&mut PollSummary)| {
+            let mut summary = PollSummary::default();
+            set(&mut summary);
+            summary
+        };
+        let skipped = with(|summary| {
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Interrupted));
+        });
+        assert_eq!(
+            gap_of(&skipped),
+            Some((
+                ReportKind::Skipped(SkipReason::Interrupted),
+                4096,
+                4256,
+                4256
+            ))
+        );
+        let aborted = with(|summary| summary.aborted = Some(Aborted::new(640, 96)));
+        assert_eq!(gap_of(&aborted), Some((ReportKind::Aborted, 640, 736, 736)));
+        let overrun = with(|summary| {
+            summary.overrun = Some(Overrun::new(64, 128, 256));
+            summary.rejoin = Some(RejoinOutcome::ResumedAtHead);
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Orphan));
+            summary.aborted = Some(Aborted::new(640, 96));
+        });
+        assert_eq!(
+            gap_of(&overrun),
+            Some((
+                ReportKind::Overrun(Some(RejoinOutcome::ResumedAtHead)),
+                64,
+                128,
+                256
+            ))
+        );
+        let both = with(|summary| {
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Orphan));
+            summary.aborted = Some(Aborted::new(640, 96));
+        });
+        assert_eq!(
+            gap_of(&both),
+            Some((ReportKind::Skipped(SkipReason::Orphan), 4096, 4256, 4256))
+        );
+        // A range that would pass the end of the positions is reported
+        // empty, never wrapped.
+        let last = with(|summary| {
+            summary.skipped = Some(Skipped::new(u64::MAX, 8, SkipReason::MissingEnd));
+        });
+        assert_eq!(
+            gap_of(&last),
+            Some((
+                ReportKind::Skipped(SkipReason::MissingEnd),
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ))
+        );
+        let sealed = with(|summary| summary.closed = Some(64));
+        let closed = with(|summary| summary.closed_by_overrun = Some(Overrun::new(0, 64, 128)));
+        assert_eq!((gap_of(&sealed), gap_of(&closed)), (None, None));
+        assert_eq!(gap_of(&PollSummary::default()), None);
     }
 }

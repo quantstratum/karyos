@@ -2294,11 +2294,28 @@ pub unsafe extern "C" fn karyos_subscription_poll(
 /// its caller none of this.
 ///
 /// A poll ends at what it reports, so one call reports at most one thing
-/// and nothing is dropped: the report follows every message that call
-/// delivered and precedes every message of a later call. When several
-/// lanes or images have something to report, each is one call's, in
-/// turn. The report is that call's alone: the library keeps none, so a
-/// caller that passes it and does not read it has lost it.
+/// and, with the one exception below, nothing is dropped: the report
+/// follows every message that call delivered and precedes every message
+/// of a later call. When several lanes or images have something to
+/// report, each is one call's, in turn. The report is that call's alone:
+/// the library keeps none, so a caller that passes it and does not read
+/// it has lost it. It is said once, to whichever call polled: what a
+/// karyos_subscription_poll meets it drops, as it always did, so a
+/// caller that polls one subscription with both calls loses the reports
+/// of the polls it made with the old one.
+///
+/// The exception is a poll in which a lane of a subscription of every
+/// lane fails: it answers the failure's status and the subscription is
+/// over, as a failed subscription of one lane is. That poll reports
+/// nothing, of no lane, since its caller would read a report as the
+/// failed lane's; a report another lane had not yet given is not given
+/// by a later poll either, and goes with the subscription.
+///
+/// A client that calls this function needs a library that has it.
+/// karyos_abi_version answers 0.1.10 on a library built from the
+/// repository after KARYOS_LANES_EVERY and before this function, which
+/// is no release: the header's version rule accepts that library and the
+/// client then fails to load or to link on the missing symbol.
 ///
 /// The report never carries an end or an image change: the three things
 /// a caller is told besides its messages keep their channels. An image's

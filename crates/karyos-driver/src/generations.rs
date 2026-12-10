@@ -774,6 +774,35 @@ mod tests {
         assert_eq!(driver.readiness(), Readiness::Ready);
     }
 
+    /// karyos#1455: a successor is its stream under a new geometry and
+    /// nothing else. Its session id and its stream id are its
+    /// predecessor's, so a handle that read them once names the stream
+    /// its messages come from after any number of cutovers (the C ABI's
+    /// poll report does).
+    #[test]
+    fn a_successor_keeps_its_streams_session_and_stream_ids() {
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        let before = driver.active_stream_mut(handle).unwrap().config;
+        let wider = Reconfiguration {
+            term_length: TermLength::try_new(2 * MIN_TERM_LENGTH).unwrap(),
+            spare_slots: 5,
+        };
+        let generation = driver.reconfigure_stream(handle, wider).unwrap();
+        let target = driver.active_stream_mut(handle).unwrap();
+        assert_eq!(target.generation.get(), generation.get());
+        let after = target.config;
+        assert_eq!(
+            (after.term_length.get(), after.spare_slots),
+            (2 * MIN_TERM_LENGTH, 5)
+        );
+        assert_eq!(
+            (after.session_id, after.stream_id),
+            (before.session_id, before.stream_id)
+        );
+        assert_eq!((after.session_id, after.stream_id), (1, 2));
+    }
+
     #[test]
     fn the_last_generation_is_not_replaced_and_nothing_changes() {
         let mut driver = EmbeddedDriver::new().unwrap();
