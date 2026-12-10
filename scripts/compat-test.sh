@@ -28,7 +28,12 @@
 #              karyos_subscription_poll_with reads the report
 #              (karyos#1455). The two crossed pairs never run this
 #              tree's header on this tree's library, so that pair runs
-#              as a control and must read the report
+#              as a control and must read the report. The probe
+#              references that function weakly, so that it still links
+#              to the older library and this header's version rule is
+#              what refuses it: a client that references the function
+#              as the header declares it does not link to a library
+#              without it
 # A case whose observation differs from the matrix fails the run. An entry
 # the matrix leaves not_covered prints what was observed, so it can be
 # recorded.

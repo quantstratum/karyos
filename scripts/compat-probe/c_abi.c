@@ -39,6 +39,20 @@
 
 #include "karyos.h"
 
+#ifdef KARYOS_POLL_REPORT_SIZE
+/*
+ * A weak reference, for this probe alone. It is also linked to a library
+ * older than the header it is compiled with, to see that header's version
+ * rule refuse the library (karyos_abi_version, before any other call),
+ * and such a library has no karyos_subscription_poll_with. A client that
+ * references the function as the header declares it does not link to
+ * that library at all; that is so too of a 0.1.10 library built before
+ * karyos#1455, which the version rule would accept and which is no
+ * release.
+ */
+#pragma weak karyos_subscription_poll_with
+#endif
+
 /*
  * Whether this header declares what the subscription step calls. Observed
  * with the header of 0.1.9 (0.1.0-alpha.5 to 0.1.0-alpha.8); an older
