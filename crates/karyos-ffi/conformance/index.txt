@@ -68,3 +68,10 @@ stream cap: op.stream.cap
 # leader and generation changes followed and reported, and a resend
 # polled late routed to the leader and cluster followed at the poll.
 cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader
+# Not a §13 row of its own: what a poll reports besides its messages
+# (karyos#1455; feature poll-report, ABI 0.1.10). An overrun of a
+# karyos:ipc reader of the provided driver, rejoined and closed by its
+# rejoin policy. A skipped range and an aborted block are reported through
+# the same call and no op reaches them: src/abi/tests/report.rs and
+# src/api/subscription.rs cover them over the C ABI.
+poll report: op.poll.report.resumed op.poll.report.closed

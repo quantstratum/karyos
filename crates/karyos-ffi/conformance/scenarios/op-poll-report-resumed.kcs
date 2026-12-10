@@ -1,0 +1,51 @@
+# A poll that reports an overrun (karyos#1455, ABI 0.1.10): the reader of
+# an optional subscription, which does not hold its publisher back, is
+# lapped by 300 messages of 1000 bytes, more than the four terms of a
+# default stream. Under the default rejoin policy the next poll delivers
+# nothing, rejoins and reports the overrun: its lane, no image (a
+# karyos:ipc subscription has none), a range that starts at the first
+# message not delivered, and a resume past the last one lost. The message
+# offered after it is the next one delivered, and that poll reports
+# nothing. The report is said once, to the call that polled: an overrun
+# the old poll meets is not given to a later poll that takes a report.
+format 2
+id op.poll.report.resumed
+abi 0.1
+covers "poll report"
+since B2
+feature poll-report
+
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=13 role=1
+expect ok subscription=$reading
+op publication.add client=$client stream_id=13
+expect ok publication=$publication
+op publication.offer publication=$publication payload="first"
+expect ok lane=0
+op subscription.poll_report subscription=$reading
+expect ok delivered=1 last="first" kind="none"
+op publication.offer_repeated publication=$publication count=300 length=1000
+expect ok first=$lost position=$newest
+op subscription.poll_report subscription=$reading
+expect ok delivered=0 kind="overrun" detail="resumed" lane=0 image_id=0 from=$lost to>=$lost resume>=$newest
+op publication.offer publication=$publication payload="after"
+expect ok lane=0
+op subscription.poll_report subscription=$reading
+expect ok delivered=1 last="after" kind="none"
+op publication.offer_repeated publication=$publication count=300 length=1000
+expect ok
+op subscription.poll subscription=$reading
+expect ok delivered=0
+op subscription.poll_report subscription=$reading
+expect ok delivered=0 kind="none"
+op publication.offer publication=$publication payload="last"
+expect ok lane=0
+op subscription.poll_report subscription=$reading
+expect ok delivered=1 last="last" kind="none"
+op publication.close publication=$publication
+expect ok
+op subscription.close subscription=$reading
+expect ok
+op client.close client=$client
+expect ok

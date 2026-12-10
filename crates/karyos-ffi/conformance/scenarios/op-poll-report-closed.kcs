@@ -1,0 +1,38 @@
+# A poll that reports the overrun its rejoin policy closes the reader on
+# (karyos#1455, ABI 0.1.10): an optional subscription added with rejoin 1
+# (KARYOS_REJOIN_CLOSE) is lapped by 300 messages of 1000 bytes. The poll
+# that meets the overrun answers closed_by_overrun and carries the report:
+# the overrun, closed, its lane and the first message not delivered. It is
+# reported once: every later poll answers closed_by_overrun and reports
+# nothing, and the subscription's end state gives the same reason.
+format 2
+id op.poll.report.closed
+abi 0.1
+covers "poll report"
+since B2
+feature poll-report
+
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=14 role=1 rejoin=1
+expect ok subscription=$reading
+op publication.add client=$client stream_id=14
+expect ok publication=$publication
+op publication.offer publication=$publication payload="first"
+expect ok lane=0
+op subscription.poll_report subscription=$reading
+expect ok delivered=1 last="first" kind="none"
+op publication.offer_repeated publication=$publication count=300 length=1000
+expect ok first=$lost
+op subscription.poll_report subscription=$reading
+expect status=closed_by_overrun kind="overrun" detail="closed" lane=0 image_id=0 from=$lost
+op subscription.poll_report subscription=$reading
+expect status=closed_by_overrun kind="none"
+op subscription.end subscription=$reading
+expect ok reason="closed_by_overrun"
+op publication.close publication=$publication
+expect ok
+op subscription.close subscription=$reading
+expect ok
+op client.close client=$client
+expect ok

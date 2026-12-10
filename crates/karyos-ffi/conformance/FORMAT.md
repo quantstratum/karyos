@@ -269,6 +269,7 @@ offers. The features are:
 | `guarded-publication` | The outcome stream: `publication.poll_outcomes` |
 | `image-wait` | `subscription.await_image`, a network subscription's wait for its images (Remote driver) |
 | `incompatible-driver` | Two admission directories the runner provides, `$refusing_dir` and `$other_version_dir`, whose drivers refuse the client's protocol version or admit it at another (Incompatible driver, below; Linux only) |
+| `poll-report` | A poll that takes the report of what it met besides its messages: `subscription.poll_report` (`karyos_subscription_poll_with` and `karyos_poll_report`, ABI 0.1.10, karyos#1455), and `publication.offer_repeated`, which its scenarios lap a reader with. A binding built on an older header, or one that does not expose the report, declares it absent |
 | `remote-driver` | A client of a driver in another process the runner provides, `$remote_client`, with its conflated, guarded, plain, timed network and four-lane streams, and a loopback endpoint `$loopback_uri` (Remote driver, below; Linux only) |
 | `stream-cap` | An embedded driver with a stream cap: `driver.create_capped` (`karyos_driver_options.max_stream_bytes`, ABI 0.1.5) |
 | `tai-clock` | `clock.now` of the TAI domain, which some platforms lack |
@@ -303,7 +304,7 @@ An `op` is followed by an `expect` that starts with its outcome:
 - `ok`, then the results it checks as `name=value`;
 - `status=<name>`: a failure, named by its header status in lower case
   without `KARYOS_E_` (`not_connected`, `claim_outstanding`, `closed`),
-  with no results but two exceptions below. A binding maps its own
+  with no results but three exceptions below. A binding maps its own
   results to these names through the one mapping it already has
   (BIND-S1); the class follows the header's range, and whether the
   binding returns or raises it is the binding's own policy. A name the
@@ -315,7 +316,12 @@ An `op` is followed by an `expect` that starts with its outcome:
   unsupported schema), so a refusal for one reason cannot pass for
   another. And after any status, `driver.add_stream` may check `code` and
   `value`, its `karyos_detail` (karyos#818): above a driver's stream cap,
-  the lane's bytes and the cap.
+  the lane's bytes and the cap. And after `status=closed_by_overrun`,
+  `subscription.poll_report` may check its report (`kind`, `lane`,
+  `session_id`, `image_id`, `from`, `to`, `resume`, `detail`;
+  karyos#1455): the poll on which the rejoin policy closes the reader
+  answers that status and reports the overrun, and every later poll
+  answers it with `kind="none"`.
 
 A result checked as `name>=value` (format 2, either layer) holds an
 integer at least `value`; `value` is a literal or a bound variable.
@@ -372,6 +378,7 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `publication.add_concurrent` | as `publication.add` | `publication` | `concurrent-publication` |
 | `publication.offer` | `publication`, [`lane`, `reserved_value`], `payload` or `length` | `lane`, `position` | |
 | `publication.offer_at` | `publication`, [`lane`], `payload` or `length`, `tx_time` or `delay_ns`: `karyos_publication_offer_at` at `tx_time`, or at `delay_ns` after the runner's `karyos_clock_now` of the monotonic domain, read at each attempt | `lane`, `position`, `tx_time` (the time offered) | |
+| `publication.offer_repeated` | `publication`, `count`, [`lane`], `payload` or `length`: `count` offers of that one message, one after another. An offer that answers `admin_action` (a term's end) or `back_pressured` is tried again, serving the publication's client, for up to 10 s; any other status ends the op with that status | `first` and `position`: the positions of the first and of the last message offered | `poll-report` |
 | `publication.publish_claimed` | `publication`, [`lane`], `payload` or `length` | `lane`, `position` | |
 | `publication.claim` | `publication`, `length`, [`lane`] | `claim` | `claim-retry` |
 | `claim.commit` | `claim` | `lane`, `position` | `claim-retry` |
@@ -381,6 +388,7 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
 | `subscription.add_every_lane` | As `subscription.add`: the subscription reads every lane (`KARYOS_LANES_EVERY`), of each image of a `karyos:udp` channel or of the stream of a `karyos:ipc` one, where `subscription.add` reads lane 0 alone. On a `karyos:udp` channel `subscription.await_image` then answers for an image once all its lanes are attached, so what is offered on any lane after it is delivered (karyos#1433). The scenarios use it on a `karyos:udp` channel of an embedded driver (`op.network.lanes.every`) and on stream 29 of the remote driver, a `karyos:ipc` stream of four lanes (`op.remote.lanes.every`): the driver the C ABI embeds configures `karyos:ipc` streams of one lane | `subscription` | `every-lane` |
 | `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429). A subscription of `subscription.add` reads lane 0 of its image only, so it answers `last_lane=0`; one of `subscription.add_every_lane` answers the lane each message was offered on, which `op.network.lanes.every` checks for lanes 1 to 3 (karyos#1433), so a runner that always answers `last_lane=0` fails it | |
+| `subscription.poll_report` | `subscription`, [`limit` (default 1)]: one poll that takes its report (`karyos_subscription_poll_with`) | `delivered`, `last`, `last_lane` and `last_length` as `subscription.poll`; `kind`: `"none"`, `"overrun"`, `"skipped"`, `"aborted"`, or `"other"` for a kind the header does not define; and unless `kind` is `"none"`: `lane`, `session_id`, `image_id`, `from`, `to` and `resume` of its `karyos_poll_report`, and for an overrun or a skipped range `detail`, its `KARYOS_OVERRUN_*` or `KARYOS_SKIP_*` code in lower case without the prefix (`"resumed"`, `"closed"`, `"recovering"`; `"after_loss"`), `"other"` for a code the header does not define | `poll-report` |
 | `subscription.close` | `subscription` | none | |
 | `conflated.add` | `client`, `stream_id`, [`uri`] | `conflated` | `conflation` |
 | `conflated.poll` | `conflated`, [`key_budget` (default 1), `until`] | `delivered` | `conflation` |
@@ -410,6 +418,26 @@ s (past a replay target's linger, 5 s) answers `timeout`.
 network subscription, whose images' ends its image changes report.
 `seal_code` is the raw seal code of the core, which a scenario does not
 pin; `reason` and `position` are the contract.
+
+`subscription.poll_report` is one poll through the call that reports
+(karyos#1455): what `subscription.poll` answers, and that poll's report,
+which is that call's alone and which the library does not keep. A
+binding answers it from whatever its API gives the report through; the
+results are the fields of `karyos_poll_report`. A poll reports at most
+one thing, after the messages it delivered. What a `subscription.poll`
+meets it does not report, and no later `subscription.poll_report` gives
+it. The poll on which the rejoin policy closes the reader of a
+`karyos:ipc` subscription of one lane answers `closed_by_overrun` and
+carries the report (Outcomes). The scenarios cover an overrun on a
+`karyos:ipc` stream of the provided driver, rejoined
+(`op.poll.report.resumed`) and closed (`op.poll.report.closed`): a
+reader of role 1 (`KARYOS_ROLE_OPTIONAL`), which does not hold its
+publisher back, lapped by `publication.offer_repeated` with 300
+messages of 1000 bytes, more than the four 64 KiB terms of a default
+stream. A skipped range and an aborted block are reported through the
+same results and no op reaches them: a range is skipped in an image
+that lost it for good, and a claim aborted over the C ABI writes no
+block.
 
 `publication.publish_claimed` is one claim, fill and commit through the
 binding's claim API (BIND-S3): on a retryable status it returns that
@@ -744,9 +772,11 @@ accepts exactly the 0.y the suite targets, with at least its minimum
 fails the run.
 
 A feature may need a later ABI than the suite: `embedded-network` needs
-0.1.4, which adds `karyos_driver_options.network` (karyos#735), and
+0.1.4, which adds `karyos_driver_options.network` (karyos#735),
 `stream-cap` needs 0.1.5, which adds `karyos_driver_options.max_stream_bytes`
-(karyos#818). A runner
+(karyos#818), and `every-lane` and `poll-report` need 0.1.10, which adds
+`karyos_subscription_options.lanes` (karyos#1433) and
+`karyos_subscription_poll_with` (karyos#1455). A runner
 offers such a feature only on a library at its floor or later, and
 declares it absent otherwise; the rest of the suite runs as before.
 
