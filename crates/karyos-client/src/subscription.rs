@@ -1102,7 +1102,12 @@ impl<T: TermBytes> ClientSubscription<T> {
     /// made pushes it to that client's bin, in the entries the bin
     /// reserves for it, when the bin's lock is free: the client's next
     /// service drops it there, the mapping first and then the export,
-    /// whose `Detach` is sent then, and the link with the lease after.
+    /// whose `Detach` is sent then, and the link after. The lease of a
+    /// handle a client made is its registration's (its origin's) and
+    /// stays with the handle until the application removes or drops it,
+    /// as before the close; the lease that goes with the link is the one
+    /// of a handle from the direct driver API, which has no bin unless
+    /// it is given one.
     /// While the lock is held it all stays here for a later poll to hand
     /// over, one try a poll, or for the handle's drop. A handle no client
     /// made has no bin and nobody to service one: it keeps it all until
@@ -2777,6 +2782,108 @@ mod tests {
             .unwrap();
         assert_eq!((summary.delivered, summary.revoked), (1, None));
         assert_eq!(seen, vec![b"to the next holder".to_vec()]);
+    }
+
+    /// karyos#1456, the close of a remote handle that moved and whose
+    /// client has not served its link since: the link's slot still holds
+    /// the predecessor with its cell, as a remote move leaves it. The
+    /// poll that closes frees that cell with the handle's own, each by
+    /// one atomic step, sends no `Detach` and neither allocates nor
+    /// frees. The client's service then gives up both mappings and sends
+    /// both `Detach`.
+    #[test]
+    fn a_close_after_a_remote_move_frees_the_cell_its_link_kept() {
+        let roomy = || {
+            let mut config = *buffer().config();
+            config.spare_slots = 3;
+            Arc::new(LogBuffer::new(config).unwrap())
+        };
+        let (first, second) = (roomy(), roomy());
+        let mut first_conductor = first.conductor_owned().unwrap();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        let link = GenerationLink::new_remote();
+        let detached = [(); 2].map(|()| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let sent = || {
+            detached
+                .each_ref()
+                .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let bin = bin();
+        let inner = first_conductor.subscribe(Role::Optional).unwrap();
+        let kept = inner.cell();
+        let mut subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap()
+            .with_rejoin(RejoinPolicy::Close)
+            .with_export(Export::new(DropMark(Arc::clone(&detached[0]))))
+            .with_bin(Arc::clone(&bin));
+        // The cutover, as the driver makes it for a remote grant.
+        let mut last = first.publication_owned().unwrap().unwrap();
+        let _ = last.append(b"last", AppendOptions::default()).unwrap();
+        first_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            last.append(b"late", AppendOptions::default()).unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        let _ = first_conductor.duty_cycle().unwrap();
+        let cell = second_conductor
+            .register_subscriber(Role::Optional, 7)
+            .unwrap();
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&second), cell, Role::Optional, 7).unwrap();
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        assert!(
+            link.offer(
+                1 << 20,
+                Successor::PreparedSubscription {
+                    prepared,
+                    scratch,
+                    export: Export::new(DropMark(Arc::clone(&detached[1]))),
+                },
+            )
+            .is_ok()
+        );
+        let mut publication = second.publication_owned().unwrap().unwrap();
+        let _ = publication
+            .append(b"first", AppendOptions::default())
+            .unwrap();
+        let mut bytes = 0usize;
+        for _ in 0..3 {
+            let _ = subscription
+                .poll(|message, _| bytes += message.len(), MessageLimit::new(8))
+                .unwrap();
+        }
+        assert_eq!(bytes, 9, "it moved to its successor");
+        // No service ran: the slot holds the predecessor with its cell.
+        assert!(first_conductor.cell_position(kept).is_some());
+        assert!(second_conductor.cell_position(cell).is_some());
+        let held = [Arc::strong_count(&first), Arc::strong_count(&second)];
+        // Lapped on the successor.
+        for _ in 0..300 {
+            let _ = publication.append(&[1; 3000], AppendOptions::default());
+            let _ = second_conductor.duty_cycle().unwrap();
+        }
+        let (summary, counts) = counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+        assert_eq!(counts, (0, 0), "the poll's allocations and frees");
+        assert!(summary.unwrap().closed_by_overrun.is_some());
+        assert_eq!(
+            first_conductor.cell_position(kept),
+            None,
+            "the cell of the predecessor the link kept"
+        );
+        assert_eq!(second_conductor.cell_position(cell), None);
+        assert_eq!(sent(), [0, 0], "a Detach sent in the poll");
+        assert_eq!(
+            [Arc::strong_count(&first), Arc::strong_count(&second)],
+            held
+        );
+        drop(link);
+        serve(&bin);
+        assert_eq!(sent(), [1, 1]);
+        assert_eq!(
+            [Arc::strong_count(&first), Arc::strong_count(&second)],
+            [held[0] - 1, held[1] - 1]
+        );
     }
 
     /// karyos#1456, revoked: a subscription of one lane whose participant

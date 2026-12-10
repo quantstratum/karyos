@@ -848,11 +848,18 @@ mod tests {
     fn a_link_that_left_nothing_is_looked_at_without_its_lock() {
         let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let link = GenerationLink::<HeapTerms>::new();
-        {
-            // A look that took the lock would wait on this hold for ever.
-            let _held = link.lock();
-            assert!(!link.drop_left());
-        }
+        // The look, on another thread as the control path's is, while
+        // this one holds the link's lock as a handle at its seal does. It
+        // answers during the hold; a look that took the lock would answer
+        // only after it.
+        let (answer, looked) = std::sync::mpsc::channel();
+        let held = link.lock();
+        let looking = Arc::clone(&link);
+        let look = std::thread::spawn(move || answer.send(looking.drop_left()));
+        let found = looked.recv_timeout(std::time::Duration::from_secs(20));
+        drop(held);
+        look.join().unwrap().unwrap();
+        assert_eq!(found, Ok(false), "the look waited for the link's lock");
         link.retire(marked(&drops));
         assert_eq!(drops.load(Ordering::Relaxed), 0);
         assert!(link.drop_left());

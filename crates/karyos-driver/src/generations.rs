@@ -858,6 +858,96 @@ mod tests {
         }
     }
 
+    /// karyos#1456, the close by the rejoin policy against a real driver:
+    /// who gives up what the close left, and when. The poll that closes
+    /// gives up no mapping and ends no lease. A subscription a client
+    /// made hands what the close left to its client, whose next service
+    /// gives up the mapping while the application still holds the
+    /// handle; its registration and its lease stay the handle's until
+    /// the application removes it, as before. A subscription from the
+    /// driver's own API has no client: its mapping and its lease go when
+    /// the handle is dropped, and a stream removed meanwhile is kept
+    /// until then.
+    #[test]
+    fn a_subscription_closed_by_overrun_gives_its_mapping_up_at_its_clients_service_or_its_drop() {
+        use karyos_client::{
+            Client, Context, MessageLimit, RejoinPolicy, StreamId, SubscriberRole,
+            SubscriptionOptions,
+        };
+
+        /// The references to the stream's mapping.
+        fn mapped(driver: &mut EmbeddedDriver, handle: StreamHandle) -> usize {
+            Arc::strong_count(&driver.stream(handle).unwrap().buffer)
+        }
+
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        assert!(driver.startup_complete());
+        let mut client = Client::with_conductor(
+            driver.connect().unwrap(),
+            Context::builder().build().unwrap(),
+        );
+        let options = SubscriptionOptions::new(SubscriberRole::Optional, RejoinPolicy::Close);
+        // The driver runs on this thread: the add waits on another.
+        let mut served = std::thread::scope(|scope| {
+            let adding = scope
+                .spawn(|| client.add_subscription_with("karyos:ipc", StreamId::new(2), options));
+            while !adding.is_finished() {
+                let _ = driver.do_work().unwrap();
+            }
+            adding.join().unwrap().unwrap()
+        });
+        let mut own = driver
+            .subscribe(handle, Role::Optional)
+            .unwrap()
+            .with_rejoin(RejoinPolicy::Close);
+        let mut writer = driver.concurrent_publication(handle).unwrap();
+        let leases = driver.live_leases(handle).unwrap();
+        let held = mapped(&mut driver, handle);
+        // More than the stream's terms: both readers are lapped.
+        for _ in 0..300 {
+            let _ = writer.offer(&[9u8; 1000]);
+            let _ = driver.do_work().unwrap();
+        }
+        let closed = served.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(
+            closed
+                .stopped
+                .is_some_and(|stop| stop.summary.closed_by_overrun.is_some()),
+            "{closed:?}"
+        );
+        let closed = own.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(closed.closed_by_overrun.is_some(), "{closed:?}");
+        // The polls that closed gave up no mapping and ended no lease.
+        let _ = driver.do_work().unwrap();
+        assert_eq!(mapped(&mut driver, handle), held);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases);
+        // The client's service gives up its subscription's mapping, the
+        // handle still held, and the handle keeps its lease.
+        let _ = client.poll();
+        assert_eq!(mapped(&mut driver, handle), held - 1);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases);
+        let again = served.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(again.stopped.is_some(), "{again:?}");
+        client.remove_subscription(served);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases - 1);
+        // Removed, the stream is kept by the driver's own closed handle,
+        // which holds its mapping and its lease, and freed once that
+        // handle is dropped.
+        drop(writer);
+        driver.remove_stream(handle).unwrap();
+        for _ in 0..4 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert_eq!(driver.live_leases(handle).unwrap(), 1);
+        drop(own);
+        let _ = driver.do_work().unwrap();
+        assert!(matches!(
+            driver.live_leases(handle),
+            Err(DriverError::UnknownStream { .. })
+        ));
+    }
+
     #[test]
     fn the_last_generation_is_not_replaced_and_nothing_changes() {
         let mut driver = EmbeddedDriver::new().unwrap();
