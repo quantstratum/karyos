@@ -671,6 +671,9 @@ pub struct ImageStop {
     /// which that overrun's first report, with
     /// [`RejoinOutcome::Replaying`], had not lost yet (karyos#1455).
     /// `None` for any other stop.
+    ///
+    /// [`RejoinOutcome::ReplayFallback`]: crate::RejoinOutcome::ReplayFallback
+    /// [`RejoinOutcome::Replaying`]: crate::RejoinOutcome::Replaying
     pub fallen_back: Option<crate::subscription::Overrun>,
     /// Its poll's summary.
     pub summary: PollSummary,
