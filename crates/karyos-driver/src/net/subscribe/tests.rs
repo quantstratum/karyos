@@ -2867,3 +2867,125 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
     );
     assert_eq!(driver.network_path_counters().0, refused + 1);
 }
+
+/// karyos#1456: the handle [`EmbeddedDriver::network_image`] gives the
+/// embedding program names an image, and removes nothing. A client of
+/// driver `b` subscribes to every lane of the images of stream 10 and
+/// attaches the two lanes of the image that arrives, one request each.
+/// With the driver holding the lane it granted first, and the client not
+/// served since, the embedding program asks `b` to remove the image by
+/// that handle, and then each of its lanes: all are refused and nothing
+/// is sealed. The client's attach goes on, the image is handed over
+/// whole, and both lanes deliver. Before, the removal sealed the lanes
+/// with no `ImageUnavailable`, and the client handed over the lanes it
+/// had.
+#[test]
+fn an_images_handle_removes_nothing_and_a_client_attaching_its_lanes_gets_them_all() {
+    use karyos_client::{
+        Client, Context, MessageLimit, RejoinPolicy, SubscriptionLanes, SubscriptionOptions,
+    };
+    use karyos_protocol::cnc::{StreamId, SubscriberRole};
+
+    use crate::error::DriverError;
+
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    let port = free_port();
+    let mut client = Client::with_conductor(
+        b.connect().unwrap(),
+        Context::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap(),
+    );
+    let options = SubscriptionOptions::new(SubscriberRole::Required, RejoinPolicy::default())
+        .with_lanes(SubscriptionLanes::Every);
+    let uri = format!("karyos:udp?endpoint=127.0.0.1:{port}");
+    // The driver runs on this thread: the add waits on another.
+    let mut reading = std::thread::scope(|scope| {
+        let adding = scope.spawn(|| client.add_subscription_with(&uri, StreamId::new(10), options));
+        while !adding.is_finished() {
+            let _ = b.do_work().unwrap();
+        }
+        adding.join().unwrap().unwrap()
+    });
+    let publication = a
+        .add_network_publication(
+            aggregate(10, 3, 2),
+            &channel(SocketAddr::new(LOOPBACK, port)),
+        )
+        .unwrap();
+    let mut image = None;
+    pump(&mut a, &mut b, |_, b| {
+        image = b.network_image(10, 3);
+        image.is_some()
+    });
+    let image = image.unwrap();
+    let lanes: Vec<_> = image.streams().collect();
+    assert_eq!(lanes.len(), 2);
+    let leases = |b: &mut EmbeddedDriver| {
+        [
+            b.live_leases(lanes[0]).unwrap(),
+            b.live_leases(lanes[1]).unwrap(),
+        ]
+    };
+    // The client hears of the image and asks for its lanes; the driver
+    // answers. Stopped at the driver's first grant, before the client is
+    // served again: the image is not the subscription's yet.
+    let idle = leases(&mut b);
+    let start = std::time::Instant::now();
+    while leases(&mut b) == idle {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no lane granted"
+        );
+        let _ = client.poll();
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(reading.image_count(), 0);
+    assert!(matches!(
+        b.remove_aggregate(&image),
+        Err(DriverError::ImageRemoval { .. })
+    ));
+    for lane in &lanes {
+        assert!(matches!(
+            b.remove_stream(*lane),
+            Err(DriverError::ImageRemoval { .. })
+        ));
+    }
+    // Nothing was sealed: the image is exposed as it was.
+    assert_eq!(b.network_image(10, 3).as_ref(), Some(&image));
+    // The attach goes on, and both lanes deliver.
+    let mut publications = [
+        a.publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap(),
+        a.publication(publication.lane(Lane::try_new(1).unwrap()).unwrap())
+            .unwrap(),
+    ];
+    let mut seen = [0u32; 2];
+    while seen.contains(&0) {
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "delivered {seen:?} of {} images",
+            reading.image_count()
+        );
+        for (lane, publication) in publications.iter_mut().enumerate() {
+            let _ = publication
+                .offer(&[u8::try_from(lane).unwrap(); 16])
+                .unwrap();
+        }
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        let _ = client.poll();
+        let _ = reading
+            .poll(
+                |bytes, _| seen[usize::from(bytes[0])] += 1,
+                MessageLimit::new(8),
+            )
+            .unwrap();
+    }
+    assert_eq!(reading.image_count(), 1);
+    drop(reading);
+    drop(publications);
+    let _ = (a.close_network(), b.close_network());
+}

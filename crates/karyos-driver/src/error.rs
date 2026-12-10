@@ -597,6 +597,23 @@ pub enum DriverError {
         /// The stream id.
         stream: u64,
     },
+    /// A removal of a network image's lane by its handle
+    /// ([`EmbeddedDriver::remove_stream`],
+    /// [`EmbeddedDriver::remove_aggregate`]): an image is not the
+    /// embedding program's to remove. It ends when its subscription is
+    /// removed or its sender leaves, and the driver then tells the
+    /// clients attached to it (`ImageUnavailable`) before it seals the
+    /// lanes. A removal by handle sealed them untold, and a client still
+    /// attaching the image's lanes handed over the ones it had
+    /// (karyos#1456).
+    ///
+    /// [`EmbeddedDriver::remove_stream`]: crate::EmbeddedDriver::remove_stream
+    /// [`EmbeddedDriver::remove_aggregate`]: crate::EmbeddedDriver::remove_aggregate
+    #[error("stream {stream} is a network image's lane, which no handle removes")]
+    ImageRemoval {
+        /// The stream id.
+        stream: u64,
+    },
     /// The stream's incarnation numbers are exhausted; they are never
     /// reused.
     #[error("stream {stream}'s incarnations are exhausted")]

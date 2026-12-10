@@ -2095,10 +2095,15 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// # Errors
     ///
     /// Returns [`DriverError::UnknownStream`] for a foreign or freed
-    /// stream, and [`DriverError::Sys`] from the descriptor protocol, which
-    /// indicates a broken invariant.
+    /// stream, [`DriverError::ImageRemoval`] for a network image's lane,
+    /// which ends with its subscription or its sender and is not removed
+    /// by handle, and [`DriverError::Sys`] from the descriptor protocol,
+    /// which indicates a broken invariant.
     pub fn remove_stream(&mut self, stream: StreamHandle) -> Result<(), DriverError> {
         let target = self.stream(stream)?;
+        if target.source.is_some() {
+            return Err(DriverError::ImageRemoval { stream: target.id });
+        }
         if target.aggregate.lanes > 1 {
             return Err(DriverError::LaneOfAggregate { stream: target.id });
         }
@@ -2149,11 +2154,17 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     ///
     /// # Errors
     ///
-    /// As [`EmbeddedDriver::remove_stream`].
+    /// As [`EmbeddedDriver::remove_stream`]: the handle
+    /// [`EmbeddedDriver::network_image`] gives names an image, and is
+    /// refused with [`DriverError::ImageRemoval`], nothing sealed.
     pub fn remove_aggregate(&mut self, aggregate: &AggregateHandle) -> Result<(), DriverError> {
-        // Every lane is found before any is sealed.
+        // Every lane is found, and none is an image's, before any is
+        // sealed.
         for stream in aggregate.streams() {
-            self.stream(stream)?;
+            let target = self.stream(stream)?;
+            if target.source.is_some() {
+                return Err(DriverError::ImageRemoval { stream: target.id });
+            }
         }
         for stream in aggregate.streams() {
             self.retire_lane(stream)?;
