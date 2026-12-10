@@ -2305,11 +2305,16 @@ pub unsafe extern "C" fn karyos_subscription_poll(
 /// of the polls it made with the old one.
 ///
 /// The exception is a poll in which a lane of a subscription of every
-/// lane fails: it answers the failure's status and the subscription is
-/// over, as a failed subscription of one lane is. That poll reports
+/// lane fails: it answers the failure's status, and what that lane is
+/// of is over, as a failed reader of one lane is. On karyos:ipc that is
+/// the subscription. On karyos:udp it is the image the lane is of, and
+/// that image alone: the subscription goes on with its other images,
+/// whose reports later polls give, and a poll that comes to the failed
+/// image again answers its failure again. The poll that fails reports
 /// nothing, of no lane, since its caller would read a report as the
-/// failed lane's; a report another lane had not yet given is not given
-/// by a later poll either, and goes with the subscription.
+/// failed lane's; a report another lane of the failed stream or image
+/// had not yet given is not given by a later poll either, and goes
+/// with it.
 ///
 /// A client that calls this function needs a library that has it.
 /// karyos_abi_version answers 0.1.10 on a library built from the
