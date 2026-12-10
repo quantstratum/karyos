@@ -93,9 +93,9 @@
       "rustls-webpki v0.103.17",
       "rusty-s3 v0.11.0",
       "semver v1.0.28",
-      "serde v1.0.229",
-      "serde_core v1.0.229",
-      "serde_derive v1.0.229",
+      "serde v1.0.230",
+      "serde_core v1.0.230",
+      "serde_derive v1.0.230",
       "serde_json v1.0.157",
       "serde_spanned v1.1.2",
       "sha2 v0.11.1",
@@ -241,9 +241,9 @@
       "rustls-webpki v0.103.17",
       "rusty-s3 v0.11.0",
       "semver v1.0.28",
-      "serde v1.0.229",
-      "serde_core v1.0.229",
-      "serde_derive v1.0.229",
+      "serde v1.0.230",
+      "serde_core v1.0.230",
+      "serde_derive v1.0.230",
       "serde_json v1.0.157",
       "serde_spanned v1.1.2",
       "sha2 v0.11.1",
@@ -390,9 +390,9 @@
       "rustls-webpki v0.103.17",
       "rusty-s3 v0.11.0",
       "semver v1.0.28",
-      "serde v1.0.229",
-      "serde_core v1.0.229",
-      "serde_derive v1.0.229",
+      "serde v1.0.230",
+      "serde_core v1.0.230",
+      "serde_derive v1.0.230",
       "serde_json v1.0.157",
       "serde_spanned v1.1.2",
       "sha2 v0.11.1",
@@ -5023,7 +5023,7 @@
           "features": [
             "proc-macro"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -5378,7 +5378,7 @@
           "features": [
             "proc-macro"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6430,7 +6430,7 @@
         "serde_derive",
         "std"
       ],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
       "license": "MIT OR Apache-2.0",
       "name": "serde",
       "paths": {
@@ -6443,7 +6443,7 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "build_script": true,
@@ -6461,7 +6461,7 @@
           "features": [
             "result"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
           "kind": "normal",
           "target": null,
           "uses_default_features": false
@@ -6500,7 +6500,7 @@
         "result",
         "std"
       ],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.229",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230",
       "license": "MIT OR Apache-2.0",
       "name": "serde_core",
       "paths": {
@@ -6513,21 +6513,21 @@
       },
       "proc_macro": false,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "build_script": false,
       "edges": [
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.230",
           "kind": "normal",
           "target": null,
           "uses_default_features": true
         },
         {
           "features": [],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230",
           "kind": "normal",
           "target": "cfg(any())",
           "uses_default_features": true
@@ -6536,7 +6536,7 @@
       "features": [
         "default"
       ],
-      "id": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.229",
+      "id": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
       "license": "MIT OR Apache-2.0",
       "name": "serde_derive",
       "paths": {
@@ -6549,7 +6549,7 @@
       },
       "proc_macro": true,
       "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "version": "1.0.229"
+      "version": "1.0.230"
     },
     {
       "build_script": true,
@@ -7113,7 +7113,7 @@
             "printing",
             "proc-macro"
           ],
-          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.229",
+          "from": "registry+https://github.com/rust-lang/crates.io-index#serde_derive@1.0.230",
           "kind": "normal",
           "target": null,
           "uses_default_features": false

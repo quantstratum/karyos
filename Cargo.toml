@@ -107,7 +107,7 @@ polyval = { version = "=0.7.3", default-features = false, features = ["zeroize"]
 # HKDF-SHA-256 (owner decision D51): the cross-check of the erasing HKDF
 # of karyos-protocol, a dev-dependency there.
 hkdf = { version = "=0.13.0", default-features = false }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 tracing = { version = "0.1.44", default-features = false }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 toml = { version = "1.1.8", default-features = false, features = ["std", "serde", "parse"] }

@@ -30,7 +30,7 @@ reviewed by hand, because `cargo deny` does not establish their absence.
 | `signal-hook` | 0.4.5 | crates.io | default features off (no `channel`, `iterator` or `extended-siginfo`); only the safe `signal_hook::flag::register` is used | runtime, `karyos-tools` (the `karyosd` binary: `SIGTERM` and `SIGINT` set a flag) and `karyos-agent` (the `karyos-agent` binary's bounded clean stop, karyos#710); a package edge, so `karyos-agent`'s library graph has it too, though no library code calls it | all | MIT OR Apache-2.0 | owner decision ACS 13810 (2026-10-16), under ADR-0033; widened to `karyos-agent` by owner decision ACS 71206 (2026-11-12) on quantstratum-docs `karyos/reviews/dependency-admission-signal-hook-agent.md` |
 | `tracing` | 0.1.44 | crates.io | default features off (no `std` request, no `attributes` proc macro) | runtime, `karyos-tools` only (control-path logs of `karyosd`, SPEC.md §11) | all | MIT | owner approved phase 1 on 2026-10-15 (Q25, ACS 11869, issue #40); exact resolution owner decision ACS 13810 (2026-10-16), under ADR-0033 |
 | `tracing-subscriber` | 0.3.23 | crates.io | default features off; `fmt`, `std` (no `ansi`, `env-filter`, `regex`, `tracing-log`, `smallvec`) | runtime, `karyos-tools` only (the subscriber the `karyosd` binary installs; no library installs one) | all | MIT | owner decision ACS 13810 (2026-10-16), under ADR-0033 |
-| `serde` | 1.0.229 | crates.io | default features off; `std`, `derive` | runtime, `karyos-tools` (the `karyosd` configuration file, R-CORE-43; re-exported by `karyos_tools::config`); `karyos-control` (the token header, claims and key set, the JWT verification and JWKS retrieval records (quantstratum-docs: karyos/reviews/dependency-admission-jwt-verification.md, dependency-admission-jwks-retrieval.md), owner decision on quantstratum-docs#899 with the Codex half ACS 77226, 2026-11-18) | all | MIT OR Apache-2.0 | ADR-0033 (`serde`, `toml`: Configuration, tools); exact resolution under ADR-0033, coordinator decision 2026-10-29 (ACS 35711); the JWT verification record for `karyos-control` |
+| `serde` | 1.0.230 | crates.io | default features off; `std`, `derive` | runtime, `karyos-tools` (the `karyosd` configuration file, R-CORE-43; re-exported by `karyos_tools::config`); `karyos-control` (the token header, claims and key set, the JWT verification and JWKS retrieval records (quantstratum-docs: karyos/reviews/dependency-admission-jwt-verification.md, dependency-admission-jwks-retrieval.md), owner decision on quantstratum-docs#899 with the Codex half ACS 77226, 2026-11-18) | all | MIT OR Apache-2.0 | ADR-0033 (`serde`, `toml`: Configuration, tools); exact resolution under ADR-0033, coordinator decision 2026-10-29 (ACS 35711); the JWT verification record for `karyos-control` |
 | `toml` | 1.1.8+spec-1.1.0 | crates.io | default features off; `std`, `serde`, `parse` (no `display`: nothing is written) | runtime, `karyos-tools` only (parses the `karyosd` configuration file, R-CORE-43; re-exported by `karyos_tools::config`) | all | MIT OR Apache-2.0 | ADR-0033 (`serde`, `toml`: Configuration, tools); exact resolution under ADR-0033, coordinator decision 2026-10-29 (ACS 35711) |
 | `hyper` | 1.12.0 | crates.io | default features off; `server`, `http1`; `client` for the issuer's discovery document and key set (the JWKS retrieval record) | runtime and dev, `karyos-control` only (the control-plane component, karyos#708; not a default member, nothing depends on it); and runtime, `karyos-tiering` (the Archive's object storage client, karyos#965; not a default member, `karyos-archive` does not depend on it) | all (x86_64 and aarch64 through `graviola`) | MIT | the agent HTTP stack's record (quantstratum-docs: karyos/reviews/dependency-admission-agent-http-stack.md), owner decision ACS 71206, 2026-11-12, under ADR-0083; the object storage record (quantstratum-docs: karyos/reviews/dependency-admission-object-storage.md, owner decision ACS 71206, amended by quantstratum-docs#926), for `karyos-tiering` (karyos#965) |
 | `hyper-util` | 0.1.21 | crates.io | default features off; `tokio` | runtime and dev, `karyos-control` only (the control-plane component, karyos#708; not a default member, nothing depends on it); and runtime, `karyos-tiering` (the Archive's object storage client, karyos#965; not a default member, `karyos-archive` does not depend on it) | all | MIT | the agent HTTP stack's record (quantstratum-docs: karyos/reviews/dependency-admission-agent-http-stack.md), owner decision ACS 71206, 2026-11-12, under ADR-0083; the object storage record (quantstratum-docs: karyos/reviews/dependency-admission-object-storage.md, owner decision ACS 71206, amended by quantstratum-docs#926), for `karyos-tiering` (karyos#965) |
@@ -188,15 +188,32 @@ a backend outside the core (`karyosd-native`) derives its configuration
 table against these versions, and a major version of either is a
 breaking change of `karyos-tools` (coordinator decision ACS 35711,
 2026-10-29). Their transitive crates, admitted under the same decision and
-ADR-0033, are `serde_core` 1.0.229 and `serde_derive` 1.0.229 (proc macro;
+ADR-0033, are `serde_core` 1.0.230 and `serde_derive` 1.0.230 (proc macro;
 MIT OR Apache-2.0) under `serde`; and `serde_spanned` 1.1.2,
 `toml_datetime` 1.1.2+spec-1.1.0, `toml_parser` 1.1.5+spec-1.1.0 (MIT OR
 Apache-2.0) and `winnow` 1.0.4 (MIT) under `toml`. `serde_derive`'s
 `proc-macro2`, `quote`, `syn` and `unicode-ident` were already in the
 lockfile through `thiserror`. `serde` and `serde_core` have build scripts,
-reviewed by hand at 1.0.229: each writes a generated module into `OUT_DIR`
-and emits `cfg` flags from `rustc --version`; neither compiles C nor links
-anything.
+reviewed by hand at 1.0.229 and again at 1.0.230: each writes a generated
+module into `OUT_DIR` and emits `cfg` flags from `rustc --version`; neither
+compiles C nor links anything.
+
+`serde` was at 1.0.229 until 2026-12-10 (the pull request that closes
+karyos#1455 and karyos#1456): crates.io yanked `serde`, `serde_core` and
+`serde_derive` 1.0.229, which `deny.toml` refuses (`yanked = "deny"`), and
+1.0.230 is the one release above it. `karyos-control` pins `serde`
+exactly, so the lock could not move alone. The move is subject to the
+owner's decision on the admitted version (condition 1 of the JWT
+verification record), as `serde_json`'s was. The sources of the three
+crates were compared by hand between the two versions: 1.0.230 raises
+their minimum Rust from 1.56 to 1.71 and removes what served older
+compilers (the `no_core_cstr`, `no_std_atomic`, `no_std_atomic64`,
+`no_target_has_atomic` and `no_serde_derive` flags and the code under
+them), inlines format arguments, and no longer marks the inherent
+functions a `remote` derive writes `#[automatically_derived]`. No
+dependency, feature or licence changes. The two build scripts lose the
+branches for those compilers and do nothing new. Why 1.0.229 was yanked
+is not recorded in the crates' sources.
 
 `sha2` is a dependency of `karyos-archive`, as its admission record
 scopes it, and of `karyos-protocol` for the wire authentication profile
