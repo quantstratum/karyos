@@ -215,6 +215,17 @@ fn feeder_and_table_survive_a_mapping_cutover() {
         values,
         [(1, 2, b"before".to_vec()), (2, 2, b"after".to_vec())]
     );
+    // The feeder crossed the seal in the driver's own duty cycle and left
+    // the predecessor's mapping in its link, as any handle does
+    // (karyos#1456): the driver's look takes it, so the stream keeps no
+    // sealed mapping until its next cutover.
+    let _ = driver.do_work().unwrap();
+    let _ = driver.do_work().unwrap();
+    assert_eq!(
+        driver.generations(stream).unwrap().len(),
+        1,
+        "the feeder's predecessor is still mapped"
+    );
 }
 
 /// The value of the feeder counter `label` keyed to stream `stream`, after

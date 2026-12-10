@@ -819,6 +819,16 @@ pub(crate) struct Stream<T: StreamTerms> {
     pub(crate) base: u64,
     /// The generation links of the handles on the current mapping.
     pub(crate) members: Vec<Member<T>>,
+    /// The generation link of every handle the driver made on the stream,
+    /// for as long as the handle lives: the links the duty cycle looks at
+    /// for what a handle left ([`GenerationLink::drop_left`];
+    /// karyos#1456). Apart from `members`, which each cutover rebuilds
+    /// and which forgets a fenced or a closed link: a fenced handle still
+    /// reads its last mapping and may be closed by its rejoin policy
+    /// later, and a handle may close while a cutover holds its link or
+    /// just before one drops it. What such a handle leaves is taken all
+    /// the same.
+    pub(crate) handles: Vec<std::sync::Weak<GenerationLink<T>>>,
     /// The cutover in progress, if any.
     pub(crate) cutover: Option<Cutover<T>>,
     /// Predecessor mappings still referenced, oldest first.
@@ -1129,12 +1139,24 @@ impl<T: StreamTerms> Stream<T> {
 
     fn join_member(&mut self, kind: MemberKind, host: bool) -> (Arc<GenerationLink<T>>, u64) {
         let link = GenerationLink::new();
-        self.members.push(Member {
+        self.enlist(Member {
             link: Arc::downgrade(&link),
             kind,
             host,
         });
         (link, self.base)
+    }
+
+    /// Takes a handle the driver made on the current mapping: its link
+    /// joins the mapping's members and the links the duty cycle looks
+    /// at. The one place that adds to either, so that no handle is a
+    /// member and not looked at: a subscriber's, a publisher's and the
+    /// conflation feeder's, which crosses a cutover in the driver's own
+    /// duty cycle and leaves its predecessor in its link as any handle
+    /// does.
+    pub(crate) fn enlist(&mut self, member: Member<T>) {
+        self.handles.push(member.link.clone());
+        self.members.push(member);
     }
 
     /// The embedding program's live publication handles on this lane,
@@ -1534,6 +1556,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 generation: Generation::default(),
                 base: 0,
                 members: Vec::new(),
+                handles: Vec::new(),
                 cutover: None,
                 retained: Vec::new(),
                 spare: None,
@@ -3826,7 +3849,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 buffer_config.lane.get(),
             )
         });
-        Ok(Stream {
+        let mut stream = Stream {
             id,
             source: None,
             replay: false,
@@ -3844,7 +3867,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             conflation: config.conflation,
             generation: Generation::default(),
             base: 0,
-            members,
+            handles: Vec::new(),
+            members: Vec::new(),
             cutover: None,
             retained: Vec::new(),
             spare: None,
@@ -3863,7 +3887,11 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             schedule_issued: false,
             schedule_clock: None,
             timed_counters: None,
-        })
+        };
+        for member in members {
+            stream.enlist(member);
+        }
+        Ok(stream)
     }
 
     /// Takes the stream's only publication. The handle holds a stream lease
@@ -4063,9 +4091,15 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// # Errors
     ///
     /// [`DriverError::Sys`] from the seal (a broken invariant); the stream
-    /// lookup errors.
+    /// lookup errors; [`DriverError::ImageRemoval`] for a network image's
+    /// lane, which ends with its subscription or its sender and is not
+    /// sealed by handle: sealed here, its clients would not be told
+    /// (`ImageUnavailable`) and the image would not retire (karyos#1456).
     pub fn seal_deadline_missed(&mut self, stream: StreamHandle) -> Result<(), DriverError> {
         let found = self.active_stream(stream)?;
+        if found.source.is_some() {
+            return Err(DriverError::ImageRemoval { stream: found.id });
+        }
         crate::timed_gate::seal_deadline_missed(&mut found.conductor)?;
         Ok(())
     }
@@ -5881,7 +5915,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             let subscription = ClientSubscription::new(inner)
                 .with_generation(Arc::clone(&generation), 0)
                 .map_err(|_| Some(ViewBuildFailure::Subscription))?;
-            stream.members.push(Member {
+            stream.enlist(Member {
                 link: Arc::downgrade(&generation),
                 kind: MemberKind::Feeder,
                 host: false,
@@ -6060,7 +6094,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             .streams
             .get_mut(index)
             .ok_or(DriverError::UnknownStream { stream: id })?;
-        stream.members.push(Member {
+        stream.enlist(Member {
             link: Arc::downgrade(&generation),
             kind: MemberKind::Feeder,
             host: false,

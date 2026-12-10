@@ -2952,6 +2952,15 @@ fn an_images_handle_removes_nothing_and_a_client_attaching_its_lanes_gets_them_a
             b.remove_stream(*lane),
             Err(DriverError::ImageRemoval { .. })
         ));
+        // The seal for a missed deadline is the same door.
+        assert!(matches!(
+            b.seal_deadline_missed(*lane),
+            Err(DriverError::ImageRemoval { .. })
+        ));
+        assert_eq!(
+            b.seal_state(*lane).unwrap(),
+            karyos_sys::log_buffer::SealState::Active
+        );
     }
     // Nothing was sealed: the image is exposed as it was.
     assert_eq!(b.network_image(10, 3).as_ref(), Some(&image));

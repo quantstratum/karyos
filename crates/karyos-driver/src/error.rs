@@ -599,8 +599,9 @@ pub enum DriverError {
     },
     /// A removal of a network image's lane by its handle
     /// ([`EmbeddedDriver::remove_stream`],
-    /// [`EmbeddedDriver::remove_aggregate`]): an image is not the
-    /// embedding program's to remove. It ends when its subscription is
+    /// [`EmbeddedDriver::remove_aggregate`]), or its seal for a missed
+    /// deadline (`EmbeddedDriver::seal_deadline_missed`): an image is not
+    /// the embedding program's to end. It ends when its subscription is
     /// removed or its sender leaves, and the driver then tells the
     /// clients attached to it (`ImageUnavailable`) before it seals the
     /// lanes. A removal by handle sealed them untold, and a client still
@@ -609,7 +610,7 @@ pub enum DriverError {
     ///
     /// [`EmbeddedDriver::remove_stream`]: crate::EmbeddedDriver::remove_stream
     /// [`EmbeddedDriver::remove_aggregate`]: crate::EmbeddedDriver::remove_aggregate
-    #[error("stream {stream} is a network image's lane, which no handle removes")]
+    #[error("stream {stream} is a network image's lane, which no handle removes or seals")]
     ImageRemoval {
         /// The stream id.
         stream: u64,

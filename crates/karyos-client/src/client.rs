@@ -2674,16 +2674,14 @@ impl<C: Connection> Client<C> {
                     Some(rejoin) => subscription.with_rejoin(rejoin),
                     None => subscription,
                 };
-                // Its bin (karyos#1456): what a close by its rejoin
-                // policy leaves, which its poll must not drop, is dropped
-                // at each service ([`Client::remove_dropped`]). Its lock
-                // is made here, on the control path (`crate::prelocked`).
-                let bin: crate::aggregate::Leftovers<C::Terms> = Arc::new(crate::prelocked::mutex(
-                    Vec::with_capacity(crate::subscription::LEFT_BY_CLOSE),
-                ));
-                self.bins.push(Arc::downgrade(&bin));
+                // What a close by its rejoin policy leaves, which its
+                // poll must not drop, waits in its generation link for
+                // whoever serves the link (karyos#1456): the driver, for
+                // a handle in its process; this client's connection, at
+                // each service, for a remote one. An image's reader of
+                // one lane is such a handle too.
                 Ok(Subscription {
-                    kind: Kind::Stream(Box::new(subscription.with_bin(bin))),
+                    kind: Kind::Stream(Box::new(subscription)),
                 })
             }
             Found::Network(registration, bound, inbox, released) => Ok(Subscription {
@@ -6904,6 +6902,108 @@ mod tests {
         }
 
         fn cancel(&mut self) {}
+    }
+
+    /// A provider with no replay to give.
+    struct Unavailable;
+
+    impl crate::merge::ReplayProvider for Unavailable {
+        fn replay(&mut self, _: &crate::merge::ReplayRequest) -> crate::merge::ReplayStatus {
+            crate::merge::ReplayStatus::Unavailable(crate::merge::ReplayUnavailable::NoRecording)
+        }
+
+        fn cancel(&mut self) {}
+    }
+
+    /// karyos#1455: the gap of a recovery that fell back reaches the
+    /// caller of `RejoiningSubscription::poll`, the Rust entry, as it
+    /// reaches the caller of `poll_adopted`, which the C ABI uses. The
+    /// provider has no recording, so the secondary policy applies, and
+    /// the stop that says so carries the range lost in the end, the
+    /// overrun's own: exactly one stop does.
+    #[test]
+    fn a_rejoining_poll_reports_the_gap_of_a_recovery_that_fell_back() {
+        use crate::subscription::{MessageLimit, RejoinOutcome, Secondary};
+        use karyos_sys::log_buffer::AppendOptions;
+
+        for adopted in [false, true] {
+            let buffer = Arc::new(
+                LogBuffer::new(LogBufferConfig {
+                    term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                    spare_slots: 3,
+                    max_subscribers: 2,
+                    mtu: DEFAULT_MTU,
+                    max_reserved: MIN_TERM_LENGTH / 8,
+                    initial_term_id: TermId::new(7),
+                    lane: Lane::ZERO,
+                    session_id: 1,
+                    stream_id: 2,
+                    claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                    publication: karyos_sys::log_buffer::PublicationMode::Exclusive,
+                    schedule_capacity: 0,
+                })
+                .unwrap(),
+            );
+            let mut conductor = buffer.conductor_owned().unwrap();
+            let source = karyos_protocol::trace_hook::PublicationIdentity {
+                driver: [7, 8],
+                registration: 9,
+                stream_id: 2,
+                session_id: 1,
+                incarnation: 1,
+            };
+            let subscription =
+                ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap())
+                    .with_loss_reports(crate::loss::LossReporter {
+                        publication: source,
+                        registration: 10,
+                        reports: Arc::new(crate::loss::LossReports::default()),
+                    });
+            let mut rejoining = Subscription {
+                kind: Kind::Stream(Box::new(subscription)),
+            }
+            .rejoin_with(Box::new(Unavailable), Secondary::RejoinAtHead)
+            .unwrap();
+            // More than the buffer's terms, none of it read.
+            let mut publication = buffer.publication_owned().unwrap().unwrap();
+            for _ in 0..300 {
+                let _ = publication.append(&[1; 3000], AppendOptions::default());
+                let _ = conductor.duty_cycle().unwrap();
+            }
+            let mut stops = Vec::new();
+            for _ in 0..8 {
+                let poll = if adopted {
+                    rejoining.adopt();
+                    rejoining.poll_adopted(|_, _| {}, MessageLimit::new(8))
+                } else {
+                    rejoining.poll(|_, _| {}, MessageLimit::new(8))
+                }
+                .unwrap();
+                stops.extend(poll.stopped);
+            }
+            let overrun = stops.iter().find_map(|stop| stop.summary.overrun).unwrap();
+            assert!(overrun.lost_to > overrun.from, "{overrun:?}");
+            let fallen: Vec<_> = stops
+                .iter()
+                .filter(|stop| {
+                    matches!(
+                        stop.summary.rejoin,
+                        Some(RejoinOutcome::ReplayFallback { .. })
+                    )
+                })
+                .collect();
+            assert_eq!(fallen.len(), 1, "adopted {adopted}: {stops:?}");
+            assert_eq!(
+                fallen.first().unwrap().fallen_back,
+                Some(overrun),
+                "adopted {adopted}: {stops:?}"
+            );
+            let named = stops
+                .iter()
+                .filter(|stop| stop.fallen_back.is_some())
+                .count();
+            assert_eq!(named, 1, "adopted {adopted}: {stops:?}");
+        }
     }
 
     /// F9-0 (ffi-archive.md): a stream subscription that names its
