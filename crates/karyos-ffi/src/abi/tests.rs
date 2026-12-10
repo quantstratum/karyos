@@ -2374,6 +2374,7 @@ mod concurrent;
 mod conflated;
 #[cfg(feature = "test-hooks")]
 mod fault_hook;
+mod netem;
 mod outcomes;
 mod rejoin;
 mod replay;
