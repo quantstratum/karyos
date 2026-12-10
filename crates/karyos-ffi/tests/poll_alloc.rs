@@ -12,6 +12,13 @@
 //! counts the calling thread, which is the poll's; the driver runs on its
 //! own.
 //!
+//! Native only (MIRI.md, the profile): both tests drive a started driver,
+//! whose thread yields while idle, and lap a reader with 300 offers in
+//! loops that yield, which costs hours under Miri and adds no unsafe site:
+//! the report's checks and writes run under Miri in
+//! `src/abi/tests/report.rs`. What is counted here, the allocator's calls
+//! on the polling thread, is a native property.
+//!
 //! Not here: a client of a driver in another process, whose handle holds
 //! an export (karyos-client's own counted tests cover its poll), a
 //! `karyos:udp` image, and the Archive rejoin.
@@ -128,6 +135,7 @@ fn polled(
 /// Neither call allocates or frees: with nothing to read, while it
 /// delivers, at an overrun it rejoins after, and after it.
 #[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
 fn a_poll_that_delivers_or_rejoins_allocates_and_frees_nothing() {
     for reporting in [false, true] {
         let driver = driver();
@@ -225,6 +233,7 @@ fn a_poll_that_delivers_or_rejoins_allocates_and_frees_nothing() {
 /// Neither call allocates or frees on the poll that closes a subscription
 /// by its rejoin policy, nor on those after it.
 #[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
 fn a_poll_that_closes_by_the_rejoin_policy_allocates_and_frees_nothing() {
     for reporting in [false, true] {
         let driver = driver();

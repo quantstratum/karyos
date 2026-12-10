@@ -103,7 +103,12 @@ test-only unsafe of the integration tests.
 
 - **Driver integration flows**, the tests tagged with the reason above.
   They exercise the driver and the facade through the ABI, not an unsafe
-  site the table lacks, and run natively on macOS and Linux.
+  site the table lacks, and run natively on macOS and Linux. Among them
+  the two counted polls of `tests/poll_alloc.rs` (karyos#1455,
+  karyos#1456): they lap a reader of a started driver in loops that
+  yield, which costs hours under Miri, and what they count, the
+  allocator's calls on the polling thread, is a native property. The
+  report's checks and writes are in the table above.
 - **The cross-process client** (`RemoteClient`, Linux only): shared
   mappings, descriptors and syscalls are outside Miri. The Linux tests
   of `karyos-client`, `karyos-driver` and `tests/connect.rs` cover them,
@@ -153,8 +158,9 @@ rule a third party can repeat without asking which tests went where:
    Each library shard runs
    `cargo +nightly-2026-10-11 miri test -p karyos-ffi --lib --locked -- --exact <its names>`.
 3. One more shard runs the integration tests:
-   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes`.
-   `connect` and `outcomes` are Linux only and run nothing on macOS, as
+   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes --test poll_alloc`.
+   `poll_alloc` runs nothing under Miri, its two tests being native
+   only. `connect` and `outcomes` are Linux only and run nothing on macOS, as
    the cross-process client is outside Miri (above).
 4. Each shard may use a target directory of its own, so the shards do
    not wait for one another's build lock.
