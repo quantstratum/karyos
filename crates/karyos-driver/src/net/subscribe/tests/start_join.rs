@@ -42,11 +42,12 @@ fn drain(observer: &mut BroadcastReceiver) -> (Vec<Response>, Vec<Event>) {
 /// A publisher `a`, a subscribing driver `b` with an image deadline of
 /// `deadline` ns, an in-process client of `b` whose network subscription
 /// of `role` exists before the image, and the image once built: the
-/// client, its ring, its link, the subscription's registration, the image
-/// and the publisher's lane 0 publication.
+/// client, its ring, its link, the subscription's registration, the image,
+/// the publisher's lane 0 publication and its aggregate.
 struct Rig {
     a: EmbeddedDriver,
     b: EmbeddedDriver,
+    published: crate::embedded::AggregateHandle,
     producer: karyos_sys::command_ring::RingProducer,
     link: Arc<ClientLink>,
     observer: BroadcastReceiver,
@@ -130,6 +131,7 @@ impl Rig {
         Self {
             a,
             b,
+            published: handle,
             producer,
             link,
             observer,
@@ -325,6 +327,133 @@ fn an_expired_required_cell_joins_at_the_head_with_its_loss() {
     assert_eq!(loss, Some((early, started)), "{events:?}");
     assert!(started > early);
     assert_eq!(first_message(&mut subscription), None);
+}
+
+/// A response or an event, as the broadcast carried it.
+#[derive(Debug)]
+enum Seen {
+    Response(Response),
+    Event(Event),
+}
+
+/// Adds to `seen` what `observer` has not read yet, in the broadcast's
+/// order.
+fn drain_in_order(observer: &mut BroadcastReceiver, seen: &mut Vec<Seen>) {
+    while let Received::Message {
+        type_id, payload, ..
+    } = observer.receive()
+    {
+        if let Ok(response) = Response::decode(type_id, payload) {
+            seen.push(Seen::Response(response));
+        } else if let Ok(event) = Event::decode(type_id, payload) {
+            seen.push(Seen::Event(event));
+        }
+    }
+}
+
+/// karyos#1433: a client that reads every lane of an image takes the
+/// refusal of a lane's attach for the image's last lane only when no
+/// `ImageUnavailable` of the image preceded it. So a lane the live image
+/// lacks is refused with no such event, and the `ImageUnavailable` of an
+/// image that retires precedes, in the one broadcast responses and events
+/// share, the refusal of every attach of its lanes: an attach is written
+/// before each of the driver's duty cycles while the image retires, so one
+/// is served in the cycle that retires it.
+#[test]
+fn a_retired_images_unavailable_precedes_the_refusal_of_its_lanes() {
+    let mut rig = Rig::new(SubscriberRole::Optional, 10_000_000_000);
+    let (parent, image) = (rig.parent, rig.image);
+    let refused = |seen: &Seen| {
+        matches!(
+            seen,
+            Seen::Response(Response::Error {
+                code: ErrorCode::UnknownRegistration,
+                detail,
+                ..
+            }) if *detail == parent
+        )
+    };
+    let gone = |seen: &Seen| {
+        matches!(
+            seen,
+            Seen::Event(Event::ImageUnavailable {
+                registration,
+                image: of,
+                ..
+            }) if *registration == parent && *of == image
+        )
+    };
+    // The image has one lane: its lane 1 is refused, the image still there.
+    let mut seen = Vec::new();
+    write_command(
+        &mut rig.producer,
+        Command::AddImageSubscriptionOf {
+            sequence: 2,
+            image,
+            parent,
+            lane: Lane::try_new(1).unwrap(),
+        },
+    );
+    for _ in 0..20 {
+        let _ = (rig.a.do_work().unwrap(), rig.b.do_work().unwrap());
+    }
+    drain_in_order(&mut rig.observer, &mut seen);
+    assert!(seen.iter().any(refused), "{seen:?}");
+    assert!(!seen.iter().any(gone), "{seen:?}");
+    assert_eq!(rig.b.network_images(10).len(), 1);
+    // Its publisher goes, and an attach of lane 0 is written before each
+    // duty cycle until one is refused.
+    rig.a.remove_aggregate(&rig.published).unwrap();
+    // Where in the broadcast, counted from here, the image's event and the
+    // first refusal are, and the attaches granted.
+    let (mut at, mut unavailable, mut refusal, mut granted) = (0usize, None, None, 0usize);
+    let mut sequence = 3;
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while refusal.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the image did not retire"
+        );
+        // The image retires at its liveness timeout, which is the client's
+        // too, and this client has no conductor to beat for it.
+        rig.producer.beat().unwrap();
+        write_command(
+            &mut rig.producer,
+            Command::AddImageSubscriptionOf {
+                sequence,
+                image,
+                parent,
+                lane: Lane::ZERO,
+            },
+        );
+        sequence += 1;
+        let _ = rig.a.do_work().unwrap();
+        let _ = rig.b.do_work().unwrap();
+        let mut seen = Vec::new();
+        drain_in_order(&mut rig.observer, &mut seen);
+        for seen in &seen {
+            if gone(seen) {
+                unavailable = unavailable.or(Some(at));
+            }
+            if refused(seen) {
+                refusal = refusal.or(Some(at));
+            }
+            // An attach granted while the image lived is given back.
+            if let Seen::Response(Response::SubscriptionReady { key, .. }) = seen {
+                drop(rig.take(*key));
+                granted += 1;
+            }
+            at += 1;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        unavailable.is_some_and(|event| Some(event) < refusal),
+        "ImageUnavailable at {unavailable:?}, the first refusal at {refusal:?}"
+    );
+    // Lane 0 was granted while the image lived, so the refusal is the
+    // retirement's and not the test's.
+    assert!(granted > 0);
 }
 
 /// A parent that is not a live network subscription of the client, of

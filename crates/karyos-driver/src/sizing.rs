@@ -211,9 +211,10 @@ fn stream_regions(stream: &StreamConfig) -> Result<(u64, Option<u64>), SizingErr
 ///
 /// [`SizingError::Invalid`] for a value the driver would refuse, naming it:
 /// a configuration `DriverConfig::validate` refuses, more streams than
-/// `max_streams`, two streams with one stream and session id, or a stream
-/// or table a buffer refuses; [`SizingError::Overflow`] when a sum does not
-/// fit 64 bits.
+/// `max_streams`, two streams with one stream id, session id and lane (the
+/// lanes of one aggregate are as many streams, which differ in their lane
+/// alone), or a stream or table a buffer refuses;
+/// [`SizingError::Overflow`] when a sum does not fit 64 bits.
 pub fn report(
     config: &DriverConfig,
     streams: &[StreamConfig],
@@ -226,10 +227,13 @@ pub fn report(
         return Err(SizingError::Invalid("more streams than max_streams"));
     }
     let mut keys = BTreeSet::new();
-    if !streams
-        .iter()
-        .all(|stream| keys.insert((stream.buffer.stream_id, stream.buffer.session_id)))
-    {
+    if !streams.iter().all(|stream| {
+        keys.insert((
+            stream.buffer.stream_id,
+            stream.buffer.session_id,
+            stream.buffer.lane.get(),
+        ))
+    }) {
         return Err(SizingError::Invalid(
             "two streams with one stream and session id",
         ));

@@ -200,6 +200,45 @@ enum State {
     Ended(Result<FrameEnd, SysError>),
 }
 
+/// A subscription and the assembly that went with it, out of a
+/// [`FrameReader`] ([`FrameReader::replace`]): the predecessor's, from a
+/// reader that moved, or the successor's as they were given, from one
+/// that did not. Its owner drops it on the control path.
+pub struct Detached<O: BufferOwner> {
+    /// The subscription.
+    pub subscription: Subscription<O>,
+    /// Its assembly.
+    pub assembly: Box<[u8]>,
+}
+
+impl<O: BufferOwner> core::fmt::Debug for Detached<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Detached")
+            .field("assembly", &self.assembly.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a [`FrameReader`] held, once [`FrameReader::release`] freed its
+/// registry cell: the subscription, which keeps the buffer mapped, and
+/// the assembly. It reads nothing and gives nothing back, since the cell
+/// may be another subscriber's by now: its fields are private and it has
+/// no method. Its owner drops it on the control path, which is what
+/// unmaps and frees.
+pub struct ReleasedReader<O: BufferOwner> {
+    /// Held only for its drop, which unmaps.
+    _subscription: super::ReleasedSubscription<O>,
+    assembly: Box<[u8]>,
+}
+
+impl<O: BufferOwner> core::fmt::Debug for ReleasedReader<O> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReleasedReader")
+            .field("assembly", &self.assembly.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A resumable frame-level reader over one subscription.
 ///
 /// It owns the subscription exclusively, so no `poll` runs beside it, and
@@ -228,10 +267,90 @@ impl<O: BufferOwner> FrameReader<O> {
         }
     }
 
+    /// Moves the reader to `subscription`, the handle of a successor
+    /// mapping, with `assembly` for its messages, and gives back the
+    /// subscription and the assembly it held, for the control path to
+    /// drop. As [`FrameReader::new`], a message `subscription` copied and
+    /// did not acknowledge is served again from its first fragment.
+    ///
+    /// It moves only a reader that [`FrameReader::serve_frame`] answered
+    /// [`FrameEnd::Closed`], and only with an `assembly` that holds the
+    /// successor's largest message; both are checked. A reader anywhere
+    /// else may hold a message in assembly or one complete and not taken,
+    /// which a move would drop unseen, and a shorter assembly could not
+    /// hold a message of the successor.
+    ///
+    /// Never allocates and never frees, moved or not: it is called from a
+    /// poll, at a cutover.
+    ///
+    /// # Errors
+    ///
+    /// Returns `subscription` and `assembly` as they were given when the
+    /// reader is not closed at its seal or `assembly` is shorter than the
+    /// successor's `max_message_length`. The reader is then unchanged.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the error gives back what was given, by value: a box would allocate in a poll"
+    )]
+    pub fn replace(
+        &mut self,
+        mut subscription: Subscription<O>,
+        assembly: Box<[u8]>,
+    ) -> Result<Detached<O>, Detached<O>> {
+        let at_seal = matches!(self.state, State::Ended(Ok(FrameEnd::Closed { .. })));
+        let length = subscription.buffer.max_message_length as usize;
+        if !at_seal || assembly.len() < length {
+            return Err(Detached {
+                subscription,
+                assembly,
+            });
+        }
+        if subscription.cursor.pending.take().is_some() {
+            subscription.cursor.position = subscription.cursor.acknowledged;
+        }
+        self.state = State::Idle;
+        Ok(Detached {
+            subscription: core::mem::replace(&mut self.subscription, subscription),
+            assembly: core::mem::replace(&mut self.assembly, assembly),
+        })
+    }
+
     /// The subscription it reads.
     #[must_use]
     pub fn subscription(&self) -> &Subscription<O> {
         &self.subscription
+    }
+
+    /// Gives the subscription back and frees the assembly (control path).
+    /// A message in assembly, or complete and not taken, was never
+    /// acknowledged: the subscription's cursor is before its first
+    /// fragment, so a poll of the subscription reads it again.
+    #[must_use]
+    pub fn into_subscription(self) -> Subscription<O> {
+        self.subscription
+    }
+
+    /// Ends the reading and frees the subscription's registry cell now,
+    /// so that the reader holds its publisher no longer, and gives back
+    /// what it held for the control path to drop: the buffer stays mapped
+    /// and the assembly allocated until then. A message in assembly, or
+    /// complete and not taken, is abandoned, as a drop abandons it.
+    ///
+    /// For a poll that lets go of a reader it will not read again, and
+    /// may neither free nor wait for the control path: freeing the cell
+    /// is one atomic step, the one a drop takes first. Never allocates,
+    /// frees or waits.
+    #[must_use]
+    pub fn release(self) -> ReleasedReader<O> {
+        let Self {
+            subscription,
+            assembly,
+            state: _,
+        } = self;
+        ReleasedReader {
+            _subscription: subscription.release(),
+            assembly,
+        }
     }
 
     /// Whether the reader holds a terminal end, which every later serve
@@ -352,13 +471,26 @@ impl<O: BufferOwner> FrameReader<O> {
     /// message complete before the revocation is delivered, as `poll`
     /// delivers a message it copied before one.
     pub fn take(&mut self, deliver: impl FnOnce(&[u8], MessageInfo)) -> bool {
+        self.take_if(|bytes, info| {
+            deliver(bytes, info);
+            true
+        })
+    }
+
+    /// [`FrameReader::take`] with a `deliver` that may decline the message
+    /// by returning `false`: the message then stays complete, the cursor
+    /// does not move, nothing is acknowledged, and the next take delivers
+    /// it again. Returns whether a message was delivered and accepted.
+    pub fn take_if(&mut self, deliver: impl FnOnce(&[u8], MessageInfo) -> bool) -> bool {
         let State::Ready(info, next) = self.state else {
             return false;
         };
-        deliver(
+        if !deliver(
             self.assembly.get(..info.length as usize).unwrap_or(&[]),
             info,
-        );
+        ) {
+            return false;
+        }
         self.state = State::Idle;
         let mut context = SubscriptionContext {
             buffer: &self.subscription.buffer,

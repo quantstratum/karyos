@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use karyos_sys::log_buffer::{
     ConcurrentPublication, LogBuffer, PreparedConcurrentPublication, PreparedPublication,
-    PreparedSubscription, Publication, SenderRead, Subscription,
+    PreparedSubscription, Publication, ReleasedSubscription, SenderRead, Subscription,
 };
 use karyos_sys::term_bytes::{HeapTerms, TermBytes};
 
@@ -140,6 +140,94 @@ pub(crate) enum RetiredHandle<T: TermBytes = HeapTerms> {
     },
     /// A successor whose activation failed.
     Successor(Successor<T>),
+    /// What a subscriber cell freed by [`Retired::released`] held, if the
+    /// cell was the handle's to free, and its copy buffer: memory alone.
+    Released {
+        inner: Option<ReleasedSubscription<Arc<LogBuffer<T>>>>,
+        scratch: Box<[u8]>,
+    },
+}
+
+impl<T: TermBytes> Retired<T> {
+    /// Frees, now, the subscriber cell this entry holds, and keeps what
+    /// the cell's owner held as memory for the control path. For a poll
+    /// that leaves the entry for a bin it may not be able to hand it to:
+    /// a cell left there holds its publisher for as long as the
+    /// application keeps the subscription, polled or not.
+    ///
+    /// - A subscription (a predecessor's, or a successor never read, in
+    ///   process or adopted): its cell is freed
+    ///   ([`Subscription::release`]).
+    /// - A remote successor still prepared: its cell is the driver's
+    ///   registration for the export, and the driver frees it only at the
+    ///   `Detach` that the export's drop sends, on the control path. The
+    ///   handle frees it by adopting it, as a move does, and letting it
+    ///   go; the export stays for the control path. When the driver's
+    ///   fence won, the cell is not the handle's and the entry stays as
+    ///   it is.
+    /// - A publication or a recording's reader is no subscriber's
+    ///   successor: the entry stays as it is.
+    ///
+    /// Never allocates, frees or waits: each step is a move or an atomic
+    /// one.
+    pub(crate) fn released(self) -> Self {
+        let Self {
+            _handle: handle,
+            _export: export,
+        } = self;
+        match (handle, export) {
+            (
+                Some(
+                    RetiredHandle::Subscription { inner, scratch }
+                    | RetiredHandle::Successor(Successor::Subscription { inner, scratch }),
+                ),
+                export,
+            ) => Self {
+                _handle: Some(RetiredHandle::Released {
+                    inner: Some(inner.release()),
+                    scratch,
+                }),
+                _export: export,
+            },
+            (
+                Some(RetiredHandle::Successor(Successor::PreparedSubscription {
+                    prepared,
+                    scratch,
+                    export,
+                })),
+                None,
+            ) => match prepared.activate() {
+                Ok(inner) => Self {
+                    _handle: Some(RetiredHandle::Released {
+                        inner: Some(inner.release()),
+                        scratch,
+                    }),
+                    _export: Some(export),
+                },
+                Err(refused) => match refused.prepared {
+                    Some(prepared) => Self {
+                        _handle: Some(RetiredHandle::Successor(Successor::PreparedSubscription {
+                            prepared,
+                            scratch,
+                            export,
+                        })),
+                        _export: None,
+                    },
+                    None => Self {
+                        _handle: Some(RetiredHandle::Released {
+                            inner: None,
+                            scratch,
+                        }),
+                        _export: Some(export),
+                    },
+                },
+            },
+            (handle, export) => Self {
+                _handle: handle,
+                _export: export,
+            },
+        }
+    }
 }
 
 /// The link's state, as the driver sees it.
@@ -245,8 +333,10 @@ impl<T: TermBytes> GenerationLink<T> {
     }
 
     fn with_remote(remote: bool) -> Arc<Self> {
+        // A lane that ends with no cutover before takes this lock for the
+        // first time in a poll, so it is made here (`crate::prelocked`).
         Arc::new(Self {
-            inner: Mutex::new(Inner {
+            inner: crate::prelocked::mutex(Inner {
                 state: State::Current,
                 retired: None,
             }),
@@ -410,6 +500,23 @@ mod tests {
 
     fn successor() -> Successor {
         tracked().0
+    }
+
+    /// karyos#1433: a link's lock is made with the link. A poll is the
+    /// first to lock the link of a stream that was never reconfigured, at
+    /// the lane's end, and the standard library's mutex allocates at its
+    /// first lock on macOS: nothing is allocated here, for a link of
+    /// either kind.
+    #[test]
+    fn a_fresh_links_first_lock_allocates_nothing() {
+        for link in [
+            GenerationLink::<HeapTerms>::new(),
+            GenerationLink::new_remote(),
+        ] {
+            let (status, operations) = karyos_sys::alloc_count::count(|| link.status());
+            assert_eq!(status, LinkStatus::Current);
+            assert_eq!(operations, 0, "the link's first lock allocated");
+        }
     }
 
     /// A successor whose buffer only it holds, and a weak reference that

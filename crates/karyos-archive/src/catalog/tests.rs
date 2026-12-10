@@ -1348,3 +1348,46 @@ fn reading_the_log_back_refuses_a_damaged_or_failed_catalog() {
     let failed = catalog.logged(|_, _, _| Ok::<_, CatalogError>(()));
     assert!(matches!(failed, Err(CatalogError::Failed)));
 }
+
+/// karyos#1409: a recording a crash left open is settled by the sync
+/// policy its catalog record holds, not by what a start would give a new
+/// recording now. One started per segment (the default of `karyosd
+/// --record` before karyos#1409) and one started with a sync by interval
+/// (the default since) are each recovered under their own.
+#[test]
+fn a_settle_goes_by_the_policy_the_catalog_recorded() {
+    let dir = Path::new(DIR);
+    let disk = FaultDisk::default();
+    let every = SyncPolicy::Every {
+        interval_ns: 1_000_000_000,
+    };
+    let mut started = Vec::new();
+    {
+        let mut catalog = Catalog::open(disk.clone(), dir).unwrap().catalog;
+        for (stream, policy) in [(1, SyncPolicy::PerSegment), (2, every)] {
+            let channel = channel_of(stream);
+            let id = catalog
+                .start(NewRecording {
+                    policy,
+                    ..new_recording(stream, &channel)
+                })
+                .unwrap();
+            let _store =
+                SegmentStore::create(disk.clone(), dir, id, geometry(), policy, 0).unwrap();
+            started.push((id, policy));
+        }
+    }
+    let restarted = disk.after_crash(Survives::Everything);
+    let mut catalog = Catalog::open(restarted, dir).unwrap().catalog;
+    let mut told = Vec::new();
+    let settled = catalog
+        .settle_reporting(
+            77,
+            |id, policy| told.push((id, policy)),
+            |_, _, _| Ok::<_, crate::catalog::CatalogError>(()),
+        )
+        .unwrap();
+    assert!(settled.unrecovered.is_empty(), "{settled:?}");
+    told.sort_by_key(|(id, _)| *id);
+    assert_eq!(told, started);
+}

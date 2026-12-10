@@ -183,6 +183,116 @@ fn a_panicking_handler_gets_the_message_again() {
 }
 
 #[test]
+fn a_declined_message_stays_complete_and_is_delivered_again() {
+    let buffer = new_buffer(config(2, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let data = fr_message(3, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &data, || {});
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let mut seen = 0;
+    assert!(!reader.take_if(|bytes, _| {
+        assert_eq!(bytes, &data[..]);
+        seen += 1;
+        false
+    }));
+    // Declined: still complete, charged nothing more and not acknowledged.
+    assert!(reader.ready());
+    assert_eq!(reader.serve_frame().unwrap(), FrameStep::Ready);
+    assert_eq!(reader.subscription().acknowledged_position(), 0);
+    assert!(reader.take_if(|bytes, _| {
+        seen += 1;
+        bytes == &data[..]
+    }));
+    assert_eq!(seen, 2);
+    assert!(reader.subscription().acknowledged_position() > 0);
+    assert!(!reader.take_if(|_, _| panic!("delivered after it was taken")));
+}
+
+#[test]
+fn a_reader_gives_its_subscription_back_before_a_message_it_did_not_take() {
+    let buffer = new_buffer(config(2, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let first = fr_message(4, 3000);
+    let second = fr_message(5, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &first, || {});
+    let _ = append_retrying(&mut publication, &mut conductor, &second, || {});
+    // The first is taken, the second complete and not taken.
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    assert!(reader.take(|bytes, _| assert_eq!(bytes, &first[..])));
+    let taken = reader.subscription().acknowledged_position();
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let mut subscription = reader.into_subscription();
+    assert_eq!(subscription.acknowledged_position(), taken);
+    let mut delivered = Vec::new();
+    fr_poll_all(&mut subscription, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes, second);
+}
+
+/// karyos#1433: a released subscription frees its registry cell at once,
+/// while its mapping is still owned. The buffer has one subscriber cell:
+/// a second required subscriber is refused while the subscription holds
+/// it, and is admitted after the release, before what was released is
+/// dropped; that drop does not free the cell again.
+#[test]
+fn a_released_subscription_frees_its_cell_before_it_is_dropped() {
+    let buffer = new_buffer(config(3, 1)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let subscription = conductor.subscribe(Role::Required).unwrap();
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the only cell is the subscription's"
+    );
+    let released = subscription.release();
+    let second = conductor.subscribe(Role::Required);
+    assert!(second.is_ok(), "the release did not free the cell");
+    drop(released);
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the drop freed the next occupant's cell"
+    );
+    drop(second);
+}
+
+/// karyos#1433: a released reader frees its registry cell at once, while
+/// what it held is still owned. The buffer has one subscriber cell: a
+/// second required subscriber is refused while the reader holds it, with
+/// a message in assembly, and is admitted after the release, before the
+/// released reader is dropped. The publisher appends on.
+#[test]
+fn a_released_reader_frees_its_cell_before_it_is_dropped() {
+    let buffer = new_buffer(config(3, 1)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let _ = append_retrying(&mut publication, &mut conductor, &fr_message(3, 5000), || {});
+    assert!(matches!(
+        reader.serve_frame().unwrap(),
+        FrameStep::Copied { .. }
+    ));
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the only cell is the reader's"
+    );
+    let released = reader.release();
+    let second = conductor.subscribe(Role::Required);
+    assert!(second.is_ok(), "the release did not free the cell");
+    let _ = append_retrying(&mut publication, &mut conductor, &fr_message(4, 3000), || {});
+    drop(released);
+    // The drop of what the reader held does not free the cell again: it
+    // is the second subscriber's now.
+    assert!(
+        conductor.subscribe(Role::Required).is_err(),
+        "the drop freed the next occupant's cell"
+    );
+    drop(second);
+}
+
+#[test]
 fn a_required_reader_revoked_mid_assembly_ends_without_delivery() {
     let buffer = new_buffer(config(3, 3)).unwrap();
     let mut conductor = buffer.conductor().unwrap();
@@ -272,6 +382,152 @@ fn a_reader_at_the_seal_is_closed() {
     let closed = reader.serve_frame().unwrap();
     assert!(matches!(closed, FrameStep::Ended(FrameEnd::Closed { .. })), "{closed:?}");
     assert_eq!(reader.serve_frame().unwrap(), closed);
+}
+
+/// A reader over a required subscription of `buffer` that delivered
+/// `message` and was then answered `Closed` at the buffer's seal.
+fn fr_closed_at_seal<'a>(
+    buffer: &'a LogBuffer<Terms>,
+    conductor: &mut Conductor<&'a LogBuffer<Terms>>,
+    message: &[u8],
+) -> FrameReader<&'a LogBuffer<Terms>> {
+    let mut reader = FrameReader::new(conductor.subscribe(Role::Required).unwrap());
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let _ = append_retrying(&mut publication, conductor, message, || {});
+    conductor.seal().unwrap();
+    let _ = publication.append(&[1], AppendOptions::default()).unwrap();
+    drop(publication);
+    let _ = conductor.duty_cycle().unwrap();
+    let mut delivered = Vec::new();
+    fr_serve(&mut reader, 1, &mut 0, &mut delivered);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].bytes, message);
+    let closed = reader.serve_frame().unwrap();
+    assert!(matches!(closed, FrameStep::Ended(FrameEnd::Closed { .. })), "{closed:?}");
+    reader
+}
+
+/// karyos#1433: a reader closed at its mapping's seal moves to the handle
+/// of a successor mapping and gives back the subscription and the assembly
+/// it held. It then serves the successor's messages from the assembly it
+/// was given: the move made none of its own.
+#[test]
+fn a_reader_moves_to_a_successor_and_gives_its_predecessor_back() {
+    let buffer = new_buffer(config(3, 2)).unwrap();
+    let successor = new_buffer(config(3, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut successor_conductor = successor.conductor().unwrap();
+    let mut reader = fr_closed_at_seal(&buffer, &mut conductor, &fr_message(7, 100));
+    let taken = reader.subscription().acknowledged_position();
+    let cell = reader.subscription().cell();
+    let next = successor_conductor.subscribe(Role::Required).unwrap();
+    let mut successor_publication = successor.publication().unwrap().unwrap();
+    let after = fr_message(8, 3000);
+    let _ = append_retrying(
+        &mut successor_publication,
+        &mut successor_conductor,
+        &after,
+        || {},
+    );
+    let assembly = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+    let given = assembly.as_ptr();
+    let Ok(Detached {
+        subscription: predecessor,
+        assembly: held,
+    }) = reader.replace(next, assembly)
+    else {
+        panic!("a reader closed at its seal did not move");
+    };
+    assert_eq!(held.len(), buffer.max_message_length() as usize);
+    assert_ne!(held.as_ptr(), given);
+    assert_eq!(predecessor.cell(), cell);
+    assert_eq!(predecessor.acknowledged_position(), taken);
+    // The successor's message, from the assembly given with it.
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let mut from = core::ptr::null();
+    assert!(reader.take(|bytes, _| {
+        assert_eq!(bytes, &after[..]);
+        from = bytes.as_ptr();
+    }));
+    assert_eq!(from, given);
+    assert!(fr_loan_released(&reader));
+}
+
+/// karyos#1433: only a reader closed at its seal moves. One that was never
+/// served, one that holds a complete message not taken and one that was
+/// revoked give back what they were given, and are unchanged: the complete
+/// message is still delivered.
+#[test]
+fn a_reader_not_closed_at_its_seal_is_not_moved() {
+    let buffer = new_buffer(config(3, 3)).unwrap();
+    let successor = new_buffer(config(3, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut successor_conductor = successor.conductor().unwrap();
+    let subscription = conductor.subscribe_as(Role::Required, false, 7).unwrap();
+    let cell = subscription.cell();
+    let mut reader = FrameReader::new(subscription);
+    let next = successor_conductor.subscribe(Role::Required).unwrap();
+    let assembly = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+    // Never served.
+    let (next, assembly) = fr_not_moved(&mut reader, next, assembly);
+    // A complete message, not taken.
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let message = fr_message(4, 3000);
+    let _ = append_retrying(&mut publication, &mut conductor, &message, || {});
+    while !matches!(reader.serve_frame().unwrap(), FrameStep::Complete { .. }) {}
+    let (next, assembly) = fr_not_moved(&mut reader, next, assembly);
+    assert!(reader.ready());
+    assert!(reader.take(|bytes, _| assert_eq!(bytes, &message[..])));
+    // Revoked: an end, and not its seal.
+    assert!(
+        conductor
+            .revoke_participant(cell, 7, LossPolicy::Abort)
+            .is_ok()
+    );
+    let ended = reader.serve_frame().unwrap();
+    assert!(matches!(ended, FrameStep::Ended(FrameEnd::Revoked { .. })), "{ended:?}");
+    let _ = fr_not_moved(&mut reader, next, assembly);
+    assert_eq!(reader.serve_frame().unwrap(), ended);
+}
+
+/// Asks `reader` to move to `next` with `assembly`, which it must refuse:
+/// both come back as they were given, and the reader keeps its own.
+fn fr_not_moved<'a>(
+    reader: &mut FrameReader<&'a LogBuffer<Terms>>,
+    next: Subscription<&'a LogBuffer<Terms>>,
+    assembly: Box<[u8]>,
+) -> (Subscription<&'a LogBuffer<Terms>>, Box<[u8]>) {
+    let (cell, successor_cell) = (reader.subscription().cell(), next.cell());
+    let (given, length) = (assembly.as_ptr(), assembly.len());
+    let Err(unused) = reader.replace(next, assembly) else {
+        panic!("the reader moved");
+    };
+    assert_eq!(unused.subscription.cell(), successor_cell);
+    assert_eq!(unused.assembly.as_ptr(), given);
+    assert_eq!(unused.assembly.len(), length);
+    assert_eq!(reader.subscription().cell(), cell);
+    (unused.subscription, unused.assembly)
+}
+
+/// karyos#1433: a reader is not moved with an assembly that cannot hold
+/// the successor's largest message, and makes none of its own: it stays
+/// closed at its seal, and moves once it is given one that does.
+#[test]
+fn a_reader_is_not_moved_with_an_assembly_too_short() {
+    let buffer = new_buffer(config(3, 2)).unwrap();
+    let successor = new_buffer(config(3, 2)).unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut successor_conductor = successor.conductor().unwrap();
+    let mut reader = fr_closed_at_seal(&buffer, &mut conductor, &fr_message(7, 100));
+    let next = successor_conductor.subscribe(Role::Required).unwrap();
+    let length = successor.max_message_length() as usize;
+    let short = vec![0u8; length - 1].into_boxed_slice();
+    let (next, _) = fr_not_moved(&mut reader, next, short);
+    let closed = reader.serve_frame().unwrap();
+    assert!(matches!(closed, FrameStep::Ended(FrameEnd::Closed { .. })), "{closed:?}");
+    let assembly = vec![0u8; length].into_boxed_slice();
+    assert!(reader.replace(next, assembly).is_ok());
+    assert_eq!(reader.serve_frame().unwrap(), FrameStep::Pending);
 }
 
 /// One step of the equivalence test: append a message of this length, then

@@ -1158,10 +1158,7 @@ impl<T: TermBytes> ReplayRejoin<T> {
     #[expect(clippy::result_large_err, reason = "as ClientSubscription::poll")]
     fn merge_failed(&mut self, failed: MergeFailed) -> Result<PollSummary, PollError> {
         if let MergeError::Live(cause) = failed.cause {
-            return Err(PollError {
-                summary: failed.poll.summary,
-                cause,
-            });
+            return Err(PollError::new(failed.poll.summary, cause));
         }
         self.failure = Some(failed.cause);
         let Rejoin::Merging { merge, overrun } = std::mem::replace(&mut self.state, Rejoin::Moving)

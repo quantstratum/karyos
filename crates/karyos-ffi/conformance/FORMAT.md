@@ -123,7 +123,7 @@ The arguments and results of each function are those of the header:
 | `karyos_claim_commit` | `claim` (required), `accepted_size` | status, `lane`, `position`, `tail` |
 | `karyos_claim_abort` | `claim` (required) | status |
 | `karyos_publication_close` | `publication` (required) | status |
-| `karyos_client_add_subscription_with` | `client` and `stream_id` (required), `uri` (default `"karyos:ipc"`), `size`, `role`, `rejoin`, `reserved`: the options of `karyos_subscription_options_init` with each given field set | status, `subscription` (on `KARYOS_OK`) |
+| `karyos_client_add_subscription_with` | `client` and `stream_id` (required), `uri` (default `"karyos:ipc"`), `size`, `role`, `rejoin`, `reserved`, `lanes`, `reserved1`: the options of `karyos_subscription_options_init` with each given field set | status, `subscription` (on `KARYOS_OK`) |
 | `karyos_client_add_publication_with_roles` | `client` and `stream_id` (required), `uri` (default `"karyos:udp?group=239.255.0.21:40001\|fc=min"`), `strategy` and `tagged_group` (default 0), `required` (a string of comma-separated receiver ids, or `null`; default empty), `required_count` (default the list's count), `required_fill` (the ids 1 to n in place of `required`), `tags` (a string of comma-separated `id:tag` pairs, or `null`; default empty), `tag_count` (default the pairs' count), `detail_size` | status, `publication` (on `KARYOS_OK`), `code`, `value` |
 | `karyos_client_add_subscription_as` | `client` and `stream_id` (required), `uri` (default `"karyos:udp?group=239.255.0.21:40001"`), `receiver_id` (default 77), `group_tag` (default 0), `rejoin`, `archive`: the options of `karyos_subscription_options_init` with each given field set | status, `subscription` (on `KARYOS_OK`) |
 | `karyos_publication_network_admission` | `publication` (required), `admission` (`null` only) | status, `admission` (when written) |
@@ -264,11 +264,12 @@ offers. The features are:
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |
 | `embedded-network` | An embedded driver with its network on (`driver.create_networked`, `KARYOS_NETWORK_ON`, ABI 0.1.4), and a loopback endpoint `$network_uri`: `karyos:udp?endpoint=127.0.0.1:<p>`, a free port `p` the runner picks for the scenario, outside the ephemeral range. `$network_lanes_uri` is the same endpoint with four lanes, `karyos:udp?endpoint=127.0.0.1:<p>\|lanes=4`, since a network publication has the one lane of the driver's stream defaults unless its URI names more (karyos#1429). As for a remote publication, the runner retries an offer of such a driver's client on a `karyos:udp` channel that answers `back_pressured`, `admin_action` or `not_connected`, serving the client, for up to 10 s, since its network publication connects asynchronously. |
+| `every-lane` | A subscription of every lane, of each image of a `karyos:udp` channel or of the stream of a `karyos:ipc` one: `subscription.add_every_lane` (`KARYOS_LANES_EVERY` in `karyos_subscription_options.lanes`, ABI 0.1.10, karyos#1433). A binding built on an older header, or one that does not expose the option, declares it absent |
 | `fault-hook` | The test kit's fault hook, `karyos_test_panic_next_duty_cycle` (Fault hook, below): a library built for the test kit only |
 | `guarded-publication` | The outcome stream: `publication.poll_outcomes` |
 | `image-wait` | `subscription.await_image`, a network subscription's wait for its images (Remote driver) |
 | `incompatible-driver` | Two admission directories the runner provides, `$refusing_dir` and `$other_version_dir`, whose drivers refuse the client's protocol version or admit it at another (Incompatible driver, below; Linux only) |
-| `remote-driver` | A client of a driver in another process the runner provides, `$remote_client`, with its conflated, guarded, plain and timed network streams, and a loopback endpoint `$loopback_uri` (Remote driver, below; Linux only) |
+| `remote-driver` | A client of a driver in another process the runner provides, `$remote_client`, with its conflated, guarded, plain, timed network and four-lane streams, and a loopback endpoint `$loopback_uri` (Remote driver, below; Linux only) |
 | `stream-cap` | An embedded driver with a stream cap: `driver.create_capped` (`karyos_driver_options.max_stream_bytes`, ABI 0.1.5) |
 | `tai-clock` | `clock.now` of the TAI domain, which some platforms lack |
 
@@ -378,7 +379,8 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `publication.poll_outcomes` | `publication`, [`lane`, `limit` (default 1), `until`] | `delivered`, `last_kind` and `last_start` (the last record delivered, when there is one: its `KARYOS_OUTCOME_*` kind in lower case without the prefix, `"other"` for a kind the header does not define, and its `start`, the position of the offer it reports; karyos#1429) | `guarded-publication` |
 | `publication.close` | `publication` | none | |
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
-| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429). A known limit: until the aggregate subscriber is exposed (karyos#1433) a scenario can only observe lane 0, since a subscription reads lane 0 of its image only, so a runner that always answers `last_lane=0` passes every scenario today and will fail the first scenario that checks another lane; scenarios check lanes 1 to 3 on the publication side, through the `lane` an offer answers | |
+| `subscription.add_every_lane` | As `subscription.add`: the subscription reads every lane (`KARYOS_LANES_EVERY`), of each image of a `karyos:udp` channel or of the stream of a `karyos:ipc` one, where `subscription.add` reads lane 0 alone. On a `karyos:udp` channel `subscription.await_image` then answers for an image once all its lanes are attached, so what is offered on any lane after it is delivered (karyos#1433). The scenarios use it on a `karyos:udp` channel of an embedded driver (`op.network.lanes.every`) and on stream 29 of the remote driver, a `karyos:ipc` stream of four lanes (`op.remote.lanes.every`): the driver the C ABI embeds configures `karyos:ipc` streams of one lane | `subscription` | `every-lane` |
+| `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429). A subscription of `subscription.add` reads lane 0 of its image only, so it answers `last_lane=0`; one of `subscription.add_every_lane` answers the lane each message was offered on, which `op.network.lanes.every` checks for lanes 1 to 3 (karyos#1433), so a runner that always answers `last_lane=0` fails it | |
 | `subscription.close` | `subscription` | none | |
 | `conflated.add` | `client`, `stream_id`, [`uri`] | `conflated` | `conflation` |
 | `conflated.poll` | `conflated`, [`key_budget` (default 1), `until`] | `delivered` | `conflation` |
@@ -543,6 +545,10 @@ streams:
 - **28:** a timed network stream as 25 (`--timed-network 28:4`), for the
   B2 scheduled scenario (karyos#1429), since 25's publication is
   `publication.timed.offer`'s.
+- **29:** four lanes (`--stream 29:1:allow-unconnected:lanes=4`,
+  karyos#1433), neither conflated nor guarded; offers need no subscriber.
+  Its publication offers on lanes 0 to 3, and a subscription of every
+  lane (`subscription.add_every_lane`) reads them all.
 
 The runner binds `$loopback_uri` to `karyos:udp?endpoint=127.0.0.1:<p>`,
 a free loopback port `p`: a network subscription of `$remote_client`

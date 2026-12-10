@@ -1130,6 +1130,12 @@ pub struct MessageInfo {
 /// KARYOS_IMAGE_CHANGE_SIZE_JOIN_LOSS. A change with join_loss_to above
 /// join_loss_from reports an attach that started above its lane's join:
 /// the range [join_loss_from, join_loss_to) was not delivered to it.
+///
+/// A karyos:ipc subscription of every lane (KARYOS_LANES_EVERY; ABI
+/// 0.1.10) is one stream with no image. It reports the end of one of its
+/// lanes as a change with image_id 0, which no image has: available 0,
+/// that lane, the stream's session id and the lane's end
+/// (karyos_client_add_subscription_with).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct ImageChange {
@@ -1137,19 +1143,24 @@ pub struct ImageChange {
     pub size: u32,
     /// The image's session id.
     pub session_id: i32,
-    /// The image's attach id.
+    /// The image's attach id, never 0. 0 marks a lane's end of a
+    /// karyos:ipc subscription of every lane.
     pub image_id: u64,
     /// The image's lane.
     pub lane: u32,
     /// 1 when it was attached, 0 when it was retired.
     pub available: u32,
     /// A retired image's end, a `KARYOS_END_*` code: `KARYOS_END_NONE` for
-    /// an attached image, and for one released unsealed.
+    /// an attached image, and for one released unsealed. For image 0 (one
+    /// lane of a karyos:ipc subscription of every lane), the lane's end:
+    /// any code but `KARYOS_END_NONE`.
     pub end_reason: u32,
     /// Zero.
     pub reserved: u32,
     /// 0 with no end, for a seal not positioned yet, and for a seal at
-    /// position 0: 0 alone does not tell them apart.
+    /// position 0: 0 alone does not tell them apart. For a lane revoked,
+    /// its read position; for one closed by its rejoin policy, the first
+    /// position not delivered.
     pub end_position: u64,
     /// The seal's raw reason code; 0 with no end.
     pub seal_code: u64,
@@ -1271,12 +1282,20 @@ pub(crate) const REJOIN_CLOSE: u32 = 1;
 /// `KARYOS_REJOIN_ARCHIVE`: an overrun's gap is recovered from the Archive
 /// the options name, then merged back into the live stream (F9b).
 pub(crate) const REJOIN_ARCHIVE: u32 = 2;
+/// `KARYOS_LANES_FIRST`: the subscription reads lane 0 alone; what
+/// `karyos_client_add_subscription` reads, and a struct without the field.
+pub(crate) const LANES_FIRST: u32 = 0;
+/// `KARYOS_LANES_EVERY`: the subscription reads every lane, of each image
+/// of a `karyos:udp` subscription and of the stream of a `karyos:ipc` one
+/// (karyos#1433; ABI 0.1.10).
+pub(crate) const LANES_EVERY: u32 = 1;
 
-/// A subscription's role and rejoin policy, read by
+/// A subscription's role, rejoin policy and lanes, read by
 /// karyos_client_add_subscription_with. Fill it with
 /// karyos_subscription_options_init (KARYOS_ROLE_REQUIRED,
-/// KARYOS_REJOIN_AT_HEAD: what karyos_client_add_subscription takes), then
-/// set the fields. The size rule of karyos_driver_options applies.
+/// KARYOS_REJOIN_AT_HEAD, KARYOS_LANES_FIRST: what
+/// karyos_client_add_subscription takes), then set the fields. The size
+/// rule of karyos_driver_options applies.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct SubscriptionOptions {
@@ -1309,6 +1328,14 @@ pub struct SubscriptionOptions {
     /// `KARYOS_REJOIN_CLOSE`, the policy after a failed merge; 0
     /// otherwise.
     pub secondary: u32,
+    /// KARYOS_LANES_*: the lanes the subscription reads (ABI 0.1.10). A
+    /// struct too small to hold it reads lane 0 alone, KARYOS_LANES_FIRST.
+    /// A library older than 0.1.10 reads this struct by its first 40
+    /// bytes and so reads lane 0 alone whatever is set here: require
+    /// karyos_abi_version 0.1.10 before setting KARYOS_LANES_EVERY.
+    pub lanes: u32,
+    /// Zero; anything else is KARYOS_E_INVALID_ARGUMENT.
+    pub reserved1: u32,
 }
 
 /// The size of `karyos_subscription_options` in ABI 0.1.0, the smallest a
@@ -1317,6 +1344,9 @@ const SUBSCRIPTION_OPTIONS_SIZE_0_1: u32 = 16;
 
 /// The size with the Archive rejoin's fields (F9b).
 const SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE: u32 = 40;
+
+/// The size with the lanes (karyos#1433; ABI 0.1.10).
+const SUBSCRIPTION_OPTIONS_SIZE_LANES: u32 = 48;
 
 /// `karyos_subscription_options` with the defaults (a required reader that
 /// rejoins at the head) and this version's size.
@@ -1330,13 +1360,16 @@ fn default_subscription_options() -> SubscriptionOptions {
         archive_client_id: 0,
         replay_stream_id: 0,
         secondary: 0,
+        lanes: LANES_FIRST,
+        reserved1: 0,
     }
 }
 
 /// The client options of `options`, and the Archive rejoin it asks for:
-/// an unknown role, policy or secondary, a nonzero `reserved`, a size
-/// between the two layouts, an Archive rejoin in the smaller one, or an
-/// Archive field set for another policy is [`Status::InvalidArgument`].
+/// an unknown role, policy, secondary or lanes, a nonzero `reserved` or
+/// `reserved1`, a size between two layouts, an Archive rejoin in the
+/// smallest one or of every lane, or an Archive field set for another
+/// policy is [`Status::InvalidArgument`].
 fn subscription_options(
     options: SubscriptionOptions,
 ) -> Result<
@@ -1346,13 +1379,22 @@ fn subscription_options(
     ),
     Status,
 > {
-    use karyos_client::{RejoinPolicy, SubscriberRole};
+    use karyos_client::{RejoinPolicy, SubscriberRole, SubscriptionLanes};
     if options.reserved != 0
+        || options.reserved1 != 0
         || (options.size > SUBSCRIPTION_OPTIONS_SIZE_0_1
             && options.size < SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE)
+        || (options.size > SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE
+            && options.size < SUBSCRIPTION_OPTIONS_SIZE_LANES)
     {
         return Err(Status::InvalidArgument);
     }
+    // A struct smaller than the field was read with the default, lane 0.
+    let lanes = match options.lanes {
+        LANES_FIRST => SubscriptionLanes::First,
+        LANES_EVERY => SubscriptionLanes::Every,
+        _ => return Err(Status::InvalidArgument),
+    };
     let role = match options.role {
         ROLE_REQUIRED => SubscriberRole::Required,
         ROLE_OPTIONAL => SubscriberRole::Optional,
@@ -1369,6 +1411,10 @@ fn subscription_options(
         }
         REJOIN_AT_HEAD => (RejoinPolicy::RejoinAtHead, None),
         REJOIN_CLOSE => (RejoinPolicy::Close, None),
+        // The rejoin recovers the gap of one stream, lane 0's.
+        REJOIN_ARCHIVE if lanes != SubscriptionLanes::First => {
+            return Err(Status::InvalidArgument);
+        }
         REJOIN_ARCHIVE if options.size >= SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE => {
             let close_on_failure = match options.secondary {
                 REJOIN_AT_HEAD => false,
@@ -1387,7 +1433,7 @@ fn subscription_options(
         _ => return Err(Status::InvalidArgument),
     };
     Ok((
-        karyos_client::SubscriptionOptions::new(role, rejoin),
+        karyos_client::SubscriptionOptions::new(role, rejoin).with_lanes(lanes),
         archive,
     ))
 }
@@ -1431,11 +1477,81 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
     })
 }
 
-/// As karyos_client_add_subscription, with the reader's role and rejoin
-/// policy; each image of a karyos:udp subscription takes both. A null
-/// options, a size below that of ABI 0.1.0 (16) or between it and that of
-/// the Archive fields (40), an unknown role or policy, or a nonzero
-/// reserved returns KARYOS_E_INVALID_ARGUMENT and opens nothing.
+/// As karyos_client_add_subscription, with the reader's role, rejoin
+/// policy and lanes; each image of a karyos:udp subscription takes them.
+/// A null options, a size below that of ABI 0.1.0 (16), between it and
+/// that of the Archive fields (40) or between that and that of the lanes
+/// (48), an unknown role, policy or lanes, or a nonzero reserved or
+/// reserved1 returns KARYOS_E_INVALID_ARGUMENT and opens nothing.
+///
+/// KARYOS_LANES_EVERY (ABI 0.1.10) makes a karyos:udp subscription read
+/// every lane of each image: as many as its URI names (lanes=), or as the
+/// image has when it names none. An image is reported once all its lanes
+/// are attached, or not at all. The calls are the same. Each message's
+/// karyos_message_info names its lane and its position in that lane. Each
+/// lane keeps its own order; a poll serves an image's lanes in deficit
+/// round robin order over their frames, lane 0 first, and no order holds
+/// between two messages of different lanes. What a C caller is told of a
+/// lane names that lane: each message, and the image changes below (a
+/// join loss, and the lane's end at the image's retirement). An overrun
+/// the lane's reader rejoined after, a range it skipped and an aborted
+/// block have no event and no status in this ABI, for any lane as for
+/// lane 0 before: the poll answers KARYOS_OK and the caller sees only
+/// that the positions of the lane's messages jump. A lane that fails
+/// ends the reading of its image as a
+/// failed image read on lane 0 does: the poll that reaches the image
+/// fails with that failure's status, after the messages delivered before
+/// it, nothing more of any lane of the image is delivered or reported,
+/// and the other images are read on. The lanes of that image still open
+/// when it failed are released then, before any end: at the image's
+/// retirement their changes carry KARYOS_END_NONE. A join loss is an
+/// image change that
+/// names that lane. An
+/// image's retirement is one image change that names lane 0 and carries
+/// that lane's end; unless every lane ended at KARYOS_END_END_OF_STREAM,
+/// one more change follows it for each further lane, in lane order: the
+/// same image_id, available 0, that lane, and that lane's end_reason,
+/// end_position and seal_code. Such a subscription queues up to four
+/// times the image changes of one of lane 0, and a retirement's changes
+/// enter the queue together.
+///
+/// On a karyos:ipc URI KARYOS_LANES_EVERY reads every lane its stream
+/// configures, all of them or none; a URI that names another count
+/// (lanes=) is refused and nothing stays attached. It is one stream with
+/// no image, read by the same calls. A lane that ends leaves the others
+/// reading and karyos_subscription_poll answering KARYOS_OK; its end is
+/// one record of karyos_subscription_next_image_change with image_id 0,
+/// which no image has, available 0, that lane, and its end_reason,
+/// end_position and seal_code, as karyos_subscription_end_state gives
+/// them of a subscription of one lane: a seal's code and position,
+/// KARYOS_END_REVOKED with the lane's read position, or
+/// KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
+/// That record is all a C caller is told of a lane besides its messages:
+/// an overrun the lane's reader rejoined after, a range it skipped and an
+/// aborted block have no event and no status in this ABI, here as on
+/// karyos:udp, and show only as a jump in the positions of the lane's
+/// messages. The library still takes them one lane per poll, in turn,
+/// and reads a lane no further until its turn has come, while the other
+/// lanes are read on; so a poll may deliver nothing of a lane that has
+/// messages, and the next delivers them. A lane that fails ends the
+/// subscription as the failure of a subscription of one lane does: the
+/// poll fails with that failure's status, after the messages it
+/// delivered, and so does every later poll, which delivers nothing; no
+/// lane's end is queued after it, and a report another lane had not had
+/// said yet is not said. Once every
+/// lane has ended the poll answers as a subscription of one lane does at
+/// its end, by the end of lane 0 (KARYOS_E_CLOSED, or
+/// KARYOS_E_CLOSED_BY_OVERRUN), and karyos_subscription_end_state gives
+/// that end. Each lane follows a reconfiguration of its stream.
+/// KARYOS_LANES_EVERY with KARYOS_REJOIN_ARCHIVE is
+/// KARYOS_E_INVALID_ARGUMENT: the Archive rejoin recovers one lane.
+///
+/// A caller built against 0.1.9 cannot ask for every lane: its options
+/// are 40 bytes, read without the field, and its subscriptions read lane
+/// 0 alone as before, so it never meets a record with image_id 0. A
+/// library older than 0.1.10 reads the options by their first 40 bytes
+/// and reads lane 0 alone without an error: check karyos_abi_version
+/// first.
 ///
 /// KARYOS_REJOIN_ARCHIVE recovers an overrun's gap from the Archive handle
 /// and merges it back into the live stream. The Archive handle lends only
@@ -1872,7 +1988,10 @@ unsafe fn write_rejoin_state(
 /// it was revoked with its client. An overrun it rejoined after, an aborted
 /// block or a skip is KARYOS_OK and the next poll goes on. A karyos:udp
 /// subscription's images end one by one (image changes report them): its
-/// poll answers KARYOS_OK. To stop
+/// poll answers KARYOS_OK. A karyos:ipc subscription of every lane
+/// (KARYOS_LANES_EVERY) ends once every lane has ended, by the end of
+/// lane 0; a lane that ends before that is an image change and the poll
+/// answers KARYOS_OK. To stop
 /// after a failed handler (ADR-0067), poll with a limit of 1 in a loop and
 /// stop calling: the failed message is acknowledged, the later ones are
 /// not delivered.
@@ -1920,7 +2039,10 @@ pub unsafe extern "C" fn karyos_subscription_poll(
 }
 
 /// Takes the oldest queued image change into change and sets has to 1, or
-/// sets has to 0 when none is queued. The queue is bounded. change points
+/// sets has to 0 when none is queued. The queue is bounded. A karyos:ipc
+/// subscription queues none, unless it reads every lane
+/// (KARYOS_LANES_EVERY): then each lane's end is a change with image_id
+/// 0. change points
 /// to a karyos_image_change whose size is set: a null one, or one smaller
 /// than this version's first, returns KARYOS_E_INVALID_ARGUMENT and takes
 /// nothing.
@@ -1949,10 +2071,10 @@ pub unsafe extern "C" fn karyos_subscription_next_image_change(
         }
         match api::subscription::next_image_change(Handle::from_raw(subscription)) {
             Ok(next) => {
-                if let Some(next) = next {
+                if let Some((next, lane_end)) = next {
                     // SAFETY: the caller's contract on `change`, whose
                     // size was read above.
-                    unsafe { write_image_change(change, &next) };
+                    unsafe { write_image_change(change, &next, lane_end) };
                 }
                 // SAFETY: `has` is non-null and aligned, and the caller's
                 // contract makes it a writable `uint32_t`.
@@ -1966,16 +2088,26 @@ pub unsafe extern "C" fn karyos_subscription_next_image_change(
 
 /// Writes `next` through `change` by its size: the sized write of
 /// `karyos_subscription_next_image_change`, apart so that it runs under
-/// Miri with no driver. A 24-byte struct takes no end fields.
+/// Miri with no driver. A 24-byte struct takes no end fields. `lane_end`
+/// is the end of one lane of a `karyos:ipc` subscription of every lane, as
+/// its poll saw it: it is written in place of the change's own, a seal's,
+/// so that a lane revoked or closed by its rejoin policy reads as a
+/// subscription of lane 0 does.
 ///
 /// # Safety
 ///
 /// `change` is non-null, aligned and points to a writable
 /// `karyos_image_change` of at least its `size` bytes.
-unsafe fn write_image_change(change: *mut ImageChange, next: &karyos_client::ImageChange) {
-    let ended = next.end.map(|end| api::subscription::End::Sealed {
-        reason: end.reason,
-        position: end.position.unwrap_or(0),
+unsafe fn write_image_change(
+    change: *mut ImageChange,
+    next: &karyos_client::ImageChange,
+    lane_end: Option<api::subscription::End>,
+) {
+    let ended = lane_end.or_else(|| {
+        next.end.map(|end| api::subscription::End::Sealed {
+            reason: end.reason,
+            position: end.position.unwrap_or(0),
+        })
     });
     let (end_reason, end_position, seal_code) = end_fields(ended);
     // The caller's size stays, as every sized output's does.
@@ -3518,7 +3650,9 @@ pub(crate) fn end_fields(end: Option<api::subscription::End>) -> (u32, u64, u64)
 /// last message KARYOS_MESSAGE_END_OF_STREAM; this call gives the reason
 /// and position of every end, one no message carries (an image retired)
 /// included. A network subscription outlives its images, whose ends its
-/// image changes report, and reads KARYOS_END_NONE. A data-path call: it
+/// image changes report, and reads KARYOS_END_NONE. A karyos:ipc
+/// subscription of every lane (KARYOS_LANES_EVERY) ends once every lane
+/// has ended, and reads the end of lane 0. A data-path call: it
 /// never waits. A size below 24 is KARYOS_E_INVALID_ARGUMENT.
 ///
 /// # Safety

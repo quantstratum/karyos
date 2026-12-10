@@ -165,8 +165,27 @@ impl Reader {
 ///
 /// A network subscription's stops are its images': one image's end does not
 /// end the subscription, whose image changes report it, so they give none.
+/// That is so for each lane of a subscription of every lane as for lane 0
+/// (karyos#1433): a lane's end and a lane's join loss are image changes
+/// that name the lane, and an overrun the reader rejoined after or a
+/// skipped range answers `Ok` and is reported to C by nothing but the jump
+/// in that lane's positions.
+///
+/// A subscription of every lane of a `karyos:ipc` stream (karyos#1433)
+/// reports one lane's stop with that lane: the other lanes go on, so it
+/// gives none, and the lane's end is an image change of image 0. Once
+/// every lane has ended the stop is the subscription's own, lane 0's,
+/// with no lane, and gives its status as a stream subscription's does.
 fn stop_status(poll: &SubscriptionPoll, network: bool) -> Option<Status> {
-    let summary = &poll.stopped.as_ref()?.summary;
+    let stop = poll.stopped.as_ref()?;
+    if !network && stop.lane.is_some() {
+        return None;
+    }
+    summary_status(&stop.summary, network)
+}
+
+/// [`stop_status`], of the summary of the poll's stop.
+fn summary_status(summary: &karyos_client::PollSummary, network: bool) -> Option<Status> {
     if network {
         return None;
     }
@@ -207,10 +226,30 @@ pub(crate) enum End {
 
 /// The end a stopped poll reports, for a stream subscription.
 fn end_of(poll: &SubscriptionPoll, network: bool) -> Option<End> {
-    let summary = &poll.stopped.as_ref()?.summary;
+    let stop = poll.stopped.as_ref()?;
+    // One lane's stop of a subscription of every lane is not its end.
+    if network || stop.lane.is_some() {
+        return None;
+    }
+    summary_end(&stop.summary)
+}
+
+/// The end one lane of a `karyos:ipc` subscription of every lane reports
+/// in a stopped poll, with the lane: what [`end_of`] gives of a
+/// subscription of lane 0, so the lane's record carries the reason and
+/// the position lane 0's end state would (sealed, revoked, or closed by
+/// its rejoin policy).
+fn lane_end_of(poll: &SubscriptionPoll, network: bool) -> Option<(usize, End)> {
+    let stop = poll.stopped.as_ref()?;
     if network {
         return None;
     }
+    let lane = usize::from(stop.lane?.get());
+    Some((lane, summary_end(&stop.summary)?))
+}
+
+/// The end a stop's summary reports, if it reports one.
+fn summary_end(summary: &karyos_client::PollSummary) -> Option<End> {
     if let Some(overrun) = summary.closed_by_overrun {
         Some(End::ClosedByOverrun {
             position: overrun.from,
@@ -240,7 +279,16 @@ pub(crate) struct Entry {
     copy: Vec<u8>,
     /// How it ended, once a poll saw it end (F9c).
     end: Option<End>,
+    /// How each lane of a `karyos:ipc` subscription of every lane ended,
+    /// once a poll saw it end: what the lane's image change carries
+    /// ([`next_image_change`]). All `None` for any other subscription.
+    lane_ends: [Option<End>; LANES],
 }
+
+/// The lanes a stream can have.
+const LANES: usize = 4;
+
+const _: () = assert!(karyos_sys::frame::Lane::COUNT == 4);
 
 impl Entry {
     /// Releases the subscription to `client`.
@@ -412,6 +460,7 @@ fn insert(
         reader,
         copy,
         end: None,
+        lane_ends: [None; LANES],
     };
     match table().insert_or_return(subscription) {
         Ok(handle) => {
@@ -472,7 +521,11 @@ pub(crate) fn poll(
                     .map_err(|status| (Failure::from(status), 0))?;
             }
             let Entry {
-                reader, copy, end, ..
+                reader,
+                copy,
+                end,
+                lane_ends,
+                ..
             } = entry;
             let mut delivered = 0u32;
             for _ in 0..ROUNDS {
@@ -516,6 +569,12 @@ pub(crate) fn poll(
                 match polled {
                     Ok(poll) => {
                         delivered = delivered.checked_add(poll.delivered).unwrap_or(limit);
+                        // One lane's end: kept for the lane's image change.
+                        if let Some((lane, ended)) = lane_end_of(&poll, reader.is_network())
+                            && let Some(slot) = lane_ends.get_mut(lane)
+                        {
+                            *slot = Some(ended);
+                        }
                         if let Some(status) = stop_status(&poll, reader.is_network()) {
                             if end.is_none() {
                                 *end = end_of(&poll, reader.is_network());
@@ -541,13 +600,30 @@ pub(crate) fn poll(
         .map_err(|status| (Failure::from(status), 0))?
 }
 
-/// The next image change of `subscription`, if one is queued.
+/// The next image change of `subscription`, if one is queued. The end of
+/// one lane of a `karyos:ipc` subscription of every lane (a change of
+/// image 0) comes with the end its poll saw, which names what a seal does
+/// not: a lane revoked, or closed by its rejoin policy.
 ///
 /// # Errors
 ///
 /// The handle's failures.
-pub(crate) fn next_image_change(subscription: Handle) -> Result<Option<ImageChange>, Status> {
-    table().with(subscription, |entry| entry.reader.next_image_change())
+pub(crate) fn next_image_change(
+    subscription: Handle,
+) -> Result<Option<(ImageChange, Option<End>)>, Status> {
+    table().with(subscription, |entry| {
+        let change = entry.reader.next_image_change()?;
+        let lane_end = if entry.reader.is_network() || change.image_id != 0 || change.available {
+            None
+        } else {
+            entry
+                .lane_ends
+                .get(usize::from(change.lane.get()))
+                .copied()
+                .flatten()
+        };
+        Some((change, lane_end))
+    })
 }
 
 /// The image changes `subscription` dropped from its full queue.
@@ -627,5 +703,36 @@ mod tests {
         assert_eq!(copy.len(), 16);
         fit(&mut copy, 64).unwrap();
         assert_eq!(copy.len(), 64);
+    }
+
+    /// karyos#1433: what a poll answers for the stop of an image of a
+    /// network subscription, lane 0's as any lane's: nothing, `KARYOS_OK`,
+    /// for an overrun the reader rejoined after, for a close by the rejoin
+    /// policy and for the image's seal. The image changes report an end
+    /// and a join loss with their lane; nothing reports a rejoined overrun
+    /// to C. A stream subscription's end is a status.
+    #[test]
+    fn a_network_subscriptions_stop_gives_no_status() {
+        let with = |set: fn(&mut karyos_client::PollSummary)| {
+            let mut summary = karyos_client::PollSummary::default();
+            set(&mut summary);
+            summary
+        };
+        let rejoined =
+            with(|summary| summary.overrun = Some(karyos_client::Overrun::new(0, 64, 128)));
+        let closed_by_overrun = with(|summary| {
+            summary.closed_by_overrun = Some(karyos_client::Overrun::new(0, 64, 128));
+        });
+        let sealed = with(|summary| summary.closed = Some(64));
+        let code = |summary, network| summary_status(summary, network).map(Status::code);
+        for summary in [&rejoined, &closed_by_overrun, &sealed] {
+            assert_eq!(code(summary, true), None);
+        }
+        assert_eq!(code(&rejoined, false), None);
+        assert_eq!(
+            code(&closed_by_overrun, false),
+            Some(Status::ClosedByOverrun.code())
+        );
+        assert_eq!(code(&sealed, false), Some(Status::Closed.code()));
     }
 }

@@ -127,7 +127,10 @@ impl<C: Connection> Client<C> {
     /// ([`ReplayTargetSubscriber`]): its requests are submitted and
     /// completed by this client's polls.
     pub fn replay_targets(&mut self) -> ReplayTargetSubscriber<C::Terms> {
-        let shared = Arc::new(Mutex::new(Target {
+        // Locked once here: an Archive's client makes the target's first
+        // lock inside a subscription's poll, at a rejoin, and the standard
+        // library's mutex allocates at its first lock on macOS.
+        let shared = Arc::new(crate::prelocked::mutex(Target {
             wanted: None,
             ask: false,
             pending: false,

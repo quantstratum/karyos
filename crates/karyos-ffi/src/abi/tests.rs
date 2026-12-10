@@ -340,6 +340,59 @@ const STREAM_CONFLATED: i32 = 1005;
 /// handles.
 const STREAM_CONFLATED_CONCURRENT: i32 = 1006;
 
+/// A stream of four lanes, of the driver [`driven_lanes`] drives.
+const STREAM_LANES: i32 = 1011;
+
+/// A driven driver with [`STREAM_LANES`], an aggregate of four lanes, and
+/// two conductors of it. The driver removes the aggregate once the
+/// returned flag is set, and clears the flag when it has.
+fn driven_lanes() -> (
+    Driven,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    karyos_client::ClientConductor,
+    karyos_client::ClientConductor,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut driver = EmbeddedDriver::with_config(karyos_driver::DriverConfig {
+        client_liveness_timeout: 3_600_000_000_000,
+        ..karyos_driver::DriverConfig::default()
+    })
+    .unwrap();
+    let stream = stream_config(STREAM_LANES);
+    let aggregate = driver
+        .add_aggregate(karyos_driver::AggregateConfig {
+            quanta: vec![u64::from(stream.buffer.mtu) * 4; 4],
+            stream,
+        })
+        .unwrap();
+    let ours = patient(driver.connect().unwrap());
+    let theirs = patient(driver.connect().unwrap());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let remove = std::sync::Arc::new(AtomicBool::new(false));
+    let (flag, asked) = (std::sync::Arc::clone(&stop), std::sync::Arc::clone(&remove));
+    let thread = std::thread::spawn(move || {
+        while !flag.load(Ordering::Acquire) {
+            if asked.load(Ordering::Acquire) {
+                driver.remove_aggregate(&aggregate).unwrap();
+                asked.store(false, Ordering::Release);
+            }
+            let work = driver.do_work().unwrap();
+            if work == 0 {
+                idle();
+            }
+        }
+    });
+    (
+        Driven {
+            stop,
+            thread: Some(thread),
+        },
+        remove,
+        ours,
+        theirs,
+    )
+}
+
 /// A driven driver with the streams, and two conductors of it. Its clients
 /// are timed out only after an hour without a heartbeat: under Miri, a
 /// client a test has not used yet would otherwise be retired first.
@@ -1648,6 +1701,152 @@ fn a_retired_images_change_carries_its_end() {
     }
 }
 
+/// karyos#1433: the retirement of an image read on every lane
+/// (`KARYOS_LANES_EVERY`) reaches C lane by lane. A publisher whose driver
+/// stopped sends no EOS, so its image retires at its liveness timeout and
+/// each lane's end is one image change: the image's `image_id`,
+/// `available` 0, its lane and `KARYOS_END_IMAGE_RETIRED`, in lane order.
+/// A removed publication ends every lane at its EOS, and its retirement
+/// is the one change that names lane 0. Each poll meanwhile answers
+/// `KARYOS_OK`.
+#[test]
+#[cfg_attr(miri, ignore = "UDP sockets")]
+fn a_retired_image_of_every_lane_reports_each_lanes_end() {
+    use karyos_sys::log_buffer::SealReason;
+    use std::time::{Duration, Instant};
+    const MS: u64 = 1_000_000;
+    let network = || karyos_driver::net::NetworkConfig {
+        agents: karyos_driver::agents::AgentConfig {
+            image_liveness_timeout: 1_000 * MS,
+            ..karyos_driver::agents::AgentConfig::default()
+        },
+        stream_defaults: karyos_driver::net::NetworkStreamDefaults {
+            publication_linger: 50 * MS,
+            ..karyos_driver::net::NetworkStreamDefaults::default()
+        },
+        ..karyos_driver::net::NetworkConfig::default()
+    };
+    for removed in [true, false] {
+        let (_reading, [ours]) = driven_network_with::<1>(network());
+        let (writing, [theirs]) = driven_network_with::<1>(network());
+        let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+            .unwrap()
+            .raw();
+        let port = test_port();
+        let uri = std::ffi::CString::new(format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4"))
+            .unwrap();
+        let options = SubscriptionOptions {
+            lanes: LANES_EVERY,
+            ..subscription_defaults()
+        };
+        let mut subscription = 0;
+        // SAFETY: a live C string, live options of their stated size, a
+        // live `u64`, no detail.
+        let status = unsafe {
+            karyos_client_add_subscription_with(
+                client,
+                uri.as_ptr(),
+                8,
+                &options,
+                &mut subscription,
+                core::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, Status::Ok.code());
+        let mut publisher = Client::with_conductor(theirs, test_context());
+        let mut publication = publisher
+            .add_exclusive_publication(
+                &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1|lanes=4"),
+                karyos_client::StreamId::new(8),
+            )
+            .unwrap();
+        let mut seen = Seen::default();
+        let start = Instant::now();
+        while seen.messages.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(60), "nothing");
+            let _ = (publisher.poll(), poll(client));
+            let _ = publication.offer(b"end");
+            assert_eq!(poll_into(subscription, &mut seen, 1).0, Status::Ok.code());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Takes the next change within `wait`, polling both clients
+        // meanwhile.
+        let mut next = |publisher: Option<&mut Client<karyos_client::ClientConductor>>,
+                        wait: Duration| {
+            let mut change = ImageChange {
+                size: size_of_u32::<ImageChange>(),
+                session_id: 0,
+                image_id: 0,
+                lane: 7,
+                available: 7,
+                end_reason: 7,
+                reserved: 7,
+                end_position: 7,
+                seal_code: 7,
+                join_loss_from: 7,
+                join_loss_to: 7,
+            };
+            let mut publisher = publisher;
+            let start = Instant::now();
+            while start.elapsed() < wait {
+                if let Some(publisher) = publisher.as_deref_mut() {
+                    let _ = publisher.poll();
+                }
+                let _ = poll(client);
+                assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+                let mut has = 0;
+                // SAFETY: live, aligned out-parameters.
+                let status = unsafe {
+                    karyos_subscription_next_image_change(subscription, &mut change, &mut has)
+                };
+                assert_eq!(status, Status::Ok.code());
+                if has == 1 {
+                    return Some(change);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            None
+        };
+        let long = Duration::from_secs(60);
+        let attached = next(Some(&mut publisher), long).expect("no arrival");
+        assert_eq!(
+            (
+                attached.available,
+                attached.end_reason,
+                u64::from(attached.lane)
+            ),
+            (1, END_NONE, 0)
+        );
+        let (reason, code, lanes) = if removed {
+            publisher.remove_publication(publication);
+            (END_END_OF_STREAM, SealReason::EndOfStream.code(), 1)
+        } else {
+            drop(publication);
+            drop(writing);
+            (END_IMAGE_RETIRED, SealReason::ImageRetired.code(), 4)
+        };
+        let mut publisher = removed.then_some(publisher);
+        for lane in 0..lanes {
+            let change = next(publisher.as_mut(), long).expect("no retirement");
+            assert_eq!(
+                (change.image_id, change.available, change.reserved),
+                (attached.image_id, 0, 0),
+                "{removed}, lane {lane}"
+            );
+            assert_eq!(
+                (u64::from(change.lane), change.end_reason, change.seal_code),
+                (lane, reason, code),
+                "{removed}"
+            );
+        }
+        // Nothing follows: one change per lane, or the one change of an
+        // image whose every lane ended at its EOS.
+        let more = next(publisher.as_mut(), Duration::from_millis(300));
+        assert!(more.is_none(), "{removed}: lane {:?}", more.map(|c| c.lane));
+        assert_eq!(karyos_client_close(client), Status::Ok.code());
+    }
+}
+
 /// A panic inside the poll, while it holds the subscription, returns
 /// INTERNAL instead of unwinding into the caller, and poisons the handle:
 /// every later poll answers INTERNAL, and its close still ends it.
@@ -1908,6 +2107,139 @@ fn a_timed_lane_takes_a_timed_offer() {
     assert_eq!(read(&mut subscriber, &mut reading, 1), [b"timed".to_vec()]);
 }
 
+/// karyos#1433: the record of one lane's end of a `karyos:ipc`
+/// subscription of every lane carries the end its poll saw, in place of a
+/// seal's: `KARYOS_END_REVOKED` with the read position and
+/// `KARYOS_END_CLOSED_BY_OVERRUN` with the first position not delivered,
+/// neither with a seal code; a sealed lane's is its seal. Runs with no
+/// driver, under Miri too.
+#[test]
+fn a_lanes_record_carries_the_end_its_poll_saw() {
+    use crate::api::subscription::End;
+    use karyos_sys::log_buffer::SealReason;
+    let lane = karyos_sys::frame::Lane::try_new(1).unwrap();
+    let written = |change: &karyos_client::ImageChange, lane_end| {
+        let mut written = ImageChange {
+            size: size_of_u32::<ImageChange>(),
+            session_id: 7,
+            image_id: 7,
+            lane: 7,
+            available: 7,
+            end_reason: 7,
+            reserved: 7,
+            end_position: 7,
+            seal_code: 7,
+            join_loss_from: 7,
+            join_loss_to: 7,
+        };
+        // SAFETY: `written` is live, aligned and of its size.
+        unsafe { write_image_change(&raw mut written, change, lane_end) };
+        assert_eq!(
+            (written.image_id, written.lane, written.available),
+            (0, 1, 0)
+        );
+        (written.end_reason, written.end_position, written.seal_code)
+    };
+    // Revoked, or closed by its rejoin policy: the change has no seal.
+    let unsealed = karyos_client::ImageChange::new(0, 5, lane, false);
+    assert_eq!(
+        written(&unsealed, Some(End::Revoked { position: 96 })),
+        (END_REVOKED, 96, 0)
+    );
+    assert_eq!(
+        written(&unsealed, Some(End::ClosedByOverrun { position: 64 })),
+        (END_CLOSED_BY_OVERRUN, 64, 0)
+    );
+    // Sealed: the poll's end and the change's agree.
+    let seal = karyos_client::ImageEnd::new(SealReason::StreamRemoved, Some(32));
+    let sealed = unsealed.with_end(Some(seal));
+    let end = End::Sealed {
+        reason: SealReason::StreamRemoved,
+        position: 32,
+    };
+    assert_eq!(written(&sealed, Some(end)), (END_STREAM_REMOVED, 32, 3));
+    assert_eq!(written(&sealed, None), (END_STREAM_REMOVED, 32, 3));
+}
+
+/// karyos#1433: a lane of a `karyos:ipc` subscription of every lane that
+/// its rejoin policy closes after an overrun. The poll answers `KARYOS_OK`
+/// and the other lanes read on; the lane's record carries
+/// `KARYOS_END_CLOSED_BY_OVERRUN` and the first position not delivered, as
+/// `karyos_subscription_end_state` gives of a subscription of lane 0, and
+/// the subscription itself has not ended.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn a_lane_closed_by_its_rejoin_policy_carries_that_end_in_its_record() {
+    use karyos_sys::frame::Lane;
+    use std::time::{Duration, Instant};
+    let (_driven, _remove, ours, theirs) = driven_lanes();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        role: ROLE_OPTIONAL,
+        rejoin: REJOIN_CLOSE,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM_LANES, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let mut publisher = Client::with_conductor(theirs, test_context());
+    let mut publication = publisher
+        .add_exclusive_publication("karyos:ipc", karyos_client::StreamId::new(STREAM_LANES))
+        .unwrap();
+    let one = Lane::try_new(1).unwrap();
+    let (start, long) = (Instant::now(), Duration::from_secs(60));
+    let mut offer = |lane: Lane, message: &[u8]| {
+        while publication.offer_on(lane, message).is_err() {
+            assert!(start.elapsed() < long, "lane {}", lane.get());
+            let _ = publisher.poll();
+            idle();
+        }
+    };
+    // Four terms of the largest messages on lane 1, none read: its
+    // publisher's limit moves on without the optional reader.
+    let message = vec![7u8; 8000];
+    let terms = karyos_sys::sizing::MIN_TERM_LENGTH as usize * 4;
+    for _ in 0..terms / message.len() {
+        offer(one, &message);
+    }
+    offer(Lane::ZERO, b"zero");
+    let mut seen = Seen::default();
+    let mut ends = Vec::new();
+    while ends.is_empty() || seen.messages.is_empty() {
+        assert!(start.elapsed() < long, "{} ends", ends.len());
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        take_image_changes(subscription, &mut ends);
+        idle();
+    }
+    assert_eq!(seen.messages, [b"zero".to_vec()]);
+    assert_eq!(ends.len(), 1);
+    let change = &ends[0];
+    assert_eq!((change.image_id, change.available, change.lane), (0, 0, 1));
+    // Nothing of lane 1 was delivered: its first position.
+    assert_eq!(
+        (change.end_reason, change.end_position, change.seal_code),
+        (END_CLOSED_BY_OVERRUN, 0, 0)
+    );
+    assert_eq!(replay::subscription_end(subscription).1.reason, END_NONE);
+    // Lane 0 reads on, and no other record follows.
+    offer(Lane::ZERO, b"again");
+    while seen.messages.len() < 2 {
+        assert!(start.elapsed() < long);
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        idle();
+    }
+    assert_eq!(seen.messages[1], b"again");
+    take_image_changes(subscription, &mut ends);
+    assert_eq!(ends.len(), 1);
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
 /// `karyos_image_change`'s write is by the caller's size: a 24-byte struct
 /// of the first header takes no end fields and keeps what follows it; a
 /// 48-byte one takes a retired image's end, or `KARYOS_END_NONE` for an
@@ -1935,7 +2267,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     // The first header's struct: the end fields are past its size.
     let mut first = filled(IMAGE_CHANGE_SIZE_0_1);
     // SAFETY: `first` is live, aligned and larger than its size.
-    unsafe { write_image_change(&raw mut first, &retired) };
+    unsafe { write_image_change(&raw mut first, &retired, None) };
     assert_eq!(
         (
             first.size,
@@ -1958,7 +2290,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     // This header's: the end.
     let mut current = filled(IMAGE_CHANGE_SIZE_ENDS);
     // SAFETY: `current` is live, aligned and of its size.
-    unsafe { write_image_change(&raw mut current, &retired) };
+    unsafe { write_image_change(&raw mut current, &retired, None) };
     assert_eq!(
         (
             current.size,
@@ -1984,11 +2316,11 @@ fn an_image_change_is_written_by_the_callers_size() {
         .with_join_loss(Some(karyos_client::JoinLoss::new(64, 4096)));
     let mut joined = filled(IMAGE_CHANGE_SIZE_JOIN_LOSS);
     // SAFETY: `joined` is live, aligned and of its size.
-    unsafe { write_image_change(&raw mut joined, &lost) };
+    unsafe { write_image_change(&raw mut joined, &lost, None) };
     assert_eq!((joined.join_loss_from, joined.join_loss_to), (64, 4096));
     let mut plain = filled(IMAGE_CHANGE_SIZE_JOIN_LOSS);
     // SAFETY: as above.
-    unsafe { write_image_change(&raw mut plain, &retired) };
+    unsafe { write_image_change(&raw mut plain, &retired, None) };
     assert_eq!((plain.join_loss_from, plain.join_loss_to), (0, 0));
     // A clean end, an end whose seal is not positioned, and an arrival.
     for (change, fields) in [
@@ -2011,7 +2343,7 @@ fn an_image_change_is_written_by_the_callers_size() {
     ] {
         let mut written = filled(IMAGE_CHANGE_SIZE_ENDS);
         // SAFETY: `written` is live, aligned and of its size.
-        unsafe { write_image_change(&raw mut written, &change) };
+        unsafe { write_image_change(&raw mut written, &change, None) };
         assert_eq!(
             (written.end_reason, written.end_position, written.seal_code),
             fields
@@ -2029,7 +2361,7 @@ fn an_image_change_is_written_by_the_callers_size() {
         tail: 0xA5A5,
     };
     // SAFETY: `newer` is live, aligned and 72 bytes, its size.
-    unsafe { write_image_change(&raw mut newer.change, &retired) };
+    unsafe { write_image_change(&raw mut newer.change, &retired, None) };
     assert_eq!(
         (newer.change.size, newer.change.end_position, newer.tail),
         (72, 4096, 0xA5A5)
@@ -2095,11 +2427,13 @@ unsafe fn add_subscription_with(
 fn subscription_options_init_fills_the_defaults_and_the_size() {
     let options = subscription_defaults();
     assert_eq!(options.size, size_of_u32::<SubscriptionOptions>());
-    assert_eq!(options.size, SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE);
+    assert_eq!(options.size, SUBSCRIPTION_OPTIONS_SIZE_LANES);
     assert_eq!(
         (options.role, options.rejoin, options.reserved),
         (ROLE_REQUIRED, REJOIN_AT_HEAD, 0)
     );
+    // karyos#1433: lane 0 alone unless the caller asks for more.
+    assert_eq!((options.lanes, options.reserved1), (LANES_FIRST, 0));
     assert_eq!(
         (
             options.archive,
@@ -2292,7 +2626,7 @@ fn a_16_byte_struct_is_read_by_its_size() {
     assert_eq!(status, Status::Ok.code());
     // SAFETY: the sized init wrote every field.
     let full = unsafe { options.assume_init() };
-    assert_eq!(full.size, SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE);
+    assert_eq!(full.size, SUBSCRIPTION_OPTIONS_SIZE_LANES);
     // An older header's struct is 4-aligned and may land at an address
     // that is 4 mod 8, where this version's 8-aligned struct cannot: the
     // 16 bytes start at whichever of the first two words sits there, so a
@@ -2361,6 +2695,177 @@ fn an_older_headers_stream_options_are_filled_within_their_size() {
     }
 }
 
+/// The image changes `subscription` has queued, taken into `changes`.
+fn take_image_changes(subscription: u64, changes: &mut Vec<ImageChange>) {
+    loop {
+        let mut change = ImageChange {
+            size: size_of_u32::<ImageChange>(),
+            session_id: 7,
+            image_id: 7,
+            lane: 7,
+            available: 7,
+            end_reason: 7,
+            reserved: 7,
+            end_position: 7,
+            seal_code: 7,
+            join_loss_from: 7,
+            join_loss_to: 7,
+        };
+        let mut has = 0;
+        // SAFETY: live, aligned out-parameters.
+        let status =
+            unsafe { karyos_subscription_next_image_change(subscription, &mut change, &mut has) };
+        assert_eq!(status, Status::Ok.code());
+        if has == 0 {
+            return;
+        }
+        changes.push(change);
+    }
+}
+
+/// karyos#1433: `KARYOS_LANES_EVERY` on a `karyos:ipc` stream of one lane
+/// reads that lane by the same calls, each message with lane 0, and
+/// queues no image change. It runs under Miri: the lanes' reader behind
+/// the C poll.
+#[test]
+fn add_with_every_lane_reads_a_one_lane_karyos_ipc_stream() {
+    let (_driven, ours, _theirs) = driven();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let (_, publication) = add_publication(client);
+    assert_eq!(offer(publication, b"one").0, Status::Ok.code());
+    let mut seen = Seen::default();
+    let start = std::time::Instant::now();
+    while seen.messages.is_empty() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(3600));
+        let _ = poll(client);
+        assert_eq!(poll_into(subscription, &mut seen, 1).0, Status::Ok.code());
+        idle();
+    }
+    assert_eq!(seen.messages, [b"one".to_vec()]);
+    assert_eq!(seen.infos[0].lane, 0);
+    let mut changes = Vec::new();
+    take_image_changes(subscription, &mut changes);
+    assert!(changes.is_empty());
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
+/// karyos#1433: `KARYOS_LANES_EVERY` on a `karyos:ipc` stream of four
+/// lanes. Each message comes with its lane. Once the stream is removed,
+/// the poll answers `KARYOS_OK` while a lane is still to end, and each
+/// lane's end is an image change of image 0 that names the lane and
+/// carries its end. Once every lane has ended the poll answers
+/// `KARYOS_E_CLOSED`, again and again, no change follows, and the end
+/// state is lane 0's.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn every_lane_of_a_karyos_ipc_stream_ends_once_every_lane_has_ended() {
+    use karyos_sys::frame::Lane;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    let (_driven, remove, ours, theirs) = driven_lanes();
+    let client = client::insert_embedded(Client::with_conductor(ours, test_context()))
+        .unwrap()
+        .raw();
+    let every = SubscriptionOptions {
+        lanes: LANES_EVERY,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size.
+    let (status, subscription) = unsafe { add_subscription_with(client, STREAM_LANES, &every) };
+    assert_eq!(status, Status::Ok.code());
+    let mut publisher = Client::with_conductor(theirs, test_context());
+    let mut publication = publisher
+        .add_exclusive_publication("karyos:ipc", karyos_client::StreamId::new(STREAM_LANES))
+        .unwrap();
+    assert_eq!(publication.lane_count(), 4);
+    let lanes = [0u8, 1, 2, 3].map(|lane| Lane::try_new(lane).unwrap());
+    let (start, long) = (Instant::now(), Duration::from_secs(60));
+    // One message per lane, its payload its lane.
+    for lane in lanes {
+        while publication.offer_on(lane, &[lane.get()]).is_err() {
+            assert!(start.elapsed() < long, "lane {}", lane.get());
+            let _ = publisher.poll();
+            idle();
+        }
+    }
+    let mut seen = Seen::default();
+    while seen.messages.len() < 4 {
+        assert!(start.elapsed() < long, "{} messages", seen.messages.len());
+        let _ = (publisher.poll(), poll(client));
+        assert_eq!(poll_into(subscription, &mut seen, 8).0, Status::Ok.code());
+        idle();
+    }
+    for (message, info) in seen.messages.iter().zip(&seen.infos) {
+        assert_eq!(u32::from(message[0]), info.lane);
+    }
+    assert_eq!(replay::subscription_end(subscription).1.reason, END_NONE);
+    remove.store(true, Ordering::Release);
+    while remove.load(Ordering::Acquire) {
+        assert!(start.elapsed() < long, "not removed");
+        idle();
+    }
+    // Each lane's publisher finds its lane closed and releases it, which
+    // completes that lane's seal.
+    for lane in lanes {
+        assert!(publication.offer_on(lane, b"late").is_err());
+    }
+    publisher.remove_publication(publication);
+    let mut ends = Vec::new();
+    let status = loop {
+        assert!(start.elapsed() < long, "{} lanes ended", ends.len());
+        let _ = (publisher.poll(), poll(client));
+        let (status, delivered) = poll_into(subscription, &mut seen, 8);
+        assert_eq!(delivered, 0);
+        take_image_changes(subscription, &mut ends);
+        if status != Status::Ok.code() {
+            break status;
+        }
+        idle();
+    };
+    assert_eq!(status, Status::Closed.code());
+    assert_eq!(ends.len(), 4, "every lane ended before the subscription");
+    let mut named: Vec<u32> = ends.iter().map(|change| change.lane).collect();
+    named.sort_unstable();
+    assert_eq!(named, [0, 1, 2, 3]);
+    for change in &ends {
+        assert_eq!(
+            (change.image_id, change.available, change.reserved),
+            (0, 0, 0)
+        );
+        assert_eq!(
+            (change.end_reason, change.seal_code),
+            (END_STREAM_REMOVED, 3)
+        );
+        assert!(change.end_position > 0);
+        assert_eq!((change.join_loss_from, change.join_loss_to), (0, 0));
+    }
+    assert_eq!(
+        poll_into(subscription, &mut seen, 8),
+        (Status::Closed.code(), 0),
+        "sticky"
+    );
+    take_image_changes(subscription, &mut ends);
+    assert_eq!(ends.len(), 4, "no change after the end");
+    // How it ended: the end of lane 0.
+    let (status, end) = replay::subscription_end(subscription);
+    assert_eq!(status, Status::Ok.code());
+    assert_eq!((end.reason, end.seal_code), (END_STREAM_REMOVED, 3));
+    let first = ends.iter().find(|change| change.lane == 0).unwrap();
+    assert_eq!(end.position, first.end_position);
+    assert_eq!(karyos_subscription_close(subscription), Status::Ok.code());
+    assert_eq!(karyos_client_close(client), Status::Ok.code());
+}
+
 /// Bad options are refused before the client is looked up: nothing is
 /// opened and the out-parameter is not written.
 #[test]
@@ -2418,9 +2923,66 @@ fn add_with_refuses_bad_options_and_opens_nothing() {
             secondary: REJOIN_ARCHIVE,
             ..subscription_defaults()
         },
+        // karyos#1433: a size between the Archive layout and the lanes'.
+        SubscriptionOptions {
+            size: SUBSCRIPTION_OPTIONS_SIZE_LANES - 4,
+            ..subscription_defaults()
+        },
+        // Lanes the header does not define.
+        SubscriptionOptions {
+            lanes: LANES_EVERY + 1,
+            ..subscription_defaults()
+        },
+        SubscriptionOptions {
+            reserved1: 1,
+            ..subscription_defaults()
+        },
+        // The Archive rejoin recovers one stream: never of every lane.
+        SubscriptionOptions {
+            rejoin: REJOIN_ARCHIVE,
+            archive: 7,
+            lanes: LANES_EVERY,
+            ..subscription_defaults()
+        },
     ] {
         refused(&options);
     }
+    // The lanes read: a struct of the Archive layout, 40 bytes, is read
+    // without the field and means lane 0 alone, whatever the caller's
+    // memory holds after it; the lanes layout reads what it names.
+    let lanes = |options: SubscriptionOptions| {
+        subscription_options(options)
+            .map(|(options, _)| options.lanes)
+            .unwrap()
+    };
+    assert_eq!(
+        lanes(subscription_defaults()),
+        karyos_client::SubscriptionLanes::First
+    );
+    assert_eq!(
+        lanes(SubscriptionOptions {
+            lanes: LANES_EVERY,
+            ..subscription_defaults()
+        }),
+        karyos_client::SubscriptionLanes::Every
+    );
+    let older = SubscriptionOptions {
+        size: SUBSCRIPTION_OPTIONS_SIZE_ARCHIVE,
+        lanes: LANES_EVERY,
+        reserved1: 9,
+        ..subscription_defaults()
+    };
+    // SAFETY: a live local of its stated size and more.
+    let read = unsafe {
+        read_sized(
+            &raw const older,
+            SUBSCRIPTION_OPTIONS_SIZE_0_1,
+            default_subscription_options(),
+        )
+    }
+    .unwrap();
+    assert_eq!((read.lanes, read.reserved1), (LANES_FIRST, 0));
+    assert_eq!(lanes(read), karyos_client::SubscriptionLanes::First);
     // The ABI's role codes are the wire's (karyos_protocol::cnc).
     let role = |code| {
         subscription_options(SubscriptionOptions {

@@ -447,13 +447,29 @@ pub struct PollError {
     pub summary: PollSummary,
     /// The failure.
     pub cause: ClientError,
+    /// The lane that failed, for a subscription of every lane
+    /// (karyos#1433): its other lanes delivered what `summary` counts,
+    /// and `summary` reports nothing else. `None` for a subscription of
+    /// one lane.
+    pub lane: Option<Lane>,
 }
 
 impl PollError {
     /// A poll that failed with `cause` after the progress in `summary`.
     #[must_use]
     pub const fn new(summary: PollSummary, cause: ClientError) -> Self {
-        Self { summary, cause }
+        Self {
+            summary,
+            cause,
+            lane: None,
+        }
+    }
+
+    /// The same failure, of `lane` of a subscription of every lane.
+    #[must_use]
+    pub const fn with_lane(mut self, lane: Lane) -> Self {
+        self.lane = Some(lane);
+        self
     }
 }
 
@@ -821,10 +837,7 @@ impl<T: TermBytes> ClientSubscription<T> {
             let outcome = match inner.poll(&mut self.scratch) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    return Err(PollError {
-                        summary,
-                        cause: ClientError::from(error),
-                    });
+                    return Err(PollError::new(summary, ClientError::from(error)));
                 }
             };
             match outcome {
@@ -991,6 +1004,18 @@ impl<T: TermBytes> ClientSubscription<T> {
         self.inner.as_ref().map(|inner| inner.buffer().lane())
     }
 
+    /// The stream it reads, as the driver names it; `None` once it holds
+    /// no mapping.
+    pub(crate) fn stream_key(&self) -> Option<karyos_protocol::cnc::StreamKey> {
+        self.inner.as_ref().map(|inner| {
+            let config = inner.buffer().config();
+            karyos_protocol::cnc::StreamKey {
+                stream_id: config.stream_id,
+                session_id: config.session_id,
+            }
+        })
+    }
+
     /// Whether the rejoin policy closed the subscription.
     #[must_use]
     pub fn is_closed_by_overrun(&self) -> bool {
@@ -1125,6 +1150,8 @@ pub(crate) struct LaneParts<T: TermBytes> {
     pub(crate) base: u64,
     pub(crate) trace: Option<DeliveryTrace>,
     pub(crate) loss: Option<Box<LossReporter>>,
+    /// Where a handed-over handle came from: its release names it.
+    pub(crate) origin: Option<Origin>,
     pub(crate) lease: Option<Lease>,
     pub(crate) export: Option<Export>,
 }
@@ -1140,9 +1167,39 @@ impl<T: TermBytes> ClientSubscription<T> {
             base: self.base,
             trace: self.trace,
             loss: self.loss,
+            origin: self.origin,
             lease: self._lease,
             export: self._export,
         }
+    }
+
+    /// A handle made again from an aggregate lane's parts, for its owner
+    /// to release: it names what the lane's handle named (its origin, its
+    /// link, its lease and its export). Its private copy buffer is empty
+    /// (nothing is allocated here), so it is released, never polled.
+    pub(crate) fn from_lane_parts(parts: LaneParts<T>) -> Self {
+        Self {
+            inner: parts.inner,
+            rejoin: parts.rejoin,
+            closed: None,
+            scratch: Box::default(),
+            origin: parts.origin,
+            link: parts.link,
+            base: parts.base,
+            at_seal: false,
+            ended: false,
+            trace: parts.trace,
+            invalid_extensions: InvalidExtensions::default(),
+            loss: parts.loss,
+            _lease: parts.lease,
+            _export: parts.export,
+        }
+    }
+
+    /// The MTU of the stream it reads; `None` once the rejoin policy
+    /// closed the subscription.
+    pub(crate) fn mtu(&self) -> Option<u32> {
+        self.inner.as_ref().map(|inner| inner.buffer().config().mtu)
     }
 }
 
@@ -1638,6 +1695,426 @@ mod tests {
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
         drop(link.take_retired());
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// The remote subscription of [`remote_cutover`] as the one lane of an
+    /// aggregate, as a subscription of every lane holds it.
+    fn one_lane(subscription: ClientSubscription) -> crate::aggregate::AggregateSubscription {
+        let lanes = vec![(karyos_sys::frame::Lane::ZERO, subscription)];
+        let profile = crate::aggregate::image_profile(&lanes).unwrap();
+        crate::aggregate::AggregateSubscription::of_stream(profile, lanes)
+            .map_err(|refused| refused.error)
+            .unwrap()
+    }
+
+    /// What the polls of `lanes` left in its bin.
+    fn left(lanes: &crate::aggregate::AggregateSubscription) -> usize {
+        lanes.leftovers().unwrap().lock().unwrap().len()
+    }
+
+    /// Empties the bin of `lanes`, as the client's service does.
+    fn empty(lanes: &crate::aggregate::AggregateSubscription) {
+        let mut emptied = Vec::new();
+        crate::aggregate::empty_leftovers(lanes.leftovers().unwrap(), &mut emptied);
+    }
+
+    /// karyos#1433: a lane of an aggregate read in process moves to the
+    /// successor its link offers with the buffer the driver allocated for
+    /// it. The poll that crosses the seal neither allocates nor frees: the
+    /// predecessor's cell and its assembly go to the bin, for the client's
+    /// next service.
+    #[test]
+    fn an_in_process_lane_moves_to_its_successor_and_frees_nothing() {
+        let (subscription, mut later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        let max = later.offer();
+        let mut seen = None;
+        let (poll, operations) = karyos_sys::alloc_count::count(|| {
+            lanes.poll_image(
+                |bytes, _, info| {
+                    seen = Some((bytes.len(), info.position));
+                    true
+                },
+                8,
+                false,
+            )
+        });
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none(), "{:?}", poll.stopped);
+        assert!(poll.failed.is_none(), "{:?}", poll.failed);
+        assert_eq!(seen, Some((max as usize, testing::BASE)));
+        assert_eq!(left(&lanes), 1);
+        empty(&lanes);
+        assert_eq!(left(&lanes), 0);
+    }
+
+    /// karyos#1433: an in-process lane whose cutover the driver fenced
+    /// ends at its seal, and the poll frees nothing.
+    #[test]
+    fn an_in_process_lane_whose_cutover_was_fenced_ends_and_frees_nothing() {
+        let (subscription, later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        later.fence();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert!(summary.closed.is_some(), "{summary:?}");
+        assert_eq!(left(&lanes), 1);
+    }
+
+    /// karyos#1433: what a move left with the lane is handed over by the
+    /// next poll that finds the bin free, with no further cutover and no
+    /// end. The bin's lock is held at the move (as while the client
+    /// empties it), so the predecessor stays with the lane; once the lock
+    /// is free, an ordinary poll of the lane, open and at no seal, hands
+    /// it over. Neither poll allocates or frees.
+    #[test]
+    fn an_open_lane_hands_its_predecessor_over_once_the_bin_is_free() {
+        let (subscription, mut later) = testing::at_seal();
+        let mut lanes = one_lane(subscription);
+        let bin = Arc::clone(lanes.leftovers().unwrap());
+        let _ = later.offer();
+        let emptying = bin.lock().unwrap();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none() && poll.failed.is_none());
+        assert_eq!(poll.delivered, 1, "the lane moved and read its successor");
+        assert!(emptying.is_empty());
+        drop(emptying);
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the hand-over allocated or freed");
+        assert!(poll.stopped.is_none() && poll.failed.is_none());
+        assert_eq!(poll.delivered, 0);
+        assert_eq!(left(&lanes), 1, "the predecessor stayed with the open lane");
+    }
+
+    /// karyos#1433, the bound of what a lane holds for the control path:
+    /// one predecessor. While the bin has not taken it (here its lock is
+    /// held, as while the client empties it), the lane moved once and
+    /// waits at its next seal, dropping nothing and delivering nothing;
+    /// once the bin takes it the lane moves on. No poll allocates or
+    /// frees.
+    #[test]
+    fn an_in_process_lane_waits_at_its_seal_until_its_last_predecessor_is_taken() {
+        let first = buffer();
+        let mut first_conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let subscription =
+            ClientSubscription::new(first_conductor.subscribe(Role::Required).unwrap())
+                .with_generation(Arc::clone(&link), 0)
+                .unwrap();
+        let mut lanes = one_lane(subscription);
+        let bin = Arc::clone(lanes.leftovers().unwrap());
+        let mut first_publication = first.publication_owned().unwrap().unwrap();
+        let second = buffer();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        let mut second_publication = second.publication_owned().unwrap().unwrap();
+        let third = buffer();
+        let mut third_conductor = third.conductor_owned().unwrap();
+        let mut third_publication = third.publication_owned().unwrap().unwrap();
+        // The first cutover: the first mapping seals, the second is offered.
+        first_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            first_publication
+                .append(b"late", AppendOptions::default())
+                .unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        assert!(link.set_pending());
+        let _ = first_conductor.duty_cycle().unwrap();
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        let inner = second_conductor.subscribe(Role::Required).unwrap();
+        let _ = second_publication
+            .append(b"second", AppendOptions::default())
+            .unwrap();
+        assert!(
+            link.offer(1 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        let mut seen = Vec::new();
+        let emptying = bin.lock().unwrap();
+        let poll = |lanes: &mut crate::aggregate::AggregateSubscription,
+                    seen: &mut Vec<Vec<u8>>| {
+            let (poll, operations) = karyos_sys::alloc_count::count(|| {
+                let mut taken = None;
+                let poll = lanes.poll_image(
+                    |bytes, _, _| {
+                        taken = Some(bytes.first().copied());
+                        true
+                    },
+                    1,
+                    false,
+                );
+                (poll, taken)
+            });
+            assert_eq!(operations, 0, "a poll allocated or freed");
+            let (poll, taken) = poll;
+            if let Some(first) = taken {
+                seen.push(first.into_iter().collect());
+            }
+            poll
+        };
+        // The lane reads up to its seal and moves, in one poll or two; its
+        // predecessor stays with it, the bin being held.
+        let mut moved = poll(&mut lanes, &mut seen);
+        if moved.delivered == 0 {
+            assert!(moved.stopped.is_none(), "{:?}", moved.stopped);
+            moved = poll(&mut lanes, &mut seen);
+        }
+        assert_eq!(moved.delivered, 1);
+        assert_eq!(seen, [b"s".to_vec()]);
+        assert!(emptying.is_empty());
+        // The second cutover, offered while that predecessor still waits.
+        second_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            second_publication
+                .append(b"late", AppendOptions::default())
+                .unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        assert!(link.set_pending());
+        let _ = second_conductor.duty_cycle().unwrap();
+        let scratch = vec![0u8; third.max_message_length() as usize].into_boxed_slice();
+        let inner = third_conductor.subscribe(Role::Required).unwrap();
+        let _ = third_publication
+            .append(b"third", AppendOptions::default())
+            .unwrap();
+        assert!(
+            link.offer(2 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        for _ in 0..3 {
+            let waiting = poll(&mut lanes, &mut seen);
+            assert_eq!(waiting.delivered, 0);
+            assert!(waiting.stopped.is_none(), "{:?}", waiting.stopped);
+            assert!(waiting.failed.is_none(), "{:?}", waiting.failed);
+        }
+        assert_eq!(link.status(), crate::LinkStatus::Offered);
+        assert!(emptying.is_empty());
+        // The bin is free again: it takes the predecessor, and the lane moves.
+        drop(emptying);
+        let mut moved = poll(&mut lanes, &mut seen);
+        if moved.delivered == 0 {
+            moved = poll(&mut lanes, &mut seen);
+        }
+        assert_eq!(moved.delivered, 1);
+        assert_eq!(seen, [b"s".to_vec(), b"t".to_vec()]);
+        assert_eq!(left(&lanes), 2);
+        drop((first_publication, second_publication, third_publication));
+    }
+
+    /// karyos#1433: a lane that ends while its link holds a successor it
+    /// never moved to (here it is revoked with one offered) frees neither
+    /// in the poll: its reader and the successor go to the bin.
+    #[test]
+    fn a_lane_that_ends_with_a_successor_offered_frees_nothing() {
+        let first = buffer();
+        let mut conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let inner = conductor.subscribe_as(Role::Required, false, 7).unwrap();
+        let cell = inner.cell();
+        let subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        let mut lanes = one_lane(subscription);
+        let second = buffer();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        assert!(link.set_pending());
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        let inner = second_conductor.subscribe(Role::Required).unwrap();
+        assert!(
+            link.offer(1 << 20, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+        assert!(
+            conductor
+                .revoke_participant(cell, 7, karyos_sys::log_buffer::LossPolicy::Abort)
+                .is_ok()
+        );
+        let held = (Arc::strong_count(&first), Arc::strong_count(&second));
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert!(summary.revoked.is_some(), "{summary:?}");
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            held
+        );
+        assert_eq!(left(&lanes), 2);
+        empty(&lanes);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            (held.0 - 1, held.1 - 1)
+        );
+    }
+
+    /// karyos#1433: a lane whose stream was never reconfigured ends at its
+    /// seal without allocating. Nothing locks the lane's generation link
+    /// before that poll, which closes it: the link's lock is made with the
+    /// link (`crate::prelocked`), since the standard library's mutex
+    /// allocates at its first lock on macOS.
+    #[test]
+    fn a_lane_whose_link_was_never_used_ends_and_allocates_nothing() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let first = buffer();
+        let mut conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap())
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        let mut lanes = one_lane(subscription);
+        conductor
+            .seal_with_reason(SealReason::StreamRemoved)
+            .unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (_, summary) = poll.stopped.unwrap();
+        assert_eq!(summary.close_reason, Some(SealReason::StreamRemoved));
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+    }
+
+    /// karyos#1433: the same of a subscription of one lane: the poll that
+    /// ends it at its seal is the first to lock its generation link, and
+    /// allocates nothing.
+    #[test]
+    fn a_stream_whose_link_was_never_used_ends_and_allocates_nothing() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let second = buffer();
+        let mut conductor = second.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let mut subscription =
+            ClientSubscription::new(conductor.subscribe(Role::Required).unwrap())
+                .with_generation(Arc::clone(&link), 0)
+                .unwrap();
+        conductor
+            .seal_with_reason(SealReason::StreamRemoved)
+            .unwrap();
+        let _ = conductor.duty_cycle().unwrap();
+        let (closed, operations) = karyos_sys::alloc_count::count(|| {
+            subscription
+                .poll(|_, _| {}, MessageLimit::new(8))
+                .ok()
+                .and_then(|summary| summary.close_reason)
+        });
+        assert_eq!(operations, 0, "the stream's end allocated or freed");
+        assert_eq!(closed, Some(SealReason::StreamRemoved));
+    }
+
+    /// karyos#1433: a lane of an aggregate that a remote client reads
+    /// activates its prepared successor at the seal, as a stream
+    /// subscription does. The poll that crosses the seal neither
+    /// allocates nor frees: the predecessor's handle, its assembly and its
+    /// export wait in the link for the control path.
+    #[test]
+    fn a_remote_lane_activates_its_prepared_successor_at_the_seal() {
+        let RemoteCutover {
+            link,
+            subscription,
+            successor,
+            mut publication,
+            cell,
+            detached,
+            ..
+        } = remote_cutover();
+        let mut lanes = one_lane(subscription);
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+        let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+        link.offer(
+            1 << 20,
+            Successor::PreparedSubscription {
+                prepared,
+                scratch,
+                export: Export::new(DropMark(Arc::clone(&detached))),
+            },
+        )
+        .unwrap();
+        let _ = publication
+            .append(b"after", AppendOptions::default())
+            .unwrap();
+        let mut seen = None;
+        let (poll, operations) = karyos_sys::alloc_count::count(|| {
+            lanes.poll_image(
+                |bytes, lane, info| {
+                    if bytes == b"after" {
+                        seen = Some((lane, info.position));
+                    }
+                    true
+                },
+                8,
+                false,
+            )
+        });
+        assert_eq!(operations, 0, "the move allocated or freed");
+        assert!(poll.stopped.is_none(), "{:?}", poll.stopped);
+        assert!(poll.failed.is_none(), "{:?}", poll.failed);
+        assert_eq!(poll.delivered, 1);
+        assert_eq!(seen, Some((karyos_sys::frame::Lane::ZERO, 1 << 20)));
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
+        drop(link.take_retired());
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // The lane reads on from the successor.
+        let _ = publication
+            .append(b"later", AppendOptions::default())
+            .unwrap();
+        let poll = lanes.poll_image(|bytes, _, _| bytes == b"later", 8, false);
+        assert_eq!(poll.delivered, 1);
+    }
+
+    /// karyos#1433: a remote lane whose successor the driver fenced ends
+    /// at its seal, and the poll neither allocates nor frees: its reader
+    /// goes to the bin, and so do the prepared handle and its export, for
+    /// the client's next service. The lane's own export stays with its
+    /// handle until that is released.
+    #[test]
+    fn a_remote_lane_whose_successor_was_fenced_ends() {
+        let RemoteCutover {
+            link,
+            subscription,
+            successor,
+            mut conductor,
+            cell,
+            detached,
+            ..
+        } = remote_cutover();
+        let mut lanes = one_lane(subscription);
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&successor), cell, Role::Required, 7).unwrap();
+        assert!(conductor.fence_subscriber(cell, 7));
+        let scratch = vec![0u8; successor.max_message_length() as usize].into_boxed_slice();
+        link.offer(
+            1 << 20,
+            Successor::PreparedSubscription {
+                prepared,
+                scratch,
+                export: Export::new(DropMark(Arc::clone(&detached))),
+            },
+        )
+        .unwrap();
+        let (poll, operations) =
+            karyos_sys::alloc_count::count(|| lanes.poll_image(|_, _, _| true, 8, false));
+        assert_eq!(operations, 0, "the lane's end allocated or freed");
+        let (lane, summary) = poll.stopped.unwrap();
+        assert_eq!(lane, karyos_sys::frame::Lane::ZERO);
+        assert!(summary.closed.is_some(), "{summary:?}");
+        assert_eq!(link.status(), crate::LinkStatus::Closed);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
+        // The lane took what the link kept, for the bin.
+        assert!(link.take_retired().is_none());
+        assert_eq!(left(&lanes), 2);
+        empty(&lanes);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+        drop(lanes);
+        assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[test]

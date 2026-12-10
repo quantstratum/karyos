@@ -732,6 +732,7 @@ impl DaemonArchive {
                             stream_id: trace.stream_id,
                             session_id: trace.session_id,
                             allow_unconnected: false,
+                            lanes: 1,
                         },
                     )?)
                     .map_err(ArchiveStartError::Stream)?,
@@ -1471,15 +1472,10 @@ const READING_CALIBRATION_JOURNAL: &str =
 /// ends or it stops; durable at each `seal_interval`, a trace record is
 /// sealed within about two of them while the daemon runs. The interval
 /// is the seal interval: the trace recording has no option of its own
-/// for it. A zero `seal_interval`, which `--archive-seal-interval`
-/// refuses, would be one nanosecond here: the control path refuses an
-/// interval of zero.
+/// for it. It is the policy of a `--record` that names none
+/// ([`crate::args::seal_interval_sync`]; karyos#1409).
 fn trace_sync(seal_interval: std::time::Duration) -> karyos_archive::segment::SyncPolicy {
-    karyos_archive::segment::SyncPolicy::Every {
-        interval_ns: u64::try_from(seal_interval.as_nanos())
-            .unwrap_or(u64::MAX)
-            .max(1),
-    }
+    crate::args::seal_interval_sync(seal_interval)
 }
 
 /// What a start found in the calibration journal for the declared trace
@@ -1892,6 +1888,7 @@ pub(crate) fn control_configs(
         stream_id,
         session_id: 0,
         allow_unconnected: false,
+        lanes: 1,
     };
     let mut requests = control_config(terms, control(options.requests))?;
     requests.buffer.max_reserved = REQUEST_MAX_RESERVED;

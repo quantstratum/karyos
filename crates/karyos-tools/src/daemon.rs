@@ -142,6 +142,18 @@ pub enum StartError {
         /// Why it was refused.
         error: DriverError,
     },
+    /// A configured stream's lanes were refused: a count that is not from
+    /// 1 to the lanes a stream can have, or a stream of several lanes that
+    /// a conflation table, a guard or a recording names, each of which is
+    /// configured for a stream of one lane only (karyos#1433). The command
+    /// line refuses both when it is read; this is what options built in
+    /// code meet, at the start and in the sizing report alike.
+    Lanes {
+        /// The stream as given.
+        stream: StreamOption,
+        /// What its lanes need.
+        reason: &'static str,
+    },
     /// A `--conflation` table's capacity does not fit this platform's
     /// sizes.
     Conflation {
@@ -201,6 +213,11 @@ impl fmt::Display for StartError {
                 f,
                 "stream {}:{} refused: {error}",
                 stream.stream_id, stream.session_id
+            ),
+            Self::Lanes { stream, reason } => write!(
+                f,
+                "stream {}:{} of {} lanes refused: {reason}",
+                stream.stream_id, stream.session_id, stream.lanes
             ),
             Self::Conflation { table } => write!(
                 f,
@@ -287,7 +304,15 @@ pub fn sizing_report(options: &Options) -> Result<String, StartError> {
     {
         let mut streams: Vec<StreamConfig> = declared_streams(options)?
             .into_iter()
-            .map(|(_, config)| config)
+            // A stream of several lanes is as many streams of its
+            // configuration, each naming its lane.
+            .flat_map(|(stream, config)| {
+                (0..stream.lanes).filter_map(move |lane| {
+                    let mut config = config;
+                    config.buffer.lane = Lane::try_new(lane).ok()?;
+                    Some(config)
+                })
+            })
             .collect();
         if let Some(archive) = &options.archive {
             streams.extend(
@@ -311,18 +336,68 @@ pub fn sizing_report(options: &Options) -> Result<String, StartError> {
 ///
 /// # Errors
 ///
-/// As [`stream_config`] and [`conflation_of`].
+/// As [`lanes_of`], [`stream_config`] and [`conflation_of`].
 #[cfg(target_os = "linux")]
 fn declared_streams(options: &Options) -> Result<Vec<(StreamOption, StreamConfig)>, StartError> {
     options
         .streams
         .iter()
         .map(|stream| {
+            lanes_of(options, *stream)?;
             let mut config = stream_config(&options.terms, *stream)?;
             config.conflation = conflation_of(options, *stream)?;
             Ok((*stream, config))
         })
         .collect()
+}
+
+/// Checks the lanes of `stream` where every path that declares the
+/// streams passes: the start and the sizing report, for options the
+/// command line read and for options built in code, which its checks
+/// never saw. Without it a count of 0 was counted as no stream by the
+/// report and started as one lane, and a count above the maximum was
+/// truncated by the report and refused by the start.
+///
+/// # Errors
+///
+/// Returns [`StartError::Lanes`] for a count that is not from 1 to
+/// [`Lane::COUNT`], and for a stream of several lanes that a conflation
+/// table, a guard or a recording names.
+#[cfg(target_os = "linux")]
+fn lanes_of(options: &Options, stream: StreamOption) -> Result<(), StartError> {
+    let refused = |reason| Err(StartError::Lanes { stream, reason });
+    if stream.lanes == 0 || stream.lanes > Lane::COUNT {
+        return refused("a stream has 1 to 4 lanes");
+    }
+    if stream.lanes == 1 {
+        return Ok(());
+    }
+    let named = |stream_id: i32, session_id: i32| {
+        (stream_id, session_id) == (stream.stream_id, stream.session_id)
+    };
+    if options
+        .conflations
+        .iter()
+        .any(|table| named(table.stream_id, table.session_id))
+    {
+        return refused("a conflation table needs a stream of one lane");
+    }
+    if options
+        .guards
+        .iter()
+        .any(|guard| named(guard.stream_id, guard.session_id))
+    {
+        return refused("a guard needs a stream of one lane");
+    }
+    if options
+        .archive
+        .iter()
+        .flat_map(|archive| archive.records.iter())
+        .any(|record| named(record.stream_id, record.session_id))
+    {
+        return refused("a recording needs a stream of one lane");
+    }
+    Ok(())
 }
 
 /// The configuration of a stream started from `terms`: exclusive
@@ -494,6 +569,10 @@ pub struct Daemon {
     serving: Serving,
     #[cfg(target_os = "linux")]
     streams: Vec<StreamHandle>,
+    /// The configured streams of several lanes (`--stream`'s `lanes=`),
+    /// whose lanes are among `streams`: each is removed as one.
+    #[cfg(target_os = "linux")]
+    aggregates: Vec<karyos_driver::embedded::AggregateHandle>,
     #[cfg(target_os = "linux")]
     linger: std::time::Duration,
     /// The duty loop's idle strategy, from the start on: it holds the
@@ -567,12 +646,30 @@ impl Daemon {
                 set_network_trace_hooks(&mut driver, options.driver.max_trace_journals);
             }
             let mut streams = Vec::with_capacity(configs.len().checked_add(2).unwrap_or(0));
+            let mut aggregates = Vec::new();
             for (stream, config) in configs {
-                let handle = driver
-                    .add_stream(config)
-                    .map_err(|error| StartError::Stream { stream, error })?;
-                guard(&mut driver, options, stream, handle)?;
-                streams.push(handle);
+                let refused = |error| StartError::Stream { stream, error };
+                if stream.lanes > 1 {
+                    // One stream of that many lanes (karyos#1433), each
+                    // served with the quantum a network publication's
+                    // lanes get: four MTUs.
+                    let quantum = u64::from(config.buffer.mtu).saturating_mul(4);
+                    let aggregate = driver
+                        .add_aggregate(karyos_driver::AggregateConfig {
+                            stream: config,
+                            quanta: vec![quantum; usize::from(stream.lanes)],
+                        })
+                        .map_err(refused)?;
+                    streams.extend(
+                        (0..stream.lanes)
+                            .filter_map(|lane| aggregate.lane(Lane::try_new(lane).ok()?)),
+                    );
+                    aggregates.push(aggregate);
+                } else {
+                    let handle = driver.add_stream(config).map_err(refused)?;
+                    guard(&mut driver, options, stream, handle)?;
+                    streams.push(handle);
+                }
             }
             // This thread drives the conductor from here on, through the
             // Archive's start and then in `serve`: its spin time is the
@@ -635,6 +732,7 @@ impl Daemon {
             let mut daemon = Self {
                 serving,
                 streams,
+                aggregates,
                 linger: options.shutdown_linger,
                 idle,
                 start,
@@ -765,6 +863,7 @@ impl Daemon {
         let Self {
             serving,
             streams,
+            aggregates,
             linger,
             idle,
             start,
@@ -780,6 +879,7 @@ impl Daemon {
         Self {
             serving: Serving::Plain(driver),
             streams,
+            aggregates,
             linger,
             idle,
             start,
@@ -814,9 +914,17 @@ impl Daemon {
         let linger = self.linger;
         self = self.end_archive(linger);
         self.driver_mut().stop_admitting();
-        for stream in self.streams.clone() {
-            if let Err(error) = self.driver_mut().remove_stream(stream) {
+        // A stream of several lanes is removed as one, all its lanes.
+        for aggregate in self.aggregates.clone() {
+            if let Err(error) = self.driver_mut().remove_aggregate(&aggregate) {
                 tracing::warn!(%error, "stream removal failed");
+            }
+        }
+        for stream in self.streams.clone() {
+            match self.driver_mut().remove_stream(stream) {
+                // A lane of such a stream, removed with it above.
+                Ok(()) | Err(DriverError::LaneOfAggregate { .. }) => {}
+                Err(error) => tracing::warn!(%error, "stream removal failed"),
             }
         }
         self.idle.reset();
@@ -1016,6 +1124,7 @@ mod tests {
         stream_id: 10,
         session_id: 1,
         allow_unconnected: false,
+        lanes: 1,
     };
 
     /// karyos#658: the duty loop sleeps at most the network's
@@ -1161,6 +1270,7 @@ mod tests {
             stream_id: 100,
             session_id: 0,
             allow_unconnected: false,
+            lanes: 1,
         });
         options.archive = Some(crate::args::ArchiveOptions {
             dir: archive.clone(),
@@ -1205,6 +1315,154 @@ mod tests {
         assert_eq!(daemon.streams.len(), 1);
         let stop = AtomicBool::new(true);
         assert_eq!(daemon.run(&stop), Shutdown::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// karyos#1433: `--stream`'s `lanes=<n>` configures one stream of n
+    /// lanes. Each lane is a stream of the driver, which its cap and the
+    /// sizing report count, and they are removed together at shutdown,
+    /// which is clean only once every lane is freed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stream_of_several_lanes_is_configured_counted_and_removed_as_one() {
+        let dir = std::env::temp_dir().join(format!("karyosd-unit-lanes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::new(dir.clone());
+        options.terms.term_length = karyos_sys::sizing::MIN_TERM_LENGTH;
+        options.streams.push(StreamOption { lanes: 4, ..STREAM });
+        options.streams.push(StreamOption {
+            stream_id: 11,
+            ..STREAM
+        });
+        // The report counts five streams: a cap of four refuses them.
+        assert!(sizing_report(&options).is_ok());
+        let mut capped = options.clone();
+        capped.driver.max_streams = 4;
+        assert!(matches!(sizing_report(&capped), Err(StartError::Sizing(_))));
+        assert!(matches!(
+            Daemon::start(&capped),
+            Err(StartError::Stream { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::start(&options).unwrap();
+        assert_eq!(daemon.streams.len(), 5);
+        assert_eq!(daemon.aggregates.len(), 1);
+        let aggregate = daemon.aggregates.first().unwrap();
+        assert_eq!(aggregate.lanes(), 4);
+        for lane in 0..4 {
+            let stream = aggregate.lane(Lane::try_new(lane).unwrap()).unwrap();
+            assert!(daemon.streams.contains(&stream), "lane {lane}");
+            assert!(!matches!(
+                daemon.driver().stream_state(stream),
+                Ok(StreamState::Freed) | Err(_)
+            ));
+        }
+        let stop = AtomicBool::new(true);
+        assert_eq!(daemon.run(&stop), Shutdown::Clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// karyos#1433: a stream's lanes are checked where the streams are
+    /// declared, so options built in code, which the command line's
+    /// checks never saw, are refused, and the sizing report and the start
+    /// refuse the same input: a count of 0 or above the maximum, and a
+    /// stream of several lanes that a guard, a conflation table or a
+    /// recording names.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_streams_lanes_are_refused_by_the_report_and_the_start_alike() {
+        let dir =
+            std::env::temp_dir().join(format!("karyosd-unit-lanes-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut base = Options::new(dir.clone());
+        base.terms.term_length = karyos_sys::sizing::MIN_TERM_LENGTH;
+        let refused = |options: &Options, lanes: u8| {
+            let report = matches!(
+                sizing_report(options),
+                Err(StartError::Lanes { stream, .. }) if stream.lanes == lanes
+            );
+            let start = matches!(
+                Daemon::start(options),
+                Err(StartError::Lanes { stream, .. }) if stream.lanes == lanes
+            );
+            (report, start)
+        };
+        for lanes in [0, Lane::COUNT + 1, u8::MAX] {
+            let mut options = base.clone();
+            options.streams.push(StreamOption { lanes, ..STREAM });
+            assert_eq!(refused(&options, lanes), (true, true), "{lanes} lanes");
+        }
+        // A guard on a stream of two lanes would guard no lane of it.
+        let mut guarded = base.clone();
+        guarded.streams.push(StreamOption { lanes: 2, ..STREAM });
+        guarded.guards.push(crate::args::GuardOption {
+            name: "orders".to_owned(),
+            stream_id: STREAM.stream_id,
+            session_id: STREAM.session_id,
+            messages: 4,
+            rate: None,
+        });
+        assert_eq!(refused(&guarded, 2), (true, true));
+        // So would a conflation table: it would conflate lane 0 alone.
+        let mut conflated = base.clone();
+        conflated.streams.push(StreamOption { lanes: 2, ..STREAM });
+        conflated.conflations.push(ConflationOption {
+            stream_id: STREAM.stream_id,
+            session_id: STREAM.session_id,
+            keys: 4,
+            value_capacity: 64,
+            journal_capacity: 4096,
+        });
+        assert_eq!(refused(&conflated, 2), (true, true));
+        // And a recording, which would record lane 0 alone.
+        let mut recorded = base.clone();
+        recorded.streams.push(StreamOption { lanes: 2, ..STREAM });
+        recorded.archive = Some(crate::args::ArchiveOptions {
+            dir: dir.join("archive"),
+            requests: 100,
+            responses: 101,
+            retention_responses: None,
+            records: vec![crate::args::RecordOption {
+                stream_id: STREAM.stream_id,
+                session_id: STREAM.session_id,
+                sync: karyos_archive::segment::SyncPolicy::PerSegment,
+            }],
+            min_free: 0,
+            seal_interval: crate::args::DEFAULT_ARCHIVE_SEAL_INTERVAL,
+            anchor_interval: std::time::Duration::from_secs(3600),
+            signer: None,
+            copy_location: None,
+            retention: None,
+            time_evidence: false,
+            calibration_journal: None,
+            trace: None,
+            time_requirements: Vec::new(),
+            recovery_seal_budget: None,
+            replications: Vec::new(),
+            replicas: Vec::new(),
+            trusted_network: false,
+        });
+        assert_eq!(refused(&recorded, 2), (true, true));
+        // Each names its own reason.
+        for (options, reason) in [
+            (&guarded, "a guard needs a stream of one lane"),
+            (&conflated, "a conflation table needs a stream of one lane"),
+            (&recorded, "a recording needs a stream of one lane"),
+        ] {
+            assert!(
+                matches!(
+                    sizing_report(options),
+                    Err(StartError::Lanes { reason: said, .. }) if said == reason
+                ),
+                "{reason}"
+            );
+        }
+        // The same stream with one lane, and the count at its bounds, pass.
+        for lanes in [1, Lane::COUNT] {
+            let mut options = base.clone();
+            options.streams.push(StreamOption { lanes, ..STREAM });
+            assert!(sizing_report(&options).is_ok(), "{lanes} lanes");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

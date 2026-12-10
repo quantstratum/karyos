@@ -1,4 +1,4 @@
-abi_version=0.1.9
+abi_version=0.1.10
 struct karyos_client_options size=40 align=8
   size offset=0 size=4
   idle_strategy offset=4 size=4
@@ -32,7 +32,7 @@ struct karyos_outcome size=72 align=8
   epoch offset=48 size=8
   reason offset=56 size=8
   lost offset=64 size=8
-struct karyos_subscription_options size=40 align=8
+struct karyos_subscription_options size=48 align=8
   size offset=0 size=4
   role offset=4 size=4
   rejoin offset=8 size=4
@@ -41,6 +41,8 @@ struct karyos_subscription_options size=40 align=8
   archive_client_id offset=24 size=8
   replay_stream_id offset=32 size=4
   secondary offset=36 size=4
+  lanes offset=40 size=4
+  reserved1 offset=44 size=4
 struct karyos_subscription_rejoin size=16 align=4
   size offset=0 size=4
   recovering offset=4 size=4
@@ -193,7 +195,7 @@ struct karyos_cluster_event size=112 align=8
   cluster offset=80 size=32
 const KARYOS_ABI_VERSION_MAJOR=0
 const KARYOS_ABI_VERSION_MINOR=1
-const KARYOS_ABI_VERSION_PATCH=9
+const KARYOS_ABI_VERSION_PATCH=10
 const KARYOS_NULL_HANDLE=0
 const KARYOS_MAX_CLIENTS=64
 const KARYOS_MAX_PUBLICATIONS=4096
@@ -261,6 +263,8 @@ const KARYOS_ADMISSION_LOST_REQUIRED=3
 const KARYOS_REJOIN_AT_HEAD=0
 const KARYOS_REJOIN_CLOSE=1
 const KARYOS_REJOIN_ARCHIVE=2
+const KARYOS_LANES_FIRST=0
+const KARYOS_LANES_EVERY=1
 const KARYOS_MERGE_NONE=0
 const KARYOS_MERGE_EPOCH_CHANGED=1
 const KARYOS_MERGE_REPLAY_SHORT=2

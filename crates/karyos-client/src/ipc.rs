@@ -1017,8 +1017,8 @@ impl RemoteClient {
         self.conductor_mut()?.add_subscription(stream, role)
     }
 
-    /// Requests a subscription to lane 0 of the network image `image` of
-    /// the alias `stream`, as `ClientConductor::add_image_subscription`.
+    /// Requests a subscription to lane `lane` of the network image `image`
+    /// of the alias `stream`, as `ClientConductor::add_image_subscription`.
     ///
     /// # Errors
     ///
@@ -1028,10 +1028,11 @@ impl RemoteClient {
         stream: StreamKey,
         image: u64,
         parent: u64,
+        lane: Lane,
         role: SubscriberRole,
     ) -> Result<u64, ConductorError> {
         self.conductor_mut()?
-            .add_image_subscription(stream, image, parent, Lane::ZERO, role)
+            .add_image_subscription(stream, image, parent, lane, role)
     }
 
     /// Requests an exclusive publication of `stream_id` on the channel

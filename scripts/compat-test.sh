@@ -20,7 +20,9 @@
 #   c_abi      a C client compiled against one build's karyos.h and
 #              linked against the other's libkaryos
 #              (scripts/compat-probe/c_abi.c): the header's version rule,
-#              then a driver through the calls both share
+#              then a driver through the calls both share and, from the
+#              header of 0.1.9, a subscription added with that header's
+#              options, which reads lane 0
 # A case whose observation differs from the matrix fails the run. An entry
 # the matrix leaves not_covered prints what was observed, so it can be
 # recorded.

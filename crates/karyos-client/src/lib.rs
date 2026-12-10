@@ -34,6 +34,7 @@ pub mod journal;
 pub mod link;
 pub mod loss;
 pub mod merge;
+mod prelocked;
 #[cfg(target_os = "linux")]
 pub mod probe;
 pub mod publication;
@@ -48,8 +49,8 @@ pub use client::{
     Accepted, Claim, Client, Connection, Context, ContextBuilder, DEFAULT_MAX_IMAGES,
     DEFAULT_MAX_PENDING, DEFAULT_TIMEOUT, IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss,
     MessageLength, NotRejoinable, OfferError, OfferOptions, Publication, RejoiningSubscription,
-    ReleaseOutcome, ReplayTargetSubscriber, Subscription, SubscriptionError, SubscriptionOptions,
-    SubscriptionPoll,
+    ReleaseOutcome, ReplayTargetSubscriber, Subscription, SubscriptionError, SubscriptionLanes,
+    SubscriptionOptions, SubscriptionPoll,
 };
 pub use concurrent::{
     ClientConcurrentClaim, ClientConcurrentPublication, ConcurrentClaimOutcome,
