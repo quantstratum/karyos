@@ -2868,6 +2868,146 @@ fn a_subscription_with_two_paths_on_one_interface_is_refused() {
     assert_eq!(driver.network_path_counters().0, refused + 1);
 }
 
+/// karyos#1456, the close of a real network image read on one lane (the
+/// facade's reader of lane 0, by a client in the driver's process): who
+/// gives up what the close left, and when. An optional subscription of
+/// `karyos:udp` under `RejoinPolicy::Close` reads the first message of
+/// the image a publisher on another driver sends, then does not poll
+/// while the publisher sends more than the image's terms. The poll that
+/// closes the image's reader gives up no mapping, and the client's
+/// service takes nothing: the reader's link is the driver's to serve.
+/// The driver's next duty cycle gives the mapping up, with the image
+/// still exposed, still the subscription's and not sealed, and with the
+/// application still holding the subscription. Nothing more is given up
+/// after it.
+#[test]
+fn a_one_lane_image_closed_by_its_rejoin_policy_gives_its_mapping_up_at_the_next_duty_cycle() {
+    use karyos_client::{Client, Context, MessageLimit, RejoinPolicy, SubscriptionOptions};
+    use karyos_protocol::cnc::{StreamId, SubscriberRole};
+    use karyos_sys::log_buffer::SealState;
+
+    use crate::embedded::StreamHandle;
+
+    /// The references to the lane's mapping.
+    fn mapped(driver: &mut EmbeddedDriver, lane: StreamHandle) -> usize {
+        std::sync::Arc::strong_count(&driver.stream(lane).unwrap().buffer)
+    }
+
+    let long = Duration::from_secs(120);
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), driver(ThreadingMode::Shared));
+    let port = free_port();
+    let mut client = Client::with_conductor(
+        b.connect().unwrap(),
+        Context::builder().timeout(long).build().unwrap(),
+    );
+    let options = SubscriptionOptions::new(SubscriberRole::Optional, RejoinPolicy::Close);
+    let uri = format!("karyos:udp?endpoint=127.0.0.1:{port}");
+    // The driver runs on this thread: the add waits on another.
+    let mut reading = std::thread::scope(|scope| {
+        let adding = scope.spawn(|| client.add_subscription_with(&uri, StreamId::new(10), options));
+        while !adding.is_finished() {
+            let _ = b.do_work().unwrap();
+        }
+        adding.join().unwrap().unwrap()
+    });
+    let publication = a
+        .add_network_publication(
+            aggregate(10, 3, 1),
+            &channel(SocketAddr::new(LOOPBACK, port)),
+        )
+        .unwrap();
+    let mut image = None;
+    pump(&mut a, &mut b, |_, b| {
+        image = b.network_image(10, 3);
+        image.is_some()
+    });
+    let image = image.unwrap();
+    let lanes: Vec<_> = image.streams().collect();
+    assert_eq!(lanes.len(), 1);
+    let lane = lanes[0];
+    let mut writer = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    // One message through: the image is the subscription's, and its
+    // reader is placed.
+    let start = std::time::Instant::now();
+    let (mut first, mut seen) = (false, 0u32);
+    while seen == 0 {
+        assert!(start.elapsed() < long, "no first message");
+        first = first
+            || matches!(
+                writer.offer(b"first").unwrap(),
+                OfferOutcome::Accepted { .. }
+            );
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        let _ = client.poll();
+        let _ = reading
+            .poll(|_, _| seen += 1, MessageLimit::new(8))
+            .unwrap();
+    }
+    assert_eq!(reading.image_count(), 1);
+    // Six terms of the image while the subscription is not polled: the
+    // receiver's window moves on without an optional reader (ADR-0100).
+    let payload = [7u8; 1000];
+    let lap = 6 * usize::try_from(MIN_TERM_LENGTH).unwrap();
+    let (mut sent, start) = (0usize, std::time::Instant::now());
+    while sent < lap {
+        assert!(start.elapsed() < long, "sent {sent}");
+        if matches!(
+            writer.offer(&payload).unwrap(),
+            OfferOutcome::Accepted { .. }
+        ) {
+            sent += payload.len();
+        }
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+    }
+    // What is on its way arrives.
+    for _ in 0..500 {
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let held = mapped(&mut b, lane);
+    let leases = b.live_leases(lane).unwrap();
+    let closed = reading.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+    assert!(
+        closed
+            .stopped
+            .is_some_and(|stop| stop.summary.closed_by_overrun.is_some()),
+        "{closed:?}"
+    );
+    // The poll that closed gave up no mapping, and the client's service
+    // takes nothing.
+    let _ = client.poll();
+    assert_eq!(mapped(&mut b, lane), held);
+    // One duty cycle of the driver: the reader's mapping is given up,
+    // with the image still exposed, not sealed, and the subscription's.
+    let _ = b.do_work().unwrap();
+    assert_eq!(mapped(&mut b, lane), held - 1);
+    assert_eq!(b.network_image(10, 3).as_ref(), Some(&image));
+    assert_eq!(b.seal_state(lane).unwrap(), SealState::Active);
+    assert_eq!(reading.image_count(), 1);
+    // The registration's lease stays the subscription's.
+    assert_eq!(b.live_leases(lane).unwrap(), leases);
+    // Nothing more is delivered, and nothing more is given up.
+    let mut more = 0u32;
+    for _ in 0..8 {
+        let _ = reading
+            .poll(|_, _| more += 1, MessageLimit::new(8))
+            .unwrap();
+        let _ = client.poll();
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(more, 0);
+    assert_eq!(mapped(&mut b, lane), held - 1);
+    drop(reading);
+    drop(writer);
+    let _ = (a.close_network(), b.close_network());
+}
+
 /// karyos#1456: the handle [`EmbeddedDriver::network_image`] gives the
 /// embedding program names an image, and removes nothing. A client of
 /// driver `b` subscribes to every lane of the images of stream 10 and
