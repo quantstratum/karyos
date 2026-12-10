@@ -216,6 +216,14 @@ dependency, feature or licence changes. The two build scripts lose the
 branches for those compilers and do nothing new. Why 1.0.229 was yanked
 is not recorded in the crates' sources.
 
+The XDP object's own lock, `bpf/karyos-xdp/Cargo.lock`, still names the
+three crates at 1.0.229. That lock is part of the committed object's
+provenance (ADR-0038): `scripts/check-xdp-manifest.sh` holds its digest
+against the object's manifest, so it moves only when the object is
+rebuilt by the maintainer recipe (`scripts/xdp-object.sh`), which this
+change does not do. The hosted Advisories job reads the workspace's lock
+and not that one.
+
 `sha2` is a dependency of `karyos-archive`, as its admission record
 scopes it, and of `karyos-protocol` for the wire authentication profile
 (owner decision D51; `hmac` 0.13.0, a dev dependency only, adds no
