@@ -13,6 +13,18 @@
 //! handle's move are both transitions under it, so exactly one of them wins
 //! for an offered successor.
 //!
+//! A subscriber that moves in process leaves its predecessor in the link's
+//! retired slot too (karyos#1456): its poll neither frees nor unmaps, so
+//! the predecessor's cell is freed there by one atomic step and what it
+//! held, memory alone, waits in the slot for the driver. The handle then
+//! sets the link's flag, and the driver's duty cycle, which reads that
+//! flag for each handle it knows and takes no lock while it is clear,
+//! takes the entry under the lock and drops it after. The slot holds one
+//! entry and is never full at a move: each offer empties it under the
+//! lock that makes the link `Offered`, and a move both takes the offer
+//! and fills the slot under one hold of that lock, so the handle never
+//! waits for the driver and never drops what it leaves.
+//!
 //! A remote handle's link is fed by its client's control path instead
 //! (`quantstratum-docs: karyos/design/ipc-data-path.md`, Generations across
 //! processes). Its successor arrives prepared, not adopted: the handle
@@ -25,6 +37,7 @@
 //! reports a seal with a successor as pending until the control path offers
 //! the successor or closes the link, and a seal without one as the end.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use karyos_sys::log_buffer::{
@@ -259,8 +272,17 @@ enum State<T: TermBytes = HeapTerms> {
 #[derive(Debug)]
 struct Inner<T: TermBytes = HeapTerms> {
     state: State<T>,
-    /// A remote handle's predecessor, until the control path drops it.
+    /// What a moved handle left, until the control path drops it: a
+    /// remote handle's predecessor or failed successor (its client's
+    /// service takes it), or what the predecessor of a subscriber that
+    /// moved in process held (the driver takes it).
     retired: Option<Retired<T>>,
+    /// The successor a subscriber's link was offered when its rejoin
+    /// policy closed it, never read, its cell freed
+    /// ([`GenerationLink::close_released`]): memory, and a remote grant's
+    /// export, kept for the drop of the link's last reference, which is
+    /// on the control path.
+    unused: Option<Retired<T>>,
 }
 
 /// What a handle finds when its mapping ended.
@@ -311,6 +333,18 @@ pub struct GenerationLink<T: TermBytes = HeapTerms> {
     inner: Mutex<Inner<T>>,
     /// Fed by a remote client's control path rather than by the driver.
     remote: bool,
+    /// The retired slot may hold something: what tells the control path
+    /// to look, so that it takes the lock of no link that left nothing.
+    ///
+    /// The order is the whole contract. The handle stores its entry under
+    /// the lock and sets the flag after; the control path clears the flag
+    /// and takes after. So an entry stored before the take is taken, and
+    /// a flag set after the clear stays set for the next look: an entry
+    /// is never left behind a clear flag. The other order on either side
+    /// (the flag set before the store, or cleared after the take) can
+    /// leave one there until the next offer. A flag set over an empty
+    /// slot costs one lock at the next look and nothing else.
+    left: AtomicBool,
 }
 
 impl<T: TermBytes> GenerationLink<T> {
@@ -339,8 +373,10 @@ impl<T: TermBytes> GenerationLink<T> {
             inner: crate::prelocked::mutex(Inner {
                 state: State::Current,
                 retired: None,
+                unused: None,
             }),
             remote,
+            left: AtomicBool::new(false),
         })
     }
 
@@ -386,38 +422,68 @@ impl<T: TermBytes> GenerationLink<T> {
         clippy::result_large_err,
         reason = "the error gives the successor back by value, with its ownership; boxing it would allocate on the cutover path"
     )]
+    ///
+    /// An offer an in-process link takes empties the retired slot in the
+    /// same step, and drops what it held once the lock is released
+    /// (control path): the slot is then empty when the handle moves to
+    /// this successor, which is what lets a move that leaves its
+    /// predecessor there never find it full.
     pub fn offer(&self, base: u64, successor: Successor<T>) -> Result<(), Successor<T>> {
         if !representable(base, successor.buffer()) {
             return Err(successor);
         }
-        let mut inner = self.lock();
-        let takes = match inner.state {
-            State::Pending => true,
-            State::Current => self.remote,
-            _ => false,
-        };
-        if takes {
+        let left = {
+            let mut inner = self.lock();
+            let takes = match inner.state {
+                State::Pending => true,
+                State::Current => self.remote,
+                _ => false,
+            };
+            if !takes {
+                return Err(successor);
+            }
             inner.state = State::Offered { base, successor };
-            Ok(())
-        } else {
-            Err(successor)
-        }
+            // A remote link's slot is its client's service's to empty,
+            // and its handle waits while the slot is full.
+            if self.remote {
+                None
+            } else {
+                inner.retired.take()
+            }
+        };
+        drop(left);
+        Ok(())
     }
 
     /// Driver: fences a `Pending` or `Offered` link and returns the
     /// successor it reserved, if any, for the driver to drop or reissue. A
     /// `Current` link (the handle already moved) or a `Fenced` one is left
     /// as it is, and `None` is returned. A `Closed` link stays closed.
+    ///
+    /// A link the driver fences is one it may forget: what a handle that
+    /// moved in process left in the retired slot is taken here and
+    /// dropped once the lock is released (control path). A remote link's
+    /// slot is its client's service's to empty and is left alone.
     pub fn fence(&self) -> Option<Successor<T>> {
-        let mut inner = self.lock();
-        match core::mem::replace(&mut inner.state, State::Fenced) {
-            State::Offered { successor, .. } => Some(successor),
-            State::Pending | State::Fenced => None,
-            kept @ (State::Current | State::Closed) => {
-                inner.state = kept;
+        let (successor, left) = {
+            let mut inner = self.lock();
+            let left = if self.remote {
                 None
-            }
-        }
+            } else {
+                inner.retired.take()
+            };
+            let successor = match core::mem::replace(&mut inner.state, State::Fenced) {
+                State::Offered { successor, .. } => Some(successor),
+                State::Pending | State::Fenced => None,
+                kept @ (State::Current | State::Closed) => {
+                    inner.state = kept;
+                    None
+                }
+            };
+            (successor, left)
+        };
+        drop(left);
+        successor
     }
 
     /// Closes the link for good, whatever its state: the handle's mapping
@@ -430,6 +496,34 @@ impl<T: TermBytes> GenerationLink<T> {
         }
     }
 
+    /// Subscriber, in a poll: closes the link for good, as
+    /// [`GenerationLink::close`], and keeps in it what it held instead of
+    /// giving it back to be dropped (karyos#1456). Every cell that could
+    /// hold a publisher is freed here, each by one atomic step
+    /// ([`Retired::released`]): the cell of an offered successor, which
+    /// the handle never read, and the cell of what the retired slot
+    /// holds. What is left of them is memory and a remote grant's
+    /// export. The retired entry stays where its control path takes it;
+    /// the successor goes with the link's last reference. Never
+    /// allocates, frees or waits.
+    pub(crate) fn close_released(&self) {
+        let mut inner = self.lock();
+        if let State::Offered { successor, .. } =
+            core::mem::replace(&mut inner.state, State::Closed)
+        {
+            // Empty before: only this sets it, and a closed link is
+            // offered nothing more.
+            inner.unused = Some(
+                Retired {
+                    _handle: Some(RetiredHandle::Successor(successor)),
+                    _export: None,
+                }
+                .released(),
+            );
+        }
+        inner.retired = inner.retired.take().map(Retired::released);
+    }
+
     /// Handle: its mapping ended, with a seal that marks a `successor` or
     /// not. Takes an offered successor (the link is `Current` again, for a
     /// later cutover), or reports a pending cutover or the end. A `Current`
@@ -438,8 +532,12 @@ impl<T: TermBytes> GenerationLink<T> {
     /// the cutover yet. A remote handle whose retired slot is still full
     /// waits until its control path empties it.
     pub fn next(&self, successor: bool) -> Next<T> {
-        let mut inner = self.lock();
-        if self.remote && inner.retired.is_some() && matches!(inner.state, State::Offered { .. }) {
+        Self::step(&mut self.lock(), self.remote, successor)
+    }
+
+    /// [`GenerationLink::next`], under the lock the caller holds.
+    fn step(inner: &mut Inner<T>, remote: bool, successor: bool) -> Next<T> {
+        if remote && inner.retired.is_some() && matches!(inner.state, State::Offered { .. }) {
             return Next::Wait;
         }
         match core::mem::replace(&mut inner.state, State::Current) {
@@ -448,7 +546,7 @@ impl<T: TermBytes> GenerationLink<T> {
                 inner.state = State::Pending;
                 Next::Wait
             }
-            State::Current if self.remote && successor => Next::Wait,
+            State::Current if remote && successor => Next::Wait,
             ended @ (State::Fenced | State::Closed) => {
                 inner.state = ended;
                 Next::End
@@ -457,27 +555,107 @@ impl<T: TermBytes> GenerationLink<T> {
         }
     }
 
-    /// Remote handle: keeps what it left behind for the control path. The
-    /// slot is empty when the handle moves ([`GenerationLink::next`] waits
-    /// otherwise), so nothing is dropped here.
-    pub(crate) fn retire(&self, retired: Retired<T>) {
-        let mut inner = self.lock();
+    /// Handle: [`GenerationLink::next`], and in the same step, under one
+    /// hold of the lock, keeps what `moved` leaves behind for the control
+    /// path (karyos#1456). `moved` is given what `next` found, does the
+    /// handle's side of a move and returns its own result with what the
+    /// move left, if anything.
+    ///
+    /// One hold of the lock is what keeps the slot empty at every move:
+    /// were the entry stored after the lock was released, the driver
+    /// could see the link `Current`, start the next cutover and offer,
+    /// emptying a slot not filled yet, and the move to that successor
+    /// would find this entry in it. As it is, a move is followed by its
+    /// entry before any offer, each offer empties the slot, and a move
+    /// needs an offer: the slot is empty here. The flag is set after the
+    /// lock is released (see the field's order).
+    ///
+    /// `moved` runs under the lock: it must neither wait nor touch the
+    /// link. Never allocates or frees.
+    pub(crate) fn next_leaving<R>(
+        &self,
+        successor: bool,
+        moved: impl FnOnce(Next<T>) -> (R, Option<Retired<T>>),
+    ) -> R {
+        let (result, stored) = {
+            let mut inner = self.lock();
+            let next = Self::step(&mut inner, self.remote, successor);
+            let (result, left) = moved(next);
+            let stored = left.is_some();
+            if let Some(left) = left {
+                Self::keep(&mut inner, left);
+            }
+            (result, stored)
+        };
+        if stored {
+            self.flag_left();
+        }
+        result
+    }
+
+    /// Stores `retired` in the slot, which is empty (see
+    /// [`GenerationLink::next_leaving`] and, for a remote handle,
+    /// [`GenerationLink::next`], which waits otherwise).
+    fn keep(inner: &mut Inner<T>, retired: Retired<T>) {
         debug_assert!(inner.retired.is_none(), "one retired entry at a time");
         if inner.retired.is_none() {
             inner.retired = Some(retired);
         }
     }
 
+    /// Handle: tells the control path the slot may hold something. After
+    /// the store, never before (the field's order).
+    fn flag_left(&self) {
+        self.left.store(true, Ordering::Release);
+    }
+
+    /// Control path: clears the flag, and whether it was set. Before the
+    /// take, never after (the field's order).
+    fn unflag_left(&self) -> bool {
+        // A load first: the look of every duty cycle writes nothing to a
+        // link that left nothing.
+        self.left.load(Ordering::Acquire) && self.left.swap(false, Ordering::AcqRel)
+    }
+
+    /// Remote handle: keeps what it left behind for the control path. The
+    /// slot is empty when the handle moves ([`GenerationLink::next`] waits
+    /// otherwise), so nothing is dropped here.
+    pub(crate) fn retire(&self, retired: Retired<T>) {
+        Self::keep(&mut self.lock(), retired);
+        self.flag_left();
+    }
+
+    /// Control path (the driver's duty cycle, for each handle it knows):
+    /// drops what a handle that moved left in the retired slot, and
+    /// whether there was something. While the flag is clear this is one
+    /// atomic load and no lock; when it is set, the flag is cleared, the
+    /// entry taken under the lock and dropped once the lock is released,
+    /// so a handle at its seal, which takes that lock, never waits behind
+    /// an unmap.
+    pub fn drop_left(&self) -> bool {
+        if !self.unflag_left() {
+            return false;
+        }
+        let left = self.take_left();
+        left.is_some()
+    }
+
+    /// The entry of the slot, taken under the lock, which is released
+    /// before this returns.
+    fn take_left(&self) -> Option<Retired<T>> {
+        self.lock().retired.take()
+    }
+
     /// Remote handle: its successor's activation failed (the driver's
     /// fence won): the link closes, keeping the successor for the control
     /// path.
     pub(crate) fn fail_activation(&self, retired: Retired<T>) {
-        let mut inner = self.lock();
-        inner.state = State::Closed;
-        debug_assert!(inner.retired.is_none(), "one retired entry at a time");
-        if inner.retired.is_none() {
-            inner.retired = Some(retired);
+        {
+            let mut inner = self.lock();
+            inner.state = State::Closed;
+            Self::keep(&mut inner, retired);
         }
+        self.flag_left();
     }
 
     /// Control path: takes what the handle left behind, to drop it.
@@ -486,7 +664,8 @@ impl<T: TermBytes> GenerationLink<T> {
         allow(dead_code, reason = "remote clients exist only on Linux")
     )]
     pub(crate) fn take_retired(&self) -> Option<Retired<T>> {
-        self.lock().retired.take()
+        let _ = self.unflag_left();
+        self.take_left()
     }
 }
 
@@ -598,6 +777,140 @@ mod tests {
         // The in-process link ignores the mark.
         let link = GenerationLink::<HeapTerms>::new();
         assert!(matches!(link.next(true), Next::End));
+    }
+
+    /// Counts the drops of what it marks.
+    struct Dropped(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// An entry whose drop `drops` counts.
+    fn marked(drops: &Arc<std::sync::atomic::AtomicUsize>) -> Retired<HeapTerms> {
+        Retired {
+            _handle: None,
+            _export: Some(Export::new(Dropped(Arc::clone(drops)))),
+        }
+    }
+
+    /// karyos#1456, the order of the flag. The handle stores its entry
+    /// and then sets the flag; the control path clears the flag and then
+    /// takes. The two sides' steps are run here by hand in every order
+    /// that keeps each side's own: whatever the order, the entry is taken
+    /// by that look or the flag is left set, so the next look takes it.
+    /// The other order on the handle's side leaves an entry behind a
+    /// clear flag, which no look would find.
+    #[test]
+    fn an_entry_is_never_left_behind_a_clear_flag() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // S: the handle stores; F: it sets the flag; U: the control path
+        // clears the flag; T: it takes, if it found the flag set.
+        for order in [b"SFUT", b"SUFT", b"SUTF", b"USFT", b"USTF", b"UTSF"] {
+            let link = GenerationLink::<HeapTerms>::new();
+            let (mut found, mut taken) = (false, false);
+            for &step in order {
+                match step {
+                    b'S' => GenerationLink::keep(&mut link.lock(), marked(&drops)),
+                    b'F' => link.flag_left(),
+                    b'U' => found = link.unflag_left(),
+                    _ if found => taken = link.take_left().is_some(),
+                    _ => {}
+                }
+            }
+            let order = core::str::from_utf8(order).unwrap();
+            assert_eq!(
+                taken,
+                !link.left.load(Ordering::Acquire),
+                "{order}: taken, or flagged for the next look"
+            );
+            assert_eq!(link.drop_left(), !taken, "{order}: the next look");
+            assert!(link.take_left().is_none(), "{order}: an entry left");
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 6);
+        // The flag set before the store, and a look between the two.
+        let link = GenerationLink::<HeapTerms>::new();
+        link.flag_left();
+        assert!(!link.drop_left());
+        GenerationLink::keep(&mut link.lock(), marked(&drops));
+        assert!(
+            !link.drop_left(),
+            "a clear flag hides the entry from a look"
+        );
+        assert!(link.take_left().is_some(), "the entry no look would find");
+    }
+
+    /// karyos#1456: the control path's look at a link that left nothing
+    /// takes no lock, and one that left something is emptied once.
+    #[test]
+    fn a_link_that_left_nothing_is_looked_at_without_its_lock() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let link = GenerationLink::<HeapTerms>::new();
+        {
+            // A look that took the lock would wait on this hold for ever.
+            let _held = link.lock();
+            assert!(!link.drop_left());
+        }
+        link.retire(marked(&drops));
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(link.drop_left());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(!link.drop_left());
+    }
+
+    /// karyos#1456: an offer taken by an in-process link empties its
+    /// retired slot, and so does the driver's fence: the slot is empty
+    /// when the handle moves, and nothing waits in a link the driver
+    /// forgets. An offer the link refuses leaves the slot alone.
+    #[test]
+    fn an_offer_and_a_fence_empty_the_slot_of_an_in_process_link() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let link = GenerationLink::<HeapTerms>::new();
+        link.retire(marked(&drops));
+        // Not pending: refused, and the slot is as it was.
+        assert!(link.offer(5, successor()).is_err());
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(link.set_pending());
+        assert!(link.offer(5, successor()).is_ok());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        // The handle's move leaves its predecessor under the same hold of
+        // the lock, and the flag is set after.
+        let moved = link.next_leaving(false, |next| {
+            (
+                matches!(next, Next::Moved { base: 5, .. }),
+                Some(marked(&drops)),
+            )
+        });
+        assert!(moved);
+        assert!(link.left.load(Ordering::Acquire));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(link.set_pending());
+        assert!(link.fence().is_none());
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(!link.drop_left());
+    }
+
+    /// karyos#1456: a subscriber's link closed in its poll keeps the
+    /// successor it was offered and what its slot held, and drops neither
+    /// there: both go on the control path, the slot's entry with the next
+    /// take and the successor with the link.
+    #[test]
+    fn a_link_closed_in_a_poll_keeps_what_it_held() {
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let link = GenerationLink::<HeapTerms>::new();
+        assert!(link.set_pending());
+        assert!(link.offer(5, successor()).is_ok());
+        link.retire(marked(&drops));
+        let ((), operations) = karyos_sys::alloc_count::count(|| link.close_released());
+        assert_eq!(operations, 0);
+        assert_eq!(link.status(), LinkStatus::Closed);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(link.lock().unused.is_some());
+        assert!(matches!(link.next(false), Next::End));
+        assert!(link.drop_left());
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 
     #[test]

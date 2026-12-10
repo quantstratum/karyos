@@ -153,6 +153,16 @@ pub(crate) enum Leftover<T: TermBytes> {
     /// A predecessor's handle after a move, a successor never used, or
     /// what a closed link kept.
     Retired(Retired<T>),
+    /// What a subscription of one lane that its rejoin policy closed
+    /// still shared with its driver (karyos#1456): its generation link,
+    /// whose last reference a poll must not drop, and the stream lease of
+    /// a handle from the direct driver API.
+    Bound {
+        /// Held only for its drop.
+        _link: Option<Arc<GenerationLink<T>>>,
+        /// Held only for its drop, after the link's.
+        _lease: Option<Lease>,
+    },
 }
 
 impl<T: TermBytes> core::fmt::Debug for Leftover<T> {
@@ -160,6 +170,7 @@ impl<T: TermBytes> core::fmt::Debug for Leftover<T> {
         f.write_str(match self {
             Self::Reader(_) => "Leftover::Reader",
             Self::Retired(_) => "Leftover::Retired",
+            Self::Bound { .. } => "Leftover::Bound",
         })
     }
 }

@@ -2079,9 +2079,10 @@ pub struct Client<C: Connection> {
     targets: Vec<Arc<Mutex<targets::Target<C::Terms>>>>,
     /// Their requests in flight.
     target_asks: Vec<targets::TargetAsk<C::Terms>>,
-    /// The bins of the every-lane readers made here, each alive while its
-    /// reader is: what their polls left, which a poll must not free, is
-    /// dropped at each service ([`Client::remove_dropped`]).
+    /// The bins of the every-lane readers and of the subscriptions of one
+    /// lane made here, each alive while its reader is: what their polls
+    /// left, which a poll must not free, is dropped at each service
+    /// ([`Client::remove_dropped`]).
     bins: Vec<crate::aggregate::WeakLeftovers<C::Terms>>,
     /// Where a bin is emptied to, kept for its capacity: a whole bin's.
     emptied: Vec<Leftover<C::Terms>>,
@@ -2673,8 +2674,16 @@ impl<C: Connection> Client<C> {
                     Some(rejoin) => subscription.with_rejoin(rejoin),
                     None => subscription,
                 };
+                // Its bin (karyos#1456): what a close by its rejoin
+                // policy leaves, which its poll must not drop, is dropped
+                // at each service ([`Client::remove_dropped`]). Its lock
+                // is made here, on the control path (`crate::prelocked`).
+                let bin: crate::aggregate::Leftovers<C::Terms> = Arc::new(crate::prelocked::mutex(
+                    Vec::with_capacity(crate::subscription::LEFT_BY_CLOSE),
+                ));
+                self.bins.push(Arc::downgrade(&bin));
                 Ok(Subscription {
-                    kind: Kind::Stream(Box::new(subscription)),
+                    kind: Kind::Stream(Box::new(subscription.with_bin(bin))),
                 })
             }
             Found::Network(registration, bound, inbox, released) => Ok(Subscription {

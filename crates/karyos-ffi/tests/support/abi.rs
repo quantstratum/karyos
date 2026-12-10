@@ -205,6 +205,22 @@ pub struct SubscriptionEnd {
     pub seal_code: u64,
 }
 
+/// `karyos_poll_report` (ABI 0.1.10, karyos#1455).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PollReport {
+    pub size: u32,
+    pub kind: u32,
+    pub lane: u32,
+    pub session_id: i32,
+    pub image_id: u64,
+    pub from: u64,
+    pub to: u64,
+    pub resume: u64,
+    pub detail: u32,
+    pub reserved: u32,
+}
+
 /// `karyos_image_change` (ABI 0.1.1, with its end fields).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -338,6 +354,14 @@ unsafe extern "C" {
         context: *mut core::ffi::c_void,
         limit: u32,
         delivered: *mut u32,
+    ) -> i32;
+    fn karyos_subscription_poll_with(
+        subscription: u64,
+        handler: Option<MessageHandler>,
+        context: *mut core::ffi::c_void,
+        limit: u32,
+        delivered: *mut u32,
+        report: *mut PollReport,
     ) -> i32;
     fn karyos_publication_poll_outcomes(
         publication: u64,
@@ -1651,6 +1675,123 @@ pub fn subscription_poll_lanes(
         polled.lanes,
         polled.reentered,
     )
+}
+
+/// A `karyos_poll_report` as a caller passes it: its size, and the
+/// sentinel in every field the library fills.
+fn unwritten_report() -> PollReport {
+    let word = u32::from_ne_bytes([SENTINEL; 4]);
+    let long = u64::from_ne_bytes([SENTINEL; 8]);
+    PollReport {
+        size: u32::try_from(size_of::<PollReport>()).unwrap_or(u32::MAX),
+        kind: word,
+        lane: word,
+        session_id: i32::from_ne_bytes([SENTINEL; 4]),
+        image_id: long,
+        from: long,
+        to: long,
+        resume: long,
+        detail: word,
+        reserved: word,
+    }
+}
+
+/// `karyos_subscription_poll_with` of at most `limit` messages (ABI
+/// 0.1.10, karyos#1455): the status, the count it wrote, the messages
+/// the handler saw with their lanes, and the report it wrote.
+pub fn subscription_poll_report(
+    subscription: u64,
+    limit: u32,
+) -> (i32, u32, Vec<Vec<u8>>, Vec<u32>, PollReport) {
+    let mut polled = Polled {
+        subscription,
+        on_message: OnMessage::Keep,
+        messages: Vec::new(),
+        lanes: Vec::new(),
+        reentered: None,
+    };
+    let mut delivered = u32::MAX;
+    let mut report = unwritten_report();
+    // SAFETY: `keep_message` returns normally and reads the live `polled`;
+    // `delivered` is a live, aligned `u32` and `report` a live
+    // `karyos_poll_report` with its size.
+    let status = unsafe {
+        karyos_subscription_poll_with(
+            subscription,
+            Some(keep_message),
+            (&raw mut polled).cast(),
+            limit,
+            &mut delivered,
+            &mut report,
+        )
+    };
+    (status, delivered, polled.messages, polled.lanes, report)
+}
+
+/// What [`tally_message`] keeps of a poll's messages: it allocates
+/// nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// The messages handed to the handler.
+    pub messages: u32,
+    /// Their lengths, added.
+    pub bytes: u64,
+}
+
+unsafe extern "C" fn tally_message(
+    context: *mut core::ffi::c_void,
+    _data: *const u8,
+    length: usize,
+    _info: *const core::ffi::c_void,
+) {
+    // SAFETY: the context is the live `Tally` of the poll that passed it.
+    let tally = unsafe { &mut *context.cast::<Tally>() };
+    tally.messages = tally.messages.saturating_add(1);
+    tally.bytes = tally
+        .bytes
+        .saturating_add(u64::try_from(length).unwrap_or(u64::MAX));
+}
+
+/// `karyos_subscription_poll` with a handler that allocates nothing: the
+/// status and the count it wrote; `tally` takes the messages.
+pub fn subscription_poll_tally(subscription: u64, limit: u32, tally: &mut Tally) -> (i32, u32) {
+    let mut delivered = u32::MAX;
+    // SAFETY: `tally_message` returns normally and writes the live
+    // `tally`; `delivered` is a live, aligned `u32`.
+    let status = unsafe {
+        karyos_subscription_poll(
+            subscription,
+            Some(tally_message),
+            core::ptr::from_mut(tally).cast(),
+            limit,
+            &mut delivered,
+        )
+    };
+    (status, delivered)
+}
+
+/// `karyos_subscription_poll_with`, as [`subscription_poll_tally`]: the
+/// status, the count and the report it wrote.
+pub fn subscription_poll_with_tally(
+    subscription: u64,
+    limit: u32,
+    tally: &mut Tally,
+) -> (i32, u32, PollReport) {
+    let mut delivered = u32::MAX;
+    let mut report = unwritten_report();
+    // SAFETY: as `subscription_poll_tally`, and `report` is a live
+    // `karyos_poll_report` with its size.
+    let status = unsafe {
+        karyos_subscription_poll_with(
+            subscription,
+            Some(tally_message),
+            core::ptr::from_mut(tally).cast(),
+            limit,
+            &mut delivered,
+            &mut report,
+        )
+    };
+    (status, delivered, report)
 }
 
 // The Cluster client (F10, karyos#698): the conformance runner's `cluster`
