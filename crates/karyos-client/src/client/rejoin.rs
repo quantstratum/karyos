@@ -109,7 +109,8 @@ impl<T: TermBytes> RejoiningSubscription<T> {
     where
         H: FnMut(&[u8], MessageInfo),
     {
-        report(self.inner.poll(&mut handler, limit))
+        let polled = self.inner.poll(&mut handler, limit);
+        report(polled, self.inner.take_fallen_back())
     }
 
     /// Adopts what the subscription's readers have been offered since the
@@ -153,7 +154,8 @@ impl<T: TermBytes> RejoiningSubscription<T> {
     where
         H: FnMut(&[u8], MessageInfo),
     {
-        report(self.inner.poll_adopted(&mut handler, limit))
+        let polled = self.inner.poll_adopted(&mut handler, limit);
+        report(polled, self.inner.take_fallen_back())
     }
 
     /// Whether a gap is being recovered: asked for, or merging.
@@ -197,6 +199,7 @@ impl<T: TermBytes> RejoiningSubscription<T> {
 )]
 fn report(
     polled: Result<crate::subscription::PollSummary, crate::subscription::PollError>,
+    fallen_back: Option<crate::subscription::Overrun>,
 ) -> Result<SubscriptionPoll, SubscriptionError> {
     match polled {
         Ok(summary) => Ok(SubscriptionPoll {
@@ -208,6 +211,8 @@ fn report(
                 session_id: None,
                 lane: None,
                 image: None,
+                image_id: None,
+                fallen_back,
                 summary,
             }),
         }),

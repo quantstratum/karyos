@@ -848,6 +848,9 @@ pub struct ReplayRejoin<T: TermBytes = HeapTerms> {
     loss: Option<Box<LossReporter>>,
     lane: u8,
     failure: Option<MergeError>,
+    /// The gap of a recovery that fell back, until it is taken
+    /// ([`ReplayRejoin::take_fallen_back`]).
+    fallen_back: Option<Overrun>,
     /// A replay handed out by a holding poll, not adopted yet: holding
     /// polls deliver nothing until [`ReplayRejoin::adopt`].
     unadopted: bool,
@@ -914,6 +917,7 @@ impl<T: TermBytes> ReplayRejoin<T> {
             loss,
             lane,
             failure: None,
+            fallen_back: None,
             unadopted: false,
         }
     }
@@ -930,6 +934,19 @@ impl<T: TermBytes> ReplayRejoin<T> {
     #[must_use]
     pub fn merge_failure(&self) -> Option<MergeError> {
         self.failure
+    }
+
+    /// The gap the secondary policy was applied to, when a recovery fell
+    /// back since this was last called: the poll that fell back reports
+    /// [`RejoinOutcome::ReplayFallback`] in its summary's `rejoin`, and
+    /// the range is here, taken once (karyos#1455). That overrun's first
+    /// report, with [`RejoinOutcome::Replaying`], carried it in `overrun`
+    /// and lost nothing yet; this is the range lost in the end. After a
+    /// failed merge it runs to where the live reader then stood, and what
+    /// the replay had delivered lies inside it.
+    #[inline]
+    pub fn take_fallen_back(&mut self) -> Option<Overrun> {
+        self.fallen_back.take()
     }
 
     /// Gives the live reader back, with its own rejoin policy and loss
@@ -1193,6 +1210,7 @@ impl<T: TermBytes> ReplayRejoin<T> {
         };
         let outcome = RejoinOutcome::ReplayFallback { reason, secondary };
         self.report(&overrun, outcome);
+        self.fallen_back = Some(overrun);
         let closed = outcome.closed();
         if closed {
             live.close_by_overrun(overrun, outcome);

@@ -17,10 +17,16 @@
  * subscription added with the same options, and messages offered on lane
  * 1 and on lane 0, lane 1 first. The subscription must read lane 0's and
  * none of lane 1's: a library that took an older struct for "every lane"
- * would deliver lane 1's. It prints one line,
- * `c_abi <outcome> library <x.y.z> header <x.y.z>`, with what the
- * subscriptions read after it, and exits 0; any call that fails prints
- * `c_abi misbehave ...`.
+ * would deliver lane 1's. A third step provokes an overrun (karyos#1455):
+ * an optional subscription under KARYOS_REJOIN_AT_HEAD that is not polled
+ * while its publisher writes more than four terms. A header that declares
+ * karyos_subscription_poll_with polls with it and must read the overrun's
+ * report, with lane 0, before any message; an older header polls with
+ * karyos_subscription_poll, which must answer KARYOS_OK and deliver
+ * nothing: its caller is told nothing of the loss, as before. It prints
+ * one line, `c_abi <outcome> library <x.y.z> header <x.y.z>`, with what
+ * the subscriptions read after it, and exits 0; any call that fails
+ * prints `c_abi misbehave ...`.
  */
 
 /* nanosleep, under -std=c11. */
@@ -32,6 +38,20 @@
 #include <time.h>
 
 #include "karyos.h"
+
+#ifdef KARYOS_POLL_REPORT_SIZE
+/*
+ * A weak reference, for this probe alone. It is also linked to a library
+ * older than the header it is compiled with, to see that header's version
+ * rule refuse the library (karyos_abi_version, before any other call),
+ * and such a library has no karyos_subscription_poll_with. A client that
+ * references the function as the header declares it does not link to
+ * that library at all; that is so too of a 0.1.10 library built before
+ * karyos#1455, which the version rule would accept and which is no
+ * release.
+ */
+#pragma weak karyos_subscription_poll_with
+#endif
 
 /*
  * Whether this header declares what the subscription step calls. Observed
@@ -55,6 +75,8 @@ static int accepts(uint32_t major, uint32_t minor, uint32_t patch) {
 #if PROBE_SUBSCRIBES
 
 #define PROBE_STREAM 7320
+/* The stream of the overrun step (overruns), with the default terms. */
+#define PROBE_OVERRUN_STREAM 7322
 /* Each wait: up to 5000 pauses of a millisecond. */
 #define PROBE_TRIES 5000
 
@@ -105,6 +127,12 @@ static int subscribes(uint64_t driver, char *said, size_t room) {
     if (status == KARYOS_OK) {
         stream.stream_id = PROBE_STREAM;
         step = "karyos_driver_add_stream";
+        status = karyos_driver_add_stream(driver, &stream, &detail);
+    }
+    if (status == KARYOS_OK) {
+        /* The overrun step's stream, added before the driver has a thread. */
+        stream.stream_id = PROBE_OVERRUN_STREAM;
+        step = "karyos_driver_add_stream (overrun)";
         status = karyos_driver_add_stream(driver, &stream, &detail);
     }
     if (status == KARYOS_OK) {
@@ -327,6 +355,179 @@ static int reads_lane_0_alone(uint64_t driver, char *said, size_t room) {
     return 0;
 }
 
+/* More than four of the stream's 64 KiB terms, in messages of 1000 bytes. */
+#define PROBE_OVERRUN_OFFERS 300
+
+/*
+ * An overrun (karyos#1455): an optional subscription of the overrun
+ * step's stream under KARYOS_REJOIN_AT_HEAD, added with this header's
+ * options and not polled while its publisher writes PROBE_OVERRUN_OFFERS
+ * messages, then polled once. With a header that declares
+ * karyos_subscription_poll_with that poll must answer KARYOS_OK, deliver
+ * nothing and report the overrun: KARYOS_REPORT_OVERRUN, lane 0, no image,
+ * KARYOS_OVERRUN_RESUMED and a range that is not empty. With an older
+ * header it is karyos_subscription_poll, which must answer KARYOS_OK and
+ * deliver nothing. A message offered afterwards is then read through the
+ * same call, which reports nothing more. Writes what it read to said and
+ * returns 0, or writes what failed and returns 1. The driver is started
+ * and holds the stream (subscribes).
+ */
+static int overruns(uint64_t driver, char *said, size_t room) {
+    static const uint8_t lost[1000] = {'x'};
+    static const uint8_t after[] = {'a', 'f', 't', 'e', 'r'};
+    karyos_detail detail;
+    memset(&detail, 0, sizeof detail);
+    detail.size = (uint32_t)sizeof detail;
+    karyos_subscription_options options;
+    memset(&options, 0xA5, sizeof options);
+    uint64_t client = KARYOS_NULL_HANDLE;
+    uint64_t publication = KARYOS_NULL_HANDLE;
+    uint64_t subscription = KARYOS_NULL_HANDLE;
+    struct seen seen;
+    memset(&seen, 0, sizeof seen);
+    uint32_t written = 0;
+    uint32_t at_overrun = UINT32_MAX;
+    int reported_again = 0;
+#ifdef KARYOS_POLL_REPORT_SIZE
+    karyos_poll_report report;
+    memset(&report, 0xA5, sizeof report);
+    report.size = (uint32_t)sizeof report;
+#endif
+    const char *step = "karyos_driver_connect";
+    int32_t status = karyos_driver_connect(driver, &client, &detail);
+    if (status == KARYOS_OK) {
+        step = "karyos_subscription_options_init";
+        status = karyos_subscription_options_init(&options);
+    }
+    if (status == KARYOS_OK) {
+        options.role = KARYOS_ROLE_OPTIONAL;
+        options.rejoin = KARYOS_REJOIN_AT_HEAD;
+        step = "karyos_client_add_subscription_with (overrun)";
+        status = karyos_client_add_subscription_with(client, "karyos:ipc", PROBE_OVERRUN_STREAM,
+                                                     &options, &subscription, &detail);
+    }
+    if (status == KARYOS_OK) {
+        step = "karyos_client_add_publication (overrun)";
+        status = karyos_client_add_publication(client, "karyos:ipc", PROBE_OVERRUN_STREAM,
+                                               &publication, &detail);
+    }
+    /* The subscription is not polled: an optional reader holds nobody back. */
+    for (int tries = 0;
+         status == KARYOS_OK && written < PROBE_OVERRUN_OFFERS && tries < 4 * PROBE_TRIES;
+         tries++) {
+        step = "karyos_publication_offer (overrun)";
+        status = karyos_publication_offer(publication, 0, lost, sizeof lost, NULL);
+        if (status == KARYOS_OK) {
+            written += 1;
+        } else if (status == KARYOS_E_BACK_PRESSURED || status == KARYOS_E_NOT_CONNECTED ||
+                   status == KARYOS_E_ADMIN_ACTION) {
+            status = KARYOS_OK;
+            pause_a_millisecond();
+        }
+    }
+    if (status == KARYOS_OK && written == PROBE_OVERRUN_OFFERS) {
+        uint32_t delivered = 0;
+#ifdef KARYOS_POLL_REPORT_SIZE
+        step = "karyos_subscription_poll_with (overrun)";
+        status = karyos_subscription_poll_with(subscription, on_message, &seen, 8, &delivered,
+                                               &report);
+#else
+        step = "karyos_subscription_poll (overrun)";
+        status = karyos_subscription_poll(subscription, on_message, &seen, 8, &delivered);
+#endif
+        at_overrun = seen.messages;
+    }
+    if (status == KARYOS_OK && written == PROBE_OVERRUN_OFFERS) {
+        step = "karyos_publication_offer (after the overrun)";
+        for (int tries = 0; tries < PROBE_TRIES; tries++) {
+            status = karyos_publication_offer(publication, 0, after, sizeof after, NULL);
+            if (status != KARYOS_E_BACK_PRESSURED && status != KARYOS_E_ADMIN_ACTION) {
+                break;
+            }
+            pause_a_millisecond();
+        }
+    }
+    for (int tries = 0; status == KARYOS_OK && written == PROBE_OVERRUN_OFFERS &&
+                        seen.messages == at_overrun && tries < PROBE_TRIES;
+         tries++) {
+        uint32_t served = 0;
+        uint32_t delivered = 0;
+        step = "karyos_client_poll (overrun)";
+        status = karyos_client_poll(client, &served);
+        if (status == KARYOS_OK) {
+#ifdef KARYOS_POLL_REPORT_SIZE
+            karyos_poll_report next;
+            memset(&next, 0xA5, sizeof next);
+            next.size = (uint32_t)sizeof next;
+            step = "karyos_subscription_poll_with (after the overrun)";
+            status = karyos_subscription_poll_with(subscription, on_message, &seen, 1,
+                                                   &delivered, &next);
+            if (status == KARYOS_OK && next.kind != KARYOS_REPORT_NONE) {
+                reported_again = 1;
+            }
+#else
+            step = "karyos_subscription_poll (after the overrun)";
+            status = karyos_subscription_poll(subscription, on_message, &seen, 1, &delivered);
+#endif
+        }
+        if (status == KARYOS_OK && seen.messages == at_overrun) {
+            pause_a_millisecond();
+        }
+    }
+    const uint64_t opened[] = {subscription, publication, client};
+    const char *const closes[] = {"karyos_subscription_close", "karyos_publication_close",
+                                  "karyos_client_close"};
+    for (size_t index = 0; index < sizeof opened / sizeof opened[0]; index++) {
+        if (opened[index] == KARYOS_NULL_HANDLE) {
+            continue;
+        }
+        int32_t closed = index == 0   ? karyos_subscription_close(opened[index])
+                         : index == 1 ? karyos_publication_close(opened[index])
+                                      : karyos_client_close(opened[index]);
+        if (status == KARYOS_OK && closed != KARYOS_OK) {
+            step = closes[index];
+            status = closed;
+        }
+    }
+    if (status != KARYOS_OK) {
+        snprintf(said, room, " %s status %d (%s)", step, status, karyos_status_message(status));
+        return 1;
+    }
+    /* The poll that met the overrun delivered nothing; the next message came after. */
+    if (written != PROBE_OVERRUN_OFFERS || at_overrun != 0 || seen.messages != 1 ||
+        seen.length != sizeof after || seen.first != after[0] || reported_again) {
+        snprintf(said, room,
+                 " overrun: %u of %d written, %u read by the poll that met it, %u in all, the "
+                 "last of %zu bytes, reported again %d",
+                 written, PROBE_OVERRUN_OFFERS, at_overrun, seen.messages, seen.length,
+                 reported_again);
+        return 1;
+    }
+#ifdef KARYOS_POLL_REPORT_SIZE
+    if (report.size != (uint32_t)sizeof report || report.kind != KARYOS_REPORT_OVERRUN ||
+        report.lane != 0 || report.image_id != 0 || report.detail != KARYOS_OVERRUN_RESUMED ||
+        report.to <= report.from || report.resume < report.to || report.reserved != 0) {
+        snprintf(said, room,
+                 " overrun: report of %u bytes, kind %u lane %u image %llu detail %u [%llu, "
+                 "%llu) resume %llu",
+                 report.size, report.kind, report.lane, (unsigned long long)report.image_id,
+                 report.detail, (unsigned long long)report.from, (unsigned long long)report.to,
+                 (unsigned long long)report.resume);
+        return 1;
+    }
+    snprintf(said, room,
+             "; an overrun reported by karyos_subscription_poll_with: lane %u, [%llu, %llu) "
+             "resume %llu, then 1 read",
+             report.lane, (unsigned long long)report.from, (unsigned long long)report.to,
+             (unsigned long long)report.resume);
+#else
+    snprintf(said, room,
+             "; an overrun answered KARYOS_OK by karyos_subscription_poll with nothing read, "
+             "then 1 read");
+#endif
+    return 0;
+}
+
 #endif
 
 int main(void) {
@@ -350,7 +551,7 @@ int main(void) {
     detail.size = (uint32_t)sizeof detail;
     uint64_t driver = KARYOS_NULL_HANDLE;
     uint32_t work = 0;
-    char said[320] = "";
+    char said[640] = "";
     int32_t status = karyos_driver_options_init(&options);
 #if PROBE_SUBSCRIBES
     /* The channel of four lanes (reads_lane_0_alone) is a karyos:udp one. */
@@ -372,6 +573,11 @@ int main(void) {
     if (status == KARYOS_OK) {
         size_t used = strlen(said);
         if (reads_lane_0_alone(driver, said + used, sizeof said - used) != 0) {
+            printf("c_abi misbehave %s%s\n", versions, said);
+            return 0;
+        }
+        used = strlen(said);
+        if (overruns(driver, said + used, sizeof said - used) != 0) {
             printf("c_abi misbehave %s%s\n", versions, said);
             return 0;
         }

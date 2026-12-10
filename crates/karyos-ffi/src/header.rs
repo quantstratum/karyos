@@ -45,6 +45,7 @@ fn c_struct(rust: &str) -> &'static str {
         "StreamOptions" => "karyos_stream_options",
         "MessageInfo" => "karyos_message_info",
         "ImageChange" => "karyos_image_change",
+        "PollReport" => "karyos_poll_report",
         "Outcome" => "karyos_outcome",
         "SubscriptionOptions" => "karyos_subscription_options",
         "OfferOptions" => "karyos_offer_options",
@@ -89,6 +90,7 @@ fn c_type(rust: &str) -> String {
         "*mut c_void" => "void *",
         "*const MessageInfo" => "const karyos_message_info *",
         "*mut ImageChange" => "karyos_image_change *",
+        "*mut PollReport" => "karyos_poll_report *",
         "*const SubscriptionOptions" => "const karyos_subscription_options *",
         "*const OfferOptions" => "const karyos_offer_options *",
         "*mut OfferOptions" => "karyos_offer_options *",
@@ -820,6 +822,42 @@ fn the_header_states_the_rejoin_and_merge_codes() {
     ] {
         assert_eq!(defines[name], code, "{name}");
     }
+}
+
+/// karyos#1455: the kinds of a poll's report and their details are the
+/// library's, and the struct's first size is its size.
+#[test]
+fn the_header_states_the_poll_report_constants() {
+    use crate::abi::{
+        OVERRUN_CLOSED, OVERRUN_OTHER, OVERRUN_RECOVERING, OVERRUN_RESUMED, POLL_REPORT_SIZE_0_1,
+        REPORT_ABORTED, REPORT_NONE, REPORT_OVERRUN, REPORT_SKIPPED, SKIP_AFTER_LOSS,
+        SKIP_INTERRUPTED, SKIP_JOINED_MID_MESSAGE, SKIP_LOCAL_GAP, SKIP_MESSAGE_TOO_LARGE,
+        SKIP_MISSING_END, SKIP_ORPHAN, SKIP_OTHER,
+    };
+    let defines = header_defines();
+    for (name, value) in [
+        ("KARYOS_REPORT_NONE", REPORT_NONE),
+        ("KARYOS_REPORT_OVERRUN", REPORT_OVERRUN),
+        ("KARYOS_REPORT_SKIPPED", REPORT_SKIPPED),
+        ("KARYOS_REPORT_ABORTED", REPORT_ABORTED),
+        ("KARYOS_OVERRUN_RESUMED", OVERRUN_RESUMED),
+        ("KARYOS_OVERRUN_CLOSED", OVERRUN_CLOSED),
+        ("KARYOS_OVERRUN_RECOVERING", OVERRUN_RECOVERING),
+        ("KARYOS_OVERRUN_OTHER", OVERRUN_OTHER),
+        ("KARYOS_SKIP_MESSAGE_TOO_LARGE", SKIP_MESSAGE_TOO_LARGE),
+        ("KARYOS_SKIP_MISSING_END", SKIP_MISSING_END),
+        ("KARYOS_SKIP_INTERRUPTED", SKIP_INTERRUPTED),
+        ("KARYOS_SKIP_ORPHAN", SKIP_ORPHAN),
+        ("KARYOS_SKIP_JOINED_MID_MESSAGE", SKIP_JOINED_MID_MESSAGE),
+        ("KARYOS_SKIP_AFTER_LOSS", SKIP_AFTER_LOSS),
+        ("KARYOS_SKIP_LOCAL_GAP", SKIP_LOCAL_GAP),
+        ("KARYOS_SKIP_OTHER", SKIP_OTHER),
+        ("KARYOS_POLL_REPORT_SIZE", POLL_REPORT_SIZE_0_1),
+    ] {
+        assert_eq!(defines[name], i64::from(value), "{name}");
+    }
+    // A report of nothing is all zeroes after its size.
+    assert_eq!(REPORT_NONE, 0);
 }
 
 #[test]

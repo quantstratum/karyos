@@ -355,6 +355,18 @@ reason = "no Karyos build runs on Windows"
 # through it. The other way the header's rule refuses the library before
 # any other call. The surfaces with no entry are not covered for this
 # pair, though each of their versions is the same in the two tuples.
+# karyos#1455 adds to 0.1.10, which no release carries, one function and
+# its struct (`karyos_subscription_poll_with`, `karyos_poll_report`), so
+# main's tuple and this column stand, and the same entry carries what the
+# addition rests on: the client of the 0.1.9 header provokes an overrun
+# and reads it through `karyos_subscription_poll`, which answers
+# `KARYOS_OK` with nothing delivered, as it did. The gate's control pair,
+# this tree's header on its own library, reads the same overrun's report
+# through `karyos_subscription_poll_with`; a pair of one build is no
+# matrix entry. The other way, a client that references
+# `karyos_subscription_poll_with` does not link to the 0.1.9 library,
+# which has no such symbol; the probe references it weakly, so that the
+# refusal observed is the header's rule, as before.
 [[entry]]
 surface = "admission"
 from = "main"
@@ -388,11 +400,11 @@ surface = "c_abi"
 from = "0.1.0-alpha.5"
 to = "main"
 outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a 0.1.9 header's client on the 0.1.10 library accepts it (same 0.1 line, a higher patch), runs a driver, adds a subscription with its header's options of 40 bytes and reads lane 0 through it"
+reason = "observed by scripts/compat-test.sh: a 0.1.9 header's client on the 0.1.10 library accepts it (same 0.1 line, a higher patch), runs a driver, adds a subscription with its header's options of 40 bytes and reads lane 0 through it; an overrun it provokes is answered KARYOS_OK by karyos_subscription_poll with nothing delivered, and the next message is read (karyos#1455)"
 
 [[entry]]
 surface = "c_abi"
 from = "main"
 to = "0.1.0-alpha.5"
 outcome = "refuse"
-reason = "observed by scripts/compat-test.sh: a 0.1.10 header's client on the 0.1.9 library refuses it at karyos_abi_version (patch 9 below the header's)"
+reason = "observed by scripts/compat-test.sh: a 0.1.10 header's client on the 0.1.9 library refuses it at karyos_abi_version (patch 9 below the header's); since karyos#1455 the probe references karyos_subscription_poll_with weakly to link at all, the 0.1.9 library having no such symbol"

@@ -1065,6 +1065,112 @@ extern "C" {
 #define KARYOS_END_OTHER 255
 
 /**
+ * What a karyos_subscription_poll_with reported besides its messages
+ * (karyos_poll_report.kind): nothing; an overrun of the lane's reader; a
+ * range of an image that delivers no message; a block its publisher
+ * claimed and aborted, which loses no message. ABI 0.1.10 names this
+ * call and KARYOS_LANES_EVERY together: no release has one without the
+ * other, and a library built from the repository between the two
+ * changes is not a release.
+ */
+#define KARYOS_REPORT_NONE 0
+
+/**
+ * What a poll reported: an overrun (see the group above).
+ */
+#define KARYOS_REPORT_OVERRUN 1
+
+/**
+ * What a poll reported: a skipped range (see the group above).
+ */
+#define KARYOS_REPORT_SKIPPED 2
+
+/**
+ * What a poll reported: an aborted block (see the group above).
+ */
+#define KARYOS_REPORT_ABORTED 3
+
+/**
+ * What the rejoin policy did after a reported overrun
+ * (karyos_poll_report.detail): delivery goes on from the report's
+ * resume; the policy closed the lane's reader, which does not resume
+ * and whose end is told as an end is (a poll's status, or an image
+ * change); the gap is asked of the Archive, nothing is lost yet, the
+ * recovery delivers below the report's resume, and a recovery that
+ * fails is reported once more with one of the two codes before
+ * (karyos_poll_report).
+ * KARYOS_OVERRUN_OTHER is an outcome a newer library adds. A binding
+ * keeps a code its header does not define.
+ */
+#define KARYOS_OVERRUN_RESUMED 1
+
+/**
+ * After an overrun: the reader closed (see the group above).
+ */
+#define KARYOS_OVERRUN_CLOSED 2
+
+/**
+ * After an overrun: the gap is being recovered (see the group above).
+ */
+#define KARYOS_OVERRUN_RECOVERING 3
+
+/**
+ * After an overrun: other (see the group above).
+ */
+#define KARYOS_OVERRUN_OTHER 255
+
+/**
+ * Why a reported range of an image delivers no message
+ * (karyos_poll_report.detail): a message past the image's length bounds;
+ * a message with no end before the end of its term; a message another
+ * frame interrupted; fragments without their start, a peer's fault; the
+ * rest of a message the reader joined in the middle of; the rest of a
+ * message whose start was lost locally; an interval the receiver sealed
+ * as lost. KARYOS_SKIP_OTHER is a reason a newer library adds.
+ */
+#define KARYOS_SKIP_MESSAGE_TOO_LARGE 1
+
+/**
+ * Why a range was skipped: no end (see the group above).
+ */
+#define KARYOS_SKIP_MISSING_END 2
+
+/**
+ * Why a range was skipped: interrupted (see the group above).
+ */
+#define KARYOS_SKIP_INTERRUPTED 3
+
+/**
+ * Why a range was skipped: orphan fragments (see the group above).
+ */
+#define KARYOS_SKIP_ORPHAN 4
+
+/**
+ * Why a range was skipped: joined mid message (see the group above).
+ */
+#define KARYOS_SKIP_JOINED_MID_MESSAGE 5
+
+/**
+ * Why a range was skipped: after a loss (see the group above).
+ */
+#define KARYOS_SKIP_AFTER_LOSS 6
+
+/**
+ * Why a range was skipped: a local gap (see the group above).
+ */
+#define KARYOS_SKIP_LOCAL_GAP 7
+
+/**
+ * Why a range was skipped: other (see the group above).
+ */
+#define KARYOS_SKIP_OTHER 255
+
+/**
+ * The size of the first karyos_poll_report (ABI 0.1.10).
+ */
+#define KARYOS_POLL_REPORT_SIZE 56
+
+/**
  * A client's options, copied by karyos_client_connect. Fill it with
  * karyos_client_options_init, which sets size and the defaults, then set
  * dir. Zero timeout_ns, max_pending or max_images are invalid. A struct
@@ -1376,6 +1482,83 @@ typedef void (*karyos_message_handler)(void *context,
                                        const uint8_t *data,
                                        size_t length,
                                        const struct karyos_message_info *info);
+
+/**
+ * What one karyos_subscription_poll_with reported besides its messages
+ * (ABI 0.1.10): an overrun, a skipped range or an aborted block of one
+ * lane, or nothing. Set size to sizeof(karyos_poll_report) before each
+ * call; the library fills the fields this version has and zeroes any
+ * bytes after them up to size. kind is KARYOS_REPORT_NONE when the poll
+ * reported nothing, and every other field is then 0.
+ *
+ * KARYOS_REPORT_OVERRUN: the lane's reader was overrun, and detail is a
+ * KARYOS_OVERRUN_* code: what the rejoin policy did. Under
+ * KARYOS_OVERRUN_RESUMED the range [from, to) is known not delivered and
+ * delivery goes on from resume, which may be above to (what lies between
+ * was not delivered either). Under KARYOS_OVERRUN_CLOSED the range is
+ * lost and the reader does not resume: nothing more of the lane is
+ * delivered, and resume is only where its stream stood. Under
+ * KARYOS_OVERRUN_RECOVERING (KARYOS_REJOIN_ARCHIVE) nothing is lost yet:
+ * resume is where the live reader stands, the Archive is asked for
+ * [from, resume), and what the recovery delivers lies below resume, from
+ * from on. A recovery that succeeds reports nothing more. One that fails
+ * is reported once more, as this overrun with KARYOS_OVERRUN_RESUMED or
+ * KARYOS_OVERRUN_CLOSED (what the secondary policy did), the same from
+ * and the range lost in the end; after a failed merge that range runs to
+ * where the live reader then stood, and what the recovery had delivered
+ * before it failed lies inside it.
+ * KARYOS_REPORT_SKIPPED: the range [from, to) of an image delivers no
+ * message; resume is to and detail a KARYOS_SKIP_* code.
+ * KARYOS_REPORT_ABORTED: the block [from, to) was claimed by its
+ * publisher and aborted, so no message is lost; resume is to and detail
+ * 0.
+ */
+typedef struct karyos_poll_report {
+    /**
+     * The struct's size in bytes, set by the caller.
+     */
+    uint32_t size;
+    /**
+     * A `KARYOS_REPORT_*` code.
+     */
+    uint32_t kind;
+    /**
+     * The lane it is of.
+     */
+    uint32_t lane;
+    /**
+     * The image's session id; the stream's for a karyos:ipc subscription.
+     */
+    int32_t session_id;
+    /**
+     * The image's attach id, as its karyos_image_change carries it; 0
+     * for a karyos:ipc subscription, which has no image.
+     */
+    uint64_t image_id;
+    /**
+     * The first position of the lane not delivered.
+     */
+    uint64_t from;
+    /**
+     * The end of the range known not delivered.
+     */
+    uint64_t to;
+    /**
+     * The position of the lane delivery goes on from; a closed reader
+     * does not reach it, and a recovery delivers below it first (see
+     * KARYOS_REPORT_OVERRUN above).
+     */
+    uint64_t resume;
+    /**
+     * A `KARYOS_OVERRUN_*` code of an overrun, a `KARYOS_SKIP_*` code of
+     * a skipped range, 0 otherwise.
+     */
+    uint32_t detail;
+    /**
+     * Zero.
+     */
+    uint32_t reserved;
+} karyos_poll_report;
 
 /**
  * An image of a network subscription attached (available 1) or retired.
@@ -2449,8 +2632,9 @@ int32_t karyos_subscription_options_init_sized(struct karyos_subscription_option
  * lane names that lane: each message, and the image changes below (a
  * join loss, and the lane's end at the image's retirement). An overrun
  * the lane's reader rejoined after, a range it skipped and an aborted
- * block have no event and no status in this ABI, for any lane as for
- * lane 0 before: the poll answers KARYOS_OK and the caller sees only
+ * block are told by karyos_subscription_poll_with alone, in its report,
+ * which names the image and the lane, for any lane as for lane 0;
+ * karyos_subscription_poll answers KARYOS_OK and its caller sees only
  * that the positions of the lane's messages jump. A lane that fails
  * ends the reading of its image as a
  * failed image read on lane 0 does: the poll that reaches the image
@@ -2480,11 +2664,13 @@ int32_t karyos_subscription_options_init_sized(struct karyos_subscription_option
  * them of a subscription of one lane: a seal's code and position,
  * KARYOS_END_REVOKED with the lane's read position, or
  * KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
- * That record is all a C caller is told of a lane besides its messages:
- * an overrun the lane's reader rejoined after, a range it skipped and an
- * aborted block have no event and no status in this ABI, here as on
- * karyos:udp, and show only as a jump in the positions of the lane's
- * messages. The library still takes them one lane per poll, in turn,
+ * That record is all karyos_subscription_poll tells of a lane besides
+ * its messages: an overrun the lane's reader rejoined after, a range it
+ * skipped and an aborted block are told by karyos_subscription_poll_with
+ * alone, in its report, which names the lane, here as on karyos:udp; to
+ * a caller of karyos_subscription_poll they show only as a jump in the
+ * positions of the lane's messages. Either call takes them one lane per
+ * poll, in turn,
  * and reads a lane no further until its turn has come, while the other
  * lanes are read on; so a poll may deliver nothing of a lane that has
  * messages, and the next delivers them. A lane that fails ends the
@@ -2658,6 +2844,100 @@ int32_t karyos_subscription_poll(uint64_t subscription,
                                  void *context,
                                  uint32_t limit,
                                  uint32_t *delivered);
+
+/**
+ * As karyos_subscription_poll, and writes through report what the poll
+ * reported besides its messages (ABI 0.1.10): an overrun, a skipped
+ * range or an aborted block of one lane, with its image and its lane, or
+ * KARYOS_REPORT_NONE (karyos_poll_report). The statuses, the handler and
+ * delivered are those of karyos_subscription_poll, for every kind of
+ * subscription; karyos_subscription_poll itself is unchanged and tells
+ * its caller none of this.
+ *
+ * A poll ends at what it reports, so one call reports at most one thing
+ * and, with the one exception below, nothing is dropped: the report
+ * follows every message that call delivered and precedes every message
+ * of a later call. When several lanes or images have something to
+ * report, each is one call's, in turn. The report is that call's alone:
+ * the library keeps none, so a caller that passes it and does not read
+ * it has lost it. It is said once, to whichever call polled: what a
+ * karyos_subscription_poll meets it drops, as it always did, so a
+ * caller that polls one subscription with both calls loses the reports
+ * of the polls it made with the old one.
+ *
+ * The exception is a poll in which a lane of a subscription of every
+ * lane fails: it answers the failure's status, and what that lane is
+ * of is over, as a failed reader of one lane is. On karyos:ipc that is
+ * the subscription. On karyos:udp it is the image the lane is of, and
+ * that image alone: the subscription goes on with its other images,
+ * whose reports later polls give, and a poll that comes to the failed
+ * image again answers its failure again. The poll that fails reports
+ * nothing, of no lane, since its caller would read a report as the
+ * failed lane's; a report another lane of the failed stream or image
+ * had not yet given is not given by a later poll either, and goes
+ * with it.
+ *
+ * A client that calls this function needs a library that has it.
+ * karyos_abi_version answers 0.1.10 on a library built from the
+ * repository after KARYOS_LANES_EVERY and before this function, which
+ * is no release: the header's version rule accepts that library and the
+ * client then fails to load or to link on the missing symbol.
+ *
+ * The report never carries an end or an image change: the three things
+ * a caller is told besides its messages keep their channels. An image's
+ * attach, its join loss and its retirement, and the end of a lane of a
+ * karyos:ipc subscription of every lane, stay image changes
+ * (karyos_subscription_next_image_change), queued as before: by the
+ * client's service for an image, by the poll that meets it for such a
+ * lane. A karyos:ipc subscription's own end stays its poll's status and
+ * karyos_subscription_end_state. The report alone has a place among the
+ * messages, the one stated above; an image change has none beyond the
+ * call that queued it.
+ *
+ * Where one event shows on two channels, the same call gives both. An
+ * overrun whose rejoin policy closes the reader is reported once, as the
+ * overrun with KARYOS_OVERRUN_CLOSED, by the poll that met it: of a
+ * karyos:ipc subscription of one lane that poll also answers
+ * KARYOS_E_CLOSED_BY_OVERRUN, as every later poll does with no report;
+ * of one of every lane it has queued the lane's end record when it
+ * returns, whose end_position is the report's from; of a karyos:udp
+ * image it answers KARYOS_OK, nothing more of that image is delivered,
+ * and the report is all that tells it. With KARYOS_REJOIN_ARCHIVE an
+ * overrun is reported with KARYOS_OVERRUN_RECOVERING when its gap is
+ * asked of the Archive: resume is where the live reader stands, and the
+ * recovery delivers the positions below it first. A recovery that
+ * succeeds reports nothing more; one that fails is reported once more,
+ * by the poll that applied the secondary policy, as the overrun with
+ * what that policy did and the range lost in the end
+ * (karyos_poll_report). karyos_subscription_rejoin_state tells whether
+ * a recovery runs and a failed merge's code.
+ *
+ * report points to a karyos_poll_report whose size is set. It is
+ * checked first: a null one, a misaligned one or one smaller than this
+ * version's first returns KARYOS_E_INVALID_ARGUMENT before any other
+ * argument is looked at and before anything is polled, and is not
+ * written. Otherwise the report is written by every return, whatever
+ * the status and whatever the other arguments (a null handler
+ * included): KARYOS_REPORT_NONE unless that poll reported something.
+ * Its size is read once, on entry, and that size bounds the write: a
+ * size the handler stores in it while the call runs is not read.
+ *
+ * The report's size bytes and delivered must not overlap: the report is
+ * written first on entry and last on return, after delivered, so a
+ * count that shares its bytes is overwritten.
+ *
+ * # Safety
+ *
+ * As karyos_subscription_poll; `report` points to a writable
+ * `karyos_poll_report` whose `size` is set, and whose `size` bytes do
+ * not overlap `delivered`.
+ */
+int32_t karyos_subscription_poll_with(uint64_t subscription,
+                                      karyos_message_handler handler,
+                                      void *context,
+                                      uint32_t limit,
+                                      uint32_t *delivered,
+                                      struct karyos_poll_report *report);
 
 /**
  * Takes the oldest queued image change into change and sets has to 1, or

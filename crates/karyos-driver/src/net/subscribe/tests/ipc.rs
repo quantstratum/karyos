@@ -645,3 +645,378 @@ fn a_connected_remote_subscriber_leaves_no_retired_image_behind() {
 fn a_removed_remote_subscription_leaves_no_retired_image_behind() {
     images_free_while_a_remote_subscriber_stays(LetGo::Remove);
 }
+
+/// karyos#1456, the close of a reader by key of a real image's lane, by
+/// a client in another process's place (a `RemoteClient` attached over
+/// the driver's socket): who gives up what the close left, and when. The
+/// client subscribes to the image's stream key, so its grant and its
+/// link are a stream's, not an image's (the image's own grant is the
+/// next test's). It fetches lane 0 of an IPC driver's image as an
+/// optional reader under `RejoinPolicy::Close`, reads one message, and
+/// does not poll while the publisher sends more than the image's terms.
+/// The poll that
+/// closes the reader sends nothing: the driver still counts the client's
+/// grant after its duty cycles. The client's next service sends the
+/// `Detach`, and the driver ends the grant, with the application still
+/// holding the closed handle and the image still exposed. The driver
+/// runs on this thread throughout.
+#[test]
+fn a_remote_reader_by_key_of_an_images_lane_closed_by_its_rejoin_policy_is_detached_at_its_clients_next_service()
+ {
+    use karyos_client::RejoinPolicy;
+
+    /// The head of the image's lane: the end of what the receiver has.
+    fn head(driver: &mut IpcDriver, lane: crate::embedded::StreamHandle) -> u64 {
+        driver.stream(lane).unwrap().conductor.head().unwrap()
+    }
+
+    let long = Duration::from_secs(20);
+    let dir = dir("remote-close");
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), ipc_driver(&dir));
+    let (publication, image, _subscription) = exposed(&mut a, &mut b, 1);
+    let mut client = attach_running(&mut a, &mut b, &dir).unwrap();
+    let remote = b
+        .clients
+        .iter()
+        .find(|slot| slot.ledger.is_some())
+        .map(|slot| slot.id())
+        .unwrap();
+    let grants = |b: &IpcDriver| b.ledger(remote).map_or(0, |ledger| ledger.grants().len());
+    let key = StreamKey {
+        stream_id: 10,
+        session_id: 3,
+    };
+    let _ = client
+        .add_subscription(key, SubscriberRole::Optional)
+        .unwrap();
+    let mut fetchable = None;
+    let start = Instant::now();
+    while fetchable.is_none() {
+        assert!(start.elapsed() < long, "no completion");
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        let _ = client.poll(usize::MAX, |completion| match completion.outcome {
+            Outcome::Fetchable(grant) => fetchable = Some(grant),
+            other => panic!("expected a fetchable grant, got {other:?}"),
+        });
+    }
+    let fetchable = fetchable.unwrap();
+    // The fetch waits for the driver, which runs on this thread.
+    let mut subscription = std::thread::scope(|scope| {
+        let taking = scope.spawn(|| client.take_subscription(&fetchable));
+        while !taking.is_finished() {
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::yield_now();
+        }
+        taking.join().unwrap().unwrap()
+    })
+    .with_rejoin(RejoinPolicy::Close);
+    let mut writer = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    // One message through: the reader is placed.
+    let (mut first, mut seen, start) = (false, 0u32, Instant::now());
+    while seen == 0 {
+        assert!(start.elapsed() < long, "no first message");
+        first = first
+            || matches!(
+                writer.offer(b"first").unwrap(),
+                OfferOutcome::Accepted { .. }
+            );
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        let _ = subscription
+            .poll(|_, _| seen += 1, MessageLimit::new(8))
+            .unwrap();
+    }
+    let lane = image.streams().next().unwrap();
+    let placed = head(&mut b, lane);
+    // Six terms of the image while the reader is not polled: the
+    // receiver's window moves on without an optional reader (ADR-0100).
+    let payload = [7u8; 1000];
+    let lap = 6 * usize::try_from(MIN_TERM_LENGTH).unwrap();
+    let (mut sent, start) = (0usize, Instant::now());
+    while sent < lap {
+        assert!(start.elapsed() < long, "sent {sent}");
+        if matches!(
+            writer.offer(&payload).unwrap(),
+            OfferOutcome::Accepted { .. }
+        ) {
+            sent += payload.len();
+        }
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+    }
+    // Until the receiver has it all: the image's head is six terms past
+    // the reader, which is lapped whatever the host's pace. The client
+    // is served: nothing of the reader is the service's to take yet.
+    let (lapped, start) = (placed + u64::try_from(lap).unwrap(), Instant::now());
+    while head(&mut b, lane) < lapped {
+        assert!(
+            start.elapsed() < long,
+            "received up to {} of {lapped}",
+            head(&mut b, lane)
+        );
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let _ = client.poll(usize::MAX, |_| {});
+    for _ in 0..8 {
+        let _ = b.do_work().unwrap();
+    }
+    let held = grants(&b);
+    assert!(held >= 1, "{held}");
+    let closed = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+    assert!(closed.closed_by_overrun.is_some(), "{closed:?}");
+    // The poll that closed sent nothing: the grant is still counted
+    // after the driver's duty cycles.
+    for _ in 0..8 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(grants(&b), held);
+    // The client's next service sends the Detach; the driver ends the
+    // grant, with the closed handle still held and the image exposed.
+    let _ = client.poll(usize::MAX, |_| {});
+    let start = Instant::now();
+    while grants(&b) == held {
+        assert!(start.elapsed() < long, "no Detach at the driver");
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(grants(&b), held - 1);
+    assert_eq!(b.exposed_network_image(10, 3).as_ref(), Some(&image));
+    // The handle still says it is closed, and no second Detach follows.
+    let again = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+    assert!(again.closed_by_overrun.is_some(), "{again:?}");
+    let _ = client.poll(usize::MAX, |_| {});
+    for _ in 0..8 {
+        let _ = b.do_work().unwrap();
+    }
+    assert_eq!(grants(&b), held - 1);
+    drop(subscription);
+    drop(writer);
+    drop(client);
+    let _ = (a.close_network(), b.close_network());
+}
+
+/// karyos#1456, the close of a real network image read on one lane by a
+/// remote network subscription: the facade over a `RemoteClient`, whose
+/// `karyos:udp` subscription hears of the image and takes the image's
+/// own grant, so the reader's link in the client's session is marked as
+/// an image's. Optional under `RejoinPolicy::Close`, it reads one message
+/// and is then neither polled nor served while the publisher sends more
+/// than the image's terms. The poll that closes the image's reader sends
+/// nothing: the driver still counts the client's grant after its duty
+/// cycles. The client's next service sends the `Detach` and the driver
+/// ends the grant, with the application still holding the subscription
+/// and its image, and the image still exposed. The client runs on a
+/// thread of its own, since its calls wait for the driver, and does each
+/// step when this thread says so.
+#[test]
+fn a_remote_network_subscriptions_image_closed_by_its_rejoin_policy_is_detached_at_its_clients_next_service()
+ {
+    use std::sync::mpsc::{Receiver, TryRecvError, channel as signal};
+
+    use karyos_client::{Client, Context, RejoinPolicy, SubscriptionOptions};
+    use karyos_protocol::cnc::StreamId;
+
+    const LONG: Duration = Duration::from_secs(20);
+
+    /// The head of the image's lane: the end of what the receiver has.
+    fn head(driver: &mut IpcDriver, lane: crate::embedded::StreamHandle) -> u64 {
+        driver.stream(lane).unwrap().conductor.head().unwrap()
+    }
+
+    /// Runs both drivers until the client's thread says `what`.
+    fn awaited<T>(a: &mut EmbeddedDriver, b: &mut IpcDriver, from: &Receiver<T>, what: &str) -> T {
+        let start = Instant::now();
+        loop {
+            match from.try_recv() {
+                Ok(said) => return said,
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    panic!("the client's thread ended before {what}")
+                }
+            }
+            assert!(start.elapsed() < LONG, "no {what}");
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    let dir = dir("remote-image-close");
+    let (mut a, mut b) = (driver(ThreadingMode::Shared), ipc_driver(&dir));
+    let port = super::free_port();
+    let uri = format!("karyos:udp?endpoint=127.0.0.1:{port}");
+    let path = dir.to_path_buf();
+    let (placed_out, placed) = signal::<()>();
+    let (lapped, lapped_in) = signal::<()>();
+    let (closed_out, closed) = signal::<bool>();
+    let (serve, serve_in) = signal::<()>();
+    let (served_out, served) = signal::<()>();
+    let (end, end_in) = signal::<()>();
+    std::thread::scope(|scope| {
+        // Owned here, so a failed assertion drops them and ends the
+        // client's thread.
+        let (lapped, serve, end) = (lapped, serve, end);
+        let reader = scope.spawn(move || {
+            let mut client =
+                Client::connect(Context::builder().dir(path).timeout(LONG).build().unwrap())
+                    .unwrap();
+            let options = SubscriptionOptions::new(SubscriberRole::Optional, RejoinPolicy::Close);
+            let mut reading = client
+                .add_subscription_with(&uri, StreamId::new(10), options)
+                .unwrap();
+            // One message through: the image is the subscription's, and
+            // its reader is placed.
+            let (mut seen, start) = (0u32, Instant::now());
+            while seen == 0 {
+                assert!(start.elapsed() < LONG, "no first message");
+                let _ = client.poll();
+                let _ = reading
+                    .poll(|_, _| seen += 1, MessageLimit::new(8))
+                    .unwrap();
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            placed_out.send(()).unwrap();
+            // Neither polled nor served while the image is lapped.
+            lapped_in.recv().unwrap();
+            let polled = reading.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+            closed_out
+                .send(
+                    polled
+                        .stopped
+                        .is_some_and(|stop| stop.summary.closed_by_overrun.is_some()),
+                )
+                .unwrap();
+            // The client's next service, when asked.
+            serve_in.recv().unwrap();
+            let _ = client.poll();
+            served_out.send(()).unwrap();
+            end_in.recv().unwrap();
+            let images = reading.image_count();
+            drop(reading);
+            drop(client);
+            images
+        });
+        // The subscription is the driver's: the publication is added,
+        // and one message goes through.
+        let start = Instant::now();
+        while b.network_subscription_address(10).is_none() {
+            assert!(!reader.is_finished(), "the client's thread ended");
+            assert!(start.elapsed() < LONG, "no subscription");
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let publication = a
+            .add_network_publication(
+                aggregate(10, 3, 1),
+                &channel(std::net::SocketAddr::new(super::LOOPBACK, port)),
+            )
+            .unwrap();
+        let mut writer = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let (mut first, start) = (false, Instant::now());
+        loop {
+            match placed.try_recv() {
+                Ok(()) => break,
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => panic!("the client's thread ended"),
+            }
+            assert!(start.elapsed() < LONG, "no first message");
+            first = first
+                || matches!(
+                    writer.offer(b"first").unwrap(),
+                    OfferOutcome::Accepted { .. }
+                );
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let image = b.exposed_network_image(10, 3).unwrap();
+        let lane = image.streams().next().unwrap();
+        let remote = b
+            .clients
+            .iter()
+            .find(|slot| slot.ledger.is_some())
+            .map(|slot| slot.id())
+            .unwrap();
+        let grants = |b: &IpcDriver| b.ledger(remote).map_or(0, |ledger| ledger.grants().len());
+        let placed_at = head(&mut b, lane);
+        // Six terms of the image while the subscription is not polled:
+        // the receiver's window moves on without an optional reader
+        // (ADR-0100).
+        let payload = [7u8; 1000];
+        let lap = 6 * usize::try_from(MIN_TERM_LENGTH).unwrap();
+        let (mut sent, start) = (0usize, Instant::now());
+        while sent < lap {
+            assert!(start.elapsed() < LONG, "sent {sent}");
+            if matches!(
+                writer.offer(&payload).unwrap(),
+                OfferOutcome::Accepted { .. }
+            ) {
+                sent += payload.len();
+            }
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+        }
+        // Until the receiver has it all: the image's head is six terms
+        // past the reader, which is lapped whatever the host's pace.
+        let (past, start) = (placed_at + u64::try_from(lap).unwrap(), Instant::now());
+        while head(&mut b, lane) < past {
+            assert!(
+                start.elapsed() < LONG,
+                "received up to {} of {past}",
+                head(&mut b, lane)
+            );
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let held = grants(&b);
+        assert!(held >= 1, "{held}");
+        lapped.send(()).unwrap();
+        assert!(
+            awaited(&mut a, &mut b, &closed, "closing poll"),
+            "the poll did not close the image's reader"
+        );
+        // The poll that closed sent nothing: the grant is still counted
+        // after the driver's duty cycles.
+        for _ in 0..8 {
+            let _ = b.do_work().unwrap();
+        }
+        assert_eq!(grants(&b), held);
+        // The client's next service sends the Detach; the driver ends
+        // the grant, with the subscription still held and the image
+        // exposed.
+        serve.send(()).unwrap();
+        awaited(&mut a, &mut b, &served, "service");
+        let start = Instant::now();
+        while grants(&b) == held {
+            assert!(start.elapsed() < LONG, "no Detach at the driver");
+            let _ = b.do_work().unwrap();
+        }
+        assert_eq!(grants(&b), held - 1);
+        assert_eq!(b.exposed_network_image(10, 3).as_ref(), Some(&image));
+        for _ in 0..8 {
+            let _ = b.do_work().unwrap();
+        }
+        assert_eq!(grants(&b), held - 1);
+        // The subscription still has its image.
+        end.send(()).unwrap();
+        let start = Instant::now();
+        while !reader.is_finished() {
+            assert!(start.elapsed() < LONG, "the client's thread did not end");
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert_eq!(reader.join().unwrap(), 1);
+        drop(writer);
+    });
+    let _ = (a.close_network(), b.close_network());
+}

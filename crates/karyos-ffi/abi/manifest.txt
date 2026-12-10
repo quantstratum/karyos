@@ -57,6 +57,17 @@ struct karyos_message_info size=40 align=8
   session_id offset=28 size=4
   flags offset=32 size=4
   reserved offset=36 size=4
+struct karyos_poll_report size=56 align=8
+  size offset=0 size=4
+  kind offset=4 size=4
+  lane offset=8 size=4
+  session_id offset=12 size=4
+  image_id offset=16 size=8
+  from offset=24 size=8
+  to offset=32 size=8
+  resume offset=40 size=8
+  detail offset=48 size=4
+  reserved offset=52 size=4
 struct karyos_image_change size=64 align=8
   size offset=0 size=4
   session_id offset=4 size=4
@@ -367,6 +378,23 @@ const KARYOS_END_STREAM_REMOVED=3
 const KARYOS_END_REVOKED=4
 const KARYOS_END_CLOSED_BY_OVERRUN=5
 const KARYOS_END_OTHER=255
+const KARYOS_REPORT_NONE=0
+const KARYOS_REPORT_OVERRUN=1
+const KARYOS_REPORT_SKIPPED=2
+const KARYOS_REPORT_ABORTED=3
+const KARYOS_OVERRUN_RESUMED=1
+const KARYOS_OVERRUN_CLOSED=2
+const KARYOS_OVERRUN_RECOVERING=3
+const KARYOS_OVERRUN_OTHER=255
+const KARYOS_SKIP_MESSAGE_TOO_LARGE=1
+const KARYOS_SKIP_MISSING_END=2
+const KARYOS_SKIP_INTERRUPTED=3
+const KARYOS_SKIP_ORPHAN=4
+const KARYOS_SKIP_JOINED_MID_MESSAGE=5
+const KARYOS_SKIP_AFTER_LOSS=6
+const KARYOS_SKIP_LOCAL_GAP=7
+const KARYOS_SKIP_OTHER=255
+const KARYOS_POLL_REPORT_SIZE=56
 decl typedef void( *karyos_outcome_handler)(void *context, const struct karyos_outcome *outcome)
 decl typedef void( *karyos_message_handler)(void *context, const uint8_t *data, size_t length, const struct karyos_message_info *info)
 decl typedef void( *karyos_conflated_handler)(void *context, uint32_t key, const uint8_t *data, size_t length, uint64_t version, uint64_t freshness)
@@ -398,6 +426,7 @@ decl int32_t karyos_client_add_subscription_as(uint64_t client, const char *uri,
 decl int32_t karyos_publication_network_admission(uint64_t publication, uint32_t *admission)
 decl int32_t karyos_subscription_rejoin_state(uint64_t subscription, struct karyos_subscription_rejoin *state)
 decl int32_t karyos_subscription_poll(uint64_t subscription, karyos_message_handler handler, void *context, uint32_t limit, uint32_t *delivered)
+decl int32_t karyos_subscription_poll_with(uint64_t subscription, karyos_message_handler handler, void *context, uint32_t limit, uint32_t *delivered, struct karyos_poll_report *report)
 decl int32_t karyos_subscription_next_image_change(uint64_t subscription, struct karyos_image_change *change, uint32_t *has)
 decl int32_t karyos_subscription_image_changes_lost(uint64_t subscription, uint64_t *lost)
 decl int32_t karyos_subscription_close(uint64_t subscription)

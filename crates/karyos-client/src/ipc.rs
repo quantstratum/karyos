@@ -255,9 +255,12 @@ impl Session {
                 .collect()
         };
         // The handle's mapping is unmapped by this drop, then its `Detach`
-        // is sent: the predecessor of a move, or a failed successor.
+        // is sent: the predecessor of a move, a failed successor, or
+        // everything a subscription its rejoin policy closed held
+        // (karyos#1456). A link that left nothing costs one atomic load
+        // and no lock.
         for link in &live {
-            drop(link.take_retired());
+            let _ = link.drop_left();
         }
         for event in events {
             match event {
@@ -2948,6 +2951,62 @@ mod tests {
         assert_eq!(second.status(), LinkStatus::Current, "an image's link");
         session.serve_cutovers(vec![close(41)], false);
         assert_eq!(second.status(), LinkStatus::Closed);
+    }
+
+    /// karyos#1456: what a subscription its rejoin policy closed left in
+    /// its link is taken by the session's next service, which sends its
+    /// `Detach`, the handle still held: for a stream's subscription and
+    /// for an image's alike, since every handle the session makes has its
+    /// link in the registry. Nothing is sent before that service, and a
+    /// second service sends nothing more.
+    #[test]
+    fn a_service_detaches_what_a_closed_subscription_left_in_its_link() {
+        let (session, peer) = session();
+        let peer = OwnedFd::from(peer);
+        let request = Request::Subscription {
+            stream: STREAM,
+            lane: Lane::ZERO,
+            role: SubscriberRole::Required,
+        };
+        for (export, image) in [(21, false), (22, true)] {
+            let link = GenerationLink::new_remote();
+            session.links().push(RemoteLink {
+                registration: export,
+                publication: (40, 1),
+                request,
+                image,
+                generation: 0,
+                link: Arc::downgrade(&link),
+            });
+            session.state().live.push(export);
+            // The handle's close, in its poll: its export goes to its
+            // link.
+            link.close_leaving(
+                crate::generation::Retired {
+                    _handle: None,
+                    _export: Some(Export::new(Detach {
+                        session: Arc::clone(&session),
+                        export,
+                    })),
+                },
+                None,
+            );
+            assert!(
+                !ipc::readable(peer.as_fd()).unwrap(),
+                "a Detach sent by the close"
+            );
+            session.serve_cutovers(Vec::new(), false);
+            // Looked at before it is received, so that a service that
+            // sends nothing fails here and does not wait.
+            assert!(
+                ipc::readable(peer.as_fd()).unwrap(),
+                "no Detach at the service"
+            );
+            assert_eq!(receive(&peer).unwrap().0, Message::Detach { export });
+            assert!(session.state().live.is_empty(), "the export still live");
+            session.serve_cutovers(Vec::new(), false);
+            assert!(!ipc::readable(peer.as_fd()).unwrap(), "a second Detach");
+        }
     }
 
     /// A link whose handle is gone is forgotten at the next service.

@@ -33,7 +33,7 @@ use karyos_client::{
     ImageChange, MergeError, MessageInfo, MessageLimit, RejoiningSubscription, StreamId,
     Subscription, SubscriptionError, SubscriptionPoll,
 };
-use karyos_sys::log_buffer::SealReason;
+use karyos_sys::log_buffer::{SealReason, SkipReason};
 use karyos_sys::term_bytes::HeapTerms;
 
 use crate::api::client::{AnyClient, Ended, with_client};
@@ -119,6 +119,20 @@ impl Reader {
             #[cfg(target_os = "linux")]
             Self::RemoteRejoining(_) => 0,
             Self::EmbeddedRejoining(_) => 0,
+        }
+    }
+
+    /// The session id of the stream a `karyos:ipc` subscription reads, as
+    /// its messages carry it; 0 for a network subscription, whose images
+    /// each have their own. Read once, when the handle is made.
+    fn stream_session_id(&self) -> i32 {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Remote(subscription) => subscription.stream_session_id().unwrap_or(0),
+            Self::Embedded(subscription) => subscription.stream_session_id().unwrap_or(0),
+            #[cfg(target_os = "linux")]
+            Self::RemoteRejoining(rejoining) => rejoining.source().session_id,
+            Self::EmbeddedRejoining(rejoining) => rejoining.source().session_id,
         }
     }
 
@@ -264,6 +278,104 @@ fn summary_end(summary: &karyos_client::PollSummary) -> Option<End> {
     }
 }
 
+/// What a poll reported once, for `karyos_subscription_poll_with`
+/// (karyos#1455): an overrun, a skipped range or an aborted block of one
+/// lane, which the client's poll ends at. The poll that follows reads on
+/// after it, so it is told once, by the call that met it, or never.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Report {
+    /// What it reports.
+    pub(crate) kind: ReportKind,
+    /// The lane it is of.
+    pub(crate) lane: u8,
+    /// The session id of the image, or of a `karyos:ipc` subscription's
+    /// stream.
+    pub(crate) session_id: i32,
+    /// The image's attach id, as its image changes carry it; 0 for a
+    /// `karyos:ipc` subscription, which has no image.
+    pub(crate) image_id: u64,
+    /// The first position not delivered.
+    pub(crate) from: u64,
+    /// The end of the range known not delivered.
+    pub(crate) to: u64,
+    /// The position delivery goes on from.
+    pub(crate) resume: u64,
+}
+
+/// What a [`Report`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportKind {
+    /// An overrun, with what the rejoin policy did after it.
+    Overrun(Option<karyos_client::RejoinOutcome>),
+    /// A range of an image that delivers no message, and why.
+    Skipped(SkipReason),
+    /// A block its publisher claimed and aborted: no message is lost.
+    Aborted,
+}
+
+/// What `stop` reports once, if it does: its summary's overrun, skipped
+/// range or aborted block, in that order (a poll stops at the first, so a
+/// summary holds one), or else the gap of a recovery that fell back. A
+/// stop that is only an end (a seal, a revocation,
+/// a subscription already closed by its rejoin policy) reports none: an
+/// end has its own channels. `stream_session` names the stream of a
+/// `karyos:ipc` subscription, whose stops name no session.
+fn report_of(stop: &karyos_client::ImageStop, stream_session: i32) -> Option<Report> {
+    // A recovery from the Archive that failed: its first report, with
+    // `Replaying`, lost nothing yet; this is the gap its secondary policy
+    // was applied to, carried by that poll's stop alone.
+    let fallen_back = || {
+        stop.fallen_back.map(|gap| {
+            (
+                ReportKind::Overrun(stop.summary.rejoin),
+                gap.from,
+                gap.lost_to,
+                gap.resume,
+            )
+        })
+    };
+    let (kind, from, to, resume) = gap_of(&stop.summary).or_else(fallen_back)?;
+    Some(Report {
+        kind,
+        lane: stop.lane.map_or(0, karyos_sys::frame::Lane::get),
+        session_id: stop.session_id.unwrap_or(stream_session),
+        image_id: stop.image_id.unwrap_or(0),
+        from,
+        to,
+        resume,
+    })
+}
+
+/// The kind and the range `[from, to)` of what `summary` reports once,
+/// and where delivery goes on.
+fn gap_of(summary: &karyos_client::PollSummary) -> Option<(ReportKind, u64, u64, u64)> {
+    if let Some(overrun) = summary.overrun {
+        return Some((
+            ReportKind::Overrun(summary.rejoin),
+            overrun.from,
+            overrun.lost_to,
+            overrun.resume,
+        ));
+    }
+    // A range inside a stream never passes the end of the positions; one
+    // that did would be reported empty.
+    let end =
+        |position: u64, extent: u32| position.checked_add(u64::from(extent)).unwrap_or(position);
+    if let Some(skipped) = summary.skipped {
+        let to = end(skipped.position, skipped.extent);
+        return Some((
+            ReportKind::Skipped(skipped.reason),
+            skipped.position,
+            to,
+            to,
+        ));
+    }
+    summary.aborted.map(|aborted| {
+        let to = end(aborted.position, aborted.extent);
+        (ReportKind::Aborted, aborted.position, to, to)
+    })
+}
+
 /// A subscription handle's object.
 #[derive(Debug)]
 pub(crate) struct Entry {
@@ -283,6 +395,9 @@ pub(crate) struct Entry {
     /// once a poll saw it end: what the lane's image change carries
     /// ([`next_image_change`]). All `None` for any other subscription.
     lane_ends: [Option<End>; LANES],
+    /// The session id of a `karyos:ipc` subscription's stream, for its
+    /// reports ([`Report`]); 0 for a network subscription.
+    session_id: i32,
 }
 
 /// The lanes a stream can have.
@@ -454,6 +569,15 @@ fn insert(
         entry.client.remove_subscription(reader);
         return Err(status.into());
     }
+    // Read once, here: a cutover's successor is the same stream under a
+    // new geometry, whose session id is its predecessor's (the driver's
+    // `prepare_cutover` changes the term length and the spare slots
+    // alone, which its test
+    // `a_successor_keeps_its_streams_session_and_stream_ids` holds), so
+    // what each message reads from its buffer and this agree for the
+    // handle's life; and a subscription closed by its rejoin policy holds
+    // no mapping to read it from when its poll reports the overrun.
+    let session_id = reader.stream_session_id();
     let subscription = Entry {
         client,
         driver: entry.driver.clone(),
@@ -461,6 +585,7 @@ fn insert(
         copy,
         end: None,
         lane_ends: [None; LANES],
+        session_id,
     };
     match table().insert_or_return(subscription) {
         Ok(handle) => {
@@ -513,6 +638,26 @@ pub(crate) fn poll(
     limit: u32,
     handler: &mut dyn FnMut(&[u8], &MessageInfo),
 ) -> Result<u32, (Failure, u32)> {
+    poll_reporting(subscription, limit, handler, None)
+}
+
+/// [`poll`], which with a `report` also writes through it what the call
+/// reported once ([`Report`]), or `None`, and ends at it: the report
+/// follows the messages the call delivered and precedes every message of
+/// a later call. Without one it is [`poll`], which drops what is reported
+/// once, as before karyos#1455.
+///
+/// # Errors
+///
+/// As [`poll`]. A poll that ends a `karyos:ipc` subscription by its
+/// rejoin policy fails with its status and still writes the overrun's
+/// report.
+pub(crate) fn poll_reporting(
+    subscription: Handle,
+    limit: u32,
+    handler: &mut dyn FnMut(&[u8], &MessageInfo),
+    mut report: Option<&mut Option<Report>>,
+) -> Result<u32, (Failure, u32)> {
     table()
         .with(subscription, |entry| {
             if let Some(driver) = &entry.driver {
@@ -525,6 +670,7 @@ pub(crate) fn poll(
                 copy,
                 end,
                 lane_ends,
+                session_id,
                 ..
             } = entry;
             let mut delivered = 0u32;
@@ -575,13 +721,26 @@ pub(crate) fn poll(
                         {
                             *slot = Some(ended);
                         }
+                        // What this poll reported once is the caller's,
+                        // and ends the call: a second round could report
+                        // again, and this report would be lost.
+                        let reported = match report.as_deref_mut() {
+                            Some(out) => {
+                                *out = poll
+                                    .stopped
+                                    .as_ref()
+                                    .and_then(|stop| report_of(stop, *session_id));
+                                out.is_some()
+                            }
+                            None => false,
+                        };
                         if let Some(status) = stop_status(&poll, reader.is_network()) {
                             if end.is_none() {
                                 *end = end_of(&poll, reader.is_network());
                             }
                             return Err((Failure::from(status), delivered));
                         }
-                        if !poll.stopped_at_seal {
+                        if reported || !poll.stopped_at_seal {
                             break;
                         }
                     }
@@ -709,8 +868,9 @@ mod tests {
     /// network subscription, lane 0's as any lane's: nothing, `KARYOS_OK`,
     /// for an overrun the reader rejoined after, for a close by the rejoin
     /// policy and for the image's seal. The image changes report an end
-    /// and a join loss with their lane; nothing reports a rejoined overrun
-    /// to C. A stream subscription's end is a status.
+    /// and a join loss with their lane; a rejoined overrun is reported by
+    /// `karyos_subscription_poll_with` alone (karyos#1455). A stream
+    /// subscription's end is a status.
     #[test]
     fn a_network_subscriptions_stop_gives_no_status() {
         let with = |set: fn(&mut karyos_client::PollSummary)| {
@@ -734,5 +894,76 @@ mod tests {
             Some(Status::ClosedByOverrun.code())
         );
         assert_eq!(code(&sealed, false), Some(Status::Closed.code()));
+    }
+
+    /// karyos#1455: what a summary reports once, by kind, with its range
+    /// and where delivery goes on. A skipped range and an aborted block
+    /// end where their extent ends, and delivery goes on from there; an
+    /// overrun comes first and carries its own three positions. A summary
+    /// that only ends (a seal, a close by the rejoin policy) reports none.
+    #[test]
+    fn a_summary_reports_its_overrun_its_skipped_range_or_its_aborted_block() {
+        use karyos_client::{Aborted, Overrun, PollSummary, RejoinOutcome, SkipReason, Skipped};
+
+        let with = |set: fn(&mut PollSummary)| {
+            let mut summary = PollSummary::default();
+            set(&mut summary);
+            summary
+        };
+        let skipped = with(|summary| {
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Interrupted));
+        });
+        assert_eq!(
+            gap_of(&skipped),
+            Some((
+                ReportKind::Skipped(SkipReason::Interrupted),
+                4096,
+                4256,
+                4256
+            ))
+        );
+        let aborted = with(|summary| summary.aborted = Some(Aborted::new(640, 96)));
+        assert_eq!(gap_of(&aborted), Some((ReportKind::Aborted, 640, 736, 736)));
+        let overrun = with(|summary| {
+            summary.overrun = Some(Overrun::new(64, 128, 256));
+            summary.rejoin = Some(RejoinOutcome::ResumedAtHead);
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Orphan));
+            summary.aborted = Some(Aborted::new(640, 96));
+        });
+        assert_eq!(
+            gap_of(&overrun),
+            Some((
+                ReportKind::Overrun(Some(RejoinOutcome::ResumedAtHead)),
+                64,
+                128,
+                256
+            ))
+        );
+        let both = with(|summary| {
+            summary.skipped = Some(Skipped::new(4096, 160, SkipReason::Orphan));
+            summary.aborted = Some(Aborted::new(640, 96));
+        });
+        assert_eq!(
+            gap_of(&both),
+            Some((ReportKind::Skipped(SkipReason::Orphan), 4096, 4256, 4256))
+        );
+        // A range that would pass the end of the positions is reported
+        // empty, never wrapped.
+        let last = with(|summary| {
+            summary.skipped = Some(Skipped::new(u64::MAX, 8, SkipReason::MissingEnd));
+        });
+        assert_eq!(
+            gap_of(&last),
+            Some((
+                ReportKind::Skipped(SkipReason::MissingEnd),
+                u64::MAX,
+                u64::MAX,
+                u64::MAX
+            ))
+        );
+        let sealed = with(|summary| summary.closed = Some(64));
+        let closed = with(|summary| summary.closed_by_overrun = Some(Overrun::new(0, 64, 128)));
+        assert_eq!((gap_of(&sealed), gap_of(&closed)), (None, None));
+        assert_eq!(gap_of(&PollSummary::default()), None);
     }
 }

@@ -22,7 +22,10 @@
 use std::sync::Arc;
 
 use karyos_sys::frame::{EXTENSION_LENGTH, Lane};
-use karyos_sys::log_buffer::{LogBuffer, PollOutcome, SealReason, SkipReason, Subscription};
+use karyos_sys::log_buffer::{
+    LogBuffer, PollOutcome, ReleasedSubscription, SealReason, SkipReason, Subscription,
+};
+
 use karyos_sys::term_bytes::{HeapTerms, TermBytes};
 
 use karyos_protocol::frame::TraceExtension;
@@ -507,6 +510,16 @@ pub struct ClientSubscription<T: TermBytes = HeapTerms> {
     /// conductor that knows the stream's identity; boxed, since overruns
     /// are rare and the handle stays small.
     loss: Option<Box<LossReporter>>,
+    /// What the cell held, once a close by the rejoin policy freed it, in
+    /// a handle with no link: the mapping, which a poll never drops and
+    /// which nobody serves, kept until the handle is dropped. A handle
+    /// with a link leaves it there ([`GenerationLink::close_leaving`]).
+    husk: Option<ReleasedSubscription<Arc<LogBuffer<T>>>>,
+    /// The link of a subscription its rejoin policy closed, closed too:
+    /// this may be its last reference, which a poll never drops. What the
+    /// close left in it is the control path's to take; the link, memory
+    /// alone once emptied, goes with the handle.
+    closed_link: Option<Arc<GenerationLink<T>>>,
     /// The stream lease of a handle from the direct driver API, held only
     /// for its drop.
     _lease: Option<Lease>,
@@ -545,6 +558,8 @@ impl<T: TermBytes> ClientSubscription<T> {
             trace: None,
             invalid_extensions: InvalidExtensions::default(),
             loss: None,
+            husk: None,
+            closed_link: None,
             _lease: None,
             _export: None,
         }
@@ -637,8 +652,12 @@ impl<T: TermBytes> ClientSubscription<T> {
         self.link.as_ref()
     }
 
-    /// Wraps a subscription from the direct driver API; the handle keeps
-    /// the stream's lease until it is dropped.
+    /// Wraps a subscription from the direct driver API. The handle keeps
+    /// the stream's lease until it is dropped, or until its rejoin policy
+    /// closes it (karyos#1456): a closed handle with a generation link
+    /// leaves the lease in the link, and the driver's next duty cycle
+    /// ends it while the application may still hold the handle. With no
+    /// link the lease stays until the drop.
     #[must_use]
     pub fn with_lease(inner: Subscription<Arc<LogBuffer<T>>>, lease: Lease) -> Self {
         let mut subscription = Self::new(inner);
@@ -1032,22 +1051,54 @@ impl<T: TermBytes> ClientSubscription<T> {
         outcome
     }
 
-    /// The `close` policy: disposes of the whole live state at once. The
-    /// cell detaches (its last access, outside any loan), the generation
-    /// link closes for good and its offered successor is dropped, which
-    /// detaches its cell, then the link, the stream lease and a remote
-    /// grant's export are released; only the closure result stays.
+    /// The `close` policy: the subscription reads no more, and lets go of
+    /// its whole live state at once without dropping any of it, since
+    /// this is a poll (karyos#1456).
+    ///
+    /// Every cell it could hold a publisher with is freed here, each by
+    /// one atomic step: its own ([`Subscription::release`]; its last
+    /// access, outside any loan), and, in the link, the cell of a
+    /// successor it was offered and the cell of what the retired slot
+    /// holds. The generation link closes for good. What is left is memory
+    /// (the mappings and the copy buffer), a remote grant's export, whose
+    /// drop sends `Detach`, and the stream lease of a handle from the
+    /// direct driver API: it all goes into the link
+    /// ([`GenerationLink::close_leaving`]), where the control path that
+    /// serves the link takes it at its next look and drops it, the handle
+    /// still held: the driver's duty cycle for a handle in its process,
+    /// the client's session for a remote one. The handle keeps the link,
+    /// whose last reference this may be and which a poll never drops:
+    /// emptied, it is memory alone. The lease of a handle a client made is
+    /// its registration's (its origin's) and stays with the handle until
+    /// the application removes or drops it, as before the close.
+    ///
+    /// A handle with no link is served by nobody: it keeps what its cell
+    /// held, its copy buffer and its lease until it is dropped, which is
+    /// on the control path. So does, in its link, a handle whose driver or
+    /// whose client is gone. Only the closure result stays readable.
+    /// Never allocates or frees. Its one wait is the link's lock, which
+    /// `GenerationLink::close_leaving` takes and every other holder keeps
+    /// for a few assignments only, never across an unmap.
     pub(crate) fn close_by_overrun(&mut self, overrun: Overrun, outcome: RejoinOutcome) {
         let position = self.position();
-        drop(self.inner.take());
-        if let Some(link) = self.link.take() {
-            drop(link.close());
-            // A remote handle's predecessor or failed successor, if any.
-            drop(link.take_retired());
-        }
-        self._lease = None;
-        self._export = None;
+        let husk = self.inner.take().map(Subscription::release);
         self.closed = Some((overrun, outcome, position));
+        self.closed_link = self.link.take();
+        let Some(link) = self.closed_link.as_ref() else {
+            self.husk = husk;
+            return;
+        };
+        link.close_leaving(
+            Retired {
+                _handle: Some(RetiredHandle::Released {
+                    inner: husk,
+                    // An empty boxed slice owns nothing: no allocation.
+                    scratch: core::mem::take(&mut self.scratch),
+                }),
+                _export: self._export.take(),
+            },
+            self._lease.take(),
+        );
     }
 
     /// The poll reached the seal of the handle's mapping. With a link,
@@ -1055,19 +1106,42 @@ impl<T: TermBytes> ClientSubscription<T> {
     /// cutover (`Some(false)`); `None` when no successor will come.
     fn after_end(&mut self) -> Option<bool> {
         let link = self.link.as_ref()?;
-        let inner = self.inner.as_ref()?;
-        match link.next(inner.buffer().sealed_with_successor()) {
-            Next::Wait => Some(false),
+        let successor = self.inner.as_ref()?.buffer().sealed_with_successor();
+        // An in-process successor is taken, and the predecessor left,
+        // under one hold of the link's lock
+        // ([`GenerationLink::next_leaving`]): the predecessor's cell is
+        // freed here by one atomic step, and what it held, its mapping
+        // and its copy buffer, waits in the link's slot for the driver's
+        // duty cycle. Nothing is allocated, freed or unmapped
+        // (karyos#1456). Anything else comes back as it was found.
+        let (inner, scratch, base) = (&mut self.inner, &mut self.scratch, &mut self.base);
+        let other = link.next_leaving(successor, |next| match next {
             Next::Moved {
-                base,
-                successor: Successor::Subscription { inner, scratch },
+                base: moved_to,
+                successor:
+                    Successor::Subscription {
+                        inner: moved,
+                        scratch: copy,
+                    },
             } => {
-                // The predecessor's cell is detached by this drop.
-                self.inner = Some(inner);
-                self.scratch = scratch;
-                self.base = base;
-                Some(true)
+                let predecessor = inner.replace(moved).map(Subscription::release);
+                let left = Retired {
+                    _handle: Some(RetiredHandle::Released {
+                        inner: predecessor,
+                        scratch: core::mem::replace(scratch, copy),
+                    }),
+                    _export: None,
+                };
+                *base = moved_to;
+                (None, Some(left))
             }
+            other => (Some(other), None),
+        });
+        let Some(other) = other else {
+            return Some(true);
+        };
+        match other {
+            Next::Wait => Some(false),
             // A remote successor is activated here, without allocating; the
             // predecessor waits in the link for the control path.
             Next::Moved {
@@ -1191,6 +1265,8 @@ impl<T: TermBytes> ClientSubscription<T> {
             trace: parts.trace,
             invalid_extensions: InvalidExtensions::default(),
             loss: parts.loss,
+            husk: None,
+            closed_link: None,
             _lease: parts.lease,
             _export: parts.export,
         }
@@ -2147,6 +2223,628 @@ mod tests {
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 0);
         drop(link.take_retired());
         assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// The allocations (reallocations included) and the frees of `call`
+    /// on this thread, apart.
+    fn counted<R>(call: impl FnOnce() -> R) -> (R, (u64, u64)) {
+        let ((result, operations), allocations) =
+            karyos_sys::alloc_count::count_allocations(|| karyos_sys::alloc_count::count(call));
+        (result, (allocations, operations - allocations))
+    }
+
+    /// karyos#1456, the in-process cutover: a subscription of one lane
+    /// moves to the successor its link offers, and the poll that crosses
+    /// the seal neither allocates nor frees.
+    #[test]
+    fn an_in_process_subscription_moves_to_its_successor_and_frees_nothing() {
+        let (mut subscription, mut later) = testing::at_seal();
+        let max = later.offer();
+        let mut seen = None;
+        let (summary, counts) = counted(|| {
+            subscription
+                .poll(
+                    |bytes, info| seen = Some((bytes.len(), info.position)),
+                    MessageLimit::new(8),
+                )
+                .ok()
+        });
+        assert_eq!(counts, (0, 0), "the move's allocations and frees");
+        assert_eq!(summary.unwrap().delivered, 1);
+        assert_eq!(seen, Some((max as usize, testing::BASE)));
+    }
+
+    /// karyos#1456, closed at the seal: a subscription of one lane whose
+    /// in-process cutover the driver fenced ends at its seal, and neither
+    /// that poll nor a later one allocates or frees.
+    #[test]
+    fn an_in_process_subscription_whose_cutover_was_fenced_ends_and_frees_nothing() {
+        let (mut subscription, later) = testing::at_seal();
+        later.fence();
+        for _ in 0..2 {
+            let (summary, counts) =
+                counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+            assert_eq!(counts, (0, 0), "the end's allocations and frees");
+            assert!(summary.unwrap().closed.is_some());
+        }
+    }
+
+    /// One mapping of a stream in the tests of two cutovers: its buffer,
+    /// its conductor and its publication.
+    struct Mapping {
+        buffer: Arc<LogBuffer>,
+        conductor: karyos_sys::log_buffer::Conductor<Arc<LogBuffer>>,
+        publication: karyos_sys::log_buffer::Publication<Arc<LogBuffer>>,
+    }
+
+    fn mapping() -> Mapping {
+        let buffer = buffer();
+        let conductor = buffer.conductor_owned().unwrap();
+        let publication = buffer.publication_owned().unwrap().unwrap();
+        Mapping {
+            buffer,
+            conductor,
+            publication,
+        }
+    }
+
+    /// The driver's side of a cutover from `from` to `to` at `base`, and
+    /// nothing more of the driver: a last message, the seal and its
+    /// position, the link pending, the successor's cell and copy buffer,
+    /// a first message, and the offer. It never looks at the link's flag.
+    fn cut_over(link: &GenerationLink, from: &mut Mapping, to: &mut Mapping, base: u64) {
+        let _ = from
+            .publication
+            .append(b"last", AppendOptions::default())
+            .unwrap();
+        from.conductor.seal_for_cutover().unwrap();
+        // The writer sees the seal, which completes it.
+        assert_eq!(
+            from.publication
+                .append(b"late", AppendOptions::default())
+                .unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        assert!(link.set_pending());
+        // The seal's position: what the driver waits for before it offers.
+        let _ = from.conductor.duty_cycle().unwrap();
+        let inner = to.conductor.subscribe(Role::Required).unwrap();
+        let scratch = vec![0u8; to.buffer.max_message_length() as usize].into_boxed_slice();
+        let _ = to
+            .publication
+            .append(b"first", AppendOptions::default())
+            .unwrap();
+        assert!(
+            link.offer(base, Successor::Subscription { inner, scratch })
+                .is_ok()
+        );
+    }
+
+    /// karyos#1456: a handle nobody services moves twice, and its driver
+    /// does nothing between the two moves but the second cutover itself:
+    /// no duty cycle looks at the link. Neither move allocates, frees or
+    /// waits. Each leaves its predecessor in the link's slot, which holds
+    /// one entry: the slot is empty at the second move because the offer
+    /// of the second successor emptied it, on the driver's side. The
+    /// first predecessor's mapping is given up by that offer and the
+    /// second one's by the driver's next look.
+    #[test]
+    fn a_subscription_moves_twice_with_no_duty_cycle_between_and_frees_nothing() {
+        let (mut first, mut second, mut third) = (mapping(), mapping(), mapping());
+        let link = GenerationLink::new();
+        let inner = first.conductor.subscribe(Role::Required).unwrap();
+        let cell = inner.cell();
+        let mut subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        // Each mapping as held with its reader on it: by the test, its
+        // conductor, its publication and the reader.
+        let held = Arc::strong_count(&first.buffer);
+        assert!(first.conductor.cell_position(cell).is_some());
+        // The reader's polls alone, each counted, with nothing done on
+        // the driver's side between them: what three of them delivered.
+        let poll = |subscription: &mut ClientSubscription| {
+            let (mut delivered, mut bytes) = (0u32, 0usize);
+            for _ in 0..3 {
+                let (summary, counts) = counted(|| {
+                    subscription
+                        .poll(|message, _| bytes += message.len(), MessageLimit::new(8))
+                        .ok()
+                });
+                assert_eq!(counts, (0, 0), "a move's allocations and frees");
+                delivered += summary.unwrap().delivered;
+            }
+            (delivered, bytes)
+        };
+
+        cut_over(&link, &mut first, &mut second, 1 << 20);
+        // The last message of the predecessor and the first of the
+        // successor: it did not wait for anyone.
+        assert_eq!(poll(&mut subscription), (2, 9));
+        assert_eq!(subscription.position() >> 20, 1);
+        // The predecessor's cell is free, and its mapping still held by
+        // what the move left.
+        assert_eq!(first.conductor.cell_position(cell), None);
+        assert_eq!(Arc::strong_count(&first.buffer), held);
+
+        // No look at the link: the driver's next step is the next cutover.
+        cut_over(&link, &mut second, &mut third, 2 << 20);
+        assert_eq!(
+            Arc::strong_count(&first.buffer),
+            held - 1,
+            "the offer left the first predecessor in the slot"
+        );
+        assert_eq!(poll(&mut subscription), (2, 9));
+        assert_eq!(subscription.position() >> 20, 2);
+        assert_eq!(Arc::strong_count(&second.buffer), held);
+        // The driver's look: the flag is set, the entry taken.
+        assert!(link.drop_left());
+        assert_eq!(Arc::strong_count(&second.buffer), held - 1);
+        assert!(!link.drop_left());
+        assert_eq!(Arc::strong_count(&third.buffer), held);
+    }
+
+    /// What the link of [`lapped`] holds when the reader is lapped.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Held {
+        /// An in-process successor, offered and never moved to.
+        Offered,
+        /// Nothing: the driver fenced the cutover.
+        Fenced,
+        /// A remote grant's successor, prepared and never activated.
+        Prepared,
+    }
+
+    /// An optional reader under `Close`, lapped, with an export and a
+    /// stream lease, whose link holds `Held`: the fixture of the close
+    /// tests.
+    struct Lapped {
+        subscription: ClientSubscription,
+        /// The control path's end of the link, weak as the driver and a
+        /// client's session hold it: the handle's reference is the last.
+        link: std::sync::Weak<GenerationLink>,
+        buffers: [Arc<LogBuffer>; 2],
+        conductors: [karyos_sys::log_buffer::Conductor<Arc<LogBuffer>>; 2],
+        /// The drops of the handle's export, and of the prepared
+        /// successor's.
+        detached: [Arc<std::sync::atomic::AtomicUsize>; 2],
+        /// The stream's leases: the handle's is the only one.
+        leases: Arc<crate::link::StreamLeases>,
+        /// The successor's cell, registered for export 7 ([`Held::Prepared`]).
+        cell: Option<usize>,
+        _publication: karyos_sys::log_buffer::Publication<Arc<LogBuffer>>,
+    }
+
+    impl Lapped {
+        /// The references to each buffer.
+        fn held(&self) -> [usize; 2] {
+            self.buffers.each_ref().map(Arc::strong_count)
+        }
+
+        /// The drops of each export.
+        fn detached(&self) -> [usize; 2] {
+            self.detached
+                .each_ref()
+                .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        }
+
+        /// One counted poll: it reports the close and neither allocates
+        /// nor frees.
+        fn poll(&mut self) -> Overrun {
+            let subscription = &mut self.subscription;
+            let (summary, counts) =
+                counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+            assert_eq!(counts, (0, 0), "the poll's allocations and frees");
+            let summary = summary.unwrap();
+            assert_eq!(summary.rejoin, Some(RejoinOutcome::Closed));
+            summary.closed_by_overrun.unwrap()
+        }
+
+        /// The control path's look at the link, as the driver's duty
+        /// cycle and a client's session make it: whether it found
+        /// something.
+        fn look(&self) -> bool {
+            self.link.upgrade().is_some_and(|link| link.drop_left())
+        }
+    }
+
+    fn lapped(held: Held) -> Lapped {
+        // [`buffer`] with the spare slot an optional reader's credit
+        // needs, and one subscriber cell: a second reader registers only
+        // once the first one's cell is free.
+        let roomy = || {
+            let mut config = *buffer().config();
+            config.spare_slots = 3;
+            config.max_subscribers = 1;
+            Arc::new(LogBuffer::new(config).unwrap())
+        };
+        let buffers: [Arc<LogBuffer>; 2] = [roomy(), roomy()];
+        let mut conductors = buffers
+            .each_ref()
+            .map(|buffer| buffer.conductor_owned().unwrap());
+        let [first, second] = &buffers;
+        let [conductor, second_conductor] = &mut conductors;
+        let link = if held == Held::Prepared {
+            GenerationLink::new_remote()
+        } else {
+            GenerationLink::new()
+        };
+        let detached = [(); 2].map(|()| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let leases = Arc::new(crate::link::StreamLeases::default());
+        let lease = Lease::acquire(&leases, &Arc::new(crate::link::LeaseEnd::default()));
+        let subscription =
+            ClientSubscription::with_lease(conductor.subscribe(Role::Optional).unwrap(), lease)
+                .with_generation(Arc::clone(&link), 0)
+                .unwrap()
+                .with_rejoin(RejoinPolicy::Close)
+                .with_export(Export::new(DropMark(Arc::clone(&detached[0]))));
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        let mut cell = None;
+        match held {
+            Held::Offered => {
+                assert!(link.set_pending());
+                let inner = second_conductor.subscribe(Role::Optional).unwrap();
+                assert!(
+                    link.offer(1 << 20, Successor::Subscription { inner, scratch })
+                        .is_ok()
+                );
+            }
+            Held::Fenced => {
+                assert!(link.set_pending());
+                assert!(link.fence().is_none());
+            }
+            Held::Prepared => {
+                let registered = second_conductor
+                    .register_subscriber(Role::Optional, 7)
+                    .unwrap();
+                let prepared =
+                    Subscription::prepare_adopt(Arc::clone(second), registered, Role::Optional, 7)
+                        .unwrap();
+                assert!(
+                    link.offer(
+                        1 << 20,
+                        Successor::PreparedSubscription {
+                            prepared,
+                            scratch,
+                            export: Export::new(DropMark(Arc::clone(&detached[1]))),
+                        },
+                    )
+                    .is_ok()
+                );
+                cell = Some(registered);
+            }
+        }
+        let mut publication = first.publication_owned().unwrap().unwrap();
+        for _ in 0..300 {
+            let _ = publication.append(&[1; 3000], AppendOptions::default());
+            let _ = conductor.duty_cycle().unwrap();
+        }
+        let weak = Arc::downgrade(&link);
+        drop(link);
+        Lapped {
+            subscription,
+            link: weak,
+            buffers,
+            conductors,
+            detached,
+            leases,
+            cell,
+            _publication: publication,
+        }
+    }
+
+    /// karyos#1456, the close by the rejoin policy, and every poll after
+    /// it: an optional reader under `Close` is lapped while its link
+    /// holds a successor it never moved to, and it holds an export and a
+    /// stream lease. The poll that closes neither allocates nor frees,
+    /// sends no `Detach`, gives up no mapping, ends no lease and keeps
+    /// the link; and it frees both readers' cells, with no later poll:
+    /// each buffer registers its one subscriber again. Later polls say
+    /// the same and touch nothing. The control path's next look at the
+    /// link, the handle still held, gives up both mappings, sends the
+    /// `Detach` and ends the lease. The handle then holds nothing more to
+    /// give up: its drop changes none of it.
+    #[test]
+    fn a_close_by_the_rejoin_policy_frees_its_cells_and_the_next_look_takes_the_rest() {
+        let mut lapped = lapped(Held::Offered);
+        let held = lapped.held();
+        for conductor in &mut lapped.conductors {
+            assert!(
+                conductor.subscribe(Role::Optional).is_err(),
+                "a cell was free before the close"
+            );
+        }
+        let overrun = lapped.poll();
+        // Both cells were freed by the poll that closed.
+        for conductor in &mut lapped.conductors {
+            drop(conductor.subscribe(Role::Optional).unwrap());
+        }
+        for _ in 0..3 {
+            assert_eq!(lapped.poll(), overrun);
+        }
+        assert_eq!(lapped.detached(), [0, 0], "a Detach sent in a poll");
+        assert_eq!(lapped.held(), held, "a mapping given up in a poll");
+        assert_eq!(lapped.leases.live(), 1, "the lease ended in a poll");
+        assert!(
+            lapped.link.upgrade().is_some(),
+            "the link dropped in a poll"
+        );
+        assert!(lapped.subscription.generation_link().is_none());
+        // The look, the handle still held.
+        assert!(lapped.look());
+        assert_eq!(lapped.detached(), [1, 0]);
+        assert_eq!(lapped.held(), [held[0] - 1, held[1] - 1]);
+        assert_eq!(lapped.leases.live(), 0, "the look kept the lease");
+        assert_eq!(lapped.poll(), overrun);
+        assert!(!lapped.look(), "a second look found something");
+        let before = (lapped.detached(), lapped.held());
+        let Lapped {
+            subscription,
+            link,
+            buffers,
+            detached,
+            ..
+        } = lapped;
+        drop(subscription);
+        assert_eq!(
+            (
+                detached
+                    .each_ref()
+                    .map(|count| count.load(std::sync::atomic::Ordering::Relaxed)),
+                buffers.each_ref().map(Arc::strong_count)
+            ),
+            before
+        );
+        assert!(link.upgrade().is_none());
+    }
+
+    /// karyos#1456, the close of a handle nobody serves, its driver or
+    /// its client being gone: what the close left waits in the link,
+    /// which the handle keeps, and all of it goes when the handle is
+    /// dropped, on the control path.
+    #[test]
+    fn a_closed_subscription_nobody_serves_gives_everything_up_at_its_drop() {
+        let mut lapped = lapped(Held::Offered);
+        let held = lapped.held();
+        let _ = lapped.poll();
+        let Lapped {
+            subscription,
+            link,
+            buffers,
+            detached,
+            leases,
+            ..
+        } = lapped;
+        assert_eq!(leases.live(), 1);
+        assert_eq!(buffers.each_ref().map(Arc::strong_count), held);
+        drop(subscription);
+        assert_eq!(detached[0].load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            buffers.each_ref().map(Arc::strong_count),
+            [held[0] - 1, held[1] - 1]
+        );
+        assert_eq!(leases.live(), 0);
+        assert!(link.upgrade().is_none());
+    }
+
+    /// karyos#1456, the close of a handle with no link, which no driver
+    /// and no client made: the poll that closes frees its cell and
+    /// neither allocates nor frees, and the handle keeps the mapping
+    /// until it is dropped.
+    #[test]
+    fn a_closed_subscription_with_no_link_keeps_its_mapping_until_it_is_dropped() {
+        let mut config = *buffer().config();
+        config.spare_slots = 3;
+        config.max_subscribers = 1;
+        let first = Arc::new(LogBuffer::new(config).unwrap());
+        let mut conductor = first.conductor_owned().unwrap();
+        let mut subscription =
+            ClientSubscription::new(conductor.subscribe(Role::Optional).unwrap())
+                .with_rejoin(RejoinPolicy::Close);
+        let mut publication = first.publication_owned().unwrap().unwrap();
+        for _ in 0..300 {
+            let _ = publication.append(&[1; 3000], AppendOptions::default());
+            let _ = conductor.duty_cycle().unwrap();
+        }
+        let held = Arc::strong_count(&first);
+        for _ in 0..2 {
+            let (summary, counts) =
+                counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+            assert_eq!(counts, (0, 0), "the poll's allocations and frees");
+            assert!(summary.unwrap().closed_by_overrun.is_some());
+        }
+        drop(conductor.subscribe(Role::Optional).unwrap());
+        assert_eq!(Arc::strong_count(&first), held);
+        drop(subscription);
+        assert_eq!(Arc::strong_count(&first), held - 1);
+    }
+
+    /// karyos#1456, the close when the driver had fenced the cutover: the
+    /// link holds no successor, and the close is the same: the look gives
+    /// up the handle's mapping, its export and its lease, and nothing of
+    /// the successor's buffer.
+    #[test]
+    fn a_close_after_a_fenced_cutover_leaves_its_own_to_the_next_look() {
+        let mut lapped = lapped(Held::Fenced);
+        let held = lapped.held();
+        let overrun = lapped.poll();
+        assert_eq!((lapped.detached(), lapped.held()), ([0, 0], held));
+        drop(lapped.conductors[0].subscribe(Role::Optional).unwrap());
+        assert_eq!(lapped.poll(), overrun);
+        assert_eq!(lapped.leases.live(), 1);
+        assert!(lapped.look());
+        assert_eq!(lapped.detached(), [1, 0]);
+        assert_eq!(lapped.held(), [held[0] - 1, held[1]]);
+        assert_eq!(lapped.leases.live(), 0);
+    }
+
+    /// karyos#1456, the close while a remote grant's successor is offered,
+    /// prepared and never activated. Its cell is the driver's
+    /// registration for the successor's export, which the driver ends
+    /// only at that export's `Detach`: the poll that closes frees the
+    /// cell itself, by adopting it and letting it go, and keeps the
+    /// export, so no `Detach` of either grant is sent in the poll. The
+    /// cell is then another subscriber's to take, before the late
+    /// `Detach`: the driver's end of the old registration finds the cell
+    /// another's and leaves it alone, and the new holder reads on. The
+    /// session's look gives up both mappings and sends both `Detach`.
+    #[test]
+    fn a_close_with_a_prepared_successor_frees_its_cell_and_a_late_detach_spares_the_next_holder() {
+        let mut lapped = lapped(Held::Prepared);
+        let held = lapped.held();
+        let cell = lapped.cell.unwrap();
+        let _ = lapped.poll();
+        assert_eq!((lapped.detached(), lapped.held()), ([0, 0], held));
+        // The successor's only cell, free before its `Detach`: the next
+        // subscriber takes it.
+        let inner = lapped.conductors[1]
+            .subscribe_as(Role::Optional, false, 8)
+            .unwrap();
+        assert_eq!(inner.cell(), cell);
+        let mut next = ClientSubscription::new(inner);
+        // The look: both mappings given up, both `Detach` sent.
+        assert!(lapped.look());
+        assert_eq!(lapped.detached(), [1, 1]);
+        // The driver serves the late `Detach` of export 7: the cell is
+        // export 8's now.
+        assert!(!lapped.conductors[1].end_subscriber(cell, 7));
+        let mut publication = lapped.buffers[1].publication_owned().unwrap().unwrap();
+        let _ = publication
+            .append(b"to the next holder", AppendOptions::default())
+            .unwrap();
+        let mut seen = Vec::new();
+        let summary = next
+            .poll(|bytes, _| seen.push(bytes.to_vec()), MessageLimit::new(8))
+            .unwrap();
+        assert_eq!((summary.delivered, summary.revoked), (1, None));
+        assert_eq!(seen, vec![b"to the next holder".to_vec()]);
+    }
+
+    /// karyos#1456, the close of a remote handle that moved and whose
+    /// client has not served its link since: the link's slot still holds
+    /// the predecessor with its cell, as a remote move leaves it. The
+    /// poll that closes frees that cell with the handle's own, each by
+    /// one atomic step, sends no `Detach` and neither allocates nor
+    /// frees. The session's look then gives up both mappings and sends
+    /// both `Detach`.
+    #[test]
+    fn a_close_after_a_remote_move_frees_the_cell_its_link_kept() {
+        let roomy = || {
+            let mut config = *buffer().config();
+            config.spare_slots = 3;
+            Arc::new(LogBuffer::new(config).unwrap())
+        };
+        let (first, second) = (roomy(), roomy());
+        let mut first_conductor = first.conductor_owned().unwrap();
+        let mut second_conductor = second.conductor_owned().unwrap();
+        let link = GenerationLink::new_remote();
+        let detached = [(); 2].map(|()| Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let sent = || {
+            detached
+                .each_ref()
+                .map(|count| count.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let inner = first_conductor.subscribe(Role::Optional).unwrap();
+        let kept = inner.cell();
+        let mut subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap()
+            .with_rejoin(RejoinPolicy::Close)
+            .with_export(Export::new(DropMark(Arc::clone(&detached[0]))));
+        // The cutover, as the driver makes it for a remote grant.
+        let mut last = first.publication_owned().unwrap().unwrap();
+        let _ = last.append(b"last", AppendOptions::default()).unwrap();
+        first_conductor.seal_for_cutover().unwrap();
+        assert_eq!(
+            last.append(b"late", AppendOptions::default()).unwrap(),
+            karyos_sys::log_buffer::AppendOutcome::Closed
+        );
+        let _ = first_conductor.duty_cycle().unwrap();
+        let cell = second_conductor
+            .register_subscriber(Role::Optional, 7)
+            .unwrap();
+        let prepared =
+            Subscription::prepare_adopt(Arc::clone(&second), cell, Role::Optional, 7).unwrap();
+        let scratch = vec![0u8; second.max_message_length() as usize].into_boxed_slice();
+        assert!(
+            link.offer(
+                1 << 20,
+                Successor::PreparedSubscription {
+                    prepared,
+                    scratch,
+                    export: Export::new(DropMark(Arc::clone(&detached[1]))),
+                },
+            )
+            .is_ok()
+        );
+        let mut publication = second.publication_owned().unwrap().unwrap();
+        let _ = publication
+            .append(b"first", AppendOptions::default())
+            .unwrap();
+        let mut bytes = 0usize;
+        for _ in 0..3 {
+            let _ = subscription
+                .poll(|message, _| bytes += message.len(), MessageLimit::new(8))
+                .unwrap();
+        }
+        assert_eq!(bytes, 9, "it moved to its successor");
+        // No service ran: the slot holds the predecessor with its cell.
+        assert!(first_conductor.cell_position(kept).is_some());
+        assert!(second_conductor.cell_position(cell).is_some());
+        let held = [Arc::strong_count(&first), Arc::strong_count(&second)];
+        // Lapped on the successor.
+        for _ in 0..300 {
+            let _ = publication.append(&[1; 3000], AppendOptions::default());
+            let _ = second_conductor.duty_cycle().unwrap();
+        }
+        let (summary, counts) = counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+        assert_eq!(counts, (0, 0), "the poll's allocations and frees");
+        assert!(summary.unwrap().closed_by_overrun.is_some());
+        assert_eq!(
+            first_conductor.cell_position(kept),
+            None,
+            "the cell of the predecessor the link kept"
+        );
+        assert_eq!(second_conductor.cell_position(cell), None);
+        assert_eq!(sent(), [0, 0], "a Detach sent in the poll");
+        assert_eq!(
+            [Arc::strong_count(&first), Arc::strong_count(&second)],
+            held
+        );
+        // The session's look, the handle still held.
+        assert!(link.drop_left());
+        assert_eq!(sent(), [1, 1]);
+        assert_eq!(
+            [Arc::strong_count(&first), Arc::strong_count(&second)],
+            [held[0] - 1, held[1] - 1]
+        );
+        assert!(!link.drop_left());
+    }
+
+    /// karyos#1456, revoked: a subscription of one lane whose participant
+    /// the driver revoked reports it at every poll, and no poll allocates
+    /// or frees.
+    #[test]
+    fn a_revoked_subscription_frees_nothing_in_the_poll() {
+        let first = buffer();
+        let mut conductor = first.conductor_owned().unwrap();
+        let link = GenerationLink::new();
+        let inner = conductor.subscribe_as(Role::Required, false, 7).unwrap();
+        let cell = inner.cell();
+        let mut subscription = ClientSubscription::new(inner)
+            .with_generation(Arc::clone(&link), 0)
+            .unwrap();
+        assert!(
+            conductor
+                .revoke_participant(cell, 7, karyos_sys::log_buffer::LossPolicy::Abort)
+                .is_ok()
+        );
+        for _ in 0..2 {
+            let (summary, counts) =
+                counted(|| subscription.poll(|_, _| {}, MessageLimit::new(8)).ok());
+            assert_eq!(counts, (0, 0), "the revocation's allocations and frees");
+            assert!(summary.unwrap().revoked.is_some());
+        }
     }
 
     /// A holding poll never moves to a successor offered after the caller

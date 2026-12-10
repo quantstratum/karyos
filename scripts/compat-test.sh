@@ -22,7 +22,18 @@
 #              (scripts/compat-probe/c_abi.c): the header's version rule,
 #              then a driver through the calls both share and, from the
 #              header of 0.1.9, a subscription added with that header's
-#              options, which reads lane 0
+#              options, which reads lane 0, and an overrun read through
+#              that header's poll: karyos_subscription_poll answers
+#              KARYOS_OK, and a header that declares
+#              karyos_subscription_poll_with reads the report
+#              (karyos#1455). The two crossed pairs never run this
+#              tree's header on this tree's library, so that pair runs
+#              as a control and must read the report. The probe
+#              references that function weakly, so that it still links
+#              to the older library and this header's version rule is
+#              what refuses it: a client that references the function
+#              as the header declares it does not link to a library
+#              without it
 # A case whose observation differs from the matrix fails the run. An entry
 # the matrix leaves not_covered prints what was observed, so it can be
 # recorded.
@@ -188,8 +199,11 @@ for pair in "new new" "old old" "new old" "old new"; do
     fi
 done
 
-# C ABI: a client of one build's header on the other build's library.
-for pair in "new old" "old new"; do
+# C ABI: a client of one build's header on the other build's library, and
+# this tree's header on its own library first as the control: the one pair
+# in which the header declares karyos_subscription_poll_with and the
+# library has it, so the one that reads an overrun's report (karyos#1455).
+for pair in "new new" "new old" "old new"; do
     read -r a b <<<"$pair"
     set -- "$a" "$b"
     client="/tmp/c-abi-$1-on-$2"
@@ -197,6 +211,17 @@ for pair in "new old" "old new"; do
         /new/scripts/compat-probe/c_abi.c -o "$client" \
         -L"/target/$2/release" -lkaryos_ffi -Wl,-rpath,"/target/$2/release"
     line="$("$client")"
+    if [ "$1" = "$2" ]; then
+        case "$line" in
+            "c_abi ok "*"an overrun reported by karyos_subscription_poll_with: lane 0, "*)
+                outcome=interoperate ;;
+            *) outcome=misbehave ;;
+        esac
+        printf '%-10s %-14s -> %-14s %-12s %s  [%s]\n' c_abi "$(name "$1")" "$(name "$2")" \
+            "$outcome" "control" "$line"
+        [ "$outcome" = interoperate ] || failures=$((failures + 1))
+        continue
+    fi
     case "$line" in
         "c_abi ok "*) check c_abi "$1" "$2" interoperate "$line" ;;
         "c_abi refused "*) check c_abi "$1" "$2" refuse "$line" ;;

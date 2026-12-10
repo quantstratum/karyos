@@ -29,7 +29,7 @@ thiserror.workspace = true
 # hashing (no randomness), the token and key set JSON, and `hyper`'s
 # `client` above for the issuer's discovery document and key set.
 graviola = { version = "=0.4.2", default-features = false }
-serde = { version = "=1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "=1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 
 [dev-dependencies]

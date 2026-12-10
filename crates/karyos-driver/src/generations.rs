@@ -408,7 +408,28 @@ impl<T: StreamTerms> Stream<T> {
     /// Forgets dropped or fenced members and predecessors nothing references
     /// any more (the driver holds two references: the buffer and its
     /// conductor).
+    ///
+    /// Before that, drops what the handles left in their links
+    /// (karyos#1456): a subscriber's poll neither frees nor unmaps, so
+    /// the predecessor it moved from waits there, its cell already free,
+    /// holding the predecessor mapping; and a subscriber its rejoin
+    /// policy closed leaves there everything it held, the mapping and,
+    /// for a handle from the driver's own API, the stream lease. Every
+    /// link the driver made is looked at while its handle lives, a
+    /// member of the current mapping or not: a link the driver fenced,
+    /// or one that closed around a cutover, is no member and may still
+    /// leave something. A link that left nothing costs one atomic load
+    /// and no lock ([`GenerationLink::drop_left`]); the predecessor is
+    /// then counted below without that reference, in the same duty
+    /// cycle.
     pub(crate) fn forget_unused(&mut self, charged: &[(u64, u64, u32)]) {
+        self.handles.retain(|link| match link.upgrade() {
+            Some(link) => {
+                let _ = link.drop_left();
+                true
+            }
+            None => false,
+        });
         self.members.retain(|member| {
             member
                 .link
@@ -772,6 +793,242 @@ mod tests {
             }
         }
         assert_eq!(driver.readiness(), Readiness::Ready);
+    }
+
+    /// karyos#1455: a successor is its stream under a new geometry and
+    /// nothing else. Its session id and its stream id are its
+    /// predecessor's, so a handle that read them once names the stream
+    /// its messages come from after any number of cutovers (the C ABI's
+    /// poll report does).
+    #[test]
+    fn a_successor_keeps_its_streams_session_and_stream_ids() {
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        let before = driver.active_stream_mut(handle).unwrap().config;
+        let wider = Reconfiguration {
+            term_length: TermLength::try_new(2 * MIN_TERM_LENGTH).unwrap(),
+            spare_slots: 5,
+        };
+        let generation = driver.reconfigure_stream(handle, wider).unwrap();
+        let target = driver.active_stream_mut(handle).unwrap();
+        assert_eq!(target.generation.get(), generation.get());
+        let after = target.config;
+        assert_eq!(
+            (after.term_length.get(), after.spare_slots),
+            (2 * MIN_TERM_LENGTH, 5)
+        );
+        assert_eq!(
+            (after.session_id, after.stream_id),
+            (before.session_id, before.stream_id)
+        );
+        assert_eq!((after.session_id, after.stream_id), (1, 2));
+    }
+
+    /// karyos#1456: a subscriber from the driver's own API, which no
+    /// client services, crosses three cutovers. Each move is made by the
+    /// reader's polls with no duty cycle of the driver between the
+    /// cutover and the move, and never waits. What the move left in the
+    /// reader's link holds the predecessor mapping, which the stream
+    /// retains meanwhile; one duty cycle reads the link's flag, takes
+    /// the entry and frees the predecessor, so that the stream never
+    /// keeps a sealed mapping until its next cutover.
+    #[test]
+    fn a_host_subscriber_crosses_cutovers_and_a_duty_cycle_frees_each_predecessor() {
+        use karyos_client::MessageLimit;
+
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        assert!(driver.startup_complete());
+        let mut reader = driver.subscribe(handle, Role::Optional).unwrap();
+        let mut writer = driver.concurrent_publication(handle).unwrap();
+        let link = Arc::clone(reader.generation_link().unwrap());
+        for round in 0..3u8 {
+            let _ = writer.offer(&[round]).unwrap();
+            let _ = driver
+                .reconfigure_stream(handle, reconfiguration())
+                .unwrap();
+            // The writer meets the seal and moves.
+            let _ = writer.offer(&[round, round]);
+            let _ = writer.offer(&[round, round]);
+            let mut bytes = 0usize;
+            for _ in 0..4 {
+                let _ = reader
+                    .poll(|message, _| bytes += message.len(), MessageLimit::new(8))
+                    .unwrap();
+            }
+            // The predecessor's message and the successor's: it moved.
+            assert!(bytes >= 3, "round {round}: {bytes} bytes");
+            assert_eq!(link.status(), LinkStatus::Current, "round {round}");
+            // What it left holds the predecessor.
+            assert_eq!(driver.generations(handle).unwrap().len(), 2);
+            let _ = driver.do_work().unwrap();
+            assert_eq!(
+                driver.generations(handle).unwrap().len(),
+                1,
+                "round {round}: the duty cycle kept the predecessor"
+            );
+            assert!(!link.drop_left(), "round {round}: an entry left");
+        }
+    }
+
+    /// karyos#1456, the close by the rejoin policy against a real driver:
+    /// who gives up what the close left, and when. The poll that closes
+    /// gives up no mapping and ends no lease: it leaves them in the
+    /// handle's link. The driver's next duty cycle takes them there, for
+    /// a subscription a client in its process made and for one from its
+    /// own API alike, while the application still holds both handles:
+    /// both mappings are given up, and the lease of the handle from the
+    /// driver's API ends. The registration and the lease of the
+    /// subscription a client made stay the handle's until the
+    /// application removes it, as before. A stream removed meanwhile is
+    /// freed with the closed handle from the driver's API still held:
+    /// no handle keeps a stream until its owner drops it.
+    #[test]
+    fn a_subscription_closed_by_overrun_gives_its_mapping_up_at_the_drivers_next_duty_cycle() {
+        use karyos_client::{
+            Client, Context, MessageLimit, RejoinPolicy, StreamId, SubscriberRole,
+            SubscriptionOptions,
+        };
+
+        /// The references to the stream's mapping.
+        fn mapped(driver: &mut EmbeddedDriver, handle: StreamHandle) -> usize {
+            Arc::strong_count(&driver.stream(handle).unwrap().buffer)
+        }
+
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        assert!(driver.startup_complete());
+        let mut client = Client::with_conductor(
+            driver.connect().unwrap(),
+            Context::builder().build().unwrap(),
+        );
+        let options = SubscriptionOptions::new(SubscriberRole::Optional, RejoinPolicy::Close);
+        // The driver runs on this thread: the add waits on another.
+        let mut served = std::thread::scope(|scope| {
+            let adding = scope
+                .spawn(|| client.add_subscription_with("karyos:ipc", StreamId::new(2), options));
+            while !adding.is_finished() {
+                let _ = driver.do_work().unwrap();
+            }
+            adding.join().unwrap().unwrap()
+        });
+        let mut own = driver
+            .subscribe(handle, Role::Optional)
+            .unwrap()
+            .with_rejoin(RejoinPolicy::Close);
+        let mut writer = driver.concurrent_publication(handle).unwrap();
+        let leases = driver.live_leases(handle).unwrap();
+        let held = mapped(&mut driver, handle);
+        // More than the stream's terms: both readers are lapped.
+        for _ in 0..300 {
+            let _ = writer.offer(&[9u8; 1000]);
+            let _ = driver.do_work().unwrap();
+        }
+        let closed = served.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(
+            closed
+                .stopped
+                .is_some_and(|stop| stop.summary.closed_by_overrun.is_some()),
+            "{closed:?}"
+        );
+        let closed = own.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(closed.closed_by_overrun.is_some(), "{closed:?}");
+        // The polls that closed gave up no mapping and ended no lease,
+        // and the client's service takes nothing: the links are the
+        // driver's to serve.
+        let _ = client.poll();
+        assert_eq!(mapped(&mut driver, handle), held);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases);
+        // One duty cycle: both mappings given up, both handles still
+        // held, and the lease of the driver's own handle ended.
+        let _ = driver.do_work().unwrap();
+        assert_eq!(mapped(&mut driver, handle), held - 2);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases - 1);
+        // Both still say they are closed, and nothing more is given up.
+        let again = served.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(again.stopped.is_some(), "{again:?}");
+        let again = own.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(again.closed_by_overrun.is_some(), "{again:?}");
+        let _ = driver.do_work().unwrap();
+        assert_eq!(mapped(&mut driver, handle), held - 2);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases - 1);
+        // The client's handle keeps its registration's lease until the
+        // application removes it.
+        client.remove_subscription(served);
+        assert_eq!(driver.live_leases(handle).unwrap(), leases - 2);
+        // Removed, the stream is freed while the driver's own closed
+        // handle is still held: it holds neither mapping nor lease.
+        drop(writer);
+        driver.remove_stream(handle).unwrap();
+        for _ in 0..8 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert!(
+            matches!(
+                driver.live_leases(handle),
+                Err(DriverError::UnknownStream { .. })
+            ),
+            "the closed handle kept the stream"
+        );
+        let last = own.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(last.closed_by_overrun.is_some(), "{last:?}");
+        drop(own);
+    }
+
+    /// karyos#1456: the duty cycle looks at the link of every handle the
+    /// driver made, a member of the current mapping or not. A subscriber
+    /// from the driver's own API is closed by its rejoin policy, and a
+    /// cutover starts before any duty cycle ran: the cutover drops the
+    /// closed link from the stream's members, since it takes no
+    /// successor. What the close left in the link, the predecessor
+    /// mapping and the stream lease, is taken by the next duty cycles all
+    /// the same: the predecessor is freed and the lease ends, the handle
+    /// still held.
+    #[test]
+    fn a_subscriber_closed_just_before_a_cutover_is_still_relieved_by_the_duty_cycle() {
+        use karyos_client::{MessageLimit, RejoinPolicy};
+
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let handle = stream(&mut driver);
+        assert!(driver.startup_complete());
+        let mut reader = driver
+            .subscribe(handle, Role::Optional)
+            .unwrap()
+            .with_rejoin(RejoinPolicy::Close);
+        let mut writer = driver.concurrent_publication(handle).unwrap();
+        for _ in 0..300 {
+            let _ = writer.offer(&[9u8; 1000]);
+            let _ = driver.do_work().unwrap();
+        }
+        let leases = driver.live_leases(handle).unwrap();
+        let closed = reader.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(closed.closed_by_overrun.is_some(), "{closed:?}");
+        // No duty cycle between the close and the cutover.
+        let _ = driver
+            .reconfigure_stream(handle, reconfiguration())
+            .unwrap();
+        assert_eq!(driver.live_leases(handle).unwrap(), leases);
+        // The writer meets the seal and moves.
+        let _ = writer.offer(&[1]);
+        let _ = writer.offer(&[1]);
+        for _ in 0..100 {
+            let _ = driver.do_work().unwrap();
+            if driver.generations(handle).unwrap().len() == 1 {
+                break;
+            }
+        }
+        assert_eq!(
+            driver.generations(handle).unwrap().len(),
+            1,
+            "the closed reader kept the predecessor"
+        );
+        assert_eq!(
+            driver.live_leases(handle).unwrap(),
+            leases - 1,
+            "the closed reader kept its lease"
+        );
+        let again = reader.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        assert!(again.closed_by_overrun.is_some(), "{again:?}");
     }
 
     #[test]

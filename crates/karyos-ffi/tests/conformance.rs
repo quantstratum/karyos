@@ -132,10 +132,12 @@ const MINIMUM_ABI: [u32; 3] = [0, 1, 3];
 /// later, and declares it absent otherwise, so the rest of the suite still
 /// runs. `embedded-network` needs 0.1.4's `karyos_driver_options.network`
 /// (karyos#735), `every-lane` 0.1.10's `karyos_subscription_options.lanes`
-/// (karyos#1433), and `stream-cap` 0.1.5's `max_stream_bytes` (karyos#818).
-const FEATURE_ABI: [(&str, [u32; 3]); 3] = [
+/// (karyos#1433), `poll-report` 0.1.10's `karyos_subscription_poll_with`
+/// (karyos#1455), and `stream-cap` 0.1.5's `max_stream_bytes` (karyos#818).
+const FEATURE_ABI: [(&str, [u32; 3]); 4] = [
     ("embedded-network", [0, 1, 4]),
     ("every-lane", [0, 1, 10]),
+    ("poll-report", [0, 1, 10]),
     ("stream-cap", [0, 1, 5]),
 ];
 
@@ -186,7 +188,7 @@ fn test_port() -> u16 {
 const STEPS: [&str; 6] = ["B0", "B1", "B2", "B3", "B4", "B5"];
 
 /// The features a format 2 scenario may need (FORMAT.md, Features).
-const FEATURES: [&str; 15] = [
+const FEATURES: [&str; 16] = [
     "archive-replay",
     "claim-retry",
     "cluster",
@@ -199,9 +201,24 @@ const FEATURES: [&str; 15] = [
     "guarded-publication",
     "image-wait",
     "incompatible-driver",
+    "poll-report",
     "remote-driver",
     "stream-cap",
     "tai-clock",
+];
+
+/// The results of a poll's report (FORMAT.md, Ops,
+/// `subscription.poll_report`; karyos#1455), which the poll that closes a
+/// reader by its rejoin policy carries beside its status (Outcomes).
+const REPORT: [&str; 8] = [
+    "kind",
+    "lane",
+    "session_id",
+    "image_id",
+    "from",
+    "to",
+    "resume",
+    "detail",
 ];
 
 /// The bounds of a scenario file (FORMAT.md, Bounds).
@@ -405,6 +422,36 @@ const OPS: &[Op] = &[
         // The last message's lane and length (karyos#1429).
         &["delivered", "last", "last_lane", "last_length"],
         &[],
+    ),
+    // One poll that takes its report, and the offers that lap a reader
+    // (karyos#1455; ABI 0.1.10).
+    op(
+        "subscription.poll_report",
+        &["subscription"],
+        &["limit"],
+        &[
+            "delivered",
+            "last",
+            "last_lane",
+            "last_length",
+            "last_session",
+            "kind",
+            "lane",
+            "session_id",
+            "image_id",
+            "from",
+            "to",
+            "resume",
+            "detail",
+        ],
+        &["poll-report"],
+    ),
+    op(
+        "publication.offer_repeated",
+        &["publication", "count"],
+        &["lane", "payload", "length"],
+        &["first", "position"],
+        &["poll-report"],
     ),
     op("subscription.close", &["subscription"], &[], &[], &[]),
     // A network subscription's wait for its images (karyos#830).
@@ -748,8 +795,16 @@ fn check_op(step: &Step, features: &BTreeSet<String>, names: &BTreeSet<String>, 
                 status, "invalid_handle",
                 "{at}: `invalid_handle` is no op outcome"
             );
-            // Only an Archive's refusal carries a result, its code, and a
-            // stream's refusal its detail (karyos#818).
+            // Only an Archive's refusal carries a result, its code, a
+            // stream's refusal its detail (karyos#818), and the poll that
+            // closes a reader by its rejoin policy its report
+            // (karyos#1455).
+            let report = status == "closed_by_overrun"
+                && op.name == "subscription.poll_report"
+                && step
+                    .results
+                    .keys()
+                    .all(|name| REPORT.contains(&name.as_str()));
             let code_only = status == "refused"
                 && ARCHIVE_REFUSALS.contains(&op.name)
                 && step.results.keys().all(|name| name == "code");
@@ -759,7 +814,7 @@ fn check_op(step: &Step, features: &BTreeSet<String>, names: &BTreeSet<String>, 
                     .keys()
                     .all(|name| name == "code" || name == "value");
             assert!(
-                step.results.is_empty() || code_only || detail,
+                step.results.is_empty() || code_only || detail || report,
                 "{at}: a status expects no results"
             );
         }
@@ -2956,7 +3011,7 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
     // that break what it checks: (the behaviour broken, `from`, `to`),
     // every `from` occurring in the scenario and becoming `to`.
     type Breaks = &'static [(&'static str, &'static str, &'static str)];
-    let controls: [(&str, bool, Breaks); 6] = [
+    let controls: [(&str, bool, Breaks); 8] = [
         (
             "op-network-channel.kcs",
             false,
@@ -3011,6 +3066,102 @@ fn each_b2_scenario_fails_when_its_behaviour_is_broken() {
                 "stream_id=28",
                 "stream_id=26",
             )],
+        ),
+        // karyos#1455: what a poll reports besides its messages, of a
+        // reader the provided driver's publication lapped.
+        (
+            "op-poll-report-resumed.kcs",
+            false,
+            &[
+                (
+                    "a reader that was not lapped",
+                    "count=270 length=1000\nexpect ok first=$after position=$newest",
+                    "count=3 length=1000\nexpect ok first=$after position=$newest",
+                ),
+                (
+                    "a rejoin told as a close",
+                    "detail=\"resumed\"",
+                    "detail=\"closed\"",
+                ),
+                (
+                    "a report of another lane",
+                    "lane=0 image_id=0",
+                    "lane=1 image_id=0",
+                ),
+                (
+                    "a report of another session than its messages'",
+                    "session_id=$session",
+                    "session_id=0",
+                ),
+                (
+                    "a lost range that starts past its first message",
+                    "from=$lost",
+                    "from=$newest",
+                ),
+                ("an empty range", "to>=$after", "to=$lost"),
+                (
+                    "a range that ends at the start of a message the stream no longer holds",
+                    "from=$lost to>=$after",
+                    "from=$lost to=$early",
+                ),
+                (
+                    "a range that ends with that message",
+                    "from=$lost to>=$after",
+                    "from=$lost to=$after",
+                ),
+                (
+                    "a resume below the last message lost",
+                    "resume>=$newest",
+                    "resume=$newest",
+                ),
+                (
+                    "a report kept for a later call",
+                    "expect ok delivered=0 kind=\"none\"",
+                    "expect ok delivered=0 kind=\"overrun\"",
+                ),
+            ],
+        ),
+        (
+            "op-poll-report-closed.kcs",
+            false,
+            &[
+                (
+                    "a reader that rejoins at the head",
+                    "role=1 rejoin=1",
+                    "role=1 rejoin=0",
+                ),
+                (
+                    "a reader that was not lapped",
+                    "count=270 length=1000",
+                    "count=3 length=1000",
+                ),
+                (
+                    "a lost range that starts past its first message",
+                    "from=$lost to>=$after",
+                    "from=$after to>=$after",
+                ),
+                (
+                    "a report of another session than its messages'",
+                    "session_id=$session",
+                    "session_id=0",
+                ),
+                ("an empty range", "to>=$after", "to=$lost"),
+                (
+                    "a range that ends with the thirtieth message",
+                    "to>=$after",
+                    "to=$after",
+                ),
+                (
+                    "a close told as a rejoin",
+                    "detail=\"closed\"",
+                    "detail=\"resumed\"",
+                ),
+                (
+                    "a close reported twice",
+                    "expect status=closed_by_overrun kind=\"none\"",
+                    "expect status=closed_by_overrun kind=\"overrun\"",
+                ),
+            ],
         ),
         // karyos#1433: delivery on lanes 1 to 3 of a karyos:ipc stream of
         // the runner's karyosd, to a subscription of every lane. Its last
@@ -3571,6 +3722,8 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
     assert!(feature_runs_on("stream-cap", [0, 1, 5]));
     assert!(!feature_runs_on("every-lane", [0, 1, 9]));
     assert!(feature_runs_on("every-lane", [0, 1, 10]));
+    assert!(!feature_runs_on("poll-report", [0, 1, 9]));
+    assert!(feature_runs_on("poll-report", [0, 1, 10]));
     assert!(feature_runs_on("conflation", [0, 1, 3]));
     assert!(suite_runs_on([0, 1, 7]));
     assert!(!suite_runs_on([0, 2, 0]));
@@ -3592,6 +3745,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
             "guarded-publication",
             "image-wait",
             "incompatible-driver",
+            "poll-report",
             "remote-driver",
             "stream-cap",
             "tai-clock",
@@ -3601,7 +3755,7 @@ fn a_scenario_is_skipped_unsupported_or_later_but_never_passed_by_default() {
         b1.declaration(),
         "step B1 offers embedded-driver absent archive-replay claim-retry cluster \
          concurrent-publication conflation embedded-network every-lane fault-hook guarded-publication image-wait incompatible-driver \
-         remote-driver stream-cap tai-clock"
+         poll-report remote-driver stream-cap tai-clock"
     );
     assert_eq!(
         run(&scenario((0, 1), Some(3), None), (0, 1), &b1),

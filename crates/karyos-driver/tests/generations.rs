@@ -448,6 +448,71 @@ fn a_paused_required_subscriber_is_fenced_and_a_draining_one_is_admitted() {
     assert_eq!(summary.closed, None);
 }
 
+/// karyos#1456: the driver looks at the link of every handle it made for
+/// as long as the handle lives, not only at the handles on the current
+/// mapping. An optional reader that closes on an overrun is lapped and
+/// never polls. A cutover offers it a successor, and the driver fences it
+/// once its deadline passes: its link is no member of the mapping any
+/// more. It reads its last mapping on, meets the overrun there and is
+/// closed by its rejoin policy. What the close left in its link, the
+/// predecessor's mapping and its stream lease, is taken by the driver's
+/// next duty cycles, the application still holding the handle.
+#[test]
+fn a_fenced_subscriber_closed_later_by_its_rejoin_policy_is_relieved_by_the_duty_cycle() {
+    use karyos_client::{LinkStatus, RejoinPolicy};
+
+    let (mut driver, clock) = driver(2);
+    let stream = stream(&mut driver, 8, concurrent(1));
+    let mut reader = driver
+        .subscribe(stream, Role::Optional)
+        .unwrap()
+        .with_rejoin(RejoinPolicy::Close);
+    let mut writer = driver.concurrent_publication(stream).unwrap();
+    // Lapped, none of it read.
+    for _ in 0..300 {
+        let _ = writer.offer(&[9u8; 1000]);
+        let _ = driver.do_work().unwrap();
+    }
+    let leases = driver.live_leases(stream).unwrap();
+    let _ = driver.reconfigure_stream(stream, larger()).unwrap();
+    // The writer meets the seal and moves.
+    let _ = writer.offer(b"x");
+    let _ = writer.offer(b"x");
+    // The reader made no progress for a deadline: fenced, and it holds the
+    // predecessor.
+    for step in 1..=3 {
+        clock.set(step * DEADLINE);
+        let _ = driver.do_work().unwrap();
+    }
+    assert_eq!(
+        reader.generation_link().unwrap().status(),
+        LinkStatus::Fenced
+    );
+    assert_eq!(driver.generations(stream).unwrap().len(), 2);
+    assert_eq!(driver.live_leases(stream).unwrap(), leases);
+    // Its poll, on the mapping it was fenced on: the overrun closes it,
+    // and the poll gives up nothing.
+    let closed = reader.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+    assert!(closed.closed_by_overrun.is_some(), "{closed:?}");
+    assert_eq!(driver.generations(stream).unwrap().len(), 2);
+    assert_eq!(driver.live_leases(stream).unwrap(), leases);
+    for _ in 0..4 {
+        let _ = driver.do_work().unwrap();
+    }
+    assert_eq!(
+        driver.generations(stream).unwrap().len(),
+        1,
+        "the closed reader kept the predecessor"
+    );
+    assert_eq!(
+        driver.live_leases(stream).unwrap(),
+        leases - 1,
+        "the closed reader kept its lease"
+    );
+    let again = reader.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+    assert!(again.closed_by_overrun.is_some(), "{again:?}");
+}
+
 #[test]
 fn retained_generations_are_bounded_and_released() {
     let (mut driver, clock) = driver(1);

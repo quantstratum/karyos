@@ -352,6 +352,19 @@ fn driven_lanes() -> (
     karyos_client::ClientConductor,
     karyos_client::ClientConductor,
 ) {
+    driven_lanes_asked(|driver, aggregate| driver.remove_aggregate(aggregate).unwrap())
+}
+
+/// [`driven_lanes`], with what the driver does to the aggregate once the
+/// returned flag is set, before it clears the flag.
+fn driven_lanes_asked(
+    asked_for: fn(&mut EmbeddedDriver, &karyos_driver::AggregateHandle),
+) -> (
+    Driven,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    karyos_client::ClientConductor,
+    karyos_client::ClientConductor,
+) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let mut driver = EmbeddedDriver::with_config(karyos_driver::DriverConfig {
         client_liveness_timeout: 3_600_000_000_000,
@@ -373,7 +386,7 @@ fn driven_lanes() -> (
     let thread = std::thread::spawn(move || {
         while !flag.load(Ordering::Acquire) {
             if asked.load(Ordering::Acquire) {
-                driver.remove_aggregate(&aggregate).unwrap();
+                asked_for(&mut driver, &aggregate);
                 asked.store(false, Ordering::Release);
             }
             let work = driver.do_work().unwrap();
@@ -2374,9 +2387,11 @@ mod concurrent;
 mod conflated;
 #[cfg(feature = "test-hooks")]
 mod fault_hook;
+mod netem;
 mod outcomes;
 mod rejoin;
 mod replay;
+mod report;
 mod threads;
 
 // Subscription options (F7b).

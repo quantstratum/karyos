@@ -161,6 +161,38 @@ unsafe fn write_sized<T>(out: *mut T, min: u32, fill: impl FnOnce(u32) -> T) {
     };
 }
 
+/// As [`write_sized`], for a struct the library alone fills (a report),
+/// by the `size` its call read and checked on entry: nothing is read
+/// from `out` here, so what ran since (the caller's handler) cannot move
+/// the bound of the write. The caller's bytes past this version's
+/// struct, up to `size`, are zeroed, so a caller built against a later
+/// header reads zero in the fields this library does not know, never
+/// what its memory held.
+///
+/// # Safety
+///
+/// `out` points to a writable struct of at least `size` bytes.
+unsafe fn write_sized_zeroed<T>(out: *mut T, size: u32, fill: impl FnOnce(u32) -> T) {
+    let written = fill(size);
+    let known = size_of_u32::<T>();
+    let length = prefix(size, known);
+    // SAFETY: the caller's struct is at least `size` writable bytes (the
+    // contract), `length` is at most `size` and at most the size of
+    // `written`, a local that does not overlap it.
+    unsafe {
+        core::ptr::copy_nonoverlapping((&raw const written).cast::<u8>(), out.cast::<u8>(), length);
+    };
+    if let Some(past) = size.checked_sub(known).filter(|past| *past > 0) {
+        // SAFETY: the caller's struct is at least `size` bytes (its
+        // contract) and `known` is below `size` here, so the offset stays
+        // inside it.
+        let tail = unsafe { out.cast::<u8>().add(prefix(known, known)) };
+        // SAFETY: `[known, size)` lies inside the caller's writable
+        // struct: the two lengths add up to `size`.
+        unsafe { tail.write_bytes(0, prefix(past, past)) };
+    }
+}
+
 /// Writes the first `min(size, size_of::<T>())` bytes of `filled` through
 /// `out`, with its leading `uint32_t` size set to that length: a sized
 /// `_init` (owner item 48's option A, interim). The caller's bytes past
@@ -1186,6 +1218,218 @@ pub(crate) const IMAGE_CHANGE_SIZE_ENDS: u32 = 48;
 #[cfg(test)]
 pub(crate) const IMAGE_CHANGE_SIZE_JOIN_LOSS: u32 = 64;
 
+/// `KARYOS_REPORT_NONE`: the poll reported nothing but its messages.
+pub(crate) const REPORT_NONE: u32 = 0;
+/// `KARYOS_REPORT_OVERRUN`: an optional or observer reader was overrun.
+pub(crate) const REPORT_OVERRUN: u32 = 1;
+/// `KARYOS_REPORT_SKIPPED`: a range of an image delivers no message.
+pub(crate) const REPORT_SKIPPED: u32 = 2;
+/// `KARYOS_REPORT_ABORTED`: a block was claimed and aborted; no message
+/// is lost.
+pub(crate) const REPORT_ABORTED: u32 = 3;
+
+/// `KARYOS_OVERRUN_RESUMED`: delivery goes on at the report's `resume`.
+pub(crate) const OVERRUN_RESUMED: u32 = 1;
+/// `KARYOS_OVERRUN_CLOSED`: the rejoin policy closed the lane's reader,
+/// which does not resume.
+pub(crate) const OVERRUN_CLOSED: u32 = 2;
+/// `KARYOS_OVERRUN_RECOVERING`: the gap is asked of the Archive; nothing
+/// is lost yet, and the recovery delivers below the report's `resume`.
+pub(crate) const OVERRUN_RECOVERING: u32 = 3;
+/// `KARYOS_OVERRUN_OTHER`: an outcome a later core adds.
+pub(crate) const OVERRUN_OTHER: u32 = 255;
+
+/// `KARYOS_SKIP_MESSAGE_TOO_LARGE`: a message past the image's bounds.
+pub(crate) const SKIP_MESSAGE_TOO_LARGE: u32 = 1;
+/// `KARYOS_SKIP_MISSING_END`: a message with no end before its term's.
+pub(crate) const SKIP_MISSING_END: u32 = 2;
+/// `KARYOS_SKIP_INTERRUPTED`: a message another frame interrupted.
+pub(crate) const SKIP_INTERRUPTED: u32 = 3;
+/// `KARYOS_SKIP_ORPHAN`: fragments without their start, a peer's fault.
+pub(crate) const SKIP_ORPHAN: u32 = 4;
+/// `KARYOS_SKIP_JOINED_MID_MESSAGE`: the rest of a message the reader
+/// joined in the middle of.
+pub(crate) const SKIP_JOINED_MID_MESSAGE: u32 = 5;
+/// `KARYOS_SKIP_AFTER_LOSS`: the rest of a message whose start was lost
+/// locally.
+pub(crate) const SKIP_AFTER_LOSS: u32 = 6;
+/// `KARYOS_SKIP_LOCAL_GAP`: an interval the receiver sealed as lost.
+pub(crate) const SKIP_LOCAL_GAP: u32 = 7;
+/// `KARYOS_SKIP_OTHER`: a reason a later core adds; this one has none
+/// that it does not name, so only the header's test reads it.
+#[cfg(test)]
+pub(crate) const SKIP_OTHER: u32 = 255;
+
+/// What one karyos_subscription_poll_with reported besides its messages
+/// (ABI 0.1.10): an overrun, a skipped range or an aborted block of one
+/// lane, or nothing. Set size to sizeof(karyos_poll_report) before each
+/// call; the library fills the fields this version has and zeroes any
+/// bytes after them up to size. kind is KARYOS_REPORT_NONE when the poll
+/// reported nothing, and every other field is then 0.
+///
+/// KARYOS_REPORT_OVERRUN: the lane's reader was overrun, and detail is a
+/// KARYOS_OVERRUN_* code: what the rejoin policy did. Under
+/// KARYOS_OVERRUN_RESUMED the range [from, to) is known not delivered and
+/// delivery goes on from resume, which may be above to (what lies between
+/// was not delivered either). Under KARYOS_OVERRUN_CLOSED the range is
+/// lost and the reader does not resume: nothing more of the lane is
+/// delivered, and resume is only where its stream stood. Under
+/// KARYOS_OVERRUN_RECOVERING (KARYOS_REJOIN_ARCHIVE) nothing is lost yet:
+/// resume is where the live reader stands, the Archive is asked for
+/// [from, resume), and what the recovery delivers lies below resume, from
+/// from on. A recovery that succeeds reports nothing more. One that fails
+/// is reported once more, as this overrun with KARYOS_OVERRUN_RESUMED or
+/// KARYOS_OVERRUN_CLOSED (what the secondary policy did), the same from
+/// and the range lost in the end; after a failed merge that range runs to
+/// where the live reader then stood, and what the recovery had delivered
+/// before it failed lies inside it.
+/// KARYOS_REPORT_SKIPPED: the range [from, to) of an image delivers no
+/// message; resume is to and detail a KARYOS_SKIP_* code.
+/// KARYOS_REPORT_ABORTED: the block [from, to) was claimed by its
+/// publisher and aborted, so no message is lost; resume is to and detail
+/// 0.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct PollReport {
+    /// The struct's size in bytes, set by the caller.
+    pub size: u32,
+    /// A `KARYOS_REPORT_*` code.
+    pub kind: u32,
+    /// The lane it is of.
+    pub lane: u32,
+    /// The image's session id; the stream's for a karyos:ipc subscription.
+    pub session_id: i32,
+    /// The image's attach id, as its karyos_image_change carries it; 0
+    /// for a karyos:ipc subscription, which has no image.
+    pub image_id: u64,
+    /// The first position of the lane not delivered.
+    pub from: u64,
+    /// The end of the range known not delivered.
+    pub to: u64,
+    /// The position of the lane delivery goes on from; a closed reader
+    /// does not reach it, and a recovery delivers below it first (see
+    /// KARYOS_REPORT_OVERRUN above).
+    pub resume: u64,
+    /// A `KARYOS_OVERRUN_*` code of an overrun, a `KARYOS_SKIP_*` code of
+    /// a skipped range, 0 otherwise.
+    pub detail: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// The size of the first `karyos_poll_report`.
+pub(crate) const POLL_REPORT_SIZE_0_1: u32 = 56;
+
+const _: () = assert!(size_of::<PollReport>() == 56);
+
+/// The `KARYOS_REPORT_*` kind and the detail of `kind`.
+fn report_codes(kind: api::subscription::ReportKind) -> (u32, u32) {
+    use api::subscription::ReportKind;
+    match kind {
+        ReportKind::Overrun(outcome) => (REPORT_OVERRUN, overrun_code(outcome)),
+        ReportKind::Skipped(reason) => (REPORT_SKIPPED, skip_code(reason)),
+        ReportKind::Aborted => (REPORT_ABORTED, 0),
+    }
+}
+
+/// The `KARYOS_OVERRUN_*` code of what a rejoin policy did after an
+/// overrun. A fallback of the Archive rejoin is what its secondary policy
+/// did; an outcome that never comes with an overrun, or one a later core
+/// adds, is `KARYOS_OVERRUN_OTHER`.
+fn overrun_code(outcome: Option<karyos_client::RejoinOutcome>) -> u32 {
+    use karyos_client::RejoinOutcome;
+    match outcome {
+        Some(RejoinOutcome::Replaying) => OVERRUN_RECOVERING,
+        Some(outcome) if outcome.closed() => OVERRUN_CLOSED,
+        Some(
+            RejoinOutcome::ResumedAtHead
+            | RejoinOutcome::SnapshotRebuilt
+            | RejoinOutcome::ReplayFallback { .. },
+        ) => OVERRUN_RESUMED,
+        _ => OVERRUN_OTHER,
+    }
+}
+
+/// The `KARYOS_SKIP_*` code of a skip's reason.
+fn skip_code(reason: karyos_client::SkipReason) -> u32 {
+    use karyos_client::SkipReason;
+    match reason {
+        SkipReason::MessageTooLarge => SKIP_MESSAGE_TOO_LARGE,
+        SkipReason::MissingEnd => SKIP_MISSING_END,
+        SkipReason::Interrupted => SKIP_INTERRUPTED,
+        SkipReason::Orphan => SKIP_ORPHAN,
+        SkipReason::JoinedMidMessage => SKIP_JOINED_MID_MESSAGE,
+        SkipReason::AfterLoss => SKIP_AFTER_LOSS,
+        SkipReason::LocalGap(_) => SKIP_LOCAL_GAP,
+    }
+}
+
+/// The size of the caller's `karyos_poll_report` at `report`, read once:
+/// `None` for one the library cannot write (null, misaligned for its
+/// `uint32_t` size, or below this version's first size).
+///
+/// # Safety
+///
+/// `report` is null or points to a struct whose first field is the
+/// `uint32_t` size its caller set.
+unsafe fn poll_report_size(report: *const PollReport) -> Option<u32> {
+    if !sized_struct(report) {
+        return None;
+    }
+    // SAFETY: `report` is non-null and aligned for a `uint32_t`, and the
+    // caller's contract makes its first field the size it set.
+    let size = unsafe { report.cast::<u32>().read() };
+    (size >= POLL_REPORT_SIZE_0_1).then_some(size)
+}
+
+/// Writes `reported`, or a report of nothing, through `report` by `size`,
+/// the size [`poll_report_size`] read on entry: the sized write of
+/// `karyos_subscription_poll_with`, apart so that it runs under Miri with
+/// no driver.
+///
+/// # Safety
+///
+/// `report` points to a writable `karyos_poll_report` of at least `size`
+/// bytes.
+unsafe fn write_poll_report(
+    report: *mut PollReport,
+    size: u32,
+    reported: Option<&api::subscription::Report>,
+) {
+    let filled = |size| match reported {
+        None => PollReport {
+            size,
+            kind: REPORT_NONE,
+            lane: 0,
+            session_id: 0,
+            image_id: 0,
+            from: 0,
+            to: 0,
+            resume: 0,
+            detail: 0,
+            reserved: 0,
+        },
+        Some(reported) => {
+            let (kind, detail) = report_codes(reported.kind);
+            PollReport {
+                size,
+                kind,
+                lane: u32::from(reported.lane),
+                session_id: reported.session_id,
+                image_id: reported.image_id,
+                from: reported.from,
+                to: reported.to,
+                resume: reported.resume,
+                detail,
+                reserved: 0,
+            }
+        }
+    };
+    // SAFETY: the caller's contract on `report` and `size`.
+    unsafe { write_sized_zeroed(report, size, filled) };
+}
+
 /// Called once per message with the caller's context, the message's length
 /// bytes at data (a private copy, never a term or a shared mapping, valid
 /// only during the call) and its info. It must return normally.
@@ -1495,8 +1739,9 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
 /// lane names that lane: each message, and the image changes below (a
 /// join loss, and the lane's end at the image's retirement). An overrun
 /// the lane's reader rejoined after, a range it skipped and an aborted
-/// block have no event and no status in this ABI, for any lane as for
-/// lane 0 before: the poll answers KARYOS_OK and the caller sees only
+/// block are told by karyos_subscription_poll_with alone, in its report,
+/// which names the image and the lane, for any lane as for lane 0;
+/// karyos_subscription_poll answers KARYOS_OK and its caller sees only
 /// that the positions of the lane's messages jump. A lane that fails
 /// ends the reading of its image as a
 /// failed image read on lane 0 does: the poll that reaches the image
@@ -1526,11 +1771,13 @@ pub unsafe extern "C" fn karyos_subscription_options_init_sized(
 /// them of a subscription of one lane: a seal's code and position,
 /// KARYOS_END_REVOKED with the lane's read position, or
 /// KARYOS_END_CLOSED_BY_OVERRUN with the first position not delivered.
-/// That record is all a C caller is told of a lane besides its messages:
-/// an overrun the lane's reader rejoined after, a range it skipped and an
-/// aborted block have no event and no status in this ABI, here as on
-/// karyos:udp, and show only as a jump in the positions of the lane's
-/// messages. The library still takes them one lane per poll, in turn,
+/// That record is all karyos_subscription_poll tells of a lane besides
+/// its messages: an overrun the lane's reader rejoined after, a range it
+/// skipped and an aborted block are told by karyos_subscription_poll_with
+/// alone, in its report, which names the lane, here as on karyos:udp; to
+/// a caller of karyos_subscription_poll they show only as a jump in the
+/// positions of the lane's messages. Either call takes them one lane per
+/// poll, in turn,
 /// and reads a lane no further until its turn has come, while the other
 /// lanes are read on; so a poll may deliver nothing of a lane that has
 /// messages, and the next delivers them. A lane that fails ends the
@@ -2034,6 +2281,150 @@ pub unsafe extern "C" fn karyos_subscription_poll(
             // contract makes it a writable `uint32_t`.
             unsafe { delivered.write(count) };
         }
+        status
+    })
+}
+
+/// As karyos_subscription_poll, and writes through report what the poll
+/// reported besides its messages (ABI 0.1.10): an overrun, a skipped
+/// range or an aborted block of one lane, with its image and its lane, or
+/// KARYOS_REPORT_NONE (karyos_poll_report). The statuses, the handler and
+/// delivered are those of karyos_subscription_poll, for every kind of
+/// subscription; karyos_subscription_poll itself is unchanged and tells
+/// its caller none of this.
+///
+/// A poll ends at what it reports, so one call reports at most one thing
+/// and, with the one exception below, nothing is dropped: the report
+/// follows every message that call delivered and precedes every message
+/// of a later call. When several lanes or images have something to
+/// report, each is one call's, in turn. The report is that call's alone:
+/// the library keeps none, so a caller that passes it and does not read
+/// it has lost it. It is said once, to whichever call polled: what a
+/// karyos_subscription_poll meets it drops, as it always did, so a
+/// caller that polls one subscription with both calls loses the reports
+/// of the polls it made with the old one.
+///
+/// The exception is a poll in which a lane of a subscription of every
+/// lane fails: it answers the failure's status, and what that lane is
+/// of is over, as a failed reader of one lane is. On karyos:ipc that is
+/// the subscription. On karyos:udp it is the image the lane is of, and
+/// that image alone: the subscription goes on with its other images,
+/// whose reports later polls give, and a poll that comes to the failed
+/// image again answers its failure again. The poll that fails reports
+/// nothing, of no lane, since its caller would read a report as the
+/// failed lane's; a report another lane of the failed stream or image
+/// had not yet given is not given by a later poll either, and goes
+/// with it.
+///
+/// A client that calls this function needs a library that has it.
+/// karyos_abi_version answers 0.1.10 on a library built from the
+/// repository after KARYOS_LANES_EVERY and before this function, which
+/// is no release: the header's version rule accepts that library and the
+/// client then fails to load or to link on the missing symbol.
+///
+/// The report never carries an end or an image change: the three things
+/// a caller is told besides its messages keep their channels. An image's
+/// attach, its join loss and its retirement, and the end of a lane of a
+/// karyos:ipc subscription of every lane, stay image changes
+/// (karyos_subscription_next_image_change), queued as before: by the
+/// client's service for an image, by the poll that meets it for such a
+/// lane. A karyos:ipc subscription's own end stays its poll's status and
+/// karyos_subscription_end_state. The report alone has a place among the
+/// messages, the one stated above; an image change has none beyond the
+/// call that queued it.
+///
+/// Where one event shows on two channels, the same call gives both. An
+/// overrun whose rejoin policy closes the reader is reported once, as the
+/// overrun with KARYOS_OVERRUN_CLOSED, by the poll that met it: of a
+/// karyos:ipc subscription of one lane that poll also answers
+/// KARYOS_E_CLOSED_BY_OVERRUN, as every later poll does with no report;
+/// of one of every lane it has queued the lane's end record when it
+/// returns, whose end_position is the report's from; of a karyos:udp
+/// image it answers KARYOS_OK, nothing more of that image is delivered,
+/// and the report is all that tells it. With KARYOS_REJOIN_ARCHIVE an
+/// overrun is reported with KARYOS_OVERRUN_RECOVERING when its gap is
+/// asked of the Archive: resume is where the live reader stands, and the
+/// recovery delivers the positions below it first. A recovery that
+/// succeeds reports nothing more; one that fails is reported once more,
+/// by the poll that applied the secondary policy, as the overrun with
+/// what that policy did and the range lost in the end
+/// (karyos_poll_report). karyos_subscription_rejoin_state tells whether
+/// a recovery runs and a failed merge's code.
+///
+/// report points to a karyos_poll_report whose size is set. It is
+/// checked first: a null one, a misaligned one or one smaller than this
+/// version's first returns KARYOS_E_INVALID_ARGUMENT before any other
+/// argument is looked at and before anything is polled, and is not
+/// written. Otherwise the report is written by every return, whatever
+/// the status and whatever the other arguments (a null handler
+/// included): KARYOS_REPORT_NONE unless that poll reported something.
+/// Its size is read once, on entry, and that size bounds the write: a
+/// size the handler stores in it while the call runs is not read.
+///
+/// The report's size bytes and delivered must not overlap: the report is
+/// written first on entry and last on return, after delivered, so a
+/// count that shares its bytes is overwritten.
+///
+/// # Safety
+///
+/// As karyos_subscription_poll; `report` points to a writable
+/// `karyos_poll_report` whose `size` is set, and whose `size` bytes do
+/// not overlap `delivered`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn karyos_subscription_poll_with(
+    subscription: u64,
+    handler: MessageHandler,
+    context: *mut c_void,
+    limit: u32,
+    delivered: *mut u32,
+    report: *mut PollReport,
+) -> i32 {
+    guard(|| {
+        // Checked first, and before anything is polled, so a struct that
+        // cannot hold a report never loses one. Its size is read here,
+        // once: it bounds every write below, whatever the handler does to
+        // the caller's struct meanwhile.
+        // SAFETY: `report` is null or the caller's `karyos_poll_report`,
+        // whose first field is the `uint32_t` size it set (its contract).
+        let Some(size) = (unsafe { poll_report_size(report) }) else {
+            return Status::InvalidArgument;
+        };
+        // Written now, so that every return below leaves a report: of
+        // nothing, unless this poll reports.
+        // SAFETY: `report` is non-null, and the caller's contract makes
+        // it writable for the `size` bytes it stated.
+        unsafe { write_poll_report(report, size, None) };
+        let Some(handler) = handler else {
+            return Status::InvalidArgument;
+        };
+        if !delivered.is_null() && !delivered.is_aligned() {
+            return Status::InvalidArgument;
+        }
+        let mut call = |bytes: &[u8], info: &karyos_client::MessageInfo| {
+            let info = message_info(info);
+            // SAFETY: `handler` has the handler's signature and returns
+            // normally (the caller's contract); `bytes` and `info` outlive
+            // the call, which only reads them.
+            unsafe { handler(context, bytes.as_ptr(), bytes.len(), &raw const info) };
+        };
+        let mut reported = None;
+        let (status, count) = match api::subscription::poll_reporting(
+            Handle::from_raw(subscription),
+            limit,
+            &mut call,
+            Some(&mut reported),
+        ) {
+            Ok(count) => (Status::Ok, count),
+            Err((failure, count)) => (failure.status, count),
+        };
+        if !delivered.is_null() {
+            // SAFETY: `delivered` is non-null and aligned, and the caller's
+            // contract makes it a writable `uint32_t`.
+            unsafe { delivered.write(count) };
+        }
+        // SAFETY: as the first write: the same pointer, and the size read
+        // on entry.
+        unsafe { write_poll_report(report, size, reported.as_ref()) };
         status
     })
 }

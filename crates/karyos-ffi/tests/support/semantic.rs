@@ -895,6 +895,100 @@ impl Adapter {
                 }
                 answer
             }
+            // One `karyos_subscription_poll_with` (FORMAT.md, Ops;
+            // karyos#1455; ABI 0.1.10): the poll's answer and its report.
+            // The report is written whatever the status, so the poll that
+            // closes the reader by its rejoin policy carries it too.
+            "subscription.poll_report" => {
+                let subscription = args.object("subscription");
+                if let Some(answer) = self.open(subscription, Kind::Subscription, at) {
+                    return answer;
+                }
+                let handle = self.objects[subscription].handle;
+                let limit = args.narrow("limit", Some(1));
+                let polled = abi::subscription_poll_report(handle, limit);
+                let mut answer = report_results(&polled.report);
+                if polled.status != 0 {
+                    return Answer::StatusWith(self.name(polled.status, at), answer);
+                }
+                assert_eq!(
+                    usize::try_from(polled.delivered).unwrap(),
+                    polled.messages.len(),
+                    "{at}"
+                );
+                answer.insert(
+                    "delivered".to_owned(),
+                    Value::Integer(i128::from(polled.delivered)),
+                );
+                // The last message's session id, from its
+                // `karyos_message_info`: what a report's `session_id` is
+                // compared with.
+                if let Some(session) = polled.sessions.last() {
+                    answer.insert(
+                        "last_session".to_owned(),
+                        Value::Integer(i128::from(*session)),
+                    );
+                }
+                if let (Some(last), Some(lane)) = (polled.messages.last(), polled.lanes.last()) {
+                    let text = String::from_utf8(last.clone())
+                        .unwrap_or_else(|_| panic!("{at}: a message that is not UTF-8"));
+                    answer.insert("last".to_owned(), Value::Text(text));
+                    answer.insert("last_lane".to_owned(), Value::Integer(i128::from(*lane)));
+                    answer.insert(
+                        "last_length".to_owned(),
+                        Value::Integer(i128::try_from(last.len()).unwrap()),
+                    );
+                }
+                Answer::Ok(answer)
+            }
+            // `count` offers of one message (FORMAT.md, Ops; karyos#1455):
+            // an offer that meets a term's end (`admin_action`) or its
+            // stream's limit (`back_pressured`) is tried again.
+            "publication.offer_repeated" => {
+                let publication = args.object("publication");
+                if let Some(answer) = self.open(publication, Kind::Publication, at) {
+                    return answer;
+                }
+                let handle = self.objects[publication].handle;
+                let client = self.objects[publication]
+                    .parent
+                    .map(|parent| self.objects[parent].handle);
+                let lane = args.narrow("lane", Some(0));
+                let count: u32 = args.narrow("count", None);
+                assert!(count > 0, "{at}: `count` is at least 1");
+                let accepted_size = u32::try_from(size_of::<abi::Accepted>()).unwrap();
+                let message = args.message();
+                let (mut first, mut last) = (None, 0u64);
+                for _ in 0..count {
+                    let start = std::time::Instant::now();
+                    let position = loop {
+                        let (status, accepted) =
+                            abi::publication_offer_on(handle, lane, &message, accepted_size);
+                        if status == 0 {
+                            let (_, position) =
+                                abi::accepted_fields(&accepted).unwrap_or_else(|| {
+                                    panic!("{at}: an accepted offer wrote no position")
+                                });
+                            break position;
+                        }
+                        let name = self.name(status, at);
+                        let waits = matches!(name.as_str(), "back_pressured" | "admin_action");
+                        if !waits || start.elapsed() >= UNTIL_DEADLINE {
+                            return Answer::Status(name);
+                        }
+                        if let Some(client) = client {
+                            let _ = abi::client_poll(client);
+                        }
+                        std::thread::yield_now();
+                    };
+                    first.get_or_insert(position);
+                    last = position;
+                }
+                Answer::Ok(results([
+                    ("first", Value::Integer(i128::from(first.unwrap_or(last)))),
+                    ("position", Value::Integer(i128::from(last))),
+                ]))
+            }
             "conflated.add" => {
                 let client = args.object("client");
                 if let Some(answer) = self.open(client, Kind::Client, at) {
@@ -1227,6 +1321,52 @@ fn outcome_kind(kind: u32) -> &'static str {
         19 => "outcomes_lost",
         _ => "other",
     }
+}
+
+/// A `karyos_poll_report` as the results of `subscription.poll_report`
+/// (FORMAT.md, Ops; karyos#1455): its kind, and for a report of something
+/// its lane, its image, its range and, for an overrun or a skipped range,
+/// its detail by name.
+fn report_results(report: &abi::PollReport) -> BTreeMap<String, Value> {
+    let kind = match report.kind {
+        0 => "none",
+        1 => "overrun",
+        2 => "skipped",
+        3 => "aborted",
+        _ => "other",
+    };
+    let mut answer = results([("kind", Value::Text(kind.to_owned()))]);
+    if report.kind == 0 {
+        return answer;
+    }
+    let detail = match (report.kind, report.detail) {
+        (1, 1) => Some("resumed"),
+        (1, 2) => Some("closed"),
+        (1, 3) => Some("recovering"),
+        (2, 1) => Some("message_too_large"),
+        (2, 2) => Some("missing_end"),
+        (2, 3) => Some("interrupted"),
+        (2, 4) => Some("orphan"),
+        (2, 5) => Some("joined_mid_message"),
+        (2, 6) => Some("after_loss"),
+        (2, 7) => Some("local_gap"),
+        (1 | 2, _) => Some("other"),
+        _ => None,
+    };
+    if let Some(detail) = detail {
+        answer.insert("detail".to_owned(), Value::Text(detail.to_owned()));
+    }
+    for (name, value) in [
+        ("lane", i128::from(report.lane)),
+        ("session_id", i128::from(report.session_id)),
+        ("image_id", i128::from(report.image_id)),
+        ("from", i128::from(report.from)),
+        ("to", i128::from(report.to)),
+        ("resume", i128::from(report.resume)),
+    ] {
+        answer.insert(name.to_owned(), Value::Integer(value));
+    }
+    answer
 }
 
 fn results<const N: usize>(pairs: [(&str, Value); N]) -> BTreeMap<String, Value> {

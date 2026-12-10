@@ -10,7 +10,9 @@
 #
 # Usage: scripts/netem-test.sh [cargo test arguments...]
 # Default: the ignored tests of karyos-driver whose path names `netem`
-# (net::netem and the end-to-end net::e2e::netem), one at a time.
+# (net::netem and the end-to-end net::e2e::netem) and the one of
+# karyos-ffi (abi::tests::netem: a lost range reported over the C ABI,
+# karyos#1455), one at a time.
 # KARYOS_NETEM sets the netem profile (default below). KARYOS_NETEM_MEASURE,
 # passed through, enables the measurements (`net::e2e::bind_time`), and
 # KARYOS_BIND_JOIN_GAP_MS, KARYOS_BIND_STREAMS, KARYOS_BIND_DRIVERS and
@@ -43,7 +45,7 @@ if ! docker image inspect "$image" > /dev/null 2>&1; then
 fi
 args=("$@")
 if [ ${#args[@]} -eq 0 ]; then
-    args=(-p karyos-driver --lib --locked netem -- --ignored --test-threads=1 --nocapture)
+    args=(-p karyos-driver -p karyos-ffi --lib --locked netem -- --ignored --test-threads=1 --nocapture)
 fi
 
 karyos_target_volume_prepare "$target" "$root"

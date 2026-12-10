@@ -54,6 +54,7 @@ test-only unsafe of the integration tests.
 | The handler call: a private copy and a local info, valid for the call | `karyos_subscription_poll` | `abi::tests::a_subscription_delivers_each_message_from_its_private_copy` |
 | Reentrancy from the handler | `karyos_subscription_poll` and the closes | `abi::tests::a_handler_that_reenters_its_subscription_is_refused` |
 | The handler call of a subscription of every lane of a `karyos:ipc` stream (karyos#1433, ABI 0.1.10): the lanes' frame reader behind the poll, a private copy per message, and the image change call on it | `karyos_client_add_subscription_with`, `karyos_subscription_poll`, `karyos_subscription_next_image_change` | `abi::tests::add_with_every_lane_reads_a_one_lane_karyos_ipc_stream` |
+| The report of a poll (karyos#1455, ABI 0.1.10): the report pointer's null, alignment and size checks, first and before anything is polled, with the size read once (`poll_report_size`); the sized write by that size, which zeroes the bytes of a longer struct past this version's up to the size and no further (`write_sized_zeroed`), made on entry and again at the end, so on every return; a handler that stores a larger size in the report while the call runs; and the call with a live report on a `karyos:ipc` subscription, with a report and without | `karyos_subscription_poll_with`, `poll_report_size`, `write_poll_report` | `abi::tests::report::a_poll_report_is_written_by_the_callers_size`, `abi::tests::report::poll_with_refuses_a_report_it_cannot_write_and_polls_nothing` (a call that reports nothing, and the returns that refuse another argument), `abi::tests::report::the_size_read_on_entry_bounds_the_reports_write`, `abi::tests::report::an_aborted_block_is_reported_and_the_old_poll_says_nothing` (a call that reports). The overrun, every-lane, `karyos:udp` and Archive recovery tests of the report are native only: they add driver behaviour and no unsafe site, and a lapped reader costs minutes of interpretation |
 | A panic inside a call: poison, never an unwind across the ABI | `guard`, every export | `boundary::tests::a_panic_in_the_body_returns_internal`, `abi::tests::a_panic_in_the_poll_poisons_the_subscription`, the `handles::` poison tests |
 | The image change's `size` read before the handle | `karyos_subscription_next_image_change` | `abi::tests::next_image_change_checks_its_struct_before_its_handle` |
 | `has` and `lost` writes | `karyos_subscription_next_image_change`, `karyos_subscription_image_changes_lost` | `abi::tests::a_subscription_delivers_each_message_from_its_private_copy` |
@@ -102,7 +103,12 @@ test-only unsafe of the integration tests.
 
 - **Driver integration flows**, the tests tagged with the reason above.
   They exercise the driver and the facade through the ABI, not an unsafe
-  site the table lacks, and run natively on macOS and Linux.
+  site the table lacks, and run natively on macOS and Linux. Among them
+  the two counted polls of `tests/poll_alloc.rs` (karyos#1455,
+  karyos#1456): they lap a reader of a started driver in loops that
+  yield, which costs hours under Miri, and what they count, the
+  allocator's calls on the polling thread, is a native property. The
+  report's checks and writes are in the table above.
 - **The cross-process client** (`RemoteClient`, Linux only): shared
   mappings, descriptors and syscalls are outside Miri. The Linux tests
   of `karyos-client`, `karyos-driver` and `tests/connect.rs` cover them,
@@ -152,8 +158,9 @@ rule a third party can repeat without asking which tests went where:
    Each library shard runs
    `cargo +nightly-2026-10-11 miri test -p karyos-ffi --lib --locked -- --exact <its names>`.
 3. One more shard runs the integration tests:
-   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes`.
-   `connect` and `outcomes` are Linux only and run nothing on macOS, as
+   `cargo +nightly-2026-10-11 miri test -p karyos-ffi --locked --test abi --test cluster_alloc --test conformance --test connect --test driver --test outcomes --test poll_alloc`.
+   `poll_alloc` runs nothing under Miri, its two tests being native
+   only. `connect` and `outcomes` are Linux only and run nothing on macOS, as
    the cross-process client is outside Miri (above).
 4. Each shard may use a target directory of its own, so the shards do
    not wait for one another's build lock.
