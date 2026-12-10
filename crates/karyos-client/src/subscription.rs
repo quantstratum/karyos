@@ -652,8 +652,12 @@ impl<T: TermBytes> ClientSubscription<T> {
         self.link.as_ref()
     }
 
-    /// Wraps a subscription from the direct driver API; the handle keeps
-    /// the stream's lease until it is dropped.
+    /// Wraps a subscription from the direct driver API. The handle keeps
+    /// the stream's lease until it is dropped, or until its rejoin policy
+    /// closes it (karyos#1456): a closed handle with a generation link
+    /// leaves the lease in the link, and the driver's next duty cycle
+    /// ends it while the application may still hold the handle. With no
+    /// link the lease stays until the drop.
     #[must_use]
     pub fn with_lease(inner: Subscription<Arc<LogBuffer<T>>>, lease: Lease) -> Self {
         let mut subscription = Self::new(inner);
@@ -1072,7 +1076,9 @@ impl<T: TermBytes> ClientSubscription<T> {
     /// held, its copy buffer and its lease until it is dropped, which is
     /// on the control path. So does, in its link, a handle whose driver or
     /// whose client is gone. Only the closure result stays readable.
-    /// Never allocates, frees or waits.
+    /// Never allocates or frees. Its one wait is the link's lock, which
+    /// `GenerationLink::close_leaving` takes and every other holder keeps
+    /// for a few assignments only, never across an unmap.
     pub(crate) fn close_by_overrun(&mut self, overrun: Overrun, outcome: RejoinOutcome) {
         let position = self.position();
         let husk = self.inner.take().map(Subscription::release);

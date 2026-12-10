@@ -4897,7 +4897,10 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     }
 
     /// Admits a subscriber to the stream (control path: allocates its copy
-    /// buffer). The handle holds a stream lease until dropped.
+    /// buffer). The handle holds a stream lease until it is dropped, or
+    /// until its rejoin policy closes it (karyos#1456): the driver's next
+    /// duty cycle then ends the lease, with the handle still held, and the
+    /// reclamation of a removed stream may follow on a later duty cycle.
     ///
     /// # Errors
     ///

@@ -539,8 +539,11 @@ impl<T: TermBytes> GenerationLink<T> {
     /// before the call. What is left is memory, exports and the lease. It
     /// waits for the control path that serves the link, which the flag
     /// tells to look ([`GenerationLink::drop_left`]); the flag is set
-    /// after the lock is released (the field's order). Never allocates,
-    /// frees or waits.
+    /// after the lock is released (the field's order). Never allocates
+    /// or frees. It takes the link's lock, as a handle at its seal does:
+    /// every holder keeps that lock for a few assignments and drops what
+    /// it took once it has released it, so the wait is for those
+    /// assignments and never for an unmap.
     pub(crate) fn close_leaving(&self, own: Retired<T>, lease: Option<Lease>) {
         {
             let mut inner = self.lock();
