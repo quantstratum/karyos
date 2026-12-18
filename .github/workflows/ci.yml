@@ -106,10 +106,11 @@ jobs:
             --skip the_design_keeps_every_invariant_with_every_fault
           make build-release
 
-  # libkaryos as its own artifact (owner item 44; karyos#700): the two
-  # release archives built from the commit, libkaryos without karyosd,
-  # and the conformance suite run against the libkaryos archive. Nothing
-  # is signed or published here; that is the release key custodian's.
+  # libkaryos as its own artifact (owner item 44; karyos#700): the
+  # release archives built from the commit, libkaryos without karyosd or
+  # karyos-agent (three artifacts since karyos#1464), and the conformance
+  # suite run against the libkaryos archive. Nothing is signed or
+  # published here; that is the release key custodian's.
   libkaryos-artifact:
     name: libkaryos release artifact (${{ matrix.name }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
