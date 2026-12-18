@@ -23,13 +23,13 @@ use karyos::embedded::{
 };
 use karyos::{
     Aborted, Client, ClientError, ConductorError, Connection, ErrorCode, GapReason, HeapTerms,
-    ImageChange, JoinLoss, Lane, LayoutError, MergeError, MessageInfo, NotRejoinable, OfferError,
-    OutcomeError, OutcomeKind, OutcomeRecord, PollSummary, ProtocolError, Publication,
-    PublicationIdentity, PublicationRoles, RejoinOutcome, RejoiningSubscription, Replay,
-    ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
-    ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, Secondary, SecondaryOutcome,
-    SharedTerms, SkipReason, Skipped, StreamId, Subscription, SysError, TermBytes, TraceExtension,
-    TracePointHandle, UnknownCode,
+    ImageChange, JoinLoss, Lane, LayoutError, MergeError, MessageInfo, MessageLength, MessageTrace,
+    NotRejoinable, OfferError, OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, PollSummary,
+    ProtocolError, Publication, PublicationIdentity, PublicationRoles, RejoinOutcome,
+    RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider, ReplayRequest,
+    ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError,
+    Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped, StreamId, Subscription,
+    SysError, TermBytes, TraceExtension, TracePointHandle, UnknownCode,
 };
 
 /// A provider with no Archive behind it: it records what it was asked
@@ -224,6 +224,52 @@ fn an_outcome_record_and_a_trace_context_are_named_through_the_facade() {
     assert_eq!(TraceExtension::decode(&bytes), Ok(context));
     let short: Result<TraceExtension, ProtocolError> = TraceExtension::decode(&bytes[..4]);
     assert!(short.is_err());
+}
+
+/// A validated message trace and the options that carry it, by name
+/// (karyos#1463): construction refuses what the design defines as never
+/// legitimate, and the accepted value keeps its extension exactly.
+#[test]
+fn a_message_trace_is_named_through_the_facade() {
+    let context = TraceExtension {
+        trace_id: [1, 2],
+        span_id: 3,
+        parent_span_id: 0,
+        message_id: 1,
+        ..TraceExtension::default()
+    };
+    let trace = MessageTrace::try_new(context).unwrap();
+    assert_eq!(trace.extension(), context);
+    let options = OfferOptions::new().with_reserved_value(7).with_trace(trace);
+    assert_eq!(options.trace, Some(trace));
+    assert_eq!(options.reserved_value, 7);
+
+    let zero_trace = TraceExtension {
+        trace_id: [0, 0],
+        message_id: 1,
+        ..TraceExtension::default()
+    };
+    assert!(matches!(
+        MessageTrace::try_new(zero_trace),
+        Err(ClientError::InvalidTrace { .. })
+    ));
+}
+
+/// A traced offer and claim, by name; compiling is the test.
+#[allow(
+    dead_code,
+    reason = "compiled, never called: it needs a publication of a running driver"
+)]
+fn a_traced_write_through_the_facade<T: TermBytes>(
+    publication: &mut Publication<T>,
+    options: OfferOptions,
+) -> Result<(), OfferError> {
+    let _accepted = publication.offer_on_with(Lane::ZERO, b"order", options)?;
+    let mut claim =
+        publication.try_claim_on_with(Lane::ZERO, MessageLength::try_new(8)?, options)?;
+    claim.payload().fill(0);
+    let _accepted = claim.commit()?;
+    Ok(())
 }
 
 /// The borrowed roles of a publication, by name.

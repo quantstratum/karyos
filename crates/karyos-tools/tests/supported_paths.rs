@@ -40,7 +40,7 @@ struct Rule {
     embedded: bool,
 }
 
-const RULES: [Rule; 5] = [
+const RULES: [Rule; 6] = [
     Rule {
         file: "../karyos/tests/facade_surface.rs",
         crates: &["karyos"],
@@ -54,6 +54,11 @@ const RULES: [Rule; 5] = [
     Rule {
         file: "tests/karyosd_product_harness.rs",
         crates: &["karyos", "karyos_archive"],
+        embedded: false,
+    },
+    Rule {
+        file: "tests/karyosd_trace_propagation.rs",
+        crates: &["karyos"],
         embedded: false,
     },
     // The bindings on the facade alone (karyos#1427).

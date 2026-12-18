@@ -58,6 +58,16 @@ pub enum ClientError {
         /// What is wrong.
         reason: &'static str,
     },
+    /// A trace extension a [`crate::MessageTrace`] refuses at construction
+    /// (karyos#1463): undefined extension flags, a zero trace id (an
+    /// extension's presence means the message is traced, and a zero trace
+    /// id is defined as no context), a zero message id, or a span that is
+    /// its own parent.
+    #[error("invalid trace extension: {reason}")]
+    InvalidTrace {
+        /// What is wrong.
+        reason: &'static str,
+    },
     /// The requested time is beyond the publication's `max_horizon`.
     #[error("requested time {tx_time} is beyond the horizon {limit}")]
     ScheduleTooFar {
