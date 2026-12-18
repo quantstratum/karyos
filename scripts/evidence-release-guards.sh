@@ -42,6 +42,12 @@ fail() {
     exit 1
 }
 
+# TARGET selects archives by name, so it is validated as the characters
+# a triple carries, never glob syntax taken as a pattern.
+case "$target" in
+*[!A-Za-z0-9._+-]*) fail "TARGET carries characters no target triple has: $target" ;;
+esac
+
 # The operator's verification, unchanged: digests and signatures.
 "$root/scripts/verify-release.sh" "$dir" || fail "the release directory does not verify"
 

@@ -90,11 +90,16 @@ lib_name="libkaryos-$abi-$core-$triple"
 # karyosd everywhere, and the management agent where it serves: its
 # attach is Linux only, so on any other host the built binary is a stub
 # that prints "Linux only" and exits, and shipping it would sign a
-# useless artifact.
+# useless artifact. The condition is the compiler's own target_os, the
+# predicate the binary itself compiles under, never a triple pattern
+# (aarch64-linux-android carries "linux" in its triple and is not one).
 agent_linux=0
-case "$triple" in
-*-linux-*) agent_linux=1 ;;
-esac
+# Captured, then tested: a pipe into `grep -q` under pipefail can read a
+# SIGPIPE'd compiler as "not Linux" and drop the agent from its own set.
+rustc_cfg="$(rustc --print cfg)"
+if grep -qx 'target_os="linux"' <<<"$rustc_cfg"; then
+    agent_linux=1
+fi
 "$cargo" build -p karyos-tools --bin karyosd --release --locked
 if [ "$agent_linux" = 1 ]; then
     "$cargo" build -p karyos-agent --bin karyos-agent --release --locked

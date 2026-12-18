@@ -3,19 +3,22 @@
 # Guard close and reopen from the signed release artifacts
 
 The operator path of karyos#1464: closing a guard and reopening it later
-needs no build tree. The signed release set carries `karyos-agent` as its
-own artifact beside `libkaryos` and `karyosd` (RELEASING.md, "libkaryos,
-karyosd and karyos-agent artifacts"), and the agent's socket protocol
-carries both operations with their audit properties: every close is
-journalled and audited, every reopen is journalled before it is sent.
-This file is the runbook of that path: what to verify, what to start,
-what to send, and what honest evidence looks like. It documents the
-existing protocol; it changes nothing of it.
+needs no build tree. The signed release set of a Linux host carries
+`karyos-agent` as its own artifact beside `libkaryos` and `karyosd`
+(RELEASING.md, "libkaryos, karyosd and karyos-agent artifacts"); the
+agent is Linux only, which is the platform this path runs on. The
+agent's socket protocol carries both operations with their audit
+properties: every close is journalled and audited, every reopen is
+journalled before it is sent. This file is the runbook of that path:
+what to verify, what to start, what to send, and what honest evidence
+looks like. It documents the existing protocol; it changes nothing of
+it.
 
 ## 1. Verify the artifacts
 
-The release directory holds the three archives, `SHA256SUMS`, and one
-detached OpenPGP signature `<file>.asc` per archive and for `SHA256SUMS`.
+The release directory of a Linux set holds the three archives,
+`SHA256SUMS`, and one detached OpenPGP signature `<file>.asc` per
+archive and for `SHA256SUMS`.
 Verify exactly as RELEASING.md step 4 documents, before anything runs:
 
 ```sh

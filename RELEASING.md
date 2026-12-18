@@ -302,18 +302,23 @@ host:
    case.
    ADR-0022 was accepted on 2026-12-02 (owner decision D64).
 
-5. `scripts/evidence-release-guards.sh [DIR]` evidences the operator
-   guard path against the signed artifacts and nothing else (karyos#1464):
-   it verifies the directory with `scripts/verify-release.sh` exactly as
-   an operator would, extracts the shipped `karyosd` and `karyos-agent`
-   from the verified archives, and runs
-   `crates/karyos-agent/tests/release_guard_evidence.rs` against those
-   bytes in the Linux Docker harness: a close of one of two guards
+5. `scripts/evidence-release-guards.sh [DIR] [TARGET]` evidences the
+   operator guard path against the signed artifacts and nothing else
+   (karyos#1464): it verifies the directory with
+   `scripts/verify-release.sh` exactly as an operator would, extracts the
+   shipped `karyosd` and `karyos-agent` from the verified archives, and
+   runs `crates/karyos-agent/tests/release_guard_evidence.rs` against
+   those bytes in the Linux Docker harness: a close of one of two guards
    through the shipped agent gates that guard's publications alone, a
    reopen at the closed epoch binds a fresh publication incarnation whose
    positions continue past the seal, the journal evidences both
    operations, and a reopen through an agent without `--journal` is
-   refused and never sent. The operator runbook is
+   refused and never sent. The evidence is of exactly one daemon archive
+   and exactly one agent archive of one version and target, and the run
+   reports exactly those two digests: a directory holding several sets
+   (an x86_64 and an aarch64 one together) is refused unless TARGET, the
+   target triple as the archives name it, selects one pair out of it.
+   The operator runbook is
    `crates/karyos-agent/GUARD-OPERATIONS.md`. The run needs the trust
    root in the environment as step 4 names it; for a local evidence run
    the selftest's throwaway-key shape serves.
