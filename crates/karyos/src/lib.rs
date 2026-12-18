@@ -125,8 +125,9 @@
 //! [`SkipReason`], [`RejoinOutcome`], [`JoinLoss`]), a rejoin over an
 //! Archive's replays ([`ReplayProvider`], [`Replay`],
 //! [`RejoiningSubscription`], [`MergeError`]), a delivery outcome
-//! ([`OutcomeRecord`]), a trace context ([`TraceExtension`]) and the
-//! payloads of [`ClientError`] ([`SysError`], [`OutcomeError`],
+//! ([`OutcomeRecord`]), a trace context ([`TraceExtension`]), the
+//! validated trace a message carries ([`MessageTrace`], karyos#1463),
+//! and the payloads of [`ClientError`] ([`SysError`], [`OutcomeError`],
 //! [`ErrorCode`]; on Linux `AttachError`). So is the term storage of a
 //! handle, the `T` of a [`Publication`] and a [`Subscription`]:
 //! [`HeapTerms`] in process, [`SharedTerms`] for a client of a driver in
@@ -261,9 +262,9 @@ pub use karyos_client::{
     ConflatedValue, ConflationConfig, ConflationError, ConflationShape, Connection, Context,
     ContextBuilder, CounterError, CounterKind, ErrorCode, Freshness, GapReason, HeapTerms,
     IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss, Lane, LayoutError, MergeError,
-    MessageInfo, MessageLength, MessageLimit, NetworkAdmission, NotRejoinable, OfferError,
-    OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, Overrun, PollError, PollSummary,
-    ProtocolError, Publication, PublicationIdentity, PublicationRoles, ReaderCounts,
+    MessageInfo, MessageLength, MessageLimit, MessageTrace, NetworkAdmission, NotRejoinable,
+    OfferError, OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, Overrun, PollError,
+    PollSummary, ProtocolError, Publication, PublicationIdentity, PublicationRoles, ReaderCounts,
     ReceiverIdentity, RejoinOutcome, RejoinPolicy, RejoiningSubscription, Replay,
     ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
     ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, SealReason, Secondary,

@@ -86,6 +86,10 @@ fn every_known_error_has_a_status() {
             Status::InvalidSchedule,
         ),
         (
+            ClientError::InvalidTrace { reason: "r" },
+            Status::InvalidArgument,
+        ),
+        (
             ClientError::ScheduleTooFar {
                 tx_time: 2,
                 limit: 1,

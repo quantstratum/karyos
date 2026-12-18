@@ -45,6 +45,9 @@ pub mod subscription;
 pub mod tool;
 pub mod trace;
 
+/// The validated, immutable trace one logical message carries in every
+/// fragment of every attempt of it (`MessageTrace::try_new`; karyos#1463).
+pub use client::MessageTrace;
 pub use client::{
     Accepted, Claim, Client, Connection, Context, ContextBuilder, DEFAULT_MAX_IMAGES,
     DEFAULT_MAX_PENDING, DEFAULT_TIMEOUT, IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss,

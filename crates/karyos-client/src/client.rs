@@ -98,7 +98,9 @@ mod publish;
 mod rejoin;
 mod targets;
 
-pub use publish::{Accepted, Claim, MessageLength, OfferError, OfferOptions, Publication};
+pub use publish::{
+    Accepted, Claim, MessageLength, MessageTrace, OfferError, OfferOptions, Publication,
+};
 pub use rejoin::{NotRejoinable, RejoiningSubscription};
 pub use targets::ReplayTargetSubscriber;
 

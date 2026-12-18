@@ -9,7 +9,8 @@
 //! configures. [`Publication::offer`] offers on lane 0,
 //! [`Publication::offer_on`] on any configured lane.
 
-use karyos_sys::frame::Lane;
+use karyos_protocol::frame::TraceExtension;
+use karyos_sys::frame::{EXTENSION_LENGTH, Lane};
 use karyos_sys::term_bytes::TermBytes;
 use thiserror::Error;
 
@@ -140,6 +141,104 @@ impl MessageLength {
     }
 }
 
+/// The trace one logical message carries in every fragment of every
+/// attempt of it: a validated, immutable [`TraceExtension`], encoded once
+/// at construction (karyos#1463; `quantstratum-docs:
+/// karyos/design/trace-data-path.md`).
+///
+/// This is the propagation primitive, not the tracing surface of SPEC.md
+/// §7.3. It writes the extension the caller built; nothing samples,
+/// generates ids or records a publisher observation. Those belong to the
+/// hook-based surface of the design, which is not part of this API.
+///
+/// # The caller's contract
+///
+/// Ids and propagation discipline are the caller's, because the core
+/// cannot enforce them even in the full design (`quantstratum-docs:
+/// karyos/design/trace-sampling.md`):
+///
+/// - trace and span ids come from a cryptographically strong random
+///   source, independent across publications and restarts; uniqueness is
+///   probabilistic and is never checked.
+/// - a message caused by another carries the cause's `trace_id`, a fresh
+///   nonzero `span_id` and the cause's `span_id` as `parent_span_id`;
+///   `MessageInfo::trace` of the causing message is the parent to pass.
+/// - `message_id` is nonzero and unique per logical message of the
+///   publication incarnation; reusing one merges two messages in the
+///   trace's correlation.
+/// - every retry of one logical message reuses the same `MessageTrace`:
+///   a retry is the same message, never a new span or a fresh id. The
+///   value is `Copy` for exactly that use; a new message takes a new one.
+///
+/// An extension with undefined feature bits, a zero trace id (an
+/// extension's presence means the message is traced, and a zero trace id
+/// is defined as no context), a zero message id, or a span that is its
+/// own parent is refused at construction, because the design admits no
+/// legitimate message in those states. A zero `span_id` is the defined
+/// "unused" wire state and is admitted; a zero `parent_span_id` means no
+/// parent, as in a root.
+///
+/// On a publication whose low-level handles carry a bound trace hook
+/// (the embedded surface, not this one), writes through this API are not
+/// paired with the hook's publisher observations: the trace is then
+/// incomplete by construction. The hook's own decision path
+/// (`trace_message` with `offer_with_trace`) is the answer there; mixing
+/// the two on one handle is a misuse.
+///
+/// Timed lanes are not reached in this increment: `Publication`'s timed
+/// offer variant carries no options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MessageTrace {
+    extension: TraceExtension,
+    bytes: [u8; EXTENSION_LENGTH as usize],
+}
+
+impl MessageTrace {
+    /// The trace of a message carrying `extension`, validated and encoded
+    /// once for every attempt of the message.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::InvalidTrace`] for undefined feature bits, a zero
+    /// trace id, a zero message id, or a span that is its own parent.
+    pub fn try_new(extension: TraceExtension) -> Result<Self, ClientError> {
+        let mut bytes = [0u8; EXTENSION_LENGTH as usize];
+        extension
+            .encode(&mut bytes)
+            .map_err(|_| ClientError::InvalidTrace {
+                reason: "the extension does not encode (undefined feature bits)",
+            })?;
+        if extension.trace_id == [0, 0] {
+            return Err(ClientError::InvalidTrace {
+                reason: "a zero trace id is no context, but an extension means traced",
+            });
+        }
+        if extension.message_id == 0 {
+            return Err(ClientError::InvalidTrace {
+                reason: "a message id is never zero",
+            });
+        }
+        if extension.span_id != 0 && extension.span_id == extension.parent_span_id {
+            return Err(ClientError::InvalidTrace {
+                reason: "a span is never its own parent",
+            });
+        }
+        Ok(Self { extension, bytes })
+    }
+
+    /// The extension as constructed.
+    #[must_use]
+    #[inline]
+    pub fn extension(&self) -> TraceExtension {
+        self.extension
+    }
+
+    /// The encoded extension for `AppendOptions::extension`.
+    pub(crate) fn bytes(self) -> [u8; EXTENSION_LENGTH as usize] {
+        self.bytes
+    }
+}
+
 /// Per-offer options ([`Publication::offer_on_with`]). The default is what
 /// [`Publication::offer_on`] sends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -148,12 +247,17 @@ pub struct OfferOptions {
     /// The value written in every fragment's header, which subscribers
     /// read as `MessageInfo::reserved_value`. On a conflated stream it is
     /// the message's key, in `0..keys` of the stream's table; see
-    /// [`Publication::offer_on_with`].
+    /// [`Publication::offer_on_with`] and
+    /// [`Publication::try_claim_on_with`].
     pub reserved_value: i64,
+    /// The trace the message carries in every fragment, or none. See
+    /// [`MessageTrace`] for the contract: one per logical message, reused
+    /// by every retry of it.
+    pub trace: Option<MessageTrace>,
 }
 
 impl OfferOptions {
-    /// The default options: a reserved value of 0.
+    /// The default options: a reserved value of 0 and no trace.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -163,6 +267,14 @@ impl OfferOptions {
     #[must_use]
     pub fn with_reserved_value(mut self, reserved_value: i64) -> Self {
         self.reserved_value = reserved_value;
+        self
+    }
+
+    /// These options with `trace` carried in every fragment of the
+    /// message.
+    #[must_use]
+    pub fn with_trace(mut self, trace: MessageTrace) -> Self {
+        self.trace = Some(trace);
         self
     }
 }
@@ -299,7 +411,12 @@ impl<T: TermBytes> Publication<T> {
     }
 
     /// Offers `payload` on `lane` with `options`: its reserved value, which
-    /// on a conflated stream is its key.
+    /// on a conflated stream is its key, and its trace, which every
+    /// fragment of the message carries ([`MessageTrace`], including the
+    /// retry contract). The extension is part of the message's size: the
+    /// largest traced message is smaller than
+    /// [`Publication::max_message_length`], which is the untraced limit,
+    /// and an oversized one is refused as [`OfferError::MessageTooLarge`].
     ///
     /// On a conflated stream the driver is authoritative: a key outside
     /// the table never enters the conflated view, and the driver counts it
@@ -323,6 +440,7 @@ impl<T: TermBytes> Publication<T> {
     ) -> Result<Accepted, OfferError> {
         let append = karyos_sys::log_buffer::AppendOptions {
             reserved_value: options.reserved_value,
+            extension: options.trace.map(MessageTrace::bytes),
             ..karyos_sys::log_buffer::AppendOptions::default()
         };
         offered(self.lane(lane)?.offer_with(payload, append)?)
@@ -375,7 +493,37 @@ impl<T: TermBytes> Publication<T> {
         lane: Lane,
         length: MessageLength,
     ) -> Result<Claim<'_, T>, OfferError> {
-        claimed(self.lane(lane)?.try_claim(length.get())?)
+        self.try_claim_on_with(lane, length, OfferOptions::new())
+    }
+
+    /// Reserves one complete frame of `length` on `lane` with `options`:
+    /// its reserved value, which on a conflated stream is the message's
+    /// key exactly as in [`Publication::offer_on_with`], and its trace,
+    /// written in the frame's extension and immutable once committed
+    /// ([`MessageTrace`]).
+    ///
+    /// A claim carries one frame, so its message is one fragment; a
+    /// longer message is an offer's. The extension is part of the frame's
+    /// size: the largest claim with a trace is smaller than
+    /// [`Publication::max_message_length`], which is the untraced limit,
+    /// and an oversized one is refused as [`OfferError::MessageTooLarge`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Publication::offer_on`].
+    #[must_use = "a claim can be refused, and dropping it aborts it"]
+    pub fn try_claim_on_with(
+        &mut self,
+        lane: Lane,
+        length: MessageLength,
+        options: OfferOptions,
+    ) -> Result<Claim<'_, T>, OfferError> {
+        let append = karyos_sys::log_buffer::AppendOptions {
+            reserved_value: options.reserved_value,
+            extension: options.trace.map(MessageTrace::bytes),
+            ..karyos_sys::log_buffer::AppendOptions::default()
+        };
+        claimed(self.lane(lane)?.try_claim_with(length.get(), append)?)
     }
 
     /// Delivers up to `limit` outcome records of `lane`'s guarded handle
@@ -602,5 +750,327 @@ mod tests {
     fn a_message_length_is_never_zero() {
         assert_eq!(MessageLength::try_new(0), Err(ClientError::EmptyMessage));
         assert_eq!(MessageLength::try_new(64).unwrap().get(), 64);
+    }
+
+    /// A valid extension for the tests: nonzero trace, span and message
+    /// ids, the parent as given.
+    fn extension(span_id: u64, parent_span_id: u64, message_id: u64) -> TraceExtension {
+        TraceExtension {
+            extension_flags: 0,
+            trace_id: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+            span_id,
+            parent_span_id,
+            message_id,
+        }
+    }
+
+    /// A heap buffer of one lane with its conductor, for the round-trip
+    /// tests: the high-level publication writes, the low-level reader
+    /// verifies the wire.
+    fn buffer_with_conductor() -> (
+        std::sync::Arc<karyos_sys::log_buffer::LogBuffer>,
+        karyos_sys::log_buffer::Conductor<std::sync::Arc<karyos_sys::log_buffer::LogBuffer>>,
+    ) {
+        use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, PublicationMode};
+        use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+
+        let buffer = std::sync::Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 3,
+                max_subscribers: 1,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: karyos_sys::term::TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 1,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let conductor = buffer.conductor_owned().unwrap();
+        (buffer, conductor)
+    }
+
+    /// The high-level publication over lane 0 of the buffer, allowing
+    /// unconnected offers or not as the test needs.
+    fn high_level(
+        buffer: &std::sync::Arc<karyos_sys::log_buffer::LogBuffer>,
+        allow_unconnected: bool,
+    ) -> Publication<HeapTerms> {
+        Publication::from_handles(vec![ClientPublication::new(
+            buffer.publication_owned().unwrap().unwrap(),
+            allow_unconnected,
+        )])
+        .unwrap()
+    }
+
+    /// Reads one message and returns its bytes and decoded trace context.
+    fn poll_one(
+        subscription: &mut crate::ClientSubscription,
+    ) -> Option<(Vec<u8>, Option<TraceExtension>)> {
+        let mut got = None;
+        let _ = subscription
+            .poll(
+                |bytes, info| got = Some((bytes.to_vec(), info.trace())),
+                crate::MessageLimit::new(1),
+            )
+            .unwrap();
+        got
+    }
+
+    /// A valid extension constructs, its decoded form and its bytes are
+    /// exactly the input's encoding.
+    #[test]
+    fn a_valid_extension_constructs_and_keeps_its_bytes() {
+        let extension = extension(7, 3, 1);
+        let trace = MessageTrace::try_new(extension).unwrap();
+        assert_eq!(trace.extension(), extension);
+        let mut bytes = [0u8; EXTENSION_LENGTH as usize];
+        extension.encode(&mut bytes).unwrap();
+        assert_eq!(trace.bytes(), bytes);
+    }
+
+    /// Undefined feature bits, a zero trace id, a zero message id and a
+    /// self-parented span are refused; a zero span and a zero parent are
+    /// the defined wire states and construct.
+    #[test]
+    fn incoherent_extensions_are_refused_at_construction() {
+        let mut flagged = extension(7, 3, 1);
+        flagged.extension_flags = 1;
+        assert!(matches!(
+            MessageTrace::try_new(flagged),
+            Err(ClientError::InvalidTrace { .. })
+        ));
+        let mut zero_trace = extension(7, 3, 1);
+        zero_trace.trace_id = [0, 0];
+        assert!(matches!(
+            MessageTrace::try_new(zero_trace),
+            Err(ClientError::InvalidTrace { .. })
+        ));
+        let zero_message = extension(7, 3, 0);
+        assert!(matches!(
+            MessageTrace::try_new(zero_message),
+            Err(ClientError::InvalidTrace { .. })
+        ));
+        let self_parented = extension(7, 7, 1);
+        assert!(matches!(
+            MessageTrace::try_new(self_parented),
+            Err(ClientError::InvalidTrace { .. })
+        ));
+        // Zero span and zero parent are defined states, and a zero span
+        // with a zero parent is not a self-edge.
+        assert!(MessageTrace::try_new(extension(0, 3, 1)).is_ok());
+        assert!(MessageTrace::try_new(extension(7, 0, 1)).is_ok());
+        assert!(MessageTrace::try_new(extension(0, 0, 1)).is_ok());
+    }
+
+    /// The builder wires the trace into the options.
+    #[test]
+    fn offer_options_carry_the_trace() {
+        let trace = MessageTrace::try_new(extension(7, 3, 1)).unwrap();
+        let options = OfferOptions::new().with_reserved_value(9).with_trace(trace);
+        assert_eq!(options.trace, Some(trace));
+        assert_eq!(options.reserved_value, 9);
+        assert_eq!(OfferOptions::new().trace, None);
+    }
+
+    /// An offer with a trace writes the extension, which the reader
+    /// decodes exactly; the default offer writes none.
+    #[test]
+    fn an_offer_with_a_trace_carries_it_on_the_wire() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = high_level(&buffer, true);
+        let trace = MessageTrace::try_new(extension(7, 3, 1)).unwrap();
+        publication
+            .offer_on_with(Lane::ZERO, b"traced", OfferOptions::new().with_trace(trace))
+            .unwrap();
+        publication.offer(b"plain").unwrap();
+        assert_eq!(
+            poll_one(&mut subscription),
+            Some((b"traced".to_vec(), Some(trace.extension())))
+        );
+        assert_eq!(poll_one(&mut subscription), Some((b"plain".to_vec(), None)));
+    }
+
+    /// A claim with a trace commits it; a claim without writes none, as
+    /// `try_claim_on` delegates with the default options.
+    #[test]
+    fn a_claim_with_a_trace_carries_it_on_the_wire() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = high_level(&buffer, true);
+        let trace = MessageTrace::try_new(extension(11, 7, 2)).unwrap();
+        let mut claim = publication
+            .try_claim_on_with(
+                Lane::ZERO,
+                MessageLength::try_new(6).unwrap(),
+                OfferOptions::new().with_trace(trace),
+            )
+            .unwrap();
+        claim.payload().copy_from_slice(b"claim!");
+        claim.commit().unwrap();
+        let mut plain = publication
+            .try_claim(MessageLength::try_new(6).unwrap())
+            .unwrap();
+        plain.payload().copy_from_slice(b"plain!");
+        plain.commit().unwrap();
+        assert_eq!(
+            poll_one(&mut subscription),
+            Some((b"claim!".to_vec(), Some(trace.extension())))
+        );
+        assert_eq!(
+            poll_one(&mut subscription),
+            Some((b"plain!".to_vec(), None))
+        );
+    }
+
+    /// A fragmented message reassembles whole with its trace: the
+    /// extension of every fragment is the one written.
+    #[test]
+    fn a_fragmented_offer_reassembles_with_its_trace() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = high_level(&buffer, true);
+        let trace = MessageTrace::try_new(extension(13, 5, 3)).unwrap();
+        let payload = vec![7u8; 5000];
+        publication
+            .offer_on_with(Lane::ZERO, &payload, OfferOptions::new().with_trace(trace))
+            .unwrap();
+        assert_eq!(
+            poll_one(&mut subscription),
+            Some((payload, Some(trace.extension())))
+        );
+    }
+
+    /// A retry of one logical message reuses the same `MessageTrace`: the
+    /// first attempt connects nobody and appends nothing, the retry lands
+    /// one message whose extension is exactly the decision's.
+    #[test]
+    fn a_retry_reuses_the_same_trace() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut publication = high_level(&buffer, false);
+        let trace = MessageTrace::try_new(extension(17, 2, 4)).unwrap();
+        let options = OfferOptions::new().with_trace(trace);
+        assert_eq!(
+            publication.offer_on_with(Lane::ZERO, b"retry", options),
+            Err(OfferError::NotConnected)
+        );
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        assert!(
+            publication
+                .offer_on_with(Lane::ZERO, b"retry", options)
+                .is_ok()
+        );
+        assert_eq!(
+            poll_one(&mut subscription),
+            Some((b"retry".to_vec(), Some(trace.extension())))
+        );
+        assert_eq!(poll_one(&mut subscription), None);
+    }
+
+    /// The extension is part of the message's size: a payload at the
+    /// untraced maximum is accepted plain and refused with a trace.
+    #[test]
+    fn a_traced_message_is_refused_at_the_untraced_maximum() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = high_level(&buffer, true);
+        let max = publication.max_message_length(Lane::ZERO).unwrap();
+        let payload = vec![1u8; max as usize];
+        publication.offer(&payload).unwrap();
+        assert!(poll_one(&mut subscription).is_some());
+        let trace = MessageTrace::try_new(extension(19, 2, 5)).unwrap();
+        let refused =
+            publication.offer_on_with(Lane::ZERO, &payload, OfferOptions::new().with_trace(trace));
+        assert!(
+            matches!(
+                refused,
+                Err(OfferError::MessageTooLarge { length, max: traced_max })
+                    if length == max && traced_max < max
+            ),
+            "the same length is too large with the extension: {refused:?}"
+        );
+    }
+
+    /// A claim on a conflated stream validates its key as an offer does:
+    /// an out-of-range key is refused, an in-range key lands.
+    #[test]
+    fn a_claim_with_options_validates_its_conflation_key() {
+        use karyos_sys::conflation::ConflationConfig;
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let handle = ClientPublication::new(buffer.publication_owned().unwrap().unwrap(), true)
+            .with_conflation(ConflationConfig::new(4, 16, 1024));
+        let mut publication = Publication::from_handles(vec![handle]).unwrap();
+        let refused = publication
+            .try_claim_on_with(
+                Lane::ZERO,
+                MessageLength::try_new(8).unwrap(),
+                OfferOptions::new().with_reserved_value(4),
+            )
+            .err();
+        assert!(matches!(
+            refused,
+            Some(OfferError::Client(ClientError::Conflation(_)))
+        ));
+        let mut claim = publication
+            .try_claim_on_with(
+                Lane::ZERO,
+                MessageLength::try_new(8).unwrap(),
+                OfferOptions::new().with_reserved_value(3),
+            )
+            .unwrap();
+        claim.payload().copy_from_slice(b"keyed!00");
+        claim.commit().unwrap();
+        let mut got = None;
+        let _ = subscription
+            .poll(
+                |bytes, info| got = Some((bytes.to_vec(), info.reserved_value)),
+                crate::MessageLimit::new(1),
+            )
+            .unwrap();
+        assert_eq!(got, Some((b"keyed!00".to_vec(), 3)));
+    }
+
+    /// The traced write path allocates nothing, as every data-path call.
+    #[test]
+    fn a_traced_offer_allocates_nothing() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut subscription =
+            crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut publication = high_level(&buffer, true);
+        let trace = MessageTrace::try_new(extension(23, 2, 6)).unwrap();
+        let options = OfferOptions::new().with_trace(trace);
+        let (accepted, operations) = karyos_sys::alloc_count::count(|| {
+            publication.offer_on_with(Lane::ZERO, b"noalloc", options)
+        });
+        assert!(accepted.is_ok());
+        assert_eq!(operations, 0, "the traced offer allocated or freed");
+        assert!(poll_one(&mut subscription).is_some());
     }
 }
