@@ -23,11 +23,19 @@
 # evidence run a throwaway key serves: sign-release.sh signs with whatever
 # KARYOS_RELEASE_KEY names and verifies against the same export.
 #
-# Usage: scripts/evidence-release-guards.sh [RELEASE_DIR]
-# (default target/release-artifacts).
+# The release directory the evidence names is the one it executes:
+# exactly one daemon archive and exactly one agent archive, of one
+# version+triple pair. A directory that holds several (an x86_64 and an
+# aarch64 set together) is refused, so a run can never claim coverage
+# for archives it did not execute; pass the target triple as TARGET to
+# select one pair out of such a directory.
+#
+# Usage: scripts/evidence-release-guards.sh [RELEASE_DIR] [TARGET]
+# (default target/release-artifacts, no target selection).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dir="${1:-${CARGO_TARGET_DIR:-$root/target}/release-artifacts}"
+target="${2:-}"
 
 fail() {
     echo "evidence-release-guards: $*" >&2
@@ -44,10 +52,38 @@ fail() {
 staging="${CARGO_TARGET_DIR:-$root/target}/release-guard-evidence"
 rm -rf "$staging"
 mkdir -p "$staging/daemon" "$staging/agent"
-daemon_archive="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'karyosd-*.tar.gz' | sed 's|^\./||' | head -n 1)"
-agent_archive="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'karyos-agent-*.tar.gz' | sed 's|^\./||' | head -n 1)"
-[ -n "$daemon_archive" ] || fail "$dir holds no karyosd archive"
-[ -n "$agent_archive" ] || fail "$dir holds no karyos-agent archive"
+# The matches of one archive kind in $1, one per line, sorted: the
+# selection below counts before it picks, never taking a first match
+# whose order the filesystem chooses.
+matches() {
+    (cd "$dir" && find . -mindepth 1 -maxdepth 1 -name "$1" | sed 's|^\./||' | LC_ALL=C sort)
+}
+
+if [ -n "$target" ]; then
+    daemon_archive="$(matches "karyosd-*-$target.tar.gz")"
+    agent_archive="$(matches "karyos-agent-*-$target.tar.gz")"
+    [ "$(printf '%s\n' "$daemon_archive" | grep -c .)" = 1 ] ||
+        fail "$dir holds no single karyosd archive of target $target; refusing to guess"
+    [ "$(printf '%s\n' "$agent_archive" | grep -c .)" = 1 ] ||
+        fail "$dir holds no single karyos-agent archive of target $target; refusing to guess"
+else
+    daemon_archive="$(matches 'karyosd-*.tar.gz')"
+    agent_archive="$(matches 'karyos-agent-*.tar.gz')"
+    [ -n "$daemon_archive" ] || fail "$dir holds no karyosd archive"
+    [ -n "$agent_archive" ] || fail "$dir holds no karyos-agent archive"
+    [ "$(printf '%s\n' "$daemon_archive" | grep -c .)" = 1 ] ||
+        fail "$dir holds several karyosd archives; pass the target triple as the second argument"
+    [ "$(printf '%s\n' "$agent_archive" | grep -c .)" = 1 ] ||
+        fail "$dir holds several karyos-agent archives; pass the target triple as the second argument"
+fi
+# The pair must be one version+triple: a daemon of one build and an
+# agent of another evidence nothing about either.
+daemon_rest="${daemon_archive#karyosd-}"
+agent_rest="${agent_archive#karyos-agent-}"
+daemon_rest="${daemon_rest%.tar.gz}"
+agent_rest="${agent_rest%.tar.gz}"
+[ "$daemon_rest" = "$agent_rest" ] ||
+    fail "the daemon archive $daemon_archive and the agent archive $agent_archive are not one version+target pair"
 tar -xzf "$dir/$daemon_archive" -C "$staging/daemon"
 tar -xzf "$dir/$agent_archive" -C "$staging/agent"
 daemon_bin="$(find "$staging/daemon" -type f -path '*/bin/karyosd' | head -n 1)"
@@ -56,10 +92,14 @@ agent_bin="$(find "$staging/agent" -type f -path '*/bin/karyos-agent' | head -n 
 [ -n "$agent_bin" ] || fail "$agent_archive holds no bin/karyos-agent"
 chmod +x "$daemon_bin" "$agent_bin" 2>/dev/null || true
 
-# The evidence names what it ran against: the archives' digests as
-# SHA256SUMS carries them.
+# The evidence names what it ran against: exactly the two selected
+# archives' digests as SHA256SUMS carries them, never another archive
+# the directory happens to hold.
 echo "evidence-release-guards: archives evidenced:"
-grep -E ' (karyosd|karyos-agent)-[^ ]*\.tar\.gz$' "$dir/SHA256SUMS" | sed 's/^/  /'
+digests="$(awk -v d="$daemon_archive" -v a="$agent_archive" '{n=$2; sub(/^\*/, "", n)} n==d || n==a' "$dir/SHA256SUMS")"
+[ "$(printf '%s\n' "$digests" | grep -c .)" = 2 ] ||
+    fail "SHA256SUMS does not carry exactly the two selected archives"
+printf '%s\n' "$digests" | sed 's/^/  /'
 
 # The container paths: the tree is mounted at /work.
 case "$daemon_bin" in
