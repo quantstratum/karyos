@@ -215,21 +215,34 @@ archive_of() {
 apart="$root/scripts/check-artifacts-apart.sh"
 archive_of "$work/lib.tar.gz" libkaryos-0-x 10 include/karyos.h lib/libkaryos.a
 archive_of "$work/daemon.tar.gz" karyosd-0-x 10 bin/karyosd MANIFEST
+archive_of "$work/agent.tar.gz" karyos-agent-0-x 10 bin/karyos-agent MANIFEST
 archive_of "$work/lib-with-daemon.tar.gz" libkaryos-0-x 4000 bin/karyosd include/karyos.h lib/libkaryos.a
 archive_of "$work/daemon-with-lib.tar.gz" karyosd-0-x 4000 bin/karyosd lib/libkaryos.a
-expect ok "two artifacts apart" "" "$apart" "$work/lib.tar.gz" "$work/daemon.tar.gz"
+archive_of "$work/agent-with-daemon.tar.gz" karyos-agent-0-x 4000 bin/karyos-agent bin/karyosd MANIFEST
+archive_of "$work/daemon-with-agent.tar.gz" karyosd-0-x 4000 bin/karyosd bin/karyos-agent MANIFEST
+archive_of "$work/lib-with-agent.tar.gz" libkaryos-0-x 4000 include/karyos.h lib/libkaryos.a bin/karyos-agent
+expect ok "two artifacts apart" "" "$apart" "$work/lib.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd"
+expect ok "three artifacts apart" "" "$apart" "$work/lib.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd" "$work/agent.tar.gz:karyos-agent"
 expect refuse "a libkaryos artifact that holds karyosd" "the libkaryos artifact holds karyosd" \
-    "$apart" "$work/lib-with-daemon.tar.gz" "$work/daemon.tar.gz"
+    "$apart" "$work/lib-with-daemon.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd"
 expect refuse "a karyosd artifact that holds libkaryos" "the karyosd artifact holds libkaryos" \
-    "$apart" "$work/lib.tar.gz" "$work/daemon-with-lib.tar.gz"
-expect refuse "an artifact that is not there" "cannot list" "$apart" "$work/absent.tar.gz" "$work/daemon.tar.gz"
+    "$apart" "$work/lib.tar.gz:libkaryos" "$work/daemon-with-lib.tar.gz:karyosd"
+expect refuse "a karyos-agent artifact that holds karyosd" "the karyos-agent artifact holds karyosd" \
+    "$apart" "$work/agent-with-daemon.tar.gz:karyos-agent" "$work/daemon.tar.gz:karyosd"
+expect refuse "a karyosd artifact that holds karyos-agent" "the karyosd artifact holds karyos-agent" \
+    "$apart" "$work/daemon-with-agent.tar.gz:karyosd" "$work/agent.tar.gz:karyos-agent"
+expect refuse "a libkaryos artifact that holds karyos-agent among three" "the libkaryos artifact holds karyos-agent" \
+    "$apart" "$work/lib-with-agent.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd" "$work/agent.tar.gz:karyos-agent"
+expect refuse "an artifact that is not there" "cannot list" "$apart" "$work/absent.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd"
+expect refuse "an argument without a marker" "is not TARBALL:MARKER" "$apart" "$work/lib.tar.gz" "$work/daemon.tar.gz:karyosd"
+expect refuse "one artifact alone" "usage:" "$apart" "$work/lib.tar.gz:libkaryos"
 # An archive of no entry holds nothing of the other artifact, and is no
 # artifact: each of the two is refused for it.
 tar -czf "$work/empty.tar.gz" -T /dev/null
 expect refuse "a libkaryos artifact of no entry" "empty.tar.gz lists no entry" \
-    "$apart" "$work/empty.tar.gz" "$work/daemon.tar.gz"
+    "$apart" "$work/empty.tar.gz:libkaryos" "$work/daemon.tar.gz:karyosd"
 expect refuse "a karyosd artifact of no entry" "empty.tar.gz lists no entry" \
-    "$apart" "$work/lib.tar.gz" "$work/empty.tar.gz"
+    "$apart" "$work/lib.tar.gz:libkaryos" "$work/empty.tar.gz:karyosd"
 
 if [ "$failures" -ne 0 ]; then
     echo "release-checks-selftest: $failures failures" >&2

@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Builds the release artifacts of libkaryos and karyosd for the host, as
-# two separate artifacts (owner item 44; karyos#700), into DEST:
+# Builds the release artifacts of libkaryos, karyosd and karyos-agent for
+# the host, as separate artifacts (owner item 44; karyos#700, the agent
+# since karyos#1464), into DEST:
 #
-#   libkaryos-<abi>-<core>-<triple>.tar.gz   the package of
-#                                            scripts/package-libkaryos.sh:
-#                                            the library alone
-#   karyosd-<core>-<triple>.tar.gz           the driver daemon, its own
-#                                            artifact
-#   SHA256SUMS                               both artifacts' digests
+#   libkaryos-<abi>-<core>-<triple>.tar.gz      the package of
+#                                               scripts/package-libkaryos.sh:
+#                                               the library alone
+#   karyosd-<core>-<triple>.tar.gz              the driver daemon, its own
+#                                               artifact
+#   karyos-agent-<core>-<triple>.tar.gz         the management agent, its
+#                                               own artifact
+#   SHA256SUMS                                  the artifacts' digests
 #
 # The tree must be clean (KARYOS_PACKAGE_REQUIRE_CLEAN=1): an artifact is
 # built from a commit, never from local changes. The conformance test kit
@@ -81,8 +84,9 @@ grep -qx 'contents=library' "$work/package/share/karyos/MANIFEST" ||
     fail "the package's MANIFEST does not say contents=library"
 lib_name="libkaryos-$abi-$core-$triple"
 
-# karyosd alone, from the same commit.
+# karyosd and the management agent, each alone, from the same commit.
 "$cargo" build -p karyos-tools --bin karyosd --release --locked
+"$cargo" build -p karyos-agent --bin karyos-agent --release --locked
 daemon_name="karyosd-$core-$triple"
 mkdir -p "$work/$daemon_name/bin"
 cp "$target_dir/release/karyosd" "$work/$daemon_name/bin/karyosd"
@@ -95,7 +99,23 @@ target=$triple
 rustc=$(rustc -V)
 profile=release
 contents=karyosd
-excludes=libkaryos
+excludes=libkaryos,karyos-agent
+signed=no
+EOF
+
+agent_name="karyos-agent-$core-$triple"
+mkdir -p "$work/$agent_name/bin"
+cp "$target_dir/release/karyos-agent" "$work/$agent_name/bin/karyos-agent"
+cp "$root/LICENSE.md" "$work/$agent_name/LICENSE.md"
+cat >"$work/$agent_name/MANIFEST" <<EOF
+artifact=karyos-agent
+core_version=$core
+core_commit=$commit
+target=$triple
+rustc=$(rustc -V)
+profile=release
+contents=karyos-agent
+excludes=libkaryos,karyosd
 signed=no
 EOF
 
@@ -148,14 +168,18 @@ mv "$work/package" "$work/$lib_name"
 mkdir -p "$work/out"
 archive "$lib_name" "$work/$lib_name"
 archive "$daemon_name" "$work/$daemon_name"
+archive "$agent_name" "$work/$agent_name"
 (
     cd "$work/out"
-    sha256 "$lib_name.tar.gz" "$daemon_name.tar.gz" >SHA256SUMS
+    sha256 "$lib_name.tar.gz" "$daemon_name.tar.gz" "$agent_name.tar.gz" >SHA256SUMS
 )
 
-# Neither artifact holds the other.
-"$root/scripts/check-artifacts-apart.sh" "$work/out/$lib_name.tar.gz" "$work/out/$daemon_name.tar.gz" ||
-    fail "the two artifacts are not apart"
+# No artifact holds another.
+"$root/scripts/check-artifacts-apart.sh" \
+    "$work/out/$lib_name.tar.gz:libkaryos" \
+    "$work/out/$daemon_name.tar.gz:karyosd" \
+    "$work/out/$agent_name.tar.gz:karyos-agent" ||
+    fail "the artifacts are not apart"
 
 rm -rf "$dest"
 # DEST's parent may not exist yet, as with a CARGO_TARGET_DIR outside

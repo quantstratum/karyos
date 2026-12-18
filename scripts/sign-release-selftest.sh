@@ -41,6 +41,7 @@ release() {
     mkdir "$work/rel"
     printf 'libkaryos\n' | gzip -n >"$work/rel/libkaryos-0.0.0-x86_64.tar.gz"
     printf 'karyosd\n' | gzip -n >"$work/rel/karyosd-0.0.0-x86_64.tar.gz"
+    printf 'karyos-agent\n' | gzip -n >"$work/rel/karyos-agent-0.0.0-x86_64.tar.gz"
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$work/rel" && sha256sum ./*.tar.gz | sed 's| \./| |') >"$work/SUMS"
     else
@@ -90,7 +91,7 @@ release
 
 # Signed and verified.
 expect ok "sign and verify" "" sign "$a" "$work/a.pub.asc"
-for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz karyos-agent-0.0.0-x86_64.tar.gz SHA256SUMS; do
     # Captured, then tested: no pipe into `grep -q` (karyos#1408).
     first="$(head -1 "$work/rel/$file.asc")" || first=
     grep -q -- '-----BEGIN PGP SIGNATURE-----' <<<"$first" ||
@@ -142,7 +143,7 @@ expect fail "a name that is not plain" "not a digest and a plain file name" "$he
 c="$(key 'karyos selftest C')"
 signed_by() {
     release
-    for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+    for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz karyos-agent-0.0.0-x86_64.tar.gz SHA256SUMS; do
         gpg --batch --yes --armor --local-user "$1!" --output "$work/rel/$file.asc" \
             --detach-sign "$work/rel/$file"
     done
@@ -163,7 +164,7 @@ gpg --batch --quiet --faked-system-time "$then" --passphrase '' --pinentry-mode 
     --quick-gen-key "karyos selftest D <selftest@invalid>" ed25519 sign 1d 2>/dev/null
 d="$(gpg --batch --with-colons --list-keys "karyos selftest D" 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}')"
 release
-for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz SHA256SUMS; do
+for file in libkaryos-0.0.0-x86_64.tar.gz karyosd-0.0.0-x86_64.tar.gz karyos-agent-0.0.0-x86_64.tar.gz SHA256SUMS; do
     gpg --batch --quiet --yes --faked-system-time "$then" --armor --local-user "$d!" \
         --output "$work/rel/$file.asc" --detach-sign "$work/rel/$file" 2>/dev/null
 done

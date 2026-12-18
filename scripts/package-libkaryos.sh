@@ -240,13 +240,14 @@ pkg_config=karyos.pc karyos-static.pc
 abi_manifest=share/karyos/abi-manifest.txt
 versions=share/karyos/versions.json
 contents=library
-excludes=karyosd
+excludes=karyosd,karyos-agent
 signed=no
 EOF
 
-# The library alone (owner item 44): no executable and no karyosd.
-if [ -e "$stage/bin" ] || [ -n "$(find "$stage" -name 'karyosd*' -print -quit)" ]; then
-    fail "the package holds a binary or karyosd; it ships the library only"
+# The library alone (owner item 44): no executable, no karyosd and no
+# karyos-agent.
+if [ -e "$stage/bin" ] || [ -n "$(find "$stage" \( -name 'karyosd*' -o -name 'karyos-agent*' \) -print -quit)" ]; then
+    fail "the package holds a binary or another artifact's binary; it ships the library only"
 fi
 
 # The functions the header declares: one declaration per line, starting

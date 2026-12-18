@@ -164,8 +164,9 @@ test-hooks-absent-check: build-release
 libkaryos-testkit: libkaryos
 	CARGO="$(CARGO)" scripts/package-testkit.sh $(LIBKARYOS_DIR)
 
-# The release artifacts of libkaryos and karyosd, built as two separate
-# archives from a clean tree (scripts/release-libkaryos.sh), checked
+# The release artifacts of libkaryos, karyosd and karyos-agent, built as
+# three separate archives from a clean tree (scripts/release-libkaryos.sh;
+# the agent since karyos#1464), checked
 # against their SHA256SUMS, and the conformance suite run against the
 # libkaryos archive itself, not a build tree (scripts/conformance-package.sh;
 # owner item 44, karyos#700). Signs and publishes nothing: signing

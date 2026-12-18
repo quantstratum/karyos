@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# The signed-release operator path evidence of karyos#1464: verifies the
+# release directory with scripts/verify-release.sh exactly as an operator
+# would (digests against SHA256SUMS, every archive and SHA256SUMS carrying
+# a good detached signature of the pinned key), extracts the shipped
+# karyosd and karyos-agent binaries from the verified archives, and runs
+# crates/karyos-agent/tests/release_guard_evidence.rs against exactly
+# those bytes in the Linux Docker harness (scripts/linux-test.sh), never
+# against a build-tree binary. The test binaries are the evidence subject;
+# the harness binary is built from this tree inside the container.
+#
+# The run fails unless exactly the test file's two tests pass, so a test
+# renamed or filtered out can never read as a pass (the
+# linux-gate-selftest lesson). It fails before running anything when the
+# verification does, so an unsigned or digest-mismatched artifact set is
+# never evidenced.
+#
+# The release directory is built by scripts/release-libkaryos.sh and
+# signed by scripts/sign-release.sh; verification needs the operator's
+# trust root in the environment (KARYOS_RELEASE_PUBKEY and
+# KARYOS_RELEASE_FINGERPRINT, as verify-release.sh documents). For a local
+# evidence run a throwaway key serves: sign-release.sh signs with whatever
+# KARYOS_RELEASE_KEY names and verifies against the same export.
+#
+# Usage: scripts/evidence-release-guards.sh [RELEASE_DIR]
+# (default target/release-artifacts).
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+dir="${1:-${CARGO_TARGET_DIR:-$root/target}/release-artifacts}"
+
+fail() {
+    echo "evidence-release-guards: $*" >&2
+    exit 1
+}
+
+# The operator's verification, unchanged: digests and signatures.
+"$root/scripts/verify-release.sh" "$dir" || fail "the release directory does not verify"
+
+# Extract the two operator binaries from the verified archives, each into
+# its own tree so the archives' MANIFEST and LICENSE.md entries do not
+# meet. The staging lives inside the tree so the container, which mounts
+# the tree at /work, sees it at the translated path.
+staging="${CARGO_TARGET_DIR:-$root/target}/release-guard-evidence"
+rm -rf "$staging"
+mkdir -p "$staging/daemon" "$staging/agent"
+daemon_archive="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'karyosd-*.tar.gz' | sed 's|^\./||' | head -n 1)"
+agent_archive="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name 'karyos-agent-*.tar.gz' | sed 's|^\./||' | head -n 1)"
+[ -n "$daemon_archive" ] || fail "$dir holds no karyosd archive"
+[ -n "$agent_archive" ] || fail "$dir holds no karyos-agent archive"
+tar -xzf "$dir/$daemon_archive" -C "$staging/daemon"
+tar -xzf "$dir/$agent_archive" -C "$staging/agent"
+daemon_bin="$(find "$staging/daemon" -type f -path '*/bin/karyosd' | head -n 1)"
+agent_bin="$(find "$staging/agent" -type f -path '*/bin/karyos-agent' | head -n 1)"
+[ -n "$daemon_bin" ] || fail "$daemon_archive holds no bin/karyosd"
+[ -n "$agent_bin" ] || fail "$agent_archive holds no bin/karyos-agent"
+chmod +x "$daemon_bin" "$agent_bin" 2>/dev/null || true
+
+# The evidence names what it ran against: the archives' digests as
+# SHA256SUMS carries them.
+echo "evidence-release-guards: archives evidenced:"
+grep -E ' (karyosd|karyos-agent)-[^ ]*\.tar\.gz$' "$dir/SHA256SUMS" | sed 's/^/  /'
+
+# The container paths: the tree is mounted at /work.
+case "$daemon_bin" in
+"$root"/*) container_daemon="/work/${daemon_bin#"$root"/}" ;;
+*) fail "the daemon extraction is outside the tree: $daemon_bin" ;;
+esac
+case "$agent_bin" in
+"$root"/*) container_agent="/work/${agent_bin#"$root"/}" ;;
+*) fail "the agent extraction is outside the tree: $agent_bin" ;;
+esac
+export KARYOS_RELEASE_KARYOSD="$container_daemon"
+export KARYOS_RELEASE_AGENT="$container_agent"
+
+log="$staging/evidence.log"
+status=0
+"$root/scripts/linux-test.sh" -p karyos-agent --test release_guard_evidence --locked -- --ignored --test-threads 1 2>&1 | tee "$log" || status=$?
+if [ "$status" -ne 0 ]; then
+    fail "the evidence run failed (status $status); the log is $log"
+fi
+# Exactly the file's two tests, passed: a renamed or filtered test fails
+# here, never reading as a pass.
+if ! grep -Eq 'test result: ok\. 2 passed' "$log"; then
+    fail "the evidence did not pass exactly 2 tests; the log is $log"
+fi
+echo "evidence-release-guards: the shipped binaries closed and reopened one guard of two, and refused a reopen without the journal"
