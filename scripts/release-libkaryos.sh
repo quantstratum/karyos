@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Builds the release artifacts of libkaryos, karyosd and karyos-agent for
-# the host, as separate artifacts (owner item 44; karyos#700, the agent
-# since karyos#1464), into DEST:
+# Builds the release artifacts of libkaryos and karyosd for the host, and
+# of karyos-agent where the host is Linux, as separate artifacts (owner
+# item 44; karyos#700, the agent since karyos#1464), into DEST:
 #
 #   libkaryos-<abi>-<core>-<triple>.tar.gz      the package of
 #                                               scripts/package-libkaryos.sh:
@@ -10,7 +10,10 @@
 #   karyosd-<core>-<triple>.tar.gz              the driver daemon, its own
 #                                               artifact
 #   karyos-agent-<core>-<triple>.tar.gz         the management agent, its
-#                                               own artifact
+#                                               own artifact, only in a
+#                                               Linux host's set: elsewhere
+#                                               the binary is the "Linux
+#                                               only" stub and ships nothing
 #   SHA256SUMS                                  the artifacts' digests
 #
 # The tree must be clean (KARYOS_PACKAGE_REQUIRE_CLEAN=1): an artifact is
@@ -19,7 +22,7 @@
 # package. Signing is a separate step, scripts/sign-release.sh (OpenPGP,
 # karyos-deploy ADR-0022), run by the release key's holder; this script
 # signs nothing.
-# Both MANIFESTs say `signed=no`: a signature is a detached file beside
+# Every MANIFEST says `signed=no`: a signature is a detached file beside
 # the archive, never inside it, so an archive states that it carries none
 # and its release notes say whether one was published (RELEASING.md).
 #
@@ -84,9 +87,18 @@ grep -qx 'contents=library' "$work/package/share/karyos/MANIFEST" ||
     fail "the package's MANIFEST does not say contents=library"
 lib_name="libkaryos-$abi-$core-$triple"
 
-# karyosd and the management agent, each alone, from the same commit.
+# karyosd everywhere, and the management agent where it serves: its
+# attach is Linux only, so on any other host the built binary is a stub
+# that prints "Linux only" and exits, and shipping it would sign a
+# useless artifact.
+agent_linux=0
+case "$triple" in
+*-linux-*) agent_linux=1 ;;
+esac
 "$cargo" build -p karyos-tools --bin karyosd --release --locked
-"$cargo" build -p karyos-agent --bin karyos-agent --release --locked
+if [ "$agent_linux" = 1 ]; then
+    "$cargo" build -p karyos-agent --bin karyos-agent --release --locked
+fi
 daemon_name="karyosd-$core-$triple"
 mkdir -p "$work/$daemon_name/bin"
 cp "$target_dir/release/karyosd" "$work/$daemon_name/bin/karyosd"
@@ -104,10 +116,11 @@ signed=no
 EOF
 
 agent_name="karyos-agent-$core-$triple"
-mkdir -p "$work/$agent_name/bin"
-cp "$target_dir/release/karyos-agent" "$work/$agent_name/bin/karyos-agent"
-cp "$root/LICENSE.md" "$work/$agent_name/LICENSE.md"
-cat >"$work/$agent_name/MANIFEST" <<EOF
+if [ "$agent_linux" = 1 ]; then
+    mkdir -p "$work/$agent_name/bin"
+    cp "$target_dir/release/karyos-agent" "$work/$agent_name/bin/karyos-agent"
+    cp "$root/LICENSE.md" "$work/$agent_name/LICENSE.md"
+    cat >"$work/$agent_name/MANIFEST" <<EOF
 artifact=karyos-agent
 core_version=$core
 core_commit=$commit
@@ -118,6 +131,7 @@ contents=karyos-agent
 excludes=libkaryos,karyosd
 signed=no
 EOF
+fi
 
 # `sha256sum`'s output for the files given (GNU coreutils, or shasum).
 sha256() {
@@ -168,17 +182,23 @@ mv "$work/package" "$work/$lib_name"
 mkdir -p "$work/out"
 archive "$lib_name" "$work/$lib_name"
 archive "$daemon_name" "$work/$daemon_name"
-archive "$agent_name" "$work/$agent_name"
+sums=("$lib_name.tar.gz" "$daemon_name.tar.gz")
+apart=(
+    "$work/out/$lib_name.tar.gz:libkaryos"
+    "$work/out/$daemon_name.tar.gz:karyosd"
+)
+if [ "$agent_linux" = 1 ]; then
+    archive "$agent_name" "$work/$agent_name"
+    sums+=("$agent_name.tar.gz")
+    apart+=("$work/out/$agent_name.tar.gz:karyos-agent")
+fi
 (
     cd "$work/out"
-    sha256 "$lib_name.tar.gz" "$daemon_name.tar.gz" "$agent_name.tar.gz" >SHA256SUMS
+    sha256 "${sums[@]}" >SHA256SUMS
 )
 
 # No artifact holds another.
-"$root/scripts/check-artifacts-apart.sh" \
-    "$work/out/$lib_name.tar.gz:libkaryos" \
-    "$work/out/$daemon_name.tar.gz:karyosd" \
-    "$work/out/$agent_name.tar.gz:karyos-agent" ||
+"$root/scripts/check-artifacts-apart.sh" "${apart[@]}" ||
     fail "the artifacts are not apart"
 
 rm -rf "$dest"

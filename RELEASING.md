@@ -236,8 +236,12 @@ fix is not folded into the pull request that records the evidence.
 
 `libkaryos`, `karyosd` and `karyos-agent` are released as three separate
 artifacts (owner item 44; karyos#700; the agent since karyos#1464, so an
-operator closing or reopening a guard needs no build tree). At the
-release head, on each host:
+operator closing or reopening a guard needs no build tree). The artifact
+set is the host's: a Linux host's set is all three, and any other host's
+is the library and the daemon alone, because the agent's attach is Linux
+only and its binary anywhere else is a stub that prints "Linux only" and
+exits, which a signed set must not carry. At the release head, on each
+host:
 
 1. `scripts/release-libkaryos.sh` builds, from a clean tree, the library
    package (`libkaryos-<abi>-<core>-<triple>.tar.gz`: header, static and
@@ -245,11 +249,12 @@ release head, on each host:
    `MANIFEST` with `contents=library` and `excludes=karyosd,karyos-agent`,
    and the ABI manifest), the daemon alone
    (`karyosd-<core>-<triple>.tar.gz`, `excludes=libkaryos,karyos-agent`),
-   the agent alone (`karyos-agent-<core>-<triple>.tar.gz`,
-   `excludes=libkaryos,karyosd`), and `SHA256SUMS`. It refuses any
-   artifact holding another artifact's payload (a library artifact
-   holding `karyosd` or `karyos-agent`, a daemon artifact holding the
-   library or the agent, an agent artifact holding either), and a DEST
+   and, on a Linux host only, the agent alone
+   (`karyos-agent-<core>-<triple>.tar.gz`,
+   `excludes=libkaryos,karyosd`), and `SHA256SUMS` of the host's set. It
+   refuses any artifact holding another artifact's payload (a library
+   artifact holding `karyosd` or `karyos-agent`, a daemon artifact holding
+   the library or the agent, an agent artifact holding either), and a DEST
    that is `/`, `$HOME`, or anything but an unsigned release directory
    of its own. The archives are deterministic on a host;
    `scripts/check-release-reproducible.sh` builds twice under different
