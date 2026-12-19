@@ -138,6 +138,11 @@ impl<T> Clone for SimWeakSender<T> {
 /// An mpsc receiver.
 pub struct SimReceiver<T>(mpsc::Receiver<T>);
 
+/// The maximum buffer size `futures-channel` 0.3.34 accepts in `mpsc::channel`:
+/// `MAX_CAPACITY = usize::MAX >> 1`, `MAX_BUFFER = MAX_CAPACITY >> 1`, and
+/// `mpsc::channel` asserts `buffer < MAX_BUFFER`.
+const MAX_MPSC_BUFFER: usize = (usize::MAX >> 2) - 1;
+
 impl Mpsc for SimMpsc {
     type Sender<T: OptionalSend> = SimSender<T>;
     type Receiver<T: OptionalSend> = SimReceiver<T>;
@@ -152,6 +157,10 @@ impl Mpsc for SimMpsc {
             }))),
             SimReceiver(receiver),
         )
+    }
+
+    fn buffer_size_range() -> std::ops::RangeInclusive<usize> {
+        0..=MAX_MPSC_BUFFER
     }
 }
 

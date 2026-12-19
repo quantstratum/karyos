@@ -32,10 +32,17 @@ raft = { version = "=0.7.0", default-features = false, features = ["protobuf-cod
 # raft-proto's codec, already in raft's graph: encodes raft-rs messages
 # between real processes.
 protobuf = { version = "=2.28.0", default-features = false }
-# Admitted for evaluation: exactly 0.10.0-alpha.37, default features off
-# (no tokio-rt); the lockfile pins openraft-macros to 0.10.0-alpha.37.
-openraft = { version = "=0.10.0-alpha.37", default-features = false }
-openraft-rt = { version = "=0.10.0-alpha.37", default-features = false }
+# Proposed evaluation reference only (karyos#1472, local, not yet admitted).
+# Historical admitted baseline was 0.10.0-alpha.37. openraft is declared
+# with default features off (no tokio-rt or clap) and resolves with no
+# features. openraft-rt is declared with default features off and
+# transitively activates its empty default feature through openraft. The
+# lockfile pins openraft-macros to 0.10.2 with no features. Proposed
+# records are karyos/reviews/dependency-admission-raft-candidates-0.10.2.md
+# and karyos/evaluations/1472-openraft-0.10.2-port.md (reviews and
+# decisions outstanding).
+openraft = { version = "=0.10.2", default-features = false }
+openraft-rt = { version = "=0.10.2", default-features = false }
 # The channels and the async mutex behind the executor's openraft-rt
 # runtime, already in openraft-rt's graph.
 futures-channel = { version = "0.3.34", default-features = false, features = ["std"] }

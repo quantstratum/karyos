@@ -452,35 +452,49 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
-/// The executor's virtual instant: milliseconds since its start.
+/// Nanoseconds in one millisecond.
+const NANOS_PER_MILLI: u128 = 1_000_000;
+
+/// Nanoseconds in one second.
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// The largest instant [`SimInstant`] can represent: `u64::MAX` milliseconds,
+/// in nanoseconds.
+const MAX_INSTANT_NANOS: u128 = (u64::MAX as u128) * NANOS_PER_MILLI;
+
+/// The executor's virtual instant: nanoseconds since its start, driven by a
+/// millisecond clock. Sub-millisecond offsets (such as OpenRaft 0.10.2's
+/// `lease_expires_at + Duration::from_nanos(1)` in `ElectionDeadline`) are
+/// preserved so strict comparisons (`now > deadline`) hold when the timer
+/// wakes at the next millisecond tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub struct SimInstant(u64);
+pub struct SimInstant(u128);
 
 impl SimInstant {
     /// The instant `millis` after the start.
     #[must_use]
     pub fn from_millis(millis: u64) -> Self {
-        Self(millis)
+        Self(u128::from(millis) * NANOS_PER_MILLI)
     }
 
-    /// Milliseconds since the start.
+    /// Whole milliseconds since the start.
     #[must_use]
     pub fn millis(self) -> u64 {
-        self.0
+        u64::try_from(self.0 / NANOS_PER_MILLI).unwrap_or(u64::MAX)
     }
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl Add<Duration> for SimInstant {
     type Output = Self;
 
     fn add(self, duration: Duration) -> Self {
-        // Time saturates at the end of u64 milliseconds: a deadline that
-        // far is never reached, which is the meaning of an unbounded wait.
-        Self(self.0.saturating_add(millis(duration)))
+        // Time saturates at `MAX_INSTANT_NANOS`: a deadline that far is never
+        // reached, which is the meaning of an unbounded wait.
+        Self(
+            self.0
+                .saturating_add(duration.as_nanos())
+                .min(MAX_INSTANT_NANOS),
+        )
     }
 }
 
@@ -495,7 +509,7 @@ impl Sub<Duration> for SimInstant {
 
     fn sub(self, duration: Duration) -> Self {
         // Before the start is the start.
-        Self(self.0.saturating_sub(millis(duration)))
+        Self(self.0.saturating_sub(duration.as_nanos()))
     }
 }
 
@@ -510,13 +524,25 @@ impl Sub<SimInstant> for SimInstant {
 
     fn sub(self, earlier: Self) -> Duration {
         // A later instant minus an earlier one; the other way is zero.
-        Duration::from_millis(self.0.saturating_sub(earlier.0))
+        let diff = self.0.saturating_sub(earlier.0);
+        let secs = u64::try_from(diff / NANOS_PER_SEC).unwrap_or(u64::MAX);
+        let nanos = u32::try_from(diff % NANOS_PER_SEC).unwrap_or(0);
+        Duration::new(secs, nanos)
     }
 }
 
 impl openraft_rt::Instant for SimInstant {
     fn now() -> Self {
-        Self(current().map_or(0, |state| lock(&state).now))
+        Self::from_millis(current().map_or(0, |state| lock(&state).now))
+    }
+
+    fn checked_add(&self, duration: Duration) -> Option<Self> {
+        let sum = self.0.checked_add(duration.as_nanos())?;
+        (sum <= MAX_INSTANT_NANOS).then_some(Self(sum))
+    }
+
+    fn checked_sub(&self, duration: Duration) -> Option<Self> {
+        self.0.checked_sub(duration.as_nanos()).map(Self)
     }
 }
 
@@ -531,8 +557,12 @@ pub struct Sleep {
 
 impl Sleep {
     fn until(deadline: SimInstant) -> Self {
+        // Round up to the first millisecond tick at or after `deadline`, so a
+        // sub-millisecond offset (e.g. `t + 1ns`) wakes at `t + 1ms` where
+        // `SimInstant::now() >= deadline`.
+        let deadline_ms = u64::try_from(deadline.0.div_ceil(NANOS_PER_MILLI)).unwrap_or(u64::MAX);
         Self {
-            deadline: deadline.0,
+            deadline: deadline_ms,
             timer: None,
             state: current().map(|state| Arc::downgrade(&state)),
         }
@@ -732,5 +762,23 @@ impl AsyncRuntime for SimRuntime {
                 executor.advance_to(next.max(executor.now().saturating_add(1)));
             }
         }
+    }
+
+    async fn spawn_blocking<F, T>(f: F) -> Result<T, std::io::Error>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // Runs inline: no OS thread is ever spawned on the simulated runtime.
+        catch_unwind(AssertUnwindSafe(f)).map_err(|payload| {
+            let message = if let Some(msg) = payload.downcast_ref::<&'static str>() {
+                *msg
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                msg.as_str()
+            } else {
+                "the panic payload is not a string"
+            };
+            std::io::Error::other(format!("spawn_blocking worker panicked: {message}"))
+        })
     }
 }

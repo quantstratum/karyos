@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `openraft` 0.10.0-alpha.37 behind [`ConsensusCore`], on the bounded,
+//! `openraft` 0.10.2 behind [`ConsensusCore`], on the bounded,
 //! manually pumped [`Executor`] (plan issue 076, karyos#690; owner item
 //! 33).
 //!
@@ -82,7 +82,7 @@ use openraft::error::{ClientWriteError, NetworkError, RPCError, StreamingError, 
 use openraft::impls::ProgressResponder;
 use openraft::network::RPCOption;
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, ClientWriteResult, SnapshotResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ClientWriteResult, SnapshotResponse,
     TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
@@ -159,13 +159,14 @@ openraft::declare_raft_types!(
 
 type C = TypeConfig;
 type OEntry = <C as openraft::RaftTypeConfig>::Entry;
+type OMem = <C as openraft::RaftTypeConfig>::Membership;
 type OVote = <C as openraft::RaftTypeConfig>::Vote;
 type Clid = <<C as openraft::RaftTypeConfig>::LeaderId as openraft::vote::RaftLeaderId>::Committed;
 type OLogId = openraft::LogId<Clid>;
 // openraft's own aliases need its `type-alias` feature, not admitted.
-type SnapshotOf<SD> = openraft::storage::Snapshot<Clid, u64, EmptyNode, SD>;
-type SnapshotMetaOf = openraft::storage::SnapshotMeta<Clid, u64, EmptyNode>;
-type StoredMembershipOf = StoredMembership<Clid, u64, EmptyNode>;
+type SnapshotOf<SD> = openraft::storage::Snapshot<Clid, OMem, SD>;
+type SnapshotMetaOf = openraft::storage::SnapshotMeta<Clid, OMem>;
+type StoredMembershipOf = StoredMembership<Clid, OMem>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -291,11 +292,71 @@ pub enum Request {
     TransferLeader(Arc<TransferLeaderRequest<C>>),
 }
 
+/// The adapter's answer to an [`AppendEntriesRequest`].
+///
+/// OpenRaft 0.10.2 replaced `AppendEntriesResponse` with [`AppendResult`];
+/// this enum carries the four-tag wire format (tags 0..=3) without naming
+/// the deprecated stub or adding `openraft-legacy`. Conflict hints are
+/// dropped on purpose so the leader binary-searches as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppendAnswer {
+    /// The follower accepted the whole request through `last_log_id()`.
+    Success,
+    /// The follower accepted a prefix up to the named log id.
+    Partial(Option<OLogId>),
+    /// The follower's log conflicted at the request's `prev_log_id`.
+    Conflict,
+    /// The follower holds a higher vote.
+    HigherVote(OVote),
+}
+
+/// Converts OpenRaft's follower-side [`AppendResult`] to the adapter's
+/// wire [`AppendAnswer`], or `None` when a conflict names a log id other
+/// than the request's `prev_log_id`.
+fn to_append_answer(
+    rpc: &AppendEntriesRequest<C>,
+    result: AppendResult<C>,
+) -> Option<AppendAnswer> {
+    match result {
+        Ok(id) if id == rpc.last_log_id() => Some(AppendAnswer::Success),
+        Ok(id) => Some(AppendAnswer::Partial(id)),
+        Err(AppendError::Conflict { log_id, hint: _ }) => {
+            (Some(log_id) == rpc.prev_log_id).then_some(AppendAnswer::Conflict)
+        }
+        Err(AppendError::HigherVote(vote)) => Some(AppendAnswer::HigherVote(vote)),
+    }
+}
+
+/// Converts a peer's [`AppendAnswer`] back to OpenRaft's [`AppendResult`]
+/// against the sent request's `prev_log_id` and `last_log_id`, refusing an
+/// out-of-range partial acknowledgement or a conflict without `prev_log_id`.
+fn from_append_answer(
+    prev: Option<OLogId>,
+    last: Option<OLogId>,
+    answer: &AppendAnswer,
+) -> Result<AppendResult<C>, RPCError<C>> {
+    match answer {
+        AppendAnswer::Success => Ok(Ok(last)),
+        AppendAnswer::Partial(matched) => {
+            if prev <= *matched && *matched <= last {
+                Ok(Ok(*matched))
+            } else {
+                Err(unreachable("append partial ack out of range"))
+            }
+        }
+        AppendAnswer::Conflict => match prev {
+            Some(log_id) => Ok(Err(AppendError::Conflict { log_id, hint: None })),
+            None => Err(unreachable("append conflict without prev_log_id")),
+        },
+        AppendAnswer::HigherVote(vote) => Ok(Err(AppendError::HigherVote(*vote))),
+    }
+}
+
 /// An RPC's answer.
 #[derive(Clone)]
 pub enum Response {
     /// To [`Request::Append`].
-    Append(Arc<AppendEntriesResponse<C>>),
+    Append(Arc<AppendAnswer>),
     /// To [`Request::Vote`] or [`Request::PreVote`].
     Vote(Arc<VoteResponse<C>>),
     /// To [`Request::TransferLeader`].
@@ -742,9 +803,11 @@ impl RaftNetworkV2<C> for Client {
         &mut self,
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<C>, RPCError<C>> {
+    ) -> Result<AppendResult<C>, RPCError<C>> {
+        let prev = rpc.prev_log_id;
+        let last = rpc.last_log_id();
         match self.call(Request::Append(Arc::new(rpc)), &option).await? {
-            Response::Append(response) => Ok((*response).clone()),
+            Response::Append(answer) => from_append_answer(prev, last, &answer),
             _ => Err(unreachable("a wrong answer")),
         }
     }
@@ -841,7 +904,7 @@ fn refused_by(refusal: &ClientWriteError<C>) -> NotLeader {
     }
 }
 
-/// `openraft` 0.10.0-alpha.37 behind [`ConsensusCore`], pre-vote on when
+/// `openraft` 0.10.2 behind [`ConsensusCore`], pre-vote on when
 /// `PRE_VOTE` (see the module).
 pub struct OpenRaftCore<const PRE_VOTE: bool, const BATCH: u64 = 0> {
     executor: Executor,
@@ -928,7 +991,7 @@ pub fn append_entries(message: &Message) -> Option<(u64, Vec<(u64, u64)>)> {
 
 /// The leader term and harness index an append's answer acknowledges:
 /// the echoed request's last entry (or, for an empty one, its previous
-/// entry) on `Success`, the matched entry on `PartialSuccess`; `None` for
+/// entry) on `Success`, the matched entry on `Partial`; `None` for
 /// any other message or answer, and for an empty append with no previous
 /// entry, which acknowledges nothing.
 #[must_use]
@@ -942,12 +1005,8 @@ pub fn append_ack(message: &Message) -> Option<(u64, u64)> {
         return None;
     };
     let matched = match &**response {
-        AppendEntriesResponse::Success => rpc
-            .entries
-            .last()
-            .map(|entry| entry.log_id)
-            .or(rpc.prev_log_id),
-        AppendEntriesResponse::PartialSuccess(Some(id)) => Some(*id),
+        AppendAnswer::Success => rpc.last_log_id(),
+        AppendAnswer::Partial(Some(id)) => Some(*id),
         _ => None,
     }?;
     Some((rpc.vote.leader_id.term, matched.index.checked_add(1)?))
@@ -1235,7 +1294,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             election_timeout_max: ELECTION_MS.1,
             enable_pre_vote: Some(PRE_VOTE),
             snapshot_policy: SnapshotPolicy::Never,
-            backoff: BACKOFF.to_owned(),
+            backoff: Some(BACKOFF.to_owned()),
             // Under declared limits, at most the in-flight entries' count
             // in one append; OpenRaft's sequential append stream keeps one
             // append in flight per follower while it is answered. Not
@@ -1329,7 +1388,8 @@ impl<const PRE_VOTE: bool, const BATCH: u64> ConsensusCore for OpenRaftCore<PRE_
                                 .append_entries((*rpc).clone())
                                 .await
                                 .ok()
-                                .map(|r| Response::Append(Arc::new(r))),
+                                .and_then(|r| to_append_answer(&rpc, r))
+                                .map(|a| Response::Append(Arc::new(a))),
                             Request::Vote(rpc) => raft
                                 .vote((*rpc).clone())
                                 .await
@@ -1575,12 +1635,10 @@ impl<const PRE_VOTE: bool, const BATCH: u64> crate::process::Wire
                 response: Some(Response::Append(response)),
                 ..
             } => match &**response {
-                AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_) => {
-                    Kind::Accepted {
-                        index: append_ack(message).map_or(0, |(_, index)| index),
-                    }
-                }
-                _ => Kind::Rejected,
+                AppendAnswer::Success | AppendAnswer::Partial(_) => Kind::Accepted {
+                    index: append_ack(message).map_or(0, |(_, index)| index),
+                },
+                AppendAnswer::Conflict | AppendAnswer::HigherVote(_) => Kind::Rejected,
             },
             _ => Kind::Other,
         }
@@ -1637,7 +1695,7 @@ mod tests {
         }))
     }
 
-    fn answer(request: Request, response: AppendEntriesResponse<C>) -> Message {
+    fn answer(request: Request, response: AppendAnswer) -> Message {
         Message::Response {
             id: 1,
             incarnation: 1,
@@ -1662,32 +1720,29 @@ mod tests {
             Some((3, vec![(6, 100), (7, 0), (8, 10)]))
         );
         assert_eq!(
-            append_ack(&answer(rpc.clone(), AppendEntriesResponse::Success)),
+            append_ack(&answer(rpc.clone(), AppendAnswer::Success)),
             Some((3, 8))
         );
         assert_eq!(
             append_ack(&answer(
                 rpc.clone(),
-                AppendEntriesResponse::PartialSuccess(Some(log_id(3, 5)))
+                AppendAnswer::Partial(Some(log_id(3, 5)))
             )),
             Some((3, 6))
         );
         assert_eq!(
-            append_ack(&answer(rpc.clone(), AppendEntriesResponse::Conflict)),
+            append_ack(&answer(rpc.clone(), AppendAnswer::Conflict)),
             None
         );
         // An empty append acknowledges its previous entry, OpenRaft's 0
         // being the harness's 1; with none, nothing.
         let heartbeat = append_rpc(3, Some((1, 0)), &[]);
         assert_eq!(
-            append_ack(&answer(heartbeat, AppendEntriesResponse::Success)),
+            append_ack(&answer(heartbeat, AppendAnswer::Success)),
             Some((3, 1))
         );
         let empty = append_rpc(3, None, &[]);
-        assert_eq!(
-            append_ack(&answer(empty, AppendEntriesResponse::Success)),
-            None
-        );
+        assert_eq!(append_ack(&answer(empty, AppendAnswer::Success)), None);
         assert_eq!(append_ack(&request), None);
     }
 
@@ -1728,23 +1783,23 @@ mod tests {
             }
         );
         assert_eq!(
-            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Success)),
+            OpenRaft::kind(&answer(rpc.clone(), AppendAnswer::Success)),
             Kind::Accepted { index: 7 }
         );
         assert_eq!(
             OpenRaft::kind(&answer(
                 rpc.clone(),
-                AppendEntriesResponse::PartialSuccess(Some(log_id(3, 5)))
+                AppendAnswer::Partial(Some(log_id(3, 5)))
             )),
             Kind::Accepted { index: 6 }
         );
         // Accepted, with nothing matched to name.
         assert_eq!(
-            OpenRaft::kind(&answer(empty, AppendEntriesResponse::Success)),
+            OpenRaft::kind(&answer(empty, AppendAnswer::Success)),
             Kind::Accepted { index: 0 }
         );
         assert_eq!(
-            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Conflict)),
+            OpenRaft::kind(&answer(rpc.clone(), AppendAnswer::Conflict)),
             Kind::Rejected
         );
         assert_eq!(OpenRaft::kind(&sent(vote_request_of(3))), Kind::Other);
@@ -1873,5 +1928,407 @@ mod tests {
     fn every_recovery_draws_a_new_incarnation() {
         let draws: BTreeSet<u64> = (0..1000).map(|_| next_incarnation()).collect();
         assert_eq!(draws.len(), 1000);
+    }
+
+    #[test]
+    fn append_answer_mapping_covers_every_follower_and_leader_case() {
+        use openraft::error::{Fatal, RaftError};
+        use openraft::raft::ConflictHint;
+
+        let rpc = match append_rpc(3, Some((2, 4)), &[(5, &[1]), (6, &[2])]) {
+            Request::Append(rpc) => rpc,
+            _ => panic!("not an append"),
+        };
+        let empty = match append_rpc(3, None, &[]) {
+            Request::Append(rpc) => rpc,
+            _ => panic!("not an append"),
+        };
+        let prev = Some(log_id(2, 4));
+        let mid = Some(log_id(3, 5));
+        let last = Some(log_id(3, 6));
+        let higher = OVote {
+            leader_id: openraft::impls::leader_id_std::LeaderId {
+                term: 9,
+                voted_for: 2,
+            },
+            committed: false,
+        };
+
+        // Follower: full ack, empty append with no prev, prefix ack, conflict with hint,
+        // mismatched conflict id, higher vote, and fatal.
+        assert_eq!(
+            to_append_answer(&rpc, Ok(last)),
+            Some(AppendAnswer::Success)
+        );
+        assert_eq!(
+            to_append_answer(&empty, Ok(None)),
+            Some(AppendAnswer::Success)
+        );
+        assert_eq!(
+            to_append_answer(&rpc, Ok(mid)),
+            Some(AppendAnswer::Partial(mid))
+        );
+        assert_eq!(
+            to_append_answer(&rpc, Ok(None)),
+            Some(AppendAnswer::Partial(None))
+        );
+        let hint = ConflictHint::new(vec![log_id(2, 3)]);
+        assert_eq!(
+            to_append_answer(
+                &rpc,
+                Err(AppendError::Conflict {
+                    log_id: log_id(2, 4),
+                    hint: Some(hint),
+                })
+            ),
+            Some(AppendAnswer::Conflict)
+        );
+        assert_eq!(
+            to_append_answer(
+                &rpc,
+                Err(AppendError::Conflict {
+                    log_id: log_id(2, 99),
+                    hint: None,
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            to_append_answer(
+                &empty,
+                Err(AppendError::Conflict {
+                    log_id: log_id(2, 4),
+                    hint: None,
+                })
+            ),
+            None
+        );
+        assert_eq!(
+            to_append_answer(&rpc, Err(AppendError::HigherVote(higher))),
+            Some(AppendAnswer::HigherVote(higher))
+        );
+        let fatal: Result<AppendResult<C>, RaftError<C>> = Err(RaftError::Fatal(Fatal::Stopped));
+        assert_eq!(fatal.ok().and_then(|r| to_append_answer(&rpc, r)), None);
+
+        // Leader: Success, in-range Partial, out-of-range Partial, Conflict with/without prev,
+        // HigherVote.
+        assert_eq!(
+            from_append_answer(prev, last, &AppendAnswer::Success).unwrap(),
+            Ok(last)
+        );
+        assert_eq!(
+            from_append_answer(None, None, &AppendAnswer::Success).unwrap(),
+            Ok(None)
+        );
+        for in_range in [prev, mid, last] {
+            assert_eq!(
+                from_append_answer(prev, last, &AppendAnswer::Partial(in_range)).unwrap(),
+                Ok(in_range)
+            );
+        }
+        assert_eq!(
+            from_append_answer(None, last, &AppendAnswer::Partial(None)).unwrap(),
+            Ok(None)
+        );
+        for out_of_range in [None, Some(log_id(2, 3)), Some(log_id(3, 7))] {
+            assert!(matches!(
+                from_append_answer(prev, last, &AppendAnswer::Partial(out_of_range)),
+                Err(RPCError::Unreachable(_))
+            ));
+        }
+        assert!(matches!(
+            from_append_answer(None, None, &AppendAnswer::Partial(Some(log_id(1, 0)))),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(
+            from_append_answer(prev, last, &AppendAnswer::Conflict).unwrap(),
+            Err(AppendError::Conflict {
+                log_id: log_id(2, 4),
+                hint: None,
+            })
+        );
+        assert!(matches!(
+            from_append_answer(None, last, &AppendAnswer::Conflict),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(
+            from_append_answer(prev, last, &AppendAnswer::HigherVote(higher)).unwrap(),
+            Err(AppendError::HigherVote(higher))
+        );
+    }
+
+    #[test]
+    fn stream_append_keeps_one_in_flight_and_ends_on_partial_or_rejection() {
+        let make_rpc =
+            |prev: Option<(u64, u64)>, entries: &[(u64, &[u8])]| match append_rpc(3, prev, entries)
+            {
+                Request::Append(rpc) => (*rpc).clone(),
+                _ => panic!("not an append"),
+            };
+
+        // Case 1: one in flight at a time, and a partial ack ends the stream.
+        let executor = Executor::new(1);
+        let io = Arc::new(Mutex::new(Io::default()));
+        let mut client = Client {
+            io: Arc::clone(&io),
+            target: 1,
+        };
+        let rpcs = vec![
+            make_rpc(Some((2, 4)), &[(5, &[1])]),
+            make_rpc(Some((3, 5)), &[(6, &[2]), (7, &[3])]),
+            make_rpc(Some((3, 7)), &[(8, &[4])]),
+        ];
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&results);
+        let handle = executor.spawn(async move {
+            let mut stream = client
+                .stream_append(
+                    futures_util::stream::iter(rpcs),
+                    RPCOption::new(RPC_TIMEOUT),
+                )
+                .await
+                .unwrap();
+            while let Some(item) = stream.next().await {
+                lock(&out).push(item.unwrap());
+            }
+        });
+        let _ = executor.pump(64);
+        assert_eq!(lock(&io).outbox.len(), 1, "only one append in flight");
+        let (_, msg1) = lock(&io).outbox.remove(0);
+        let Message::Request { id: id1, .. } = msg1 else {
+            panic!("expected request");
+        };
+        let w1 = lock(&io).waiting.remove(&id1).unwrap();
+        let _ = w1
+            .answer
+            .send(Some(Response::Append(Arc::new(AppendAnswer::Success))));
+        let _ = executor.pump(64);
+        assert_eq!(
+            lock(&io).outbox.len(),
+            1,
+            "second append leaves after first ack"
+        );
+        let (_, msg2) = lock(&io).outbox.remove(0);
+        let Message::Request { id: id2, .. } = msg2 else {
+            panic!("expected request");
+        };
+        let w2 = lock(&io).waiting.remove(&id2).unwrap();
+        let _ = w2
+            .answer
+            .send(Some(Response::Append(Arc::new(AppendAnswer::Partial(
+                Some(log_id(3, 6)),
+            )))));
+        let _ = executor.pump(64);
+        assert!(
+            lock(&io).outbox.is_empty(),
+            "third append never sent after partial ack"
+        );
+        assert_eq!(
+            *lock(&results),
+            vec![Ok(Some(log_id(3, 5))), Ok(Some(log_id(3, 6)))]
+        );
+        drop(handle);
+
+        // Case 2: a rejection (Conflict) ends the stream without sending the next request.
+        let executor = Executor::new(2);
+        let io = Arc::new(Mutex::new(Io::default()));
+        let mut client = Client {
+            io: Arc::clone(&io),
+            target: 1,
+        };
+        let rpcs = vec![
+            make_rpc(Some((2, 4)), &[(5, &[1])]),
+            make_rpc(Some((3, 5)), &[(6, &[2])]),
+        ];
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::clone(&results);
+        let _handle = executor.spawn(async move {
+            let mut stream = client
+                .stream_append(
+                    futures_util::stream::iter(rpcs),
+                    RPCOption::new(RPC_TIMEOUT),
+                )
+                .await
+                .unwrap();
+            while let Some(item) = stream.next().await {
+                lock(&out).push(item.unwrap());
+            }
+        });
+        let _ = executor.pump(64);
+        assert_eq!(lock(&io).outbox.len(), 1);
+        let (_, msg1) = lock(&io).outbox.remove(0);
+        let Message::Request { id: id1, .. } = msg1 else {
+            panic!("expected request");
+        };
+        let w1 = lock(&io).waiting.remove(&id1).unwrap();
+        let _ = w1
+            .answer
+            .send(Some(Response::Append(Arc::new(AppendAnswer::Conflict))));
+        let _ = executor.pump(64);
+        assert!(
+            lock(&io).outbox.is_empty(),
+            "second append never sent after conflict"
+        );
+        assert_eq!(
+            *lock(&results),
+            vec![Err(AppendError::Conflict {
+                log_id: log_id(2, 4),
+                hint: None,
+            })]
+        );
+    }
+
+    #[test]
+    fn client_call_returns_within_max_of_hard_ttl_and_rpc_timeout() {
+        for (hard_ttl_ms, expected_ms) in [(5u64, 30u64), (45u64, 45u64)] {
+            let executor = Executor::new(1);
+            let io = Arc::new(Mutex::new(Io::default()));
+            let client = Client {
+                io: Arc::clone(&io),
+                target: 1,
+            };
+            let done_at = Arc::new(Mutex::new(None));
+            let slot = Arc::clone(&done_at);
+            let exec = executor.clone();
+            let _handle = executor.spawn(async move {
+                let option = RPCOption::new(std::time::Duration::from_millis(hard_ttl_ms));
+                let res = client.call(vote_request_of(1), &option).await;
+                assert!(matches!(res, Err(RPCError::Unreachable(_))));
+                *lock(&slot) = Some(exec.now());
+            });
+            let _ = executor.pump(64);
+            executor.advance_to(expected_ms - 1);
+            let _ = executor.pump(64);
+            assert_eq!(
+                *lock(&done_at),
+                None,
+                "returned early for ttl {hard_ttl_ms}"
+            );
+            executor.advance_to(expected_ms);
+            let _ = executor.pump(64);
+            assert_eq!(*lock(&done_at), Some(expected_ms));
+        }
+    }
+
+    #[test]
+    fn leadership_transfer_crosses_openraft_wire_with_authorising_vote() {
+        use std::path::Path;
+
+        use karyos_cluster::RaftLog;
+        use karyos_sim::disk::SimDisk;
+        use karyos_sim::harness::core::drive;
+        use karyos_sim::harness::workloads;
+
+        let peers: Vec<NodeId> = vec![0, 1, 2];
+        let mut logs: Vec<RaftLog<SimDisk>> = peers
+            .iter()
+            .map(|_| {
+                RaftLog::create(
+                    SimDisk::new(),
+                    Path::new("log"),
+                    workloads::geometry().unwrap(),
+                    1,
+                )
+                .unwrap()
+            })
+            .collect();
+        let mut cores: Vec<OpenRaft> = peers
+            .iter()
+            .zip(&mut logs)
+            .map(|(id, log)| OpenRaft::recover(*id, &peers, &mut LogView::new(log)))
+            .collect();
+
+        let mut now = 0u64;
+        let mut saw_transfer_rpc = false;
+        let mut saw_transfer_vote = false;
+        let step_all = |cores: &mut [OpenRaft],
+                        logs: &mut [RaftLog<SimDisk>],
+                        now: &mut u64,
+                        saw_transfer_rpc: &mut bool,
+                        saw_transfer_vote: &mut bool| {
+            *now += 1;
+            let mut queue: Vec<(NodeId, NodeId, Message)> = Vec::new();
+            for id in 0..3u32 {
+                let idx = usize::try_from(id).unwrap();
+                cores[idx].tick(*now, &mut LogView::new(&mut logs[idx]));
+                drive(
+                    &mut cores[idx],
+                    &mut logs[idx],
+                    &mut |to, message, _| queue.push((id, to, message)),
+                    &mut |_, _| {},
+                    &mut |_| {},
+                )
+                .unwrap();
+            }
+            while !queue.is_empty() {
+                let batch = std::mem::take(&mut queue);
+                for (from, to, message) in batch {
+                    let bytes = crate::openraft_wire::encode(&message).expect("wire encode");
+                    let decoded = crate::openraft_wire::decode(&bytes).expect("wire decode");
+                    assert_eq!(decoded, message);
+                    if let Message::Request { request, .. } = &decoded {
+                        match request {
+                            Request::TransferLeader(_) => *saw_transfer_rpc = true,
+                            Request::Vote(rpc) if rpc.leadership_transfer_from.is_some() => {
+                                *saw_transfer_vote = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let idx = usize::try_from(to).unwrap();
+                    cores[idx].step(from, decoded, &mut LogView::new(&mut logs[idx]));
+                    drive(
+                        &mut cores[idx],
+                        &mut logs[idx],
+                        &mut |next, out, _| queue.push((to, next, out)),
+                        &mut |_, _| {},
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                }
+            }
+        };
+
+        for _ in 0..100 {
+            step_all(
+                &mut cores,
+                &mut logs,
+                &mut now,
+                &mut saw_transfer_rpc,
+                &mut saw_transfer_vote,
+            );
+        }
+        let leader = (0..3u32)
+            .find(|id| cores[usize::try_from(*id).unwrap()].leads())
+            .expect("a leader elected");
+        let target = (0..3u32).find(|id| *id != leader).unwrap();
+        let leader_idx = usize::try_from(leader).unwrap();
+        cores[leader_idx]
+            .transfer_leadership(target, &mut LogView::new(&mut logs[leader_idx]))
+            .unwrap();
+        for _ in 0..150 {
+            step_all(
+                &mut cores,
+                &mut logs,
+                &mut now,
+                &mut saw_transfer_rpc,
+                &mut saw_transfer_vote,
+            );
+            if cores[usize::try_from(target).unwrap()].leads() {
+                break;
+            }
+        }
+        assert!(saw_transfer_rpc, "TransferLeader RPC crossed the wire");
+        assert!(
+            saw_transfer_vote,
+            "transfer Vote with leadership_transfer_from crossed the wire"
+        );
+        assert!(
+            cores[usize::try_from(target).unwrap()].leads(),
+            "target {target} became leader"
+        );
+        for core in &cores {
+            assert_eq!(core.overruns(), 0);
+        }
     }
 }

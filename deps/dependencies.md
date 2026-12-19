@@ -308,7 +308,23 @@ The two Raft candidates of ADR-0043, `raft` 0.7.0 (with `raft-proto`
 karyos/reviews/dependency-admission-raft-candidates-evaluation.md; owner
 decision ACS 71206, 2026-11-12; karyos#677). That record admits nothing to
 a shipped graph, and the runtime admission of the selected core is a
-separate record (plan issue 074). Its conditions, as this repository
+separate record (plan issue 074).
+
+In this local branch (`fix/1472-evaluation-reference`, karyos#1472),
+`eval/raft-candidates/Cargo.toml` and `eval/raft-candidates/Cargo.lock`
+propose moving the evaluation reference from the historical admitted
+`openraft` `0.10.0-alpha.37` baseline to `openraft` `0.10.2`,
+`openraft-rt` `0.10.2`, and `openraft-macros` `0.10.2`. This proposed
+reference is local only and is not yet admitted. Proposed records in
+`quantstratum-docs` are
+`karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
+`karyos/evaluations/1472-openraft-0.10.2-port.md`, and all reviews and
+decisions remain outstanding. Historical C5 comparison reproduction stays
+pinned at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. Any output
+generated at the local `0.10.2` reference is diagnostic only and never
+scores for C5.
+
+Its conditions, as this repository
 applies them:
 
 - **Mechanism: a separate crate.** The candidates enter only
@@ -348,11 +364,15 @@ applies them:
   | `raft` | `=0.7.0` | default features off; `protobuf-codec` | evaluation only, `karyos-raft-eval` (karyos#678) |
   | `protobuf` | `=2.28.0` | default features off | evaluation only: `raft-proto`'s codec, already in `raft`'s graph; encodes raft-rs messages between the real processes |
   | `slog` | 2.8.2 | default features off | evaluation only: `raft`'s own logger crate, already in its graph; `RawNode::new` takes a `slog::Logger`, given a discarding one |
-  | `openraft` | `=0.10.0-alpha.37` | default features off (no `tokio-rt`) | evaluation only, `karyos-raft-eval` (karyos#690) |
-  | `openraft-rt` | `=0.10.0-alpha.37` | default features off | evaluation only: the `AsyncRuntime` the manually pumped executor implements |
+  | `openraft` | `=0.10.2` (proposed local reference, karyos#1472, not yet admitted, historical admitted baseline `=0.10.0-alpha.37`) | declared with default features off (no `tokio-rt` or `clap`), resolves with no features enabled | evaluation only, `karyos-raft-eval` (historical baseline karyos#690, proposed local port karyos#1472) |
+  | `openraft-rt` | `=0.10.2` (proposed local reference, karyos#1472, not yet admitted, historical admitted baseline `=0.10.0-alpha.37`) | declared with default features off, transitively activates its empty `default` feature through `openraft` (`single-threaded` stays off) | evaluation only, the `AsyncRuntime` the manually pumped executor implements |
   | `futures-channel` | 0.3.34 | default features off; `std` | evaluation only: the executor's mpsc and oneshot, already in `openraft-rt`'s graph |
   | `futures-util` | 0.3.34 | default features off; `std` | evaluation only: the executor's async mutex and stream helpers, already in `openraft-rt`'s graph |
   | `rand` | 0.10.4 | default features off | evaluation only: the executor's seeded `SmallRng` (`openraft-rt`'s `ThreadLocalRng`), already in its graph |
+
+  Historical #1471 policy evidence (recorded while
+  `eval/raft-candidates/Cargo.lock` still pinned `0.10.0-alpha.37` and
+  retained verbatim below).
 
   RUSTSEC-2026-0543 (`chrono` 0.4.45 unmaintained, a non-optional
   dependency of `openraft` and `openraft-macros` at `0.10.0-alpha.37`) was
@@ -372,11 +392,30 @@ applies them:
   graph, and the root `deny.toml` has never ignored this advisory.
   `eval/raft-candidates/README.md` records the full history.
 
-- **Versions and features** are exactly the record's: `raft` without
-  default features and with `protobuf-codec` only; `openraft` with default
-  features off (no Tokio); the evaluation lockfile pins `openraft-macros`
-  to 0.10.0-alpha.37. A change of either is a reviewed change of the
-  record.
+  At the current local `#1472` `openraft` `0.10.2` reference pin, `chrono`
+  is absent from `eval/raft-candidates/Cargo.lock`. Both
+  `eval/raft-candidates/deny.toml` and
+  `eval/raft-candidates/check-deny-policy.py` remain unchanged so
+  RUSTSEC-2026-0543 stays withdrawn. Historical reproduction of the
+  `0.10.0-alpha.37` baseline requires commit
+  `502b597399cb5805e9e5ff54fd1e4a8f4017df43`.
+
+- **Versions and features.** The historical admitted baseline pinned
+  `raft` `=0.7.0` without default features and with `protobuf-codec` only,
+  `openraft` `=0.10.0-alpha.37` and `openraft-rt` `=0.10.0-alpha.37` with
+  default features off, and `openraft-macros` `0.10.0-alpha.37` in
+  `eval/raft-candidates/Cargo.lock`. The current local proposed reference
+  (karyos#1472, not yet admitted) keeps `raft` `=0.7.0` unchanged and
+  pins `openraft` `=0.10.2` (declared with default features off, resolving
+  with no features enabled, so `tokio-rt` and `clap` remain off),
+  `openraft-rt` `=0.10.2` (declared with default features off,
+  transitively activating its empty `default` feature through `openraft`,
+  with `single-threaded` off), and `openraft-macros` `0.10.2` in
+  `eval/raft-candidates/Cargo.lock` (resolving with no features enabled).
+  A change of either candidate requires a reviewed change of the admission
+  record. Reviews and decisions on
+  `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
+  `karyos/evaluations/1472-openraft-0.10.2-port.md` remain outstanding.
 - **Advisories.** RUSTSEC-2024-0437 (`protobuf` 2.28.0) and
   RUSTSEC-2025-0057 (`fxhash` 0.2.1) in the `raft` graph are ignored only
   by the evaluation workspace's own `deny.toml`, never by this one; they

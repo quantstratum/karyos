@@ -22,12 +22,38 @@ to the workspace's exact pins (`cargo metadata --offline` in this
 directory); `make raft-eval` runs `--locked` and fails otherwise
 (`rules/global_rules.md`, Dependencies).
 
+## Current proposed evaluation reference (karyos#1472, local only, not admitted)
+
+This branch (`fix/1472-evaluation-reference`, karyos#1472) proposes moving
+the local evaluation reference of OpenRaft from the historical admitted
+C5 baseline (`0.10.0-alpha.37`) to `0.10.2`. This proposed reference is
+local only and is not yet admitted. Proposed records in
+`quantstratum-docs` are
+`karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
+`karyos/evaluations/1472-openraft-0.10.2-port.md`. All reviews and
+admission decisions remain outstanding.
+
+- **Effective features at `0.10.2`.** `openraft` `=0.10.2` is declared
+  with `default-features = false` (leaving `tokio-rt` and `clap` off) and
+  resolves with no features enabled. `openraft-rt` `=0.10.2` is declared
+  with `default-features = false` and transitively activates its empty
+  `default` feature through `openraft`, while `single-threaded` stays
+  off. `openraft-macros` `0.10.2` is pinned in `Cargo.lock` and resolves
+  with no features enabled. `chrono` is absent from
+  `eval/raft-candidates/Cargo.lock`.
+- **Historical versus current data.** All C5 findings, measurements, and
+  methods below were recorded against the historical admitted
+  `0.10.0-alpha.37` baseline and are retained verbatim as historical
+  evidence. Any output produced at the local `0.10.2` pin is diagnostic
+  only and never scores for C5.
+
 ## Evaluation manifest
 
 | Item | Value |
 | --- | --- |
 | `raft` | `=0.7.0`, default features off, `protobuf-codec` (`raft-proto` 0.7.0, `protobuf` 2.28.0) |
-| `openraft` | `=0.10.0-alpha.37`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.0-alpha.37`; `openraft-macros` pinned to 0.10.0-alpha.37 in `Cargo.lock` |
+| `openraft` (current proposed local reference, karyos#1472, not yet admitted) | `=0.10.2` declared with default features off (no `tokio-rt` or `clap`, resolves with no features enabled), `openraft-rt` `=0.10.2` declared with default features off (transitively activates its empty `default` feature through `openraft`, `single-threaded` off), and `openraft-macros` `0.10.2` pinned in `Cargo.lock` (resolves with no features enabled). `chrono` is absent from `Cargo.lock`. Proposed records are `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and `karyos/evaluations/1472-openraft-0.10.2-port.md` (reviews and decisions outstanding). |
+| `openraft` (historical admitted C5 baseline, karyos#690) | `=0.10.0-alpha.37`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.0-alpha.37` and `openraft-macros` pinned to 0.10.0-alpha.37 in `Cargo.lock`. Pinned for historical C5 reproduction at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. |
 | Runtime | `executor::SimRuntime`: the bounded, manually pumped executor behind `openraft-rt`'s `AsyncRuntime`; no Tokio anywhere in the graph (`check.sh` fails if one appears) |
 | Variant | baseline for both: the crates.io releases, no local patch (`raft_rs::VARIANT`, `openraft_core::VARIANT`) |
 | Patch records | none |
@@ -35,6 +61,76 @@ directory); `make raft-eval` runs `--locked` and fails otherwise
 | Toolchain | the repository's `rust-toolchain.toml` (1.99.0) |
 | Advisories ignored here only (condition 4) | RUSTSEC-2024-0437 (`protobuf` 2.28.0), RUSTSEC-2025-0057 (`fxhash` 0.2.1) |
 | Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the pinned graph. |
+| Current advisory status (karyos#1472, local) | `chrono` is absent at the local `0.10.2` pin. `deny.toml` and `check-deny-policy.py` stay unchanged and continue to reject RUSTSEC-2026-0543. |
+
+## Reproduction instructions and limitations
+
+### Historical C5 comparison reproduction (obsolete on this branch)
+
+Instructions and test commands that claim to generate C5 comparison
+evidence or run-record scores are historical and obsolete on this branch.
+To reproduce the historical C5 comparison on the admitted
+`openraft` `0.10.0-alpha.37` baseline, check out commit
+`502b597399cb5805e9e5ff54fd1e4a8f4017df43`. The historical findings,
+measurements, and methods recorded below belong to that baseline and are
+retained verbatim.
+
+### Current harness-only reproduction (karyos#1472, diagnostic only)
+
+Every command below validates the local `openraft` `0.10.2` evaluation
+harness only. All emitted lines are diagnostic only and never score for
+C5.
+
+- **Evaluation workspace gate.** Run `make raft-eval` from the repository
+  root (or `eval/raft-candidates/check.sh`). It checks `protoc` 3.x,
+  verifies Tokio is absent from `eval/raft-candidates`, and runs `fmt`,
+  `clippy`, `doc`, and the default `--release --locked` test suite.
+- **Advisory policy and shipped-graph checks.** Run
+  `python3 -I eval/raft-candidates/check-deny-policy.py eval/raft-candidates/deny.toml`
+  and `make shipped-graph-check` from the repository root.
+- **Optional ignored harness suites (diagnostic only, never scored).**
+  Run from `eval/raft-candidates` with `--release --locked` and
+  `-- --ignored --nocapture` when needed.
+  - Corpus suite (`cargo test --release --locked --test corpus -- --ignored --nocapture`)
+    supports `KARYOS_C5_SEEDS=FIRST..=LAST`, `KARYOS_C5_CORES`,
+    `KARYOS_C5_PROFILE`, `KARYOS_C5_REPETITIONS`, and `KARYOS_C5_OUT`. It
+    writes `1472-harness-<core>-<first>-<last>.jsonl` and
+    `1472-harness-<core>-<first>-<last>.traces/` and stamps every line
+    `"evidence":"harness validation, not C5 evidence"` regardless of
+    profile or git status.
+  - W2 byte-case oracle (`cargo test --release --locked --test w2_bytes -- --ignored --nocapture the_byte_case_over_the_corpus_seeds`)
+    writes `1472-harness-w2-bytes-<core>-<first>-<last>.jsonl` stamped
+    `"evidence":"#1472 harness-only w2-bytes"`.
+  - Simulator allocation probe (`cargo test --release --locked --test allocation -- --ignored --nocapture the_c5_v3_allocation_lines`)
+    emits lines stamped `"evidence":"#1472 harness-only simulator"`.
+  - Real-process matrices (`cargo test --release --locked --test real_processes -- --ignored --nocapture w1_full_matrix`
+    and `w2_full`) emit lines stamped
+    `"evidence":"#1472 harness-only processes"`.
+
+### Limitations
+
+- **Diagnostic only and unadmitted.** Output produced at the local
+  `0.10.2` pin never scores for C5 and does not replace historical C5
+  evidence. Reviews and decisions on
+  `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
+  `karyos/evaluations/1472-openraft-0.10.2-port.md` remain outstanding.
+- **Platform clock scope.** Cross-process safety checks over merged
+  timestamps (`workloads::outcome`) run only on Linux where processes
+  share `CLOCK_MONOTONIC`. Other platforms run per-server smoke and held
+  checks only.
+- **Single-host process runs.** Real-process runs execute on one host and
+  are functional checks rather than multi-host failure-domain or
+  performance measurements.
+- **Offline and toolchain prerequisites.** Offline runs require
+  `CARGO_NET_OFFLINE=true`, a populated Cargo cache, and a usable
+  `protoc` 3.x binary as enforced by `check.sh`.
+- **Adapter scope.** Neither `raft` nor `openraft` implements W5 snapshot
+  compaction or install through the adapter, and `openraft` `0.10.2` runs
+  on `executor::SimRuntime` with no Tokio.
+
+The sections below retain the historical C5 measurements, methods, and
+`#1471` policy evidence verbatim from the admitted `0.10.0-alpha.37`
+baseline.
 
 ## Findings, `raft` 0.7.0 (karyos#678)
 
@@ -266,6 +362,15 @@ every other check fails the run whatever the host did.
   run-to-run range).
 
 ## Amendment: RUSTSEC-2026-0543 (`chrono` unmaintained), karyos#690
+
+This section is retained verbatim as the historical `#1471` policy
+record from when `eval/raft-candidates/Cargo.lock` still pinned
+`openraft` `0.10.0-alpha.37`. At the current local `#1472` `0.10.2`
+reference pin, `chrono` is absent from `eval/raft-candidates/Cargo.lock`,
+while `eval/raft-candidates/deny.toml` and
+`eval/raft-candidates/check-deny-policy.py` remain unchanged. Historical
+reproduction of the `0.10.0-alpha.37` baseline requires commit
+`502b597399cb5805e9e5ff54fd1e4a8f4017df43`.
 
 Published after the admission record, which found no advisory in the
 `openraft` graph. Handled as an explicitly reviewed amendment of that
