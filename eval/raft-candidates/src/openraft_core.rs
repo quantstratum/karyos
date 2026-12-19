@@ -1777,6 +1777,52 @@ mod tests {
         }
     }
 
+    fn append_with_terms(
+        vote_term: u64,
+        prev: Option<(u64, u64)>,
+        entries: &[(u64, u64)],
+    ) -> (Request, Arc<AppendEntriesRequest<C>>) {
+        let rpc = Arc::new(AppendEntriesRequest {
+            vote: OVote {
+                leader_id: openraft::impls::leader_id_std::LeaderId {
+                    term: vote_term,
+                    voted_for: 1,
+                },
+                committed: true,
+            },
+            prev_log_id: prev.map(|(t, i)| log_id(t, i)),
+            entries: entries
+                .iter()
+                .map(|(t, i)| OEntry {
+                    log_id: log_id(*t, *i),
+                    payload: EntryPayload::Blank,
+                })
+                .collect(),
+            leader_commit: None,
+        });
+        (Request::Append(Arc::clone(&rpc)), rpc)
+    }
+
+    fn assert_full_ack_rejected(req: &Request, rpc: &AppendEntriesRequest<C>) {
+        use crate::process::{Kind, Wire as _};
+
+        let last = rpc.last_log_id();
+        assert!(matches!(
+            from_append_answer(rpc, &AppendAnswer::Success),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert!(matches!(
+            from_append_answer(rpc, &AppendAnswer::Partial(last)),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(to_append_answer(rpc, Ok(last)), None);
+        for ans in [AppendAnswer::Success, AppendAnswer::Partial(last)] {
+            let msg = answer(req.clone(), ans);
+            assert_eq!(append_ack(&msg), None);
+            assert_eq!(OpenRaft::kind(&msg), Kind::Other);
+        }
+    }
+
     /// The oracle's reading of OpenRaft's appends (karyos#691): harness
     /// indices are OpenRaft's plus one, payload bytes are the commands',
     /// and each answer acknowledges exactly what it covers.
@@ -2354,19 +2400,40 @@ mod tests {
             None
         );
 
-        let term_regression_req = append_rpc(2, Some((3, 4)), &[(5, &[1])]);
-        let term_regression = unwrap_append(term_regression_req.clone());
+        // Rejected by the vote cap (prev term 3 exceeds vote term 2).
+        let prev_above_vote_req = append_rpc(2, Some((3, 4)), &[(5, &[1])]);
+        let prev_above_vote = unwrap_append(prev_above_vote_req.clone());
         assert!(matches!(
-            from_append_answer(&term_regression, &AppendAnswer::Partial(Some(log_id(2, 5)))),
+            from_append_answer(&prev_above_vote, &AppendAnswer::Partial(Some(log_id(2, 5)))),
             Err(RPCError::Unreachable(_))
         ));
         assert_eq!(
             append_ack(&answer(
-                term_regression_req,
+                prev_above_vote_req,
                 AppendAnswer::Partial(Some(log_id(2, 5)))
             )),
             None
         );
+
+        // Independent monotonic leader guard: all terms are within vote term 3
+        // with contiguous indices 4..=6, but entry (2, 6) regresses below (3, 5).
+        let (term_regression_req, term_regression) =
+            append_with_terms(3, Some((2, 4)), &[(3, 5), (2, 6)]);
+        assert_eq!(term_regression.last_log_id(), Some(log_id(2, 6)));
+        assert_full_ack_rejected(&term_regression_req, &term_regression);
+        for (matched, harness_idx) in [(Some(log_id(2, 4)), 5), (Some(log_id(3, 5)), 6)] {
+            assert_eq!(
+                from_append_answer(&term_regression, &AppendAnswer::Partial(matched)).unwrap(),
+                Ok(matched)
+            );
+            assert_eq!(
+                to_append_answer(&term_regression, Ok(matched)),
+                Some(AppendAnswer::Partial(matched))
+            );
+            let msg = answer(term_regression_req.clone(), AppendAnswer::Partial(matched));
+            assert_eq!(append_ack(&msg), Some((3, harness_idx)));
+            assert_eq!(OpenRaft::kind(&msg), Kind::Accepted { index: harness_idx });
+        }
 
         // Conflict without prev_log_id must not be counted as Rejected by kind.
         assert_eq!(
@@ -2380,48 +2447,8 @@ mod tests {
     fn malformed_full_acks_and_higher_entry_terms_are_rejected() {
         use crate::process::{Kind, Wire as _};
 
-        let make_req = |vote_term: u64, prev: Option<(u64, u64)>, entries: &[(u64, u64)]| {
-            let rpc = Arc::new(AppendEntriesRequest {
-                vote: OVote {
-                    leader_id: openraft::impls::leader_id_std::LeaderId {
-                        term: vote_term,
-                        voted_for: 1,
-                    },
-                    committed: true,
-                },
-                prev_log_id: prev.map(|(t, i)| log_id(t, i)),
-                entries: entries
-                    .iter()
-                    .map(|(t, i)| OEntry {
-                        log_id: log_id(*t, *i),
-                        payload: EntryPayload::Blank,
-                    })
-                    .collect(),
-                leader_commit: None,
-            });
-            (Request::Append(Arc::clone(&rpc)), rpc)
-        };
-
-        let assert_full_ack_rejected = |req: &Request, rpc: &AppendEntriesRequest<C>| {
-            let last = rpc.last_log_id();
-            assert!(matches!(
-                from_append_answer(rpc, &AppendAnswer::Success),
-                Err(RPCError::Unreachable(_))
-            ));
-            assert!(matches!(
-                from_append_answer(rpc, &AppendAnswer::Partial(last)),
-                Err(RPCError::Unreachable(_))
-            ));
-            assert_eq!(to_append_answer(rpc, Ok(last)), None);
-            for ans in [AppendAnswer::Success, AppendAnswer::Partial(last)] {
-                let msg = answer(req.clone(), ans);
-                assert_eq!(append_ack(&msg), None);
-                assert_eq!(OpenRaft::kind(&msg), Kind::Other);
-            }
-        };
-
         // Repeated prev ID at end: prev=(3,4), entries=[(3,5),(3,4)].
-        let (rep_prev_req, rep_prev) = make_req(3, Some((3, 4)), &[(3, 5), (3, 4)]);
+        let (rep_prev_req, rep_prev) = append_with_terms(3, Some((3, 4)), &[(3, 5), (3, 4)]);
         assert_eq!(rep_prev.last_log_id(), Some(log_id(3, 4)));
         assert_full_ack_rejected(&rep_prev_req, &rep_prev);
         // Legitimate 1-entry partial prefix (3,5) != last_log_id() remains accepted.
@@ -2444,7 +2471,7 @@ mod tests {
         );
 
         // Repeated intermediate ID at end: prev=(3,4), entries=[(3,5),(3,6),(3,5)].
-        let (rep_mid_req, rep_mid) = make_req(3, Some((3, 4)), &[(3, 5), (3, 6), (3, 5)]);
+        let (rep_mid_req, rep_mid) = append_with_terms(3, Some((3, 4)), &[(3, 5), (3, 6), (3, 5)]);
         assert_eq!(rep_mid.last_log_id(), Some(log_id(3, 5)));
         assert_full_ack_rejected(&rep_mid_req, &rep_mid);
         // Legitimate partial prefixes (3,4) and (3,6) remain accepted.
@@ -2463,14 +2490,14 @@ mod tests {
         }
 
         // Repeated consecutive entry ID at end: prev=(3,4), entries=[(3,5),(3,5)].
-        let (rep_adj_req, rep_adj) = make_req(3, Some((3, 4)), &[(3, 5), (3, 5)]);
+        let (rep_adj_req, rep_adj) = append_with_terms(3, Some((3, 4)), &[(3, 5), (3, 5)]);
         assert_full_ack_rejected(&rep_adj_req, &rep_adj);
 
         // Log leader term higher than sending vote cannot be accepted as progress.
-        let (hi_hb_req, hi_hb) = make_req(2, Some((3, 4)), &[]);
+        let (hi_hb_req, hi_hb) = append_with_terms(2, Some((3, 4)), &[]);
         assert_full_ack_rejected(&hi_hb_req, &hi_hb);
 
-        let (hi_entry_req, hi_entry) = make_req(2, Some((2, 4)), &[(3, 5)]);
+        let (hi_entry_req, hi_entry) = append_with_terms(2, Some((2, 4)), &[(3, 5)]);
         assert_full_ack_rejected(&hi_entry_req, &hi_entry);
         // 0-entry prefix prev=(2,4) has term <= vote term 2 and remains accepted.
         let p4 = Some(log_id(2, 4));
@@ -2483,7 +2510,7 @@ mod tests {
             Some(AppendAnswer::Partial(p4))
         );
 
-        let (hi_zero_req, hi_zero) = make_req(2, None, &[(3, 0)]);
+        let (hi_zero_req, hi_zero) = append_with_terms(2, None, &[(3, 0)]);
         assert_full_ack_rejected(&hi_zero_req, &hi_zero);
         assert_eq!(
             from_append_answer(&hi_zero, &AppendAnswer::Partial(None)).unwrap(),
@@ -2498,7 +2525,7 @@ mod tests {
             Kind::Accepted { index: 0 }
         );
 
-        let (hi_tail_req, hi_tail) = make_req(2, Some((2, 4)), &[(2, 5), (3, 6)]);
+        let (hi_tail_req, hi_tail) = append_with_terms(2, Some((2, 4)), &[(2, 5), (3, 6)]);
         assert_full_ack_rejected(&hi_tail_req, &hi_tail);
         assert_eq!(
             from_append_answer(&hi_tail, &AppendAnswer::Partial(Some(log_id(2, 5)))).unwrap(),
@@ -2506,9 +2533,9 @@ mod tests {
         );
 
         // Index overflow boundary: prev at u64::MAX cannot advance to 0; zero-entry stays overflow-safe.
-        let (ovf_req, ovf) = make_req(3, Some((3, u64::MAX)), &[(3, 0)]);
+        let (ovf_req, ovf) = append_with_terms(3, Some((3, u64::MAX)), &[(3, 0)]);
         assert_full_ack_rejected(&ovf_req, &ovf);
-        let (max_hb_req, max_hb) = make_req(3, Some((3, u64::MAX)), &[]);
+        let (max_hb_req, max_hb) = append_with_terms(3, Some((3, u64::MAX)), &[]);
         assert_eq!(
             from_append_answer(&max_hb, &AppendAnswer::Success).unwrap(),
             Ok(Some(log_id(3, u64::MAX)))
@@ -2641,6 +2668,61 @@ mod tests {
                 log_id: log_id(2, 4),
                 hint: None,
             })]
+        );
+
+        // Case 3: a malformed Partial surfaces as Unreachable at the stream
+        // boundary, ends the stream without sending the next request, and
+        // leaks no Ok result.
+        let executor = Executor::new(3);
+        let io = Arc::new(Mutex::new(Io::default()));
+        let mut client = Client {
+            io: Arc::clone(&io),
+            target: 1,
+        };
+        let rpcs = vec![
+            make_rpc(Some((2, 4)), &[(5, &[1])]),
+            make_rpc(Some((3, 5)), &[(6, &[2])]),
+        ];
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(Mutex::new(false));
+        let out = Arc::clone(&results);
+        let finished = Arc::clone(&done);
+        let _handle = executor.spawn(async move {
+            let mut stream = client
+                .stream_append(
+                    futures_util::stream::iter(rpcs),
+                    RPCOption::new(RPC_TIMEOUT),
+                )
+                .await
+                .unwrap();
+            while let Some(item) = stream.next().await {
+                lock(&out).push(item);
+            }
+            *lock(&finished) = true;
+        });
+        let _ = executor.pump(64);
+        assert_eq!(lock(&io).outbox.len(), 1);
+        let (_, msg1) = lock(&io).outbox.remove(0);
+        let Message::Request { id: id1, .. } = msg1 else {
+            panic!("expected request");
+        };
+        let w1 = lock(&io).waiting.remove(&id1).unwrap();
+        let _ = w1
+            .answer
+            .send(Some(Response::Append(Arc::new(AppendAnswer::Partial(
+                Some(log_id(2, 99)),
+            )))));
+        let _ = executor.pump(64);
+        assert!(
+            lock(&io).outbox.is_empty(),
+            "second append never sent after malformed partial"
+        );
+        assert!(*lock(&done), "stream ended after malformed partial");
+        let observed = lock(&results);
+        assert_eq!(observed.len(), 1);
+        assert!(
+            matches!(observed.first(), Some(Err(RPCError::Unreachable(_)))),
+            "expected Unreachable at stream boundary, got {observed:?}"
         );
     }
 
