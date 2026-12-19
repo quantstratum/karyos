@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use karyos_driver::counters::TYPE_EVENTS;
 use karyos_sys::counters::{CellRead, CountersReader};
+use karyos_sys::diag::{ErrorLogReader, LossReportReader};
+use karyos_sys::diag_ring::ScanStop;
 
 use super::resources::{ProcessResources, RequiredResourceMetrics, median_u64};
 
@@ -537,6 +539,227 @@ pub struct SampleInput<'a> {
     pub resources: &'a [ProcessResources],
 }
 
+/// Progress idle durations and counters checked on every monitor loop tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StallCheckInput<'a> {
+    /// Mode prefix for stall messages (`""` for embedded, `"ipc "` for IPC).
+    pub mode_prefix: &'a str,
+    /// Monotonic time elapsed since the last sample anchor.
+    pub mono_delta: Duration,
+    /// Signed wall-clock delta in milliseconds since the last sample anchor.
+    pub wall_delta_ms: i128,
+    /// Time since publisher last advanced `accepted`.
+    pub pub_idle: Duration,
+    /// Time since subscriber last advanced `received`.
+    pub sub_idle: Duration,
+    /// Configured stall timeout.
+    pub stall_timeout: Duration,
+    /// Latest accepted message count.
+    pub accepted: u64,
+    /// Latest received message count.
+    pub received: u64,
+}
+
+/// Maximum bounded retries when a diagnostic ring scan stops busy before
+/// surfacing a failure.
+const MAX_DIAG_BUSY_RETRIES: u32 = 8;
+
+/// Tracks `ErrorLogReader` and `LossReportReader` cursors from sequence 0 for
+/// a fresh soak run without draining history, refuses overwritten history or
+/// unreadable/busy scan stops, and latches the first failure so an earlier
+/// error verdict retains its cause.
+#[derive(Debug, Clone)]
+pub struct DiagnosticMonitor {
+    error_log: ErrorLogReader,
+    error_cursor: u64,
+    loss_report: LossReportReader,
+    loss_cursor: u64,
+    latched: Option<Verdict>,
+}
+
+impl DiagnosticMonitor {
+    /// Creates a diagnostic monitor starting at cursor 0 for both rings.
+    #[must_use]
+    pub const fn new(error_log: ErrorLogReader, loss_report: LossReportReader) -> Self {
+        Self {
+            error_log,
+            error_cursor: 0,
+            loss_report,
+            loss_cursor: 0,
+            latched: None,
+        }
+    }
+
+    /// Current error-log reader cursor.
+    #[must_use]
+    pub const fn error_cursor(&self) -> u64 {
+        self.error_cursor
+    }
+
+    /// Current loss-report reader cursor.
+    #[must_use]
+    pub const fn loss_cursor(&self) -> u64 {
+        self.loss_cursor
+    }
+
+    /// Latched verdict if an earlier check already failed.
+    #[must_use]
+    pub const fn latched_verdict(&self) -> Option<&Verdict> {
+        self.latched.as_ref()
+    }
+
+    fn latch(&mut self, verdict: Verdict) -> Result<(), Verdict> {
+        if let Some(earlier) = &self.latched {
+            return Err(earlier.clone());
+        }
+        self.latched = Some(verdict.clone());
+        Err(verdict)
+    }
+
+    /// Scans both diagnostic rings from their current cursors.
+    ///
+    /// # Errors
+    ///
+    /// Returns the latched earlier [`Verdict`] if a previous check already
+    /// failed, or a new failing [`Verdict`] if either ring recorded an event,
+    /// overwrote unread history, or stopped busy/overwritten during scan.
+    pub fn check(&mut self) -> Result<(), Verdict> {
+        if let Some(earlier) = &self.latched {
+            return Err(earlier.clone());
+        }
+
+        let mut error_seen: Option<String> = None;
+        let mut err_scan = self.error_log.scan(&mut self.error_cursor, |rec| {
+            if error_seen.is_none() {
+                error_seen = Some(format!(
+                    "code {} source {} message {}",
+                    rec.code, rec.source, rec.message
+                ));
+            }
+        });
+        for _ in 0..MAX_DIAG_BUSY_RETRIES {
+            if err_scan.overwritten > 0
+                || error_seen.is_some()
+                || err_scan.delivered > 0
+                || err_scan.stopped != Some(ScanStop::Busy)
+            {
+                break;
+            }
+            std::thread::yield_now();
+            err_scan = self.error_log.scan(&mut self.error_cursor, |rec| {
+                if error_seen.is_none() {
+                    error_seen = Some(format!(
+                        "code {} source {} message {}",
+                        rec.code, rec.source, rec.message
+                    ));
+                }
+            });
+        }
+
+        if err_scan.overwritten > 0 {
+            let detail = match error_seen {
+                Some(first) => format!(
+                    "error log overwrote {} records before first retained ({first})",
+                    err_scan.overwritten
+                ),
+                None => format!("error log overwrote {} records", err_scan.overwritten),
+            };
+            return self.latch(Verdict::Fail {
+                rule: "error_log",
+                detail,
+            });
+        }
+        if let Some(first) = error_seen {
+            return self.latch(Verdict::Fail {
+                rule: "error_log",
+                detail: first,
+            });
+        }
+        if err_scan.delivered > 0 {
+            return self.latch(Verdict::Fail {
+                rule: "error_log",
+                detail: format!("error log delivered {} records", err_scan.delivered),
+            });
+        }
+        if let Some(stop) = err_scan.stopped {
+            let detail = match stop {
+                ScanStop::Overwritten => "error log record overwritten during scan".to_string(),
+                ScanStop::Busy => "error log scan stopped busy before end of ring".to_string(),
+            };
+            return self.latch(Verdict::Fail {
+                rule: "error_log",
+                detail,
+            });
+        }
+
+        let mut loss_seen: Option<String> = None;
+        let mut loss_scan = self.loss_report.scan(&mut self.loss_cursor, |seq, rec| {
+            if loss_seen.is_none() {
+                loss_seen = Some(format!(
+                    "seq {seq} kind {} reason {} lane {}",
+                    rec.kind, rec.reason, rec.lane
+                ));
+            }
+        });
+        for _ in 0..MAX_DIAG_BUSY_RETRIES {
+            if loss_scan.overwritten > 0
+                || loss_seen.is_some()
+                || loss_scan.delivered > 0
+                || loss_scan.stopped != Some(ScanStop::Busy)
+            {
+                break;
+            }
+            std::thread::yield_now();
+            loss_scan = self.loss_report.scan(&mut self.loss_cursor, |seq, rec| {
+                if loss_seen.is_none() {
+                    loss_seen = Some(format!(
+                        "seq {seq} kind {} reason {} lane {}",
+                        rec.kind, rec.reason, rec.lane
+                    ));
+                }
+            });
+        }
+
+        if loss_scan.overwritten > 0 {
+            let detail = match loss_seen {
+                Some(first) => format!(
+                    "loss report overwrote {} records before first retained ({first})",
+                    loss_scan.overwritten
+                ),
+                None => format!("loss report overwrote {} records", loss_scan.overwritten),
+            };
+            return self.latch(Verdict::Fail {
+                rule: "loss_report",
+                detail,
+            });
+        }
+        if let Some(first) = loss_seen {
+            return self.latch(Verdict::Fail {
+                rule: "loss_report",
+                detail: first,
+            });
+        }
+        if loss_scan.delivered > 0 {
+            return self.latch(Verdict::Fail {
+                rule: "loss_report",
+                detail: format!("loss report delivered {} records", loss_scan.delivered),
+            });
+        }
+        if let Some(stop) = loss_scan.stopped {
+            let detail = match stop {
+                ScanStop::Overwritten => "loss report record overwritten during scan".to_string(),
+                ScanStop::Busy => "loss report scan stopped busy before end of ring".to_string(),
+            };
+            return self.latch(Verdict::Fail {
+                rule: "loss_report",
+                detail,
+            });
+        }
+
+        Ok(())
+    }
+}
+
 /// Stateful invariant monitor for counters, clocks and process resources.
 #[derive(Debug, Clone)]
 pub struct MonitorState {
@@ -748,7 +971,49 @@ impl MonitorState {
         }
     }
 
-    fn check_clocks(&self, mono_delta: Duration, wall_delta_ms: i128) -> Result<(), Verdict> {
+    /// Checks sampler clock continuity before progress stall deadlines.
+    ///
+    /// A sampler clock gap or wall-clock discontinuity is classified as
+    /// [`Verdict::Invalid`] before ordinary progress stalls, while preserving
+    /// [`Verdict::Stall`] when clocks are continuous.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Verdict::Invalid`] on clock gap or discontinuity, or
+    /// [`Verdict::Stall`] when publisher or subscriber progress exceeds
+    /// `stall_timeout` under continuous clocks.
+    pub fn check_tick_clocks_and_stalls(&self, input: &StallCheckInput<'_>) -> Result<(), Verdict> {
+        self.check_clocks(input.mono_delta, input.wall_delta_ms)?;
+        if input.pub_idle > input.stall_timeout {
+            return Err(Verdict::Stall {
+                detail: format!(
+                    "{}publisher stalled at {} accepted messages for over {} ms",
+                    input.mode_prefix,
+                    input.accepted,
+                    input.stall_timeout.as_millis()
+                ),
+            });
+        }
+        if input.sub_idle > input.stall_timeout {
+            return Err(Verdict::Stall {
+                detail: format!(
+                    "{}subscriber stalled at {} received messages for over {} ms",
+                    input.mode_prefix,
+                    input.received,
+                    input.stall_timeout.as_millis()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validates monotonic sampler continuity and wall-clock agreement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Verdict::Invalid`] when `mono_delta` exceeds the sampler gap
+    /// bound or `wall_delta_ms` steps backwards or diverges from `mono_delta`.
+    pub fn check_clocks(&self, mono_delta: Duration, wall_delta_ms: i128) -> Result<(), Verdict> {
         let triple_interval = self
             .config
             .sample_interval

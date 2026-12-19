@@ -372,11 +372,94 @@ impl ChildGuard {
             let _ = reader.join();
         }
     }
+
+    /// Test-only helper that closes the parent stdin pipe without killing the
+    /// child and waits up to `timeout` for the child process to exit on EOF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the child does not exit within `timeout` or waiting
+    /// fails.
+    #[cfg(feature = "test-hooks")]
+    pub fn close_stdin_and_wait_exit(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        drop(self.stdin.take());
+        let Some(mut child) = self.child.take() else {
+            return Err("ipc child already reaped".to_string());
+        };
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if let Some(reader) = self.reader.take() {
+                        let _ = reader.join();
+                    }
+                    return Ok(status);
+                }
+                Ok(None) if started.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = self.reader.take() {
+                        let _ = reader.join();
+                    }
+                    return Err(format!(
+                        "ipc child did not exit on stdin EOF within {} ms",
+                        timeout.as_millis()
+                    ));
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(5)),
+                Err(cause) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(reader) = self.reader.take() {
+                        let _ = reader.join();
+                    }
+                    return Err(format!("wait for ipc child failed: {cause}"));
+                }
+            }
+        }
+    }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.kill_and_reap();
+    }
+}
+
+static ACTIVE_PRIVATE_DIRS: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn active_private_dirs() -> &'static std::sync::Mutex<Vec<PathBuf>> {
+    ACTIVE_PRIVATE_DIRS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn register_private_dir(path: &Path) {
+    if let Ok(mut dirs) = active_private_dirs().lock() {
+        dirs.push(path.to_path_buf());
+    }
+}
+
+fn unregister_private_dir(path: &Path) {
+    if let Ok(mut dirs) = active_private_dirs().lock() {
+        dirs.retain(|p| p != path);
+    }
+}
+
+/// Removes any private admission directories currently owned by this process.
+///
+/// Invoked by the CLI absolute watchdog right before `std::process::exit(1)`,
+/// where `Drop` destructors do not run. Uses `try_lock` so it cannot deadlock
+/// and removes only exact directories created by [`PrivateDir::create`].
+pub fn cleanup_active_private_dirs() {
+    let paths = match active_private_dirs().try_lock() {
+        Ok(mut dirs) => std::mem::take(&mut *dirs),
+        Err(_) => return,
+    };
+    for path in paths {
+        let _ = std::fs::remove_dir_all(&path);
     }
 }
 
@@ -401,7 +484,10 @@ impl PrivateDir {
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self { path }),
+                Ok(()) => {
+                    register_private_dir(&path);
+                    return Ok(Self { path });
+                }
                 Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(cause) => {
                     return Err(format!("create private dir {}: {cause}", path.display()));
@@ -420,6 +506,7 @@ impl PrivateDir {
 
 impl Drop for PrivateDir {
     fn drop(&mut self) {
+        unregister_private_dir(&self.path);
         let _ = std::fs::remove_dir_all(&self.path);
     }
 }
@@ -547,8 +634,11 @@ fn run_child(spec: &str) -> Result<(), String> {
     let mut drain_started: Option<Instant> = None;
 
     loop {
-        if parent_eof.load(Ordering::Acquire) && !stop_requested.load(Ordering::Acquire) {
-            return Err("parent closed stdin before stop".to_string());
+        if let Err(msg) = check_parent_eof_before_done(
+            parent_eof.load(Ordering::Acquire),
+            stop_requested.load(Ordering::Acquire),
+        ) {
+            return Err(msg.to_string());
         }
 
         if last_beat.elapsed() >= Duration::from_millis(20) {
@@ -682,6 +772,20 @@ fn run_child(spec: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_parent_eof_before_done(
+    parent_eof: bool,
+    stop_requested: bool,
+) -> Result<(), &'static str> {
+    if !parent_eof {
+        return Ok(());
+    }
+    if stop_requested {
+        Err("parent closed stdin after stop before drain completed")
+    } else {
+        Err("parent closed stdin before stop")
+    }
+}
+
 fn emit_progress(stdout: &mut std::io::Stdout, oracle: &Oracle) {
     let _ = writeln!(
         stdout,
@@ -754,5 +858,18 @@ fn verdict_from_child_rule(rule: &str, detail: String) -> Verdict {
     Verdict::Fail {
         rule: static_rule,
         detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_eof_before_done_exits_both_before_and_after_stop() {
+        assert_eq!(check_parent_eof_before_done(false, false), Ok(()));
+        assert_eq!(check_parent_eof_before_done(false, true), Ok(()));
+        assert!(check_parent_eof_before_done(true, false).is_err());
+        assert!(check_parent_eof_before_done(true, true).is_err());
     }
 }

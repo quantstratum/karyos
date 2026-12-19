@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 static PROCESS_FD_LOCK: Mutex<()> = Mutex::new(());
 
 use karyos_bench::soak::monitor::{
-    BASELINE_COUNTERS, CounterCell, CounterSnapshot, FinalTotals, LOANS_OUTSTANDING, MonitorConfig,
-    MonitorState, SampleInput, Verdict, ZERO_COUNTERS, validate_final_totals,
+    BASELINE_COUNTERS, CounterCell, CounterSnapshot, DiagnosticMonitor, FinalTotals,
+    LOANS_OUTSTANDING, MonitorConfig, MonitorState, SampleInput, StallCheckInput, Verdict,
+    ZERO_COUNTERS, validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -1279,5 +1280,469 @@ fn soak_cli_absolute_watchdog_fires_without_deadlock_when_run_hangs() {
     assert!(
         elapsed <= Duration::from_secs(15),
         "watchdog took {elapsed:?}, expected within budget plus grace"
+    );
+}
+
+#[test]
+fn diagnostic_monitor_covers_startup_refuses_overwrites_and_retains_earlier_cause() {
+    // Clean rings stay at cursor 0 and pass.
+    let err_log = karyos_sys::diag::error_log(4, 100).unwrap();
+    let loss_rep = karyos_sys::diag::loss_report(4).unwrap();
+    let mut diag = DiagnosticMonitor::new(err_log.reader(), loss_rep.reader());
+    assert_eq!(diag.error_cursor(), 0);
+    assert_eq!(diag.loss_cursor(), 0);
+    diag.check().unwrap();
+    assert_eq!(diag.error_cursor(), 0);
+    assert_eq!(diag.loss_cursor(), 0);
+    assert!(diag.latched_verdict().is_none());
+
+    // Error recorded before baseline fails with its exact cause and stays latched
+    // even if checked again after a subsequent loss is recorded.
+    let mut err_log = karyos_sys::diag::error_log(4, 100).unwrap();
+    let mut loss_rep = karyos_sys::diag::loss_report(4).unwrap();
+    let _ = err_log
+        .report(10, 77, 3, [1, 2], "startup error before baseline")
+        .unwrap();
+    let mut diag = DiagnosticMonitor::new(err_log.reader(), loss_rep.reader());
+    let first_err = diag.check().unwrap_err();
+    assert_eq!(first_err.code(), "fail:error_log");
+    assert!(
+        first_err.detail().contains("startup error before baseline"),
+        "{}",
+        first_err.detail()
+    );
+    assert_eq!(diag.error_cursor(), 1);
+    let _ = loss_rep
+        .record(&karyos_sys::diag::LossRecord {
+            time: 20,
+            kind: 2,
+            reason: 5,
+            lane: 0,
+            ..karyos_sys::diag::LossRecord::default()
+        })
+        .unwrap();
+    let second_err = diag.check().unwrap_err();
+    assert_eq!(
+        second_err, first_err,
+        "earlier error verdict must retain its exact cause"
+    );
+
+    // Outstanding loss recorded before baseline fails with fail:loss_report and
+    // retains its cause even if an error is logged later.
+    let mut err_log = karyos_sys::diag::error_log(4, 100).unwrap();
+    let mut loss_rep = karyos_sys::diag::loss_report(4).unwrap();
+    let _ = loss_rep
+        .record(&karyos_sys::diag::LossRecord {
+            time: 15,
+            kind: 4,
+            reason: 8,
+            lane: 1,
+            ..karyos_sys::diag::LossRecord::default()
+        })
+        .unwrap();
+    let mut diag = DiagnosticMonitor::new(err_log.reader(), loss_rep.reader());
+    let loss_err = diag.check().unwrap_err();
+    assert_eq!(loss_err.code(), "fail:loss_report");
+    assert!(
+        loss_err.detail().contains("kind 4 reason 8 lane 1"),
+        "{}",
+        loss_err.detail()
+    );
+    assert_eq!(diag.loss_cursor(), 1);
+    let _ = err_log
+        .report(30, 99, 1, [9, 9], "later error after loss")
+        .unwrap();
+    assert_eq!(diag.check().unwrap_err(), loss_err);
+
+    // Overwritten error history is refused on first check.
+    let mut err_log = karyos_sys::diag::error_log(2, 0).unwrap();
+    let loss_rep = karyos_sys::diag::loss_report(2).unwrap();
+    for key in 0..4u64 {
+        let _ = err_log
+            .report(key + 1, 11, 2, [key, 0], "overwritten error")
+            .unwrap();
+    }
+    let mut diag = DiagnosticMonitor::new(err_log.reader(), loss_rep.reader());
+    let overwrite_err = diag.check().unwrap_err();
+    assert_eq!(overwrite_err.code(), "fail:error_log");
+    assert!(
+        overwrite_err.detail().contains("overwrote 2 records"),
+        "{}",
+        overwrite_err.detail()
+    );
+
+    // Overwritten loss history is refused on first check.
+    let err_log = karyos_sys::diag::error_log(2, 0).unwrap();
+    let mut loss_rep = karyos_sys::diag::loss_report(2).unwrap();
+    for step in 0..4u64 {
+        let _ = loss_rep
+            .record(&karyos_sys::diag::LossRecord {
+                time: step + 1,
+                kind: 1,
+                reason: 2,
+                lane: 0,
+                ..karyos_sys::diag::LossRecord::default()
+            })
+            .unwrap();
+    }
+    let mut diag = DiagnosticMonitor::new(err_log.reader(), loss_rep.reader());
+    let overwrite_loss = diag.check().unwrap_err();
+    assert_eq!(overwrite_loss.code(), "fail:loss_report");
+    assert!(
+        overwrite_loss.detail().contains("overwrote 2 records"),
+        "{}",
+        overwrite_loss.detail()
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn embedded_soak_refuses_pre_baseline_error_outstanding_loss_and_overwritten_history() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        (
+            karyos_bench::soak::DiagnosticFault::ErrorBeforeBaseline,
+            "fail:error_log",
+            "injected startup error before baseline",
+        ),
+        (
+            karyos_bench::soak::DiagnosticFault::LossBeforeBaseline,
+            "fail:loss_report",
+            "kind 3 reason 9 lane 1",
+        ),
+        (
+            karyos_bench::soak::DiagnosticFault::OverwrittenErrorHistory,
+            "fail:error_log",
+            "overwrote 2 records",
+        ),
+    ];
+
+    for (fault, expected_code, expected_substr) in cases {
+        let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(3));
+        cfg.seed = 31;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(2);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.diagnostic_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            expected_code,
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "fault={fault:?} detail={}",
+            outcome.verdict.detail()
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn ipc_soak_refuses_pre_baseline_error_and_outstanding_loss() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        (
+            karyos_bench::soak::DiagnosticFault::ErrorBeforeBaseline,
+            "fail:error_log",
+            "injected startup error before baseline",
+        ),
+        (
+            karyos_bench::soak::DiagnosticFault::LossBeforeBaseline,
+            "fail:loss_report",
+            "kind 3 reason 9 lane 1",
+        ),
+    ];
+
+    for (fault, expected_code, expected_substr) in cases {
+        let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(3));
+        cfg.seed = 37;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(2);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.diagnostic_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            expected_code,
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "fault={fault:?} detail={}",
+            outcome.verdict.detail()
+        );
+    }
+}
+
+#[test]
+fn sampler_clock_gap_and_discontinuity_classify_invalid_before_stalls_while_preserving_real_stalls()
+{
+    let cfg = MonitorConfig {
+        term_length: 64 * 1024,
+        sample_interval: Duration::from_secs(1),
+        warmup: Duration::from_secs(1),
+        rss_slack_bytes: 1024 * 1024,
+        required_metrics: all_required_metrics(),
+    };
+    let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+    let mon = MonitorState::new(cfg, base).unwrap();
+
+    for mode_prefix in ["", "ipc "] {
+        // Sampler monotonic gap (> 3 * sample_interval) beats both pub and sub stalls.
+        let err = mon
+            .check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix,
+                mono_delta: Duration::from_secs(4),
+                wall_delta_ms: 4_000,
+                pub_idle: Duration::from_secs(4),
+                sub_idle: Duration::from_secs(4),
+                stall_timeout: Duration::from_secs(2),
+                accepted: 10,
+                received: 10,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid", "prefix={mode_prefix} {err}");
+
+        // Backward wall-clock jump beats subscriber stall.
+        let err = mon
+            .check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix,
+                mono_delta: Duration::from_millis(500),
+                wall_delta_ms: -10_000,
+                pub_idle: Duration::from_millis(100),
+                sub_idle: Duration::from_secs(3),
+                stall_timeout: Duration::from_secs(2),
+                accepted: 10,
+                received: 5,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid", "prefix={mode_prefix} {err}");
+
+        // Forward wall-clock divergence (e.g. host suspend) beats publisher stall.
+        let err = mon
+            .check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix,
+                mono_delta: Duration::from_millis(500),
+                wall_delta_ms: 20_000,
+                pub_idle: Duration::from_secs(3),
+                sub_idle: Duration::from_millis(100),
+                stall_timeout: Duration::from_secs(2),
+                accepted: 10,
+                received: 10,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid", "prefix={mode_prefix} {err}");
+
+        // Continuous clocks preserve real publisher stalls.
+        let err = mon
+            .check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix,
+                mono_delta: Duration::from_millis(500),
+                wall_delta_ms: 500,
+                pub_idle: Duration::from_secs(3),
+                sub_idle: Duration::from_millis(100),
+                stall_timeout: Duration::from_secs(2),
+                accepted: 10,
+                received: 10,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "stall", "prefix={mode_prefix} {err}");
+        assert!(
+            err.detail().contains("publisher stalled"),
+            "{}",
+            err.detail()
+        );
+
+        // Continuous clocks preserve real subscriber stalls.
+        let err = mon
+            .check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix,
+                mono_delta: Duration::from_millis(500),
+                wall_delta_ms: 500,
+                pub_idle: Duration::from_millis(100),
+                sub_idle: Duration::from_secs(3),
+                stall_timeout: Duration::from_secs(2),
+                accepted: 100,
+                received: 10,
+            })
+            .unwrap_err();
+        assert_eq!(err.code(), "stall", "prefix={mode_prefix} {err}");
+        assert!(
+            err.detail().contains("subscriber stalled"),
+            "{}",
+            err.detail()
+        );
+
+        // Healthy continuous tick passes.
+        mon.check_tick_clocks_and_stalls(&StallCheckInput {
+            mode_prefix,
+            mono_delta: Duration::from_millis(500),
+            wall_delta_ms: 500,
+            pub_idle: Duration::from_millis(100),
+            sub_idle: Duration::from_millis(100),
+            stall_timeout: Duration::from_secs(2),
+            accepted: 100,
+            received: 100,
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn ipc_child_exits_promptly_on_parent_stdin_eof_after_stop_without_release() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use karyos_bench::soak::SoakIdle;
+    use karyos_bench::soak::ipc::{ChildGuard, PrivateDir};
+    use karyos_client::OfferOutcome;
+    use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, StreamConfig, SystemClock};
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
+    use karyos_sys::sizing::{DEFAULT_MTU, TermLength};
+    use karyos_sys::term::TermId;
+
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let private_dir = PrivateDir::create().unwrap();
+    let ipc_cfg = IpcConfig {
+        dir: private_dir.path().to_path_buf(),
+        max_pending_hellos: 4,
+        hello_timeout: 5_000_000_000,
+        max_outbound_per_client: 16,
+        fetch_deadline: 5_000_000_000,
+        max_exports_per_client: 4,
+        max_fetches_per_client: 4,
+        max_regions_per_fetch: 4,
+        max_fetch_bytes: 1 << 30,
+        max_tools: karyos_driver::DEFAULT_MAX_TOOLS,
+        client_send_buffer: None,
+    };
+    let sconfig = StreamConfig {
+        buffer: LogBufferConfig {
+            term_length: TermLength::try_new(64 * 1024).unwrap(),
+            spare_slots: 6,
+            max_subscribers: 2,
+            mtu: DEFAULT_MTU,
+            max_reserved: (64 * 1024) / 8,
+            initial_term_id: TermId::new(7),
+            lane: Lane::ZERO,
+            session_id: 1,
+            stream_id: 1,
+            claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+            publication: PublicationMode::Exclusive,
+            schedule_capacity: 0,
+        },
+        allow_unconnected: false,
+        on_required_loss: LossPolicy::Hold,
+        conflation: None,
+    };
+
+    let mut driver = EmbeddedDriver::with_ipc(
+        DriverConfig::default(),
+        ipc_cfg,
+        Box::new(SystemClock::new()),
+    )
+    .unwrap();
+    let handle = driver.add_stream(sconfig).unwrap();
+    let mut publication = driver.publication(handle).unwrap();
+    let duty_stop = Arc::new(AtomicBool::new(false));
+    let duty_stop_bg = Arc::clone(&duty_stop);
+    let duty = std::thread::spawn(move || {
+        while !duty_stop_bg.load(Ordering::Acquire) {
+            let _ = driver.do_work();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    // Give drain_timeout = 30s so a hang in drain would easily exceed our 3s bound.
+    let mut child = ChildGuard::spawn(
+        private_dir.path(),
+        1,
+        Duration::from_secs(30),
+        Duration::from_secs(10),
+        SoakIdle::YieldThenSleep,
+        None,
+    )
+    .unwrap();
+
+    let mut payload = Vec::new();
+    let _ = fill_payload(1, 0, &mut payload);
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < connect_deadline {
+        if matches!(
+            publication.offer(&payload),
+            Ok(OfferOutcome::Accepted { .. })
+        ) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while Instant::now() < connect_deadline
+        && child.progress().received.load(Ordering::Acquire) == 0
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        child.progress().received.load(Ordering::Acquire) >= 1,
+        "child never received first message"
+    );
+
+    // Request drain to an unreachable count, then close parent stdin without release.
+    child.request_drain(1_000_000);
+    let started = Instant::now();
+    let status = child
+        .close_stdin_and_wait_exit(Duration::from_secs(3))
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    drop(publication);
+    duty_stop.store(true, Ordering::Release);
+    let _ = duty.join();
+
+    assert!(
+        !status.success(),
+        "expected nonzero exit on parent EOF during drain, got {status:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "child took {elapsed:?} to exit on stdin EOF after stop"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ipc_private_dir_watchdog_cleanup_removes_only_registered_dirs() {
+    use karyos_bench::soak::ipc::{PrivateDir, cleanup_active_private_dirs};
+
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let unrelated = TempDir::new("unrelated-watchdog-sibling");
+    let private_dir = PrivateDir::create().unwrap();
+    let private_path = private_dir.path().to_path_buf();
+
+    assert!(private_path.exists());
+    assert!(unrelated.0.exists());
+
+    cleanup_active_private_dirs();
+
+    assert!(
+        !private_path.exists(),
+        "registered private dir should be removed by watchdog cleanup"
+    );
+    assert!(
+        unrelated.0.exists(),
+        "unrelated directory must never be touched by watchdog cleanup"
     );
 }

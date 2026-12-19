@@ -87,8 +87,8 @@ use karyos_sys::term::TermId;
 use crate::env::Labels;
 
 use self::monitor::{
-    ClientStats, CounterSnapshot, FinalTotals, MonitorConfig, MonitorState, ResourceSummary,
-    SampleInput, Verdict, validate_final_totals,
+    ClientStats, CounterSnapshot, DiagnosticMonitor, FinalTotals, MonitorConfig, MonitorState,
+    ResourceSummary, SampleInput, StallCheckInput, Verdict, validate_final_totals,
 };
 use self::oracle::{INITIAL_DIGEST, MAX_FRAGMENTED_BYTES, Oracle, advance_digest, fill_payload};
 use self::record::{
@@ -220,6 +220,18 @@ pub(crate) fn apply_idle(strategy: SoakIdle, count: &mut u32) {
     }
 }
 
+/// Test-only diagnostic fault injected before baseline in [`run`].
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticFault {
+    /// Record an error in the error log before baseline.
+    ErrorBeforeBaseline,
+    /// Record an outstanding loss in the loss report before baseline.
+    LossBeforeBaseline,
+    /// Fill and overwrite the error log before baseline.
+    OverwrittenErrorHistory,
+}
+
 /// Configuration for one functional soak run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoakConfig {
@@ -260,6 +272,9 @@ pub struct SoakConfig {
     /// Test-only fault hook that injects a sync failure when committing evidence.
     #[cfg(feature = "test-hooks")]
     pub fail_record_sync: bool,
+    /// Test-only fault hook that injects a diagnostic record before baseline.
+    #[cfg(feature = "test-hooks")]
+    pub diagnostic_fault: Option<DiagnosticFault>,
 }
 
 impl SoakConfig {
@@ -287,6 +302,8 @@ impl SoakConfig {
             subscriber_seed_override: None,
             #[cfg(feature = "test-hooks")]
             fail_record_sync: false,
+            #[cfg(feature = "test-hooks")]
+            diagnostic_fault: None,
         }
     }
 
@@ -535,26 +552,53 @@ fn stream_config(term_length: u32) -> Result<StreamConfig, String> {
     })
 }
 
-fn drain_error_log_cursor(reader: &ErrorLogReader) -> u64 {
-    let mut cursor = 0u64;
-    for _ in 0..1024u32 {
-        let scan = reader.scan(&mut cursor, |_| {});
-        if scan.delivered == 0 {
-            break;
-        }
+fn latch_verdict(verdict: &mut Verdict, candidate: Verdict) {
+    if verdict.is_pass() {
+        *verdict = candidate;
     }
-    cursor
 }
 
-fn drain_loss_report_cursor(reader: &LossReportReader) -> u64 {
-    let mut cursor = 0u64;
-    for _ in 0..1024u32 {
-        let scan = reader.scan(&mut cursor, |_, _| {});
-        if scan.delivered == 0 {
-            break;
+#[cfg(feature = "test-hooks")]
+fn apply_diagnostic_fault(
+    fault: Option<DiagnosticFault>,
+    error_log: ErrorLogReader,
+    loss_report: LossReportReader,
+) -> Result<(ErrorLogReader, LossReportReader), String> {
+    match fault {
+        None => Ok((error_log, loss_report)),
+        Some(DiagnosticFault::ErrorBeforeBaseline) => {
+            let mut log = karyos_sys::diag::error_log(4, 100)
+                .map_err(|cause| format!("test error log: {cause}"))?;
+            let _ = log.report(1, 42, 7, [1, 2], "injected startup error before baseline");
+            Ok((log.reader(), loss_report))
+        }
+        Some(DiagnosticFault::LossBeforeBaseline) => {
+            let mut report = karyos_sys::diag::loss_report(4)
+                .map_err(|cause| format!("test loss report: {cause}"))?;
+            let _ = report.record(&karyos_sys::diag::LossRecord {
+                time: 1,
+                kind: 3,
+                reason: 9,
+                lane: 1,
+                ..karyos_sys::diag::LossRecord::default()
+            });
+            Ok((error_log, report.reader()))
+        }
+        Some(DiagnosticFault::OverwrittenErrorHistory) => {
+            let mut log = karyos_sys::diag::error_log(2, 0)
+                .map_err(|cause| format!("test error log: {cause}"))?;
+            for key in 0..4u64 {
+                let _ = log.report(
+                    key.saturating_add(1),
+                    42,
+                    7,
+                    [key, 0],
+                    "injected overwritten startup error",
+                );
+            }
+            Ok((log.reader(), loss_report))
         }
     }
-    cursor
 }
 
 fn commit_summary_record(
@@ -570,49 +614,6 @@ fn commit_summary_record(
     }
     let _ = config;
     writer.commit_summary(summary_line)
-}
-
-fn check_diagnostics(
-    error_log: &ErrorLogReader,
-    error_cursor: &mut u64,
-    loss_report: &LossReportReader,
-    loss_cursor: &mut u64,
-) -> Result<(), Verdict> {
-    let mut error_seen = None;
-    let err_scan = error_log.scan(error_cursor, |rec| {
-        if error_seen.is_none() {
-            error_seen = Some(format!(
-                "code {} source {} message {}",
-                rec.code, rec.source, rec.message
-            ));
-        }
-    });
-    if err_scan.overwritten > 0 || error_seen.is_some() {
-        return Err(Verdict::Fail {
-            rule: "error_log",
-            detail: error_seen
-                .unwrap_or_else(|| format!("error log overwrote {} records", err_scan.overwritten)),
-        });
-    }
-
-    let mut loss_seen = None;
-    let loss_scan = loss_report.scan(loss_cursor, |seq, rec| {
-        if loss_seen.is_none() {
-            loss_seen = Some(format!(
-                "seq {seq} kind {} reason {} lane {}",
-                rec.kind, rec.reason, rec.lane
-            ));
-        }
-    });
-    if loss_scan.overwritten > 0 || loss_seen.is_some() {
-        return Err(Verdict::Fail {
-            rule: "loss_report",
-            detail: loss_seen.unwrap_or_else(|| {
-                format!("loss report overwrote {} records", loss_scan.overwritten)
-            }),
-        });
-    }
-    Ok(())
 }
 
 fn wait_for_baseline(
@@ -1199,37 +1200,70 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     // Main monitor loop.
     let primary_pid = std::process::id();
 
-    let mut verdict = Verdict::Pass;
-    let mut error_cursor = drain_error_log_cursor(&error_log);
-    let mut loss_cursor = drain_loss_report_cursor(&loss_report);
+    #[cfg(feature = "test-hooks")]
+    let (error_log, loss_report) =
+        match apply_diagnostic_fault(config.diagnostic_fault, error_log, loss_report) {
+            Ok(pair) => pair,
+            Err(cause) => {
+                pub_stop.store(true, Ordering::Release);
+                pub_release.store(true, Ordering::Release);
+                sub_release.store(true, Ordering::Release);
+                sub_abort.store(true, Ordering::Release);
+                let _ = join_bounded(pub_handle, config.shutdown_timeout, "publisher");
+                let _ = join_bounded(sub_handle, config.shutdown_timeout, "subscriber");
+                duty_stop.store(true, Ordering::Release);
+                let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
+                return Err(cause);
+            }
+        };
 
-    // Wait for first delivery within startup deadline.
+    let mut verdict = Verdict::Pass;
+    let mut diagnostics = DiagnosticMonitor::new(error_log, loss_report);
+
+    // Wait for first delivery within startup deadline, checking diagnostics
+    // from sequence 0 without draining startup history.
     while sub_live.received.load(Ordering::Acquire) == 0 {
         if let Ok(cause) = duty_err_rx.try_recv() {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
+            latch_verdict(
+                &mut verdict,
+                Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                },
+            );
             break;
         }
         if let Ok(Err(v)) = pub_done_rx.try_recv() {
-            verdict = v;
+            latch_verdict(&mut verdict, v);
             break;
         }
         if let Ok(Err(v)) = sub_done_rx.try_recv() {
-            verdict = v;
+            latch_verdict(&mut verdict, v);
+            break;
+        }
+        if let Err(v) = diagnostics.check() {
+            latch_verdict(&mut verdict, v);
             break;
         }
         if Instant::now() >= startup_deadline {
-            verdict = Verdict::Timeout {
-                detail: format!(
-                    "no delivery within startup timeout {} ms",
-                    config.startup_timeout.as_millis()
-                ),
-            };
+            latch_verdict(
+                &mut verdict,
+                Verdict::Timeout {
+                    detail: format!(
+                        "no delivery within startup timeout {} ms",
+                        config.startup_timeout.as_millis()
+                    ),
+                },
+            );
             break;
         }
         thread::sleep(Duration::from_millis(5));
+    }
+
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
+    {
+        latch_verdict(&mut verdict, v);
     }
 
     let monitor_cfg = MonitorConfig {
@@ -1242,14 +1276,25 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
 
     let mut monitor_opt = None;
     if verdict.is_pass() {
-        match wait_for_baseline(&counters, startup_deadline, &sub_abort)
-            .and_then(|base| MonitorState::new(monitor_cfg, base))
-        {
-            Ok(m) => monitor_opt = Some(m),
-            Err(v) => verdict = v,
+        match wait_for_baseline(&counters, startup_deadline, &sub_abort) {
+            Ok(base) => {
+                if let Err(v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, v);
+                } else {
+                    match MonitorState::new(monitor_cfg, base) {
+                        Ok(m) => monitor_opt = Some(m),
+                        Err(v) => latch_verdict(&mut verdict, v),
+                    }
+                }
+            }
+            Err(v) => {
+                if let Err(diag_v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, diag_v);
+                } else {
+                    latch_verdict(&mut verdict, v);
+                }
+            }
         }
-        error_cursor = drain_error_log_cursor(&error_log);
-        loss_cursor = drain_loss_report_cursor(&loss_report);
     }
 
     let active_start = Instant::now();
@@ -1304,6 +1349,9 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let cur_accepted = pub_live.accepted.load(Ordering::Acquire);
         let cur_received = sub_live.received.load(Ordering::Acquire);
         let check_now = Instant::now();
+        let wall_now = SystemTime::now();
+        let mono_delta = check_now.saturating_duration_since(last_sample_mono);
+        let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
         if cur_accepted > last_accepted {
             last_accepted = cur_accepted;
             last_accepted_at = check_now;
@@ -1312,26 +1360,23 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             last_received = cur_received;
             last_received_at = check_now;
         }
-        if check_now.saturating_duration_since(last_accepted_at) > config.stall_timeout {
-            verdict = Verdict::Stall {
-                detail: format!(
-                    "publisher stalled at {cur_accepted} accepted messages for over {} ms",
-                    config.stall_timeout.as_millis()
-                ),
-            };
-            break;
-        }
-        if check_now.saturating_duration_since(last_received_at) > config.stall_timeout {
-            verdict = Verdict::Stall {
-                detail: format!(
-                    "subscriber stalled at {cur_received} received messages for over {} ms",
-                    config.stall_timeout.as_millis()
-                ),
-            };
+        if let Some(mon) = monitor_opt.as_ref()
+            && let Err(v) = mon.check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix: "",
+                mono_delta,
+                wall_delta_ms,
+                pub_idle: check_now.saturating_duration_since(last_accepted_at),
+                sub_idle: check_now.saturating_duration_since(last_received_at),
+                stall_timeout: config.stall_timeout,
+                accepted: cur_accepted,
+                received: cur_received,
+            })
+        {
+            latch_verdict(&mut verdict, v);
             break;
         }
 
-        if check_now.saturating_duration_since(last_sample_mono) >= config.sample_interval {
+        if mono_delta >= config.sample_interval {
             // Read all live progress counters adjacently at the common sample
             // instant before counter capture and process resource sampling.
             let sample_elapsed = check_now.saturating_duration_since(active_start);
@@ -1344,9 +1389,6 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             let sample_bytes_received = sub_live.bytes.load(Ordering::Acquire);
             let sample_fragmented_received = sub_live.fragmented.load(Ordering::Acquire);
 
-            let mono_delta = check_now.saturating_duration_since(last_sample_mono);
-            let wall_now = SystemTime::now();
-            let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
             let snap = CounterSnapshot::capture(&counters);
             let res = [sample_process(primary_pid)];
 
@@ -1403,13 +1445,8 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     break;
                 }
             }
-            if let Err(v) = check_diagnostics(
-                &error_log,
-                &mut error_cursor,
-                &loss_report,
-                &mut loss_cursor,
-            ) {
-                verdict = v;
+            if let Err(v) = diagnostics.check() {
+                latch_verdict(&mut verdict, v);
                 break;
             }
 
@@ -1489,13 +1526,8 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     verdict = v;
                 } else if let Err(v) = sf.client_stats.check_zero("subscriber") {
                     verdict = v;
-                } else if let Err(v) = check_diagnostics(
-                    &error_log,
-                    &mut error_cursor,
-                    &loss_report,
-                    &mut loss_cursor,
-                ) {
-                    verdict = v;
+                } else if let Err(v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, v);
                 } else if let Some(mon) = monitor_opt.as_ref() {
                     let flush_deadline = Instant::now()
                         .checked_add(Duration::from_millis(250))
@@ -1503,8 +1535,13 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     match wait_for_positions_flush(&counters, flush_deadline)
                         .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid]))
                     {
-                        Ok(delta) => stream_floor_delta = delta,
-                        Err(v) => verdict = v,
+                        Ok(delta) => {
+                            stream_floor_delta = delta;
+                            if let Err(v) = diagnostics.check() {
+                                latch_verdict(&mut verdict, v);
+                            }
+                        }
+                        Err(v) => latch_verdict(&mut verdict, v),
                     }
                 } else {
                     verdict = Verdict::Invalid {
@@ -1998,36 +2035,68 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let child_pid = child.pid();
     let dummy_abort = AtomicBool::new(false);
 
-    let mut verdict = Verdict::Pass;
-    let mut error_cursor = drain_error_log_cursor(&error_log);
-    let mut loss_cursor = drain_loss_report_cursor(&loss_report);
+    #[cfg(feature = "test-hooks")]
+    let (error_log, loss_report) =
+        match apply_diagnostic_fault(config.diagnostic_fault, error_log, loss_report) {
+            Ok(pair) => pair,
+            Err(cause) => {
+                pub_stop.store(true, Ordering::Release);
+                pub_release.store(true, Ordering::Release);
+                child.kill_and_reap();
+                let _ = join_bounded(pub_handle, config.shutdown_timeout, "ipc_publisher");
+                duty_stop.store(true, Ordering::Release);
+                let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
+                return Err(cause);
+            }
+        };
 
+    let mut verdict = Verdict::Pass;
+    let mut diagnostics = DiagnosticMonitor::new(error_log, loss_report);
+
+    // Wait for first delivery within startup deadline, checking diagnostics
+    // from sequence 0 without draining startup history.
     while child.progress().received.load(Ordering::Acquire) == 0 {
         if let Ok(cause) = duty_err_rx.try_recv() {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
+            latch_verdict(
+                &mut verdict,
+                Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                },
+            );
             break;
         }
         if let Err(v) = child.check_alive() {
-            verdict = v;
+            latch_verdict(&mut verdict, v);
             break;
         }
         if let Ok(Err(v)) = pub_done_rx.try_recv() {
-            verdict = v;
+            latch_verdict(&mut verdict, v);
+            break;
+        }
+        if let Err(v) = diagnostics.check() {
+            latch_verdict(&mut verdict, v);
             break;
         }
         if Instant::now() >= startup_deadline {
-            verdict = Verdict::Timeout {
-                detail: format!(
-                    "no ipc delivery within startup timeout {} ms",
-                    config.startup_timeout.as_millis()
-                ),
-            };
+            latch_verdict(
+                &mut verdict,
+                Verdict::Timeout {
+                    detail: format!(
+                        "no ipc delivery within startup timeout {} ms",
+                        config.startup_timeout.as_millis()
+                    ),
+                },
+            );
             break;
         }
         thread::sleep(Duration::from_millis(10));
+    }
+
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
+    {
+        latch_verdict(&mut verdict, v);
     }
 
     let monitor_cfg = MonitorConfig {
@@ -2040,14 +2109,25 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
 
     let mut monitor_opt = None;
     if verdict.is_pass() {
-        match wait_for_baseline(&counters, startup_deadline, &dummy_abort)
-            .and_then(|base| MonitorState::new(monitor_cfg, base))
-        {
-            Ok(m) => monitor_opt = Some(m),
-            Err(v) => verdict = v,
+        match wait_for_baseline(&counters, startup_deadline, &dummy_abort) {
+            Ok(base) => {
+                if let Err(v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, v);
+                } else {
+                    match MonitorState::new(monitor_cfg, base) {
+                        Ok(m) => monitor_opt = Some(m),
+                        Err(v) => latch_verdict(&mut verdict, v),
+                    }
+                }
+            }
+            Err(v) => {
+                if let Err(diag_v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, diag_v);
+                } else {
+                    latch_verdict(&mut verdict, v);
+                }
+            }
         }
-        error_cursor = drain_error_log_cursor(&error_log);
-        loss_cursor = drain_loss_report_cursor(&loss_report);
     }
 
     let active_start = Instant::now();
@@ -2102,6 +2182,9 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let cur_accepted = pub_live.accepted.load(Ordering::Acquire);
         let cur_received = child.progress().received.load(Ordering::Acquire);
         let check_now = Instant::now();
+        let wall_now = SystemTime::now();
+        let mono_delta = check_now.saturating_duration_since(last_sample_mono);
+        let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
         if cur_accepted > last_accepted {
             last_accepted = cur_accepted;
             last_accepted_at = check_now;
@@ -2110,26 +2193,23 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             last_received = cur_received;
             last_received_at = check_now;
         }
-        if check_now.saturating_duration_since(last_accepted_at) > config.stall_timeout {
-            verdict = Verdict::Stall {
-                detail: format!(
-                    "ipc publisher stalled at {cur_accepted} accepted messages for over {} ms",
-                    config.stall_timeout.as_millis()
-                ),
-            };
-            break;
-        }
-        if check_now.saturating_duration_since(last_received_at) > config.stall_timeout {
-            verdict = Verdict::Stall {
-                detail: format!(
-                    "ipc subscriber stalled at {cur_received} received messages for over {} ms",
-                    config.stall_timeout.as_millis()
-                ),
-            };
+        if let Some(mon) = monitor_opt.as_ref()
+            && let Err(v) = mon.check_tick_clocks_and_stalls(&StallCheckInput {
+                mode_prefix: "ipc ",
+                mono_delta,
+                wall_delta_ms,
+                pub_idle: check_now.saturating_duration_since(last_accepted_at),
+                sub_idle: check_now.saturating_duration_since(last_received_at),
+                stall_timeout: config.stall_timeout,
+                accepted: cur_accepted,
+                received: cur_received,
+            })
+        {
+            latch_verdict(&mut verdict, v);
             break;
         }
 
-        if check_now.saturating_duration_since(last_sample_mono) >= config.sample_interval {
+        if mono_delta >= config.sample_interval {
             // Read all live progress counters adjacently at the common sample
             // instant before counter capture and process resource sampling.
             let sample_elapsed = check_now.saturating_duration_since(active_start);
@@ -2143,9 +2223,6 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             let sample_bytes_received = child_progress.bytes.load(Ordering::Acquire);
             let sample_fragmented_received = child_progress.fragmented.load(Ordering::Acquire);
 
-            let mono_delta = check_now.saturating_duration_since(last_sample_mono);
-            let wall_now = SystemTime::now();
-            let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
             let snap = CounterSnapshot::capture(&counters);
             let res = [sample_process(primary_pid), sample_process(child_pid)];
 
@@ -2202,13 +2279,8 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     break;
                 }
             }
-            if let Err(v) = check_diagnostics(
-                &error_log,
-                &mut error_cursor,
-                &loss_report,
-                &mut loss_cursor,
-            ) {
-                verdict = v;
+            if let Err(v) = diagnostics.check() {
+                latch_verdict(&mut verdict, v);
                 break;
             }
 
@@ -2271,13 +2343,8 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     verdict = v;
                 } else if let Err(v) = cf.client_stats.check_zero("ipc_subscriber") {
                     verdict = v;
-                } else if let Err(v) = check_diagnostics(
-                    &error_log,
-                    &mut error_cursor,
-                    &loss_report,
-                    &mut loss_cursor,
-                ) {
-                    verdict = v;
+                } else if let Err(v) = diagnostics.check() {
+                    latch_verdict(&mut verdict, v);
                 } else if let Some(mon) = monitor_opt.as_ref() {
                     let flush_deadline = Instant::now()
                         .checked_add(Duration::from_millis(250))
@@ -2285,8 +2352,13 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     match wait_for_positions_flush(&counters, flush_deadline).and_then(
                         |final_snap| mon.check_end(&final_snap, &[primary_pid, child_pid]),
                     ) {
-                        Ok(delta) => stream_floor_delta = delta,
-                        Err(v) => verdict = v,
+                        Ok(delta) => {
+                            stream_floor_delta = delta;
+                            if let Err(v) = diagnostics.check() {
+                                latch_verdict(&mut verdict, v);
+                            }
+                        }
+                        Err(v) => latch_verdict(&mut verdict, v),
                     }
                 } else {
                     verdict = Verdict::Invalid {

@@ -682,6 +682,8 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
                         dir.display()
                     );
                 }
+                #[cfg(target_os = "linux")]
+                karyos_bench::soak::ipc::cleanup_active_private_dirs();
                 let _ = stderr.flush();
                 std::process::exit(1);
             }
