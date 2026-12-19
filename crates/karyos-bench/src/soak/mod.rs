@@ -1,0 +1,2455 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Bounded functional soak harness for embedded messaging and Linux IPC
+//! between processes (karyos#1470).
+//!
+//! # Modes
+//!
+//! - `embedded` (all platforms): runs an embedded driver, one exclusive
+//!   publisher thread and one required subscriber thread in a single process.
+//! - `ipc-process` (Linux only): runs an IPC driver and exclusive publisher in
+//!   the parent process and spawns a re-executed child process as the required
+//!   subscriber over a private `0700` admission directory. Non-Linux hosts
+//!   refuse this mode with an explicit error.
+//!
+//! # Operational usage
+//!
+//! Every soak run requires an explicit `--duration` (`ms`, `s`, `m` or `h`).
+//! Pass `--record <dir>` to write a JSONL evidence file containing one header
+//! line (full effective configuration including warmup and deadlines),
+//! periodic sample lines and one final summary line:
+//!
+//! ```text
+//! karyos-bench soak --mode embedded --duration 10m --seed 1 --record ./soak-evidence
+//! karyos-bench soak --mode ipc-process --duration 1h --seed 1 --rate 100000 --term-length 1048576 --record ./soak-evidence
+//! ```
+//!
+//! For long ladder runs (24 h to 72 h), set `--rate` or a larger
+//! `--term-length` so an unpaced 64 KiB stream does not approach the `2^31`
+//! term count limit. Fault injection hooks exist only under
+//! `cfg(feature = "test-hooks")` and are refused in release builds.
+//!
+//! # Evidence validity
+//!
+//! - The terminal `"type":"summary"` line is written and synced via
+//!   `sync_data` when the run completes. A JSONL record file that ends without
+//!   a `"type":"summary"` line (for example after an absolute CLI watchdog
+//!   exit or host crash) is NOT a pass and must be treated as incomplete or
+//!   timed out.
+//! - Only `"verdict":"pass"` in the `"type":"summary"` line is a passing
+//!   result. `"invalid"`, `"timeout"`, `"stall"` and `"fail:*"` are never
+//!   passes.
+//! - Inspect `"unavailable_metrics"`, `"build_info"`, `"alloc_count_build"`,
+//!   `"covers"` and `"does_not_cover"` alongside the verdict; functional soak
+//!   evidence is separate from hardware performance qualification.
+
+#[cfg(target_os = "linux")]
+pub mod ipc;
+pub mod monitor;
+pub mod oracle;
+pub mod record;
+pub mod resources;
+
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
+
+use karyos::{Client, Context, IdleStrategy, MessageLimit, OfferError, StreamId};
+use karyos_driver::{DriverConfig, EmbeddedDriver, StreamConfig};
+use karyos_sys::counters::CountersReader;
+use karyos_sys::diag::{ErrorLogReader, LossReportReader};
+use karyos_sys::frame::Lane;
+use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
+use karyos_sys::sizing::{DEFAULT_MTU, TermLength};
+use karyos_sys::term::TermId;
+
+use crate::env::Labels;
+
+use self::monitor::{
+    ClientStats, CounterSnapshot, MonitorConfig, MonitorState, ResourceSummary, SampleInput,
+    Verdict,
+};
+use self::oracle::{INITIAL_DIGEST, MAX_FRAGMENTED_BYTES, Oracle, advance_digest, fill_payload};
+use self::record::{HeaderRecord, RecordWriter, SampleRecord, SummaryRecord};
+use self::resources::{RequiredResourceMetrics, sample_process, unavailable_platform_metrics};
+
+/// Default stream term length in bytes (64 KiB for frequent term rotation).
+pub const DEFAULT_TERM_LENGTH: u32 = 64 * 1024;
+
+/// Default startup timeout waiting for first delivery.
+pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default progress stall timeout.
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default drain timeout after the publisher stops.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default shutdown timeout for threads and child cleanup.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default monitoring and resource sample interval.
+pub const DEFAULT_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Default provisional post-warmup RSS slack bound (32 MiB).
+pub const DEFAULT_RSS_SLACK_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Execution mode for a functional soak run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoakMode {
+    /// Single process with embedded driver, publisher and subscriber threads.
+    Embedded,
+    /// Two processes on Linux with an IPC driver in parent and remote child subscriber.
+    IpcProcess,
+}
+
+impl SoakMode {
+    /// Parses a CLI mode string.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "embedded" => Some(Self::Embedded),
+            "ipc-process" => Some(Self::IpcProcess),
+            _ => None,
+        }
+    }
+
+    /// Canonical CLI name of the mode.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::IpcProcess => "ipc-process",
+        }
+    }
+}
+
+impl fmt::Display for SoakMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Idle strategy used by soak loops and clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SoakIdle {
+    /// Yield 64 times then sleep 1 ms.
+    #[default]
+    YieldThenSleep,
+    /// Yield on every idle turn.
+    Yield,
+    /// Spin without yielding.
+    BusySpin,
+    /// Sleep 1 ms on every idle turn.
+    Sleep,
+}
+
+impl SoakIdle {
+    /// Parses a CLI idle strategy name.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "yield-then-sleep" => Some(Self::YieldThenSleep),
+            "yield" => Some(Self::Yield),
+            "busy-spin" => Some(Self::BusySpin),
+            "sleep" => Some(Self::Sleep),
+            _ => None,
+        }
+    }
+
+    /// Canonical name recorded in evidence files.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::YieldThenSleep => "yield-then-sleep",
+            Self::Yield => "yield",
+            Self::BusySpin => "busy-spin",
+            Self::Sleep => "sleep",
+        }
+    }
+
+    /// Converts into `karyos::IdleStrategy`.
+    #[must_use]
+    pub const fn into_client_idle(self) -> IdleStrategy {
+        match self {
+            Self::YieldThenSleep => IdleStrategy::YieldThenSleep,
+            Self::Yield => IdleStrategy::Yield,
+            Self::BusySpin => IdleStrategy::BusySpin,
+            Self::Sleep => IdleStrategy::Sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+/// Applies one idle turn for `strategy`, advancing `count`.
+pub(crate) fn apply_idle(strategy: SoakIdle, count: &mut u32) {
+    match strategy {
+        SoakIdle::BusySpin => core::hint::spin_loop(),
+        SoakIdle::Yield => thread::yield_now(),
+        SoakIdle::Sleep => thread::sleep(Duration::from_millis(1)),
+        SoakIdle::YieldThenSleep => {
+            if *count < 64 {
+                thread::yield_now();
+                *count = count.saturating_add(1);
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// Configuration for one functional soak run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoakConfig {
+    /// Embedded or Linux IPC process mode.
+    pub mode: SoakMode,
+    /// Mandatory bounded publish duration.
+    pub duration: Duration,
+    /// Deterministic workload seed.
+    pub seed: u64,
+    /// Stream term length in bytes.
+    pub term_length: u32,
+    /// Optional open-loop target rate in messages per second.
+    pub target_rate: Option<u64>,
+    /// Idle strategy for worker loops and clients.
+    pub idle: SoakIdle,
+    /// Startup deadline waiting for first delivery.
+    pub startup_timeout: Duration,
+    /// Progress stall deadline.
+    pub stall_timeout: Duration,
+    /// Drain deadline after publishing ends.
+    pub drain_timeout: Duration,
+    /// Shutdown deadline for threads and child reaping.
+    pub shutdown_timeout: Duration,
+    /// Monitoring and resource sampling interval.
+    pub sample_interval: Duration,
+    /// Optional warmup override (defaults to 10 percent of duration, at least 2 s).
+    pub warmup: Option<Duration>,
+    /// Maximum allowed post-warmup RSS median growth in bytes.
+    pub rss_slack_bytes: u64,
+    /// Optional directory where JSONL evidence is written.
+    pub record_dir: Option<PathBuf>,
+    /// Test-only fault hook that stops subscriber polling after N messages.
+    #[cfg(feature = "test-hooks")]
+    pub stall_subscriber_after: Option<u64>,
+    /// Test-only fault hook that overrides the subscriber oracle seed.
+    #[cfg(feature = "test-hooks")]
+    pub subscriber_seed_override: Option<u64>,
+}
+
+impl SoakConfig {
+    /// Creates a configuration with standard defaults for `mode` and `duration`.
+    #[must_use]
+    pub fn new(mode: SoakMode, duration: Duration) -> Self {
+        Self {
+            mode,
+            duration,
+            seed: 1,
+            term_length: DEFAULT_TERM_LENGTH,
+            target_rate: None,
+            idle: SoakIdle::YieldThenSleep,
+            startup_timeout: DEFAULT_STARTUP_TIMEOUT,
+            stall_timeout: DEFAULT_STALL_TIMEOUT,
+            drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            sample_interval: DEFAULT_SAMPLE_INTERVAL,
+            warmup: None,
+            rss_slack_bytes: DEFAULT_RSS_SLACK_BYTES,
+            record_dir: None,
+            #[cfg(feature = "test-hooks")]
+            stall_subscriber_after: None,
+            #[cfg(feature = "test-hooks")]
+            subscriber_seed_override: None,
+        }
+    }
+
+    /// Effective warmup duration before resource gates activate.
+    #[must_use]
+    pub fn effective_warmup(&self) -> Duration {
+        self.warmup
+            .unwrap_or_else(|| (self.duration / 10).max(Duration::from_secs(2)))
+    }
+
+    /// Hard total runtime bound (`startup_timeout + duration + drain_timeout + shutdown_timeout`).
+    #[must_use]
+    pub fn hard_deadline(&self) -> Duration {
+        self.startup_timeout
+            .saturating_add(self.duration)
+            .saturating_add(self.drain_timeout)
+            .saturating_add(self.shutdown_timeout)
+    }
+
+    #[cfg(any(feature = "test-hooks", target_os = "linux"))]
+    fn stall_after(&self) -> Option<u64> {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.stall_subscriber_after
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            None
+        }
+    }
+
+    fn effective_subscriber_seed(&self) -> u64 {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.subscriber_seed_override.unwrap_or(self.seed)
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            self.seed
+        }
+    }
+}
+
+/// Final outcome of a functional soak run.
+#[derive(Debug, Clone)]
+pub struct SoakOutcome {
+    /// Final verdict.
+    pub verdict: Verdict,
+    /// Achieved run duration in seconds.
+    pub achieved_duration_secs: f64,
+    /// Total accepted messages.
+    pub accepted: u64,
+    /// Total verified received messages.
+    pub received: u64,
+    /// Total accepted bytes.
+    pub bytes_accepted: u64,
+    /// Total verified received bytes.
+    pub bytes_received: u64,
+    /// Total verified fragmented messages.
+    pub fragmented_received: u64,
+    /// Publisher rolling digest.
+    pub publisher_digest: u64,
+    /// Subscriber rolling digest.
+    pub subscriber_digest: u64,
+    /// Cumulative `BackPressured` offer retries.
+    pub back_pressured: u64,
+    /// Cumulative `AdminAction` offer retries.
+    pub admin_action: u64,
+    /// Cumulative `NotConnected` offer retries.
+    pub not_connected: u64,
+    /// Advance of `stream floor` in bytes.
+    pub stream_floor_delta: u64,
+    /// Estimated term rotations.
+    pub term_rotations_estimate: u64,
+    /// Mean achieved rate in messages per second.
+    pub achieved_rate_mean: f64,
+    /// Resource summary.
+    pub resources: ResourceSummary,
+    /// Path of the written JSONL evidence file when `--record` was set.
+    pub record_path: Option<PathBuf>,
+}
+
+/// Parses a duration string with `ms`, `s`, `m` or `h` suffix.
+///
+/// # Errors
+///
+/// Returns an error if the string is empty, zero or malformed.
+pub fn parse_duration(text: &str) -> Result<Duration, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("duration cannot be empty".to_string());
+    }
+    let (num_str, mult_ms): (&str, u64) = if let Some(s) = trimmed.strip_suffix("ms") {
+        (s, 1)
+    } else if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1_000)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60_000)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3_600_000)
+    } else {
+        return Err(format!("duration {trimmed} must end with ms, s, m or h"));
+    };
+    let value: u64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid duration number in {trimmed}"))?;
+    let total_ms = value
+        .checked_mul(mult_ms)
+        .ok_or_else(|| format!("duration {trimmed} overflowed"))?;
+    if total_ms == 0 {
+        return Err("duration must be positive".to_string());
+    }
+    Ok(Duration::from_millis(total_ms))
+}
+
+/// Runs a bounded functional soak according to `config`.
+///
+/// # Errors
+///
+/// Returns a configuration or setup error before a run verdict can be recorded.
+pub fn run(config: &SoakConfig) -> Result<SoakOutcome, String> {
+    if config.duration.is_zero() {
+        return Err("duration must be positive".to_string());
+    }
+    if config.sample_interval.is_zero() {
+        return Err("sample interval must be positive".to_string());
+    }
+    let _ = TermLength::try_new(config.term_length)
+        .map_err(|cause| format!("invalid term length {}: {cause}", config.term_length))?;
+
+    #[cfg(feature = "test-hooks")]
+    if let Ok(raw) = std::env::var("KARYOS_BENCH_SOAK_TEST_HANG_MS")
+        && let Ok(ms) = raw.parse::<u64>()
+        && ms > 0
+    {
+        thread::sleep(Duration::from_millis(ms));
+    }
+
+    match config.mode {
+        SoakMode::Embedded => run_embedded(config),
+        SoakMode::IpcProcess => {
+            #[cfg(target_os = "linux")]
+            {
+                run_ipc_process(config)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("ipc-process soak mode is supported on Linux only".to_string())
+            }
+        }
+    }
+}
+
+/// Shared live publisher counters updated atomically on the data path.
+#[derive(Debug)]
+struct PubLive {
+    accepted: AtomicU64,
+    bytes: AtomicU64,
+    digest: AtomicU64,
+    back_pressured: AtomicU64,
+    admin_action: AtomicU64,
+    not_connected: AtomicU64,
+}
+
+impl Default for PubLive {
+    fn default() -> Self {
+        Self {
+            accepted: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            digest: AtomicU64::new(INITIAL_DIGEST),
+            back_pressured: AtomicU64::new(0),
+            admin_action: AtomicU64::new(0),
+            not_connected: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Shared live subscriber counters for embedded mode.
+#[derive(Debug)]
+struct SubLive {
+    received: AtomicU64,
+    bytes: AtomicU64,
+    fragmented: AtomicU64,
+    digest: AtomicU64,
+}
+
+impl Default for SubLive {
+    fn default() -> Self {
+        Self {
+            received: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            fragmented: AtomicU64::new(0),
+            digest: AtomicU64::new(INITIAL_DIGEST),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PubFinal {
+    accepted: u64,
+    bytes: u64,
+    digest: u64,
+    back_pressured: u64,
+    admin_action: u64,
+    not_connected: u64,
+    client_stats: ClientStats,
+}
+
+#[derive(Debug, Clone)]
+struct SubFinal {
+    received: u64,
+    bytes: u64,
+    fragmented: u64,
+    digest: u64,
+    client_stats: ClientStats,
+}
+
+fn stream_config(term_length: u32) -> Result<StreamConfig, String> {
+    let tl = TermLength::try_new(term_length)
+        .map_err(|cause| format!("invalid term length {term_length}: {cause}"))?;
+    Ok(StreamConfig {
+        buffer: LogBufferConfig {
+            term_length: tl,
+            spare_slots: 6,
+            max_subscribers: 2,
+            mtu: DEFAULT_MTU,
+            max_reserved: term_length / 8,
+            initial_term_id: TermId::new(7),
+            lane: Lane::ZERO,
+            session_id: 1,
+            stream_id: 1,
+            claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+            publication: PublicationMode::Exclusive,
+            schedule_capacity: 0,
+        },
+        allow_unconnected: false,
+        on_required_loss: LossPolicy::Hold,
+        conflation: None,
+    })
+}
+
+fn drain_error_log_cursor(reader: &ErrorLogReader) -> u64 {
+    let mut cursor = 0u64;
+    loop {
+        let scan = reader.scan(&mut cursor, |_| {});
+        if scan.delivered == 0 {
+            break;
+        }
+    }
+    cursor
+}
+
+fn drain_loss_report_cursor(reader: &LossReportReader) -> u64 {
+    let mut cursor = 0u64;
+    loop {
+        let scan = reader.scan(&mut cursor, |_, _| {});
+        if scan.delivered == 0 {
+            break;
+        }
+    }
+    cursor
+}
+
+fn check_diagnostics(
+    error_log: &ErrorLogReader,
+    error_cursor: &mut u64,
+    loss_report: &LossReportReader,
+    loss_cursor: &mut u64,
+) -> Result<(), Verdict> {
+    let mut error_seen = None;
+    let err_scan = error_log.scan(error_cursor, |rec| {
+        if error_seen.is_none() {
+            error_seen = Some(format!(
+                "code {} source {} message {}",
+                rec.code, rec.source, rec.message
+            ));
+        }
+    });
+    if err_scan.overwritten > 0 || error_seen.is_some() {
+        return Err(Verdict::Fail {
+            rule: "error_log",
+            detail: error_seen
+                .unwrap_or_else(|| format!("error log overwrote {} records", err_scan.overwritten)),
+        });
+    }
+
+    let mut loss_seen = None;
+    let loss_scan = loss_report.scan(loss_cursor, |seq, rec| {
+        if loss_seen.is_none() {
+            loss_seen = Some(format!(
+                "seq {seq} kind {} reason {} lane {}",
+                rec.kind, rec.reason, rec.lane
+            ));
+        }
+    });
+    if loss_scan.overwritten > 0 || loss_seen.is_some() {
+        return Err(Verdict::Fail {
+            rule: "loss_report",
+            detail: loss_seen.unwrap_or_else(|| {
+                format!("loss report overwrote {} records", loss_scan.overwritten)
+            }),
+        });
+    }
+    Ok(())
+}
+
+fn wait_for_baseline(
+    counters: &CountersReader,
+    deadline: Instant,
+    abort: &AtomicBool,
+) -> Result<CounterSnapshot, Verdict> {
+    while Instant::now() < deadline {
+        if abort.load(Ordering::Acquire) {
+            return Err(Verdict::Fail {
+                rule: "worker_aborted",
+                detail: "worker aborted before baseline snapshot".to_string(),
+            });
+        }
+        let snap = CounterSnapshot::capture(counters);
+        let epoch = snap.value("positions epoch").unwrap_or(0);
+        let duty = snap.value("conductor duty at").unwrap_or(0);
+        if epoch >= 2
+            && epoch & 1 == 0
+            && duty > 0
+            && snap.value("stream floor").is_some()
+            && snap.subscriber_position().is_some()
+        {
+            return Ok(snap);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Err(Verdict::Timeout {
+        detail: "driver position sampling pass did not complete before startup deadline"
+            .to_string(),
+    })
+}
+
+/// Computes the first even `positions epoch` guaranteed to reflect one complete
+/// driver sampling pass after `start_epoch`.
+///
+/// Odd epochs indicate an in-progress sampling pass; adding `2 + (start & 1)`
+/// advances past any active pass plus one full fresh pass.
+#[must_use]
+pub const fn next_coherent_positions_epoch(start_epoch: u64) -> u64 {
+    start_epoch
+        .saturating_add(2)
+        .saturating_add(start_epoch & 1)
+}
+
+/// Waits until `capture` yields a snapshot at a coherent (even) `positions
+/// epoch` at or past [`next_coherent_positions_epoch`] of the starting snapshot.
+///
+/// # Errors
+///
+/// Returns [`Verdict::Invalid`] if no coherent snapshot is observed before
+/// `deadline`, preventing end-of-run checks from reading a stale or mid-pass
+/// snapshot.
+pub fn wait_for_positions_flush_with<F>(
+    mut capture: F,
+    deadline: Instant,
+) -> Result<CounterSnapshot, Verdict>
+where
+    F: FnMut() -> CounterSnapshot,
+{
+    let initial = capture();
+    let start_epoch = initial.value("positions epoch").unwrap_or(0);
+    let target_epoch = next_coherent_positions_epoch(start_epoch);
+    while Instant::now() < deadline {
+        let snap = capture();
+        let cur_epoch = snap.value("positions epoch").unwrap_or(0);
+        if cur_epoch >= target_epoch && cur_epoch & 1 == 0 {
+            return Ok(snap);
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let last_epoch = capture().value("positions epoch").unwrap_or(0);
+    Err(Verdict::Invalid {
+        detail: format!(
+            "driver position flush timed out at epoch {last_epoch} waiting for coherent even epoch {target_epoch}"
+        ),
+    })
+}
+
+fn wait_for_positions_flush(
+    counters: &CountersReader,
+    deadline: Instant,
+) -> Result<CounterSnapshot, Verdict> {
+    wait_for_positions_flush_with(|| CounterSnapshot::capture(counters), deadline)
+}
+
+fn pace_open_loop(start: Instant, sent: u64, rate: u64, stop: &AtomicBool) {
+    if rate == 0 {
+        return;
+    }
+    let due_ns = u128::from(sent)
+        .saturating_mul(1_000_000_000)
+        .checked_div(u128::from(rate))
+        .unwrap_or(0);
+    while !stop.load(Ordering::Acquire) {
+        let elapsed_ns = start.elapsed().as_nanos();
+        if elapsed_ns >= due_ns {
+            break;
+        }
+        let remain_ns = due_ns.saturating_sub(elapsed_ns);
+        if remain_ns > 500_000 {
+            let sleep_ns = u64::try_from(remain_ns.saturating_sub(250_000).min(5_000_000))
+                .unwrap_or(5_000_000);
+            thread::sleep(Duration::from_nanos(sleep_ns));
+        } else {
+            thread::yield_now();
+        }
+    }
+}
+
+fn join_bounded<T: Send + 'static>(
+    handle: thread::JoinHandle<T>,
+    timeout: Duration,
+    label: &str,
+) -> Result<T, Verdict> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let _ = tx.send(handle.join());
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err(Verdict::Fail {
+            rule: "thread_panicked",
+            detail: format!("{label} thread panicked"),
+        }),
+        Err(RecvTimeoutError::Timeout) => Err(Verdict::Timeout {
+            detail: format!(
+                "{label} thread did not stop within {} ms",
+                timeout.as_millis()
+            ),
+        }),
+        Err(RecvTimeoutError::Disconnected) => Err(Verdict::Fail {
+            rule: "thread_join_error",
+            detail: format!("{label} join channel disconnected"),
+        }),
+    }
+}
+
+fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
+    let labels = Labels::detect();
+    let unavailable = unavailable_platform_metrics();
+    let sconfig = stream_config(config.term_length)?;
+
+    let duty_stop = Arc::new(AtomicBool::new(false));
+    let duty_stop_bg = Arc::clone(&duty_stop);
+    let duty_idle = config.idle;
+    let (setup_tx, setup_rx) = channel();
+    let (duty_err_tx, duty_err_rx) = channel::<String>();
+
+    let duty_handle = thread::spawn(move || -> Result<(), String> {
+        let mut driver = match EmbeddedDriver::with_config(DriverConfig::default()) {
+            Ok(d) => d,
+            Err(cause) => {
+                let msg = format!("embedded driver: {cause}");
+                let _ = duty_err_tx.send(msg.clone());
+                return Err(msg);
+            }
+        };
+        if let Err(cause) = driver.add_stream(sconfig) {
+            let msg = format!("add stream: {cause}");
+            let _ = duty_err_tx.send(msg.clone());
+            return Err(msg);
+        }
+        let pub_conductor = match driver.connect() {
+            Ok(c) => c,
+            Err(cause) => {
+                let msg = format!("connect publisher: {cause}");
+                let _ = duty_err_tx.send(msg.clone());
+                return Err(msg);
+            }
+        };
+        let sub_conductor = match driver.connect() {
+            Ok(c) => c,
+            Err(cause) => {
+                let msg = format!("connect subscriber: {cause}");
+                let _ = duty_err_tx.send(msg.clone());
+                return Err(msg);
+            }
+        };
+        let counters = driver.counters();
+        let error_log = driver.error_log();
+        let loss_report = driver.loss_report();
+        if setup_tx
+            .send((
+                pub_conductor,
+                sub_conductor,
+                counters,
+                error_log,
+                loss_report,
+            ))
+            .is_err()
+        {
+            return Ok(());
+        }
+        let mut idle_count = 0u32;
+        while !duty_stop_bg.load(Ordering::Acquire) {
+            let work = match driver.do_work() {
+                Ok(w) => w,
+                Err(cause) => {
+                    let msg = format!("driver duty: {cause}");
+                    let _ = duty_err_tx.send(msg.clone());
+                    return Err(msg);
+                }
+            };
+            if work > 0 {
+                idle_count = 0;
+            } else {
+                apply_idle(duty_idle, &mut idle_count);
+            }
+        }
+        Ok(())
+    });
+
+    let (pub_conductor, sub_conductor, counters, error_log, loss_report) =
+        match setup_rx.recv_timeout(config.startup_timeout) {
+            Ok(setup) => setup,
+            Err(_) => {
+                duty_stop.store(true, Ordering::Release);
+                let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
+                let detail = duty_err_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| "embedded driver setup did not complete".to_string());
+                return Err(detail);
+            }
+        };
+
+    let mut writer = match &config.record_dir {
+        Some(dir) => match RecordWriter::create(dir, &labels.commit) {
+            Ok(w) => Some(w),
+            Err(cause) => {
+                duty_stop.store(true, Ordering::Release);
+                let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
+                return Err(cause);
+            }
+        },
+        None => None,
+    };
+
+    if let Some(w) = writer.as_mut() {
+        let header = HeaderRecord {
+            labels: &labels,
+            build_info: crate::wire::stage::BUILD,
+            mode: config.mode.name(),
+            seed: config.seed,
+            duration_secs: config.duration.as_secs_f64(),
+            term_length: config.term_length,
+            target_rate: config.target_rate,
+            idle_strategy: config.idle.name(),
+            warmup_secs: config.effective_warmup().as_secs_f64(),
+            startup_timeout_secs: config.startup_timeout.as_secs_f64(),
+            stall_secs: config.stall_timeout.as_secs_f64(),
+            drain_timeout_secs: config.drain_timeout.as_secs_f64(),
+            shutdown_timeout_secs: config.shutdown_timeout.as_secs_f64(),
+            sample_interval_secs: config.sample_interval.as_secs_f64(),
+            rss_slack_bytes: config.rss_slack_bytes,
+            unavailable_metrics: &unavailable,
+        };
+        if let Err(cause) = w.write_line(&header.to_json_line()) {
+            duty_stop.store(true, Ordering::Release);
+            let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
+            return Err(cause);
+        }
+    }
+
+    let pub_stop = Arc::new(AtomicBool::new(false));
+    let sub_abort = Arc::new(AtomicBool::new(false));
+    let sub_drain_target = Arc::new(AtomicU64::new(u64::MAX));
+    let sub_release = Arc::new(AtomicBool::new(false));
+    let pub_release = Arc::new(AtomicBool::new(false));
+    let pub_live = Arc::new(PubLive::default());
+    let sub_live = Arc::new(SubLive::default());
+
+    let (pub_done_tx, pub_done_rx) = channel::<Result<PubFinal, Verdict>>();
+    let (sub_done_tx, sub_done_rx) = channel::<Result<SubFinal, Verdict>>();
+
+    // Publisher thread.
+    let pub_handle = {
+        let stop = Arc::clone(&pub_stop);
+        let release = Arc::clone(&pub_release);
+        let live = Arc::clone(&pub_live);
+        let seed = config.seed;
+        let target_rate = config.target_rate;
+        let idle = config.idle;
+        let hold_timeout = config.drain_timeout.saturating_add(config.shutdown_timeout);
+        thread::spawn(move || {
+            let ctx = match Context::builder()
+                .idle_strategy(idle.into_client_idle())
+                .build()
+            {
+                Ok(c) => c,
+                Err(cause) => {
+                    let _ = pub_done_tx.send(Err(Verdict::Fail {
+                        rule: "client_setup",
+                        detail: format!("publisher context failed {cause}"),
+                    }));
+                    return;
+                }
+            };
+            let mut client = Client::with_conductor(pub_conductor, ctx);
+            let mut publication =
+                match client.add_exclusive_publication("karyos:ipc", StreamId::new(1)) {
+                    Ok(p) => p,
+                    Err(cause) => {
+                        let _ = pub_done_tx.send(Err(Verdict::Fail {
+                            rule: "publication_setup",
+                            detail: format!("add exclusive publication failed {cause}"),
+                        }));
+                        return;
+                    }
+                };
+
+            let mut buf = Vec::with_capacity(MAX_FRAGMENTED_BYTES);
+            let mut sequence = 0u64;
+            let mut bytes = 0u64;
+            let mut digest = INITIAL_DIGEST;
+            let mut back_pressured = 0u64;
+            let mut admin_action = 0u64;
+            let mut not_connected = 0u64;
+            let mut last_pos: Option<u64> = None;
+            let mut idle_count = 0u32;
+            let mut last_beat = Instant::now();
+            let pace_start = Instant::now();
+
+            while !stop.load(Ordering::Acquire) {
+                if let Some(rate) = target_rate {
+                    pace_open_loop(pace_start, sequence, rate, &stop);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let (len_u32, checksum) = fill_payload(seed, sequence, &mut buf);
+                loop {
+                    if last_beat.elapsed() >= Duration::from_millis(20) {
+                        let _ = client.poll();
+                        last_beat = Instant::now();
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match publication.offer(&buf) {
+                        Ok(accepted) => {
+                            let pos = accepted.position();
+                            if let Some(prev) = last_pos
+                                && pos <= prev
+                            {
+                                let _ = pub_done_tx.send(Err(Verdict::Fail {
+                                    rule: "position_not_strictly_increasing",
+                                    detail: format!(
+                                        "accepted position {pos} did not exceed previous {prev}"
+                                    ),
+                                }));
+                                return;
+                            }
+                            last_pos = Some(pos);
+                            let accepted_seq = sequence;
+                            sequence = sequence.saturating_add(1);
+                            bytes = bytes.saturating_add(u64::from(len_u32));
+                            digest = advance_digest(digest, accepted_seq, len_u32, checksum);
+                            live.accepted.store(sequence, Ordering::Release);
+                            live.bytes.store(bytes, Ordering::Release);
+                            live.digest.store(digest, Ordering::Release);
+                            idle_count = 0;
+                            break;
+                        }
+                        Err(OfferError::BackPressured) => {
+                            back_pressured = back_pressured.saturating_add(1);
+                            live.back_pressured.store(back_pressured, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Err(OfferError::AdminAction) => {
+                            admin_action = admin_action.saturating_add(1);
+                            live.admin_action.store(admin_action, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Err(OfferError::NotConnected) => {
+                            not_connected = not_connected.saturating_add(1);
+                            live.not_connected.store(not_connected, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Err(other) => {
+                            let _ = pub_done_tx.send(Err(Verdict::Fail {
+                                rule: "offer_error",
+                                detail: format!("publication offer failed {other}"),
+                            }));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let _ = client.poll();
+            let stats = ClientStats {
+                late_grants_released: client.late_grants_released(),
+                publication_releases_failed: client.publication_releases_failed(),
+                subscription_releases_failed: client.subscription_releases_failed(),
+                pending_releases: client.pending_releases(),
+                images_refused: 0,
+                image_changes_lost: 0,
+            };
+            let _ = pub_done_tx.send(Ok(PubFinal {
+                accepted: sequence,
+                bytes,
+                digest,
+                back_pressured,
+                admin_action,
+                not_connected,
+                client_stats: stats,
+            }));
+
+            // Hold handles through drain and end-of-run counter checks until released.
+            let wait_start = Instant::now();
+            while !release.load(Ordering::Acquire) && wait_start.elapsed() < hold_timeout {
+                let _ = client.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(publication);
+            drop(client);
+        })
+    };
+
+    // Subscriber thread.
+    let sub_handle = {
+        let abort = Arc::clone(&sub_abort);
+        let drain_target = Arc::clone(&sub_drain_target);
+        let release = Arc::clone(&sub_release);
+        let live = Arc::clone(&sub_live);
+        let seed = config.effective_subscriber_seed();
+        let idle = config.idle;
+        let drain_timeout = config.drain_timeout;
+        let shutdown_timeout = config.shutdown_timeout;
+        #[cfg(feature = "test-hooks")]
+        let stall_after = config.stall_after();
+        thread::spawn(move || {
+            let ctx = match Context::builder()
+                .idle_strategy(idle.into_client_idle())
+                .build()
+            {
+                Ok(c) => c,
+                Err(cause) => {
+                    let _ = sub_done_tx.send(Err(Verdict::Fail {
+                        rule: "client_setup",
+                        detail: format!("subscriber context failed {cause}"),
+                    }));
+                    return;
+                }
+            };
+            let mut client = Client::with_conductor(sub_conductor, ctx);
+            let mut subscription = match client.add_subscription("karyos:ipc", StreamId::new(1)) {
+                Ok(s) => s,
+                Err(cause) => {
+                    let _ = sub_done_tx.send(Err(Verdict::Fail {
+                        rule: "subscription_setup",
+                        detail: format!("add subscription failed {cause}"),
+                    }));
+                    return;
+                }
+            };
+
+            let mut oracle = Oracle::new(seed);
+            let mut idle_count = 0u32;
+            let mut last_beat = Instant::now();
+            let mut drain_started: Option<Instant> = None;
+
+            loop {
+                if abort.load(Ordering::Acquire) {
+                    break;
+                }
+                if last_beat.elapsed() >= Duration::from_millis(20) {
+                    let _ = client.poll();
+                    last_beat = Instant::now();
+                }
+
+                #[cfg(feature = "test-hooks")]
+                if stall_after.is_some_and(|limit| oracle.received() >= limit) {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+
+                let mut verify_err = None;
+                let summary = match subscription.poll(
+                    |payload, _info| {
+                        if verify_err.is_none()
+                            && let Err(failure) = oracle.verify(payload)
+                        {
+                            verify_err = Some(failure);
+                        }
+                    },
+                    MessageLimit::new(64),
+                ) {
+                    Ok(summary) => summary,
+                    Err(cause) => {
+                        let _ = sub_done_tx.send(Err(Verdict::Fail {
+                            rule: "poll_error",
+                            detail: format!("subscription poll failed {cause}"),
+                        }));
+                        return;
+                    }
+                };
+
+                if let Some(failure) = verify_err {
+                    let _ = sub_done_tx.send(Err(Verdict::Fail {
+                        rule: failure.rule(),
+                        detail: failure.to_string(),
+                    }));
+                    return;
+                }
+
+                if summary.stopped.is_some() || summary.stopped_at_seal {
+                    let _ = sub_done_tx.send(Err(Verdict::Fail {
+                        rule: "poll_anomaly",
+                        detail: format!("unexpected poll summary {summary:?}"),
+                    }));
+                    return;
+                }
+
+                if summary.delivered > 0 {
+                    live.received.store(oracle.received(), Ordering::Release);
+                    live.bytes.store(oracle.bytes(), Ordering::Release);
+                    live.fragmented
+                        .store(oracle.fragmented(), Ordering::Release);
+                    live.digest.store(oracle.digest(), Ordering::Release);
+                    idle_count = 0;
+                } else {
+                    apply_idle(idle, &mut idle_count);
+                }
+
+                let target = drain_target.load(Ordering::Acquire);
+                if target != u64::MAX {
+                    // Poll until idle at or past target so any trailing
+                    // duplicate is read and rejected by the oracle.
+                    if oracle.received() >= target && summary.delivered == 0 {
+                        break;
+                    }
+                    let started = *drain_started.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= drain_timeout {
+                        let _ = sub_done_tx.send(Err(Verdict::Timeout {
+                            detail: format!(
+                                "subscriber drain timed out at {} of {}",
+                                oracle.received(),
+                                target
+                            ),
+                        }));
+                        return;
+                    }
+                }
+            }
+
+            if !abort.load(Ordering::Acquire) {
+                let _ = client.poll();
+                let stats = ClientStats {
+                    late_grants_released: client.late_grants_released(),
+                    publication_releases_failed: client.publication_releases_failed(),
+                    subscription_releases_failed: client.subscription_releases_failed(),
+                    pending_releases: client.pending_releases(),
+                    images_refused: subscription.images_refused(),
+                    image_changes_lost: subscription.image_changes_lost(),
+                };
+                let _ = sub_done_tx.send(Ok(SubFinal {
+                    received: oracle.received(),
+                    bytes: oracle.bytes(),
+                    fragmented: oracle.fragmented(),
+                    digest: oracle.digest(),
+                    client_stats: stats,
+                }));
+            }
+
+            let wait_start = Instant::now();
+            while !release.load(Ordering::Acquire) && wait_start.elapsed() < shutdown_timeout {
+                let _ = client.poll();
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(subscription);
+            drop(client);
+        })
+    };
+
+    // Main monitor loop.
+    let run_start = Instant::now();
+    let hard_cap = run_start
+        .checked_add(config.hard_deadline())
+        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
+    let startup_deadline = run_start
+        .checked_add(config.startup_timeout)
+        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
+    let primary_pid = std::process::id();
+
+    let mut verdict = Verdict::Pass;
+    let mut error_cursor = drain_error_log_cursor(&error_log);
+    let mut loss_cursor = drain_loss_report_cursor(&loss_report);
+
+    // Wait for first delivery within startup deadline.
+    while sub_live.received.load(Ordering::Acquire) == 0 {
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+            break;
+        }
+        if let Ok(Err(v)) = pub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+        if let Ok(Err(v)) = sub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+        if Instant::now() >= startup_deadline {
+            verdict = Verdict::Timeout {
+                detail: format!(
+                    "no delivery within startup timeout {} ms",
+                    config.startup_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let monitor_cfg = MonitorConfig {
+        term_length: config.term_length,
+        sample_interval: config.sample_interval,
+        warmup: config.effective_warmup(),
+        rss_slack_bytes: config.rss_slack_bytes,
+        required_metrics: RequiredResourceMetrics::for_current_platform(),
+    };
+
+    let mut monitor_opt = None;
+    if verdict.is_pass() {
+        match wait_for_baseline(&counters, startup_deadline, &sub_abort)
+            .and_then(|base| MonitorState::new(monitor_cfg, base))
+        {
+            Ok(m) => monitor_opt = Some(m),
+            Err(v) => verdict = v,
+        }
+        error_cursor = drain_error_log_cursor(&error_log);
+        loss_cursor = drain_loss_report_cursor(&loss_report);
+    }
+
+    let active_start = Instant::now();
+    let publish_end = active_start
+        .checked_add(config.duration)
+        .ok_or_else(|| "publish deadline overflowed clock".to_string())?;
+    let mut last_sample_mono = active_start;
+    let mut last_sample_wall = SystemTime::now();
+    let mut last_accepted = pub_live.accepted.load(Ordering::Acquire);
+    let mut last_received = sub_live.received.load(Ordering::Acquire);
+    let mut last_accepted_at = active_start;
+    let mut last_received_at = active_start;
+    let mut prev_sample_received = last_received;
+    let mut interval_rate_min: Option<f64> = None;
+    let mut interval_rate_max: Option<f64> = None;
+
+    while verdict.is_pass() && Instant::now() < publish_end {
+        let now = Instant::now();
+        if now >= hard_cap {
+            verdict = Verdict::Timeout {
+                detail: "hard runtime cap exceeded".to_string(),
+            };
+            break;
+        }
+
+        let next_tick = last_sample_mono
+            .checked_add(config.sample_interval)
+            .map_or(publish_end, |t| t.min(publish_end));
+        let sleep_for = next_tick
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        if !sleep_for.is_zero() {
+            thread::sleep(sleep_for);
+        }
+
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+            break;
+        }
+        if let Ok(Err(v)) = pub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+        if let Ok(Err(v)) = sub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+
+        let cur_accepted = pub_live.accepted.load(Ordering::Acquire);
+        let cur_received = sub_live.received.load(Ordering::Acquire);
+        let check_now = Instant::now();
+        if cur_accepted > last_accepted {
+            last_accepted = cur_accepted;
+            last_accepted_at = check_now;
+        }
+        if cur_received > last_received {
+            last_received = cur_received;
+            last_received_at = check_now;
+        }
+        if check_now.duration_since(last_accepted_at) > config.stall_timeout {
+            verdict = Verdict::Stall {
+                detail: format!(
+                    "publisher stalled at {cur_accepted} accepted messages for over {} ms",
+                    config.stall_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+        if check_now.duration_since(last_received_at) > config.stall_timeout {
+            verdict = Verdict::Stall {
+                detail: format!(
+                    "subscriber stalled at {cur_received} received messages for over {} ms",
+                    config.stall_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+
+        if check_now.duration_since(last_sample_mono) >= config.sample_interval {
+            let mono_delta = check_now.duration_since(last_sample_mono);
+            let wall_now = SystemTime::now();
+            let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
+            let snap = CounterSnapshot::capture(&counters);
+            let res = [sample_process(primary_pid)];
+
+            let dt_secs = mono_delta.as_secs_f64().max(f64::MIN_POSITIVE);
+            let delta_recv = cur_received.saturating_sub(prev_sample_received);
+            let rate = (delta_recv as f64) / dt_secs;
+            interval_rate_min = Some(interval_rate_min.map_or(rate, |m| m.min(rate)));
+            interval_rate_max = Some(interval_rate_max.map_or(rate, |m| m.max(rate)));
+            prev_sample_received = cur_received;
+
+            if let Some(w) = writer.as_mut() {
+                let rec = SampleRecord {
+                    elapsed_secs: active_start.elapsed().as_secs_f64(),
+                    accepted: cur_accepted,
+                    received: cur_received,
+                    bytes_accepted: pub_live.bytes.load(Ordering::Acquire),
+                    bytes_received: sub_live.bytes.load(Ordering::Acquire),
+                    fragmented_received: sub_live.fragmented.load(Ordering::Acquire),
+                    interval_rate: rate,
+                    back_pressured: pub_live.back_pressured.load(Ordering::Acquire),
+                    admin_action: pub_live.admin_action.load(Ordering::Acquire),
+                    not_connected: pub_live.not_connected.load(Ordering::Acquire),
+                    stream_head: snap.value("stream head"),
+                    stream_floor: snap.value("stream floor"),
+                    subscriber_position: snap.subscriber_position().map(|(_, v)| v),
+                    resources: &res,
+                };
+                if let Err(cause) = w.write_line(&rec.to_json_line()) {
+                    verdict = Verdict::Fail {
+                        rule: "record_write",
+                        detail: cause,
+                    };
+                    break;
+                }
+            }
+
+            if let Ok(cause) = duty_err_rx.try_recv() {
+                verdict = Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                };
+                break;
+            }
+            if let Some(mon) = monitor_opt.as_mut() {
+                let input = SampleInput {
+                    elapsed: active_start.elapsed(),
+                    mono_delta,
+                    wall_delta_ms,
+                    counters: &snap,
+                    resources: &res,
+                };
+                if let Err(v) = mon.observe(&input) {
+                    verdict = v;
+                    break;
+                }
+            }
+            if let Err(v) = check_diagnostics(
+                &error_log,
+                &mut error_cursor,
+                &loss_report,
+                &mut loss_cursor,
+            ) {
+                verdict = v;
+                break;
+            }
+
+            last_sample_mono = check_now;
+            last_sample_wall = wall_now;
+        }
+    }
+
+    // Stop publisher first.
+    pub_stop.store(true, Ordering::Release);
+    if !verdict.is_pass() {
+        sub_abort.store(true, Ordering::Release);
+    }
+
+    let mut pub_final: Option<PubFinal> = None;
+    let mut sub_final: Option<SubFinal> = None;
+
+    if verdict.is_pass() {
+        let wait = config
+            .shutdown_timeout
+            .min(hard_cap.saturating_duration_since(Instant::now()));
+        match pub_done_rx.recv_timeout(wait) {
+            Ok(Ok(pf)) => {
+                sub_drain_target.store(pf.accepted, Ordering::Release);
+                pub_final = Some(pf);
+            }
+            Ok(Err(v)) => {
+                verdict = v;
+                sub_abort.store(true, Ordering::Release);
+            }
+            Err(_) => {
+                verdict = Verdict::Timeout {
+                    detail: "publisher did not stop within shutdown timeout".to_string(),
+                };
+                sub_abort.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    if verdict.is_pass() {
+        let wait = config
+            .drain_timeout
+            .min(hard_cap.saturating_duration_since(Instant::now()));
+        match sub_done_rx.recv_timeout(wait) {
+            Ok(Ok(sf)) => sub_final = Some(sf),
+            Ok(Err(v)) => verdict = v,
+            Err(_) => {
+                verdict = Verdict::Timeout {
+                    detail: "subscriber did not drain within drain timeout".to_string(),
+                };
+                sub_abort.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let active_secs = active_start.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
+
+    let mut stream_floor_delta = 0u64;
+    if verdict.is_pass()
+        && let (Some(pf), Some(sf)) = (&pub_final, &sub_final)
+    {
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+        } else if pf.accepted == 0 {
+            verdict = Verdict::Fail {
+                rule: "zero_messages",
+                detail: "no messages were accepted during the soak run".to_string(),
+            };
+        } else if sf.received != pf.accepted {
+            verdict = Verdict::Fail {
+                rule: "count_mismatch",
+                detail: format!(
+                    "received {} did not equal accepted {}",
+                    sf.received, pf.accepted
+                ),
+            };
+        } else if sf.digest != pf.digest {
+            verdict = Verdict::Fail {
+                rule: "digest_mismatch",
+                detail: format!(
+                    "subscriber digest {} differed from publisher digest {}",
+                    sf.digest, pf.digest
+                ),
+            };
+        } else if let Err(v) = pf.client_stats.check_zero("publisher") {
+            verdict = v;
+        } else if let Err(v) = sf.client_stats.check_zero("subscriber") {
+            verdict = v;
+        } else if let Err(v) = check_diagnostics(
+            &error_log,
+            &mut error_cursor,
+            &loss_report,
+            &mut loss_cursor,
+        ) {
+            verdict = v;
+        } else if let Some(mon) = monitor_opt.as_ref() {
+            let flush_deadline = Instant::now()
+                .checked_add(Duration::from_millis(250))
+                .map_or(hard_cap, |d| d.min(hard_cap));
+            match wait_for_positions_flush(&counters, flush_deadline)
+                .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid]))
+            {
+                Ok(delta) => stream_floor_delta = delta,
+                Err(v) => verdict = v,
+            }
+        }
+    }
+
+    let mut summary_written = false;
+    if !verdict.is_pass()
+        && let Some(w) = writer.as_mut()
+    {
+        let accepted = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.accepted.load(Ordering::Acquire), |p| p.accepted);
+        let bytes_accepted = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.bytes.load(Ordering::Acquire), |p| p.bytes);
+        let received = sub_final
+            .as_ref()
+            .map_or_else(|| sub_live.received.load(Ordering::Acquire), |s| s.received);
+        let bytes_received = sub_final
+            .as_ref()
+            .map_or_else(|| sub_live.bytes.load(Ordering::Acquire), |s| s.bytes);
+        let fragmented_received = sub_final.as_ref().map_or_else(
+            || sub_live.fragmented.load(Ordering::Acquire),
+            |s| s.fragmented,
+        );
+        let publisher_digest = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.digest.load(Ordering::Acquire), |p| p.digest);
+        let subscriber_digest = sub_final
+            .as_ref()
+            .map_or_else(|| sub_live.digest.load(Ordering::Acquire), |s| s.digest);
+        let back_pressured = pub_final.as_ref().map_or_else(
+            || pub_live.back_pressured.load(Ordering::Acquire),
+            |p| p.back_pressured,
+        );
+        let admin_action = pub_final.as_ref().map_or_else(
+            || pub_live.admin_action.load(Ordering::Acquire),
+            |p| p.admin_action,
+        );
+        let not_connected = pub_final.as_ref().map_or_else(
+            || pub_live.not_connected.load(Ordering::Acquire),
+            |p| p.not_connected,
+        );
+        let term_rotations_estimate = bytes_accepted
+            .checked_div(u64::from(config.term_length))
+            .unwrap_or(0);
+        let achieved_rate_mean = (received as f64) / active_secs;
+        let res_summary = monitor_opt
+            .as_ref()
+            .map_or_else(ResourceSummary::default, |m| {
+                m.resource_summary(primary_pid)
+            });
+        let summary = SummaryRecord {
+            verdict: &verdict,
+            achieved_duration_secs: active_secs,
+            accepted,
+            received,
+            bytes_accepted,
+            bytes_received,
+            fragmented_received,
+            publisher_digest,
+            subscriber_digest,
+            back_pressured,
+            admin_action,
+            not_connected,
+            stream_floor_delta,
+            term_rotations_estimate,
+            offered_rate: config.target_rate,
+            achieved_rate_mean,
+            interval_rate_min,
+            interval_rate_max,
+            resources: res_summary,
+            alloc_count_build: cfg!(feature = "alloc-count"),
+            unavailable_metrics: &unavailable,
+        };
+        let _ = w.write_summary_line(&summary.to_json_line());
+        summary_written = true;
+    }
+
+    // Release handles and join worker threads under one shared shutdown deadline.
+    pub_release.store(true, Ordering::Release);
+    sub_release.store(true, Ordering::Release);
+    sub_abort.store(true, Ordering::Release);
+
+    let shutdown_deadline = Instant::now()
+        .checked_add(config.shutdown_timeout)
+        .map_or(hard_cap, |d| d.min(hard_cap));
+
+    if let Err(v) = join_bounded(
+        pub_handle,
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+        "publisher",
+    ) && verdict.is_pass()
+    {
+        verdict = v;
+    }
+    if let Err(v) = join_bounded(
+        sub_handle,
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+        "subscriber",
+    ) && verdict.is_pass()
+    {
+        verdict = v;
+    }
+    duty_stop.store(true, Ordering::Release);
+    match join_bounded(
+        duty_handle,
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+        "duty",
+    ) {
+        Ok(Ok(())) => {}
+        Ok(Err(cause)) if verdict.is_pass() => {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+        }
+        Err(v) if verdict.is_pass() => verdict = v,
+        _ => {}
+    }
+
+    let accepted = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.accepted.load(Ordering::Acquire), |p| p.accepted);
+    let bytes_accepted = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.bytes.load(Ordering::Acquire), |p| p.bytes);
+    let received = sub_final
+        .as_ref()
+        .map_or_else(|| sub_live.received.load(Ordering::Acquire), |s| s.received);
+    let bytes_received = sub_final
+        .as_ref()
+        .map_or_else(|| sub_live.bytes.load(Ordering::Acquire), |s| s.bytes);
+    let fragmented_received = sub_final.as_ref().map_or_else(
+        || sub_live.fragmented.load(Ordering::Acquire),
+        |s| s.fragmented,
+    );
+    let publisher_digest = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.digest.load(Ordering::Acquire), |p| p.digest);
+    let subscriber_digest = sub_final
+        .as_ref()
+        .map_or_else(|| sub_live.digest.load(Ordering::Acquire), |s| s.digest);
+    let back_pressured = pub_final.as_ref().map_or_else(
+        || pub_live.back_pressured.load(Ordering::Acquire),
+        |p| p.back_pressured,
+    );
+    let admin_action = pub_final.as_ref().map_or_else(
+        || pub_live.admin_action.load(Ordering::Acquire),
+        |p| p.admin_action,
+    );
+    let not_connected = pub_final.as_ref().map_or_else(
+        || pub_live.not_connected.load(Ordering::Acquire),
+        |p| p.not_connected,
+    );
+    let term_rotations_estimate = bytes_accepted
+        .checked_div(u64::from(config.term_length))
+        .unwrap_or(0);
+    let achieved_rate_mean = (received as f64) / active_secs;
+    let res_summary = monitor_opt
+        .as_ref()
+        .map_or_else(ResourceSummary::default, |m| {
+            m.resource_summary(primary_pid)
+        });
+
+    let record_path = if let Some(w) = writer.as_mut() {
+        if !summary_written {
+            let summary = SummaryRecord {
+                verdict: &verdict,
+                achieved_duration_secs: active_secs,
+                accepted,
+                received,
+                bytes_accepted,
+                bytes_received,
+                fragmented_received,
+                publisher_digest,
+                subscriber_digest,
+                back_pressured,
+                admin_action,
+                not_connected,
+                stream_floor_delta,
+                term_rotations_estimate,
+                offered_rate: config.target_rate,
+                achieved_rate_mean,
+                interval_rate_min,
+                interval_rate_max,
+                resources: res_summary,
+                alloc_count_build: cfg!(feature = "alloc-count"),
+                unavailable_metrics: &unavailable,
+            };
+            if let Err(cause) = w.write_summary_line(&summary.to_json_line())
+                && verdict.is_pass()
+            {
+                verdict = Verdict::Fail {
+                    rule: "record_write",
+                    detail: cause,
+                };
+            }
+        }
+        Some(w.path().to_path_buf())
+    } else {
+        None
+    };
+
+    Ok(SoakOutcome {
+        verdict,
+        achieved_duration_secs: active_secs,
+        accepted,
+        received,
+        bytes_accepted,
+        bytes_received,
+        fragmented_received,
+        publisher_digest,
+        subscriber_digest,
+        back_pressured,
+        admin_action,
+        not_connected,
+        stream_floor_delta,
+        term_rotations_estimate,
+        achieved_rate_mean,
+        resources: res_summary,
+        record_path,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
+    use karyos_client::OfferOutcome;
+    use karyos_driver::{IpcConfig, SystemClock};
+
+    let labels = Labels::detect();
+    let unavailable = unavailable_platform_metrics();
+
+    let private_dir = ipc::PrivateDir::create()?;
+    let sconfig = stream_config(config.term_length)?;
+    let ipc_cfg = IpcConfig {
+        dir: private_dir.path().to_path_buf(),
+        max_pending_hellos: 4,
+        hello_timeout: 5_000_000_000,
+        max_outbound_per_client: 16,
+        fetch_deadline: 5_000_000_000,
+        max_exports_per_client: 4,
+        max_fetches_per_client: 4,
+        max_regions_per_fetch: 4,
+        max_fetch_bytes: 1 << 30,
+        max_tools: karyos_driver::DEFAULT_MAX_TOOLS,
+        client_send_buffer: None,
+    };
+
+    let mut driver = EmbeddedDriver::with_ipc(
+        DriverConfig::default(),
+        ipc_cfg,
+        Box::new(SystemClock::new()),
+    )
+    .map_err(|cause| format!("ipc driver: {cause}"))?;
+    let stream_handle = driver
+        .add_stream(sconfig)
+        .map_err(|cause| format!("ipc add stream: {cause}"))?;
+    let mut publication = driver
+        .publication(stream_handle)
+        .map_err(|cause| format!("ipc publication: {cause}"))?;
+    let counters = driver.counters();
+    let error_log = driver.error_log();
+    let loss_report = driver.loss_report();
+
+    let duty_stop = Arc::new(AtomicBool::new(false));
+    let duty_stop_bg = Arc::clone(&duty_stop);
+    let duty_idle = config.idle;
+    let (duty_err_tx, duty_err_rx) = channel::<String>();
+    let duty_handle = thread::spawn(move || -> Result<(), String> {
+        let mut idle_count = 0u32;
+        while !duty_stop_bg.load(Ordering::Acquire) {
+            let work = match driver.do_work() {
+                Ok(w) => w,
+                Err(cause) => {
+                    let msg = format!("ipc driver duty: {cause}");
+                    let _ = duty_err_tx.send(msg.clone());
+                    return Err(msg);
+                }
+            };
+            if work > 0 {
+                idle_count = 0;
+            } else {
+                apply_idle(duty_idle, &mut idle_count);
+            }
+        }
+        Ok(())
+    });
+
+    let mut child = match ipc::ChildGuard::spawn(
+        private_dir.path(),
+        config.effective_subscriber_seed(),
+        config.drain_timeout,
+        config.shutdown_timeout,
+        config.idle,
+        config.stall_after(),
+    ) {
+        Ok(c) => c,
+        Err(cause) => {
+            duty_stop.store(true, Ordering::Release);
+            let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
+            return Err(cause);
+        }
+    };
+
+    let mut writer = match &config.record_dir {
+        Some(dir) => match RecordWriter::create(dir, &labels.commit) {
+            Ok(w) => Some(w),
+            Err(cause) => {
+                child.kill_and_reap();
+                duty_stop.store(true, Ordering::Release);
+                let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
+                return Err(cause);
+            }
+        },
+        None => None,
+    };
+
+    if let Some(w) = writer.as_mut() {
+        let header = HeaderRecord {
+            labels: &labels,
+            build_info: crate::wire::stage::BUILD,
+            mode: config.mode.name(),
+            seed: config.seed,
+            duration_secs: config.duration.as_secs_f64(),
+            term_length: config.term_length,
+            target_rate: config.target_rate,
+            idle_strategy: config.idle.name(),
+            warmup_secs: config.effective_warmup().as_secs_f64(),
+            startup_timeout_secs: config.startup_timeout.as_secs_f64(),
+            stall_secs: config.stall_timeout.as_secs_f64(),
+            drain_timeout_secs: config.drain_timeout.as_secs_f64(),
+            shutdown_timeout_secs: config.shutdown_timeout.as_secs_f64(),
+            sample_interval_secs: config.sample_interval.as_secs_f64(),
+            rss_slack_bytes: config.rss_slack_bytes,
+            unavailable_metrics: &unavailable,
+        };
+        if let Err(cause) = w.write_line(&header.to_json_line()) {
+            child.kill_and_reap();
+            duty_stop.store(true, Ordering::Release);
+            let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
+            return Err(cause);
+        }
+    }
+
+    let pub_stop = Arc::new(AtomicBool::new(false));
+    let pub_release = Arc::new(AtomicBool::new(false));
+    let pub_live = Arc::new(PubLive::default());
+    let (pub_done_tx, pub_done_rx) = channel::<Result<PubFinal, Verdict>>();
+
+    let pub_handle = {
+        let stop = Arc::clone(&pub_stop);
+        let release = Arc::clone(&pub_release);
+        let live = Arc::clone(&pub_live);
+        let seed = config.seed;
+        let target_rate = config.target_rate;
+        let idle = config.idle;
+        let hold_timeout = config.drain_timeout.saturating_add(config.shutdown_timeout);
+        thread::spawn(move || {
+            let mut buf = Vec::with_capacity(MAX_FRAGMENTED_BYTES);
+            let mut sequence = 0u64;
+            let mut bytes = 0u64;
+            let mut digest = INITIAL_DIGEST;
+            let mut back_pressured = 0u64;
+            let mut admin_action = 0u64;
+            let mut not_connected = 0u64;
+            let mut last_pos: Option<u64> = None;
+            let mut idle_count = 0u32;
+            let pace_start = Instant::now();
+
+            while !stop.load(Ordering::Acquire) {
+                if let Some(rate) = target_rate {
+                    pace_open_loop(pace_start, sequence, rate, &stop);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+                let (len_u32, checksum) = fill_payload(seed, sequence, &mut buf);
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match publication.offer(&buf) {
+                        Ok(OfferOutcome::Accepted { position, .. }) => {
+                            if let Some(prev) = last_pos
+                                && position <= prev
+                            {
+                                let _ = pub_done_tx.send(Err(Verdict::Fail {
+                                    rule: "position_not_strictly_increasing",
+                                    detail: format!(
+                                        "accepted position {position} did not exceed previous {prev}"
+                                    ),
+                                }));
+                                return;
+                            }
+                            last_pos = Some(position);
+                            let accepted_seq = sequence;
+                            sequence = sequence.saturating_add(1);
+                            bytes = bytes.saturating_add(u64::from(len_u32));
+                            digest = advance_digest(digest, accepted_seq, len_u32, checksum);
+                            live.accepted.store(sequence, Ordering::Release);
+                            live.bytes.store(bytes, Ordering::Release);
+                            live.digest.store(digest, Ordering::Release);
+                            idle_count = 0;
+                            break;
+                        }
+                        Ok(OfferOutcome::BackPressured) => {
+                            back_pressured = back_pressured.saturating_add(1);
+                            live.back_pressured.store(back_pressured, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Ok(OfferOutcome::AdminAction) => {
+                            admin_action = admin_action.saturating_add(1);
+                            live.admin_action.store(admin_action, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Ok(OfferOutcome::NotConnected) => {
+                            not_connected = not_connected.saturating_add(1);
+                            live.not_connected.store(not_connected, Ordering::Release);
+                            apply_idle(idle, &mut idle_count);
+                        }
+                        Ok(other) => {
+                            let _ = pub_done_tx.send(Err(Verdict::Fail {
+                                rule: "offer_error",
+                                detail: format!("unexpected ipc offer outcome {other:?}"),
+                            }));
+                            return;
+                        }
+                        Err(cause) => {
+                            let _ = pub_done_tx.send(Err(Verdict::Fail {
+                                rule: "offer_error",
+                                detail: format!("ipc publication offer failed {cause}"),
+                            }));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let _ = pub_done_tx.send(Ok(PubFinal {
+                accepted: sequence,
+                bytes,
+                digest,
+                back_pressured,
+                admin_action,
+                not_connected,
+                client_stats: ClientStats::default(),
+            }));
+
+            // Hold publication through drain and end-of-run counter checks until released.
+            let wait_start = Instant::now();
+            while !release.load(Ordering::Acquire) && wait_start.elapsed() < hold_timeout {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(publication);
+        })
+    };
+
+    let run_start = Instant::now();
+    let hard_cap = run_start
+        .checked_add(config.hard_deadline())
+        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
+    let startup_deadline = run_start
+        .checked_add(config.startup_timeout)
+        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
+    let primary_pid = std::process::id();
+    let child_pid = child.pid();
+    let dummy_abort = AtomicBool::new(false);
+
+    let mut verdict = Verdict::Pass;
+    let mut error_cursor = drain_error_log_cursor(&error_log);
+    let mut loss_cursor = drain_loss_report_cursor(&loss_report);
+
+    while child.progress().received.load(Ordering::Acquire) == 0 {
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+            break;
+        }
+        if let Err(v) = child.check_alive() {
+            verdict = v;
+            break;
+        }
+        if let Ok(Err(v)) = pub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+        if Instant::now() >= startup_deadline {
+            verdict = Verdict::Timeout {
+                detail: format!(
+                    "no ipc delivery within startup timeout {} ms",
+                    config.startup_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let monitor_cfg = MonitorConfig {
+        term_length: config.term_length,
+        sample_interval: config.sample_interval,
+        warmup: config.effective_warmup(),
+        rss_slack_bytes: config.rss_slack_bytes,
+        required_metrics: RequiredResourceMetrics::for_current_platform(),
+    };
+
+    let mut monitor_opt = None;
+    if verdict.is_pass() {
+        match wait_for_baseline(&counters, startup_deadline, &dummy_abort)
+            .and_then(|base| MonitorState::new(monitor_cfg, base))
+        {
+            Ok(m) => monitor_opt = Some(m),
+            Err(v) => verdict = v,
+        }
+        error_cursor = drain_error_log_cursor(&error_log);
+        loss_cursor = drain_loss_report_cursor(&loss_report);
+    }
+
+    let active_start = Instant::now();
+    let publish_end = active_start
+        .checked_add(config.duration)
+        .ok_or_else(|| "publish deadline overflowed clock".to_string())?;
+    let mut last_sample_mono = active_start;
+    let mut last_sample_wall = SystemTime::now();
+    let mut last_accepted = pub_live.accepted.load(Ordering::Acquire);
+    let mut last_received = child.progress().received.load(Ordering::Acquire);
+    let mut last_accepted_at = active_start;
+    let mut last_received_at = active_start;
+    let mut prev_sample_received = last_received;
+    let mut interval_rate_min: Option<f64> = None;
+    let mut interval_rate_max: Option<f64> = None;
+
+    while verdict.is_pass() && Instant::now() < publish_end {
+        let now = Instant::now();
+        if now >= hard_cap {
+            verdict = Verdict::Timeout {
+                detail: "hard runtime cap exceeded".to_string(),
+            };
+            break;
+        }
+
+        let next_tick = last_sample_mono
+            .checked_add(config.sample_interval)
+            .map_or(publish_end, |t| t.min(publish_end));
+        let sleep_for = next_tick
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(50));
+        if !sleep_for.is_zero() {
+            thread::sleep(sleep_for);
+        }
+
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+            break;
+        }
+        if let Err(v) = child.check_alive() {
+            verdict = v;
+            break;
+        }
+        if let Ok(Err(v)) = pub_done_rx.try_recv() {
+            verdict = v;
+            break;
+        }
+
+        let cur_accepted = pub_live.accepted.load(Ordering::Acquire);
+        let cur_received = child.progress().received.load(Ordering::Acquire);
+        let check_now = Instant::now();
+        if cur_accepted > last_accepted {
+            last_accepted = cur_accepted;
+            last_accepted_at = check_now;
+        }
+        if cur_received > last_received {
+            last_received = cur_received;
+            last_received_at = check_now;
+        }
+        if check_now.duration_since(last_accepted_at) > config.stall_timeout {
+            verdict = Verdict::Stall {
+                detail: format!(
+                    "ipc publisher stalled at {cur_accepted} accepted messages for over {} ms",
+                    config.stall_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+        if check_now.duration_since(last_received_at) > config.stall_timeout {
+            verdict = Verdict::Stall {
+                detail: format!(
+                    "ipc subscriber stalled at {cur_received} received messages for over {} ms",
+                    config.stall_timeout.as_millis()
+                ),
+            };
+            break;
+        }
+
+        if check_now.duration_since(last_sample_mono) >= config.sample_interval {
+            let mono_delta = check_now.duration_since(last_sample_mono);
+            let wall_now = SystemTime::now();
+            let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
+            let snap = CounterSnapshot::capture(&counters);
+            let res = [sample_process(primary_pid), sample_process(child_pid)];
+
+            let dt_secs = mono_delta.as_secs_f64().max(f64::MIN_POSITIVE);
+            let delta_recv = cur_received.saturating_sub(prev_sample_received);
+            let rate = (delta_recv as f64) / dt_secs;
+            interval_rate_min = Some(interval_rate_min.map_or(rate, |m| m.min(rate)));
+            interval_rate_max = Some(interval_rate_max.map_or(rate, |m| m.max(rate)));
+            prev_sample_received = cur_received;
+
+            if let Some(w) = writer.as_mut() {
+                let rec = SampleRecord {
+                    elapsed_secs: active_start.elapsed().as_secs_f64(),
+                    accepted: cur_accepted,
+                    received: cur_received,
+                    bytes_accepted: pub_live.bytes.load(Ordering::Acquire),
+                    bytes_received: child.progress().bytes.load(Ordering::Acquire),
+                    fragmented_received: child.progress().fragmented.load(Ordering::Acquire),
+                    interval_rate: rate,
+                    back_pressured: pub_live.back_pressured.load(Ordering::Acquire),
+                    admin_action: pub_live.admin_action.load(Ordering::Acquire),
+                    not_connected: pub_live.not_connected.load(Ordering::Acquire),
+                    stream_head: snap.value("stream head"),
+                    stream_floor: snap.value("stream floor"),
+                    subscriber_position: snap.subscriber_position().map(|(_, v)| v),
+                    resources: &res,
+                };
+                if let Err(cause) = w.write_line(&rec.to_json_line()) {
+                    verdict = Verdict::Fail {
+                        rule: "record_write",
+                        detail: cause,
+                    };
+                    break;
+                }
+            }
+
+            if let Ok(cause) = duty_err_rx.try_recv() {
+                verdict = Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                };
+                break;
+            }
+            if let Some(mon) = monitor_opt.as_mut() {
+                let input = SampleInput {
+                    elapsed: active_start.elapsed(),
+                    mono_delta,
+                    wall_delta_ms,
+                    counters: &snap,
+                    resources: &res,
+                };
+                if let Err(v) = mon.observe(&input) {
+                    verdict = v;
+                    break;
+                }
+            }
+            if let Err(v) = check_diagnostics(
+                &error_log,
+                &mut error_cursor,
+                &loss_report,
+                &mut loss_cursor,
+            ) {
+                verdict = v;
+                break;
+            }
+
+            last_sample_mono = check_now;
+            last_sample_wall = wall_now;
+        }
+    }
+
+    pub_stop.store(true, Ordering::Release);
+    let mut pub_final: Option<PubFinal> = None;
+    let mut child_final: Option<ipc::ChildDone> = None;
+
+    if verdict.is_pass() {
+        let wait = config
+            .shutdown_timeout
+            .min(hard_cap.saturating_duration_since(Instant::now()));
+        match pub_done_rx.recv_timeout(wait) {
+            Ok(Ok(pf)) => {
+                child.request_drain(pf.accepted);
+                pub_final = Some(pf);
+            }
+            Ok(Err(v)) => verdict = v,
+            Err(_) => {
+                verdict = Verdict::Timeout {
+                    detail: "ipc publisher did not stop within shutdown timeout".to_string(),
+                };
+            }
+        }
+    }
+
+    if verdict.is_pass() {
+        let wait = config
+            .drain_timeout
+            .min(hard_cap.saturating_duration_since(Instant::now()));
+        match child.wait_done(wait) {
+            Ok(done) => child_final = Some(done),
+            Err(v) => verdict = v,
+        }
+    }
+
+    let active_secs = active_start.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
+
+    let mut stream_floor_delta = 0u64;
+    if verdict.is_pass()
+        && let (Some(pf), Some(cf)) = (&pub_final, &child_final)
+    {
+        if let Ok(cause) = duty_err_rx.try_recv() {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+        } else if pf.accepted == 0 {
+            verdict = Verdict::Fail {
+                rule: "zero_messages",
+                detail: "no messages were accepted during the ipc soak run".to_string(),
+            };
+        } else if cf.received != pf.accepted {
+            verdict = Verdict::Fail {
+                rule: "count_mismatch",
+                detail: format!(
+                    "ipc received {} did not equal accepted {}",
+                    cf.received, pf.accepted
+                ),
+            };
+        } else if cf.digest != pf.digest {
+            verdict = Verdict::Fail {
+                rule: "digest_mismatch",
+                detail: format!(
+                    "ipc subscriber digest {} differed from publisher digest {}",
+                    cf.digest, pf.digest
+                ),
+            };
+        } else if let Err(v) = cf.client_stats.check_zero("ipc_subscriber") {
+            verdict = v;
+        } else if let Err(v) = check_diagnostics(
+            &error_log,
+            &mut error_cursor,
+            &loss_report,
+            &mut loss_cursor,
+        ) {
+            verdict = v;
+        } else if let Some(mon) = monitor_opt.as_ref() {
+            let flush_deadline = Instant::now()
+                .checked_add(Duration::from_millis(250))
+                .map_or(hard_cap, |d| d.min(hard_cap));
+            match wait_for_positions_flush(&counters, flush_deadline)
+                .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid, child_pid]))
+            {
+                Ok(delta) => stream_floor_delta = delta,
+                Err(v) => verdict = v,
+            }
+        }
+    }
+
+    let mut summary_written = false;
+    if !verdict.is_pass()
+        && let Some(w) = writer.as_mut()
+    {
+        let accepted = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.accepted.load(Ordering::Acquire), |p| p.accepted);
+        let bytes_accepted = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.bytes.load(Ordering::Acquire), |p| p.bytes);
+        let received = child_final.as_ref().map_or_else(
+            || child.progress().received.load(Ordering::Acquire),
+            |c| c.received,
+        );
+        let bytes_received = child_final.as_ref().map_or_else(
+            || child.progress().bytes.load(Ordering::Acquire),
+            |c| c.bytes,
+        );
+        let fragmented_received = child_final.as_ref().map_or_else(
+            || child.progress().fragmented.load(Ordering::Acquire),
+            |c| c.fragmented,
+        );
+        let publisher_digest = pub_final
+            .as_ref()
+            .map_or_else(|| pub_live.digest.load(Ordering::Acquire), |p| p.digest);
+        let subscriber_digest = child_final.as_ref().map_or_else(
+            || child.progress().digest.load(Ordering::Acquire),
+            |c| c.digest,
+        );
+        let back_pressured = pub_final.as_ref().map_or_else(
+            || pub_live.back_pressured.load(Ordering::Acquire),
+            |p| p.back_pressured,
+        );
+        let admin_action = pub_final.as_ref().map_or_else(
+            || pub_live.admin_action.load(Ordering::Acquire),
+            |p| p.admin_action,
+        );
+        let not_connected = pub_final.as_ref().map_or_else(
+            || pub_live.not_connected.load(Ordering::Acquire),
+            |p| p.not_connected,
+        );
+        let term_rotations_estimate = bytes_accepted
+            .checked_div(u64::from(config.term_length))
+            .unwrap_or(0);
+        let achieved_rate_mean = (received as f64) / active_secs;
+        let res_summary = monitor_opt
+            .as_ref()
+            .map_or_else(ResourceSummary::default, |m| {
+                m.resource_summary(primary_pid)
+            });
+        let summary = SummaryRecord {
+            verdict: &verdict,
+            achieved_duration_secs: active_secs,
+            accepted,
+            received,
+            bytes_accepted,
+            bytes_received,
+            fragmented_received,
+            publisher_digest,
+            subscriber_digest,
+            back_pressured,
+            admin_action,
+            not_connected,
+            stream_floor_delta,
+            term_rotations_estimate,
+            offered_rate: config.target_rate,
+            achieved_rate_mean,
+            interval_rate_min,
+            interval_rate_max,
+            resources: res_summary,
+            alloc_count_build: cfg!(feature = "alloc-count"),
+            unavailable_metrics: &unavailable,
+        };
+        let _ = w.write_summary_line(&summary.to_json_line());
+        summary_written = true;
+    }
+
+    let shutdown_deadline = Instant::now()
+        .checked_add(config.shutdown_timeout)
+        .map_or(hard_cap, |d| d.min(hard_cap));
+
+    if verdict.is_pass() {
+        if let Err(v) =
+            child.release_and_wait(shutdown_deadline.saturating_duration_since(Instant::now()))
+        {
+            verdict = v;
+        }
+    } else {
+        child.kill_and_reap();
+    }
+
+    pub_release.store(true, Ordering::Release);
+    if let Err(v) = join_bounded(
+        pub_handle,
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+        "ipc_publisher",
+    ) && verdict.is_pass()
+    {
+        verdict = v;
+    }
+    duty_stop.store(true, Ordering::Release);
+    match join_bounded(
+        duty_handle,
+        shutdown_deadline.saturating_duration_since(Instant::now()),
+        "ipc_duty",
+    ) {
+        Ok(Ok(())) => {}
+        Ok(Err(cause)) if verdict.is_pass() => {
+            verdict = Verdict::Fail {
+                rule: "duty_error",
+                detail: cause,
+            };
+        }
+        Err(v) if verdict.is_pass() => verdict = v,
+        _ => {}
+    }
+    drop(private_dir);
+
+    let accepted = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.accepted.load(Ordering::Acquire), |p| p.accepted);
+    let bytes_accepted = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.bytes.load(Ordering::Acquire), |p| p.bytes);
+    let received = child_final.as_ref().map_or_else(
+        || child.progress().received.load(Ordering::Acquire),
+        |c| c.received,
+    );
+    let bytes_received = child_final.as_ref().map_or_else(
+        || child.progress().bytes.load(Ordering::Acquire),
+        |c| c.bytes,
+    );
+    let fragmented_received = child_final.as_ref().map_or_else(
+        || child.progress().fragmented.load(Ordering::Acquire),
+        |c| c.fragmented,
+    );
+    let publisher_digest = pub_final
+        .as_ref()
+        .map_or_else(|| pub_live.digest.load(Ordering::Acquire), |p| p.digest);
+    let subscriber_digest = child_final.as_ref().map_or_else(
+        || child.progress().digest.load(Ordering::Acquire),
+        |c| c.digest,
+    );
+    let back_pressured = pub_final.as_ref().map_or_else(
+        || pub_live.back_pressured.load(Ordering::Acquire),
+        |p| p.back_pressured,
+    );
+    let admin_action = pub_final.as_ref().map_or_else(
+        || pub_live.admin_action.load(Ordering::Acquire),
+        |p| p.admin_action,
+    );
+    let not_connected = pub_final.as_ref().map_or_else(
+        || pub_live.not_connected.load(Ordering::Acquire),
+        |p| p.not_connected,
+    );
+    let term_rotations_estimate = bytes_accepted
+        .checked_div(u64::from(config.term_length))
+        .unwrap_or(0);
+    let achieved_rate_mean = (received as f64) / active_secs;
+    let res_summary = monitor_opt
+        .as_ref()
+        .map_or_else(ResourceSummary::default, |m| {
+            m.resource_summary(primary_pid)
+        });
+
+    let record_path = if let Some(w) = writer.as_mut() {
+        if !summary_written {
+            let summary = SummaryRecord {
+                verdict: &verdict,
+                achieved_duration_secs: active_secs,
+                accepted,
+                received,
+                bytes_accepted,
+                bytes_received,
+                fragmented_received,
+                publisher_digest,
+                subscriber_digest,
+                back_pressured,
+                admin_action,
+                not_connected,
+                stream_floor_delta,
+                term_rotations_estimate,
+                offered_rate: config.target_rate,
+                achieved_rate_mean,
+                interval_rate_min,
+                interval_rate_max,
+                resources: res_summary,
+                alloc_count_build: cfg!(feature = "alloc-count"),
+                unavailable_metrics: &unavailable,
+            };
+            if let Err(cause) = w.write_summary_line(&summary.to_json_line())
+                && verdict.is_pass()
+            {
+                verdict = Verdict::Fail {
+                    rule: "record_write",
+                    detail: cause,
+                };
+            }
+        }
+        Some(w.path().to_path_buf())
+    } else {
+        None
+    };
+
+    Ok(SoakOutcome {
+        verdict,
+        achieved_duration_secs: active_secs,
+        accepted,
+        received,
+        bytes_accepted,
+        bytes_received,
+        fragmented_received,
+        publisher_digest,
+        subscriber_digest,
+        back_pressured,
+        admin_action,
+        not_connected,
+        stream_floor_delta,
+        term_rotations_estimate,
+        achieved_rate_mean,
+        resources: res_summary,
+        record_path,
+    })
+}
+
+fn signed_wall_delta_ms(earlier: SystemTime, later: SystemTime) -> i128 {
+    match later.duration_since(earlier) {
+        Ok(d) => i128::try_from(d.as_millis()).unwrap_or(i128::MAX),
+        Err(e) => {
+            let back = i128::try_from(e.duration().as_millis()).unwrap_or(i128::MAX);
+            back.saturating_neg()
+        }
+    }
+}
