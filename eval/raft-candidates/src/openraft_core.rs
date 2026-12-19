@@ -98,8 +98,8 @@ use crate::process::{Cause, noted};
 use crate::variant::Variant;
 use openraft_rt::AsyncRuntime as _;
 
-/// The build of `openraft` this adapter runs: the admitted release,
-/// unpatched.
+/// The build of `openraft` this adapter runs: the proposed `0.10.2`
+/// crates.io release (karyos#1472, not yet admitted), unpatched.
 pub const VARIANT: Variant = Variant::Baseline;
 
 /// Polls one core call pumps at most: the work budget of a call.
@@ -310,16 +310,78 @@ pub enum AppendAnswer {
     HigherVote(OVote),
 }
 
+/// Returns whether `matched` is a valid prefix acknowledgement of `rpc`:
+/// every log id in the acknowledged prefix (including `rpc.prev_log_id`)
+/// has leader term at most `rpc.vote.leader_id.term`, contiguous indices
+/// (starting at 0 when `prev_log_id` is `None`) and non-decreasing leader
+/// ids. When `matched` equals `rpc.last_log_id()` (a full ack), all entries
+/// across the complete request are validated in a single pass.
+fn is_valid_append_prefix(rpc: &AppendEntriesRequest<C>, matched: Option<OLogId>) -> bool {
+    let vote_term = rpc.vote.leader_id.term;
+    if rpc
+        .prev_log_id
+        .is_some_and(|prev| prev.leader_id.term > vote_term)
+    {
+        return false;
+    }
+
+    let full = matched == rpc.last_log_id();
+    if !full && matched == rpc.prev_log_id {
+        return true;
+    }
+    if !full && matched.is_none() {
+        return false;
+    }
+
+    let mut expected_prev = rpc.prev_log_id;
+    for entry in &rpc.entries {
+        if entry.log_id.leader_id.term > vote_term {
+            return false;
+        }
+        let valid_step = match expected_prev {
+            Some(prev) => {
+                prev.index
+                    .checked_add(1)
+                    .is_some_and(|next| entry.log_id.index == next)
+                    && entry.log_id.leader_id >= prev.leader_id
+            }
+            None => entry.log_id.index == 0,
+        };
+        if !valid_step {
+            return false;
+        }
+        expected_prev = Some(entry.log_id);
+        if !full && let Some(target) = matched {
+            if entry.log_id == target {
+                return true;
+            }
+            if entry.log_id.index >= target.index {
+                return false;
+            }
+        }
+    }
+
+    full && expected_prev == matched
+}
+
 /// Converts OpenRaft's follower-side [`AppendResult`] to the adapter's
-/// wire [`AppendAnswer`], or `None` when a conflict names a log id other
-/// than the request's `prev_log_id`.
+/// wire [`AppendAnswer`], or `None` when the acknowledged log id is not a
+/// valid prefix of `rpc` or a conflict names a log id other than `rpc.prev_log_id`.
 fn to_append_answer(
     rpc: &AppendEntriesRequest<C>,
     result: AppendResult<C>,
 ) -> Option<AppendAnswer> {
     match result {
-        Ok(id) if id == rpc.last_log_id() => Some(AppendAnswer::Success),
-        Ok(id) => Some(AppendAnswer::Partial(id)),
+        Ok(id) => {
+            if !is_valid_append_prefix(rpc, id) {
+                return None;
+            }
+            if id == rpc.last_log_id() {
+                Some(AppendAnswer::Success)
+            } else {
+                Some(AppendAnswer::Partial(id))
+            }
+        }
         Err(AppendError::Conflict { log_id, hint: _ }) => {
             (Some(log_id) == rpc.prev_log_id).then_some(AppendAnswer::Conflict)
         }
@@ -328,23 +390,29 @@ fn to_append_answer(
 }
 
 /// Converts a peer's [`AppendAnswer`] back to OpenRaft's [`AppendResult`]
-/// against the sent request's `prev_log_id` and `last_log_id`, refusing an
-/// out-of-range partial acknowledgement or a conflict without `prev_log_id`.
+/// against the sent [`AppendEntriesRequest`], refusing a malformed prefix
+/// acknowledgement or a conflict without `prev_log_id`.
 fn from_append_answer(
-    prev: Option<OLogId>,
-    last: Option<OLogId>,
+    rpc: &AppendEntriesRequest<C>,
     answer: &AppendAnswer,
 ) -> Result<AppendResult<C>, RPCError<C>> {
     match answer {
-        AppendAnswer::Success => Ok(Ok(last)),
+        AppendAnswer::Success => {
+            let last = rpc.last_log_id();
+            if is_valid_append_prefix(rpc, last) {
+                Ok(Ok(last))
+            } else {
+                Err(unreachable("append ack on malformed request prefix"))
+            }
+        }
         AppendAnswer::Partial(matched) => {
-            if prev <= *matched && *matched <= last {
+            if is_valid_append_prefix(rpc, *matched) {
                 Ok(Ok(*matched))
             } else {
                 Err(unreachable("append partial ack out of range"))
             }
         }
-        AppendAnswer::Conflict => match prev {
+        AppendAnswer::Conflict => match rpc.prev_log_id {
             Some(log_id) => Ok(Err(AppendError::Conflict { log_id, hint: None })),
             None => Err(unreachable("append conflict without prev_log_id")),
         },
@@ -804,10 +872,12 @@ impl RaftNetworkV2<C> for Client {
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
     ) -> Result<AppendResult<C>, RPCError<C>> {
-        let prev = rpc.prev_log_id;
-        let last = rpc.last_log_id();
-        match self.call(Request::Append(Arc::new(rpc)), &option).await? {
-            Response::Append(answer) => from_append_answer(prev, last, &answer),
+        let rpc = Arc::new(rpc);
+        match self
+            .call(Request::Append(Arc::clone(&rpc)), &option)
+            .await?
+        {
+            Response::Append(answer) => from_append_answer(&rpc, &answer),
             _ => Err(unreachable("a wrong answer")),
         }
     }
@@ -991,9 +1061,10 @@ pub fn append_entries(message: &Message) -> Option<(u64, Vec<(u64, u64)>)> {
 
 /// The leader term and harness index an append's answer acknowledges:
 /// the echoed request's last entry (or, for an empty one, its previous
-/// entry) on `Success`, the matched entry on `Partial`; `None` for
-/// any other message or answer, and for an empty append with no previous
-/// entry, which acknowledges nothing.
+/// entry) on `Success`, the matched entry on a valid `Partial` prefix;
+/// `None` for any other message or answer, for a malformed `Partial`
+/// prefix, and for an empty append with no previous entry, which
+/// acknowledges nothing.
 #[must_use]
 pub fn append_ack(message: &Message) -> Option<(u64, u64)> {
     let Message::Response {
@@ -1004,11 +1075,10 @@ pub fn append_ack(message: &Message) -> Option<(u64, u64)> {
     else {
         return None;
     };
-    let matched = match &**response {
-        AppendAnswer::Success => rpc.last_log_id(),
-        AppendAnswer::Partial(Some(id)) => Some(*id),
-        _ => None,
-    }?;
+    let matched = match from_append_answer(rpc, response).ok()? {
+        Ok(id) => id?,
+        Err(_) => return None,
+    };
     Some((rpc.vote.leader_id.term, matched.index.checked_add(1)?))
 }
 
@@ -1631,14 +1701,17 @@ impl<const PRE_VOTE: bool, const BATCH: u64> crate::process::Wire
                     .map_or(0, |id| id.index.saturating_add(1)),
             },
             Message::Response {
-                request: Request::Append(_),
+                request: Request::Append(rpc),
                 response: Some(Response::Append(response)),
                 ..
-            } => match &**response {
-                AppendAnswer::Success | AppendAnswer::Partial(_) => Kind::Accepted {
-                    index: append_ack(message).map_or(0, |(_, index)| index),
-                },
-                AppendAnswer::Conflict | AppendAnswer::HigherVote(_) => Kind::Rejected,
+            } => match from_append_answer(rpc, response) {
+                Ok(Ok(None)) => Kind::Accepted { index: 0 },
+                Ok(Ok(Some(id))) => id
+                    .index
+                    .checked_add(1)
+                    .map_or(Kind::Other, |index| Kind::Accepted { index }),
+                Ok(Err(_)) => Kind::Rejected,
+                Err(_) => Kind::Other,
             },
             _ => Kind::Other,
         }
@@ -1939,6 +2012,10 @@ mod tests {
             Request::Append(rpc) => rpc,
             _ => panic!("not an append"),
         };
+        let from_zero = match append_rpc(3, None, &[(0, &[1]), (1, &[2])]) {
+            Request::Append(rpc) => rpc,
+            _ => panic!("not an append"),
+        };
         let empty = match append_rpc(3, None, &[]) {
             Request::Append(rpc) => rpc,
             _ => panic!("not an append"),
@@ -1954,7 +2031,8 @@ mod tests {
             committed: false,
         };
 
-        // Follower: full ack, empty append with no prev, prefix ack, conflict with hint,
+        // Follower: full ack, empty append with no prev, prefix ack, empty
+        // prefix on a genuine prev_log_id = None request, conflict with hint,
         // mismatched conflict id, higher vote, and fatal.
         assert_eq!(
             to_append_answer(&rpc, Ok(last)),
@@ -1969,8 +2047,16 @@ mod tests {
             Some(AppendAnswer::Partial(mid))
         );
         assert_eq!(
-            to_append_answer(&rpc, Ok(None)),
+            to_append_answer(&rpc, Ok(prev)),
+            Some(AppendAnswer::Partial(prev))
+        );
+        assert_eq!(
+            to_append_answer(&from_zero, Ok(None)),
             Some(AppendAnswer::Partial(None))
+        );
+        assert_eq!(
+            to_append_answer(&from_zero, Ok(Some(log_id(3, 0)))),
+            Some(AppendAnswer::Partial(Some(log_id(3, 0))))
         );
         let hint = ConflictHint::new(vec![log_id(2, 3)]);
         assert_eq!(
@@ -2010,50 +2096,430 @@ mod tests {
         let fatal: Result<AppendResult<C>, RaftError<C>> = Err(RaftError::Fatal(Fatal::Stopped));
         assert_eq!(fatal.ok().and_then(|r| to_append_answer(&rpc, r)), None);
 
-        // Leader: Success, in-range Partial, out-of-range Partial, Conflict with/without prev,
-        // HigherVote.
+        // Leader: Success, in-range Partial, legitimate prev None Partial,
+        // out-of-range Partial, Conflict with/without prev, HigherVote.
         assert_eq!(
-            from_append_answer(prev, last, &AppendAnswer::Success).unwrap(),
+            from_append_answer(&rpc, &AppendAnswer::Success).unwrap(),
             Ok(last)
         );
         assert_eq!(
-            from_append_answer(None, None, &AppendAnswer::Success).unwrap(),
+            from_append_answer(&empty, &AppendAnswer::Success).unwrap(),
             Ok(None)
         );
         for in_range in [prev, mid, last] {
             assert_eq!(
-                from_append_answer(prev, last, &AppendAnswer::Partial(in_range)).unwrap(),
+                from_append_answer(&rpc, &AppendAnswer::Partial(in_range)).unwrap(),
                 Ok(in_range)
             );
         }
-        assert_eq!(
-            from_append_answer(None, last, &AppendAnswer::Partial(None)).unwrap(),
-            Ok(None)
-        );
+        for in_range in [None, Some(log_id(3, 0)), Some(log_id(3, 1))] {
+            assert_eq!(
+                from_append_answer(&from_zero, &AppendAnswer::Partial(in_range)).unwrap(),
+                Ok(in_range)
+            );
+        }
         for out_of_range in [None, Some(log_id(2, 3)), Some(log_id(3, 7))] {
             assert!(matches!(
-                from_append_answer(prev, last, &AppendAnswer::Partial(out_of_range)),
+                from_append_answer(&rpc, &AppendAnswer::Partial(out_of_range)),
                 Err(RPCError::Unreachable(_))
             ));
         }
         assert!(matches!(
-            from_append_answer(None, None, &AppendAnswer::Partial(Some(log_id(1, 0)))),
+            from_append_answer(&empty, &AppendAnswer::Partial(Some(log_id(1, 0)))),
             Err(RPCError::Unreachable(_))
         ));
         assert_eq!(
-            from_append_answer(prev, last, &AppendAnswer::Conflict).unwrap(),
+            from_append_answer(&rpc, &AppendAnswer::Conflict).unwrap(),
             Err(AppendError::Conflict {
                 log_id: log_id(2, 4),
                 hint: None,
             })
         );
         assert!(matches!(
-            from_append_answer(None, last, &AppendAnswer::Conflict),
+            from_append_answer(&from_zero, &AppendAnswer::Conflict),
             Err(RPCError::Unreachable(_))
         ));
         assert_eq!(
-            from_append_answer(prev, last, &AppendAnswer::HigherVote(higher)).unwrap(),
+            from_append_answer(&rpc, &AppendAnswer::HigherVote(higher)).unwrap(),
             Err(AppendError::HigherVote(higher))
+        );
+    }
+
+    #[test]
+    fn malformed_partial_prefixes_are_rejected_across_leader_follower_and_helpers() {
+        use crate::process::{Kind, Wire as _};
+
+        let unwrap_append = |req: Request| match req {
+            Request::Append(rpc) => rpc,
+            _ => panic!("not an append"),
+        };
+
+        // Main request: prev (2, 4), entries (3, 5), (3, 6).
+        let req = append_rpc(3, Some((2, 4)), &[(5, &[1]), (6, &[2])]);
+        let rpc = unwrap_append(req.clone());
+
+        // Prev-only heartbeat: prev (2, 4), entries [].
+        let heartbeat_req = append_rpc(3, Some((2, 4)), &[]);
+        let heartbeat = unwrap_append(heartbeat_req.clone());
+
+        // Legitimate prev None request: prev None, entries (3, 0), (3, 1).
+        let from_zero_req = append_rpc(3, None, &[(0, &[1]), (1, &[2])]);
+        let from_zero = unwrap_append(from_zero_req.clone());
+
+        // Empty heartbeat: prev None, entries [].
+        let empty_req = append_rpc(3, None, &[]);
+        let empty = unwrap_append(empty_req.clone());
+
+        // Malformed Partial acks for prev (2, 4), entries (3, 5), (3, 6):
+        // - (2, 99): term 2 <= 3, index 99 not in request
+        // - (3, 0): term 3 <= 3, index 0 before prev
+        // - (2, 5): in-range index 5 with wrong term/leader
+        // - (2, 6): in-range index 6 with wrong term/leader
+        // - (4, 5): in-range index 5 with higher term/leader
+        // - (3, 4): prev index with wrong term/leader
+        // - None: prev is Some((2, 4)), so empty prefix None is ineligible
+        for bad in [
+            Some(log_id(2, 99)),
+            Some(log_id(3, 0)),
+            Some(log_id(2, 5)),
+            Some(log_id(2, 6)),
+            Some(log_id(4, 5)),
+            Some(log_id(3, 4)),
+            None,
+        ] {
+            assert!(
+                matches!(
+                    from_append_answer(&rpc, &AppendAnswer::Partial(bad)),
+                    Err(RPCError::Unreachable(_))
+                ),
+                "leader must reject malformed partial {bad:?}"
+            );
+            assert_eq!(
+                to_append_answer(&rpc, Ok(bad)),
+                None,
+                "follower must reject malformed partial {bad:?}"
+            );
+            let msg = answer(req.clone(), AppendAnswer::Partial(bad));
+            assert_eq!(
+                append_ack(&msg),
+                None,
+                "append_ack must ignore malformed partial {bad:?}"
+            );
+            assert_eq!(
+                OpenRaft::kind(&msg),
+                Kind::Other,
+                "kind must not count malformed partial {bad:?} as Accepted"
+            );
+        }
+
+        // Valid controls for prev (2, 4), entries (3, 5), (3, 6).
+        for (matched, expected_index) in [
+            (Some(log_id(2, 4)), 5),
+            (Some(log_id(3, 5)), 6),
+            (Some(log_id(3, 6)), 7),
+        ] {
+            assert_eq!(
+                from_append_answer(&rpc, &AppendAnswer::Partial(matched)).unwrap(),
+                Ok(matched)
+            );
+            let msg = answer(req.clone(), AppendAnswer::Partial(matched));
+            assert_eq!(append_ack(&msg), Some((3, expected_index)));
+            assert_eq!(
+                OpenRaft::kind(&msg),
+                Kind::Accepted {
+                    index: expected_index
+                }
+            );
+        }
+
+        // Prev-only heartbeat: valid prev (2, 4) vs invalid partials.
+        assert_eq!(
+            from_append_answer(&heartbeat, &AppendAnswer::Partial(Some(log_id(2, 4)))).unwrap(),
+            Ok(Some(log_id(2, 4)))
+        );
+        assert_eq!(
+            append_ack(&answer(
+                heartbeat_req.clone(),
+                AppendAnswer::Partial(Some(log_id(2, 4)))
+            )),
+            Some((3, 5))
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(
+                heartbeat_req.clone(),
+                AppendAnswer::Partial(Some(log_id(2, 4)))
+            )),
+            Kind::Accepted { index: 5 }
+        );
+        for bad in [
+            None,
+            Some(log_id(2, 3)),
+            Some(log_id(2, 5)),
+            Some(log_id(3, 4)),
+        ] {
+            assert!(
+                matches!(
+                    from_append_answer(&heartbeat, &AppendAnswer::Partial(bad)),
+                    Err(RPCError::Unreachable(_))
+                ),
+                "leader must reject heartbeat partial {bad:?}"
+            );
+            assert_eq!(
+                to_append_answer(&heartbeat, Ok(bad)),
+                None,
+                "follower must reject heartbeat partial {bad:?}"
+            );
+            let msg = answer(heartbeat_req.clone(), AppendAnswer::Partial(bad));
+            assert_eq!(append_ack(&msg), None);
+            assert_eq!(OpenRaft::kind(&msg), Kind::Other);
+        }
+
+        // Legitimate prev None request: None, (3, 0), (3, 1) valid; wrong term/index rejected.
+        assert_eq!(
+            append_ack(&answer(from_zero_req.clone(), AppendAnswer::Partial(None))),
+            None
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(from_zero_req.clone(), AppendAnswer::Partial(None))),
+            Kind::Accepted { index: 0 }
+        );
+        assert_eq!(
+            append_ack(&answer(
+                from_zero_req.clone(),
+                AppendAnswer::Partial(Some(log_id(3, 0)))
+            )),
+            Some((3, 1))
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(
+                from_zero_req.clone(),
+                AppendAnswer::Partial(Some(log_id(3, 0)))
+            )),
+            Kind::Accepted { index: 1 }
+        );
+        for bad in [Some(log_id(2, 0)), Some(log_id(3, 2))] {
+            assert!(matches!(
+                from_append_answer(&from_zero, &AppendAnswer::Partial(bad)),
+                Err(RPCError::Unreachable(_))
+            ));
+            assert_eq!(to_append_answer(&from_zero, Ok(bad)), None);
+            let msg = answer(from_zero_req.clone(), AppendAnswer::Partial(bad));
+            assert_eq!(append_ack(&msg), None);
+            assert_eq!(OpenRaft::kind(&msg), Kind::Other);
+        }
+
+        // Malformed request prefixes with holes or term regressions.
+        let hole_after_prev_req = append_rpc(3, Some((2, 4)), &[(6, &[1])]);
+        let hole_after_prev = unwrap_append(hole_after_prev_req.clone());
+        assert!(matches!(
+            from_append_answer(&hole_after_prev, &AppendAnswer::Partial(Some(log_id(3, 6)))),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(
+            append_ack(&answer(
+                hole_after_prev_req,
+                AppendAnswer::Partial(Some(log_id(3, 6)))
+            )),
+            None
+        );
+
+        let hole_mid_req = append_rpc(3, Some((2, 4)), &[(5, &[1]), (7, &[2])]);
+        let hole_mid = unwrap_append(hole_mid_req.clone());
+        assert_eq!(
+            from_append_answer(&hole_mid, &AppendAnswer::Partial(Some(log_id(3, 5)))).unwrap(),
+            Ok(Some(log_id(3, 5)))
+        );
+        for bad in [Some(log_id(3, 6)), Some(log_id(3, 7))] {
+            assert!(matches!(
+                from_append_answer(&hole_mid, &AppendAnswer::Partial(bad)),
+                Err(RPCError::Unreachable(_))
+            ));
+            assert_eq!(to_append_answer(&hole_mid, Ok(bad)), None);
+            let msg = answer(hole_mid_req.clone(), AppendAnswer::Partial(bad));
+            assert_eq!(append_ack(&msg), None);
+            assert_eq!(OpenRaft::kind(&msg), Kind::Other);
+        }
+
+        let hole_from_zero_req = append_rpc(3, None, &[(1, &[1])]);
+        let hole_from_zero = unwrap_append(hole_from_zero_req.clone());
+        assert!(matches!(
+            from_append_answer(&hole_from_zero, &AppendAnswer::Partial(Some(log_id(3, 1)))),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(
+            append_ack(&answer(
+                hole_from_zero_req,
+                AppendAnswer::Partial(Some(log_id(3, 1)))
+            )),
+            None
+        );
+
+        let term_regression_req = append_rpc(2, Some((3, 4)), &[(5, &[1])]);
+        let term_regression = unwrap_append(term_regression_req.clone());
+        assert!(matches!(
+            from_append_answer(&term_regression, &AppendAnswer::Partial(Some(log_id(2, 5)))),
+            Err(RPCError::Unreachable(_))
+        ));
+        assert_eq!(
+            append_ack(&answer(
+                term_regression_req,
+                AppendAnswer::Partial(Some(log_id(2, 5)))
+            )),
+            None
+        );
+
+        // Conflict without prev_log_id must not be counted as Rejected by kind.
+        assert_eq!(
+            OpenRaft::kind(&answer(empty_req, AppendAnswer::Conflict)),
+            Kind::Other
+        );
+        assert_eq!(to_append_answer(&empty, Ok(Some(log_id(1, 0)))), None);
+    }
+
+    #[test]
+    fn malformed_full_acks_and_higher_entry_terms_are_rejected() {
+        use crate::process::{Kind, Wire as _};
+
+        let make_req = |vote_term: u64, prev: Option<(u64, u64)>, entries: &[(u64, u64)]| {
+            let rpc = Arc::new(AppendEntriesRequest {
+                vote: OVote {
+                    leader_id: openraft::impls::leader_id_std::LeaderId {
+                        term: vote_term,
+                        voted_for: 1,
+                    },
+                    committed: true,
+                },
+                prev_log_id: prev.map(|(t, i)| log_id(t, i)),
+                entries: entries
+                    .iter()
+                    .map(|(t, i)| OEntry {
+                        log_id: log_id(*t, *i),
+                        payload: EntryPayload::Blank,
+                    })
+                    .collect(),
+                leader_commit: None,
+            });
+            (Request::Append(Arc::clone(&rpc)), rpc)
+        };
+
+        let assert_full_ack_rejected = |req: &Request, rpc: &AppendEntriesRequest<C>| {
+            let last = rpc.last_log_id();
+            assert!(matches!(
+                from_append_answer(rpc, &AppendAnswer::Success),
+                Err(RPCError::Unreachable(_))
+            ));
+            assert!(matches!(
+                from_append_answer(rpc, &AppendAnswer::Partial(last)),
+                Err(RPCError::Unreachable(_))
+            ));
+            assert_eq!(to_append_answer(rpc, Ok(last)), None);
+            for ans in [AppendAnswer::Success, AppendAnswer::Partial(last)] {
+                let msg = answer(req.clone(), ans);
+                assert_eq!(append_ack(&msg), None);
+                assert_eq!(OpenRaft::kind(&msg), Kind::Other);
+            }
+        };
+
+        // Repeated prev ID at end: prev=(3,4), entries=[(3,5),(3,4)].
+        let (rep_prev_req, rep_prev) = make_req(3, Some((3, 4)), &[(3, 5), (3, 4)]);
+        assert_eq!(rep_prev.last_log_id(), Some(log_id(3, 4)));
+        assert_full_ack_rejected(&rep_prev_req, &rep_prev);
+        // Legitimate 1-entry partial prefix (3,5) != last_log_id() remains accepted.
+        let p5 = Some(log_id(3, 5));
+        assert_eq!(
+            from_append_answer(&rep_prev, &AppendAnswer::Partial(p5)).unwrap(),
+            Ok(p5)
+        );
+        assert_eq!(
+            to_append_answer(&rep_prev, Ok(p5)),
+            Some(AppendAnswer::Partial(p5))
+        );
+        assert_eq!(
+            append_ack(&answer(rep_prev_req.clone(), AppendAnswer::Partial(p5))),
+            Some((3, 6))
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(rep_prev_req, AppendAnswer::Partial(p5))),
+            Kind::Accepted { index: 6 }
+        );
+
+        // Repeated intermediate ID at end: prev=(3,4), entries=[(3,5),(3,6),(3,5)].
+        let (rep_mid_req, rep_mid) = make_req(3, Some((3, 4)), &[(3, 5), (3, 6), (3, 5)]);
+        assert_eq!(rep_mid.last_log_id(), Some(log_id(3, 5)));
+        assert_full_ack_rejected(&rep_mid_req, &rep_mid);
+        // Legitimate partial prefixes (3,4) and (3,6) remain accepted.
+        for (matched, harness_idx) in [(Some(log_id(3, 4)), 5), (Some(log_id(3, 6)), 7)] {
+            assert_eq!(
+                from_append_answer(&rep_mid, &AppendAnswer::Partial(matched)).unwrap(),
+                Ok(matched)
+            );
+            assert_eq!(
+                to_append_answer(&rep_mid, Ok(matched)),
+                Some(AppendAnswer::Partial(matched))
+            );
+            let msg = answer(rep_mid_req.clone(), AppendAnswer::Partial(matched));
+            assert_eq!(append_ack(&msg), Some((3, harness_idx)));
+            assert_eq!(OpenRaft::kind(&msg), Kind::Accepted { index: harness_idx });
+        }
+
+        // Repeated consecutive entry ID at end: prev=(3,4), entries=[(3,5),(3,5)].
+        let (rep_adj_req, rep_adj) = make_req(3, Some((3, 4)), &[(3, 5), (3, 5)]);
+        assert_full_ack_rejected(&rep_adj_req, &rep_adj);
+
+        // Log leader term higher than sending vote cannot be accepted as progress.
+        let (hi_hb_req, hi_hb) = make_req(2, Some((3, 4)), &[]);
+        assert_full_ack_rejected(&hi_hb_req, &hi_hb);
+
+        let (hi_entry_req, hi_entry) = make_req(2, Some((2, 4)), &[(3, 5)]);
+        assert_full_ack_rejected(&hi_entry_req, &hi_entry);
+        // 0-entry prefix prev=(2,4) has term <= vote term 2 and remains accepted.
+        let p4 = Some(log_id(2, 4));
+        assert_eq!(
+            from_append_answer(&hi_entry, &AppendAnswer::Partial(p4)).unwrap(),
+            Ok(p4)
+        );
+        assert_eq!(
+            to_append_answer(&hi_entry, Ok(p4)),
+            Some(AppendAnswer::Partial(p4))
+        );
+
+        let (hi_zero_req, hi_zero) = make_req(2, None, &[(3, 0)]);
+        assert_full_ack_rejected(&hi_zero_req, &hi_zero);
+        assert_eq!(
+            from_append_answer(&hi_zero, &AppendAnswer::Partial(None)).unwrap(),
+            Ok(None)
+        );
+        assert_eq!(
+            to_append_answer(&hi_zero, Ok(None)),
+            Some(AppendAnswer::Partial(None))
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(hi_zero_req, AppendAnswer::Partial(None))),
+            Kind::Accepted { index: 0 }
+        );
+
+        let (hi_tail_req, hi_tail) = make_req(2, Some((2, 4)), &[(2, 5), (3, 6)]);
+        assert_full_ack_rejected(&hi_tail_req, &hi_tail);
+        assert_eq!(
+            from_append_answer(&hi_tail, &AppendAnswer::Partial(Some(log_id(2, 5)))).unwrap(),
+            Ok(Some(log_id(2, 5)))
+        );
+
+        // Index overflow boundary: prev at u64::MAX cannot advance to 0; zero-entry stays overflow-safe.
+        let (ovf_req, ovf) = make_req(3, Some((3, u64::MAX)), &[(3, 0)]);
+        assert_full_ack_rejected(&ovf_req, &ovf);
+        let (max_hb_req, max_hb) = make_req(3, Some((3, u64::MAX)), &[]);
+        assert_eq!(
+            from_append_answer(&max_hb, &AppendAnswer::Success).unwrap(),
+            Ok(Some(log_id(3, u64::MAX)))
+        );
+        assert_eq!(
+            append_ack(&answer(max_hb_req.clone(), AppendAnswer::Success)),
+            None
+        );
+        assert_eq!(
+            OpenRaft::kind(&answer(max_hb_req, AppendAnswer::Success)),
+            Kind::Other
         );
     }
 

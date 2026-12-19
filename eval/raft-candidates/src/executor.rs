@@ -26,8 +26,10 @@
 //! The executor and its primitives are `Send` and `Sync` (OpenRaft without
 //! `single-threaded` requires it) but are driven from one thread.
 //!
-//! **Time.** One virtual millisecond is one harness tick: [`SimInstant`]
-//! counts milliseconds since the executor started.
+//! **Time.** One virtual millisecond is one harness tick: the executor's
+//! clock advances in whole milliseconds, while [`SimInstant`] counts
+//! nanoseconds since the executor started so sub-millisecond deadline
+//! offsets are preserved.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};

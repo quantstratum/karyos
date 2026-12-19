@@ -728,15 +728,58 @@ mod tests {
             request: Request::PreVote(Arc::new(transfer)),
         });
 
-        // A transfer tag other than 0 or 1 is refused.
-        let mut bad = encode(&Message::Request {
-            id: 7,
-            incarnation: 42,
+        // A transfer tag other than 0 or 1 is refused for both Vote and PreVote.
+        for req in [
+            Request::Vote(Arc::new(VoteRequest::new(vote(5), None))),
+            Request::PreVote(Arc::new(VoteRequest::new(vote(5), None))),
+        ] {
+            let mut bad = encode(&Message::Request {
+                id: 7,
+                incarnation: 42,
+                request: req,
+            })
+            .unwrap();
+            let last = bad.len() - 1;
+            bad[last] = 2;
+            assert!(decode(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_wire_tags_for_requests_and_append_answers_are_refused() {
+        // Request tags are 0..=3; tag 4 is refused.
+        let mut bad_req = encode(&Message::Request {
+            id: 1,
+            incarnation: 2,
             request: Request::Vote(Arc::new(VoteRequest::new(vote(5), None))),
         })
         .unwrap();
-        let last = bad.len() - 1;
-        bad[last] = 2;
-        assert!(decode(&bad).is_none());
+        // Byte 0: message tag (0), bytes 1..9: id, bytes 9..17: incarnation, byte 17: request tag.
+        bad_req[17] = 4;
+        assert!(decode(&bad_req).is_none());
+
+        // Response::Append tags are 0..=3; tag 4 is refused.
+        let mut bad_append_answer = encode(&Message::Response {
+            id: 1,
+            incarnation: 2,
+            request: append(),
+            response: Some(Response::Append(Arc::new(AppendAnswer::Success))),
+        })
+        .unwrap();
+        let last = bad_append_answer.len() - 1;
+        bad_append_answer[last] = 4;
+        assert!(decode(&bad_append_answer).is_none());
+
+        // AppendAnswer::Partial carries an Option<LogId> tag (0 or 1); tag 2 is refused.
+        let mut bad_partial_opt = encode(&Message::Response {
+            id: 1,
+            incarnation: 2,
+            request: append(),
+            response: Some(Response::Append(Arc::new(AppendAnswer::Partial(None)))),
+        })
+        .unwrap();
+        let last = bad_partial_opt.len() - 1;
+        bad_partial_opt[last] = 2;
+        assert!(decode(&bad_partial_opt).is_none());
     }
 }
