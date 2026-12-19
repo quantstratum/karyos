@@ -646,6 +646,16 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
     let watchdog_budget = config
         .hard_deadline()
         .saturating_add(std::time::Duration::from_secs(10));
+    if std::time::Instant::now()
+        .checked_add(watchdog_budget)
+        .is_none()
+    {
+        let _ = writeln!(
+            err,
+            "karyos-bench soak: deadlines overflow system clock\n{usage}"
+        );
+        return ExitCode::from(2);
+    }
     let watchdog_handle = {
         let done = std::sync::Arc::clone(&watchdog_done);
         let mode_name = config.mode.name();
@@ -668,7 +678,7 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
                 if let Some(dir) = record_dir_copy {
                     let _ = writeln!(
                         stderr,
-                        "karyos-bench soak: timeout watchdog record_dir={}",
+                        "karyos-bench soak: timeout watchdog record_dir={} (any *.jsonl.partial file is incomplete evidence)",
                         dir.display()
                     );
                 }
@@ -706,6 +716,13 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
             );
             if let Some(path) = &outcome.record_path {
                 let _ = writeln!(out, "record={}", path.display());
+            }
+            if let Some(path) = &outcome.incomplete_record_path {
+                let _ = writeln!(
+                    err,
+                    "karyos-bench soak: incomplete_record={} (summary sync or commit failed; not valid evidence)",
+                    path.display()
+                );
             }
             if outcome.verdict.is_pass() {
                 ExitCode::SUCCESS

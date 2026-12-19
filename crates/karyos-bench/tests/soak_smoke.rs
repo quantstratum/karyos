@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 static PROCESS_FD_LOCK: Mutex<()> = Mutex::new(());
 
 use karyos_bench::soak::monitor::{
-    BASELINE_COUNTERS, CounterCell, CounterSnapshot, LOANS_OUTSTANDING, MonitorConfig,
-    MonitorState, SampleInput, Verdict, ZERO_COUNTERS,
+    BASELINE_COUNTERS, CounterCell, CounterSnapshot, FinalTotals, LOANS_OUTSTANDING, MonitorConfig,
+    MonitorState, SampleInput, Verdict, ZERO_COUNTERS, validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -130,10 +130,35 @@ fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
     );
 
     let record_path = outcome.record_path.expect("record path");
+    assert!(outcome.incomplete_record_path.is_none());
+    assert!(
+        record_path.to_string_lossy().ends_with(".jsonl"),
+        "expected committed .jsonl path, got {}",
+        record_path.display()
+    );
+    let dir_entries: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        dir_entries,
+        vec![record_path.clone()],
+        "no .jsonl.partial should remain after commit"
+    );
     let content = std::fs::read_to_string(&record_path).unwrap();
     let lines: Vec<&str> = content.lines().collect();
     assert!(lines.len() >= 4, "expected header, >=2 samples and summary");
     assert!(lines[0].contains("\"type\":\"header\""), "{}", lines[0]);
+    assert!(
+        lines[0].contains("\"sample_semantics\":\"approximate\""),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("100 ms"),
+        "header should document IPC child progress cadence: {}",
+        lines[0]
+    );
     assert!(lines[0].contains("\"warmup_secs\":0.500"), "{}", lines[0]);
     assert!(
         lines[0].contains("\"startup_timeout_secs\":"),
@@ -151,6 +176,7 @@ fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
     let last = lines.last().copied().unwrap_or("");
     assert!(last.contains("\"type\":\"summary\""), "{last}");
     assert!(last.contains("\"verdict\":\"pass\""), "{last}");
+    assert!(last.contains("\"totals\":\"coherent\""), "{last}");
     assert!(last.contains("\"publisher_digest\":\"0x"), "{last}");
     assert!(last.contains("\"subscriber_digest\":\"0x"), "{last}");
 }
@@ -202,6 +228,7 @@ fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
 #[test]
 fn stalled_embedded_subscriber_fails_with_stall_verdict_and_bounded_exit() {
     let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("stalled-embedded");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(15));
     cfg.seed = 9;
     cfg.startup_timeout = Duration::from_secs(3);
@@ -209,6 +236,7 @@ fn stalled_embedded_subscriber_fails_with_stall_verdict_and_bounded_exit() {
     cfg.stall_timeout = Duration::from_millis(500);
     cfg.drain_timeout = Duration::from_secs(2);
     cfg.shutdown_timeout = Duration::from_secs(3);
+    cfg.record_dir = Some(dir.0.clone());
     cfg.stall_subscriber_after = Some(25);
 
     let started = Instant::now();
@@ -232,6 +260,14 @@ fn stalled_embedded_subscriber_fails_with_stall_verdict_and_bounded_exit() {
         outcome.subscriber_digest, INITIAL_DIGEST,
         "failed run should report actual subscriber digest"
     );
+    let record_path = outcome.record_path.expect("committed failure record");
+    assert!(outcome.incomplete_record_path.is_none());
+    let content = std::fs::read_to_string(&record_path).unwrap();
+    let last = content.lines().last().unwrap_or("");
+    assert!(last.contains("\"type\":\"summary\""), "{last}");
+    assert!(last.contains("\"verdict\":\"stall\""), "{last}");
+    assert!(last.contains("\"totals\":\"approximate\""), "{last}");
+    assert!(!last.contains("\"verdict\":\"pass\""), "{last}");
 }
 
 #[cfg(target_os = "linux")]
@@ -805,22 +841,172 @@ fn monitor_enforces_loan_bounds_drain_equality_and_completeness() {
 }
 
 #[test]
-fn record_writer_creates_distinct_files_without_truncating_on_collision() {
+fn validate_final_totals_rejects_zero_count_byte_and_digest_mismatches() {
+    let ok = FinalTotals {
+        accepted: 100,
+        received: 100,
+        bytes_accepted: 64_000,
+        bytes_received: 64_000,
+        publisher_digest: 0x1234_5678_9abc_def0,
+        subscriber_digest: 0x1234_5678_9abc_def0,
+    };
+    validate_final_totals(&ok).unwrap();
+
+    let zero = FinalTotals {
+        accepted: 0,
+        received: 0,
+        bytes_accepted: 0,
+        bytes_received: 0,
+        ..ok
+    };
+    assert_eq!(
+        validate_final_totals(&zero).unwrap_err().code(),
+        "fail:zero_messages"
+    );
+
+    let count_mismatch = FinalTotals { received: 99, ..ok };
+    assert_eq!(
+        validate_final_totals(&count_mismatch).unwrap_err().code(),
+        "fail:count_mismatch"
+    );
+
+    let byte_mismatch = FinalTotals {
+        bytes_received: 63_999,
+        ..ok
+    };
+    assert_eq!(
+        validate_final_totals(&byte_mismatch).unwrap_err().code(),
+        "fail:byte_mismatch"
+    );
+
+    let digest_mismatch = FinalTotals {
+        subscriber_digest: 0xfeed_face_cafe_babe,
+        ..ok
+    };
+    assert_eq!(
+        validate_final_totals(&digest_mismatch).unwrap_err().code(),
+        "fail:digest_mismatch"
+    );
+}
+
+#[test]
+fn record_writer_stages_partial_commits_atomically_without_overwrite_and_handles_sync_failure() {
     let dir = TempDir::new("collision");
     let mut w1 = RecordWriter::create(&dir.0, "abc1234").unwrap();
-    w1.write_line("{\"first\":1}").unwrap();
     let mut w2 = RecordWriter::create(&dir.0, "abc1234").unwrap();
+    assert_ne!(w1.partial_path(), w2.partial_path());
+    assert!(
+        w1.partial_path()
+            .to_string_lossy()
+            .ends_with(".jsonl.partial")
+    );
+    assert!(
+        w2.partial_path()
+            .to_string_lossy()
+            .ends_with(".jsonl.partial")
+    );
+    assert!(w1.committed_path().is_none());
+
+    w1.write_line("{\"first\":1}").unwrap();
     w2.write_line("{\"second\":2}").unwrap();
 
-    assert_ne!(w1.path(), w2.path());
-    assert_eq!(
-        std::fs::read_to_string(w1.path()).unwrap().trim(),
-        "{\"first\":1}"
+    // Pre-create a colliding `.jsonl` with the exact target name that `w1`
+    // would otherwise pick, and verify atomic publication never clobbers it.
+    let expected_first_target = PathBuf::from(
+        w1.partial_path()
+            .to_string_lossy()
+            .strip_suffix(".partial")
+            .unwrap(),
     );
+    std::fs::write(&expected_first_target, "{\"existing\":true}\n").unwrap();
+
+    let p1 = w1.commit_summary("{\"type\":\"summary\",\"n\":1}").unwrap();
+    let p2 = w2.commit_summary("{\"type\":\"summary\",\"n\":2}").unwrap();
+
+    assert_ne!(p1, expected_first_target);
+    assert_ne!(p1, p2);
+    assert_eq!(w1.committed_path(), Some(p1.as_path()));
+    assert_eq!(w2.committed_path(), Some(p2.as_path()));
+    assert!(!w1.partial_path().exists());
+    assert!(!w2.partial_path().exists());
     assert_eq!(
-        std::fs::read_to_string(w2.path()).unwrap().trim(),
-        "{\"second\":2}"
+        std::fs::read_to_string(&expected_first_target)
+            .unwrap()
+            .trim(),
+        "{\"existing\":true}"
     );
+    assert!(
+        std::fs::read_to_string(&p1)
+            .unwrap()
+            .contains("\"first\":1")
+    );
+    assert!(
+        std::fs::read_to_string(&p2)
+            .unwrap()
+            .contains("\"second\":2")
+    );
+
+    // Injected sync failure leaves `.jsonl.partial` and never publishes `.jsonl`.
+    let sync_dir = TempDir::new("sync-fail");
+    let mut w_fail = RecordWriter::create(&sync_dir.0, "abc1234").unwrap();
+    w_fail.write_line("{\"type\":\"header\"}").unwrap();
+    let err = w_fail
+        .commit_summary_with("{\"type\":\"summary\",\"verdict\":\"pass\"}", |_| {
+            Err(std::io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
+    assert!(err.contains("sync record file"), "{err}");
+    assert!(w_fail.committed_path().is_none());
+    assert!(w_fail.partial_path().exists());
+    let entries: Vec<_> = std::fs::read_dir(&sync_dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![w_fail.partial_path().to_path_buf()]);
+    assert!(
+        entries
+            .iter()
+            .all(|p| !p.to_string_lossy().ends_with(".jsonl")),
+        "sync failure must never expose a .jsonl file: {entries:?}"
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn injected_record_sync_failure_prevents_pass_and_hides_incomplete_path_from_record_path() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("e2e-sync-fail");
+    let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(2));
+    cfg.seed = 17;
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.stall_timeout = Duration::from_secs(5);
+    cfg.record_dir = Some(dir.0.clone());
+    cfg.fail_record_sync = true;
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:record_write",
+        "{}",
+        outcome.verdict
+    );
+    assert!(!outcome.verdict.is_pass());
+    assert!(
+        outcome.record_path.is_none(),
+        "failed sync must never expose a valid record_path"
+    );
+    let partial = outcome
+        .incomplete_record_path
+        .expect("incomplete_record_path should name the partial file");
+    assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
+    assert!(partial.exists());
+
+    let files: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![partial]);
 }
 
 #[test]
@@ -953,6 +1139,33 @@ fn soak_cli_runs_embedded_mode_and_refuses_missing_duration() {
     .unwrap();
     assert_eq!(missing_status.code(), Some(2), "{missing_status:?}");
 
+    // Overflowing duration must be refused cleanly with exit code 2.
+    let (overflow_status, _, overflow_stderr) = run_command_bounded(
+        std::process::Command::new(bin).args([
+            "soak",
+            "--mode",
+            "embedded",
+            "--duration",
+            "10000000000000h",
+        ]),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        overflow_status.code(),
+        Some(2),
+        "{overflow_status:?} stderr={overflow_stderr}"
+    );
+    assert!(
+        overflow_stderr.contains("overflow"),
+        "expected overflow error, got: {overflow_stderr}"
+    );
+
+    // Library-level huge deadline that overflows Instant must return Err rather than panic.
+    let huge_cfg = SoakConfig::new(SoakMode::Embedded, Duration::MAX);
+    let huge_err = run(&huge_cfg).unwrap_err();
+    assert!(huge_err.contains("overflow"), "{huge_err}");
+
     // Duration shorter than default 2s warmup must return invalid, never pass.
     let (vacuous_status, vacuous_stdout, _) = run_command_bounded(
         std::process::Command::new(bin).args([
@@ -1002,6 +1215,7 @@ fn soak_cli_runs_embedded_mode_and_refuses_missing_duration() {
 #[test]
 fn soak_cli_absolute_watchdog_fires_without_deadlock_when_run_hangs() {
     let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = TempDir::new("watchdog");
     let bin = env!("CARGO_BIN_EXE_karyos-bench");
 
     // Hard deadline = 4 * 100ms = 400ms; watchdog fires at 400ms + 10s = 10.4s.
@@ -1023,7 +1237,9 @@ fn soak_cli_absolute_watchdog_fires_without_deadlock_when_run_hangs() {
                 "100ms",
                 "--sample-interval",
                 "100ms",
+                "--record",
             ])
+            .arg(&dir.0)
             .env("KARYOS_BENCH_SOAK_TEST_HANG_MS", "30000"),
         Duration::from_secs(16),
     )
@@ -1040,8 +1256,25 @@ fn soak_cli_absolute_watchdog_fires_without_deadlock_when_run_hangs() {
         "expected watchdog message on stderr, got: {stderr}"
     );
     assert!(
+        stderr.contains("*.jsonl.partial"),
+        "expected incomplete partial hint on stderr, got: {stderr}"
+    );
+    assert!(
         !stdout.contains("verdict=pass"),
         "watchdog exit must never report pass: {stdout}"
+    );
+    assert!(
+        !stdout.contains("record="),
+        "watchdog exit must never report a valid record path: {stdout}"
+    );
+    let committed: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".jsonl"))
+        .collect();
+    assert!(
+        committed.is_empty(),
+        "watchdog kill must never leave a committed .jsonl file: {committed:?}"
     );
     assert!(
         elapsed <= Duration::from_secs(15),

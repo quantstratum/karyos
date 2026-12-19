@@ -207,6 +207,68 @@ impl CounterSnapshot {
     }
 }
 
+/// Exact final message, byte and digest totals reported by publisher and
+/// subscriber after quiescent drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalTotals {
+    /// Total messages accepted by the publisher.
+    pub accepted: u64,
+    /// Total verified messages received by the subscriber.
+    pub received: u64,
+    /// Total payload bytes accepted by the publisher.
+    pub bytes_accepted: u64,
+    /// Total verified payload bytes received by the subscriber.
+    pub bytes_received: u64,
+    /// Rolling digest computed by the publisher.
+    pub publisher_digest: u64,
+    /// Rolling digest computed by the subscriber.
+    pub subscriber_digest: u64,
+}
+
+/// Validates that quiescent publisher and subscriber final totals are non-zero
+/// and agree on message count, payload byte count and rolling digest.
+///
+/// # Errors
+///
+/// Returns a failing [`Verdict`] with rule `zero_messages`, `count_mismatch`,
+/// `byte_mismatch` or `digest_mismatch`.
+pub fn validate_final_totals(totals: &FinalTotals) -> Result<(), Verdict> {
+    if totals.accepted == 0 {
+        return Err(Verdict::Fail {
+            rule: "zero_messages",
+            detail: "no messages were accepted during the soak run".to_string(),
+        });
+    }
+    if totals.received != totals.accepted {
+        return Err(Verdict::Fail {
+            rule: "count_mismatch",
+            detail: format!(
+                "received {} did not equal accepted {}",
+                totals.received, totals.accepted
+            ),
+        });
+    }
+    if totals.bytes_received != totals.bytes_accepted {
+        return Err(Verdict::Fail {
+            rule: "byte_mismatch",
+            detail: format!(
+                "received {} bytes did not equal accepted {} bytes",
+                totals.bytes_received, totals.bytes_accepted
+            ),
+        });
+    }
+    if totals.subscriber_digest != totals.publisher_digest {
+        return Err(Verdict::Fail {
+            rule: "digest_mismatch",
+            detail: format!(
+                "subscriber digest 0x{:016x} differed from publisher digest 0x{:016x}",
+                totals.subscriber_digest, totals.publisher_digest
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Client-side health counters collected at the end of a soak run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientStats {
@@ -711,7 +773,7 @@ impl MonitorState {
                 .as_millis(),
         )
         .unwrap_or(i128::MAX);
-        let diff_ms = wall_delta_ms.saturating_sub(mono_ms).abs();
+        let diff_ms = wall_delta_ms.saturating_sub(mono_ms).saturating_abs();
         if wall_delta_ms < -5_000 || diff_ms > divergence_bound_ms {
             return Err(Verdict::Invalid {
                 detail: format!(

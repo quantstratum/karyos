@@ -149,7 +149,8 @@ impl ChildGuard {
         let reader = thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(at) = line.find(PROGRESS_PREFIX)
-                    && let Some(rest) = line.get(at + PROGRESS_PREFIX.len()..)
+                    && let Some(start) = at.checked_add(PROGRESS_PREFIX.len())
+                    && let Some(rest) = line.get(start..)
                 {
                     let mut parts = rest.split_whitespace();
                     if let (Some(r), Some(b), Some(f), Some(d)) =
@@ -167,7 +168,8 @@ impl ChildGuard {
                         progress_bg.digest.store(digest, Ordering::Release);
                     }
                 } else if let Some(at) = line.find(DONE_PREFIX)
-                    && let Some(rest) = line.get(at + DONE_PREFIX.len()..)
+                    && let Some(start) = at.checked_add(DONE_PREFIX.len())
+                    && let Some(rest) = line.get(start..)
                     && let Some(done) = parse_done_line(rest)
                 {
                     progress_bg.received.store(done.received, Ordering::Release);
@@ -178,7 +180,8 @@ impl ChildGuard {
                     progress_bg.digest.store(done.digest, Ordering::Release);
                     let _ = tx.send(ChildEvent::Done(done));
                 } else if let Some(at) = line.find(ERROR_PREFIX)
-                    && let Some(rest) = line.get(at + ERROR_PREFIX.len()..)
+                    && let Some(start) = at.checked_add(ERROR_PREFIX.len())
+                    && let Some(rest) = line.get(start..)
                 {
                     let (rule, detail) = rest.split_once(' ').unwrap_or((rest, "child error"));
                     let _ = tx.send(ChildEvent::Error {

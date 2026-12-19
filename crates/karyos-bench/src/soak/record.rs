@@ -107,6 +107,18 @@ pub fn json_opt_f64(value: Option<f64>) -> String {
     }
 }
 
+/// Sample semantics tag written to the header.
+pub const SAMPLE_SEMANTICS: &str = "approximate";
+
+/// Explanation of periodic sample semantics written to the header.
+pub const SAMPLE_SEMANTICS_DETAIL: &str = "periodic sample fields are independent atomic reads taken near one sample instant and are not cross-comparable within a row; embedded subscriber publishes per poll batch of up to 64 messages and ipc-process child reports progress every 100 ms";
+
+/// Summary totals semantics when both sides come from workers' exact final reports.
+pub const TOTALS_COHERENT: &str = "coherent";
+
+/// Summary totals semantics when one or both sides fell back to live atomics.
+pub const TOTALS_APPROXIMATE: &str = "approximate";
+
 /// Header fields for a soak JSONL record file.
 #[derive(Debug, Clone)]
 pub struct HeaderRecord<'a> {
@@ -149,7 +161,7 @@ impl HeaderRecord<'_> {
     #[must_use]
     pub fn to_json_line(&self) -> String {
         format!(
-            "{{\"type\":\"header\",\"host\":{},\"os\":{},\"arch\":{},\"cpu\":{},\"cores\":{},\"profile\":{},\"commit\":{},\"environment\":{},\"qualification\":{},\"build_info\":{},\"mode\":{},\"seed\":{},\"duration_secs\":{:.3},\"term_length\":{},\"target_rate\":{},\"idle_strategy\":{},\"warmup_secs\":{:.3},\"startup_timeout_secs\":{:.3},\"stall_secs\":{:.3},\"drain_timeout_secs\":{:.3},\"shutdown_timeout_secs\":{:.3},\"sample_interval_secs\":{:.3},\"rss_slack_bytes\":{},\"determinism\":{},\"unavailable_metrics\":{},\"covers\":{},\"does_not_cover\":{}}}",
+            "{{\"type\":\"header\",\"host\":{},\"os\":{},\"arch\":{},\"cpu\":{},\"cores\":{},\"profile\":{},\"commit\":{},\"environment\":{},\"qualification\":{},\"build_info\":{},\"mode\":{},\"seed\":{},\"duration_secs\":{:.3},\"term_length\":{},\"target_rate\":{},\"idle_strategy\":{},\"warmup_secs\":{:.3},\"startup_timeout_secs\":{:.3},\"stall_secs\":{:.3},\"drain_timeout_secs\":{:.3},\"shutdown_timeout_secs\":{:.3},\"sample_interval_secs\":{:.3},\"rss_slack_bytes\":{},\"sample_semantics\":{},\"sample_semantics_detail\":{},\"determinism\":{},\"unavailable_metrics\":{},\"covers\":{},\"does_not_cover\":{}}}",
             json_string(&self.labels.host),
             json_string(self.labels.os),
             json_string(self.labels.arch),
@@ -173,6 +185,8 @@ impl HeaderRecord<'_> {
             self.shutdown_timeout_secs,
             self.sample_interval_secs,
             self.rss_slack_bytes,
+            json_string(SAMPLE_SEMANTICS),
+            json_string(SAMPLE_SEMANTICS_DETAIL),
             json_string(
                 "seed fixes payload lengths and contents while timing is not deterministic"
             ),
@@ -184,6 +198,11 @@ impl HeaderRecord<'_> {
 }
 
 /// One interval sample line written during a soak run.
+///
+/// Live progress counters in a sample row are independent atomic reads taken
+/// adjacently near one sample instant and are not cross-comparable within a
+/// row. In embedded mode the subscriber updates them per poll batch (up to 64
+/// messages), and in Linux IPC mode the child reports progress every 100 ms.
 #[derive(Debug, Clone)]
 pub struct SampleRecord<'a> {
     /// Elapsed monotonic seconds since run start.
@@ -264,10 +283,16 @@ impl SampleRecord<'_> {
 }
 
 /// Final summary record written at the end of a soak run.
+///
+/// `totals` is `"coherent"` only when both publisher and subscriber totals
+/// come from the workers' exact post-drain final reports, and `"approximate"`
+/// when a failed or timed-out run falls back to live atomic counters.
 #[derive(Debug, Clone)]
 pub struct SummaryRecord<'a> {
     /// Final verdict.
     pub verdict: &'a Verdict,
+    /// Whether totals and digests are `"coherent"` or `"approximate"`.
+    pub totals: &'a str,
     /// Achieved run duration in seconds.
     pub achieved_duration_secs: f64,
     /// Total accepted messages.
@@ -315,9 +340,10 @@ impl SummaryRecord<'_> {
     #[must_use]
     pub fn to_json_line(&self) -> String {
         format!(
-            "{{\"type\":\"summary\",\"verdict\":{},\"verdict_detail\":{},\"achieved_duration_secs\":{:.3},\"accepted\":{},\"received\":{},\"bytes_accepted\":{},\"bytes_received\":{},\"fragmented_received\":{},\"publisher_digest\":{},\"subscriber_digest\":{},\"back_pressured\":{},\"admin_action\":{},\"not_connected\":{},\"stream_floor_delta\":{},\"term_rotations_estimate\":{},\"offered_rate\":{},\"achieved_rate_mean\":{:.3},\"interval_rate_min\":{},\"interval_rate_max\":{},\"rss_first_bytes\":{},\"rss_last_bytes\":{},\"rss_max_bytes\":{},\"rss_slope_bytes_per_sec\":{},\"alloc_count_build\":{},\"unavailable_metrics\":{},\"covers\":{},\"does_not_cover\":{}}}",
+            "{{\"type\":\"summary\",\"verdict\":{},\"verdict_detail\":{},\"totals\":{},\"achieved_duration_secs\":{:.3},\"accepted\":{},\"received\":{},\"bytes_accepted\":{},\"bytes_received\":{},\"fragmented_received\":{},\"publisher_digest\":{},\"subscriber_digest\":{},\"back_pressured\":{},\"admin_action\":{},\"not_connected\":{},\"stream_floor_delta\":{},\"term_rotations_estimate\":{},\"offered_rate\":{},\"achieved_rate_mean\":{:.3},\"interval_rate_min\":{},\"interval_rate_max\":{},\"rss_first_bytes\":{},\"rss_last_bytes\":{},\"rss_max_bytes\":{},\"rss_slope_bytes_per_sec\":{},\"alloc_count_build\":{},\"unavailable_metrics\":{},\"covers\":{},\"does_not_cover\":{}}}",
             json_string(&self.verdict.code()),
             json_string(self.verdict.detail()),
+            json_string(self.totals),
             self.achieved_duration_secs,
             self.accepted,
             self.received,
@@ -352,24 +378,38 @@ impl SummaryRecord<'_> {
 }
 
 /// Streaming JSONL file writer for one soak run.
+///
+/// Writes into a new same-directory `*.jsonl.partial` file while the run is in
+/// progress and atomically publishes `*.jsonl` without overwrite via
+/// `hard_link` only after the terminal summary line is flushed and synced via
+/// `sync_data`. If the run is interrupted or sync/commit fails, only the
+/// `*.jsonl.partial` file remains on disk as clearly incomplete evidence.
 #[derive(Debug)]
 pub struct RecordWriter {
-    path: PathBuf,
+    dir: PathBuf,
+    secs: u64,
+    pid: u32,
+    safe_commit: String,
+    initial_attempt: u64,
+    partial_path: PathBuf,
+    committed_path: Option<PathBuf>,
     writer: BufWriter<File>,
 }
 
 impl RecordWriter {
-    /// Creates `<dir>/soak-<unix_secs>-<pid>-<commit>.jsonl`.
+    /// Creates a new `<dir>/soak-<unix_secs>-<pid>[-<attempt>]-<commit>.jsonl.partial`
+    /// file in `dir` without overwriting any existing file.
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory or file cannot be created.
+    /// Returns an error if the directory or partial file cannot be created.
     pub fn create(dir: &Path, commit: &str) -> Result<Self, String> {
         std::fs::create_dir_all(dir)
             .map_err(|cause| format!("create record directory {}: {cause}", dir.display()))?;
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
+        let pid = std::process::id();
         let safe_commit: String = commit
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -381,62 +421,145 @@ impl RecordWriter {
             safe_commit
         };
         for attempt in 0u64..10_000 {
-            let file_name = if attempt == 0 {
-                format!("soak-{secs}-{}-{safe_commit}.jsonl", std::process::id())
-            } else {
-                format!(
-                    "soak-{secs}-{}-{attempt}-{safe_commit}.jsonl",
-                    std::process::id()
-                )
-            };
-            let path = dir.join(file_name);
-            match OpenOptions::new().create_new(true).write(true).open(&path) {
+            let file_name = format!(
+                "{}.jsonl.partial",
+                record_stem(secs, pid, attempt, &safe_commit)
+            );
+            let partial_path = dir.join(file_name);
+            match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&partial_path)
+            {
                 Ok(file) => {
                     return Ok(Self {
-                        path,
+                        dir: dir.to_path_buf(),
+                        secs,
+                        pid,
+                        safe_commit,
+                        initial_attempt: attempt,
+                        partial_path,
+                        committed_path: None,
                         writer: BufWriter::new(file),
                     });
                 }
                 Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(cause) => {
-                    return Err(format!("open record file {}: {cause}", path.display()));
+                    return Err(format!(
+                        "open partial record file {}: {cause}",
+                        partial_path.display()
+                    ));
                 }
             }
         }
         Err(format!(
-            "exhausted unique record file names in {}",
+            "exhausted unique partial record file names in {}",
             dir.display()
         ))
     }
 
-    /// Path of the JSONL file being written.
+    /// Path of the uncommitted `*.jsonl.partial` staging file.
     #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn partial_path(&self) -> &Path {
+        &self.partial_path
     }
 
-    /// Writes one JSONL line and flushes it so interrupted runs retain evidence.
+    /// Path of the durably published `*.jsonl` file after [`Self::commit_summary`]
+    /// succeeds, or `None` while still partial or after a failed commit.
+    #[must_use]
+    pub fn committed_path(&self) -> Option<&Path> {
+        self.committed_path.as_deref()
+    }
+
+    /// Writes one JSONL line and flushes it to the `*.jsonl.partial` file so
+    /// interrupted runs retain diagnostic history without exposing a `*.jsonl`
+    /// file.
     ///
     /// # Errors
     ///
     /// Returns an error if writing or flushing fails.
     pub fn write_line(&mut self, line: &str) -> Result<(), String> {
+        if self.committed_path.is_some() {
+            return Err("cannot write to an already committed record file".to_string());
+        }
         writeln!(self.writer, "{line}")
             .and_then(|()| self.writer.flush())
-            .map_err(|cause| format!("write record file {}: {cause}", self.path.display()))
+            .map_err(|cause| format!("write record file {}: {cause}", self.partial_path.display()))
     }
 
-    /// Writes the final summary JSONL line, flushes the buffer, and syncs file
-    /// data to storage so the terminal verdict is durable.
+    /// Writes the terminal summary JSONL line, flushes and syncs the file via
+    /// `sync_data`, and atomically publishes a non-overwriting `*.jsonl` file
+    /// in the same directory.
+    ///
+    /// On any write, flush, sync or publication error, no `*.jsonl` file is
+    /// exposed and the `*.jsonl.partial` file remains on disk as incomplete
+    /// evidence.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing, flushing or syncing fails.
-    pub fn write_summary_line(&mut self, line: &str) -> Result<(), String> {
+    /// Returns an error if writing, flushing, syncing or atomic publication
+    /// fails.
+    pub fn commit_summary(&mut self, line: &str) -> Result<PathBuf, String> {
+        self.commit_summary_with(line, File::sync_data)
+    }
+
+    /// Like [`Self::commit_summary`], with a caller-supplied sync step for
+    /// controlled sync-failure testing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, flushing, `sync_fn` or atomic publication
+    /// fails.
+    pub fn commit_summary_with<F>(&mut self, line: &str, sync_fn: F) -> Result<PathBuf, String>
+    where
+        F: FnOnce(&File) -> std::io::Result<()>,
+    {
+        if self.committed_path.is_some() {
+            return Err("record file already committed".to_string());
+        }
         self.write_line(line)?;
-        self.writer
-            .get_ref()
-            .sync_data()
-            .map_err(|cause| format!("sync record file {}: {cause}", self.path.display()))
+        sync_fn(self.writer.get_ref()).map_err(|cause| {
+            format!("sync record file {}: {cause}", self.partial_path.display())
+        })?;
+
+        for offset in 0u64..10_000 {
+            let attempt = self.initial_attempt.saturating_add(offset);
+            let final_path = self.dir.join(format!(
+                "{}.jsonl",
+                record_stem(self.secs, self.pid, attempt, &self.safe_commit)
+            ));
+            // `hard_link` is atomic and fails with `AlreadyExists` instead of
+            // clobbering an existing `.jsonl` file, avoiding any check-then-replace race.
+            match std::fs::hard_link(&self.partial_path, &final_path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&self.partial_path);
+                    if let Ok(dir_file) = File::open(&self.dir) {
+                        let _ = dir_file.sync_all();
+                    }
+                    self.committed_path = Some(final_path.clone());
+                    return Ok(final_path);
+                }
+                Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(cause) => {
+                    return Err(format!(
+                        "publish record file {} from {}: {cause}",
+                        final_path.display(),
+                        self.partial_path.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "exhausted unique final record file names in {}",
+            self.dir.display()
+        ))
+    }
+}
+
+fn record_stem(secs: u64, pid: u32, attempt: u64, safe_commit: &str) -> String {
+    if attempt == 0 {
+        format!("soak-{secs}-{pid}-{safe_commit}")
+    } else {
+        format!("soak-{secs}-{pid}-{attempt}-{safe_commit}")
     }
 }

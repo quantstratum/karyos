@@ -29,19 +29,36 @@
 //! term count limit. Fault injection hooks exist only under
 //! `cfg(feature = "test-hooks")` and are refused in release builds.
 //!
+//! # Sample and summary semantics
+//!
+//! - Periodic `"type":"sample"` rows record approximate live progress counters
+//!   read adjacently near one sample instant before counter and process
+//!   sampling. Those fields are independent atomic reads and are not
+//!   cross-comparable within a row: in `embedded` mode the subscriber publishes
+//!   live counts per poll batch (up to 64 messages), and in `ipc-process` mode
+//!   the child process reports progress every 100 ms.
+//! - The terminal `"type":"summary"` row records `"totals":"coherent"` only
+//!   when both publisher and subscriber counts, bytes and digests come from
+//!   the workers' exact post-drain final reports (required for
+//!   `"verdict":"pass"`). When a failed or timed-out run falls back to live
+//!   atomics, `"totals":"approximate"` is recorded instead.
+//!
 //! # Evidence validity
 //!
-//! - The terminal `"type":"summary"` line is written and synced via
-//!   `sync_data` when the run completes. A JSONL record file that ends without
-//!   a `"type":"summary"` line (for example after an absolute CLI watchdog
-//!   exit or host crash) is NOT a pass and must be treated as incomplete or
-//!   timed out.
-//! - Only `"verdict":"pass"` in the `"type":"summary"` line is a passing
-//!   result. `"invalid"`, `"timeout"`, `"stall"` and `"fail:*"` are never
-//!   passes.
-//! - Inspect `"unavailable_metrics"`, `"build_info"`, `"alloc_count_build"`,
-//!   `"covers"` and `"does_not_cover"` alongside the verdict; functional soak
-//!   evidence is separate from hardware performance qualification.
+//! - Evidence is staged in a new same-directory `*.jsonl.partial` file while
+//!   the run executes. The stable `*.jsonl` path is published atomically
+//!   without overwrite only after the terminal `"type":"summary"` line is
+//!   flushed and synced via `sync_data`.
+//! - A `*.jsonl.partial` file (left after an absolute CLI watchdog kill,
+//!   host crash, or failed sync/commit) is incomplete evidence and is never a
+//!   valid pass.
+//! - Only `"verdict":"pass"` in a published `*.jsonl` file's `"type":"summary"`
+//!   line is a passing result. `"invalid"`, `"timeout"`, `"stall"` and
+//!   `"fail:*"` are never passes.
+//! - Inspect `"sample_semantics"`, `"totals"`, `"unavailable_metrics"`,
+//!   `"build_info"`, `"alloc_count_build"`, `"covers"` and `"does_not_cover"`
+//!   alongside the verdict; functional soak evidence is separate from hardware
+//!   performance qualification.
 
 #[cfg(target_os = "linux")]
 pub mod ipc;
@@ -70,11 +87,13 @@ use karyos_sys::term::TermId;
 use crate::env::Labels;
 
 use self::monitor::{
-    ClientStats, CounterSnapshot, MonitorConfig, MonitorState, ResourceSummary, SampleInput,
-    Verdict,
+    ClientStats, CounterSnapshot, FinalTotals, MonitorConfig, MonitorState, ResourceSummary,
+    SampleInput, Verdict, validate_final_totals,
 };
 use self::oracle::{INITIAL_DIGEST, MAX_FRAGMENTED_BYTES, Oracle, advance_digest, fill_payload};
-use self::record::{HeaderRecord, RecordWriter, SampleRecord, SummaryRecord};
+use self::record::{
+    HeaderRecord, RecordWriter, SampleRecord, SummaryRecord, TOTALS_APPROXIMATE, TOTALS_COHERENT,
+};
 use self::resources::{RequiredResourceMetrics, sample_process, unavailable_platform_metrics};
 
 /// Default stream term length in bytes (64 KiB for frequent term rotation).
@@ -238,6 +257,9 @@ pub struct SoakConfig {
     /// Test-only fault hook that overrides the subscriber oracle seed.
     #[cfg(feature = "test-hooks")]
     pub subscriber_seed_override: Option<u64>,
+    /// Test-only fault hook that injects a sync failure when committing evidence.
+    #[cfg(feature = "test-hooks")]
+    pub fail_record_sync: bool,
 }
 
 impl SoakConfig {
@@ -263,6 +285,8 @@ impl SoakConfig {
             stall_subscriber_after: None,
             #[cfg(feature = "test-hooks")]
             subscriber_seed_override: None,
+            #[cfg(feature = "test-hooks")]
+            fail_record_sync: false,
         }
     }
 
@@ -341,8 +365,12 @@ pub struct SoakOutcome {
     pub achieved_rate_mean: f64,
     /// Resource summary.
     pub resources: ResourceSummary,
-    /// Path of the written JSONL evidence file when `--record` was set.
+    /// Path of the durably committed `*.jsonl` evidence file when `--record`
+    /// was set and summary sync/commit succeeded.
     pub record_path: Option<PathBuf>,
+    /// Path of the uncommitted `*.jsonl.partial` staging file when `--record`
+    /// was set and summary sync/commit failed. Never treat as valid evidence.
+    pub incomplete_record_path: Option<PathBuf>,
 }
 
 /// Parses a duration string with `ms`, `s`, `m` or `h` suffix.
@@ -389,6 +417,9 @@ pub fn run(config: &SoakConfig) -> Result<SoakOutcome, String> {
     }
     if config.sample_interval.is_zero() {
         return Err("sample interval must be positive".to_string());
+    }
+    if Instant::now().checked_add(config.hard_deadline()).is_none() {
+        return Err("hard deadline overflowed clock".to_string());
     }
     let _ = TermLength::try_new(config.term_length)
         .map_err(|cause| format!("invalid term length {}: {cause}", config.term_length))?;
@@ -506,7 +537,7 @@ fn stream_config(term_length: u32) -> Result<StreamConfig, String> {
 
 fn drain_error_log_cursor(reader: &ErrorLogReader) -> u64 {
     let mut cursor = 0u64;
-    loop {
+    for _ in 0..1024u32 {
         let scan = reader.scan(&mut cursor, |_| {});
         if scan.delivered == 0 {
             break;
@@ -517,13 +548,28 @@ fn drain_error_log_cursor(reader: &ErrorLogReader) -> u64 {
 
 fn drain_loss_report_cursor(reader: &LossReportReader) -> u64 {
     let mut cursor = 0u64;
-    loop {
+    for _ in 0..1024u32 {
         let scan = reader.scan(&mut cursor, |_, _| {});
         if scan.delivered == 0 {
             break;
         }
     }
     cursor
+}
+
+fn commit_summary_record(
+    writer: &mut RecordWriter,
+    summary_line: &str,
+    config: &SoakConfig,
+) -> Result<PathBuf, String> {
+    #[cfg(feature = "test-hooks")]
+    if config.fail_record_sync {
+        return writer.commit_summary_with(summary_line, |_| {
+            Err(std::io::Error::other("injected record sync failure"))
+        });
+    }
+    let _ = config;
+    writer.commit_summary(summary_line)
 }
 
 fn check_diagnostics(
@@ -706,6 +752,13 @@ fn join_bounded<T: Send + 'static>(
 }
 
 fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
+    let run_start = Instant::now();
+    let hard_cap = run_start
+        .checked_add(config.hard_deadline())
+        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
+    let startup_deadline = run_start
+        .checked_add(config.startup_timeout)
+        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
     let labels = Labels::detect();
     let unavailable = unavailable_platform_metrics();
     let sconfig = stream_config(config.term_length)?;
@@ -781,7 +834,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     });
 
     let (pub_conductor, sub_conductor, counters, error_log, loss_report) =
-        match setup_rx.recv_timeout(config.startup_timeout) {
+        match setup_rx.recv_timeout(startup_deadline.saturating_duration_since(Instant::now())) {
             Ok(setup) => setup,
             Err(_) => {
                 duty_stop.store(true, Ordering::Release);
@@ -1144,13 +1197,6 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     };
 
     // Main monitor loop.
-    let run_start = Instant::now();
-    let hard_cap = run_start
-        .checked_add(config.hard_deadline())
-        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
-    let startup_deadline = run_start
-        .checked_add(config.startup_timeout)
-        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
     let primary_pid = std::process::id();
 
     let mut verdict = Verdict::Pass;
@@ -1266,7 +1312,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             last_received = cur_received;
             last_received_at = check_now;
         }
-        if check_now.duration_since(last_accepted_at) > config.stall_timeout {
+        if check_now.saturating_duration_since(last_accepted_at) > config.stall_timeout {
             verdict = Verdict::Stall {
                 detail: format!(
                     "publisher stalled at {cur_accepted} accepted messages for over {} ms",
@@ -1275,7 +1321,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             };
             break;
         }
-        if check_now.duration_since(last_received_at) > config.stall_timeout {
+        if check_now.saturating_duration_since(last_received_at) > config.stall_timeout {
             verdict = Verdict::Stall {
                 detail: format!(
                     "subscriber stalled at {cur_received} received messages for over {} ms",
@@ -1285,32 +1331,44 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             break;
         }
 
-        if check_now.duration_since(last_sample_mono) >= config.sample_interval {
-            let mono_delta = check_now.duration_since(last_sample_mono);
+        if check_now.saturating_duration_since(last_sample_mono) >= config.sample_interval {
+            // Read all live progress counters adjacently at the common sample
+            // instant before counter capture and process resource sampling.
+            let sample_elapsed = check_now.saturating_duration_since(active_start);
+            let sample_accepted = pub_live.accepted.load(Ordering::Acquire);
+            let sample_bytes_accepted = pub_live.bytes.load(Ordering::Acquire);
+            let sample_back_pressured = pub_live.back_pressured.load(Ordering::Acquire);
+            let sample_admin_action = pub_live.admin_action.load(Ordering::Acquire);
+            let sample_not_connected = pub_live.not_connected.load(Ordering::Acquire);
+            let sample_received = sub_live.received.load(Ordering::Acquire);
+            let sample_bytes_received = sub_live.bytes.load(Ordering::Acquire);
+            let sample_fragmented_received = sub_live.fragmented.load(Ordering::Acquire);
+
+            let mono_delta = check_now.saturating_duration_since(last_sample_mono);
             let wall_now = SystemTime::now();
             let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
             let snap = CounterSnapshot::capture(&counters);
             let res = [sample_process(primary_pid)];
 
             let dt_secs = mono_delta.as_secs_f64().max(f64::MIN_POSITIVE);
-            let delta_recv = cur_received.saturating_sub(prev_sample_received);
+            let delta_recv = sample_received.saturating_sub(prev_sample_received);
             let rate = (delta_recv as f64) / dt_secs;
             interval_rate_min = Some(interval_rate_min.map_or(rate, |m| m.min(rate)));
             interval_rate_max = Some(interval_rate_max.map_or(rate, |m| m.max(rate)));
-            prev_sample_received = cur_received;
+            prev_sample_received = sample_received;
 
             if let Some(w) = writer.as_mut() {
                 let rec = SampleRecord {
-                    elapsed_secs: active_start.elapsed().as_secs_f64(),
-                    accepted: cur_accepted,
-                    received: cur_received,
-                    bytes_accepted: pub_live.bytes.load(Ordering::Acquire),
-                    bytes_received: sub_live.bytes.load(Ordering::Acquire),
-                    fragmented_received: sub_live.fragmented.load(Ordering::Acquire),
+                    elapsed_secs: sample_elapsed.as_secs_f64(),
+                    accepted: sample_accepted,
+                    received: sample_received,
+                    bytes_accepted: sample_bytes_accepted,
+                    bytes_received: sample_bytes_received,
+                    fragmented_received: sample_fragmented_received,
                     interval_rate: rate,
-                    back_pressured: pub_live.back_pressured.load(Ordering::Acquire),
-                    admin_action: pub_live.admin_action.load(Ordering::Acquire),
-                    not_connected: pub_live.not_connected.load(Ordering::Acquire),
+                    back_pressured: sample_back_pressured,
+                    admin_action: sample_admin_action,
+                    not_connected: sample_not_connected,
                     stream_head: snap.value("stream head"),
                     stream_floor: snap.value("stream floor"),
                     subscriber_position: snap.subscriber_position().map(|(_, v)| v),
@@ -1334,7 +1392,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             }
             if let Some(mon) = monitor_opt.as_mut() {
                 let input = SampleInput {
-                    elapsed: active_start.elapsed(),
+                    elapsed: sample_elapsed,
                     mono_delta,
                     wall_delta_ms,
                     counters: &snap,
@@ -1410,60 +1468,66 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let active_secs = active_start.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
 
     let mut stream_floor_delta = 0u64;
-    if verdict.is_pass()
-        && let (Some(pf), Some(sf)) = (&pub_final, &sub_final)
-    {
-        if let Ok(cause) = duty_err_rx.try_recv() {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
-        } else if pf.accepted == 0 {
-            verdict = Verdict::Fail {
-                rule: "zero_messages",
-                detail: "no messages were accepted during the soak run".to_string(),
-            };
-        } else if sf.received != pf.accepted {
-            verdict = Verdict::Fail {
-                rule: "count_mismatch",
-                detail: format!(
-                    "received {} did not equal accepted {}",
-                    sf.received, pf.accepted
-                ),
-            };
-        } else if sf.digest != pf.digest {
-            verdict = Verdict::Fail {
-                rule: "digest_mismatch",
-                detail: format!(
-                    "subscriber digest {} differed from publisher digest {}",
-                    sf.digest, pf.digest
-                ),
-            };
-        } else if let Err(v) = pf.client_stats.check_zero("publisher") {
-            verdict = v;
-        } else if let Err(v) = sf.client_stats.check_zero("subscriber") {
-            verdict = v;
-        } else if let Err(v) = check_diagnostics(
-            &error_log,
-            &mut error_cursor,
-            &loss_report,
-            &mut loss_cursor,
-        ) {
-            verdict = v;
-        } else if let Some(mon) = monitor_opt.as_ref() {
-            let flush_deadline = Instant::now()
-                .checked_add(Duration::from_millis(250))
-                .map_or(hard_cap, |d| d.min(hard_cap));
-            match wait_for_positions_flush(&counters, flush_deadline)
-                .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid]))
-            {
-                Ok(delta) => stream_floor_delta = delta,
-                Err(v) => verdict = v,
+    if verdict.is_pass() {
+        match (&pub_final, &sub_final) {
+            (Some(pf), Some(sf)) => {
+                if let Ok(cause) = duty_err_rx.try_recv() {
+                    verdict = Verdict::Fail {
+                        rule: "duty_error",
+                        detail: cause,
+                    };
+                } else if let Err(v) = validate_final_totals(&FinalTotals {
+                    accepted: pf.accepted,
+                    received: sf.received,
+                    bytes_accepted: pf.bytes,
+                    bytes_received: sf.bytes,
+                    publisher_digest: pf.digest,
+                    subscriber_digest: sf.digest,
+                }) {
+                    verdict = v;
+                } else if let Err(v) = pf.client_stats.check_zero("publisher") {
+                    verdict = v;
+                } else if let Err(v) = sf.client_stats.check_zero("subscriber") {
+                    verdict = v;
+                } else if let Err(v) = check_diagnostics(
+                    &error_log,
+                    &mut error_cursor,
+                    &loss_report,
+                    &mut loss_cursor,
+                ) {
+                    verdict = v;
+                } else if let Some(mon) = monitor_opt.as_ref() {
+                    let flush_deadline = Instant::now()
+                        .checked_add(Duration::from_millis(250))
+                        .map_or(hard_cap, |d| d.min(hard_cap));
+                    match wait_for_positions_flush(&counters, flush_deadline)
+                        .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid]))
+                    {
+                        Ok(delta) => stream_floor_delta = delta,
+                        Err(v) => verdict = v,
+                    }
+                } else {
+                    verdict = Verdict::Invalid {
+                        detail: "monitor state was absent at end of run".to_string(),
+                    };
+                }
+            }
+            _ => {
+                verdict = Verdict::Invalid {
+                    detail: "missing worker final report at end of run".to_string(),
+                };
             }
         }
     }
 
-    let mut summary_written = false;
+    let totals_semantics = if pub_final.is_some() && sub_final.is_some() {
+        TOTALS_COHERENT
+    } else {
+        TOTALS_APPROXIMATE
+    };
+    let mut summary_committed = false;
+    let mut committed_record_path: Option<PathBuf> = None;
+    let mut incomplete_record_path: Option<PathBuf> = None;
     if !verdict.is_pass()
         && let Some(w) = writer.as_mut()
     {
@@ -1512,6 +1576,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             });
         let summary = SummaryRecord {
             verdict: &verdict,
+            totals: totals_semantics,
             achieved_duration_secs: active_secs,
             accepted,
             received,
@@ -1533,8 +1598,11 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
         };
-        let _ = w.write_summary_line(&summary.to_json_line());
-        summary_written = true;
+        match commit_summary_record(w, &summary.to_json_line(), config) {
+            Ok(path) => committed_record_path = Some(path),
+            Err(_) => incomplete_record_path = Some(w.partial_path().to_path_buf()),
+        }
+        summary_committed = true;
     }
 
     // Release handles and join worker threads under one shared shutdown deadline.
@@ -1623,44 +1691,46 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             m.resource_summary(primary_pid)
         });
 
-    let record_path = if let Some(w) = writer.as_mut() {
-        if !summary_written {
-            let summary = SummaryRecord {
-                verdict: &verdict,
-                achieved_duration_secs: active_secs,
-                accepted,
-                received,
-                bytes_accepted,
-                bytes_received,
-                fragmented_received,
-                publisher_digest,
-                subscriber_digest,
-                back_pressured,
-                admin_action,
-                not_connected,
-                stream_floor_delta,
-                term_rotations_estimate,
-                offered_rate: config.target_rate,
-                achieved_rate_mean,
-                interval_rate_min,
-                interval_rate_max,
-                resources: res_summary,
-                alloc_count_build: cfg!(feature = "alloc-count"),
-                unavailable_metrics: &unavailable,
-            };
-            if let Err(cause) = w.write_summary_line(&summary.to_json_line())
-                && verdict.is_pass()
-            {
-                verdict = Verdict::Fail {
-                    rule: "record_write",
-                    detail: cause,
-                };
+    if let Some(w) = writer.as_mut()
+        && !summary_committed
+    {
+        let summary = SummaryRecord {
+            verdict: &verdict,
+            totals: totals_semantics,
+            achieved_duration_secs: active_secs,
+            accepted,
+            received,
+            bytes_accepted,
+            bytes_received,
+            fragmented_received,
+            publisher_digest,
+            subscriber_digest,
+            back_pressured,
+            admin_action,
+            not_connected,
+            stream_floor_delta,
+            term_rotations_estimate,
+            offered_rate: config.target_rate,
+            achieved_rate_mean,
+            interval_rate_min,
+            interval_rate_max,
+            resources: res_summary,
+            alloc_count_build: cfg!(feature = "alloc-count"),
+            unavailable_metrics: &unavailable,
+        };
+        match commit_summary_record(w, &summary.to_json_line(), config) {
+            Ok(path) => committed_record_path = Some(path),
+            Err(cause) => {
+                if verdict.is_pass() {
+                    verdict = Verdict::Fail {
+                        rule: "record_write",
+                        detail: cause,
+                    };
+                }
+                incomplete_record_path = Some(w.partial_path().to_path_buf());
             }
         }
-        Some(w.path().to_path_buf())
-    } else {
-        None
-    };
+    }
 
     Ok(SoakOutcome {
         verdict,
@@ -1679,7 +1749,8 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         term_rotations_estimate,
         achieved_rate_mean,
         resources: res_summary,
-        record_path,
+        record_path: committed_record_path,
+        incomplete_record_path,
     })
 }
 
@@ -1688,6 +1759,13 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     use karyos_client::OfferOutcome;
     use karyos_driver::{IpcConfig, SystemClock};
 
+    let run_start = Instant::now();
+    let hard_cap = run_start
+        .checked_add(config.hard_deadline())
+        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
+    let startup_deadline = run_start
+        .checked_add(config.startup_timeout)
+        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
     let labels = Labels::detect();
     let unavailable = unavailable_platform_metrics();
 
@@ -1916,13 +1994,6 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         })
     };
 
-    let run_start = Instant::now();
-    let hard_cap = run_start
-        .checked_add(config.hard_deadline())
-        .ok_or_else(|| "hard deadline overflowed clock".to_string())?;
-    let startup_deadline = run_start
-        .checked_add(config.startup_timeout)
-        .ok_or_else(|| "startup deadline overflowed clock".to_string())?;
     let primary_pid = std::process::id();
     let child_pid = child.pid();
     let dummy_abort = AtomicBool::new(false);
@@ -2039,7 +2110,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             last_received = cur_received;
             last_received_at = check_now;
         }
-        if check_now.duration_since(last_accepted_at) > config.stall_timeout {
+        if check_now.saturating_duration_since(last_accepted_at) > config.stall_timeout {
             verdict = Verdict::Stall {
                 detail: format!(
                     "ipc publisher stalled at {cur_accepted} accepted messages for over {} ms",
@@ -2048,7 +2119,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             };
             break;
         }
-        if check_now.duration_since(last_received_at) > config.stall_timeout {
+        if check_now.saturating_duration_since(last_received_at) > config.stall_timeout {
             verdict = Verdict::Stall {
                 detail: format!(
                     "ipc subscriber stalled at {cur_received} received messages for over {} ms",
@@ -2058,32 +2129,45 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             break;
         }
 
-        if check_now.duration_since(last_sample_mono) >= config.sample_interval {
-            let mono_delta = check_now.duration_since(last_sample_mono);
+        if check_now.saturating_duration_since(last_sample_mono) >= config.sample_interval {
+            // Read all live progress counters adjacently at the common sample
+            // instant before counter capture and process resource sampling.
+            let sample_elapsed = check_now.saturating_duration_since(active_start);
+            let sample_accepted = pub_live.accepted.load(Ordering::Acquire);
+            let sample_bytes_accepted = pub_live.bytes.load(Ordering::Acquire);
+            let sample_back_pressured = pub_live.back_pressured.load(Ordering::Acquire);
+            let sample_admin_action = pub_live.admin_action.load(Ordering::Acquire);
+            let sample_not_connected = pub_live.not_connected.load(Ordering::Acquire);
+            let child_progress = child.progress();
+            let sample_received = child_progress.received.load(Ordering::Acquire);
+            let sample_bytes_received = child_progress.bytes.load(Ordering::Acquire);
+            let sample_fragmented_received = child_progress.fragmented.load(Ordering::Acquire);
+
+            let mono_delta = check_now.saturating_duration_since(last_sample_mono);
             let wall_now = SystemTime::now();
             let wall_delta_ms = signed_wall_delta_ms(last_sample_wall, wall_now);
             let snap = CounterSnapshot::capture(&counters);
             let res = [sample_process(primary_pid), sample_process(child_pid)];
 
             let dt_secs = mono_delta.as_secs_f64().max(f64::MIN_POSITIVE);
-            let delta_recv = cur_received.saturating_sub(prev_sample_received);
+            let delta_recv = sample_received.saturating_sub(prev_sample_received);
             let rate = (delta_recv as f64) / dt_secs;
             interval_rate_min = Some(interval_rate_min.map_or(rate, |m| m.min(rate)));
             interval_rate_max = Some(interval_rate_max.map_or(rate, |m| m.max(rate)));
-            prev_sample_received = cur_received;
+            prev_sample_received = sample_received;
 
             if let Some(w) = writer.as_mut() {
                 let rec = SampleRecord {
-                    elapsed_secs: active_start.elapsed().as_secs_f64(),
-                    accepted: cur_accepted,
-                    received: cur_received,
-                    bytes_accepted: pub_live.bytes.load(Ordering::Acquire),
-                    bytes_received: child.progress().bytes.load(Ordering::Acquire),
-                    fragmented_received: child.progress().fragmented.load(Ordering::Acquire),
+                    elapsed_secs: sample_elapsed.as_secs_f64(),
+                    accepted: sample_accepted,
+                    received: sample_received,
+                    bytes_accepted: sample_bytes_accepted,
+                    bytes_received: sample_bytes_received,
+                    fragmented_received: sample_fragmented_received,
                     interval_rate: rate,
-                    back_pressured: pub_live.back_pressured.load(Ordering::Acquire),
-                    admin_action: pub_live.admin_action.load(Ordering::Acquire),
-                    not_connected: pub_live.not_connected.load(Ordering::Acquire),
+                    back_pressured: sample_back_pressured,
+                    admin_action: sample_admin_action,
+                    not_connected: sample_not_connected,
                     stream_head: snap.value("stream head"),
                     stream_floor: snap.value("stream floor"),
                     subscriber_position: snap.subscriber_position().map(|(_, v)| v),
@@ -2107,7 +2191,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             }
             if let Some(mon) = monitor_opt.as_mut() {
                 let input = SampleInput {
-                    elapsed: active_start.elapsed(),
+                    elapsed: sample_elapsed,
                     mono_delta,
                     wall_delta_ms,
                     counters: &snap,
@@ -2168,58 +2252,64 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let active_secs = active_start.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
 
     let mut stream_floor_delta = 0u64;
-    if verdict.is_pass()
-        && let (Some(pf), Some(cf)) = (&pub_final, &child_final)
-    {
-        if let Ok(cause) = duty_err_rx.try_recv() {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
-        } else if pf.accepted == 0 {
-            verdict = Verdict::Fail {
-                rule: "zero_messages",
-                detail: "no messages were accepted during the ipc soak run".to_string(),
-            };
-        } else if cf.received != pf.accepted {
-            verdict = Verdict::Fail {
-                rule: "count_mismatch",
-                detail: format!(
-                    "ipc received {} did not equal accepted {}",
-                    cf.received, pf.accepted
-                ),
-            };
-        } else if cf.digest != pf.digest {
-            verdict = Verdict::Fail {
-                rule: "digest_mismatch",
-                detail: format!(
-                    "ipc subscriber digest {} differed from publisher digest {}",
-                    cf.digest, pf.digest
-                ),
-            };
-        } else if let Err(v) = cf.client_stats.check_zero("ipc_subscriber") {
-            verdict = v;
-        } else if let Err(v) = check_diagnostics(
-            &error_log,
-            &mut error_cursor,
-            &loss_report,
-            &mut loss_cursor,
-        ) {
-            verdict = v;
-        } else if let Some(mon) = monitor_opt.as_ref() {
-            let flush_deadline = Instant::now()
-                .checked_add(Duration::from_millis(250))
-                .map_or(hard_cap, |d| d.min(hard_cap));
-            match wait_for_positions_flush(&counters, flush_deadline)
-                .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid, child_pid]))
-            {
-                Ok(delta) => stream_floor_delta = delta,
-                Err(v) => verdict = v,
+    if verdict.is_pass() {
+        match (&pub_final, &child_final) {
+            (Some(pf), Some(cf)) => {
+                if let Ok(cause) = duty_err_rx.try_recv() {
+                    verdict = Verdict::Fail {
+                        rule: "duty_error",
+                        detail: cause,
+                    };
+                } else if let Err(v) = validate_final_totals(&FinalTotals {
+                    accepted: pf.accepted,
+                    received: cf.received,
+                    bytes_accepted: pf.bytes,
+                    bytes_received: cf.bytes,
+                    publisher_digest: pf.digest,
+                    subscriber_digest: cf.digest,
+                }) {
+                    verdict = v;
+                } else if let Err(v) = cf.client_stats.check_zero("ipc_subscriber") {
+                    verdict = v;
+                } else if let Err(v) = check_diagnostics(
+                    &error_log,
+                    &mut error_cursor,
+                    &loss_report,
+                    &mut loss_cursor,
+                ) {
+                    verdict = v;
+                } else if let Some(mon) = monitor_opt.as_ref() {
+                    let flush_deadline = Instant::now()
+                        .checked_add(Duration::from_millis(250))
+                        .map_or(hard_cap, |d| d.min(hard_cap));
+                    match wait_for_positions_flush(&counters, flush_deadline).and_then(
+                        |final_snap| mon.check_end(&final_snap, &[primary_pid, child_pid]),
+                    ) {
+                        Ok(delta) => stream_floor_delta = delta,
+                        Err(v) => verdict = v,
+                    }
+                } else {
+                    verdict = Verdict::Invalid {
+                        detail: "monitor state was absent at end of ipc run".to_string(),
+                    };
+                }
+            }
+            _ => {
+                verdict = Verdict::Invalid {
+                    detail: "missing worker final report at end of ipc run".to_string(),
+                };
             }
         }
     }
 
-    let mut summary_written = false;
+    let totals_semantics = if pub_final.is_some() && child_final.is_some() {
+        TOTALS_COHERENT
+    } else {
+        TOTALS_APPROXIMATE
+    };
+    let mut summary_committed = false;
+    let mut committed_record_path: Option<PathBuf> = None;
+    let mut incomplete_record_path: Option<PathBuf> = None;
     if !verdict.is_pass()
         && let Some(w) = writer.as_mut()
     {
@@ -2271,6 +2361,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             });
         let summary = SummaryRecord {
             verdict: &verdict,
+            totals: totals_semantics,
             achieved_duration_secs: active_secs,
             accepted,
             received,
@@ -2292,8 +2383,11 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
         };
-        let _ = w.write_summary_line(&summary.to_json_line());
-        summary_written = true;
+        match commit_summary_record(w, &summary.to_json_line(), config) {
+            Ok(path) => committed_record_path = Some(path),
+            Err(_) => incomplete_record_path = Some(w.partial_path().to_path_buf()),
+        }
+        summary_committed = true;
     }
 
     let shutdown_deadline = Instant::now()
@@ -2384,44 +2478,46 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             m.resource_summary(primary_pid)
         });
 
-    let record_path = if let Some(w) = writer.as_mut() {
-        if !summary_written {
-            let summary = SummaryRecord {
-                verdict: &verdict,
-                achieved_duration_secs: active_secs,
-                accepted,
-                received,
-                bytes_accepted,
-                bytes_received,
-                fragmented_received,
-                publisher_digest,
-                subscriber_digest,
-                back_pressured,
-                admin_action,
-                not_connected,
-                stream_floor_delta,
-                term_rotations_estimate,
-                offered_rate: config.target_rate,
-                achieved_rate_mean,
-                interval_rate_min,
-                interval_rate_max,
-                resources: res_summary,
-                alloc_count_build: cfg!(feature = "alloc-count"),
-                unavailable_metrics: &unavailable,
-            };
-            if let Err(cause) = w.write_summary_line(&summary.to_json_line())
-                && verdict.is_pass()
-            {
-                verdict = Verdict::Fail {
-                    rule: "record_write",
-                    detail: cause,
-                };
+    if let Some(w) = writer.as_mut()
+        && !summary_committed
+    {
+        let summary = SummaryRecord {
+            verdict: &verdict,
+            totals: totals_semantics,
+            achieved_duration_secs: active_secs,
+            accepted,
+            received,
+            bytes_accepted,
+            bytes_received,
+            fragmented_received,
+            publisher_digest,
+            subscriber_digest,
+            back_pressured,
+            admin_action,
+            not_connected,
+            stream_floor_delta,
+            term_rotations_estimate,
+            offered_rate: config.target_rate,
+            achieved_rate_mean,
+            interval_rate_min,
+            interval_rate_max,
+            resources: res_summary,
+            alloc_count_build: cfg!(feature = "alloc-count"),
+            unavailable_metrics: &unavailable,
+        };
+        match commit_summary_record(w, &summary.to_json_line(), config) {
+            Ok(path) => committed_record_path = Some(path),
+            Err(cause) => {
+                if verdict.is_pass() {
+                    verdict = Verdict::Fail {
+                        rule: "record_write",
+                        detail: cause,
+                    };
+                }
+                incomplete_record_path = Some(w.partial_path().to_path_buf());
             }
         }
-        Some(w.path().to_path_buf())
-    } else {
-        None
-    };
+    }
 
     Ok(SoakOutcome {
         verdict,
@@ -2440,7 +2536,8 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         term_rotations_estimate,
         achieved_rate_mean,
         resources: res_summary,
-        record_path,
+        record_path: committed_record_path,
+        incomplete_record_path,
     })
 }
 
