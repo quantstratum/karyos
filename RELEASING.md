@@ -485,12 +485,14 @@ with `karyos-feed` ordered before `karyos-sbe` when published
 explicit release authorization. If enabled for a future alpha, run these
 additional checks on top of the procedure above.
 
-- Obtain a dated crates.io registry response proving each of
-  `karyos-feed` and `karyos-sbe` is free, then reserve both names under
-  the owner account alone immediately before enabling `publish = true`.
-  Check that the owner account is the sole owner of each crate (step 3
-  above). Record the registry answers and date in the enabling PR (in
-  the "Crate name check" table below) and in the release evidence.
+- Before enabling `publish = true`, record in the "Crate name check"
+  table a dated, anonymous, read only crates.io answer for each crate,
+  with its owners list when the name exists. The check reserves no name
+  because the first upload takes it, as
+  [Cargo's guide to publishing on crates.io](https://doc.rust-lang.org/stable/cargo/reference/publishing.html#before-publishing-a-new-crate)
+  states. Never upload a placeholder version. An existing name takes the
+  preflight of step 3. If a name is neither free nor owned by
+  `joaquinbejar` alone, stop and upload neither crate.
 - Add the workspace version requirement to the `karyos-feed` path
   dependency in `crates/karyos-sbe/Cargo.toml` before packaging.
 - Verify that `THIRD-PARTY-NOTICES.md` with the IronSBE MIT notice is
@@ -498,6 +500,23 @@ additional checks on top of the procedure above.
 - Include both `-p karyos-feed` and `-p karyos-sbe` in both joint dry
   runs, the default feature run and the `karyos/archive,karyos/cluster`
   facade check.
+- Upload only with the gates and the admission review of both crates at
+  the exact release head (steps 1 and 2), the independent review's
+  approval of that head (step 5) and the owner's explicit publication
+  approval for that release.
+- Repeat the preflight immediately before each crate's first upload and
+  record it in the release evidence. Upload `karyos-feed` first, from
+  the release tag (step 5). After each actual upload, verify and record
+  the exact version, checksum, index visibility and unyanked status.
+  Verify that the owners list names only `joaquinbejar`. Stop on any
+  discrepancy. Upload `karyos-sbe` only after `karyos-feed` has passed
+  all these checks.
+- Never blindly repeat an upload. A timeout or an error plus one
+  registry answer showing no name or no version does not prove that
+  nothing was uploaded. Stop the dependent uploads and reconcile until
+  the result is conclusive. Record any partial state in the release
+  evidence. The rerun of step 5 covers only a
+  confirmed failure on a dependency not yet indexed.
 - After upload, verify a clean scratch project outside the workspace that
   builds from the registry with exact `karyos-sbe = "=<version>"` (which
   also pulls `karyos-feed`).
