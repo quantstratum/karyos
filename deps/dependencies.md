@@ -202,9 +202,9 @@ compiles C nor links anything.
 karyos#1455 and karyos#1456): crates.io yanked `serde`, `serde_core` and
 `serde_derive` 1.0.229, which `deny.toml` refuses (`yanked = "deny"`), and
 1.0.230 is the one release above it. `karyos-control` pins `serde`
-exactly, so the lock could not move alone. The move is subject to the
-owner's decision on the admitted version (condition 1 of the JWT
-verification record), as `serde_json`'s was. The sources of the three
+exactly, so the lock could not move alone. Owner decision D105 admits
+1.0.230 under condition 1 of the JWT verification record (karyos#1457,
+tracked in karyos#1458). The sources of the three
 crates were compared by hand between the two versions: 1.0.230 raises
 the minimum Rust of `serde` and `serde_core` from 1.56 to 1.71, which
 `serde_derive` 1.0.229 already required, and removes what served older
@@ -216,13 +216,17 @@ dependency, feature or licence changes. The two build scripts lose the
 branches for those compilers and do nothing new. Why 1.0.229 was yanked
 is not recorded in the crates' sources.
 
-The XDP object's own lock, `bpf/karyos-xdp/Cargo.lock`, still names the
-three crates at 1.0.229. That lock is part of the committed object's
-provenance (ADR-0038): `scripts/check-xdp-manifest.sh` holds its digest
-against the object's manifest, so it moves only when the object is
-rebuilt by the maintainer recipe (`scripts/xdp-object.sh`), which this
-change does not do. The hosted Advisories job reads the workspace's lock
-and not that one.
+The XDP object's own lock, `bpf/karyos-xdp/Cargo.lock`, also pins `serde`,
+`serde_core` and `serde_derive` at 1.0.230 under owner decision D105 for
+the version. Owner decision D106 held that lock frozen until reproduction
+and approved the separate rebuild in karyos#1459. Those crates are only in
+the build graph of the program's tooling (`aya-build`), never in the eBPF
+program itself. The object rebuilt by the maintainer recipe
+(`scripts/xdp-object.sh`) from the moved lock matches the committed
+`karyos_xdp.bpf.o` byte for byte on two independent hosts.
+`crates/karyos-io/src/xdp/karyos_xdp.manifest.toml` records the new source
+revision, lock digest and reproductions (`make xdp-manifest-check`,
+ADR-0038).
 
 `sha2` is a dependency of `karyos-archive`, as its admission record
 scopes it, and of `karyos-protocol` for the wire authentication profile
