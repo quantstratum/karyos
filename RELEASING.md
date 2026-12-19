@@ -474,6 +474,36 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.
 
+### Future checks for `karyos-feed` and `karyos-sbe`
+
+Both internal crates, `karyos-feed` and `karyos-sbe`, keep publication
+disabled (`publish = false`) in this change. No crates.io name check or
+reservation is part of this preparation. They are prepared only as
+internal and unstable alpha crates with no compatibility or API promise,
+with `karyos-feed` ordered before `karyos-sbe` when published
+(karyos#1461). Enabling publication requires a separate change and
+explicit release authorization. If enabled for a future alpha, run these
+additional checks on top of the procedure above.
+
+- Obtain a dated crates.io registry response proving each of
+  `karyos-feed` and `karyos-sbe` is free, then reserve both names under
+  the owner account alone immediately before enabling `publish = true`.
+  Check that the owner account is the sole owner of each crate (step 3
+  above). Record the registry answers and date in the enabling PR (in
+  the "Crate name check" table below) and in the release evidence.
+- Add the workspace version requirement to the `karyos-feed` path
+  dependency in `crates/karyos-sbe/Cargo.toml` before packaging.
+- Verify that `THIRD-PARTY-NOTICES.md` with the IronSBE MIT notice is
+  present inside the packaged `karyos-sbe` `.crate` archive.
+- Include both `-p karyos-feed` and `-p karyos-sbe` in both joint dry
+  runs, the default feature run and the `karyos/archive,karyos/cluster`
+  facade check.
+- After upload, verify a clean scratch project outside the workspace that
+  builds from the registry with exact `karyos-sbe = "=<version>"` (which
+  also pulls `karyos-feed`).
+- Record only real, observed outputs from that release head. Never record
+  placeholder or assumed evidence.
+
 ### Admission review of the published graph
 
 | Date | Head | Resolved normal and build graph outside the workspace | Result |
