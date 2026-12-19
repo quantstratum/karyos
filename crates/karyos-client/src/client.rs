@@ -4448,13 +4448,11 @@ impl<T: TermBytes> Images<T> {
         for id in state.retired.drain(..) {
             if let Some(index) = self.images.iter().position(|image| image.id == id) {
                 let image = self.images.remove(index);
-                // A clean end sealed but not positioned yet: its change
-                // waits for the position (karyos#1067).
-                let unpositioned = image
-                    .subscription
-                    .terminal_seal()
-                    .is_some_and(|end| end.position.is_none());
-                if unpositioned {
+                // An end this retirement reports is sealed and still not
+                // positioned (lane 0, or any further lane of an every-lane
+                // image): its change waits for the position
+                // (karyos#1067, karyos#1479).
+                if Self::unpositioned(&image) {
                     Self::place(
                         &mut self.changes,
                         &mut self.held,
@@ -7083,5 +7081,314 @@ mod tests {
             .unwrap_err();
         assert!(matches!(refused.error, ClientError::InvalidOptions { .. }));
         assert!(matches!(refused.subscription.kind, Kind::Images(_)));
+    }
+
+    /// A subscription of `lane` of session `session` over its own log,
+    /// sealed for `reason` without positioning the seal yet, and a closure
+    /// that runs the conductor's duty cycle to position it.
+    fn unpositioned_lane(
+        session: i32,
+        lane: Lane,
+        reason: karyos_sys::log_buffer::SealReason,
+    ) -> (ClientSubscription<HeapTerms>, Box<dyn FnMut()>) {
+        let buffer = Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 2,
+                max_subscribers: 2,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane,
+                session_id: session,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: karyos_sys::log_buffer::PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let mut conductor = buffer.conductor_owned().unwrap();
+        let subscription = ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        conductor.seal_with_reason(reason).unwrap();
+        let position = move || {
+            let _ = conductor.duty_cycle().unwrap();
+        };
+        (subscription, Box::new(position))
+    }
+
+    /// Builds an every-lane [`Image`] from already constructed lane
+    /// subscriptions.
+    fn every_lane_image_from(
+        id: u64,
+        session: i32,
+        lanes: Vec<(Lane, ClientSubscription<HeapTerms>)>,
+    ) -> Image<HeapTerms> {
+        let profile = crate::aggregate::image_profile(&lanes).unwrap();
+        let reader = AggregateSubscription::of_image(profile, lanes).unwrap();
+        Image {
+            id,
+            registration: id,
+            session_id: session,
+            lane: Lane::ZERO,
+            subscription: ImageReader::Every(Box::new(reader)),
+        }
+    }
+
+    /// karyos#1479: for an every-lane network image whose lane 0 seal is
+    /// already positioned while later lanes are sealed and still
+    /// unpositioned, initial adoption must hold the retirement until every
+    /// sealed lane positions, preserving FIFO order, exact lane order and
+    /// data, clean all-EOS collapsing, and unchanged queue/hold capacities.
+    #[test]
+    fn adopt_holds_every_lane_retirement_when_a_later_lane_seal_is_unpositioned() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let max_changes = Reads::Every { named: None }.max_changes(1).unwrap();
+        let inbox = Arc::new(Inbox::new(1));
+        let mut images = Images {
+            registration: 1,
+            bound: None,
+            inbox: Arc::clone(&inbox),
+            released: image_bin(1),
+            images: Vec::with_capacity(2),
+            next: 0,
+            closed: None,
+            changes: std::collections::VecDeque::with_capacity(max_changes),
+            max_changes,
+            changes_lost: 0,
+            held: std::collections::VecDeque::with_capacity(max_changes),
+        };
+        let rooms = (images.held.capacity(), images.changes.capacity());
+
+        let lane0 = sealed_lane(1, Lane::ZERO, Some(SealReason::ImageRetired));
+        let (lane1, mut pos1) =
+            unpositioned_lane(1, Lane::try_new(1).unwrap(), SealReason::ImageRetired);
+        let (lane2, mut pos2) =
+            unpositioned_lane(1, Lane::try_new(2).unwrap(), SealReason::ImageRetired);
+        let (lane3, mut pos3) =
+            unpositioned_lane(1, Lane::try_new(3).unwrap(), SealReason::ImageRetired);
+        let img1 = every_lane_image_from(
+            1,
+            1,
+            vec![
+                (Lane::ZERO, lane0),
+                (Lane::try_new(1).unwrap(), lane1),
+                (Lane::try_new(2).unwrap(), lane2),
+                (Lane::try_new(3).unwrap(), lane3),
+            ],
+        );
+
+        images.images.push(img1);
+        inbox.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(image(2, 2));
+        });
+        images.adopt();
+
+        assert_eq!(images.held.len(), 2);
+        assert!(
+            matches!(images.held.front(), Some(Held::Retiring(image, 0)) if image.id == 1),
+            "image 1 should wait in Held::Retiring until lanes 1..3 position"
+        );
+        assert!(images.changes.is_empty(), "queued={:?}", queued(&images));
+        assert!(images.released.lock().unwrap().is_empty());
+
+        // Positioning only lanes 1 and 2 keeps image 1 held while lane 3
+        // remains unpositioned.
+        pos1();
+        pos2();
+        images.adopt();
+        assert_eq!(images.held.len(), 2);
+        assert!(images.changes.is_empty(), "queued={:?}", queued(&images));
+        assert!(images.released.lock().unwrap().is_empty());
+
+        // Once lane 3 positions, the retirement releases whole in lane
+        // order, followed by the queued arrival of image 2, with zero
+        // allocations on the hot adoption path.
+        pos3();
+        let ((), allocs) = karyos_sys::alloc_count::count(|| images.adopt());
+        assert_eq!(allocs, 0, "settling an every-lane retirement allocates");
+
+        let end = Some(ImageEnd::new(SealReason::ImageRetired, Some(0)));
+        assert_eq!(
+            queued(&images),
+            [
+                (1, false, 0, end),
+                (1, false, 1, end),
+                (1, false, 2, end),
+                (1, false, 3, end),
+                (2, true, 0, None),
+            ]
+        );
+        assert!(images.held.is_empty());
+        assert_eq!(images.released.lock().unwrap().len(), 1);
+        assert_eq!(images.changes_lost, 0);
+        assert_eq!((images.held.capacity(), images.changes.capacity()), rooms);
+
+        // Clean all-EOS collapsing: lane 0 already positioned EOS and lane
+        // 1 unpositioned EOS waits until lane 1 positions, then collapses
+        // to the single lane-0 change.
+        let eos0 = sealed_lane(3, Lane::ZERO, Some(SealReason::EndOfStream));
+        let (eos1, mut pos_eos1) =
+            unpositioned_lane(3, Lane::try_new(1).unwrap(), SealReason::EndOfStream);
+        images.changes.clear();
+        images.images.push(every_lane_image_from(
+            3,
+            3,
+            vec![(Lane::ZERO, eos0), (Lane::try_new(1).unwrap(), eos1)],
+        ));
+        inbox.update(|state| state.retired.push(3));
+        images.adopt();
+        assert_eq!(images.held.len(), 1);
+        assert!(images.changes.is_empty());
+
+        pos_eos1();
+        images.adopt();
+        assert_eq!(
+            queued(&images),
+            [(
+                3,
+                false,
+                0,
+                Some(ImageEnd::new(SealReason::EndOfStream, Some(0)))
+            )]
+        );
+        assert!(images.held.is_empty());
+        assert_eq!(images.released.lock().unwrap().len(), 2);
+        assert_eq!(images.changes_lost, 0);
+    }
+
+    /// karyos#1479: an every-lane retirement held for an unpositioned later
+    /// lane still obeys the `ENDING_ADOPTIONS` expiry bound and the hold
+    /// overflow bound, and legitimately unsealed lanes are not held.
+    #[test]
+    fn every_lane_unpositioned_retirement_keeps_expiry_overflow_and_unsealed_rules() {
+        use karyos_sys::log_buffer::SealReason;
+
+        // 1. Expiry after `ENDING_ADOPTIONS` adoptions at the front.
+        let (mut network_exp, inbox_exp) = network();
+        let images_exp = images_of(&mut network_exp);
+        let lane0 = sealed_lane(1, Lane::ZERO, Some(SealReason::ImageRetired));
+        let (lane1, _never_positioned) =
+            unpositioned_lane(1, Lane::try_new(1).unwrap(), SealReason::ImageRetired);
+        images_exp.images.push(every_lane_image_from(
+            1,
+            1,
+            vec![(Lane::ZERO, lane0), (Lane::try_new(1).unwrap(), lane1)],
+        ));
+        inbox_exp.update(|state| {
+            state.retired.push(1);
+            state.arrived.push(image(2, 2));
+        });
+        images_exp.adopt();
+        for _ in 0..ENDING_ADOPTIONS {
+            images_exp.adopt();
+        }
+        assert_eq!((images_exp.changes.len(), images_exp.held.len()), (0, 2));
+        images_exp.adopt();
+        assert_eq!(
+            queued(images_exp),
+            [
+                (
+                    1,
+                    false,
+                    0,
+                    Some(ImageEnd::new(SealReason::ImageRetired, Some(0)))
+                ),
+                (
+                    1,
+                    false,
+                    1,
+                    Some(ImageEnd::new(SealReason::ImageRetired, None))
+                ),
+                (2, true, 0, None),
+            ]
+        );
+        assert!(images_exp.held.is_empty());
+        assert_eq!(images_exp.released.lock().unwrap().len(), 1);
+        assert_eq!(images_exp.changes_lost, 0);
+
+        // 2. Hold overflow bound: reaching `max_changes` evicts the front
+        // held every-lane retirement without growing the queues or losing
+        // changes while the queue has room.
+        let (mut network_ovf, inbox_ovf) = network();
+        let images_ovf = images_of(&mut network_ovf);
+        let rooms = (images_ovf.held.capacity(), images_ovf.changes.capacity());
+        let ovf0 = sealed_lane(1, Lane::ZERO, Some(SealReason::ImageRetired));
+        let (ovf1, _ovf_unpos) =
+            unpositioned_lane(1, Lane::try_new(1).unwrap(), SealReason::ImageRetired);
+        images_ovf.images.push(every_lane_image_from(
+            1,
+            1,
+            vec![(Lane::ZERO, ovf0), (Lane::try_new(1).unwrap(), ovf1)],
+        ));
+        inbox_ovf.update(|state| state.retired.push(1));
+        images_ovf.adopt();
+        let mut happened = vec![(1, false)];
+        for id in 2..=6 {
+            arrive(images_ovf, &inbox_ovf, &mut happened, id);
+        }
+        assert_eq!((images_ovf.changes.len(), images_ovf.held.len()), (0, 6));
+        arrive(images_ovf, &inbox_ovf, &mut happened, 7);
+        // Image 1 expands to 2 changes (lanes 0 and 1), then 4 arrivals fit
+        // into the 6-change queue, leaving arrival 6 and arrival 7 in hold.
+        assert_eq!((images_ovf.changes.len(), images_ovf.held.len()), (6, 2));
+        assert_eq!(images_ovf.changes_lost, 0);
+        assert_eq!(
+            (images_ovf.held.capacity(), images_ovf.changes.capacity()),
+            rooms
+        );
+        assert_eq!(
+            queued(images_ovf).get(..2),
+            Some(
+                &[
+                    (
+                        1,
+                        false,
+                        0,
+                        Some(ImageEnd::new(SealReason::ImageRetired, Some(0)))
+                    ),
+                    (
+                        1,
+                        false,
+                        1,
+                        Some(ImageEnd::new(SealReason::ImageRetired, None))
+                    ),
+                ][..]
+            )
+        );
+        assert_eq!(images_ovf.released.lock().unwrap().len(), 1);
+
+        // 3. Legitimately unsealed edges: neither an all-unsealed image nor
+        // one with a positioned lane 0 and an unsealed later lane is held.
+        let (mut network_unsealed, inbox_unsealed) = network();
+        let images_unsealed = images_of(&mut network_unsealed);
+        images_unsealed
+            .images
+            .push(every_lane_image(1, 1, &[None, None, None]));
+        images_unsealed.images.push(every_lane_image(
+            2,
+            2,
+            &[Some(SealReason::ImageRetired), None],
+        ));
+        inbox_unsealed.update(|state| state.retired.extend([1, 2]));
+        images_unsealed.adopt();
+        assert!(images_unsealed.held.is_empty());
+        assert_eq!(
+            queued(images_unsealed),
+            [
+                (1, false, 0, None),
+                (
+                    2,
+                    false,
+                    0,
+                    Some(ImageEnd::new(SealReason::ImageRetired, Some(0)))
+                ),
+                (2, false, 1, None),
+            ]
+        );
+        assert_eq!(images_unsealed.released.lock().unwrap().len(), 2);
+        assert_eq!(images_unsealed.changes_lost, 0);
     }
 }
