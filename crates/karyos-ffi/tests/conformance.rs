@@ -25,6 +25,7 @@ mod support {
     #[allow(dead_code, reason = "each test binary calls a part of the ABI")]
     pub mod abi;
     pub mod semantic;
+    pub mod semantic_harness;
     pub mod sha256;
 }
 
@@ -555,7 +556,7 @@ enum Layer {
 }
 
 /// A `call` or an `op`, and its `expect`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Step {
     line: usize,
     layer: Layer,
@@ -571,7 +572,7 @@ struct Step {
 }
 
 /// A parsed scenario.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Scenario {
     file: PathBuf,
     format: u8,
@@ -615,7 +616,7 @@ fn statuses() -> BTreeMap<String, i32> {
 }
 
 /// The tokens of a line: bare words and quoted strings, the comment cut.
-fn tokens(line: &str, at: &str) -> Vec<String> {
+fn try_tokens(line: &str, at: &str) -> Result<Vec<String>, String> {
     let mut tokens = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(&c) = chars.peek() {
@@ -643,113 +644,141 @@ fn tokens(line: &str, at: &str) -> Vec<String> {
                         token.push('\\');
                         token.push(escaped);
                     }
-                    other => panic!("{at}: escape \\{other:?} is not one of \\\" \\\\"),
+                    other => {
+                        return Err(format!("{at}: escape \\{other:?} is not one of \\\" \\\\"));
+                    }
                 },
                 other => token.push(other),
             }
         }
-        assert!(!quoted, "{at}: unterminated string");
+        if quoted {
+            return Err(format!("{at}: unterminated string"));
+        }
         tokens.push(token);
     }
-    tokens
+    Ok(tokens)
+}
+
+/// The tokens of a line: bare words and quoted strings, the comment cut.
+fn tokens(line: &str, at: &str) -> Vec<String> {
+    try_tokens(line, at).unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// A value of a scenario of `format`.
-fn value(token: &str, format: u8, at: &str) -> Value {
+fn try_value(token: &str, format: u8, at: &str) -> Result<Value, String> {
     if token == "null" {
-        Value::Null
+        Ok(Value::Null)
     } else if let Some(name) = token.strip_prefix('$') {
-        assert!(!name.is_empty(), "{at}: empty variable name");
-        Value::Variable(name.to_owned())
+        if name.is_empty() {
+            return Err(format!("{at}: empty variable name"));
+        }
+        Ok(Value::Variable(name.to_owned()))
     } else if let Some(text) = token.strip_prefix('"').and_then(|t| t.strip_suffix('"')) {
-        Value::Text(text.replace("\\\"", "\"").replace("\\\\", "\\"))
+        Ok(Value::Text(
+            text.replace("\\\"", "\"").replace("\\\\", "\\"),
+        ))
     } else {
         let integer: i128 = token
             .parse()
-            .unwrap_or_else(|_| panic!("{at}: `{token}` is no value"));
+            .map_err(|_| format!("{at}: `{token}` is no value"))?;
         let highest = if format == 1 {
             i128::from(i64::MAX)
         } else {
             i128::from(u64::MAX)
         };
-        assert!(
-            integer >= i128::from(i64::MIN) && integer <= highest,
-            "{at}: `{token}` is out of range for format {format}"
-        );
-        Value::Integer(integer)
+        if integer < i128::from(i64::MIN) || integer > highest {
+            return Err(format!(
+                "{at}: `{token}` is out of range for format {format}"
+            ));
+        }
+        Ok(Value::Integer(integer))
     }
 }
 
-fn pairs(tokens: &[String], format: u8, at: &str) -> BTreeMap<String, Value> {
+/// A value of a scenario of `format`.
+fn value(token: &str, format: u8, at: &str) -> Value {
+    try_value(token, format, at).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn try_pairs(tokens: &[String], format: u8, at: &str) -> Result<BTreeMap<String, Value>, String> {
     let mut pairs = BTreeMap::new();
     for token in tokens {
         let (name, raw) = token
             .split_once('=')
-            .unwrap_or_else(|| panic!("{at}: `{token}` is not name=value"));
-        let previous = pairs.insert(name.to_owned(), value(raw, format, at));
-        assert!(previous.is_none(), "{at}: `{name}` given twice");
+            .ok_or_else(|| format!("{at}: `{token}` is not name=value"))?;
+        let previous = pairs.insert(name.to_owned(), try_value(raw, format, at)?);
+        if previous.is_some() {
+            return Err(format!("{at}: `{name}` given twice"));
+        }
     }
-    pairs
+    Ok(pairs)
 }
 
 /// An `expect`'s results: `name=value`, and in format 2 `name>=value`.
-fn expected(tokens: &[String], format: u8, at: &str) -> BTreeMap<String, Expected> {
-    pairs(tokens, format, at)
-        .into_iter()
-        .map(|(name, value)| match name.strip_suffix('>') {
+fn try_expected(
+    tokens: &[String],
+    format: u8,
+    at: &str,
+) -> Result<BTreeMap<String, Expected>, String> {
+    let mut results = BTreeMap::new();
+    for (name, value) in try_pairs(tokens, format, at)? {
+        let (name, expected) = match name.strip_suffix('>') {
             Some(name) => {
-                assert_eq!(format, 2, "{at}: `>=` is format 2");
+                if format != 2 {
+                    return Err(format!("{at}: `>=` is format 2"));
+                }
                 (name.to_owned(), Expected::AtLeast(value))
             }
             None => (name, Expected::Equal(value)),
-        })
-        .fold(BTreeMap::new(), |mut results, (name, expected)| {
-            let previous = results.insert(name.clone(), expected);
-            assert!(previous.is_none(), "{at}: `{name}` given twice");
-            results
-        })
+        };
+        if results.insert(name.clone(), expected).is_some() {
+            return Err(format!("{at}: `{name}` given twice"));
+        }
+    }
+    Ok(results)
 }
 
 /// Checks a header line: given once, before the first call.
-fn header<T>(slot: &Option<T>, started: bool, keyword: &str, at: &str) {
-    assert!(slot.is_none(), "{at}: `{keyword}` given twice");
-    assert!(!started, "{at}: `{keyword}` after a call");
+fn try_header<T>(slot: &Option<T>, started: bool, keyword: &str, at: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(format!("{at}: `{keyword}` given twice"));
+    }
+    if started {
+        return Err(format!("{at}: `{keyword}` after a call"));
+    }
+    Ok(())
 }
 
 /// Checks an `op` step against [`OPS`] and the scenario's features: its
 /// name, its arguments, its object arguments as variables, and its
 /// expectation (FORMAT.md, Ops, Outcomes).
-fn check_op(step: &Step, features: &BTreeSet<String>, names: &BTreeSet<String>, at: &str) {
+fn try_check_op(
+    step: &Step,
+    features: &BTreeSet<String>,
+    names: &BTreeSet<String>,
+    at: &str,
+) -> Result<(), String> {
     let op = OPS
         .iter()
         .find(|op| op.name == step.function)
-        .unwrap_or_else(|| panic!("{at}: unknown op `{}`", step.function));
+        .ok_or_else(|| format!("{at}: unknown op `{}`", step.function))?;
     for feature in op.features {
-        assert!(
-            features.contains(*feature),
-            "{at}: `{}` needs `feature {feature}`",
-            op.name
-        );
+        if !features.contains(*feature) {
+            return Err(format!("{at}: `{}` needs `feature {feature}`", op.name));
+        }
     }
     for (name, argument) in &step.arguments {
-        assert!(
-            op.required.contains(&name.as_str()) || op.optional.contains(&name.as_str()),
-            "{at}: `{}` takes no argument `{name}`",
-            op.name
-        );
-        if OBJECTS.contains(&name.as_str()) {
-            assert!(
-                matches!(argument, Value::Variable(_)),
-                "{at}: `{name}` is an object, passed as a variable"
-            );
+        if !op.required.contains(&name.as_str()) && !op.optional.contains(&name.as_str()) {
+            return Err(format!("{at}: `{}` takes no argument `{name}`", op.name));
+        }
+        if OBJECTS.contains(&name.as_str()) && !matches!(argument, Value::Variable(_)) {
+            return Err(format!("{at}: `{name}` is an object, passed as a variable"));
         }
     }
     for name in op.required {
-        assert!(
-            step.arguments.contains_key(*name),
-            "{at}: `{}` needs `{name}`",
-            op.name
-        );
+        if !step.arguments.contains_key(*name) {
+            return Err(format!("{at}: `{}` needs `{name}`", op.name));
+        }
     }
     // The text arguments with a fixed set of values, and the TAI domain's
     // feature (FORMAT.md, Ops).
@@ -761,40 +790,36 @@ fn check_op(step: &Step, features: &BTreeSet<String>, names: &BTreeSet<String>, 
             &["busy_spin", "yield", "sleep", "yield_then_sleep"][..],
         ),
     ] {
-        if let Some(value) = step.arguments.get(name) {
-            assert!(
-                matches!(value, Value::Text(text) if allowed.contains(&text.as_str())),
+        if let Some(value) = step.arguments.get(name)
+            && !matches!(value, Value::Text(text) if allowed.contains(&text.as_str()))
+        {
+            return Err(format!(
                 "{at}: `{name}` is one of {allowed:?}, not {value:?}"
-            );
+            ));
         }
     }
-    if step.arguments.get("domain") == Some(&Value::Text("tai".to_owned())) {
-        assert!(
-            features.contains("tai-clock"),
-            "{at}: `domain=\"tai\"` needs `feature tai-clock`"
-        );
+    if step.arguments.get("domain") == Some(&Value::Text("tai".to_owned()))
+        && !features.contains("tai-clock")
+    {
+        return Err(format!("{at}: `domain=\"tai\"` needs `feature tai-clock`"));
     }
     match step.status.as_deref() {
         Some("ok") => {
             for name in step.results.keys() {
-                assert!(
-                    op.results.contains(&name.as_str()),
-                    "{at}: `{}` has no result `{name}`",
-                    op.name
-                );
+                if !op.results.contains(&name.as_str()) {
+                    return Err(format!("{at}: `{}` has no result `{name}`", op.name));
+                }
             }
         }
         Some(status) => {
-            assert!(
-                names.contains(status),
-                "{at}: `{status}` is no status of the header"
-            );
+            if !names.contains(status) {
+                return Err(format!("{at}: `{status}` is no status of the header"));
+            }
             // The semantic layer answers a stale handle `closed`: a binding
             // never produces `invalid_handle` (FORMAT.md, Close).
-            assert_ne!(
-                status, "invalid_handle",
-                "{at}: `invalid_handle` is no op outcome"
-            );
+            if status == "invalid_handle" {
+                return Err(format!("{at}: `invalid_handle` is no op outcome"));
+            }
             // Only an Archive's refusal carries a result, its code, a
             // stream's refusal its detail (karyos#818), and the poll that
             // closes a reader by its rejoin policy its report
@@ -813,13 +838,13 @@ fn check_op(step: &Step, features: &BTreeSet<String>, names: &BTreeSet<String>, 
                     .results
                     .keys()
                     .all(|name| name == "code" || name == "value");
-            assert!(
-                step.results.is_empty() || code_only || detail || report,
-                "{at}: a status expects no results"
-            );
+            if !(step.results.is_empty() || code_only || detail || report) {
+                return Err(format!("{at}: a status expects no results"));
+            }
         }
-        None => panic!("{at}: an op's expect is `ok` or `status=<name>`"),
+        None => return Err(format!("{at}: an op's expect is `ok` or `status=<name>`")),
     }
+    Ok(())
 }
 
 fn parse(file: &Path) -> Scenario {
@@ -828,11 +853,26 @@ fn parse(file: &Path) -> Scenario {
 }
 
 fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scenario {
+    try_parse_text(text, file, statuses, read_released_manifest)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Shared fallible scenario parser used by both [`parse_text`] (panicking
+/// wrapper for the ABI reference runner) and `support::semantic_harness`
+/// (returning structured `Err` without crashing on malformed scenarios).
+fn try_parse_text<F>(
+    text: &str,
+    file: &Path,
+    statuses: &BTreeMap<String, i32>,
+    mut load_released_manifest: F,
+) -> Result<Scenario, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
     let name = file.display().to_string();
-    assert!(
-        text.len() <= MAX_FILE_BYTES,
-        "{name}: over {MAX_FILE_BYTES} bytes"
-    );
+    if text.len() > MAX_FILE_BYTES {
+        return Err(format!("{name}: over {MAX_FILE_BYTES} bytes"));
+    }
     // The semantic layer's status names: the header's `KARYOS_E_*`, in
     // lower case without the prefix.
     let names: BTreeSet<String> = statuses
@@ -848,109 +888,128 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
     let mut open: Option<(usize, Layer, String, BTreeMap<String, Value>)> = None;
     for (index, line) in text.lines().enumerate() {
         let at = format!("{name}:{}", index + 1);
-        assert!(
-            line.len() <= MAX_LINE_BYTES,
-            "{at}: over {MAX_LINE_BYTES} bytes"
-        );
-        let tokens = tokens(line, &at);
-        assert!(tokens.len() <= MAX_TOKENS, "{at}: over {MAX_TOKENS} tokens");
+        if line.len() > MAX_LINE_BYTES {
+            return Err(format!("{at}: over {MAX_LINE_BYTES} bytes"));
+        }
+        let tokens = try_tokens(line, &at)?;
+        if tokens.len() > MAX_TOKENS {
+            return Err(format!("{at}: over {MAX_TOKENS} tokens"));
+        }
         let Some((keyword, rest)) = tokens.split_first() else {
             continue;
         };
-        if format.is_none() {
-            assert_eq!(keyword, "format", "{at}: the first line must be `format`");
+        if format.is_none() && keyword != "format" {
+            return Err(format!("{at}: the first line must be `format`"));
         }
-        let single = || {
-            assert_eq!(rest.len(), 1, "{at}: `{keyword}` takes one token");
-            rest[0].clone()
+        let single = || -> Result<String, String> {
+            if rest.len() != 1 {
+                return Err(format!("{at}: `{keyword}` takes one token"));
+            }
+            Ok(rest[0].clone())
         };
         let started = !steps.is_empty() || open.is_some();
         let version = format.unwrap_or(1);
         match keyword.as_str() {
             "format" => {
-                header(&format, started, keyword, &at);
-                let given = single();
-                assert!(
-                    FORMATS.contains(&given.as_str()),
-                    "{at}: unknown format {given}"
+                try_header(&format, started, keyword, &at)?;
+                let given = single()?;
+                if !FORMATS.contains(&given.as_str()) {
+                    return Err(format!("{at}: unknown format {given}"));
+                }
+                format = Some(
+                    given
+                        .parse()
+                        .map_err(|_| format!("{at}: invalid format {given}"))?,
                 );
-                format = Some(given.parse().unwrap());
             }
             "id" => {
-                header(&id, started, keyword, &at);
-                id = Some(single());
+                try_header(&id, started, keyword, &at)?;
+                id = Some(single()?);
             }
             "abi" => {
-                header(&abi, started, keyword, &at);
-                let version = single();
+                try_header(&abi, started, keyword, &at)?;
+                let version = single()?;
                 let (major, minor) = version
                     .split_once('.')
                     .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
-                    .unwrap_or_else(|| panic!("{at}: `{version}` is not MAJOR.MINOR"));
+                    .ok_or_else(|| format!("{at}: `{version}` is not MAJOR.MINOR"))?;
                 abi = Some((major, minor));
             }
             "covers" => {
-                header(&covers, started, keyword, &at);
-                let Value::Text(row) = value(&single(), version, &at) else {
-                    panic!("{at}: `covers` takes a quoted string");
+                try_header(&covers, started, keyword, &at)?;
+                let Value::Text(row) = try_value(&single()?, version, &at)? else {
+                    return Err(format!("{at}: `covers` takes a quoted string"));
                 };
                 covers = Some(row);
             }
             "since" => {
-                assert_eq!(version, 2, "{at}: `since` is format 2");
-                header(&since, started, keyword, &at);
-                let step = single();
-                since = Some(
-                    STEPS
-                        .iter()
-                        .position(|known| *known == step)
-                        .unwrap_or_else(|| panic!("{at}: unknown step `{step}`")),
-                );
+                if version != 2 {
+                    return Err(format!("{at}: `since` is format 2"));
+                }
+                try_header(&since, started, keyword, &at)?;
+                let step = single()?;
+                let pos = STEPS
+                    .iter()
+                    .position(|known| *known == step)
+                    .ok_or_else(|| format!("{at}: unknown step `{step}`"))?;
+                since = Some(pos);
             }
             "released" => {
-                assert_eq!(version, 2, "{at}: `released` is format 2");
-                header(&released, started, keyword, &at);
-                released = Some(single());
+                if version != 2 {
+                    return Err(format!("{at}: `released` is format 2"));
+                }
+                try_header(&released, started, keyword, &at)?;
+                released = Some(single()?);
             }
             "feature" => {
-                assert_eq!(version, 2, "{at}: `feature` is format 2");
-                assert!(!started, "{at}: `feature` after a step");
-                let feature = single();
-                assert!(
-                    FEATURES.contains(&feature.as_str()),
-                    "{at}: unknown feature `{feature}`"
-                );
-                assert!(
-                    features.insert(feature.clone()),
-                    "{at}: `feature {feature}` given twice"
-                );
+                if version != 2 {
+                    return Err(format!("{at}: `feature` is format 2"));
+                }
+                if started {
+                    return Err(format!("{at}: `feature` after a step"));
+                }
+                let feature = single()?;
+                if !FEATURES.contains(&feature.as_str()) {
+                    return Err(format!("{at}: unknown feature `{feature}`"));
+                }
+                if !features.insert(feature.clone()) {
+                    return Err(format!("{at}: `feature {feature}` given twice"));
+                }
             }
             "call" | "op" => {
-                assert!(open.is_none(), "{at}: a step before the last one's expect");
+                if open.is_some() {
+                    return Err(format!("{at}: a step before the last one's expect"));
+                }
                 let layer = if keyword == "op" {
-                    assert_eq!(version, 2, "{at}: `op` is format 2");
+                    if version != 2 {
+                        return Err(format!("{at}: `op` is format 2"));
+                    }
                     Layer::Semantic
                 } else {
                     Layer::Abi
                 };
-                if let Some(first) = steps.first() {
-                    assert_eq!(first.layer, layer, "{at}: `call` and `op` in one scenario");
+                if let Some(first) = steps.first()
+                    && first.layer != layer
+                {
+                    return Err(format!("{at}: `call` and `op` in one scenario"));
                 }
-                assert!(steps.len() < MAX_STEPS, "{at}: over {MAX_STEPS} steps");
+                if steps.len() >= MAX_STEPS {
+                    return Err(format!("{at}: over {MAX_STEPS} steps"));
+                }
                 let (function, arguments) = rest
                     .split_first()
-                    .unwrap_or_else(|| panic!("{at}: `{keyword}` needs a name"));
+                    .ok_or_else(|| format!("{at}: `{keyword}` needs a name"))?;
                 open = Some((
                     index + 1,
                     layer,
                     function.clone(),
-                    pairs(arguments, version, &at),
+                    try_pairs(arguments, version, &at)?,
                 ));
             }
             "expect" => {
                 let (line, layer, function, arguments) = open
                     .take()
-                    .unwrap_or_else(|| panic!("{at}: `expect` without a step"));
+                    .ok_or_else(|| format!("{at}: `expect` without a step"))?;
                 let (status, results) = match (layer, rest.split_first()) {
                     (Layer::Abi, Some((first, results))) if first.starts_with("KARYOS_") => {
                         (Some(first.clone()), results)
@@ -962,10 +1021,12 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
                     (Layer::Semantic, Some((first, results))) => {
                         let status = first
                             .strip_prefix("status=")
-                            .unwrap_or_else(|| panic!("{at}: `ok` or `status=<name>` first"));
+                            .ok_or_else(|| format!("{at}: `ok` or `status=<name>` first"))?;
                         (Some(status.to_owned()), results)
                     }
-                    (Layer::Semantic, None) => panic!("{at}: `ok` or `status=<name>` first"),
+                    (Layer::Semantic, None) => {
+                        return Err(format!("{at}: `ok` or `status=<name>` first"));
+                    }
                 };
                 let step = Step {
                     line,
@@ -973,26 +1034,30 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
                     function,
                     arguments,
                     status,
-                    results: expected(results, version, &at),
+                    results: try_expected(results, version, &at)?,
                     released: false,
                 };
                 if layer == Layer::Semantic {
-                    check_op(&step, &features, &names, &at);
+                    try_check_op(&step, &features, &names, &at)?;
                 }
                 steps.push(step);
             }
-            other => panic!("{at}: unknown keyword `{other}`"),
+            other => return Err(format!("{at}: unknown keyword `{other}`")),
         }
     }
-    assert!(open.is_none(), "{name}: the last step has no expect");
-    assert!(!steps.is_empty(), "{name}: no step");
-    let format = format.unwrap_or_else(|| panic!("{name}: no format"));
-    if format == 2 {
-        assert!(since.is_some(), "{name}: format 2 needs `since`");
+    if open.is_some() {
+        return Err(format!("{name}: the last step has no expect"));
     }
-    let abi = abi.unwrap_or_else(|| panic!("{name}: no abi"));
+    if steps.is_empty() {
+        return Err(format!("{name}: no step"));
+    }
+    let format = format.ok_or_else(|| format!("{name}: no format"))?;
+    if format == 2 && since.is_none() {
+        return Err(format!("{name}: format 2 needs `since`"));
+    }
+    let abi = abi.ok_or_else(|| format!("{name}: no abi"))?;
     if let Some(release) = &released {
-        check_released(release, abi, &steps, &name);
+        try_check_released(release, abi, &steps, &name, &mut load_released_manifest)?;
         for step in &mut steps {
             step.released = true;
         }
@@ -1010,21 +1075,20 @@ fn parse_text(text: &str, file: &Path, statuses: &BTreeMap<String, i32>) -> Scen
             _ => None,
         })
         .collect();
-    assert!(
-        variables.len() <= MAX_VARIABLES,
-        "{name}: over {MAX_VARIABLES} variables"
-    );
-    Scenario {
+    if variables.len() > MAX_VARIABLES {
+        return Err(format!("{name}: over {MAX_VARIABLES} variables"));
+    }
+    Ok(Scenario {
         file: file.to_path_buf(),
         format,
-        id: id.unwrap_or_else(|| panic!("{name}: no id")),
+        id: id.ok_or_else(|| format!("{name}: no id"))?,
         abi,
-        covers: covers.unwrap_or_else(|| panic!("{name}: no covers")),
+        covers: covers.ok_or_else(|| format!("{name}: no covers"))?,
         since,
         features,
         released,
         steps,
-    }
+    })
 }
 
 /// The calls a `released` scenario may make (FORMAT.md, Released
@@ -1103,34 +1167,44 @@ const RELEASED_CALLS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// The struct sizes of an ABI manifest (`scripts/abi-manifest.sh`).
+fn try_manifest_sizes(text: &str, at: &str) -> Result<BTreeMap<String, u32>, String> {
+    let mut sizes = BTreeMap::new();
+    for line in text.lines() {
+        let Some(line) = line.strip_prefix("struct ") else {
+            continue;
+        };
+        let mut tokens = line.split_whitespace();
+        let name = tokens
+            .next()
+            .ok_or_else(|| format!("{at}: a struct without a name"))?;
+        let size = tokens
+            .find_map(|token| token.strip_prefix("size="))
+            .and_then(|size| size.parse().ok())
+            .ok_or_else(|| format!("{at}: struct `{name}` without a size"))?;
+        sizes.insert(name.to_owned(), size);
+    }
+    Ok(sizes)
+}
+
+/// The struct sizes of an ABI manifest (`scripts/abi-manifest.sh`).
 fn manifest_sizes(text: &str, at: &str) -> BTreeMap<String, u32> {
-    text.lines()
-        .filter_map(|line| line.strip_prefix("struct "))
-        .map(|line| {
-            let mut tokens = line.split_whitespace();
-            let name = tokens
-                .next()
-                .unwrap_or_else(|| panic!("{at}: a struct without a name"));
-            let size = tokens
-                .find_map(|token| token.strip_prefix("size="))
-                .and_then(|size| size.parse().ok())
-                .unwrap_or_else(|| panic!("{at}: struct `{name}` without a size"));
-            (name.to_owned(), size)
-        })
-        .collect()
+    try_manifest_sizes(text, at).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn read_released_manifest(version: &str, at: &str) -> Result<String, String> {
+    let path = root().join("abi/released").join(format!("{version}.txt"));
+    std::fs::read_to_string(&path)
+        .map_err(|error| format!("{at}: no released manifest {}: {error}", path.display()))
 }
 
 /// The struct sizes of the released header `version`, from its manifest
 /// `../abi/released/<version>.txt` (FORMAT.md, Released headers).
 fn released_sizes(version: &str, at: &str) -> BTreeMap<String, u32> {
-    let path = root().join("abi/released").join(format!("{version}.txt"));
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("{at}: no released manifest {}: {error}", path.display()));
+    let text = read_released_manifest(version, at).unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(
         text.lines().next(),
         Some(format!("abi_version={version}").as_str()),
-        "{at}: {} is not the manifest of {version}",
-        path.display()
+        "{at}: released manifest is not the manifest of {version}",
     );
     manifest_sizes(&text, at)
 }
@@ -1138,54 +1212,71 @@ fn released_sizes(version: &str, at: &str) -> BTreeMap<String, u32> {
 /// Checks a `released` scenario: its version is `MAJOR.MINOR.PATCH` of
 /// its `abi`, it calls the C ABI only, and every sized struct it passes
 /// names its size, equal to that struct's size in the released header.
-fn check_released(release: &str, abi: (u32, u32), steps: &[Step], name: &str) {
+fn try_check_released<F>(
+    release: &str,
+    abi: (u32, u32),
+    steps: &[Step],
+    name: &str,
+    load_manifest: &mut F,
+) -> Result<(), String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
     let parts: Vec<u32> = release
         .split('.')
         .map(|part| {
             part.parse()
-                .unwrap_or_else(|_| panic!("{name}: `released {release}` is not MAJOR.MINOR.PATCH"))
+                .map_err(|_| format!("{name}: `released {release}` is not MAJOR.MINOR.PATCH"))
         })
-        .collect();
-    assert!(
-        parts.len() == 3 && (parts[0], parts[1]) == abi,
-        "{name}: `released {release}` is not a MAJOR.MINOR.PATCH of abi {}.{}",
-        abi.0,
-        abi.1
-    );
-    let sizes = released_sizes(release, name);
+        .collect::<Result<_, _>>()?;
+    if parts.len() != 3 || (parts[0], parts[1]) != abi {
+        return Err(format!(
+            "{name}: `released {release}` is not a MAJOR.MINOR.PATCH of abi {}.{}",
+            abi.0, abi.1
+        ));
+    }
+    let manifest_text = load_manifest(release, name)?;
+    if manifest_text.lines().next() != Some(format!("abi_version={release}").as_str()) {
+        return Err(format!(
+            "{name}: released manifest is not the manifest of {release}"
+        ));
+    }
+    let sizes = try_manifest_sizes(&manifest_text, name)?;
     for step in steps {
         let at = format!("{name}:{}", step.line);
-        assert_eq!(
-            step.layer,
-            Layer::Abi,
-            "{at}: a `released` scenario has `call` steps only"
-        );
+        if step.layer != Layer::Abi {
+            return Err(format!("{at}: a `released` scenario has `call` steps only"));
+        }
         let sized = RELEASED_CALLS
             .iter()
             .find(|(function, _)| *function == step.function)
             .map(|(_, sized)| *sized)
-            .unwrap_or_else(|| {
-                panic!(
+            .ok_or_else(|| {
+                format!(
                     "{at}: `{}` passes a struct the scenario cannot size, or is unknown; a `released` scenario cannot call it",
                     step.function
                 )
-            });
+            })?;
         for (argument, c_struct) in sized {
-            let released_size = sizes.get(*c_struct).unwrap_or_else(|| {
-                panic!("{at}: `{c_struct}` is not in the released header {release}")
-            });
+            let released_size = sizes.get(*c_struct).ok_or_else(|| {
+                format!("{at}: `{c_struct}` is not in the released header {release}")
+            })?;
             match step.arguments.get(*argument) {
-                Some(Value::Integer(given)) => assert_eq!(
-                    *given,
-                    i128::from(*released_size),
-                    "{at}: `{argument}={given}` differs from {c_struct}'s size {released_size} in the released header {release}"
-                ),
-                _ => panic!(
-                    "{at}: a `released` scenario names `{argument}`, {c_struct}'s size in the released header {release}"
-                ),
+                Some(Value::Integer(given)) if *given == i128::from(*released_size) => {}
+                Some(Value::Integer(given)) => {
+                    return Err(format!(
+                        "{at}: `{argument}={given}` differs from {c_struct}'s size {released_size} in the released header {release}"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "{at}: a `released` scenario names `{argument}`, {c_struct}'s size in the released header {release}"
+                    ));
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// The pointer arguments a scenario passes as `null`.
@@ -2490,6 +2581,121 @@ impl std::fmt::Display for Outcome {
     }
 }
 
+/// Acquires the process-wide scenario execution guard shared by both the ABI
+/// reference runner (`run`) and the semantic harness adapter
+/// (`execute_via_reference_adapter`), so concurrent test threads never exceed
+/// `KARYOS_MAX_DRIVERS` (karyos#1429). While waiting, invokes `on_wait` every
+/// 20 ms so a runner holding a provided karyosd client keeps serving its
+/// heartbeat (karyos#820, karyos#1433).
+pub(crate) fn acquire_scenario_execution_guard<F: FnMut()>(
+    mut on_wait: F,
+) -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    loop {
+        match ONE_AT_A_TIME.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                on_wait();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Substitutes bound variables in `step.arguments`.
+pub(crate) fn bind_step_arguments(
+    step: &Step,
+    variables: &BTreeMap<String, Value>,
+    at: &str,
+) -> Step {
+    let mut bound = step.clone();
+    for argument in bound.arguments.values_mut() {
+        if let Value::Variable(variable) = argument {
+            *argument = variables
+                .get(variable.as_str())
+                .unwrap_or_else(|| panic!("{at}: `${variable}` is unbound"))
+                .clone();
+        }
+    }
+    bound
+}
+
+/// Executes a semantic-layer `op` step through `adapter` and checks its status
+/// against `step.status`, returning the step's output map.
+pub(crate) fn run_semantic_op_step(
+    adapter: &mut semantic::Adapter,
+    step: &Step,
+    bound: &Step,
+    at: &str,
+) -> BTreeMap<String, Value> {
+    match adapter.op(&step.function, &bound.arguments, at) {
+        semantic::Answer::Ok(results) => {
+            assert_eq!(
+                step.status.as_deref(),
+                Some("ok"),
+                "{at}: `ok`, expected {:?}",
+                step.status
+            );
+            results
+        }
+        semantic::Answer::Status(got) => {
+            assert_eq!(
+                step.status.as_deref(),
+                Some(got.as_str()),
+                "{at}: status={got}"
+            );
+            BTreeMap::new()
+        }
+        semantic::Answer::StatusWith(got, results) => {
+            assert_eq!(
+                step.status.as_deref(),
+                Some(got.as_str()),
+                "{at}: status={got} {results:?}"
+            );
+            results
+        }
+    }
+}
+
+/// Checks `step.results` against `results` and binds any new variables.
+pub(crate) fn check_step_results(
+    step: &Step,
+    results: &BTreeMap<String, Value>,
+    variables: &mut BTreeMap<String, Value>,
+    at: &str,
+) {
+    for (result, expected) in &step.results {
+        let got = results
+            .get(result)
+            .unwrap_or_else(|| panic!("{at}: `{result}` was not written"));
+        let (Expected::Equal(value) | Expected::AtLeast(value)) = expected;
+        let wanted = match value {
+            Value::Variable(variable) => match variables.get(variable) {
+                Some(bound) => bound.clone(),
+                None => {
+                    assert!(
+                        matches!(expected, Expected::Equal(_)),
+                        "{at}: `{result}>=` takes a bound variable"
+                    );
+                    variables.insert(variable.clone(), got.clone());
+                    continue;
+                }
+            },
+            literal => literal.clone(),
+        };
+        match expected {
+            Expected::Equal(_) => assert_eq!(*got, wanted, "{at}: `{result}`"),
+            Expected::AtLeast(_) => match (got, &wanted) {
+                (Value::Integer(got), Value::Integer(floor)) => {
+                    assert!(got >= floor, "{at}: `{result}` {got} below {floor}");
+                }
+                other => panic!("{at}: `{result}>=` compares integers, got {other:?}"),
+            },
+        }
+    }
+}
+
 fn run(
     scenario: &Scenario,
     statuses: &BTreeMap<String, i32>,
@@ -2527,17 +2733,7 @@ fn run(
     // the suite, as a negative control that waits for a message which
     // never comes does (karyos#1433), and a client left unserved that
     // long is released by karyosd.
-    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one_at_a_time = loop {
-        match ONE_AT_A_TIME.try_lock() {
-            Ok(guard) => break guard,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                runner.serve_provided();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        }
-    };
+    let _one_at_a_time = acquire_scenario_execution_guard(|| runner.serve_provided());
     let mut adapter = semantic::Adapter::new(statuses);
     let mut variables: BTreeMap<String, Value> = BTreeMap::new();
     let semantic = scenario
@@ -2609,75 +2805,12 @@ fn run(
     }
     for step in &scenario.steps {
         let at = format!("{name}:{}", step.line);
-        // A step takes its variables' values.
-        let mut bound = step.clone();
-        for argument in bound.arguments.values_mut() {
-            if let Value::Variable(variable) = argument {
-                *argument = variables
-                    .get(variable.as_str())
-                    .unwrap_or_else(|| panic!("{at}: `${variable}` is unbound"))
-                    .clone();
-            }
-        }
+        let bound = bind_step_arguments(step, &variables, &at);
         let results = match step.layer {
             Layer::Abi => check_status(step, call(&bound, &at), statuses, &at),
-            Layer::Semantic => match adapter.op(&step.function, &bound.arguments, &at) {
-                semantic::Answer::Ok(results) => {
-                    assert_eq!(
-                        step.status.as_deref(),
-                        Some("ok"),
-                        "{at}: `ok`, expected {:?}",
-                        step.status
-                    );
-                    results
-                }
-                semantic::Answer::Status(got) => {
-                    assert_eq!(
-                        step.status.as_deref(),
-                        Some(got.as_str()),
-                        "{at}: status={got}"
-                    );
-                    BTreeMap::new()
-                }
-                semantic::Answer::StatusWith(got, results) => {
-                    assert_eq!(
-                        step.status.as_deref(),
-                        Some(got.as_str()),
-                        "{at}: status={got} {results:?}"
-                    );
-                    results
-                }
-            },
+            Layer::Semantic => run_semantic_op_step(&mut adapter, step, &bound, &at),
         };
-        for (result, expected) in &step.results {
-            let got = results
-                .get(result)
-                .unwrap_or_else(|| panic!("{at}: `{result}` was not written"));
-            let (Expected::Equal(value) | Expected::AtLeast(value)) = expected;
-            let wanted = match value {
-                Value::Variable(variable) => match variables.get(variable) {
-                    Some(bound) => bound.clone(),
-                    None => {
-                        assert!(
-                            matches!(expected, Expected::Equal(_)),
-                            "{at}: `{result}>=` takes a bound variable"
-                        );
-                        variables.insert(variable.clone(), got.clone());
-                        continue;
-                    }
-                },
-                literal => literal.clone(),
-            };
-            match expected {
-                Expected::Equal(_) => assert_eq!(*got, wanted, "{at}: `{result}`"),
-                Expected::AtLeast(_) => match (got, &wanted) {
-                    (Value::Integer(got), Value::Integer(floor)) => {
-                        assert!(got >= floor, "{at}: `{result}` {got} below {floor}");
-                    }
-                    other => panic!("{at}: `{result}>=` compares integers, got {other:?}"),
-                },
-            }
-        }
+        check_step_results(step, &results, &mut variables, &at);
     }
     adapter.close_all();
     Outcome::Passed
@@ -4695,4 +4828,1986 @@ fn await_image_answers_a_failing_image_change_status() {
         "{answer:?}"
     );
     adapter.close_all();
+}
+
+/// Stage 1 local candidate tests for the reference semantic selection and
+/// accountancy harness (core #1475). These tests exercise the real 78-case
+/// suite, named local fixtures only, and never alter the ABI reference
+/// runner above.
+mod semantic_selection_harness_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use super::support::semantic_harness::{
+        Disposition, IndexRowPartition, IneligibleReason, IneligibleRowDetail, LedgerEntry,
+        RequiredManifest, SemanticOutcome, SemanticRunnerConfig, SemanticTarget, SuiteSource,
+        ValidatedSuite, classify_semantic_scenario, derive_index_row_partition,
+        derive_layer_from_steps, execute_via_reference_adapter, live_binary_target,
+        run_semantic_harness, validate_suite, verify_manifest,
+    };
+    use super::{
+        FEATURES, Layer, Outcome, Runner, STEPS, abi, acquire_scenario_execution_guard, parse_text,
+        pinning, root, run, scenarios, statuses, suite_files, suite_identity,
+    };
+
+    /// Exact list of all 46 ABI-layer (`call`) scenario ids in the 78-case
+    /// suite (33 format 1 calls + 13 format 2 calls). Explicit fixture data:
+    /// never derived permissively from a run's passing set.
+    const EXPECTED_ABI_EXCLUDED_IDS: [&str; 46] = [
+        "abi.manifest.older.minor",
+        "abi.version",
+        "abi.version.null",
+        "archive.typed.statuses",
+        "claim.double.commit",
+        "claim.outstanding",
+        "claim.use.after.close",
+        "cluster.delayed.no.leader",
+        "cluster.delayed.redirects",
+        "cluster.delayed.standby",
+        "cluster.double.close",
+        "cluster.leader.generation",
+        "cluster.poll.bounded",
+        "cluster.poll.reentrant",
+        "cluster.retry.outcomes",
+        "cluster.typed.statuses",
+        "cluster.unknown.not.resubmitted",
+        "conflated.client.view",
+        "conflated.typed.statuses",
+        "driver.readiness.invoker",
+        "driver.readiness.threaded",
+        "handle.double.close",
+        "handle.use.after.close",
+        "handle.wrong.kind",
+        "offer.options.typed.statuses",
+        "outcomes.typed.statuses",
+        "publication.admission.typed.statuses",
+        "publication.concurrent",
+        "publication.roles.typed.statuses",
+        "publication.typed.statuses",
+        "publication.use.after.close",
+        "status.text",
+        "stream.schedule.refused",
+        "struct.reserved.driver.options",
+        "struct.size.client.options",
+        "struct.size.cluster",
+        "struct.size.detail",
+        "struct.size.driver.options",
+        "struct.size.offer.options",
+        "struct.size.readiness",
+        "struct.size.stream.options",
+        "struct.size.subscription.options",
+        "subscription.as.typed.statuses",
+        "subscription.options.typed.statuses",
+        "subscription.poll.bounded",
+        "subscription.poll.reentrant",
+    ];
+
+    /// Live semantic target pinned to the linked binary's crate version,
+    /// protocol version, and declared C ABI version.
+    fn live_semantic_target() -> SemanticTarget {
+        live_binary_target().unwrap()
+    }
+
+    fn load_real_suite() -> (SuiteSource, ValidatedSuite) {
+        let source = SuiteSource::load_from_crate_root(&root()).unwrap();
+        let validated = validate_suite(&source).unwrap();
+        (source, validated)
+    }
+
+    /// Replaces the first occurrence of `from` with `to` in a file inside
+    /// `source` and re-validates from source so `suite_identity` is fresh.
+    fn mutate_and_validate_file(
+        base: &SuiteSource,
+        rel_path: &str,
+        from: &str,
+        to: &str,
+    ) -> (SuiteSource, ValidatedSuite) {
+        let mut mutated = base.clone();
+        let original = String::from_utf8(
+            mutated
+                .files
+                .iter()
+                .find(|(p, _)| p == rel_path)
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+        assert!(
+            original.contains(from),
+            "{rel_path} did not contain `{from}`"
+        );
+        let updated = original.replacen(from, to, 1);
+        mutated
+            .replace_file(rel_path, updated.into_bytes())
+            .unwrap();
+        let validated = validate_suite(&mutated).unwrap();
+        (mutated, validated)
+    }
+
+    /// Explicit exhaustive, disjoint partition of all 24 `index.txt` rows for
+    /// the minimal B1 semantic fixture (all 16 optional features declared
+    /// absent):
+    /// - 4 applicable rows (all mixed with ABI calls, each with >= 1 passing op)
+    /// - 1 outside row
+    /// - 0 pending rows
+    /// - 6 ABI-only rows
+    /// - 13 ineligible semantic rows (1 mixed with ABI calls + 12 semantic-only)
+    fn b1_minimal_row_partition() -> IndexRowPartition {
+        let detail = |mixed_with_abi: bool, reasons: &[IneligibleReason]| IneligibleRowDetail {
+            mixed_with_abi,
+            reasons: reasons.iter().cloned().collect(),
+        };
+        IndexRowPartition {
+            applicable_rows: vec![
+                "abi version".to_owned(),
+                "double close".to_owned(),
+                "staged claims".to_owned(),
+                "use after close".to_owned(),
+            ],
+            outside_rows: vec!["kept fragment pointer never refers to a shared mapping".to_owned()],
+            pending_rows: Vec::new(),
+            abi_only_rows: vec![
+                "bounded poll stops on callback failure".to_owned(),
+                "cluster client".to_owned(),
+                "driver readiness".to_owned(),
+                "older minor ABI client against a newer library".to_owned(),
+                "reentrant poll".to_owned(),
+                "struct sizes of another minor version".to_owned(),
+            ],
+            ineligible_semantic_rows: vec![
+                (
+                    "archive replays".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "clocks".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "embedded network".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "guarded publications".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "lanes".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "network channels".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "older protocol version refused at admission".to_owned(),
+                    detail(
+                        false,
+                        &[IneligibleReason::Unsupported(
+                            "incompatible-driver".to_owned(),
+                        )],
+                    ),
+                ),
+                (
+                    "panic poisons the handle and does not unwind".to_owned(),
+                    detail(
+                        false,
+                        &[IneligibleReason::Unsupported("embedded-driver".to_owned())],
+                    ),
+                ),
+                (
+                    "poll report".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "remote driver".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "scheduled publications".to_owned(),
+                    detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "stream cap".to_owned(),
+                    detail(
+                        false,
+                        &[IneligibleReason::Unsupported("embedded-driver".to_owned())],
+                    ),
+                ),
+                (
+                    "typed status codes".to_owned(),
+                    detail(
+                        true,
+                        &[
+                            IneligibleReason::Later,
+                            IneligibleReason::Unsupported("concurrent-publication".to_owned()),
+                            IneligibleReason::Unsupported("guarded-publication".to_owned()),
+                        ],
+                    ),
+                ),
+            ],
+        }
+    }
+
+    /// Explicit named fixture manifest for a minimal B1 semantic run (all 16
+    /// optional features declared absent): 5 public-op scenarios pass, 9 B1
+    /// feature-gated scenarios are `unsupported`, 18 B2/B3 scenarios are
+    /// `later` (32 semantic total), and all 46 ABI-layer calls are excluded in
+    /// the separate ledger (78 scenarios total; 24 index rows partitioned).
+    fn b1_minimal_fixture_manifest(
+        suite: &ValidatedSuite,
+        target: &SemanticTarget,
+    ) -> RequiredManifest {
+        let required_semantic_outcomes = BTreeMap::from([
+            // The 5 B1 public-operation semantic scenarios with no optional features.
+            ("op.library.version".to_owned(), SemanticOutcome::Passed),
+            ("op.claim.published".to_owned(), SemanticOutcome::Passed),
+            ("op.double.close".to_owned(), SemanticOutcome::Passed),
+            ("op.parent.close".to_owned(), SemanticOutcome::Passed),
+            ("op.use.after.close".to_owned(), SemanticOutcome::Passed),
+            // The 9 B1 semantic scenarios requiring an absent feature (first feature in sorted order).
+            (
+                "op.claim.parent.close".to_owned(),
+                SemanticOutcome::Unsupported("claim-retry".to_owned()),
+            ),
+            (
+                "op.claim.retry".to_owned(),
+                SemanticOutcome::Unsupported("claim-retry".to_owned()),
+            ),
+            (
+                "op.conflated".to_owned(),
+                SemanticOutcome::Unsupported("conflation".to_owned()),
+            ),
+            (
+                "op.connect.other.version".to_owned(),
+                SemanticOutcome::Unsupported("incompatible-driver".to_owned()),
+            ),
+            (
+                "op.connect.refused".to_owned(),
+                SemanticOutcome::Unsupported("incompatible-driver".to_owned()),
+            ),
+            (
+                "op.outcomes".to_owned(),
+                SemanticOutcome::Unsupported("guarded-publication".to_owned()),
+            ),
+            (
+                "op.panic.poisons".to_owned(),
+                SemanticOutcome::Unsupported("embedded-driver".to_owned()),
+            ),
+            (
+                "op.publication.concurrent".to_owned(),
+                SemanticOutcome::Unsupported("concurrent-publication".to_owned()),
+            ),
+            (
+                "op.stream.cap".to_owned(),
+                SemanticOutcome::Unsupported("embedded-driver".to_owned()),
+            ),
+            // The 18 B2/B3 semantic scenarios reported `later` at B1.
+            ("op.clock.monotonic".to_owned(), SemanticOutcome::Later),
+            ("op.clock.tai".to_owned(), SemanticOutcome::Later),
+            ("op.embedded.network".to_owned(), SemanticOutcome::Later),
+            ("op.network.channel".to_owned(), SemanticOutcome::Later),
+            ("op.network.guarded".to_owned(), SemanticOutcome::Later),
+            ("op.network.lanes".to_owned(), SemanticOutcome::Later),
+            ("op.network.lanes.every".to_owned(), SemanticOutcome::Later),
+            ("op.network.scheduled".to_owned(), SemanticOutcome::Later),
+            ("op.poll.report.closed".to_owned(), SemanticOutcome::Later),
+            ("op.poll.report.resumed".to_owned(), SemanticOutcome::Later),
+            ("op.remote.conflated".to_owned(), SemanticOutcome::Later),
+            ("op.remote.lanes.every".to_owned(), SemanticOutcome::Later),
+            ("op.remote.outcomes".to_owned(), SemanticOutcome::Later),
+            ("op.replay.complete".to_owned(), SemanticOutcome::Later),
+            ("op.replay.refused".to_owned(), SemanticOutcome::Later),
+            ("op.replay.stopped".to_owned(), SemanticOutcome::Later),
+            ("op.replay.u64".to_owned(), SemanticOutcome::Later),
+            ("publication.timed.offer".to_owned(), SemanticOutcome::Later),
+        ]);
+        assert_eq!(required_semantic_outcomes.len(), 32);
+        let row_partition = b1_minimal_row_partition();
+        assert_eq!(
+            row_partition.applicable_rows.len()
+                + row_partition.outside_rows.len()
+                + row_partition.pending_rows.len()
+                + row_partition.abi_only_rows.len()
+                + row_partition.ineligible_semantic_rows.len(),
+            24
+        );
+        RequiredManifest {
+            fixture_name: "local-fixture-b1-minimal-semantic".to_owned(),
+            suite_identity: suite.suite_identity().to_owned(),
+            header_sha256: suite.header_sha256().to_owned(),
+            target: target.clone(),
+            platform: std::env::consts::OS.to_owned(),
+            step: "B1".to_owned(),
+            approved_absent_features: FEATURES.iter().map(|f| (*f).to_owned()).collect(),
+            expected_total_scenarios: 78,
+            expected_abi_excluded_ids: EXPECTED_ABI_EXCLUDED_IDS
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+            required_semantic_outcomes,
+            row_partition,
+            allow_b0_empty_applicable_rows: false,
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
+    )]
+    fn the_semantic_harness_validates_the_78_case_suite_and_runs_the_minimal_b1_subset() {
+        let (source, suite) = load_real_suite();
+        assert_eq!(suite.scenarios().len(), 78);
+        assert_eq!(suite.index_rows().len(), 24);
+
+        // Check exact hash equality against existing pinning helpers.
+        let disk_files: Vec<(String, Vec<u8>)> = suite_files()
+            .into_iter()
+            .map(|(path, file)| (path, std::fs::read(file).unwrap()))
+            .collect();
+        let expected_suite_hash = suite_identity(&disk_files);
+        let expected_header_hash =
+            super::sha256::hex(&std::fs::read(root().join("include/karyos.h")).unwrap());
+        assert_eq!(suite.suite_identity(), expected_suite_hash);
+        assert_eq!(suite.header_sha256(), expected_header_hash);
+        assert_eq!(
+            suite.header_sha256(),
+            super::sha256::hex(source.header_text.as_bytes())
+        );
+
+        // Layer is derived strictly from parsed steps, never from filename or id.
+        let mut format1_abi = 0usize;
+        let mut format2_abi = 0usize;
+        let mut format2_semantic = 0usize;
+        for entry in suite.scenarios() {
+            assert_eq!(derive_layer_from_steps(entry.scenario()), Ok(entry.layer()));
+            match (entry.scenario().format, entry.layer()) {
+                (1, Layer::Abi) => format1_abi += 1,
+                (2, Layer::Abi) => format2_abi += 1,
+                (2, Layer::Semantic) => format2_semantic += 1,
+                other => panic!("unexpected (format, layer): {other:?}"),
+            }
+        }
+        assert_eq!(format1_abi, 33);
+        assert_eq!(format2_abi, 13);
+        assert_eq!(format2_semantic, 32);
+
+        // `publication.timed.offer` has no `op.` prefix yet is Semantic by parsed steps.
+        let timed = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "publication.timed.offer")
+            .unwrap();
+        assert_eq!(timed.layer(), Layer::Semantic);
+        assert_eq!(timed.index_rows(), &["typed status codes".to_owned()]);
+
+        let target = live_semantic_target();
+        let config =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+
+        let report =
+            run_semantic_harness(&suite, &config, &target, execute_via_reference_adapter).unwrap();
+
+        assert_eq!(
+            report.pinning_line,
+            format!(
+                "suite {} core {} protocol {}",
+                suite.suite_identity(),
+                target.core_release,
+                target.protocol_version
+            )
+        );
+        assert_eq!(report.header_sha256, expected_header_hash);
+        assert!(
+            report
+                .declaration_line
+                .starts_with("step B1 offers none absent ")
+        );
+
+        // Exactly the 5 eligible B1 semantic scenarios executed; zero ABI calls executed.
+        let expected_executed: BTreeSet<String> = [
+            "op.library.version",
+            "op.claim.published",
+            "op.double.close",
+            "op.parent.close",
+            "op.use.after.close",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(report.executed_ids, expected_executed);
+        assert_eq!(report.semantic_report.len(), 32);
+        assert_eq!(report.ledger.total_suite_scenarios, 78);
+        assert_eq!(report.ledger.abi_excluded_count(), 46);
+        assert_eq!(report.ledger.semantic_count(), 32);
+
+        // No ABI call appears in the semantic report, and every ABI call is
+        // ExcludedAbiLayer in the separate ledger.
+        for abi_id in EXPECTED_ABI_EXCLUDED_IDS {
+            assert!(!report.semantic_report.contains_key(abi_id));
+            assert!(!report.executed_ids.contains(abi_id));
+            let entry = &report.ledger.entries[abi_id];
+            assert_eq!(entry.layer, Layer::Abi);
+            assert_eq!(entry.disposition, Disposition::ExcludedAbiLayer);
+            assert!(!entry.index_rows.is_empty());
+        }
+
+        let manifest = b1_minimal_fixture_manifest(&suite, &target);
+        verify_manifest(&report, &manifest, &suite).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn the_semantic_harness_preserves_the_b0_exception_for_library_version() {
+        let (source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let config =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B0", &[], &FEATURES)
+                .unwrap();
+
+        let report = run_semantic_harness(&suite, &config, &target, |entry, _, _| {
+            panic!(
+                "no semantic scenario should execute at B0, got `{}`",
+                entry.scenario().id
+            )
+        })
+        .unwrap();
+
+        assert!(report.executed_ids.is_empty());
+        assert_eq!(
+            report.semantic_report.get("op.library.version"),
+            Some(&SemanticOutcome::Later)
+        );
+        assert_eq!(report.ledger.abi_excluded_count(), 46);
+        assert_eq!(report.ledger.semantic_count(), 32);
+        assert!(
+            report
+                .semantic_report
+                .values()
+                .all(|outcome| *outcome == SemanticOutcome::Later)
+        );
+
+        let mut b0_manifest = b1_minimal_fixture_manifest(&suite, &target);
+        b0_manifest.fixture_name = "local-fixture-b0-semantic-exception".to_owned();
+        b0_manifest.step = "B0".to_owned();
+        for outcome in b0_manifest.required_semantic_outcomes.values_mut() {
+            *outcome = SemanticOutcome::Later;
+        }
+        b0_manifest.row_partition = derive_index_row_partition(&suite, &config).unwrap();
+        assert!(b0_manifest.row_partition.applicable_rows.is_empty());
+
+        // Without the explicit B0 exception flag, empty applicable scope fails.
+        b0_manifest.allow_b0_empty_applicable_rows = false;
+        let err = verify_manifest(&report, &b0_manifest, &suite).unwrap_err();
+        assert!(err.contains("empty applicable scope"), "{err}");
+
+        // With the explicit B0 exception flag, B0 verifies cleanly.
+        b0_manifest.allow_b0_empty_applicable_rows = true;
+        verify_manifest(&report, &b0_manifest, &suite).unwrap();
+
+        // A non-B0 manifest setting allow_b0_empty_applicable_rows is rejected.
+        let b1_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        let b1_report =
+            run_semantic_harness(&suite, &b1_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let mut bad_b1 = b1_minimal_fixture_manifest(&suite, &target);
+        bad_b1.allow_b0_empty_applicable_rows = true;
+        let err = verify_manifest(&b1_report, &bad_b1, &suite).unwrap_err();
+        assert!(
+            err.contains("allow_b0_empty_applicable_rows is permitted only at step B0"),
+            "{err}"
+        );
+
+        // If `op.library.version` at B0 were classified Skipped instead of Later
+        // (re-validated from mutated SuiteSource with fresh identity), B0
+        // enforcement rejects it.
+        let (_, skipped_ver_suite) = mutate_and_validate_file(
+            &source,
+            "scenarios/op-library-version.kcs",
+            "abi 0.1",
+            "abi 0.2",
+        );
+        assert_ne!(skipped_ver_suite.suite_identity(), suite.suite_identity());
+        let skipped_ver_report =
+            run_semantic_harness(&skipped_ver_suite, &config, &target, |_, _, _| {
+                SemanticOutcome::Passed
+            })
+            .unwrap();
+        let mut skipped_ver_manifest = b0_manifest.clone();
+        skipped_ver_manifest.suite_identity = skipped_ver_suite.suite_identity().to_owned();
+        skipped_ver_manifest
+            .required_semantic_outcomes
+            .insert("op.library.version".to_owned(), SemanticOutcome::Skipped);
+        skipped_ver_manifest.row_partition =
+            derive_index_row_partition(&skipped_ver_suite, &config).unwrap();
+        let err = verify_manifest(
+            &skipped_ver_report,
+            &skipped_ver_manifest,
+            &skipped_ver_suite,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("op.library.version") && err.contains("later"),
+            "{err}"
+        );
+
+        // If a hypothetical B0 suite has a required semantic op (since B0,
+        // re-validated from SuiteSource), zero executed ops is refused even
+        // with allow_b0_empty_applicable_rows.
+        let (_, req_b0_suite) = mutate_and_validate_file(
+            &source,
+            "scenarios/op-double-close.kcs",
+            "since B1",
+            "since B0",
+        );
+        assert_ne!(req_b0_suite.suite_identity(), suite.suite_identity());
+        let mut req_b0_report = report.clone();
+        req_b0_report.suite_identity = req_b0_suite.suite_identity().to_owned();
+        req_b0_report.pinning_line = target.pinning_line(req_b0_suite.suite_identity());
+        let mut req_b0_manifest = b0_manifest.clone();
+        req_b0_manifest.suite_identity = req_b0_suite.suite_identity().to_owned();
+        let err = verify_manifest(&req_b0_report, &req_b0_manifest, &req_b0_suite).unwrap_err();
+        assert!(err.contains("applicable semantic scenario"), "{err}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
+    )]
+    fn a_b4_semantic_run_requires_cluster_feature_and_cluster_client_semantics() {
+        let (source, suite) = load_real_suite();
+        let target = live_semantic_target();
+
+        // Failure A (independent): `cluster` feature IS offered, but the real
+        // 78-case suite has only ABI-layer cluster calls and zero passing
+        // semantic-layer scenarios for `cluster client`. Fails both when the
+        // manifest expects `cluster client` AND when a narrow fixture omits it.
+        let absent_non_cluster: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != "cluster")
+            .collect();
+        let b4_with_cluster_cfg = SemanticRunnerConfig::new(
+            target.clone(),
+            std::env::consts::OS,
+            "B4",
+            &["cluster"],
+            &absent_non_cluster,
+        )
+        .unwrap();
+        let b4_with_cluster_report = run_semantic_harness(
+            &suite,
+            &b4_with_cluster_cfg,
+            &target,
+            execute_via_reference_adapter,
+        )
+        .unwrap();
+
+        // All 11 cluster scenarios in the current 78-case suite are ABI-layer
+        // calls, so none entered semantic execution or appeared in semantic_report.
+        for cluster_id in EXPECTED_ABI_EXCLUDED_IDS
+            .iter()
+            .filter(|id| id.starts_with("cluster.") || **id == "struct.size.cluster")
+        {
+            assert!(!b4_with_cluster_report.executed_ids.contains(*cluster_id));
+            assert!(
+                !b4_with_cluster_report
+                    .semantic_report
+                    .contains_key(*cluster_id)
+            );
+            assert_eq!(
+                b4_with_cluster_report.ledger.entries[*cluster_id].disposition,
+                Disposition::ExcludedAbiLayer
+            );
+        }
+
+        // Narrow B4 fixture whose partition matches the real suite (so
+        // `cluster client` sits in `abi_only_rows`, omitted from `applicable_rows`).
+        let mut narrow_b4_missing_ops = b1_minimal_fixture_manifest(&suite, &target);
+        narrow_b4_missing_ops.fixture_name =
+            "local-fixture-b4-narrow-missing-cluster-ops".to_owned();
+        narrow_b4_missing_ops.step = "B4".to_owned();
+        narrow_b4_missing_ops
+            .approved_absent_features
+            .remove("cluster");
+        narrow_b4_missing_ops.required_semantic_outcomes =
+            b4_with_cluster_report.semantic_report.clone();
+        narrow_b4_missing_ops.row_partition =
+            derive_index_row_partition(&suite, &b4_with_cluster_cfg).unwrap();
+        let err =
+            verify_manifest(&b4_with_cluster_report, &narrow_b4_missing_ops, &suite).unwrap_err();
+        assert!(
+            err.contains("cluster client") && err.contains("no passing semantic-layer scenario"),
+            "narrow B4 fixture with cluster feature offered but no cluster client ops must fail: {err}"
+        );
+
+        // Failure B (independent): a mutated SuiteSource adds a passing
+        // semantic-layer `op` covering `cluster client` without requiring
+        // `feature cluster`, while a narrow B4 fixture declares `cluster`
+        // absent. Passing `cluster client` semantics exist, so the ONLY failure
+        // is that B4 requires the `cluster` feature to be offered.
+        let mut synthetic_cluster_source = source.clone();
+        synthetic_cluster_source.files.push((
+            "scenarios/op-cluster-smoke.kcs".to_owned(),
+            b"format 2\nid op.cluster.smoke\nabi 0.1\ncovers \"cluster client\"\nsince B4\nop library.version\nexpect ok major=0 minor=1\n".to_vec(),
+        ));
+        let (_, synthetic_suite) = mutate_and_validate_file(
+            &synthetic_cluster_source,
+            "index.txt",
+            "cluster client:",
+            "cluster client: op.cluster.smoke",
+        );
+
+        let b4_without_cluster_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B4", &[], &FEATURES)
+                .unwrap();
+        let b4_without_cluster_report = run_semantic_harness(
+            &synthetic_suite,
+            &b4_without_cluster_cfg,
+            &target,
+            execute_via_reference_adapter,
+        )
+        .unwrap();
+        assert_eq!(
+            b4_without_cluster_report
+                .semantic_report
+                .get("op.cluster.smoke"),
+            Some(&SemanticOutcome::Passed)
+        );
+        let mut narrow_b4_missing_feature = b1_minimal_fixture_manifest(&synthetic_suite, &target);
+        narrow_b4_missing_feature.fixture_name =
+            "local-fixture-b4-narrow-missing-cluster-feature".to_owned();
+        narrow_b4_missing_feature.step = "B4".to_owned();
+        narrow_b4_missing_feature.expected_total_scenarios = 79;
+        narrow_b4_missing_feature.required_semantic_outcomes =
+            b4_without_cluster_report.semantic_report.clone();
+        narrow_b4_missing_feature.row_partition =
+            derive_index_row_partition(&synthetic_suite, &b4_without_cluster_cfg).unwrap();
+        assert!(
+            narrow_b4_missing_feature
+                .row_partition
+                .applicable_rows
+                .contains(&"cluster client".to_owned())
+        );
+        let err = verify_manifest(
+            &b4_without_cluster_report,
+            &narrow_b4_missing_feature,
+            &synthetic_suite,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("step B4 requires the `cluster` feature"),
+            "narrow B4 fixture with cluster feature absent must fail even with passing cluster client ops: {err}"
+        );
+
+        // Positive control: when BOTH `cluster` feature is offered AND a
+        // passing semantic-layer `cluster client` scenario exists, B4 verifies.
+        let b4_both_report = run_semantic_harness(
+            &synthetic_suite,
+            &b4_with_cluster_cfg,
+            &target,
+            execute_via_reference_adapter,
+        )
+        .unwrap();
+        let mut b4_both_manifest = b1_minimal_fixture_manifest(&synthetic_suite, &target);
+        b4_both_manifest.fixture_name = "local-fixture-b4-synthetic-complete".to_owned();
+        b4_both_manifest.step = "B4".to_owned();
+        b4_both_manifest.approved_absent_features.remove("cluster");
+        b4_both_manifest.expected_total_scenarios = 79;
+        b4_both_manifest.required_semantic_outcomes = b4_both_report.semantic_report.clone();
+        b4_both_manifest.row_partition =
+            derive_index_row_partition(&synthetic_suite, &b4_with_cluster_cfg).unwrap();
+        verify_manifest(&b4_both_report, &b4_both_manifest, &synthetic_suite).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn strict_index_mapping_and_ledger_row_tampering_are_enforced() {
+        let (source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let config =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+
+        // Strict existing index mapping: listing one scenario id under two
+        // rows in `index.txt` is rejected by `validate_suite` (via `check_index`).
+        let mut multi_row_source = source.clone();
+        let index_text = String::from_utf8(
+            multi_row_source
+                .files
+                .iter()
+                .find(|(p, _)| p == "index.txt")
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+        let bad_index = index_text.replacen(
+            "typed status codes:",
+            "typed status codes: op.library.version",
+            1,
+        );
+        multi_row_source
+            .replace_file("index.txt", bad_index.into_bytes())
+            .unwrap();
+        let err = validate_suite(&multi_row_source).unwrap_err();
+        assert!(
+            err.contains("typed status codes") && err.contains("op.library.version"),
+            "strict index mapping must reject a scenario listed under a second row: {err}"
+        );
+
+        let report =
+            run_semantic_harness(&suite, &config, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let manifest = b1_minimal_fixture_manifest(&suite, &target);
+
+        // Inventing an extra index row on a report ledger entry fails against
+        // the opaque validated suite.
+        let mut invented = report.clone();
+        invented
+            .ledger
+            .entries
+            .get_mut("op.library.version")
+            .unwrap()
+            .index_rows
+            .push("clocks".to_owned());
+        let err = verify_manifest(&invented, &manifest, &suite).unwrap_err();
+        assert!(err.contains("ledger index_rows mismatch"), "{err}");
+
+        // Dropping an index row from a report ledger entry fails.
+        let mut dropped = report.clone();
+        dropped
+            .ledger
+            .entries
+            .get_mut("op.library.version")
+            .unwrap()
+            .index_rows
+            .clear();
+        let err = verify_manifest(&dropped, &manifest, &suite).unwrap_err();
+        assert!(err.contains("has no index row"), "{err}");
+
+        // Swapping index rows between two scenarios fails.
+        let mut swapped = report.clone();
+        swapped
+            .ledger
+            .entries
+            .get_mut("op.library.version")
+            .unwrap()
+            .index_rows = vec!["staged claims".to_owned()];
+        swapped
+            .ledger
+            .entries
+            .get_mut("op.claim.published")
+            .unwrap()
+            .index_rows = vec!["abi version".to_owned()];
+        let err = verify_manifest(&swapped, &manifest, &suite).unwrap_err();
+        assert!(err.contains("ledger index_rows mismatch"), "{err}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs scenarios, which Miri forbids"
+    )]
+    fn the_abi_reference_runner_behavior_is_unchanged_by_the_semantic_harness() {
+        let (_source, suite) = load_real_suite();
+        let statuses = statuses();
+        let (status, [major, minor, patch]) = abi::abi_version_with([false; 3]);
+        assert_eq!(status, statuses["KARYOS_OK"]);
+        let (major, minor, patch) = (major.unwrap(), minor.unwrap(), patch.unwrap());
+
+        // Pinning format and exact hashes of the ABI runner stay unchanged.
+        let pin = pinning([major, minor, patch]);
+        assert_eq!(
+            pin,
+            format!(
+                "suite {} header {} core {major}.{minor}.{patch} karyos-ffi {}",
+                suite.suite_identity(),
+                suite.header_sha256(),
+                env!("CARGO_PKG_VERSION"),
+            )
+        );
+
+        let all = scenarios();
+        assert_eq!(all.len(), 78);
+
+        // ABI runner still runs format 1 calls, format 2 released calls,
+        // format 2 cluster calls, and format 2 ops, and at step B0 it runs
+        // `op.library.version` as Passed (not Later, which is semantic-only).
+        let reference = Runner::reference();
+        let b0 = Runner::new(0, &[], &FEATURES);
+        for id in [
+            "abi.version",
+            "abi.manifest.older.minor",
+            "cluster.typed.statuses",
+            "op.library.version",
+        ] {
+            let scenario = all.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(
+                run(scenario, &statuses, (major, minor), &reference),
+                Outcome::Passed,
+                "ABI reference runner must still pass {id}"
+            );
+        }
+        let lib_ver = all.iter().find(|s| s.id == "op.library.version").unwrap();
+        assert_eq!(
+            run(lib_ver, &statuses, (major, minor), &b0),
+            Outcome::Passed,
+            "ABI runner keeps op.library.version at B0"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "spawns threads and reads suite files, which Miri forbids"
+    )]
+    fn shared_execution_guard_serializes_runners_and_preserves_wait_heartbeats() {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let lib_ver = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap()
+            .clone();
+        let statuses_map = suite.statuses().clone();
+
+        // Hold the shared guard in this thread while another thread calls
+        // `execute_via_reference_adapter` and a third thread waits via
+        // `acquire_scenario_execution_guard` with a heartbeat counter.
+        let started = Arc::new(Barrier::new(2));
+        let wait_ticks = Arc::new(AtomicUsize::new(0));
+        let exec_finished = Arc::new(AtomicUsize::new(0));
+
+        let guard = acquire_scenario_execution_guard(|| {});
+
+        let started_exec = Arc::clone(&started);
+        let exec_finished_thread = Arc::clone(&exec_finished);
+        let exec_handle = std::thread::spawn(move || {
+            started_exec.wait();
+            let outcome = execute_via_reference_adapter(&lib_ver, &statuses_map, &target);
+            exec_finished_thread.store(1, Ordering::SeqCst);
+            outcome
+        });
+
+        let wait_ticks_thread = Arc::clone(&wait_ticks);
+        let waiter_handle = std::thread::spawn(move || {
+            let _waiter_guard = acquire_scenario_execution_guard(|| {
+                wait_ticks_thread.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        started.wait();
+        // Hold the guard long enough for the waiter to tick its heartbeat
+        // callback and confirm `execute_via_reference_adapter` is serialized
+        // behind the shared guard.
+        std::thread::sleep(std::time::Duration::from_millis(75));
+        assert_eq!(
+            exec_finished.load(Ordering::SeqCst),
+            0,
+            "execute_via_reference_adapter must wait on the shared execution guard"
+        );
+        assert!(
+            wait_ticks.load(Ordering::SeqCst) >= 1,
+            "waiting on the shared guard must invoke the provided-driver heartbeat callback"
+        );
+
+        drop(guard);
+
+        assert_eq!(exec_handle.join().unwrap(), SemanticOutcome::Passed);
+        waiter_handle.join().unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn shared_parser_matches_original_across_all_78_scenarios_and_malformed_cases() {
+        let (source, validated) = load_real_suite();
+        let original = scenarios();
+        assert_eq!(original.len(), 78);
+        assert_eq!(validated.scenarios().len(), 78);
+
+        // Compare every parsed field across all 78 scenarios.
+        let by_id: BTreeMap<&str, &super::Scenario> =
+            original.iter().map(|s| (s.id.as_str(), s)).collect();
+        for entry in validated.scenarios() {
+            let orig = by_id
+                .get(entry.scenario().id.as_str())
+                .unwrap_or_else(|| panic!("missing original scenario `{}`", entry.scenario().id));
+            assert_eq!(entry.scenario().format, orig.format);
+            assert_eq!(entry.scenario().id, orig.id);
+            assert_eq!(entry.scenario().abi, orig.abi);
+            assert_eq!(entry.scenario().covers, orig.covers);
+            assert_eq!(entry.scenario().since, orig.since);
+            assert_eq!(entry.scenario().features, orig.features);
+            assert_eq!(entry.scenario().released, orig.released);
+            assert_eq!(entry.scenario().steps, orig.steps);
+        }
+
+        // Strict equivalence on malformed excluded cases: validate_suite
+        // returns Err (without crashing) and original parse_text panics with
+        // the exact same diagnostic.
+        let statuses_map = statuses();
+        let malformed_cases: &[(&str, &str)] = &[
+            (
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\nsince B0\ncall karyos_abi_version\nexpect KARYOS_OK\n",
+            ),
+            (
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_abi_version x=999999999999999999999999\nexpect KARYOS_OK\n",
+            ),
+            (
+                "scenarios/op-library-version.kcs",
+                "format 2\nid op.library.version\nabi 0.1\ncovers \"abi version\"\nsince B0\nop library.version\nexpect ok major=0 minor=1\ncall karyos_abi_version\nexpect KARYOS_OK\n",
+            ),
+        ];
+        for (rel_path, bad_text) in malformed_cases {
+            let mut mutated = source.clone();
+            mutated
+                .replace_file(rel_path, bad_text.as_bytes().to_vec())
+                .unwrap();
+            let err = validate_suite(&mutated).unwrap_err();
+            let panic_res = std::panic::catch_unwind(|| {
+                parse_text(bad_text, std::path::Path::new(rel_path), &statuses_map)
+            });
+            let panic_msg = panic_res
+                .unwrap_err()
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(err, panic_msg);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn static_validation_rejects_malformed_excluded_calls_and_invalid_suite_paths() {
+        let (base_source, _) = load_real_suite();
+
+        // Unknown C ABI function inside an excluded format 1 call scenario.
+        let mut unknown_fn = base_source.clone();
+        unknown_fn
+            .replace_file(
+                "scenarios/abi-version.kcs",
+                b"format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_no_such_fn\nexpect KARYOS_OK\n".to_vec(),
+            )
+            .unwrap();
+        let err = validate_suite(&unknown_fn).unwrap_err();
+        assert!(err.contains("unknown C ABI function"), "{err}");
+
+        // Unknown argument on an excluded call.
+        let mut unknown_arg = base_source.clone();
+        unknown_arg
+            .replace_file(
+                "scenarios/abi-version.kcs",
+                b"format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_abi_version bogus=1\nexpect KARYOS_OK\n".to_vec(),
+            )
+            .unwrap();
+        let err = validate_suite(&unknown_arg).unwrap_err();
+        assert!(err.contains("takes no argument `bogus`"), "{err}");
+
+        // Missing required argument on an excluded call.
+        let mut missing_arg = base_source.clone();
+        missing_arg
+            .replace_file(
+                "scenarios/abi-version.kcs",
+                b"format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_driver_close\nexpect KARYOS_OK\n".to_vec(),
+            )
+            .unwrap();
+        let err = validate_suite(&missing_arg).unwrap_err();
+        assert!(err.contains("requires argument `driver`"), "{err}");
+
+        // Unknown header status on an excluded call.
+        let mut bad_status = base_source.clone();
+        bad_status
+            .replace_file(
+                "scenarios/abi-version.kcs",
+                b"format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_abi_version\nexpect KARYOS_E_NO_SUCH\n".to_vec(),
+            )
+            .unwrap();
+        let err = validate_suite(&bad_status).unwrap_err();
+        assert!(err.contains("not defined in karyos.h"), "{err}");
+
+        // Unbound variable on an excluded call.
+        let mut unbound_var = base_source.clone();
+        unbound_var
+            .replace_file(
+                "scenarios/abi-version.kcs",
+                b"format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_driver_close driver=$never_bound\nexpect KARYOS_OK\n".to_vec(),
+            )
+            .unwrap();
+        let err = validate_suite(&unbound_var).unwrap_err();
+        assert!(err.contains("unbound variable `$never_bound`"), "{err}");
+
+        // Broken `released` struct size on an excluded format 2 released call.
+        let mut bad_released = base_source.clone();
+        let released_orig = String::from_utf8(
+            base_source
+                .files
+                .iter()
+                .find(|(p, _)| p == "scenarios/abi-manifest-older-minor.kcs")
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+        let broken_released = released_orig.replacen("size=", "size=99999 #", 1);
+        bad_released
+            .replace_file(
+                "scenarios/abi-manifest-older-minor.kcs",
+                broken_released.into_bytes(),
+            )
+            .unwrap();
+        let err = validate_suite(&bad_released).unwrap_err();
+        assert!(err.contains("differs from"), "{err}");
+
+        // Non-.kcs file in scenarios/ is rejected before filtering.
+        let mut stray_file = base_source.clone();
+        stray_file
+            .files
+            .push(("scenarios/notes.txt".to_owned(), b"stray".to_vec()));
+        let err = validate_suite(&stray_file).unwrap_err();
+        assert!(err.contains("must end in .kcs"), "{err}");
+
+        // Dotfile `.kcs` with empty stem under scenarios/ is rejected.
+        let mut empty_stem = base_source.clone();
+        empty_stem
+            .files
+            .push(("scenarios/.kcs".to_owned(), b"stray".to_vec()));
+        let err = validate_suite(&empty_stem).unwrap_err();
+        assert!(err.contains("must end in .kcs"), "{err}");
+
+        // Unsupported top-level files are rejected before filtering.
+        for bad_top in ["README.md", "extra/foo.kcs", "../FORMAT.md", "/FORMAT.md"] {
+            let mut extra_top = base_source.clone();
+            extra_top
+                .files
+                .push((bad_top.to_owned(), b"stray".to_vec()));
+            let err = validate_suite(&extra_top).unwrap_err();
+            assert!(
+                err.contains("unsupported top-level suite file"),
+                "{bad_top}: {err}"
+            );
+        }
+
+        // Nested and traversal paths under scenarios/ are rejected before filtering.
+        let abi_bytes = base_source
+            .files
+            .iter()
+            .find(|(p, _)| p == "scenarios/abi-version.kcs")
+            .unwrap()
+            .1
+            .clone();
+        for bad_scenario_path in [
+            "scenarios/nested/abi-version.kcs",
+            "scenarios/../abi-version.kcs",
+            "scenarios/./abi-version.kcs",
+            "scenarios/nested\\abi-version.kcs",
+            "scenarios/..",
+        ] {
+            let mut bad_source = base_source.clone();
+            bad_source.remove_file("scenarios/abi-version.kcs").unwrap();
+            bad_source
+                .files
+                .push((bad_scenario_path.to_owned(), abi_bytes.clone()));
+            let err = validate_suite(&bad_source).unwrap_err();
+            assert!(
+                err.contains("nested or traversal scenario path"),
+                "{bad_scenario_path}: {err}"
+            );
+        }
+
+        // Removed scenario causes two-way index mismatch before filtering.
+        let mut missing_case = base_source;
+        missing_case
+            .remove_file("scenarios/abi-version.kcs")
+            .unwrap();
+        let err = validate_suite(&missing_case).unwrap_err();
+        assert!(err.contains("unknown scenario abi.version"), "{err}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn negative_controls_for_manifest_target_features_step_partition_and_fake_call_outcomes() {
+        let (source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let config =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        let report =
+            run_semantic_harness(&suite, &config, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let base_manifest = b1_minimal_fixture_manifest(&suite, &target);
+        verify_manifest(&report, &base_manifest, &suite).unwrap();
+
+        // 1. Identity, header, pinning, and declaration drift.
+        let mut wrong_suite = base_manifest.clone();
+        wrong_suite.suite_identity = "0".repeat(64);
+        assert!(
+            verify_manifest(&report, &wrong_suite, &suite)
+                .unwrap_err()
+                .contains("suite identity mismatch")
+        );
+
+        let mut drifted_report = report.clone();
+        drifted_report.suite_identity = "0".repeat(64);
+        assert!(
+            verify_manifest(&drifted_report, &wrong_suite, &suite)
+                .unwrap_err()
+                .contains("suite identity drift against validated suite")
+        );
+
+        let mut wrong_header = base_manifest.clone();
+        wrong_header.header_sha256 = "f".repeat(64);
+        assert!(
+            verify_manifest(&report, &wrong_header, &suite)
+                .unwrap_err()
+                .contains("header sha256 mismatch")
+        );
+
+        let mut drifted_header_report = report.clone();
+        drifted_header_report.header_sha256 = "f".repeat(64);
+        assert!(
+            verify_manifest(&drifted_header_report, &wrong_header, &suite)
+                .unwrap_err()
+                .contains("header sha256 drift against validated suite")
+        );
+
+        let mut bad_pin = report.clone();
+        bad_pin.pinning_line = "suite bogus core 0.0.0 protocol 99".to_owned();
+        assert!(
+            verify_manifest(&bad_pin, &base_manifest, &suite)
+                .unwrap_err()
+                .contains("pinning line drift")
+        );
+
+        let mut bad_decl = report.clone();
+        bad_decl.declaration_line = "step B9 offers none absent none".to_owned();
+        assert!(
+            verify_manifest(&bad_decl, &base_manifest, &suite)
+                .unwrap_err()
+                .contains("declaration line drift")
+        );
+
+        // 2. Case sets, counts, target, platform, fixture name, and live target.
+        let mut missing_abi = base_manifest.clone();
+        missing_abi.expected_abi_excluded_ids.remove("abi.version");
+        assert!(
+            verify_manifest(&report, &missing_abi, &suite)
+                .unwrap_err()
+                .contains("ABI-excluded case set mismatch")
+        );
+
+        let mut wrong_total = base_manifest.clone();
+        wrong_total.expected_total_scenarios = 77;
+        assert!(
+            verify_manifest(&report, &wrong_total, &suite)
+                .unwrap_err()
+                .contains("suite count mismatch")
+        );
+
+        let mut wrong_step = base_manifest.clone();
+        wrong_step.step = "B2".to_owned();
+        assert!(
+            verify_manifest(&report, &wrong_step, &suite)
+                .unwrap_err()
+                .contains("step mismatch")
+        );
+
+        let mut wrong_target = base_manifest.clone();
+        wrong_target.target.protocol_version += 1;
+        assert!(
+            verify_manifest(&report, &wrong_target, &suite)
+                .unwrap_err()
+                .contains("target mismatch")
+        );
+
+        let mut wrong_platform = base_manifest.clone();
+        wrong_platform.platform = "plan9".to_owned();
+        assert!(
+            verify_manifest(&report, &wrong_platform, &suite)
+                .unwrap_err()
+                .contains("platform mismatch")
+        );
+
+        let mut unnamed = base_manifest.clone();
+        unnamed.fixture_name.clear();
+        assert!(
+            verify_manifest(&report, &unnamed, &suite)
+                .unwrap_err()
+                .contains("fixture name")
+        );
+
+        let mut mismatched_live = target.clone();
+        mismatched_live.core_release = "0.0.0-mismatch".to_owned();
+        assert!(
+            run_semantic_harness(&suite, &config, &mismatched_live, |_, _, _| {
+                SemanticOutcome::Passed
+            })
+            .unwrap_err()
+            .contains("semantic target mismatch")
+        );
+
+        // 3. Out-of-range step handled without panicking across every API.
+        assert!(SemanticRunnerConfig::new(target.clone(), "linux", "B9", &[], &FEATURES).is_err());
+        let mut oob_config = config.clone();
+        oob_config.step = STEPS.len();
+        assert!(oob_config.step_name().unwrap_err().contains("out of range"));
+        assert!(
+            oob_config
+                .declaration_line()
+                .unwrap_err()
+                .contains("out of range")
+        );
+        let op_entry = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap();
+        assert!(
+            classify_semantic_scenario(op_entry.scenario(), op_entry.layer(), &oob_config)
+                .unwrap_err()
+                .contains("out of range")
+        );
+        assert!(
+            derive_index_row_partition(&suite, &oob_config)
+                .unwrap_err()
+                .contains("out of range")
+        );
+        let oob_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_semantic_harness(&suite, &oob_config, &target, |_, _, _| {
+                SemanticOutcome::Passed
+            })
+        }));
+        assert!(
+            matches!(oob_run, Ok(Err(ref msg)) if msg.contains("out of range")),
+            "out-of-range step must return Err without panicking, got {oob_run:?}"
+        );
+
+        // 4. Feature drift, unknown approved absence, and ABI floor.
+        let mut illegal_absent = base_manifest.clone();
+        illegal_absent
+            .approved_absent_features
+            .remove("embedded-driver");
+        let err = verify_manifest(&report, &illegal_absent, &suite).unwrap_err();
+        assert!(err.contains("feature drift") && err.contains("embedded-driver"));
+
+        let mut unknown_approved = base_manifest.clone();
+        unknown_approved
+            .approved_absent_features
+            .insert("made-up-feature".to_owned());
+        assert!(
+            verify_manifest(&report, &unknown_approved, &suite)
+                .unwrap_err()
+                .contains("unknown absent feature")
+        );
+
+        let mut old_target = target.clone();
+        old_target.declared_abi = [0, 1, 9];
+        let rest: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != "poll-report")
+            .collect();
+        assert!(
+            SemanticRunnerConfig::new(old_target, "linux", "B2", &["poll-report"], &rest)
+                .unwrap_err()
+                .contains("below its ABI floor")
+        );
+
+        // 5. Semantic case sets, executed_ids mismatches, ineligible passes,
+        // and skipped applicable cases.
+        let mut extra_outcome = base_manifest.clone();
+        extra_outcome
+            .required_semantic_outcomes
+            .insert("op.ghost".to_owned(), SemanticOutcome::Passed);
+        assert!(
+            verify_manifest(&report, &extra_outcome, &suite)
+                .unwrap_err()
+                .contains("semantic case set mismatch")
+        );
+
+        let mut missing_outcome = base_manifest.clone();
+        missing_outcome
+            .required_semantic_outcomes
+            .remove("op.double.close");
+        assert!(
+            verify_manifest(&report, &missing_outcome, &suite)
+                .unwrap_err()
+                .contains("semantic case set mismatch")
+        );
+
+        // Unexecuted pass, bogus executed id, later id, unsupported id.
+        let mut unexecuted_pass = report.clone();
+        unexecuted_pass.executed_ids.remove("op.library.version");
+        assert!(
+            verify_manifest(&unexecuted_pass, &base_manifest, &suite)
+                .unwrap_err()
+                .contains("executed_ids mismatch")
+        );
+
+        for extra_exec_id in ["op.bogus", "op.clock.monotonic", "op.claim.retry"] {
+            let mut extra_exec = report.clone();
+            extra_exec.executed_ids.insert(extra_exec_id.to_owned());
+            assert!(
+                verify_manifest(&extra_exec, &base_manifest, &suite)
+                    .unwrap_err()
+                    .contains("executed_ids mismatch"),
+                "{extra_exec_id}"
+            );
+        }
+
+        // Skipped scenario (re-validated from SuiteSource) injected into executed_ids.
+        let (_, skipped_suite) = mutate_and_validate_file(
+            &source,
+            "scenarios/op-clock-monotonic.kcs",
+            "abi 0.1",
+            "abi 0.2",
+        );
+        let mut skipped_report =
+            run_semantic_harness(&skipped_suite, &config, &target, |_, _, _| {
+                SemanticOutcome::Passed
+            })
+            .unwrap();
+        let mut skipped_manifest = b1_minimal_fixture_manifest(&skipped_suite, &target);
+        skipped_manifest
+            .required_semantic_outcomes
+            .insert("op.clock.monotonic".to_owned(), SemanticOutcome::Skipped);
+        skipped_manifest.row_partition =
+            derive_index_row_partition(&skipped_suite, &config).unwrap();
+        verify_manifest(&skipped_report, &skipped_manifest, &skipped_suite).unwrap();
+        skipped_report
+            .executed_ids
+            .insert("op.clock.monotonic".to_owned());
+        assert!(
+            verify_manifest(&skipped_report, &skipped_manifest, &skipped_suite)
+                .unwrap_err()
+                .contains("executed_ids mismatch")
+        );
+
+        // Ineligible required pass (B2 scenario marked Passed at B1 in both report and manifest).
+        let mut ineligible_report = report.clone();
+        ineligible_report
+            .semantic_report
+            .insert("op.clock.monotonic".to_owned(), SemanticOutcome::Passed);
+        ineligible_report
+            .ledger
+            .entries
+            .get_mut("op.clock.monotonic")
+            .unwrap()
+            .disposition = Disposition::Semantic(SemanticOutcome::Passed);
+        ineligible_report
+            .executed_ids
+            .insert("op.clock.monotonic".to_owned());
+        let mut ineligible_manifest = base_manifest.clone();
+        ineligible_manifest
+            .required_semantic_outcomes
+            .insert("op.clock.monotonic".to_owned(), SemanticOutcome::Passed);
+        assert!(
+            verify_manifest(&ineligible_report, &ineligible_manifest, &suite)
+                .unwrap_err()
+                .contains("ineligible semantic scenario")
+        );
+
+        // Skipped result for an applicable case.
+        let mut skipped_applicable_report = report.clone();
+        skipped_applicable_report
+            .semantic_report
+            .insert("op.double.close".to_owned(), SemanticOutcome::Skipped);
+        skipped_applicable_report
+            .ledger
+            .entries
+            .get_mut("op.double.close")
+            .unwrap()
+            .disposition = Disposition::Semantic(SemanticOutcome::Skipped);
+        skipped_applicable_report
+            .executed_ids
+            .remove("op.double.close");
+        let mut skipped_applicable_manifest = base_manifest.clone();
+        skipped_applicable_manifest
+            .required_semantic_outcomes
+            .insert("op.double.close".to_owned(), SemanticOutcome::Skipped);
+        skipped_applicable_manifest
+            .row_partition
+            .applicable_rows
+            .retain(|r| r != "double close");
+        assert!(
+            verify_manifest(
+                &skipped_applicable_report,
+                &skipped_applicable_manifest,
+                &suite
+            )
+            .unwrap_err()
+            .contains("applicable semantic scenario")
+        );
+
+        // 6. Exhaustive disjoint index row partition controls:
+        // 6a. Empty applicable scope.
+        let mut empty_scope = base_manifest.clone();
+        empty_scope.row_partition.applicable_rows.clear();
+        assert!(
+            verify_manifest(&report, &empty_scope, &suite)
+                .unwrap_err()
+                .contains("empty applicable scope")
+        );
+
+        // 6b. Silently omitting `staged claims` from applicable_rows (both
+        // omitted completely AND moved to ineligible_semantic_rows).
+        let mut omitted_staged = base_manifest.clone();
+        omitted_staged
+            .row_partition
+            .applicable_rows
+            .retain(|r| r != "staged claims");
+        assert!(
+            verify_manifest(&report, &omitted_staged, &suite)
+                .unwrap_err()
+                .contains("omitted index rows")
+        );
+
+        let mut moved_staged = omitted_staged.clone();
+        moved_staged.row_partition.ineligible_semantic_rows.push((
+            "staged claims".to_owned(),
+            IneligibleRowDetail {
+                mixed_with_abi: true,
+                reasons: BTreeSet::from([IneligibleReason::Unsupported("claim-retry".to_owned())]),
+            },
+        ));
+        assert!(
+            verify_manifest(&report, &moved_staged, &suite)
+                .unwrap_err()
+                .contains("applicable rows mismatch")
+        );
+
+        // 6c. Duplicate row in a bucket.
+        let mut dup_row = base_manifest.clone();
+        dup_row
+            .row_partition
+            .applicable_rows
+            .push("staged claims".to_owned());
+        assert!(
+            verify_manifest(&report, &dup_row, &suite)
+                .unwrap_err()
+                .contains("duplicate index row `staged claims`")
+        );
+
+        // 6d. Overlapping row across two buckets.
+        let mut overlap_row = base_manifest.clone();
+        overlap_row
+            .row_partition
+            .abi_only_rows
+            .push("abi version".to_owned());
+        assert!(
+            verify_manifest(&report, &overlap_row, &suite)
+                .unwrap_err()
+                .contains("overlapping index row `abi version`")
+        );
+
+        // 6e. Unknown row not in index.txt.
+        let mut unknown_row = base_manifest.clone();
+        unknown_row
+            .row_partition
+            .applicable_rows
+            .push("nonexistent contract row".to_owned());
+        assert!(
+            verify_manifest(&report, &unknown_row, &suite)
+                .unwrap_err()
+                .contains("unknown index row `nonexistent contract row`")
+        );
+
+        // 6f. Misclassifying `outside` row as `pending` fails against real data.
+        let mut outside_as_pending = base_manifest.clone();
+        let outside = outside_as_pending.row_partition.outside_rows.pop().unwrap();
+        outside_as_pending.row_partition.pending_rows.push(outside);
+        assert!(
+            verify_manifest(&report, &outside_as_pending, &suite)
+                .unwrap_err()
+                .contains("outside_rows mismatch")
+        );
+
+        // 6g. A real `pending` row (from mutated SuiteSource) must be in `pending_rows`,
+        // not `outside_rows` or `abi_only_rows`.
+        let (_, pending_suite) = mutate_and_validate_file(
+            &source,
+            "index.txt",
+            "poll report: op.poll.report.resumed op.poll.report.closed",
+            "poll report: op.poll.report.resumed op.poll.report.closed\nfuture row: pending issue 1475 awaiting scenario",
+        );
+        let pending_report = run_semantic_harness(&pending_suite, &config, &target, |_, _, _| {
+            SemanticOutcome::Passed
+        })
+        .unwrap();
+        let mut pending_manifest = b1_minimal_fixture_manifest(&pending_suite, &target);
+        pending_manifest.row_partition =
+            derive_index_row_partition(&pending_suite, &config).unwrap();
+        assert_eq!(
+            pending_manifest.row_partition.pending_rows,
+            vec!["future row".to_owned()]
+        );
+        verify_manifest(&pending_report, &pending_manifest, &pending_suite).unwrap();
+
+        let mut pending_as_outside = pending_manifest.clone();
+        let pending = pending_as_outside.row_partition.pending_rows.pop().unwrap();
+        pending_as_outside.row_partition.outside_rows.push(pending);
+        assert!(
+            verify_manifest(&pending_report, &pending_as_outside, &pending_suite)
+                .unwrap_err()
+                .contains("outside_rows mismatch")
+        );
+
+        // 6h. Mixed row `typed status codes` cannot be placed in `abi_only_rows`,
+        // cannot be claimed as `applicable_rows` (ABI calls never count as
+        // semantic), cannot have `mixed_with_abi: false`, and cannot carry
+        // fabricated or empty `reasons`.
+        let mut mixed_as_abi_only = base_manifest.clone();
+        mixed_as_abi_only
+            .row_partition
+            .ineligible_semantic_rows
+            .retain(|(r, _)| r != "typed status codes");
+        mixed_as_abi_only
+            .row_partition
+            .abi_only_rows
+            .push("typed status codes".to_owned());
+        assert!(
+            verify_manifest(&report, &mixed_as_abi_only, &suite)
+                .unwrap_err()
+                .contains("abi_only_rows mismatch")
+        );
+
+        let mut abi_counted_as_semantic = base_manifest.clone();
+        abi_counted_as_semantic
+            .row_partition
+            .ineligible_semantic_rows
+            .retain(|(r, _)| r != "typed status codes");
+        abi_counted_as_semantic
+            .row_partition
+            .applicable_rows
+            .push("typed status codes".to_owned());
+        assert!(
+            verify_manifest(&report, &abi_counted_as_semantic, &suite)
+                .unwrap_err()
+                .contains("applicable rows mismatch")
+        );
+
+        let mut wrong_mixed_flag = base_manifest.clone();
+        wrong_mixed_flag
+            .row_partition
+            .ineligible_semantic_rows
+            .iter_mut()
+            .find(|(r, _)| r == "typed status codes")
+            .unwrap()
+            .1
+            .mixed_with_abi = false;
+        assert!(
+            verify_manifest(&report, &wrong_mixed_flag, &suite)
+                .unwrap_err()
+                .contains("ineligible_semantic_rows mismatch")
+        );
+
+        let mut wrong_reasons = base_manifest.clone();
+        wrong_reasons
+            .row_partition
+            .ineligible_semantic_rows
+            .iter_mut()
+            .find(|(r, _)| r == "typed status codes")
+            .unwrap()
+            .1
+            .reasons = BTreeSet::from([IneligibleReason::Later]);
+        assert!(
+            verify_manifest(&report, &wrong_reasons, &suite)
+                .unwrap_err()
+                .contains("ineligible_semantic_rows mismatch")
+        );
+
+        let mut empty_reasons = base_manifest.clone();
+        empty_reasons
+            .row_partition
+            .ineligible_semantic_rows
+            .iter_mut()
+            .find(|(r, _)| r == "clocks")
+            .unwrap()
+            .1
+            .reasons
+            .clear();
+        assert!(
+            verify_manifest(&report, &empty_reasons, &suite)
+                .unwrap_err()
+                .contains("must carry at least one reason")
+        );
+
+        // 7. Fake pass / fake skip on an ABI-layer call, flipped ledger layer,
+        // and execution / classification boundaries refusing ABI-layer calls.
+        for fake in [SemanticOutcome::Passed, SemanticOutcome::Skipped] {
+            let mut tampered = report.clone();
+            tampered.ledger.entries.insert(
+                "abi.version".to_owned(),
+                LedgerEntry {
+                    id: "abi.version".to_owned(),
+                    format: 1,
+                    layer: Layer::Abi,
+                    index_rows: vec!["abi version".to_owned()],
+                    disposition: Disposition::Semantic(fake),
+                },
+            );
+            assert!(
+                tampered
+                    .ledger
+                    .audit()
+                    .unwrap_err()
+                    .contains("illegal semantic disposition")
+            );
+            assert!(
+                verify_manifest(&tampered, &base_manifest, &suite)
+                    .unwrap_err()
+                    .contains("illegal semantic disposition")
+            );
+        }
+
+        let mut flipped_layer = report.clone();
+        flipped_layer.ledger.entries.insert(
+            "abi.version".to_owned(),
+            LedgerEntry {
+                id: "abi.version".to_owned(),
+                format: 1,
+                layer: Layer::Semantic,
+                index_rows: vec!["abi version".to_owned()],
+                disposition: Disposition::Semantic(SemanticOutcome::Passed),
+            },
+        );
+        assert!(
+            verify_manifest(&flipped_layer, &base_manifest, &suite)
+                .unwrap_err()
+                .contains("ledger layer mismatch")
+        );
+
+        let abi_entry = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "abi.version")
+            .unwrap();
+        assert!(
+            classify_semantic_scenario(abi_entry.scenario(), abi_entry.layer(), &config).is_err()
+        );
+        let exec_res = execute_via_reference_adapter(abi_entry, suite.statuses(), &target);
+        assert!(
+            matches!(&exec_res, SemanticOutcome::Failed(msg) if msg.contains("refused ABI-layer")),
+            "{exec_res:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
+    )]
+    fn reference_adapter_pins_live_target_to_binary_and_checks_library_version_patch() {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+
+        // Live target must reflect the linked binary's actual protocol version
+        // from karyos.h (not a hardcoded placeholder).
+        let header = std::fs::read_to_string(root().join("include/karyos.h")).unwrap();
+        let header_protocol: u32 = header
+            .lines()
+            .find_map(|line| {
+                let mut parts = line.trim().strip_prefix("#define ")?.split_whitespace();
+                (parts.next()? == "KARYOS_PROTOCOL_VERSION").then(|| parts.next()?.parse().ok())?
+            })
+            .unwrap();
+        assert_eq!(target.protocol_version, header_protocol);
+
+        let lib_ver = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap();
+        let double_close = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.double.close")
+            .unwrap();
+
+        // Positive control: actual binary target passes both ops.
+        assert_eq!(
+            execute_via_reference_adapter(lib_ver, suite.statuses(), &target),
+            SemanticOutcome::Passed
+        );
+
+        // Forged patch on declared_abi[2] must fail on `op.library.version`
+        // AND on non-version ops.
+        let mut lower_patch = target.clone();
+        lower_patch.declared_abi[2] = lower_patch.declared_abi[2].saturating_sub(1);
+        assert_ne!(lower_patch.declared_abi[2], target.declared_abi[2]);
+        assert!(
+            matches!(
+                execute_via_reference_adapter(lib_ver, suite.statuses(), &lower_patch),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject mismatched declared_abi patch on op.library.version"
+        );
+        assert!(
+            matches!(
+                execute_via_reference_adapter(double_close, suite.statuses(), &lower_patch),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject forged declared_abi patch on non-version op"
+        );
+
+        let mut higher_patch = target.clone();
+        higher_patch.declared_abi[2] += 1;
+        assert!(
+            matches!(
+                execute_via_reference_adapter(lib_ver, suite.statuses(), &higher_patch),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject higher declared_abi patch on op.library.version"
+        );
+
+        // Forged core_release or protocol_version (a configurable lie) must fail.
+        let mut forged_release = target.clone();
+        forged_release.core_release = "9.9.9-forged".to_owned();
+        assert!(
+            matches!(
+                execute_via_reference_adapter(lib_ver, suite.statuses(), &forged_release),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject forged core_release"
+        );
+        assert!(
+            matches!(
+                execute_via_reference_adapter(double_close, suite.statuses(), &forged_release),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject forged core_release on non-version op"
+        );
+
+        let mut forged_protocol = target.clone();
+        forged_protocol.protocol_version += 1;
+        assert!(
+            matches!(
+                execute_via_reference_adapter(lib_ver, suite.statuses(), &forged_protocol),
+                SemanticOutcome::Failed(_)
+            ),
+            "reference adapter must reject forged protocol_version"
+        );
+
+        // Broader compatibility rules remain unchanged: an older patch ABI
+        // within the suite range is still accepted by SemanticRunnerConfig when
+        // higher-floor features are absent, and scenario classification still
+        // compares major/minor only.
+        let compat_cfg =
+            SemanticRunnerConfig::new(lower_patch, std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        assert_eq!(
+            classify_semantic_scenario(lib_ver.scenario(), lib_ver.layer(), &compat_cfg),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn malformed_core_release_and_zero_protocol_are_rejected_at_config_run_and_verify_including_b0()
+    {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+
+        let malformed_targets: Vec<(&str, SemanticTarget)> = vec![
+            (
+                "empty core_release",
+                SemanticTarget {
+                    core_release: String::new(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "spaces-only core_release",
+                SemanticTarget {
+                    core_release: "   ".to_owned(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "tab/newline core_release",
+                SemanticTarget {
+                    core_release: "\t\n".to_owned(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "leading whitespace core_release",
+                SemanticTarget {
+                    core_release: " 0.1.0".to_owned(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "trailing whitespace core_release",
+                SemanticTarget {
+                    core_release: "0.1.0 ".to_owned(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "embedded whitespace core_release",
+                SemanticTarget {
+                    core_release: "0.1.0 extra".to_owned(),
+                    ..target.clone()
+                },
+            ),
+            (
+                "zero protocol_version",
+                SemanticTarget {
+                    protocol_version: 0,
+                    ..target.clone()
+                },
+            ),
+        ];
+
+        let b1_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        let b1_report =
+            run_semantic_harness(&suite, &b1_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let b1_manifest = b1_minimal_fixture_manifest(&suite, &target);
+
+        let b0_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B0", &[], &FEATURES)
+                .unwrap();
+        let b0_report =
+            run_semantic_harness(&suite, &b0_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let mut b0_manifest = b1_minimal_fixture_manifest(&suite, &target);
+        b0_manifest.fixture_name = "local-fixture-b0-semantic-exception".to_owned();
+        b0_manifest.step = "B0".to_owned();
+        for outcome in b0_manifest.required_semantic_outcomes.values_mut() {
+            *outcome = SemanticOutcome::Later;
+        }
+        b0_manifest.row_partition = derive_index_row_partition(&suite, &b0_cfg).unwrap();
+        b0_manifest.allow_b0_empty_applicable_rows = true;
+        verify_manifest(&b0_report, &b0_manifest, &suite).unwrap();
+
+        for (label, bad_target) in malformed_targets {
+            for step in ["B0", "B1"] {
+                let err = SemanticRunnerConfig::new(
+                    bad_target.clone(),
+                    std::env::consts::OS,
+                    step,
+                    &[],
+                    &FEATURES,
+                )
+                .unwrap_err();
+                assert!(
+                    err.contains("core_release") || err.contains("protocol_version"),
+                    "{label} at {step} config: {err}"
+                );
+            }
+
+            // Direct mutation of config/live_target must fail at run_semantic_harness
+            // for both B0 and B1.
+            for (step, base_cfg) in [("B0", &b0_cfg), ("B1", &b1_cfg)] {
+                let mut bad_cfg = base_cfg.clone();
+                bad_cfg.target = bad_target.clone();
+                let err = run_semantic_harness(&suite, &bad_cfg, &bad_target, |_, _, _| {
+                    SemanticOutcome::Passed
+                })
+                .unwrap_err();
+                assert!(
+                    err.contains("core_release") || err.contains("protocol_version"),
+                    "{label} at {step} run: {err}"
+                );
+            }
+
+            // Identically malformed report + manifest target must fail at
+            // verify_manifest for both B0 and B1.
+            for (step, base_report, base_manifest) in [
+                ("B0", &b0_report, &b0_manifest),
+                ("B1", &b1_report, &b1_manifest),
+            ] {
+                let mut bad_report = base_report.clone();
+                bad_report.target = bad_target.clone();
+                bad_report.pinning_line = bad_target.pinning_line(suite.suite_identity());
+                let mut bad_manifest = base_manifest.clone();
+                bad_manifest.target = bad_target.clone();
+                let err = verify_manifest(&bad_report, &bad_manifest, &suite).unwrap_err();
+                assert!(
+                    err.contains("core_release") || err.contains("protocol_version"),
+                    "{label} at {step} verify: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn static_validation_rejects_duplicate_scenario_ids_within_a_single_index_row() {
+        let (source, _) = load_real_suite();
+        let index_text = String::from_utf8(
+            source
+                .files
+                .iter()
+                .find(|(p, _)| p == "index.txt")
+                .unwrap()
+                .1
+                .clone(),
+        )
+        .unwrap();
+
+        for (duplicated_id, replacement) in [
+            (
+                "abi.version",
+                "abi version: abi.version abi.version op.library.version",
+            ),
+            (
+                "op.library.version",
+                "abi version: abi.version op.library.version op.library.version",
+            ),
+        ] {
+            let mut mutated = source.clone();
+            let updated = index_text.replacen(
+                "abi version: abi.version op.library.version",
+                replacement,
+                1,
+            );
+            assert_ne!(updated, index_text);
+            mutated
+                .replace_file("index.txt", updated.into_bytes())
+                .unwrap();
+            let err = validate_suite(&mutated).unwrap_err();
+            assert!(
+                err.contains("duplicate scenario id")
+                    && err.contains("abi version")
+                    && err.contains(duplicated_id),
+                "expected duplicate scenario id error for `{duplicated_id}`, got: {err}"
+            );
+        }
+    }
 }
