@@ -476,23 +476,31 @@ defect fix is a new `alpha.N`.
 
 ### Future checks for `karyos-feed` and `karyos-sbe`
 
-Both internal crates, `karyos-feed` and `karyos-sbe`, keep publication
-disabled (`publish = false`) in this change. No crates.io name check or
-reservation is part of this preparation. They are prepared only as
-internal and unstable alpha crates with no compatibility or API promise,
-with `karyos-feed` ordered before `karyos-sbe` when published
-(karyos#1461). Enabling publication requires a separate change and
-explicit release authorization. If enabled for a future alpha, run these
-additional checks on top of the procedure above.
+Publication remains disabled for both crates (`publish = false`).
+They are internal and unstable throughout alpha, with no API or
+compatibility promise (karyos#1461). Preparation reserves no name.
+A separate change must enable publication. The additional procedure
+below is proposed. Do not enable either crate until the procedure has
+been accepted. Acceptance alone does not authorise an upload.
 
-- Before enabling `publish = true`, record in the "Crate name check"
-  table a dated, anonymous, read only crates.io answer for each crate,
-  with its owners list when the name exists. The check reserves no name
-  because the first upload takes it, as
-  [Cargo's guide to publishing on crates.io](https://doc.rust-lang.org/stable/cargo/reference/publishing.html#before-publishing-a-new-crate)
-  states. Never upload a placeholder version. An existing name takes the
-  preflight of step 3. If a name is neither free nor owned by
-  `joaquinbejar` alone, stop and upload neither crate.
+Before enabling either crate, check both names on crates.io. Record the
+date, time and anonymous read only answer for each in the "Crate name
+check" table. Use these same four states on every check.
+
+- Absent. The registry reports no crate. Record it as absent. The
+  [first real upload registers the name](https://doc.rust-lang.org/stable/cargo/reference/publishing.html#before-publishing-a-new-crate).
+  A read cannot reserve it. Never upload a placeholder.
+- Owned. The only owner is `joaquinbejar`. Record the versions. Treat
+  any version unaccounted for by project releases as an incident.
+- Collision. The owners list includes another account, or the registry
+  rejects the upload because of the name. The owner decides how to
+  resolve a collision.
+- Uncertain. Any other result, including a timeout, unreadable owners
+  list or conflicting answers.
+
+A collision or uncertainty for either name stops both uploads. Follow
+steps 1 to 5 above with the following additions.
+
 - Add the workspace version requirement to the `karyos-feed` path
   dependency in `crates/karyos-sbe/Cargo.toml` before packaging.
 - Verify that `THIRD-PARTY-NOTICES.md` with the IronSBE MIT notice is
@@ -504,19 +512,30 @@ additional checks on top of the procedure above.
   the exact release head (steps 1 and 2), the independent review's
   approval of that head (step 5) and the owner's explicit publication
   approval for that release.
-- Repeat the preflight immediately before each crate's first upload and
-  record it in the release evidence. Upload `karyos-feed` first, from
-  the release tag (step 5). After each actual upload, verify and record
-  the exact version, checksum, index visibility and unyanked status.
-  Verify that the owners list names only `joaquinbejar`. Stop on any
-  discrepancy. Upload `karyos-sbe` only after `karyos-feed` has passed
-  all these checks.
-- Never blindly repeat an upload. A timeout or an error plus one
-  registry answer showing no name or no version does not prove that
-  nothing was uploaded. Stop the dependent uploads and reconcile until
-  the result is conclusive. Record any partial state in the release
-  evidence. The rerun of step 5 covers only a
-  confirmed failure on a dependency not yet indexed.
+- From the release tag, check both names again immediately before
+  uploading `karyos-feed`. Check `karyos-sbe` again immediately before
+  its own upload. A problem at that last check stops `karyos-sbe`.
+  Record the answers in the release evidence. Each check must be the
+  last step before its upload command. Repeat it if anything intervenes.
+- Record the SHA-256 of the actual `.crate` file submitted by each
+  command. Never repackage to compute it. Immediately after each upload,
+  record the date, time, owners list, version, index entry, yanked status
+  and registry checksum. Require `joaquinbejar` alone, the exact version
+  visible in the index and not yanked, and a matching checksum. A failed
+  or unreadable check stops the release. Only upload `karyos-sbe` once
+  `karyos-feed` passes every check.
+- Rerun step 5 only for a confirmed dependency indexing failure. Confirm
+  that the failed command uploaded nothing, the dependency is now indexed
+  and the recorded authorisation still applies to that upload of the same
+  version from the same head and tag. For `karyos-sbe`, first verify
+  `karyos-feed` again. Repeat the name checks immediately before rerunning
+  the command. Never repeat a published version.
+- Any other incident stops the release. Preserve partial evidence and
+  reconcile the registry state without uploading. An absent version or
+  name after a timeout does not establish that the upload failed. Once
+  the outcome is conclusive, require an explicit disposition under the
+  existing rules. Only the owner can authorise uploads. The earlier
+  authorisation alone cannot restart the release.
 - After upload, verify a clean scratch project outside the workspace that
   builds from the registry with exact `karyos-sbe = "=<version>"` (which
   also pulls `karyos-feed`).
