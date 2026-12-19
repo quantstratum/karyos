@@ -78,6 +78,7 @@ use std::time::{Duration, Instant, SystemTime};
 use karyos::{Client, Context, IdleStrategy, MessageLimit, OfferError, StreamId};
 use karyos_driver::{DriverConfig, EmbeddedDriver, StreamConfig};
 use karyos_sys::counters::CountersReader;
+#[cfg(feature = "test-hooks")]
 use karyos_sys::diag::{ErrorLogReader, LossReportReader};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
@@ -88,7 +89,8 @@ use crate::env::Labels;
 
 use self::monitor::{
     ClientStats, CounterSnapshot, DiagnosticMonitor, FinalTotals, MonitorConfig, MonitorState,
-    ResourceSummary, SampleInput, StallCheckInput, Verdict, validate_final_totals,
+    PhaseClock, ResourceSummary, SampleInput, StallCheckInput, Verdict, signed_wall_delta_ms,
+    validate_final_totals,
 };
 use self::oracle::{INITIAL_DIGEST, MAX_FRAGMENTED_BYTES, Oracle, advance_digest, fill_payload};
 use self::record::{
@@ -220,7 +222,7 @@ pub(crate) fn apply_idle(strategy: SoakIdle, count: &mut u32) {
     }
 }
 
-/// Test-only diagnostic fault injected before baseline in [`run`].
+/// Test-only diagnostic fault injected in [`run`].
 #[cfg(feature = "test-hooks")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagnosticFault {
@@ -230,6 +232,29 @@ pub enum DiagnosticFault {
     LossBeforeBaseline,
     /// Fill and overwrite the error log before baseline.
     OverwrittenErrorHistory,
+    /// Record an error in the error log during final driver teardown after
+    /// `check_end` and handle release.
+    ErrorDuringTeardown,
+    /// Record an outstanding loss in the loss report during final driver
+    /// teardown after `check_end` and handle release.
+    LossDuringTeardown,
+}
+
+/// Test-only clock fault injected at a post-active phase boundary in [`run`].
+#[cfg(feature = "test-hooks")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockFault {
+    /// Inject a monotonic gap crossing `publish_end` right after the active
+    /// loop exits.
+    GapCrossingPublishEnd,
+    /// Inject a monotonic gap during subscriber drain before `check_end`.
+    GapDuringDrain,
+    /// Inject a wall-clock jump during subscriber drain before `check_end`.
+    WallJumpDuringDrain,
+    /// Inject a monotonic gap during final shutdown before final verdict.
+    GapDuringShutdown,
+    /// Inject a wall-clock jump during final shutdown before final verdict.
+    WallJumpDuringShutdown,
 }
 
 /// Configuration for one functional soak run.
@@ -272,9 +297,14 @@ pub struct SoakConfig {
     /// Test-only fault hook that injects a sync failure when committing evidence.
     #[cfg(feature = "test-hooks")]
     pub fail_record_sync: bool,
-    /// Test-only fault hook that injects a diagnostic record before baseline.
+    /// Test-only fault hook that injects a diagnostic record before baseline
+    /// or during final teardown.
     #[cfg(feature = "test-hooks")]
     pub diagnostic_fault: Option<DiagnosticFault>,
+    /// Test-only fault hook that injects a clock gap or wall-clock jump at a
+    /// post-active phase boundary.
+    #[cfg(feature = "test-hooks")]
+    pub clock_fault: Option<ClockFault>,
 }
 
 impl SoakConfig {
@@ -304,6 +334,8 @@ impl SoakConfig {
             fail_record_sync: false,
             #[cfg(feature = "test-hooks")]
             diagnostic_fault: None,
+            #[cfg(feature = "test-hooks")]
+            clock_fault: None,
         }
     }
 
@@ -559,13 +591,78 @@ fn latch_verdict(verdict: &mut Verdict, candidate: Verdict) {
 }
 
 #[cfg(feature = "test-hooks")]
+enum TeardownDiagInjector {
+    Error(karyos_sys::diag::ErrorLog),
+    Loss(karyos_sys::diag::LossReport),
+}
+
+#[cfg(feature = "test-hooks")]
+impl TeardownDiagInjector {
+    fn fire_and_drop(self) {
+        match self {
+            Self::Error(mut log) => {
+                let _ = log.report(1, 42, 7, [3, 4], "injected teardown error during shutdown");
+            }
+            Self::Loss(mut report) => {
+                let _ = report.record(&karyos_sys::diag::LossRecord {
+                    time: 2,
+                    kind: 5,
+                    reason: 11,
+                    lane: 2,
+                    ..karyos_sys::diag::LossRecord::default()
+                });
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+type TeardownDiagOverride = (Option<ErrorLogReader>, Option<LossReportReader>);
+
+#[cfg(feature = "test-hooks")]
+fn prepare_teardown_diagnostic_fault(
+    fault: Option<DiagnosticFault>,
+) -> Result<(Option<TeardownDiagOverride>, Option<TeardownDiagInjector>), String> {
+    match fault {
+        Some(DiagnosticFault::ErrorDuringTeardown) => {
+            let log = karyos_sys::diag::error_log(4, 100)
+                .map_err(|cause| format!("test teardown error log: {cause}"))?;
+            let reader = log.reader();
+            Ok((
+                Some((Some(reader), None)),
+                Some(TeardownDiagInjector::Error(log)),
+            ))
+        }
+        Some(DiagnosticFault::LossDuringTeardown) => {
+            let report = karyos_sys::diag::loss_report(4)
+                .map_err(|cause| format!("test teardown loss report: {cause}"))?;
+            let reader = report.reader();
+            Ok((
+                Some((None, Some(reader))),
+                Some(TeardownDiagInjector::Loss(report)),
+            ))
+        }
+        _ => Ok((None, None)),
+    }
+}
+
+#[cfg(feature = "test-hooks")]
 fn apply_diagnostic_fault(
     fault: Option<DiagnosticFault>,
     error_log: ErrorLogReader,
     loss_report: LossReportReader,
+    teardown_override: Option<TeardownDiagOverride>,
 ) -> Result<(ErrorLogReader, LossReportReader), String> {
+    if let Some((err_override, loss_override)) = teardown_override {
+        return Ok((
+            err_override.unwrap_or(error_log),
+            loss_override.unwrap_or(loss_report),
+        ));
+    }
     match fault {
-        None => Ok((error_log, loss_report)),
+        None
+        | Some(DiagnosticFault::ErrorDuringTeardown)
+        | Some(DiagnosticFault::LossDuringTeardown) => Ok((error_log, loss_report)),
         Some(DiagnosticFault::ErrorBeforeBaseline) => {
             let mut log = karyos_sys::diag::error_log(4, 100)
                 .map_err(|cause| format!("test error log: {cause}"))?;
@@ -597,6 +694,99 @@ fn apply_diagnostic_fault(
                 );
             }
             Ok((log.reader(), loss_report))
+        }
+    }
+}
+
+/// Bounded clock-check tick slice during drain and final shutdown waits.
+const PHASE_CLOCK_TICK: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockPhase {
+    PublishEnd,
+    Drain,
+    Shutdown,
+}
+
+fn check_phase_clock(
+    phase_clock: &mut PhaseClock,
+    monitor: &MonitorState,
+    config: &SoakConfig,
+    phase: ClockPhase,
+) -> Result<(), Verdict> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(fault) = config.clock_fault {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let gap = monitor
+            .sample_interval()
+            .saturating_mul(3)
+            .max(Duration::from_secs(2))
+            .saturating_add(Duration::from_secs(1));
+        let wall_jump = monitor
+            .sample_interval()
+            .saturating_mul(3)
+            .max(Duration::from_secs(5))
+            .saturating_add(Duration::from_secs(1));
+        match (fault, phase) {
+            (ClockFault::GapCrossingPublishEnd, ClockPhase::PublishEnd)
+            | (ClockFault::GapDuringDrain, ClockPhase::Drain)
+            | (ClockFault::GapDuringShutdown, ClockPhase::Shutdown) => {
+                let fake_mono = now_mono.checked_add(gap).unwrap_or(now_mono);
+                let fake_wall = now_wall.checked_add(gap).unwrap_or(now_wall);
+                return phase_clock.check_at(monitor, fake_mono, fake_wall);
+            }
+            (ClockFault::WallJumpDuringDrain, ClockPhase::Drain)
+            | (ClockFault::WallJumpDuringShutdown, ClockPhase::Shutdown) => {
+                let fake_wall = now_wall.checked_add(wall_jump).unwrap_or(now_wall);
+                return phase_clock.check_at(monitor, now_mono, fake_wall);
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (config, phase);
+    phase_clock.check_now(monitor)
+}
+
+fn recv_worker_with_clocks<T, F>(
+    rx: &std::sync::mpsc::Receiver<Result<T, Verdict>>,
+    deadline: Instant,
+    timeout_detail: String,
+    disconnected_detail: String,
+    mut on_tick: F,
+) -> Result<T, Verdict>
+where
+    F: FnMut() -> Result<(), Verdict>,
+{
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(PHASE_CLOCK_TICK);
+        match rx.recv_timeout(slice) {
+            Ok(Ok(val)) => {
+                on_tick()?;
+                return Ok(val);
+            }
+            Ok(Err(v)) => {
+                if matches!(v, Verdict::Timeout { .. }) {
+                    on_tick()?;
+                }
+                return Err(v);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                on_tick()?;
+                if Instant::now() >= deadline {
+                    return Err(Verdict::Timeout {
+                        detail: timeout_detail,
+                    });
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Verdict::Fail {
+                    rule: "worker_disconnected",
+                    detail: disconnected_detail,
+                });
+            }
         }
     }
 }
@@ -729,26 +919,54 @@ fn join_bounded<T: Send + 'static>(
     timeout: Duration,
     label: &str,
 ) -> Result<T, Verdict> {
+    join_bounded_with_clocks(handle, timeout, label, || Ok(()))
+}
+
+fn join_bounded_with_clocks<T: Send + 'static, F>(
+    handle: thread::JoinHandle<T>,
+    timeout: Duration,
+    label: &str,
+    mut on_tick: F,
+) -> Result<T, Verdict>
+where
+    F: FnMut() -> Result<(), Verdict>,
+{
     let (tx, rx) = channel();
     thread::spawn(move || {
         let _ = tx.send(handle.join());
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(val)) => Ok(val),
-        Ok(Err(_)) => Err(Verdict::Fail {
-            rule: "thread_panicked",
-            detail: format!("{label} thread panicked"),
-        }),
-        Err(RecvTimeoutError::Timeout) => Err(Verdict::Timeout {
-            detail: format!(
-                "{label} thread did not stop within {} ms",
-                timeout.as_millis()
-            ),
-        }),
-        Err(RecvTimeoutError::Disconnected) => Err(Verdict::Fail {
-            rule: "thread_join_error",
-            detail: format!("{label} join channel disconnected"),
-        }),
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(Instant::now);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let slice = remaining.min(PHASE_CLOCK_TICK);
+        match rx.recv_timeout(slice) {
+            Ok(Ok(val)) => return Ok(val),
+            Ok(Err(_)) => {
+                return Err(Verdict::Fail {
+                    rule: "thread_panicked",
+                    detail: format!("{label} thread panicked"),
+                });
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                on_tick()?;
+                if Instant::now() >= deadline {
+                    return Err(Verdict::Timeout {
+                        detail: format!(
+                            "{label} thread did not stop within {} ms",
+                            timeout.as_millis()
+                        ),
+                    });
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Verdict::Fail {
+                    rule: "thread_join_error",
+                    detail: format!("{label} join channel disconnected"),
+                });
+            }
+        }
     }
 }
 
@@ -769,6 +987,9 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let duty_idle = config.idle;
     let (setup_tx, setup_rx) = channel();
     let (duty_err_tx, duty_err_rx) = channel::<String>();
+    #[cfg(feature = "test-hooks")]
+    let (teardown_diag_override, teardown_injector) =
+        prepare_teardown_diagnostic_fault(config.diagnostic_fault)?;
 
     let duty_handle = thread::spawn(move || -> Result<(), String> {
         let mut driver = match EmbeddedDriver::with_config(DriverConfig::default()) {
@@ -830,6 +1051,10 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             } else {
                 apply_idle(duty_idle, &mut idle_count);
             }
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(injector) = teardown_injector {
+            injector.fire_and_drop();
         }
         Ok(())
     });
@@ -1201,21 +1426,25 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let primary_pid = std::process::id();
 
     #[cfg(feature = "test-hooks")]
-    let (error_log, loss_report) =
-        match apply_diagnostic_fault(config.diagnostic_fault, error_log, loss_report) {
-            Ok(pair) => pair,
-            Err(cause) => {
-                pub_stop.store(true, Ordering::Release);
-                pub_release.store(true, Ordering::Release);
-                sub_release.store(true, Ordering::Release);
-                sub_abort.store(true, Ordering::Release);
-                let _ = join_bounded(pub_handle, config.shutdown_timeout, "publisher");
-                let _ = join_bounded(sub_handle, config.shutdown_timeout, "subscriber");
-                duty_stop.store(true, Ordering::Release);
-                let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
-                return Err(cause);
-            }
-        };
+    let (error_log, loss_report) = match apply_diagnostic_fault(
+        config.diagnostic_fault,
+        error_log,
+        loss_report,
+        teardown_diag_override,
+    ) {
+        Ok(pair) => pair,
+        Err(cause) => {
+            pub_stop.store(true, Ordering::Release);
+            pub_release.store(true, Ordering::Release);
+            sub_release.store(true, Ordering::Release);
+            sub_abort.store(true, Ordering::Release);
+            let _ = join_bounded(pub_handle, config.shutdown_timeout, "publisher");
+            let _ = join_bounded(sub_handle, config.shutdown_timeout, "subscriber");
+            duty_stop.store(true, Ordering::Release);
+            let _ = join_bounded(duty_handle, config.shutdown_timeout, "duty");
+            return Err(cause);
+        }
+    };
 
     let mut verdict = Verdict::Pass;
     let mut diagnostics = DiagnosticMonitor::new(error_log, loss_report);
@@ -1314,9 +1543,21 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     while verdict.is_pass() && Instant::now() < publish_end {
         let now = Instant::now();
         if now >= hard_cap {
-            verdict = Verdict::Timeout {
-                detail: "hard runtime cap exceeded".to_string(),
-            };
+            if let Some(mon) = monitor_opt.as_ref()
+                && let Err(v) = mon.check_clocks(
+                    now.saturating_duration_since(last_sample_mono),
+                    signed_wall_delta_ms(last_sample_wall, SystemTime::now()),
+                )
+            {
+                latch_verdict(&mut verdict, v);
+            } else {
+                latch_verdict(
+                    &mut verdict,
+                    Verdict::Timeout {
+                        detail: "hard runtime cap exceeded".to_string(),
+                    },
+                );
+            }
             break;
         }
 
@@ -1455,6 +1696,14 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         }
     }
 
+    let mut phase_clock = PhaseClock::new(last_sample_mono, last_sample_wall);
+    if verdict.is_pass()
+        && let Some(mon) = monitor_opt.as_ref()
+        && let Err(v) = check_phase_clock(&mut phase_clock, mon, config, ClockPhase::PublishEnd)
+    {
+        latch_verdict(&mut verdict, v);
+    }
+
     // Stop publisher first.
     pub_stop.store(true, Ordering::Release);
     if !verdict.is_pass() {
@@ -1465,38 +1714,55 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let mut sub_final: Option<SubFinal> = None;
 
     if verdict.is_pass() {
-        let wait = config
-            .shutdown_timeout
-            .min(hard_cap.saturating_duration_since(Instant::now()));
-        match pub_done_rx.recv_timeout(wait) {
-            Ok(Ok(pf)) => {
+        let stop_deadline = Instant::now()
+            .checked_add(config.shutdown_timeout)
+            .map_or(hard_cap, |d| d.min(hard_cap));
+        let mon_ref = monitor_opt.as_ref();
+        match recv_worker_with_clocks(
+            &pub_done_rx,
+            stop_deadline,
+            "publisher did not stop within shutdown timeout".to_string(),
+            "publisher channel disconnected before final report".to_string(),
+            || {
+                if let Some(mon) = mon_ref {
+                    phase_clock.check_now(mon)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            Ok(pf) => {
                 sub_drain_target.store(pf.accepted, Ordering::Release);
                 pub_final = Some(pf);
             }
-            Ok(Err(v)) => {
-                verdict = v;
-                sub_abort.store(true, Ordering::Release);
-            }
-            Err(_) => {
-                verdict = Verdict::Timeout {
-                    detail: "publisher did not stop within shutdown timeout".to_string(),
-                };
+            Err(v) => {
+                latch_verdict(&mut verdict, v);
                 sub_abort.store(true, Ordering::Release);
             }
         }
     }
 
     if verdict.is_pass() {
-        let wait = config
-            .drain_timeout
-            .min(hard_cap.saturating_duration_since(Instant::now()));
-        match sub_done_rx.recv_timeout(wait) {
-            Ok(Ok(sf)) => sub_final = Some(sf),
-            Ok(Err(v)) => verdict = v,
-            Err(_) => {
-                verdict = Verdict::Timeout {
-                    detail: "subscriber did not drain within drain timeout".to_string(),
-                };
+        let drain_deadline = Instant::now()
+            .checked_add(config.drain_timeout)
+            .map_or(hard_cap, |d| d.min(hard_cap));
+        let mon_ref = monitor_opt.as_ref();
+        match recv_worker_with_clocks(
+            &sub_done_rx,
+            drain_deadline,
+            "subscriber did not drain within drain timeout".to_string(),
+            "subscriber channel disconnected before final report".to_string(),
+            || {
+                if let Some(mon) = mon_ref {
+                    check_phase_clock(&mut phase_clock, mon, config, ClockPhase::Drain)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            Ok(sf) => sub_final = Some(sf),
+            Err(v) => {
+                latch_verdict(&mut verdict, v);
                 sub_abort.store(true, Ordering::Release);
             }
         }
@@ -1532,9 +1798,12 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     let flush_deadline = Instant::now()
                         .checked_add(Duration::from_millis(250))
                         .map_or(hard_cap, |d| d.min(hard_cap));
-                    match wait_for_positions_flush(&counters, flush_deadline)
-                        .and_then(|final_snap| mon.check_end(&final_snap, &[primary_pid]))
-                    {
+                    match wait_for_positions_flush(&counters, flush_deadline).and_then(
+                        |final_snap| {
+                            phase_clock.check_now(mon)?;
+                            mon.check_end(&final_snap, &[primary_pid])
+                        },
+                    ) {
                         Ok(delta) => {
                             stream_floor_delta = delta;
                             if let Err(v) = diagnostics.check() {
@@ -1651,37 +1920,81 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         .checked_add(config.shutdown_timeout)
         .map_or(hard_cap, |d| d.min(hard_cap));
 
-    if let Err(v) = join_bounded(
+    let check_shutdown_clocks = verdict.is_pass();
+    let mon_ref = monitor_opt.as_ref();
+    if let Err(v) = join_bounded_with_clocks(
         pub_handle,
         shutdown_deadline.saturating_duration_since(Instant::now()),
         "publisher",
-    ) && verdict.is_pass()
-    {
-        verdict = v;
+        || {
+            if check_shutdown_clocks && let Some(mon) = mon_ref {
+                phase_clock.check_now(mon)
+            } else {
+                Ok(())
+            }
+        },
+    ) {
+        latch_verdict(&mut verdict, v);
     }
-    if let Err(v) = join_bounded(
+    let check_shutdown_clocks = verdict.is_pass();
+    if let Err(v) = join_bounded_with_clocks(
         sub_handle,
         shutdown_deadline.saturating_duration_since(Instant::now()),
         "subscriber",
-    ) && verdict.is_pass()
+        || {
+            if check_shutdown_clocks && let Some(mon) = mon_ref {
+                phase_clock.check_now(mon)
+            } else {
+                Ok(())
+            }
+        },
+    ) {
+        latch_verdict(&mut verdict, v);
+    }
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
     {
-        verdict = v;
+        latch_verdict(&mut verdict, v);
     }
     duty_stop.store(true, Ordering::Release);
-    match join_bounded(
+    let check_shutdown_clocks = verdict.is_pass();
+    match join_bounded_with_clocks(
         duty_handle,
         shutdown_deadline.saturating_duration_since(Instant::now()),
         "duty",
+        || {
+            if check_shutdown_clocks && let Some(mon) = mon_ref {
+                phase_clock.check_now(mon)
+            } else {
+                Ok(())
+            }
+        },
     ) {
         Ok(Ok(())) => {}
-        Ok(Err(cause)) if verdict.is_pass() => {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
+        Ok(Err(cause)) => {
+            latch_verdict(
+                &mut verdict,
+                Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                },
+            );
         }
-        Err(v) if verdict.is_pass() => verdict = v,
-        _ => {}
+        Err(v) => latch_verdict(&mut verdict, v),
+    }
+
+    // Scan diagnostics after the final writer (driver duty thread) has stopped,
+    // using the still-valid Arc-backed readers, before finalizing the verdict.
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
+    {
+        latch_verdict(&mut verdict, v);
+    }
+    if verdict.is_pass()
+        && let Some(mon) = monitor_opt.as_ref()
+        && let Err(v) = check_phase_clock(&mut phase_clock, mon, config, ClockPhase::Shutdown)
+    {
+        latch_verdict(&mut verdict, v);
     }
 
     let accepted = pub_final
@@ -1842,6 +2155,9 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let duty_stop_bg = Arc::clone(&duty_stop);
     let duty_idle = config.idle;
     let (duty_err_tx, duty_err_rx) = channel::<String>();
+    #[cfg(feature = "test-hooks")]
+    let (teardown_diag_override, teardown_injector) =
+        prepare_teardown_diagnostic_fault(config.diagnostic_fault)?;
     let duty_handle = thread::spawn(move || -> Result<(), String> {
         let mut idle_count = 0u32;
         while !duty_stop_bg.load(Ordering::Acquire) {
@@ -1858,6 +2174,10 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             } else {
                 apply_idle(duty_idle, &mut idle_count);
             }
+        }
+        #[cfg(feature = "test-hooks")]
+        if let Some(injector) = teardown_injector {
+            injector.fire_and_drop();
         }
         Ok(())
     });
@@ -2036,19 +2356,23 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let dummy_abort = AtomicBool::new(false);
 
     #[cfg(feature = "test-hooks")]
-    let (error_log, loss_report) =
-        match apply_diagnostic_fault(config.diagnostic_fault, error_log, loss_report) {
-            Ok(pair) => pair,
-            Err(cause) => {
-                pub_stop.store(true, Ordering::Release);
-                pub_release.store(true, Ordering::Release);
-                child.kill_and_reap();
-                let _ = join_bounded(pub_handle, config.shutdown_timeout, "ipc_publisher");
-                duty_stop.store(true, Ordering::Release);
-                let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
-                return Err(cause);
-            }
-        };
+    let (error_log, loss_report) = match apply_diagnostic_fault(
+        config.diagnostic_fault,
+        error_log,
+        loss_report,
+        teardown_diag_override,
+    ) {
+        Ok(pair) => pair,
+        Err(cause) => {
+            pub_stop.store(true, Ordering::Release);
+            pub_release.store(true, Ordering::Release);
+            child.kill_and_reap();
+            let _ = join_bounded(pub_handle, config.shutdown_timeout, "ipc_publisher");
+            duty_stop.store(true, Ordering::Release);
+            let _ = join_bounded(duty_handle, config.shutdown_timeout, "ipc_duty");
+            return Err(cause);
+        }
+    };
 
     let mut verdict = Verdict::Pass;
     let mut diagnostics = DiagnosticMonitor::new(error_log, loss_report);
@@ -2147,9 +2471,21 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     while verdict.is_pass() && Instant::now() < publish_end {
         let now = Instant::now();
         if now >= hard_cap {
-            verdict = Verdict::Timeout {
-                detail: "hard runtime cap exceeded".to_string(),
-            };
+            if let Some(mon) = monitor_opt.as_ref()
+                && let Err(v) = mon.check_clocks(
+                    now.saturating_duration_since(last_sample_mono),
+                    signed_wall_delta_ms(last_sample_wall, SystemTime::now()),
+                )
+            {
+                latch_verdict(&mut verdict, v);
+            } else {
+                latch_verdict(
+                    &mut verdict,
+                    Verdict::Timeout {
+                        detail: "hard runtime cap exceeded".to_string(),
+                    },
+                );
+            }
             break;
         }
 
@@ -2289,25 +2625,41 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         }
     }
 
+    let mut phase_clock = PhaseClock::new(last_sample_mono, last_sample_wall);
+    if verdict.is_pass()
+        && let Some(mon) = monitor_opt.as_ref()
+        && let Err(v) = check_phase_clock(&mut phase_clock, mon, config, ClockPhase::PublishEnd)
+    {
+        latch_verdict(&mut verdict, v);
+    }
+
     pub_stop.store(true, Ordering::Release);
     let mut pub_final: Option<PubFinal> = None;
     let mut child_final: Option<ipc::ChildDone> = None;
 
     if verdict.is_pass() {
-        let wait = config
-            .shutdown_timeout
-            .min(hard_cap.saturating_duration_since(Instant::now()));
-        match pub_done_rx.recv_timeout(wait) {
-            Ok(Ok(pf)) => {
+        let stop_deadline = Instant::now()
+            .checked_add(config.shutdown_timeout)
+            .map_or(hard_cap, |d| d.min(hard_cap));
+        let mon_ref = monitor_opt.as_ref();
+        match recv_worker_with_clocks(
+            &pub_done_rx,
+            stop_deadline,
+            "ipc publisher did not stop within shutdown timeout".to_string(),
+            "ipc publisher channel disconnected before final report".to_string(),
+            || {
+                if let Some(mon) = mon_ref {
+                    phase_clock.check_now(mon)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            Ok(pf) => {
                 child.request_drain(pf.accepted);
                 pub_final = Some(pf);
             }
-            Ok(Err(v)) => verdict = v,
-            Err(_) => {
-                verdict = Verdict::Timeout {
-                    detail: "ipc publisher did not stop within shutdown timeout".to_string(),
-                };
-            }
+            Err(v) => latch_verdict(&mut verdict, v),
         }
     }
 
@@ -2315,9 +2667,16 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let wait = config
             .drain_timeout
             .min(hard_cap.saturating_duration_since(Instant::now()));
-        match child.wait_done(wait) {
+        let mon_ref = monitor_opt.as_ref();
+        match child.wait_done_checked(wait, || {
+            if let Some(mon) = mon_ref {
+                check_phase_clock(&mut phase_clock, mon, config, ClockPhase::Drain)
+            } else {
+                Ok(())
+            }
+        }) {
             Ok(done) => child_final = Some(done),
-            Err(v) => verdict = v,
+            Err(v) => latch_verdict(&mut verdict, v),
         }
     }
 
@@ -2350,7 +2709,10 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
                         .checked_add(Duration::from_millis(250))
                         .map_or(hard_cap, |d| d.min(hard_cap));
                     match wait_for_positions_flush(&counters, flush_deadline).and_then(
-                        |final_snap| mon.check_end(&final_snap, &[primary_pid, child_pid]),
+                        |final_snap| {
+                            phase_clock.check_now(mon)?;
+                            mon.check_end(&final_snap, &[primary_pid, child_pid])
+                        },
                     ) {
                         Ok(delta) => {
                             stream_floor_delta = delta;
@@ -2466,40 +2828,85 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         .checked_add(config.shutdown_timeout)
         .map_or(hard_cap, |d| d.min(hard_cap));
 
+    let mon_ref = monitor_opt.as_ref();
     if verdict.is_pass() {
-        if let Err(v) =
-            child.release_and_wait(shutdown_deadline.saturating_duration_since(Instant::now()))
-        {
-            verdict = v;
+        if let Err(v) = child.release_and_wait_checked(
+            shutdown_deadline.saturating_duration_since(Instant::now()),
+            || {
+                if let Some(mon) = mon_ref {
+                    phase_clock.check_now(mon)
+                } else {
+                    Ok(())
+                }
+            },
+        ) {
+            latch_verdict(&mut verdict, v);
         }
     } else {
         child.kill_and_reap();
     }
 
     pub_release.store(true, Ordering::Release);
-    if let Err(v) = join_bounded(
+    let check_shutdown_clocks = verdict.is_pass();
+    if let Err(v) = join_bounded_with_clocks(
         pub_handle,
         shutdown_deadline.saturating_duration_since(Instant::now()),
         "ipc_publisher",
-    ) && verdict.is_pass()
+        || {
+            if check_shutdown_clocks && let Some(mon) = mon_ref {
+                phase_clock.check_now(mon)
+            } else {
+                Ok(())
+            }
+        },
+    ) {
+        latch_verdict(&mut verdict, v);
+    }
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
     {
-        verdict = v;
+        latch_verdict(&mut verdict, v);
     }
     duty_stop.store(true, Ordering::Release);
-    match join_bounded(
+    let check_shutdown_clocks = verdict.is_pass();
+    match join_bounded_with_clocks(
         duty_handle,
         shutdown_deadline.saturating_duration_since(Instant::now()),
         "ipc_duty",
+        || {
+            if check_shutdown_clocks && let Some(mon) = mon_ref {
+                phase_clock.check_now(mon)
+            } else {
+                Ok(())
+            }
+        },
     ) {
         Ok(Ok(())) => {}
-        Ok(Err(cause)) if verdict.is_pass() => {
-            verdict = Verdict::Fail {
-                rule: "duty_error",
-                detail: cause,
-            };
+        Ok(Err(cause)) => {
+            latch_verdict(
+                &mut verdict,
+                Verdict::Fail {
+                    rule: "duty_error",
+                    detail: cause,
+                },
+            );
         }
-        Err(v) if verdict.is_pass() => verdict = v,
-        _ => {}
+        Err(v) => latch_verdict(&mut verdict, v),
+    }
+
+    // Scan diagnostics after the final writer (IPC driver duty thread) has
+    // stopped, using the still-valid Arc-backed readers, before finalizing the
+    // verdict.
+    if verdict.is_pass()
+        && let Err(v) = diagnostics.check()
+    {
+        latch_verdict(&mut verdict, v);
+    }
+    if verdict.is_pass()
+        && let Some(mon) = monitor_opt.as_ref()
+        && let Err(v) = check_phase_clock(&mut phase_clock, mon, config, ClockPhase::Shutdown)
+    {
+        latch_verdict(&mut verdict, v);
     }
     drop(private_dir);
 
@@ -2611,14 +3018,4 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         record_path: committed_record_path,
         incomplete_record_path,
     })
-}
-
-fn signed_wall_delta_ms(earlier: SystemTime, later: SystemTime) -> i128 {
-    match later.duration_since(earlier) {
-        Ok(d) => i128::try_from(d.as_millis()).unwrap_or(i128::MAX),
-        Err(e) => {
-            let back = i128::try_from(e.duration().as_millis()).unwrap_or(i128::MAX);
-            back.saturating_neg()
-        }
-    }
 }

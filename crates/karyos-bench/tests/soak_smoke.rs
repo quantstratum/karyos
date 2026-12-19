@@ -13,15 +13,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Serializes tests in this binary that sample or modify process-wide file descriptors.
 static PROCESS_FD_LOCK: Mutex<()> = Mutex::new(());
 
 use karyos_bench::soak::monitor::{
     BASELINE_COUNTERS, CounterCell, CounterSnapshot, DiagnosticMonitor, FinalTotals,
-    LOANS_OUTSTANDING, MonitorConfig, MonitorState, SampleInput, StallCheckInput, Verdict,
-    ZERO_COUNTERS, validate_final_totals,
+    LOANS_OUTSTANDING, MonitorConfig, MonitorState, PhaseClock, SampleInput, StallCheckInput,
+    Verdict, ZERO_COUNTERS, validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -1744,5 +1744,371 @@ fn ipc_private_dir_watchdog_cleanup_removes_only_registered_dirs() {
     assert!(
         unrelated.0.exists(),
         "unrelated directory must never be touched by watchdog cleanup"
+    );
+}
+
+#[test]
+fn phase_clock_allows_long_drain_with_bounded_ticks_and_rejects_gaps_and_wall_jumps() {
+    let cfg = MonitorConfig {
+        term_length: 64 * 1024,
+        sample_interval: Duration::from_millis(500),
+        warmup: Duration::from_millis(500),
+        rss_slack_bytes: 1024 * 1024,
+        required_metrics: all_required_metrics(),
+    };
+    let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+    let mon = MonitorState::new(cfg, base).unwrap();
+
+    // Legitimately long 20s drain with 50ms ticks passes without artificial
+    // traffic progress even though total drain >> triple_interval (2s).
+    let mono0 = Instant::now();
+    let wall0 = SystemTime::now();
+    let mut clock = PhaseClock::new(mono0, wall0);
+    for step in 1..=400u64 {
+        let elapsed = Duration::from_millis(step * 50);
+        clock
+            .check_at(&mon, mono0 + elapsed, wall0 + elapsed)
+            .unwrap();
+    }
+
+    // Host pause crossing publish_end (mono gap > triple_interval) invalidates.
+    let mut clock = PhaseClock::new(mono0, wall0);
+    let err = clock
+        .check_at(
+            &mon,
+            mono0 + Duration::from_secs(3),
+            wall0 + Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+
+    // Forward wall-clock jump crossing publish_end invalidates.
+    let mut clock = PhaseClock::new(mono0, wall0);
+    let err = clock
+        .check_at(
+            &mon,
+            mono0 + Duration::from_millis(200),
+            wall0 + Duration::from_secs(10),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+
+    // Backward wall-clock jump crossing publish_end invalidates.
+    let mut clock = PhaseClock::new(mono0, wall0);
+    let err = clock
+        .check_at(
+            &mon,
+            mono0 + Duration::from_millis(200),
+            wall0 - Duration::from_secs(6),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+
+    // Monotonic gap mid-way through a legitimately long drain invalidates.
+    let mut clock = PhaseClock::new(mono0, wall0);
+    for step in 1..=100u64 {
+        let elapsed = Duration::from_millis(step * 50);
+        clock
+            .check_at(&mon, mono0 + elapsed, wall0 + elapsed)
+            .unwrap();
+    }
+    let after_5s = Duration::from_secs(5);
+    let err = clock
+        .check_at(
+            &mon,
+            mono0 + after_5s + Duration::from_secs(3),
+            wall0 + after_5s + Duration::from_secs(3),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+
+    // Wall-clock disagreement mid-way through a legitimately long drain invalidates.
+    let mut clock = PhaseClock::new(mono0, wall0);
+    for step in 1..=100u64 {
+        let elapsed = Duration::from_millis(step * 50);
+        clock
+            .check_at(&mon, mono0 + elapsed, wall0 + elapsed)
+            .unwrap();
+    }
+    let err = clock
+        .check_at(
+            &mon,
+            mono0 + after_5s + Duration::from_millis(50),
+            wall0 + after_5s + Duration::from_secs(12),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid");
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_without_masking_failures()
+ {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        (
+            "pub-end-gap",
+            karyos_bench::soak::ClockFault::GapCrossingPublishEnd,
+            "approximate",
+        ),
+        (
+            "drain-gap",
+            karyos_bench::soak::ClockFault::GapDuringDrain,
+            "approximate",
+        ),
+        (
+            "drain-wall",
+            karyos_bench::soak::ClockFault::WallJumpDuringDrain,
+            "approximate",
+        ),
+        (
+            "shutdown-gap",
+            karyos_bench::soak::ClockFault::GapDuringShutdown,
+            "coherent",
+        ),
+        (
+            "shutdown-wall",
+            karyos_bench::soak::ClockFault::WallJumpDuringShutdown,
+            "coherent",
+        ),
+    ];
+
+    for (tag, fault, expected_totals) in cases {
+        let dir = TempDir::new(&format!("clock-{tag}"));
+        let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
+        cfg.seed = 43;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(3);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.record_dir = Some(dir.0.clone());
+        cfg.clock_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            "invalid",
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(!outcome.verdict.is_pass());
+        let record_path = outcome.record_path.expect("committed invalid record");
+        let content = std::fs::read_to_string(&record_path).unwrap();
+        let last = content.lines().last().unwrap_or("");
+        assert!(last.contains("\"verdict\":\"invalid\""), "{last}");
+        assert!(
+            last.contains(&format!("\"totals\":\"{expected_totals}\"")),
+            "fault={fault:?} summary={last}"
+        );
+    }
+
+    // Existing oracle failure must not be masked by a shutdown clock fault.
+    let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(3));
+    cfg.seed = 100;
+    cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.stall_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.clock_fault = Some(karyos_bench::soak::ClockFault::WallJumpDuringShutdown);
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:oracle_checksum",
+        "{}",
+        outcome.verdict
+    );
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn embedded_soak_refuses_teardown_diagnostics_after_final_writer_stops() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cases = [
+        (
+            "teardown-err",
+            karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown,
+            "fail:error_log",
+            "injected teardown error during shutdown",
+        ),
+        (
+            "teardown-loss",
+            karyos_bench::soak::DiagnosticFault::LossDuringTeardown,
+            "fail:loss_report",
+            "kind 5 reason 11 lane 2",
+        ),
+    ];
+
+    for (tag, fault, expected_code, expected_substr) in cases {
+        let dir = TempDir::new(tag);
+        let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
+        cfg.seed = 47;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(3);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.record_dir = Some(dir.0.clone());
+        cfg.diagnostic_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            expected_code,
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "fault={fault:?} detail={}",
+            outcome.verdict.detail()
+        );
+        let record_path = outcome.record_path.expect("committed failure record");
+        let content = std::fs::read_to_string(&record_path).unwrap();
+        let last = content.lines().last().unwrap_or("");
+        assert!(
+            last.contains(&format!("\"verdict\":\"{expected_code}\"")),
+            "{last}"
+        );
+        assert!(
+            last.contains("\"totals\":\"coherent\""),
+            "teardown fault after drain must preserve coherent totals: {last}"
+        );
+        assert!(!last.contains("\"verdict\":\"pass\""), "{last}");
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failures() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let clock_cases = [
+        (
+            "ipc-pub-end-gap",
+            karyos_bench::soak::ClockFault::GapCrossingPublishEnd,
+            "approximate",
+        ),
+        (
+            "ipc-drain-gap",
+            karyos_bench::soak::ClockFault::GapDuringDrain,
+            "approximate",
+        ),
+        (
+            "ipc-drain-wall",
+            karyos_bench::soak::ClockFault::WallJumpDuringDrain,
+            "approximate",
+        ),
+        (
+            "ipc-shutdown-wall",
+            karyos_bench::soak::ClockFault::WallJumpDuringShutdown,
+            "coherent",
+        ),
+    ];
+
+    for (tag, fault, expected_totals) in clock_cases {
+        let dir = TempDir::new(tag);
+        let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
+        cfg.seed = 53;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(3);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.record_dir = Some(dir.0.clone());
+        cfg.clock_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            "invalid",
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        let record_path = outcome.record_path.expect("committed invalid record");
+        let content = std::fs::read_to_string(&record_path).unwrap();
+        let last = content.lines().last().unwrap_or("");
+        assert!(last.contains("\"verdict\":\"invalid\""), "{last}");
+        assert!(
+            last.contains(&format!("\"totals\":\"{expected_totals}\"")),
+            "fault={fault:?} summary={last}"
+        );
+    }
+
+    let diag_cases = [
+        (
+            "ipc-teardown-err",
+            karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown,
+            "fail:error_log",
+            "injected teardown error during shutdown",
+        ),
+        (
+            "ipc-teardown-loss",
+            karyos_bench::soak::DiagnosticFault::LossDuringTeardown,
+            "fail:loss_report",
+            "kind 5 reason 11 lane 2",
+        ),
+    ];
+
+    for (tag, fault, expected_code, expected_substr) in diag_cases {
+        let dir = TempDir::new(tag);
+        let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
+        cfg.seed = 59;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(3);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.record_dir = Some(dir.0.clone());
+        cfg.diagnostic_fault = Some(fault);
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            expected_code,
+            "fault={fault:?} verdict={}",
+            outcome.verdict
+        );
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "fault={fault:?} detail={}",
+            outcome.verdict.detail()
+        );
+        let record_path = outcome.record_path.expect("committed failure record");
+        let content = std::fs::read_to_string(&record_path).unwrap();
+        let last = content.lines().last().unwrap_or("");
+        assert!(
+            last.contains(&format!("\"verdict\":\"{expected_code}\"")),
+            "{last}"
+        );
+        assert!(last.contains("\"totals\":\"coherent\""), "{last}");
+        assert!(!last.contains("\"verdict\":\"pass\""), "{last}");
+    }
+
+    // Existing oracle failure must not be masked by a shutdown clock fault.
+    let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(3));
+    cfg.seed = 200;
+    cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.stall_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.clock_fault = Some(karyos_bench::soak::ClockFault::WallJumpDuringShutdown);
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:oracle_checksum",
+        "{}",
+        outcome.verdict
     );
 }

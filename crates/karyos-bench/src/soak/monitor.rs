@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use karyos_driver::counters::TYPE_EVENTS;
 use karyos_sys::counters::{CellRead, CountersReader};
@@ -795,6 +795,12 @@ impl MonitorState {
         self.samples_checked
     }
 
+    /// Configured periodic sampling interval.
+    #[must_use]
+    pub const fn sample_interval(&self) -> Duration {
+        self.config.sample_interval
+    }
+
     /// Evaluates one sample against clock, counter and resource invariants.
     ///
     /// # Errors
@@ -1192,4 +1198,76 @@ fn check_zero_counters(snapshot: &CounterSnapshot) -> Result<(), Verdict> {
         }
     }
     Ok(())
+}
+
+/// Computes the signed wall-clock delta in milliseconds from `earlier` to `later`.
+#[must_use]
+pub(crate) fn signed_wall_delta_ms(earlier: SystemTime, later: SystemTime) -> i128 {
+    match later.duration_since(earlier) {
+        Ok(d) => i128::try_from(d.as_millis()).unwrap_or(i128::MAX),
+        Err(e) => {
+            let back = i128::try_from(e.duration().as_millis()).unwrap_or(i128::MAX);
+            back.saturating_neg()
+        }
+    }
+}
+
+/// Tracks monotonic and wall-clock continuity across post-active phases
+/// (`publish_end`, drain, position flush and final shutdown) using bounded
+/// clock ticks so legitimately long drains do not trigger false sampler gaps
+/// while host pauses and wall-clock discontinuities still invalidate the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseClock {
+    anchor_mono: Instant,
+    anchor_wall: SystemTime,
+}
+
+impl PhaseClock {
+    /// Creates a phase clock anchored at the last verified sample timestamps.
+    #[must_use]
+    pub const fn new(anchor_mono: Instant, anchor_wall: SystemTime) -> Self {
+        Self {
+            anchor_mono,
+            anchor_wall,
+        }
+    }
+
+    /// Validates `(now_mono, now_wall)` against the current anchor using
+    /// [`MonitorState::check_clocks`], advancing the anchor whenever
+    /// `mono_delta` reaches `monitor.sample_interval()`.
+    ///
+    /// Advancing the anchor on bounded ticks prevents a legitimately long
+    /// drain or shutdown from accumulating a monotonic delta above the sampler
+    /// gap bound without requiring artificial traffic progress.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Verdict::Invalid`] on a sampler gap or wall-clock
+    /// discontinuity.
+    pub fn check_at(
+        &mut self,
+        monitor: &MonitorState,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> Result<(), Verdict> {
+        let mono_delta = now_mono.saturating_duration_since(self.anchor_mono);
+        let wall_delta_ms = signed_wall_delta_ms(self.anchor_wall, now_wall);
+        monitor.check_clocks(mono_delta, wall_delta_ms)?;
+        if mono_delta >= monitor.sample_interval() {
+            self.anchor_mono = now_mono;
+            self.anchor_wall = now_wall;
+        }
+        Ok(())
+    }
+
+    /// Validates the current system monotonic and wall clocks against the
+    /// anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Verdict::Invalid`] on a sampler gap or wall-clock
+    /// discontinuity.
+    pub fn check_now(&mut self, monitor: &MonitorState) -> Result<(), Verdict> {
+        self.check_at(monitor, Instant::now(), SystemTime::now())
+    }
 }

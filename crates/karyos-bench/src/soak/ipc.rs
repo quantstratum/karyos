@@ -269,28 +269,63 @@ impl ChildGuard {
     ///
     /// Returns a [`Verdict`] on drain failure, child error or timeout.
     pub fn wait_done(&mut self, drain_timeout: Duration) -> Result<ChildDone, Verdict> {
-        let start = Instant::now();
+        self.wait_done_checked(drain_timeout, || Ok(()))
+    }
+
+    /// Waits up to `drain_timeout` for the child's final report while invoking
+    /// `on_tick` on bounded intervals and on completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Verdict`] on clock invalidation, drain failure, child error
+    /// or timeout.
+    pub fn wait_done_checked<F>(
+        &mut self,
+        drain_timeout: Duration,
+        mut on_tick: F,
+    ) -> Result<ChildDone, Verdict>
+    where
+        F: FnMut() -> Result<(), Verdict>,
+    {
+        let deadline = Instant::now()
+            .checked_add(drain_timeout)
+            .unwrap_or_else(Instant::now);
         loop {
-            let remaining = drain_timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                self.kill_and_reap();
-                return Err(Verdict::Timeout {
-                    detail: format!(
-                        "ipc child did not finish draining within {} ms",
-                        drain_timeout.as_millis()
-                    ),
-                });
-            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
             match self
                 .events
                 .recv_timeout(remaining.min(Duration::from_millis(20)))
             {
-                Ok(ChildEvent::Done(done)) => return Ok(done),
+                Ok(ChildEvent::Done(done)) => {
+                    if let Err(v) = on_tick() {
+                        self.kill_and_reap();
+                        return Err(v);
+                    }
+                    return Ok(done);
+                }
                 Ok(ChildEvent::Error { rule, detail }) => {
                     self.kill_and_reap();
-                    return Err(verdict_from_child_rule(&rule, detail));
+                    let v = verdict_from_child_rule(&rule, detail);
+                    if matches!(v, Verdict::Timeout { .. }) {
+                        on_tick()?;
+                    }
+                    return Err(v);
                 }
-                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Err(v) = on_tick() {
+                        self.kill_and_reap();
+                        return Err(v);
+                    }
+                    if Instant::now() >= deadline {
+                        self.kill_and_reap();
+                        return Err(Verdict::Timeout {
+                            detail: format!(
+                                "ipc child did not finish draining within {} ms",
+                                drain_timeout.as_millis()
+                            ),
+                        });
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.kill_and_reap();
                     return Err(Verdict::Fail {
@@ -310,6 +345,25 @@ impl ChildGuard {
     /// Returns a [`Verdict`] if the child exits non-zero or exceeds
     /// `shutdown_timeout`.
     pub fn release_and_wait(&mut self, shutdown_timeout: Duration) -> Result<(), Verdict> {
+        self.release_and_wait_checked(shutdown_timeout, || Ok(()))
+    }
+
+    /// Closes stdin to release the child subscriber and waits up to
+    /// `shutdown_timeout` for clean process exit while invoking `on_tick` on
+    /// bounded intervals.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Verdict`] if the child exits non-zero, `on_tick` fails or
+    /// shutdown exceeds `shutdown_timeout`.
+    pub fn release_and_wait_checked<F>(
+        &mut self,
+        shutdown_timeout: Duration,
+        mut on_tick: F,
+    ) -> Result<(), Verdict>
+    where
+        F: FnMut() -> Result<(), Verdict>,
+    {
         drop(self.stdin.take());
         let exit_start = Instant::now();
         if let Some(mut child) = self.child.take() {
@@ -325,22 +379,33 @@ impl ChildGuard {
                                 detail: format!("ipc child exited with {status}"),
                             });
                         }
+                        on_tick()?;
                         break;
                     }
-                    Ok(None) if exit_start.elapsed() >= shutdown_timeout => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(reader) = self.reader.take() {
-                            let _ = reader.join();
+                    Ok(None) => {
+                        if let Err(v) = on_tick() {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if let Some(reader) = self.reader.take() {
+                                let _ = reader.join();
+                            }
+                            return Err(v);
                         }
-                        return Err(Verdict::Timeout {
-                            detail: format!(
-                                "ipc child did not exit within {} ms",
-                                shutdown_timeout.as_millis()
-                            ),
-                        });
+                        if exit_start.elapsed() >= shutdown_timeout {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            if let Some(reader) = self.reader.take() {
+                                let _ = reader.join();
+                            }
+                            return Err(Verdict::Timeout {
+                                detail: format!(
+                                    "ipc child did not exit within {} ms",
+                                    shutdown_timeout.as_millis()
+                                ),
+                            });
+                        }
+                        thread::sleep(Duration::from_millis(5));
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(5)),
                     Err(cause) => {
                         let _ = child.kill();
                         let _ = child.wait();
