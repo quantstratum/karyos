@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Builds the release artifacts of libkaryos and karyosd for the host, as
-# two separate artifacts (owner item 44; karyos#700), into DEST:
+# Builds the release artifacts of libkaryos and karyosd for the host, and
+# of karyos-agent where the host is Linux, as separate artifacts (owner
+# item 44; karyos#700, the agent since karyos#1464), into DEST:
 #
-#   libkaryos-<abi>-<core>-<triple>.tar.gz   the package of
-#                                            scripts/package-libkaryos.sh:
-#                                            the library alone
-#   karyosd-<core>-<triple>.tar.gz           the driver daemon, its own
-#                                            artifact
-#   SHA256SUMS                               both artifacts' digests
+#   libkaryos-<abi>-<core>-<triple>.tar.gz      the package of
+#                                               scripts/package-libkaryos.sh:
+#                                               the library alone
+#   karyosd-<core>-<triple>.tar.gz              the driver daemon, its own
+#                                               artifact
+#   karyos-agent-<core>-<triple>.tar.gz         the management agent, its
+#                                               own artifact, only in a
+#                                               Linux host's set: elsewhere
+#                                               the binary is the "Linux
+#                                               only" stub and ships nothing
+#   SHA256SUMS                                  the artifacts' digests
 #
 # The tree must be clean (KARYOS_PACKAGE_REQUIRE_CLEAN=1): an artifact is
 # built from a commit, never from local changes. The conformance test kit
@@ -16,7 +22,7 @@
 # package. Signing is a separate step, scripts/sign-release.sh (OpenPGP,
 # karyos-deploy ADR-0022), run by the release key's holder; this script
 # signs nothing.
-# Both MANIFESTs say `signed=no`: a signature is a detached file beside
+# Every MANIFEST says `signed=no`: a signature is a detached file beside
 # the archive, never inside it, so an archive states that it carries none
 # and its release notes say whether one was published (RELEASING.md).
 #
@@ -81,8 +87,23 @@ grep -qx 'contents=library' "$work/package/share/karyos/MANIFEST" ||
     fail "the package's MANIFEST does not say contents=library"
 lib_name="libkaryos-$abi-$core-$triple"
 
-# karyosd alone, from the same commit.
+# karyosd everywhere, and the management agent where it serves: its
+# attach is Linux only, so on any other host the built binary is a stub
+# that prints "Linux only" and exits, and shipping it would sign a
+# useless artifact. The condition is the compiler's own target_os, the
+# predicate the binary itself compiles under, never a triple pattern
+# (aarch64-linux-android carries "linux" in its triple and is not one).
+agent_linux=0
+# Captured, then tested: a pipe into `grep -q` under pipefail can read a
+# SIGPIPE'd compiler as "not Linux" and drop the agent from its own set.
+rustc_cfg="$(rustc --print cfg)"
+if grep -qx 'target_os="linux"' <<<"$rustc_cfg"; then
+    agent_linux=1
+fi
 "$cargo" build -p karyos-tools --bin karyosd --release --locked
+if [ "$agent_linux" = 1 ]; then
+    "$cargo" build -p karyos-agent --bin karyos-agent --release --locked
+fi
 daemon_name="karyosd-$core-$triple"
 mkdir -p "$work/$daemon_name/bin"
 cp "$target_dir/release/karyosd" "$work/$daemon_name/bin/karyosd"
@@ -95,9 +116,27 @@ target=$triple
 rustc=$(rustc -V)
 profile=release
 contents=karyosd
-excludes=libkaryos
+excludes=libkaryos,karyos-agent
 signed=no
 EOF
+
+agent_name="karyos-agent-$core-$triple"
+if [ "$agent_linux" = 1 ]; then
+    mkdir -p "$work/$agent_name/bin"
+    cp "$target_dir/release/karyos-agent" "$work/$agent_name/bin/karyos-agent"
+    cp "$root/LICENSE.md" "$work/$agent_name/LICENSE.md"
+    cat >"$work/$agent_name/MANIFEST" <<EOF
+artifact=karyos-agent
+core_version=$core
+core_commit=$commit
+target=$triple
+rustc=$(rustc -V)
+profile=release
+contents=karyos-agent
+excludes=libkaryos,karyosd
+signed=no
+EOF
+fi
 
 # `sha256sum`'s output for the files given (GNU coreutils, or shasum).
 sha256() {
@@ -148,14 +187,24 @@ mv "$work/package" "$work/$lib_name"
 mkdir -p "$work/out"
 archive "$lib_name" "$work/$lib_name"
 archive "$daemon_name" "$work/$daemon_name"
+sums=("$lib_name.tar.gz" "$daemon_name.tar.gz")
+apart=(
+    "$work/out/$lib_name.tar.gz:libkaryos"
+    "$work/out/$daemon_name.tar.gz:karyosd"
+)
+if [ "$agent_linux" = 1 ]; then
+    archive "$agent_name" "$work/$agent_name"
+    sums+=("$agent_name.tar.gz")
+    apart+=("$work/out/$agent_name.tar.gz:karyos-agent")
+fi
 (
     cd "$work/out"
-    sha256 "$lib_name.tar.gz" "$daemon_name.tar.gz" >SHA256SUMS
+    sha256 "${sums[@]}" >SHA256SUMS
 )
 
-# Neither artifact holds the other.
-"$root/scripts/check-artifacts-apart.sh" "$work/out/$lib_name.tar.gz" "$work/out/$daemon_name.tar.gz" ||
-    fail "the two artifacts are not apart"
+# No artifact holds another.
+"$root/scripts/check-artifacts-apart.sh" "${apart[@]}" ||
+    fail "the artifacts are not apart"
 
 rm -rf "$dest"
 # DEST's parent may not exist yet, as with a CARGO_TARGET_DIR outside

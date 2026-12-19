@@ -232,21 +232,33 @@ Before the release is cut, also check:
 A gate that fails gets an issue of its own, linked from its row; the
 fix is not folded into the pull request that records the evidence.
 
-## libkaryos and karyosd artifacts
+## libkaryos, karyosd and karyos-agent artifacts
 
-`libkaryos` and `karyosd` are released as two separate artifacts (owner
-item 44; karyos#700). At the release head, on each host:
+`libkaryos`, `karyosd` and `karyos-agent` are released as three separate
+artifacts (owner item 44; karyos#700; the agent since karyos#1464, so an
+operator closing or reopening a guard needs no build tree). The artifact
+set is the host's: a Linux host's set is all three, and any other host's
+is the library and the daemon alone, because the agent's attach is Linux
+only and its binary anywhere else is a stub that prints "Linux only" and
+exits, which a signed set must not carry. At the release head, on each
+host:
 
 1. `scripts/release-libkaryos.sh` builds, from a clean tree, the library
    package (`libkaryos-<abi>-<core>-<triple>.tar.gz`: header, static and
    shared libraries, pkg-config files, the conformance suite's files,
-   `MANIFEST` with `contents=library` and `excludes=karyosd`, and the ABI
-   manifest), the daemon alone (`karyosd-<core>-<triple>.tar.gz`), and
-   `SHA256SUMS`. It refuses a library artifact holding `karyosd` or a
-   daemon artifact holding the library, and a DEST that is `/`, `$HOME`,
-   or anything but an unsigned release directory of its own. The archives
-   are deterministic on a host; `scripts/check-release-reproducible.sh`
-   builds twice under different `TZ` and umask and compares.
+   `MANIFEST` with `contents=library` and `excludes=karyosd,karyos-agent`,
+   and the ABI manifest), the daemon alone
+   (`karyosd-<core>-<triple>.tar.gz`, `excludes=libkaryos,karyos-agent`),
+   and, on a Linux host only, the agent alone
+   (`karyos-agent-<core>-<triple>.tar.gz`,
+   `excludes=libkaryos,karyosd`), and `SHA256SUMS` of the host's set. It
+   refuses any artifact holding another artifact's payload (a library
+   artifact holding `karyosd` or `karyos-agent`, a daemon artifact holding
+   the library or the agent, an agent artifact holding either), and a DEST
+   that is `/`, `$HOME`, or anything but an unsigned release directory
+   of its own. The archives are deterministic on a host;
+   `scripts/check-release-reproducible.sh` builds twice under different
+   `TZ` and umask and compares.
 2. `scripts/conformance-package.sh <libkaryos tarball>` runs the
    conformance suite against the artifact itself, which it checks against
    `SHA256SUMS` first, from a clean tree at the package's `core_commit`
@@ -289,6 +301,27 @@ item 44; karyos#700). At the release head, on each host:
    `gpg`), runs both scripts against throwaway keys, with every tampering
    case.
    ADR-0022 was accepted on 2026-12-02 (owner decision D64).
+
+5. `scripts/evidence-release-guards.sh [DIR] [TARGET]` evidences the
+   operator guard path against the signed artifacts and nothing else
+   (karyos#1464): it verifies the directory with
+   `scripts/verify-release.sh` exactly as an operator would, extracts the
+   shipped `karyosd` and `karyos-agent` from the verified archives, and
+   runs `crates/karyos-agent/tests/release_guard_evidence.rs` against
+   those bytes in the Linux Docker harness: a close of one of two guards
+   through the shipped agent gates that guard's publications alone, a
+   reopen at the closed epoch binds a fresh publication incarnation whose
+   positions continue past the seal, the journal evidences both
+   operations, and a reopen through an agent without `--journal` is
+   refused and never sent. The evidence is of exactly one daemon archive
+   and exactly one agent archive of one version and target, and the run
+   reports exactly those two digests: a directory holding several sets
+   (an x86_64 and an aarch64 one together) is refused unless TARGET, the
+   target triple as the archives name it, selects one pair out of it.
+   The operator runbook is
+   `crates/karyos-agent/GUARD-OPERATIONS.md`. The run needs the trust
+   root in the environment as step 4 names it; for a local evidence run
+   the selftest's throwaway-key shape serves.
 
 `make libkaryos-release-check` runs steps 1 and 2 into
 `target/release-artifacts`; CI's "libkaryos release artifact" job runs it

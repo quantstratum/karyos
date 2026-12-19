@@ -78,9 +78,11 @@ fi
 # fails instead of skipping) and KARYOS_IMMUTABLE_REQUIRED (the karyos-sys
 # immutable attribute test fails instead of skipping without
 # CAP_LINUX_IMMUTABLE, and unless its files carry ext4's EXTENTS_FL;
-# karyos#1434) pass through to the container.
+# karyos#1434) pass through to the container, as do the release
+# evidence binary paths of scripts/evidence-release-guards.sh and its
+# control inversion KARYOS_EVIDENCE_NO_GUARDS (karyos#1464).
 env_args=()
-for name in KARYOS_SIM_SEED KARYOS_SIM_SEEDS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_IMMUTABLE_REQUIRED; do
+for name in KARYOS_SIM_SEED KARYOS_SIM_SEEDS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_IMMUTABLE_REQUIRED KARYOS_RELEASE_KARYOSD KARYOS_RELEASE_AGENT KARYOS_EVIDENCE_NO_GUARDS; do
     if [ -n "${!name+set}" ]; then
         env_args+=(-e "$name=${!name}")
     fi
