@@ -4844,7 +4844,8 @@ mod semantic_selection_harness_tests {
         RequiredManifest, SemanticOutcome, SemanticRunnerConfig, SemanticTarget, SuiteSource,
         ValidatedSuite, classify_semantic_scenario, derive_index_row_partition,
         derive_layer_from_steps, execute_via_reference_adapter, live_binary_target,
-        run_semantic_harness, validate_suite, verify_manifest,
+        run_semantic_harness, run_semantic_harness_with_synthetic_target, validate_suite,
+        verify_manifest,
     };
     use super::{
         FEATURES, Layer, Outcome, Runner, STEPS, abi, acquire_scenario_execution_guard, parse_text,
@@ -6977,6 +6978,481 @@ mod semantic_selection_harness_tests {
                 partition_err.contains(expected_err),
                 "{label}: derive_index_row_partition expected `{expected_err}`, got: {partition_err}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn run_semantic_harness_rejects_nonmatching_live_target_before_execution_including_b0_and_empty_eligible_set()
+     {
+        let (source, suite) = load_real_suite();
+        let actual = live_semantic_target();
+
+        let forged_targets = [
+            (
+                "forged core_release",
+                SemanticTarget {
+                    core_release: "9.9.9-forged".to_owned(),
+                    ..actual.clone()
+                },
+            ),
+            (
+                "forged protocol_version",
+                SemanticTarget {
+                    protocol_version: actual.protocol_version + 1,
+                    ..actual.clone()
+                },
+            ),
+            (
+                "forged declared_abi patch",
+                SemanticTarget {
+                    declared_abi: [
+                        actual.declared_abi[0],
+                        actual.declared_abi[1],
+                        actual.declared_abi[2].saturating_sub(1),
+                    ],
+                    ..actual.clone()
+                },
+            ),
+        ];
+
+        // Build a valid suite where every B1 non-feature-gated op requires ABI 0.2
+        // so that at B1 with all features absent, the eligible execution set is empty.
+        let mut empty_eligible_source = source.clone();
+        for rel_path in [
+            "scenarios/op-library-version.kcs",
+            "scenarios/op-claim-published.kcs",
+            "scenarios/op-double-close.kcs",
+            "scenarios/op-parent-close.kcs",
+            "scenarios/op-use-after-close.kcs",
+        ] {
+            let (updated, _) =
+                mutate_and_validate_file(&empty_eligible_source, rel_path, "abi 0.1", "abi 0.2");
+            empty_eligible_source = updated;
+        }
+        let empty_eligible_suite = validate_suite(&empty_eligible_source).unwrap();
+
+        for (label, forged) in forged_targets {
+            assert_ne!(
+                forged, actual,
+                "{label}: forged target must differ from live binary"
+            );
+
+            // 1. B0 profile (0 eligible ops, 0 callbacks): must reject nonmatching
+            // pin even when config.target == supplied live_target.
+            let b0_cfg = SemanticRunnerConfig::new(
+                forged.clone(),
+                std::env::consts::OS,
+                "B0",
+                &[],
+                &FEATURES,
+            )
+            .unwrap();
+            let mut b0_callbacks = 0usize;
+            let err = run_semantic_harness(&suite, &b0_cfg, &forged, |_, _, _| {
+                b0_callbacks += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(b0_callbacks, 0, "{label} B0: callback must not run");
+            assert!(
+                err.contains("does not match linked binary"),
+                "{label} B0: expected linked binary mismatch, got: {err}"
+            );
+
+            // 2. Non-B0 empty eligible set (0 callbacks): must reject before execution.
+            let b1_cfg = SemanticRunnerConfig::new(
+                forged.clone(),
+                std::env::consts::OS,
+                "B1",
+                &[],
+                &FEATURES,
+            )
+            .unwrap();
+            let mut empty_callbacks = 0usize;
+            let err = run_semantic_harness(&empty_eligible_suite, &b1_cfg, &forged, |_, _, _| {
+                empty_callbacks += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(
+                empty_callbacks, 0,
+                "{label} empty eligible: callback must not run"
+            );
+            assert!(
+                err.contains("does not match linked binary"),
+                "{label} empty eligible: expected linked binary mismatch, got: {err}"
+            );
+
+            // 3. Real B1 suite with eligible ops: must reject BEFORE any callback runs.
+            let mut b1_callbacks = 0usize;
+            let err = run_semantic_harness(&suite, &b1_cfg, &forged, |_, _, _| {
+                b1_callbacks += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(
+                b1_callbacks, 0,
+                "{label} B1: callback must not run for nonmatching live binary target"
+            );
+            assert!(
+                err.contains("does not match linked binary"),
+                "{label} B1: expected linked binary mismatch, got: {err}"
+            );
+        }
+
+        // Explicitly separate fixture-only synthetic pinning remains available
+        // for synthetic compatibility tests (e.g. an older patch ABI), while
+        // still refusing mismatched config vs synthetic target and never letting
+        // `execute_via_reference_adapter` pass a synthetic target.
+        let synthetic_older_abi = SemanticTarget {
+            declared_abi: [
+                actual.declared_abi[0],
+                actual.declared_abi[1],
+                actual.declared_abi[2].saturating_sub(1),
+            ],
+            ..actual.clone()
+        };
+        let synthetic_cfg = SemanticRunnerConfig::new(
+            synthetic_older_abi.clone(),
+            std::env::consts::OS,
+            "B1",
+            &[],
+            &FEATURES,
+        )
+        .unwrap();
+        let synthetic_report = run_semantic_harness_with_synthetic_target(
+            &suite,
+            &synthetic_cfg,
+            &synthetic_older_abi,
+            |_, _, _| SemanticOutcome::Passed,
+        )
+        .unwrap();
+        assert_eq!(synthetic_report.target, synthetic_older_abi);
+        assert_eq!(synthetic_report.executed_ids.len(), 5);
+        assert!(
+            run_semantic_harness_with_synthetic_target(
+                &suite,
+                &synthetic_cfg,
+                &actual,
+                |_, _, _| SemanticOutcome::Passed,
+            )
+            .unwrap_err()
+            .contains("semantic target mismatch")
+        );
+        let adapter_report = run_semantic_harness_with_synthetic_target(
+            &suite,
+            &synthetic_cfg,
+            &synthetic_older_abi,
+            execute_via_reference_adapter,
+        )
+        .unwrap();
+        assert!(
+            adapter_report
+                .semantic_report
+                .get("op.library.version")
+                .is_some_and(|outcome| matches!(outcome, SemanticOutcome::Failed(_))),
+            "reference adapter must still reject a synthetic target"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn static_validation_rejects_unknown_abi_expect_keys_and_invalid_call_argument_rules() {
+        let (base_source, _) = load_real_suite();
+
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "unknown expect key on abi.version",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_abi_version\nexpect KARYOS_OK major=0 minor=1 bogus_result=1\n",
+                "has no result `bogus_result`",
+            ),
+            (
+                "expect key on status-only call karyos_client_connect",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_client_connect size=0\nexpect KARYOS_E_INVALID_ARGUMENT bogus=1\n",
+                "has no result `bogus`",
+            ),
+            (
+                "unknown expect key on cluster call",
+                "scenarios/cluster-double-close.kcs",
+                "format 2\nid cluster.double.close\nabi 0.1\ncovers \"cluster client\"\nsince B4\nfeature cluster\ncall karyos_cluster_client_open\nexpect KARYOS_OK cluster=$c extra_key=1\n",
+                "has no result `extra_key`",
+            ),
+            (
+                "non-null value for null-only arg on karyos_abi_version",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_abi_version major=1\nexpect KARYOS_E_INVALID_ARGUMENT\n",
+                "takes only null",
+            ),
+            (
+                "non-null value for null-only arg on karyos_publication_network_admission",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_publication_network_admission publication=1 admission=1\nexpect KARYOS_E_INVALID_ARGUMENT\n",
+                "takes only null",
+            ),
+            (
+                "karyos_publication_offer missing both payload and length",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_publication_offer publication=1\nexpect KARYOS_E_INVALID_HANDLE\n",
+                "`payload` or `length`",
+            ),
+            (
+                "karyos_publication_offer with both payload and length",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_publication_offer publication=1 payload=\"hi\" length=2\nexpect KARYOS_E_INVALID_HANDLE\n",
+                "`payload` or `length`",
+            ),
+            (
+                "karyos_publication_offer_with missing both payload and length",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_publication_offer_with publication=1\nexpect KARYOS_E_INVALID_HANDLE\n",
+                "`payload` or `length`",
+            ),
+            (
+                "karyos_publication_offer_at with both payload and length",
+                "scenarios/abi-version.kcs",
+                "format 1\nid abi.version\nabi 0.1\ncovers \"abi version\"\ncall karyos_publication_offer_at publication=1 tx_time=1 payload=\"hi\" length=2\nexpect KARYOS_E_INVALID_HANDLE\n",
+                "`payload` or `length`",
+            ),
+            (
+                "unknown expect key on semantic op",
+                "scenarios/op-library-version.kcs",
+                "format 2\nid op.library.version\nabi 0.1\ncovers \"abi version\"\nsince B0\nop library.version\nexpect ok major=0 bogus_result=1\n",
+                "has no result `bogus_result`",
+            ),
+            (
+                "disallowed result key on semantic op status outcome",
+                "scenarios/op-library-version.kcs",
+                "format 2\nid op.library.version\nabi 0.1\ncovers \"abi version\"\nsince B0\nop library.version\nexpect status=closed bogus=1\n",
+                "expects no results",
+            ),
+            (
+                "semantic publication.offer missing both payload and length",
+                "scenarios/op-library-version.kcs",
+                "format 2\nid op.library.version\nabi 0.1\ncovers \"abi version\"\nsince B0\nop client.connect driver=$driver\nexpect ok client=$c\nop publication.add client=$c stream_id=1\nexpect ok publication=$p\nop publication.offer publication=$p\nexpect ok\n",
+                "`payload` or `length`",
+            ),
+            (
+                "semantic publication.offer with both payload and length",
+                "scenarios/op-library-version.kcs",
+                "format 2\nid op.library.version\nabi 0.1\ncovers \"abi version\"\nsince B0\nop client.connect driver=$driver\nexpect ok client=$c\nop publication.add client=$c stream_id=1\nexpect ok publication=$p\nop publication.offer publication=$p payload=\"hi\" length=2\nexpect ok\n",
+                "`payload` or `length`",
+            ),
+        ];
+
+        for (label, rel_path, content, expected_err) in cases {
+            let mut mutated = base_source.clone();
+            mutated
+                .replace_file(rel_path, content.as_bytes().to_vec())
+                .unwrap();
+            let err = validate_suite(&mutated).unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "{label}: expected error containing `{expected_err}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn config_declaration_line_rejects_post_construction_feature_mutations() {
+        let target = live_semantic_target();
+        let base_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        assert!(base_cfg.declaration_line().is_ok());
+
+        let mut unknown_offered = base_cfg.clone();
+        unknown_offered.offered.insert("unknown-feature".to_owned());
+
+        let mut unknown_absent = base_cfg.clone();
+        unknown_absent.absent.insert("unknown-feature".to_owned());
+
+        let mut overlapping = base_cfg.clone();
+        overlapping.offered.insert("cluster".to_owned());
+
+        let mut missing_coverage = base_cfg.clone();
+        assert!(missing_coverage.absent.remove("cluster"));
+
+        let rest_without_poll_report: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != "poll-report")
+            .collect();
+        let mut floor_violation = SemanticRunnerConfig::new(
+            SemanticTarget {
+                declared_abi: [0, 1, 10],
+                ..target
+            },
+            std::env::consts::OS,
+            "B1",
+            &["poll-report"],
+            &rest_without_poll_report,
+        )
+        .unwrap();
+        floor_violation.target.declared_abi = [0, 1, 9];
+
+        for (label, mutated_cfg, expected_err) in [
+            (
+                "unknown offered",
+                unknown_offered,
+                "unknown offered feature",
+            ),
+            ("unknown absent", unknown_absent, "unknown absent feature"),
+            ("overlapping", overlapping, "both offered and absent"),
+            (
+                "missing coverage",
+                missing_coverage,
+                "neither offered nor absent",
+            ),
+            (
+                "ABI floor violation",
+                floor_violation,
+                "below its ABI floor",
+            ),
+        ] {
+            let err = mutated_cfg.declaration_line().unwrap_err();
+            assert!(
+                err.contains(expected_err),
+                "{label}: declaration_line expected `{expected_err}`, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn invalid_platform_is_rejected_at_config_run_and_manifest_verification_including_after_mutation()
+     {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+
+        // Positive controls: well-formed platform tokens remain accepted.
+        for valid_platform in ["linux", "macos", "linux-aarch64"] {
+            assert!(
+                SemanticRunnerConfig::new(target.clone(), valid_platform, "B1", &[], &FEATURES)
+                    .is_ok(),
+                "valid platform `{valid_platform}` must be accepted"
+            );
+        }
+
+        let b1_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        let b1_report =
+            run_semantic_harness(&suite, &b1_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let b1_manifest = b1_minimal_fixture_manifest(&suite, &target);
+
+        let b0_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B0", &[], &FEATURES)
+                .unwrap();
+        let b0_report =
+            run_semantic_harness(&suite, &b0_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let mut b0_manifest = b1_minimal_fixture_manifest(&suite, &target);
+        b0_manifest.fixture_name = "local-fixture-b0-semantic-exception".to_owned();
+        b0_manifest.step = "B0".to_owned();
+        for outcome in b0_manifest.required_semantic_outcomes.values_mut() {
+            *outcome = SemanticOutcome::Later;
+        }
+        b0_manifest.row_partition = derive_index_row_partition(&suite, &b0_cfg).unwrap();
+        b0_manifest.allow_b0_empty_applicable_rows = true;
+
+        let op_entry = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap();
+
+        let bad_platforms = [
+            ("empty", ""),
+            ("spaces-only", "   "),
+            ("tab-only", "\t"),
+            ("control-chars-only", "\x00\x01\x1b"),
+            ("del-only", "\x7f"),
+            ("lf line break", "linux\nmacos"),
+            ("cr line break", "linux\rmacos"),
+            ("crlf line break", "linux\r\nmacos"),
+            ("unicode line separator", "linux\u{2028}macos"),
+            ("leading whitespace", " linux"),
+            ("trailing whitespace", "linux "),
+            ("embedded whitespace", "linux macos"),
+        ];
+
+        for (label, bad_platform) in bad_platforms {
+            // 1. Construction via SemanticRunnerConfig::new.
+            let err = SemanticRunnerConfig::new(target.clone(), bad_platform, "B1", &[], &FEATURES)
+                .unwrap_err();
+            assert!(
+                err.contains("platform"),
+                "{label} new: expected platform error, got: {err}"
+            );
+
+            // 2. Post-construction mutation on config -> run_semantic_harness,
+            // declaration_line, classify_semantic_scenario, derive_index_row_partition.
+            let mut mutated_cfg = b1_cfg.clone();
+            mutated_cfg.platform = bad_platform.to_owned();
+            let mut callbacks = 0usize;
+            let err = run_semantic_harness(&suite, &mutated_cfg, &target, |_, _, _| {
+                callbacks += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(callbacks, 0, "{label} run: callback must not execute");
+            assert!(
+                err.contains("platform"),
+                "{label} run: expected platform error, got: {err}"
+            );
+            assert!(
+                mutated_cfg
+                    .declaration_line()
+                    .unwrap_err()
+                    .contains("platform"),
+                "{label} declaration_line: expected platform error"
+            );
+            assert!(
+                classify_semantic_scenario(op_entry.scenario(), op_entry.layer(), &mutated_cfg)
+                    .unwrap_err()
+                    .contains("platform"),
+                "{label} classify: expected platform error"
+            );
+            assert!(
+                derive_index_row_partition(&suite, &mutated_cfg)
+                    .unwrap_err()
+                    .contains("platform"),
+                "{label} partition: expected platform error"
+            );
+
+            // 3. Matching mutation on both report and manifest -> verify_manifest
+            // for both B1 and B0.
+            for (step, base_report, base_manifest) in [
+                ("B1", &b1_report, &b1_manifest),
+                ("B0", &b0_report, &b0_manifest),
+            ] {
+                let mut bad_report = base_report.clone();
+                bad_report.platform = bad_platform.to_owned();
+                let mut bad_manifest = base_manifest.clone();
+                bad_manifest.platform = bad_platform.to_owned();
+                let err = verify_manifest(&bad_report, &bad_manifest, &suite).unwrap_err();
+                assert!(
+                    err.contains("platform"),
+                    "{label} verify {step}: expected platform error, got: {err}"
+                );
+            }
         }
     }
 }

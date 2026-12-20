@@ -21,12 +21,27 @@ use crate::{
 use super::semantic;
 
 /// A C ABI call's closed static signature for validating ABI-layer (`call`)
-/// scenarios before any semantic filtering or execution.
+/// scenarios before any semantic filtering or execution (`FORMAT.md`, Calls).
 struct AbiCallSpec {
     name: &'static str,
     returns_status: bool,
     required: &'static [&'static str],
     allowed: &'static [&'static str],
+    null_only: &'static [&'static str],
+    message_arg: bool,
+    results: &'static [&'static str],
+}
+
+impl AbiCallSpec {
+    const fn with_null_only(mut self, null_only: &'static [&'static str]) -> Self {
+        self.null_only = null_only;
+        self
+    }
+
+    const fn with_message_arg(mut self) -> Self {
+        self.message_arg = true;
+        self
+    }
 }
 
 const fn abi_call(
@@ -34,14 +49,59 @@ const fn abi_call(
     returns_status: bool,
     required: &'static [&'static str],
     allowed: &'static [&'static str],
+    results: &'static [&'static str],
 ) -> AbiCallSpec {
     AbiCallSpec {
         name,
         returns_status,
         required,
         allowed,
+        null_only: &[],
+        message_arg: false,
+        results,
     }
 }
+
+const ACCEPTED_RESULTS: &[&str] = &["lane", "position", "tail"];
+const PUBLICATION_DETAIL_RESULTS: &[&str] = &[
+    "publication",
+    "detail_written",
+    "code",
+    "value",
+    "detail_tail",
+];
+const CLUSTER_SEND_RESULTS: &[&str] = &[
+    "to",
+    "epoch",
+    "sequence",
+    "attempt",
+    "lowest_unanswered",
+    "code",
+    "value",
+    "tail",
+];
+const CLUSTER_POLL_RESULTS: &[&str] = &[
+    "delivered",
+    "kinds",
+    "statuses",
+    "sequence",
+    "value",
+    "generation",
+    "to",
+    "attempt",
+    "reply",
+    "identity",
+    "reentered",
+];
+
+/// Semantic-layer ops that require exactly one of `payload` or `length`
+/// (`FORMAT.md`, Ops).
+const SEMANTIC_MESSAGE_OPS: &[&str] = &[
+    "publication.offer",
+    "publication.offer_at",
+    "publication.offer_repeated",
+    "publication.publish_claimed",
+];
 
 /// Closed vocabulary of C ABI calls accepted by `conformance.rs` (`call` and
 /// `cluster_call`; `FORMAT.md`, Calls). Every ABI-layer scenario is checked
@@ -52,28 +112,45 @@ const ABI_CALLS: &[AbiCallSpec] = &[
         true,
         &[],
         &["major", "minor", "patch"],
+        &["major", "minor", "patch"],
+    )
+    .with_null_only(&["major", "minor", "patch"]),
+    abi_call(
+        "karyos_status_message",
+        false,
+        &["status"],
+        &["status"],
+        &["text"],
     ),
-    abi_call("karyos_status_message", false, &["status"], &["status"]),
-    abi_call("karyos_driver_create", true, &[], &["size", "reserved"]),
+    abi_call(
+        "karyos_driver_create",
+        true,
+        &[],
+        &["size", "reserved"],
+        &["driver"],
+    ),
     abi_call(
         "karyos_driver_start",
         true,
         &["driver"],
         &["driver", "idle_strategy", "idle_sleep_ns"],
+        &[],
     ),
     abi_call(
         "karyos_driver_startup_complete",
         true,
         &["driver"],
         &["driver"],
+        &["complete"],
     ),
     abi_call(
         "karyos_driver_readiness",
         true,
         &["driver"],
         &["driver", "size"],
+        &["state", "reason", "reserved", "tail"],
     ),
-    abi_call("karyos_driver_stop", true, &["driver"], &["driver"]),
+    abi_call("karyos_driver_stop", true, &["driver"], &["driver"], &[]),
     abi_call(
         "karyos_driver_add_stream",
         true,
@@ -90,26 +167,31 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "publishers",
             "size",
         ],
+        &[],
     ),
-    abi_call("karyos_client_connect", true, &["size"], &["size"]),
+    abi_call("karyos_client_connect", true, &["size"], &["size"], &[]),
     abi_call(
         "karyos_client_add_publication",
         true,
         &["client", "stream_id"],
         &["client", "stream_id", "uri", "detail_size"],
+        PUBLICATION_DETAIL_RESULTS,
     ),
     abi_call(
         "karyos_client_add_concurrent_publication",
         true,
         &["client", "stream_id"],
         &["client", "stream_id", "uri", "detail_size"],
+        PUBLICATION_DETAIL_RESULTS,
     ),
     abi_call(
         "karyos_publication_offer",
         true,
         &["publication"],
         &["publication", "lane", "payload", "length", "accepted_size"],
-    ),
+        ACCEPTED_RESULTS,
+    )
+    .with_message_arg(),
     abi_call(
         "karyos_publication_offer_with",
         true,
@@ -124,7 +206,9 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "reserved_value",
             "accepted_size",
         ],
-    ),
+        ACCEPTED_RESULTS,
+    )
+    .with_message_arg(),
     abi_call(
         "karyos_publication_offer_at",
         true,
@@ -137,21 +221,25 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "tx_time",
             "accepted_size",
         ],
-    ),
-    abi_call("karyos_clock_now", true, &["domain"], &["domain"]),
+        ACCEPTED_RESULTS,
+    )
+    .with_message_arg(),
+    abi_call("karyos_clock_now", true, &["domain"], &["domain"], &["now"]),
     abi_call(
         "karyos_publication_claim",
         true,
         &["publication", "length"],
         &["publication", "lane", "length"],
+        &["claim"],
     ),
     abi_call(
         "karyos_claim_commit",
         true,
         &["claim"],
         &["claim", "accepted_size"],
+        ACCEPTED_RESULTS,
     ),
-    abi_call("karyos_claim_abort", true, &["claim"], &["claim"]),
+    abi_call("karyos_claim_abort", true, &["claim"], &["claim"], &[]),
     abi_call(
         "karyos_client_add_publication_with_roles",
         true,
@@ -169,6 +257,7 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "tag_count",
             "detail_size",
         ],
+        &["publication", "code", "value"],
     ),
     abi_call(
         "karyos_client_add_subscription_as",
@@ -183,6 +272,7 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "rejoin",
             "archive",
         ],
+        &["subscription"],
     ),
     abi_call(
         "karyos_client_add_subscription_with",
@@ -203,50 +293,71 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "lanes",
             "reserved1",
         ],
+        &["subscription"],
     ),
     abi_call(
         "karyos_subscription_close",
         true,
         &["subscription"],
         &["subscription"],
+        &[],
     ),
     abi_call(
         "karyos_publication_network_admission",
         true,
         &["publication"],
         &["publication", "admission"],
-    ),
+        &["admission"],
+    )
+    .with_null_only(&["admission"]),
     abi_call(
         "karyos_publication_close",
         true,
         &["publication"],
         &["publication"],
+        &[],
     ),
-    abi_call("karyos_driver_connect", true, &["driver"], &["driver"]),
-    abi_call("karyos_driver_do_work", true, &["driver"], &["driver"]),
+    abi_call(
+        "karyos_driver_connect",
+        true,
+        &["driver"],
+        &["driver"],
+        &["client"],
+    ),
+    abi_call(
+        "karyos_driver_do_work",
+        true,
+        &["driver"],
+        &["driver"],
+        &["work"],
+    ),
     abi_call(
         "karyos_driver_subscribe_conflated",
         true,
         &["driver", "stream_id"],
         &["driver", "stream_id"],
+        &["conflated"],
     ),
     abi_call(
         "karyos_conflated_poll",
         true,
         &["conflated"],
         &["conflated", "key_budget"],
+        &["delivered"],
     ),
     abi_call(
         "karyos_client_add_conflated_subscription",
         true,
         &["client", "stream_id"],
         &["client", "stream_id", "uri"],
+        &["conflated"],
     ),
     abi_call(
         "karyos_conflated_close",
         true,
         &["conflated"],
         &["conflated"],
+        &[],
     ),
     abi_call(
         "karyos_archive_connect",
@@ -261,29 +372,45 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "deadline_ns",
             "size",
         ],
+        &["archive"],
     ),
     abi_call(
         "karyos_archive_list",
         true,
         &["archive"],
         &["archive", "after_id", "limit"],
+        &["delivered"],
     ),
-    abi_call("karyos_archive_close", true, &["archive"], &["archive"]),
+    abi_call(
+        "karyos_archive_close",
+        true,
+        &["archive"],
+        &["archive"],
+        &[],
+    ),
     abi_call(
         "karyos_subscription_poll",
         true,
         &["subscription"],
         &["subscription", "limit", "handler"],
+        &["delivered", "last", "reentered"],
     ),
     abi_call(
         "karyos_publication_poll_outcomes",
         true,
         &["publication"],
         &["publication", "lane", "limit"],
+        &["delivered"],
     ),
-    abi_call("karyos_driver_close", true, &["driver"], &["driver"]),
-    abi_call("karyos_client_poll", true, &["client"], &["client"]),
-    abi_call("karyos_client_close", true, &["client"], &["client"]),
+    abi_call("karyos_driver_close", true, &["driver"], &["driver"], &[]),
+    abi_call(
+        "karyos_client_poll",
+        true,
+        &["client"],
+        &["client"],
+        &["served"],
+    ),
+    abi_call("karyos_client_close", true, &["client"], &["client"], &[]),
     abi_call(
         "karyos_cluster_client_open",
         true,
@@ -296,12 +423,14 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "size",
             "reserved",
         ],
+        &["cluster"],
     ),
     abi_call(
         "karyos_cluster_client_close",
         true,
         &["cluster"],
         &["cluster"],
+        &[],
     ),
     abi_call(
         "karyos_cluster_client_registered",
@@ -318,18 +447,21 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "identity",
             "generation",
         ],
+        &[],
     ),
     abi_call(
         "karyos_cluster_client_submit",
         true,
         &["cluster"],
         &["cluster", "size"],
+        CLUSTER_SEND_RESULTS,
     ),
     abi_call(
         "karyos_cluster_client_retry",
         true,
         &["cluster"],
         &["cluster", "sequence"],
+        CLUSTER_SEND_RESULTS,
     ),
     abi_call(
         "karyos_cluster_client_replied",
@@ -345,30 +477,35 @@ const ABI_CALLS: &[AbiCallSpec] = &[
             "reply",
             "value",
         ],
+        &[],
     ),
     abi_call(
         "karyos_cluster_client_leader_changed",
         true,
         &["cluster"],
         &["cluster", "leader", "identity", "generation"],
+        &[],
     ),
     abi_call(
         "karyos_cluster_client_timed_out",
         true,
         &["cluster"],
         &["cluster", "epoch", "sequence", "attempt"],
+        &[],
     ),
     abi_call(
         "karyos_cluster_client_poll",
         true,
         &["cluster"],
         &["cluster", "limit", "handler"],
+        CLUSTER_POLL_RESULTS,
     ),
     abi_call(
         "karyos_cluster_client_generation",
         true,
         &["cluster"],
         &["cluster"],
+        &["generation"],
     ),
 ];
 
@@ -827,9 +964,27 @@ fn parse_header_statuses(header: &str) -> Result<BTreeMap<String, i32>, String> 
     Ok(statuses)
 }
 
+/// Shared message-argument rule (`FORMAT.md`, Calls, Ops): calls and ops that
+/// send a message require exactly one of `payload` or `length`.
+fn validate_payload_or_length(
+    arguments: &BTreeMap<String, Value>,
+    callee: &str,
+    at: &str,
+) -> Result<(), String> {
+    let has_payload = arguments.contains_key("payload");
+    let has_length = arguments.contains_key("length");
+    if has_payload == has_length {
+        return Err(format!(
+            "{at}: `{callee}` requires exactly one of `payload` or `length`"
+        ));
+    }
+    Ok(())
+}
+
 /// Static validation of every step in a scenario, including ABI-layer `call`
 /// scenarios that a semantic runner excludes from execution: closed function
-/// names, closed argument sets, required arguments, header status validity,
+/// names, closed argument sets, required arguments, null-only and
+/// payload-or-length rules, allowed expect keys, header status validity,
 /// cluster feature requirement, and variable binding order.
 fn validate_scenario_statically(
     scenario: &Scenario,
@@ -900,6 +1055,25 @@ fn validate_scenario_statically(
                     return Err(format!("{at}: `{}` requires argument `{req}`", spec.name));
                 }
             }
+            for null_arg in spec.null_only {
+                if let Some(arg_value) = step.arguments.get(*null_arg)
+                    && *arg_value != Value::Null
+                {
+                    return Err(format!(
+                        "{at}: `{null_arg}` takes only null, got {arg_value:?}"
+                    ));
+                }
+            }
+            if spec.message_arg {
+                validate_payload_or_length(&step.arguments, spec.name, &at)?;
+            }
+            if let Some(handler) = step.arguments.get("handler")
+                && !matches!(handler, Value::Text(text) if text == "keep" || text == "reenter")
+            {
+                return Err(format!(
+                    "{at}: `handler` is \"keep\" or \"reenter\", not {handler:?}"
+                ));
+            }
             match (spec.returns_status, &step.status) {
                 (true, Some(status_name)) => {
                     if !statuses.contains_key(status_name) {
@@ -922,6 +1096,16 @@ fn validate_scenario_statically(
                 }
                 (false, None) => {}
             }
+            for result_name in step.results.keys() {
+                if !spec.results.contains(&result_name.as_str()) {
+                    return Err(format!(
+                        "{at}: `{}` has no result `{result_name}`",
+                        spec.name
+                    ));
+                }
+            }
+        } else if SEMANTIC_MESSAGE_OPS.contains(&step.function.as_str()) {
+            validate_payload_or_length(&step.arguments, &step.function, &at)?;
         }
 
         // Bind any variables introduced by `expect` equality results.
@@ -1021,6 +1205,22 @@ pub fn live_binary_target() -> Result<SemanticTarget, String> {
     Ok(target)
 }
 
+/// Validates that `platform` is non-empty and contains no whitespace or
+/// control characters (including line breaks).
+fn validate_platform(platform: &str) -> Result<(), String> {
+    if platform.is_empty()
+        || platform.trim().is_empty()
+        || platform
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!(
+            "invalid platform `{platform}`: must be non-empty with no whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Configuration of a semantic selection and execution run.
 #[derive(Debug, Clone)]
 pub struct SemanticRunnerConfig {
@@ -1032,8 +1232,8 @@ pub struct SemanticRunnerConfig {
 }
 
 impl SemanticRunnerConfig {
-    /// Validates step bounds, closed feature partition, and ABI floors
-    /// before any scenario is filtered or executed.
+    /// Validates target, platform, step bounds, closed feature partition, and
+    /// ABI floors before any scenario is filtered or executed.
     pub fn new(
         target: SemanticTarget,
         platform: impl Into<String>,
@@ -1042,6 +1242,8 @@ impl SemanticRunnerConfig {
         absent: &[&str],
     ) -> Result<Self, String> {
         target.validate()?;
+        let platform = platform.into();
+        validate_platform(&platform)?;
         let step = STEPS
             .iter()
             .position(|known| *known == step_name)
@@ -1063,7 +1265,7 @@ impl SemanticRunnerConfig {
 
         let config = Self {
             target,
-            platform: platform.into(),
+            platform,
             step,
             offered: offered_set,
             absent: absent_set,
@@ -1072,10 +1274,12 @@ impl SemanticRunnerConfig {
         Ok(config)
     }
 
-    /// Validates target, step bounds, suite ABI range, known feature names,
-    /// offered feature ABI floors, and the complete disjoint feature partition.
+    /// Validates target, platform, step bounds, suite ABI range, known feature
+    /// names, offered feature ABI floors, and the complete disjoint feature
+    /// partition.
     pub fn validate(&self) -> Result<(), String> {
         self.target.validate()?;
+        validate_platform(&self.platform)?;
         let _ = self.step_name()?;
         if !suite_runs_on(self.target.declared_abi) {
             return Err(format!(
@@ -1136,7 +1340,11 @@ impl SemanticRunnerConfig {
 
     /// Declaration line (`FORMAT.md`, Reporting):
     /// `step <step> offers <feature ...|none> absent <feature ...|none>`.
+    ///
+    /// Re-validates the configuration (non-recursively) so post-construction
+    /// mutations cannot emit a forged or malformed declaration line.
     pub fn declaration_line(&self) -> Result<String, String> {
+        self.validate()?;
         let step_name = self.step_name()?;
         let fmt_list = |set: &BTreeSet<String>| {
             if set.is_empty() {
@@ -1338,8 +1546,9 @@ pub fn classify_semantic_scenario(
 
 /// Runs the semantic selection and accountancy harness against `suite`.
 ///
-/// - Validates `config` and verifies `live_target == config.target` before
-///   executing any scenario.
+/// - Validates `config`, verifies `live_target == config.target`, and verifies
+///   `live_target == live_binary_target()?` before executing any scenario (even
+///   at B0 or when the eligible set is empty and zero callbacks run).
 /// - Never lets any `Layer::Abi` (`call`) scenario enter `execute_semantic`.
 /// - Never tags any `Layer::Abi` scenario as `skipped` or `passed`.
 /// - Records every scenario in the separate [`AccountancyLedger`].
@@ -1347,7 +1556,7 @@ pub fn run_semantic_harness<F>(
     suite: &ValidatedSuite,
     config: &SemanticRunnerConfig,
     live_target: &SemanticTarget,
-    mut execute_semantic: F,
+    execute_semantic: F,
 ) -> Result<SemanticRunReport, String>
 where
     F: FnMut(&ValidatedScenario, &BTreeMap<String, i32>, &SemanticTarget) -> SemanticOutcome,
@@ -1360,6 +1569,47 @@ where
             config.target, live_target
         ));
     }
+    let actual_target = live_binary_target()?;
+    if live_target != &actual_target {
+        return Err(format!(
+            "live target {live_target:?} does not match linked binary {actual_target:?}"
+        ));
+    }
+    run_semantic_harness_inner(suite, config, live_target, execute_semantic)
+}
+
+/// Fixture-only helper for testing synthetic target pinning without binding to
+/// the linked binary. Never use this to represent a real conformance run or a
+/// B0 pass.
+pub fn run_semantic_harness_with_synthetic_target<F>(
+    suite: &ValidatedSuite,
+    config: &SemanticRunnerConfig,
+    synthetic_live_target: &SemanticTarget,
+    execute_semantic: F,
+) -> Result<SemanticRunReport, String>
+where
+    F: FnMut(&ValidatedScenario, &BTreeMap<String, i32>, &SemanticTarget) -> SemanticOutcome,
+{
+    config.validate()?;
+    synthetic_live_target.validate()?;
+    if synthetic_live_target != &config.target {
+        return Err(format!(
+            "semantic target mismatch: pinned {:?}, live {:?}",
+            config.target, synthetic_live_target
+        ));
+    }
+    run_semantic_harness_inner(suite, config, synthetic_live_target, execute_semantic)
+}
+
+fn run_semantic_harness_inner<F>(
+    suite: &ValidatedSuite,
+    config: &SemanticRunnerConfig,
+    live_target: &SemanticTarget,
+    mut execute_semantic: F,
+) -> Result<SemanticRunReport, String>
+where
+    F: FnMut(&ValidatedScenario, &BTreeMap<String, i32>, &SemanticTarget) -> SemanticOutcome,
+{
     let step_name = config.step_name()?;
     let declaration_line = config.declaration_line()?;
 
@@ -1716,6 +1966,8 @@ pub fn verify_manifest(
             report.target, manifest.target
         ));
     }
+    validate_platform(&report.platform)?;
+    validate_platform(&manifest.platform)?;
     if report.platform != manifest.platform {
         return Err(format!(
             "platform mismatch: run `{}`, manifest `{}`",
