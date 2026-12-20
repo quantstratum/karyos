@@ -4069,23 +4069,6 @@ fn karyosd_logs_what_its_start_found_between_catalog_and_journal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A loopback UDP port no socket holds now, below every ephemeral range,
-/// as `karyosd.rs`'s `test_port` picks one (karyos#520).
-fn udp_port() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    const FIRST: u32 = 20_000;
-    const COUNT: u32 = 12_000;
-    let start = std::process::id().wrapping_mul(2_654_435_761) % COUNT;
-    loop {
-        let taken = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        assert!(taken < COUNT, "no free test port left in the range");
-        let port = u16::try_from(FIRST + (start + taken) % COUNT).unwrap();
-        if std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 /// The traced messages a [`network_traced`] run carries.
 const NETWORK_MESSAGES: u32 = 16;
 
@@ -4188,16 +4171,22 @@ fn network_traced(name: &str, granularity: u64) -> Option<NetworkTraced> {
         .build()
         .unwrap();
     let mut subscriber = Client::connect(context).unwrap();
-    let port = udp_port();
+    // Let the driver bind an ephemeral loopback port directly via port 0 so it
+    // owns the socket from the start, avoiding the TOCTOU window where probing
+    // and dropping a candidate UDP port lets a concurrent test bind it before
+    // the daemon does (karyos#1482).
     let mut reading = subscriber
-        .add_subscription(
-            &format!("karyos:udp?endpoint=127.0.0.1:{port}"),
-            StreamId::new(7),
-        )
+        .add_subscription("karyos:udp?endpoint=127.0.0.1:0", StreamId::new(7))
         .unwrap();
+    let bound = reading.bound_address().unwrap();
+    assert_eq!(
+        bound.ip(),
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+    assert_ne!(bound.port(), 0);
     let _ = publisher
         .add_network_publication(
-            &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1"),
+            &format!("karyos:udp?endpoint={bound}|interface=127.0.0.1"),
             7,
             false,
         )
