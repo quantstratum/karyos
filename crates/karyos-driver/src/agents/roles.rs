@@ -8988,6 +8988,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 Half::Tx(tx) if *held == endpoint => Some(tx),
                 _ => None,
             }) {
+                purge_closed_guard_announces_for_slot(
+                    &self.publications,
+                    endpoint,
+                    &mut slot.routes,
+                );
                 slot.routes.close_lingering(tx, now);
             }
         }
@@ -9283,6 +9288,9 @@ impl<T: StreamTerms> SenderRole<T> {
             let Some(outbound) = self.publications.get(index) else {
                 break;
             };
+            if outbound_guard_closed(outbound) {
+                continue;
+            }
             let alias = outbound.alias();
             let identity = self.sessions.identity(outbound.endpoint(), alias);
             let (true, Some(identity)) = (established(&self.sessions, outbound), identity) else {
@@ -9439,14 +9447,18 @@ impl<T: StreamTerms> SenderRole<T> {
             if let Some(auth) = self.publication_auth.get_mut(at) {
                 auth.aborted = Some(identity);
             }
-            if signs && self.request_abort(endpoint, alias, GUARD_CLOSED, guard_id, epoch, now) {
+            if signs
+                && epoch > 0
+                && self.request_abort(endpoint, alias, GUARD_CLOSED, guard_id, epoch, now)
+            {
                 continue;
             }
             // No signed abort can originate here (no signer, a withdrawn
-            // key, signing failed, or no room in the abort table): the close
-            // is a terminal interruption, its retirement reported from the
-            // publication's own record, which needs no room (H8 R3-3,
-            // RNG-6; guards-and-abort.md, Session abort, sender step 5).
+            // key, signing failed, no valid applied epoch, or no room in the
+            // abort table): the close is a terminal interruption, its
+            // retirement reported from the publication's own record, which
+            // needs no room (H8 R3-3, RNG-6; guards-and-abort.md, Session
+            // abort, sender step 5).
             if let Some(auth) = self.publication_auth.get_mut(at) {
                 auth.retire = Some(publish_auth::Retirement {
                     identity,
@@ -9461,24 +9473,37 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// The applied epoch of a guard close the gate of the publication
     /// `alias` on `endpoint` applied; `None` while it applied none.
+    /// Returns `Some(0)` when a corrupt guard word closed the gate without
+    /// a valid epoch to publish.
     fn applied_close(&self, endpoint: EndpointId, alias: Alias) -> Option<u64> {
-        use crate::guard_gate::AbortCause;
-
         self.publications
             .iter()
             .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
-            .and_then(|outbound| {
-                let gate = outbound.guard_gate()?;
-                (0..outbound.readers().len())
-                    .any(|lane| gate.abort_cause(lane) == Some(AbortCause::Guard))
-                    .then(|| gate.applied_epoch())
-            })
+            .filter(|outbound| outbound_guard_closed(outbound))
+            .and_then(|outbound| Some(outbound.guard_gate()?.applied_epoch()))
     }
 
-    /// Whether the incarnation of the authenticated publication `alias` on
-    /// `endpoint` is aborting or terminal: its gate applied a guard close,
-    /// its abort is pending, or it is marked terminal.
+    /// Purges queued `SETUP ANNOUNCE`s in `ControlRoutes::waiting` for every
+    /// publication whose guard gate has applied a close, scanning only route
+    /// slots with waiting controls and stopping as soon as each slot drains
+    /// (karyos#1483).
+    fn purge_closed_guard_announces(&mut self) {
+        for slot in &mut self.routes {
+            let Some(endpoint) = slot.endpoint else {
+                continue;
+            };
+            purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
+        }
+    }
+
+    /// Whether the incarnation of the publication `alias` on `endpoint` is
+    /// aborting or terminal: its gate applied a guard close (on any channel
+    /// class, karyos#1483), or for an authenticated publication its abort is
+    /// pending or it is marked terminal.
     fn incarnation_aborting(&self, endpoint: EndpointId, alias: Alias) -> bool {
+        if self.applied_close(endpoint, alias).is_some() {
+            return true;
+        }
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return false;
         };
@@ -9486,7 +9511,6 @@ impl<T: StreamTerms> SenderRole<T> {
         self.publication_auth
             .get(index)
             .is_some_and(|auth| identity.is_some() && auth.aborted == identity)
-            || self.applied_close(endpoint, alias).is_some()
             || self.aborts.iter().any(|pending| {
                 (pending.endpoint, pending.alias) == (endpoint, alias)
                     && Some(pending.identity) == identity
@@ -9878,6 +9902,9 @@ impl<T: StreamTerms> SenderRole<T> {
             return Sent::NotSubmitted;
         };
         slot.endpoint = Some(endpoint);
+        // Do not let another control drain queued ANNOUNCEs of a publication
+        // whose guard has closed (karyos#1483).
+        purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
         match slot.routes.send_raw(tx, destination, bytes) {
             Ok(()) => {
                 self.count(|c| &mut c.raw_sent);
@@ -10188,6 +10215,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 );
             }
             None => {
+                if self.applied_close(endpoint, announce.alias).is_some() {
+                    return;
+                }
                 let control = Control::SetupAnnounce(announce);
                 if self
                     .send_enc_setup(halves, endpoint, destination, &control)
@@ -10285,6 +10315,9 @@ impl<T: StreamTerms> SenderRole<T> {
             Control::Rttm(rttm) => Some(rttm.alias),
             _ => None,
         };
+        if alias.is_some_and(|alias| self.applied_close(endpoint, alias).is_some()) {
+            return Sent::NotSubmitted;
+        }
         if let Some(sent) = alias.and_then(|alias| {
             self.send_enc_sender_control(halves, endpoint, destination, control, alias)
         }) {
@@ -10415,6 +10448,9 @@ impl<T: StreamTerms> SenderRole<T> {
             self.count(|c| &mut c.fenced);
             return Sent::NotSubmitted;
         }
+        // Do not let another control drain queued ANNOUNCEs of a publication
+        // whose guard has closed (karyos#1483).
+        purge_closed_guard_announces_for_slot(&self.publications, endpoint, &mut slot.routes);
         let result = match (mode, seal) {
             (Mode::Now, Some(seal)) => slot
                 .routes
@@ -10489,10 +10525,15 @@ impl<T: StreamTerms> SenderRole<T> {
 
     /// The publication's channel destination and join points.
     fn route_of(&self, endpoint: EndpointId, alias: Alias) -> Option<(SocketAddr, Lanes<u64>)> {
-        // A removing publication announces nothing and admits no new
-        // receiver (driver-network-agents.md §7).
+        // A removing publication or one whose guard close has taken effect
+        // announces nothing and admits no new receiver
+        // (driver-network-agents.md §7; guards-and-abort.md, Trusted sockets;
+        // karyos#1483).
         let outbound = self.publications.iter().find(|outbound| {
-            outbound.serves(endpoint) && outbound.alias() == alias && !outbound.removing()
+            outbound.serves(endpoint)
+                && outbound.alias() == alias
+                && !outbound.removing()
+                && !outbound_guard_closed(outbound)
         })?;
         Some((outbound.destination_on(endpoint)?, outbound.joins()?))
     }
@@ -10520,6 +10561,7 @@ impl<T: StreamTerms> SenderRole<T> {
         for _ in 0..unrecorded {
             self.count(|c| &mut c.removed_unrecorded);
         }
+        self.purge_closed_guard_announces();
         self.close_removed(halves, now);
         self.abort_closed_guards(now);
         self.naks_this_cycle = 0;
@@ -10741,7 +10783,9 @@ impl<T: StreamTerms> SenderRole<T> {
             // its destinations has no live member.
             // A dynamic publication is never announced on the cadence, a
             // dead required slot included (design 9.2, 11.2; karyos#977).
-            let silent = outbound.is_dynamic();
+            // A publication whose guard close has taken effect is also
+            // silent (guards-and-abort.md, Trusted sockets; karyos#1483).
+            let silent = outbound.is_dynamic() || outbound_guard_closed(outbound);
             for path in outbound.route_endpoints() {
                 self.sessions
                     .set_announcing(path, alias, outbound.announces_destinations());
@@ -10882,6 +10926,10 @@ impl<T: StreamTerms> SenderRole<T> {
             }
         }
         self.counters.needs_reset = needing_reset;
+        // Purge any queued SETUP ANNOUNCEs for publications whose guard close
+        // became effective in this cycle before another control can drain them
+        // (karyos#1483).
+        self.purge_closed_guard_announces();
         // An endpoint refused a route for its limit after a failed close:
         // its reset of the epoch.
         self.reset_limited();
@@ -11583,6 +11631,11 @@ impl<T: StreamTerms> SenderRole<T> {
         seen: u64,
         now: u64,
     ) -> Option<Rttm> {
+        // A closed guarded publication emits no RTTM REPLY
+        // (guards-and-abort.md, Trusted sockets; karyos#1483).
+        if self.applied_close(endpoint, request.alias).is_some() {
+            return None;
+        }
         self.expire_bindings(now);
         let normal = normalized(source);
         let Some(binding) = self.bindings.iter().find(|binding| {
@@ -12331,6 +12384,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 && outbound.alias().stream_id == register.stream_id
                 && outbound.registration().is_some()
                 && !outbound.removing()
+                && !outbound_guard_closed(outbound)
         }) else {
             self.count(|c| &mut c.registers_unknown);
             return None;
@@ -12432,6 +12486,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 && outbound.alias().stream_id == stream_id
                 && outbound.registration().is_some()
                 && !outbound.removing()
+                && !outbound_guard_closed(outbound)
         }) else {
             self.count(|c| &mut c.registers_unknown);
             return;
@@ -12699,8 +12754,11 @@ impl<T: StreamTerms> SenderRole<T> {
                 .and_then(|outbound| outbound.registrant_at(source))
                 != Some(receiver.receiver_id);
         // Another binding of the id: a required id is never restarted nor
-        // moved, and an optional one only once quiet (karyos#940).
-        let refused = unregistered
+        // moved, and an optional one only once quiet (karyos#940). A closed
+        // guarded publication admits no new registrant and emits no
+        // ERR REGISTRATION (karyos#1483).
+        let refused = self.applied_close(endpoint, status.alias).is_some()
+            || unregistered
             || foreign
             || self.bindings.iter().filter(|held| other(held)).any(|held| {
                 let same_boot = held.boot_id == receiver.receiver_boot_id;
@@ -13205,6 +13263,34 @@ fn established<T: StreamTerms>(sessions: &SendSessions, outbound: &Outbound<T>) 
     outbound
         .route_endpoints()
         .any(|path| sessions.is_established(path, outbound.alias()))
+}
+
+/// Whether `outbound`'s guard gate has applied a guard close.
+fn outbound_guard_closed<T: StreamTerms>(outbound: &Outbound<T>) -> bool {
+    outbound
+        .guard_gate()
+        .is_some_and(crate::guard_gate::GuardGate::guard_closed)
+}
+
+/// Purges queued `SETUP ANNOUNCE`s in `routes` for every publication on
+/// `endpoint` whose guard gate has applied a close, returning immediately
+/// when `routes` has no waiting controls (karyos#1483).
+fn purge_closed_guard_announces_for_slot<T: StreamTerms>(
+    publications: &[Box<Outbound<T>>],
+    endpoint: EndpointId,
+    routes: &mut ControlRoutes,
+) {
+    if !routes.has_waiting() {
+        return;
+    }
+    for outbound in publications {
+        if outbound.serves(endpoint) && outbound_guard_closed(outbound) {
+            routes.purge_announces(outbound.alias(), None);
+            if !routes.has_waiting() {
+                break;
+            }
+        }
+    }
 }
 
 mod bind_auth;

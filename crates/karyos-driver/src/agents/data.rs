@@ -1320,6 +1320,12 @@ impl<T: StreamTerms> Outbound<T> {
         self.guard.as_deref()
     }
 
+    /// Tests: mutable access to the guard's gate.
+    #[cfg(test)]
+    pub(crate) fn guard_gate_mut(&mut self) -> Option<&mut GuardGate> {
+        self.guard.as_deref_mut()
+    }
+
     /// Charges a control frame of `frame_type` and `length` bytes it is
     /// about to send to its guard's control budget at `now` (R-CORE-21,
     /// karyos#1021): the control bucket when the gate holds a reserve,
