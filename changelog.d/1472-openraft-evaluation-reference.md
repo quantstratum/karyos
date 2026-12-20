@@ -1,3 +1,7 @@
 ### Changed
 
-- Updated `eval/raft-candidates/Cargo.toml` comments, `deps/dependencies.md`, and `eval/raft-candidates/README.md` for the local `karyos#1472` follow-up to distinguish the current proposed `openraft` `0.10.2` evaluation reference (local only, not yet admitted, with `openraft` and `openraft-macros` resolving with no features and `openraft-rt` transitively activating its empty `default` feature through `openraft`) from the historical admitted `0.10.0-alpha.37` C5 baseline pinned at `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. Retained the historical `#1471` policy evidence and C5 measurements verbatim, added current harness-only diagnostic reproduction instructions and limitations, and referenced the proposed `quantstratum-docs` records `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and `karyos/evaluations/1472-openraft-0.10.2-port.md` with all reviews and decisions outstanding.
+- The isolated Raft evaluation proposes OpenRaft 0.10.2 as a differential
+  reference (karyos#1472). Its adapter now uses an owned mutex guard.
+  The new lifecycle tests cover release, cancellation, unwinding and
+  transfer between threads. The shipped Cluster and the historical C5
+  comparison are unchanged. This proposal awaits admission.

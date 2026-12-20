@@ -46,6 +46,17 @@ admission decisions remain outstanding.
   `0.10.0-alpha.37` baseline and are retained verbatim as historical
   evidence. Any output produced at the local `0.10.2` pin is diagnostic
   only and never scores for C5.
+- **Mutex ownership.** The proposed adapter wraps the inner mutex in
+  an `Arc`. Each call to `lock` returns a
+  `futures_util::lock::OwnedMutexGuard<T>` that retains the inner mutex
+  independently. At the proposed 0.10.2 pin a lifecycle check with the
+  previous borrowed guard produced two diagnostics under default Miri
+  when the last owner dropped. See `tests/sim_mutex.rs` for the
+  regression cases. This change adds one allocation at construction
+  and atomic reference count operations at acquisition and release.
+  The historical `502b597399cb5805e9e5ff54fd1e4a8f4017df43` adapter used
+  a borrowed `futures_util::lock::MutexGuard`. Its measurements apply
+  only to that revision. This check covers the local adapter only.
 
 ## Evaluation manifest
 
