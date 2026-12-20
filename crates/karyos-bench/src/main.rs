@@ -701,12 +701,28 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
     }
     let _ = watchdog_handle.join();
 
+    if render_soak_result(config.mode, run_result, out, err) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Renders one soak run result to `out` and `err`, returning `true` when the
+/// run passed and `false` otherwise.
+#[must_use]
+fn render_soak_result(
+    mode: karyos_bench::soak::SoakMode,
+    run_result: Result<karyos_bench::soak::SoakOutcome, String>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> bool {
     match run_result {
         Ok(outcome) => {
             let _ = writeln!(
                 out,
                 "soak {} verdict={} duration={:.3}s accepted={} received={} fragmented={} rotations={} floor_delta={} mean_rate={:.1} msg/s",
-                config.mode,
+                mode,
                 outcome.verdict.code(),
                 outcome.achieved_duration_secs,
                 outcome.accepted,
@@ -718,6 +734,11 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
             );
             if let Some(path) = &outcome.record_path {
                 let _ = writeln!(out, "record={}", path.display());
+                if outcome.incomplete_record_path.is_none()
+                    && let Some(diag) = &outcome.record_diagnostic
+                {
+                    let _ = writeln!(err, "karyos-bench soak: warning: record published; {diag}");
+                }
             }
             if let Some(path) = &outcome.incomplete_record_path {
                 let _ = writeln!(
@@ -727,15 +748,15 @@ fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> 
                 );
             }
             if outcome.verdict.is_pass() {
-                ExitCode::SUCCESS
+                true
             } else {
                 let _ = writeln!(err, "karyos-bench soak: {}", outcome.verdict);
-                ExitCode::FAILURE
+                false
             }
         }
         Err(cause) => {
             let _ = writeln!(err, "karyos-bench soak: {cause}");
-            ExitCode::FAILURE
+            false
         }
     }
 }
@@ -916,4 +937,161 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use karyos_bench::soak::monitor::{ResourceSummary, Verdict};
+    use karyos_bench::soak::{SoakMode, SoakOutcome};
+
+    fn sample_outcome(verdict: Verdict) -> SoakOutcome {
+        SoakOutcome {
+            verdict,
+            achieved_duration_secs: 1.0,
+            accepted: 100,
+            received: 100,
+            bytes_accepted: 10_000,
+            bytes_received: 10_000,
+            fragmented_received: 10,
+            publisher_digest: 1,
+            subscriber_digest: 1,
+            back_pressured: 0,
+            admin_action: 0,
+            not_connected: 0,
+            stream_floor_delta: 65_536,
+            term_rotations_estimate: 1,
+            achieved_rate_mean: 100.0,
+            resources: ResourceSummary::default(),
+            record_path: None,
+            incomplete_record_path: None,
+            record_diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn soak_cli_render_surfaces_post_publish_cleanup_warning_cleanly() {
+        // Control: passing run with published record and no cleanup diagnostic emits no stderr warning.
+        let mut clean = sample_outcome(Verdict::Pass);
+        clean.record_path = Some(PathBuf::from("/tmp/soak-clean.jsonl"));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(render_soak_result(
+            SoakMode::Embedded,
+            Ok(clean),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=pass"), "{out_str}");
+        assert!(
+            out_str.contains("record=/tmp/soak-clean.jsonl"),
+            "{out_str}"
+        );
+        assert!(
+            err_str.is_empty(),
+            "clean published run should emit nothing on stderr: {err_str}"
+        );
+
+        // Passing run with published record and post-publish cleanup diagnostic:
+        // stays a pass, prints record=, emits warning on stderr, and never marks incomplete.
+        let mut pass_warn = sample_outcome(Verdict::Pass);
+        pass_warn.record_path = Some(PathBuf::from("/tmp/soak-pass.jsonl"));
+        pass_warn.record_diagnostic = Some(
+            "cleanup skipped because staged partial /tmp/soak-pass.jsonl.partial no longer refers to staged file (both links may remain)"
+                .to_string(),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(render_soak_result(
+            SoakMode::Embedded,
+            Ok(pass_warn),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=pass"), "{out_str}");
+        assert!(out_str.contains("record=/tmp/soak-pass.jsonl"), "{out_str}");
+        assert!(
+            err_str.contains("karyos-bench soak: warning: record published; cleanup skipped"),
+            "{err_str}"
+        );
+        assert!(
+            !err_str.contains("incomplete_record="),
+            "published record with cleanup warning must not be reported as incomplete: {err_str}"
+        );
+
+        // Prior failing verdict with published record and post-publish cleanup diagnostic:
+        // stays a failure, surfaces cleanup warning alongside the primary verdict without duplicating it.
+        let mut fail_warn = sample_outcome(Verdict::Stall {
+            detail: "subscriber stalled for 500 ms".to_string(),
+        });
+        fail_warn.record_path = Some(PathBuf::from("/tmp/soak-fail.jsonl"));
+        fail_warn.record_diagnostic = Some(
+            "remove staged partial /tmp/soak-fail.jsonl.partial after publication failed (both links may remain): permission denied"
+                .to_string(),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(!render_soak_result(
+            SoakMode::Embedded,
+            Ok(fail_warn),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=stall"), "{out_str}");
+        assert!(out_str.contains("record=/tmp/soak-fail.jsonl"), "{out_str}");
+        assert!(
+            err_str.contains("karyos-bench soak: warning: record published; remove staged partial"),
+            "{err_str}"
+        );
+        assert!(
+            err_str.contains("karyos-bench soak: stall (subscriber stalled for 500 ms)"),
+            "{err_str}"
+        );
+        assert_eq!(
+            err_str.matches("subscriber stalled for 500 ms").count(),
+            1,
+            "primary failure must not be duplicated: {err_str}"
+        );
+        assert!(!err_str.contains("incomplete_record="), "{err_str}");
+
+        // Commit failure (no published record_path, incomplete_record_path set):
+        // reports incomplete_record and primary failure once without emitting a published warning.
+        let commit_err = "sync record directory /tmp after linking /tmp/soak.jsonl: injected error";
+        let mut commit_fail = sample_outcome(Verdict::Fail {
+            rule: "record_write",
+            detail: commit_err.to_string(),
+        });
+        commit_fail.incomplete_record_path = Some(PathBuf::from("/tmp/soak.jsonl.partial"));
+        commit_fail.record_diagnostic = Some(commit_err.to_string());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(!render_soak_result(
+            SoakMode::Embedded,
+            Ok(commit_fail),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(!out_str.contains("record="), "{out_str}");
+        assert!(
+            err_str.contains("incomplete_record=/tmp/soak.jsonl.partial"),
+            "{err_str}"
+        );
+        assert!(
+            !err_str.contains("warning: record published"),
+            "failed commit must not emit published warning: {err_str}"
+        );
+        assert_eq!(
+            err_str.matches(commit_err).count(),
+            1,
+            "primary record commit failure must not be duplicated: {err_str}"
+        );
+    }
 }

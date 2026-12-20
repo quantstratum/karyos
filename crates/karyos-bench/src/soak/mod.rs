@@ -46,15 +46,47 @@
 //! # Evidence validity
 //!
 //! - Evidence is staged in a new same-directory `*.jsonl.partial` file while
-//!   the run executes. The stable `*.jsonl` path is published atomically
-//!   without overwrite only after the terminal `"type":"summary"` line is
-//!   flushed and synced via `sync_data`.
-//! - A `*.jsonl.partial` file (left after an absolute CLI watchdog kill,
-//!   host crash, or failed sync/commit) is incomplete evidence and is never a
-//!   valid pass.
-//! - Only `"verdict":"pass"` in a published `*.jsonl` file's `"type":"summary"`
-//!   line is a passing result. `"invalid"`, `"timeout"`, `"stall"` and
-//!   `"fail:*"` are never passes.
+//!   the run executes. Publication with verified file identity and directory
+//!   sync is supported on Linux and macOS; unsupported targets fail closed
+//!   before creating any final link.
+//! - At commit time the writer writes and flushes the terminal
+//!   `"type":"summary"` line, syncs file contents via `sync_data`, opens the
+//!   output directory explicitly, verifies `*.jsonl.partial` still matches the
+//!   open staged file by device and inode (never file length and never
+//!   following symlinks), links a non-overwriting `*.jsonl` name via
+//!   `hard_link`, verifies the linked `*.jsonl` path by device and inode,
+//!   syncs the output directory via `sync_all` while retaining
+//!   `*.jsonl.partial`, and only then verifies `*.jsonl.partial` by device and
+//!   inode before best-effort removal.
+//! - Publication success is separate from best-effort partial cleanup: if the
+//!   process crashes after `hard_link` and before `*.jsonl.partial` is
+//!   unlinked (before or after directory `sync_all`), or if partial removal
+//!   fails or is skipped because the staged path changed, both `*.jsonl` and
+//!   `*.jsonl.partial` may remain on disk. When publication succeeds, the
+//!   published `*.jsonl` is complete while `*.jsonl.partial` is an uncleaned
+//!   staging name. Conversely, a crash after `hard_link` and before directory
+//!   `sync_all` completes leaves survival of `*.jsonl` dependent on the
+//!   filesystem; on non-crash directory sync failure the writer rolls back
+//!   only its own newly created link (verified by device and inode, never
+//!   deleting a replacement or following symlinks) and keeps `*.jsonl.partial`
+//!   as incomplete diagnostic evidence.
+//! - `sync_data` and `sync_all` only request OS-level flushes and do not
+//!   guarantee crash durability across volatile write caches, power loss,
+//!   filesystem bugs or storage faults. Parent directories created externally
+//!   or via `create_dir_all` are not individually synced.
+//! - The writer does not promise immunity to concurrent adversarial
+//!   modification. It assumes a trusted, exclusively controlled run directory
+//!   except for cooperative filename collisions between sibling runs;
+//!   path-based device and inode checks narrow accidental deletion risk but
+//!   cannot eliminate filesystem TOCTOU windows.
+//! - A `*.jsonl.partial` file without a matching published `*.jsonl` (left
+//!   after an absolute CLI watchdog kill, host crash, or failed sync/commit)
+//!   is incomplete evidence and is never a valid pass.
+//! - A published summary file (or leftover staging link) can never override a
+//!   nonzero run result or turn a non-pass verdict into a pass. Only
+//!   `"verdict":"pass"` in a published `*.jsonl` file's `"type":"summary"`
+//!   line paired with a passing run exit status is a passing result.
+//!   `"invalid"`, `"timeout"`, `"stall"` and `"fail:*"` are never passes.
 //! - Inspect `"sample_semantics"`, `"totals"`, `"unavailable_metrics"`,
 //!   `"build_info"`, `"alloc_count_build"`, `"covers"` and `"does_not_cover"`
 //!   alongside the verdict; functional soak evidence is separate from hardware
@@ -294,9 +326,15 @@ pub struct SoakConfig {
     /// Test-only fault hook that overrides the subscriber oracle seed.
     #[cfg(feature = "test-hooks")]
     pub subscriber_seed_override: Option<u64>,
-    /// Test-only fault hook that injects a sync failure when committing evidence.
+    /// Test-only fault hook that injects a file sync failure when committing evidence.
     #[cfg(feature = "test-hooks")]
     pub fail_record_sync: bool,
+    /// Test-only fault hook that injects a directory open failure when committing evidence.
+    #[cfg(feature = "test-hooks")]
+    pub fail_record_dir_open: bool,
+    /// Test-only fault hook that injects a directory sync failure when committing evidence.
+    #[cfg(feature = "test-hooks")]
+    pub fail_record_dir_sync: bool,
     /// Test-only fault hook that injects a diagnostic record before baseline
     /// or during final teardown.
     #[cfg(feature = "test-hooks")]
@@ -332,6 +370,10 @@ impl SoakConfig {
             subscriber_seed_override: None,
             #[cfg(feature = "test-hooks")]
             fail_record_sync: false,
+            #[cfg(feature = "test-hooks")]
+            fail_record_dir_open: false,
+            #[cfg(feature = "test-hooks")]
+            fail_record_dir_sync: false,
             #[cfg(feature = "test-hooks")]
             diagnostic_fault: None,
             #[cfg(feature = "test-hooks")]
@@ -414,12 +456,15 @@ pub struct SoakOutcome {
     pub achieved_rate_mean: f64,
     /// Resource summary.
     pub resources: ResourceSummary,
-    /// Path of the durably committed `*.jsonl` evidence file when `--record`
-    /// was set and summary sync/commit succeeded.
+    /// Path of the published `*.jsonl` file when `--record` was set and
+    /// summary file sync, publication and directory sync succeeded.
     pub record_path: Option<PathBuf>,
     /// Path of the uncommitted `*.jsonl.partial` staging file when `--record`
     /// was set and summary sync/commit failed. Never treat as valid evidence.
     pub incomplete_record_path: Option<PathBuf>,
+    /// Secondary diagnostic from summary publication failure (including
+    /// rollback details) or post-publication partial cleanup failure/skip.
+    pub record_diagnostic: Option<String>,
 }
 
 /// Parses a duration string with `ms`, `s`, `m` or `h` suffix.
@@ -802,8 +847,78 @@ fn commit_summary_record(
             Err(std::io::Error::other("injected record sync failure"))
         });
     }
+    #[cfg(feature = "test-hooks")]
+    if config.fail_record_dir_open {
+        return writer.commit_summary_with_dir_sync(
+            summary_line,
+            std::fs::File::sync_data,
+            |_| {
+                Err(std::io::Error::other(
+                    "injected record directory open failure",
+                ))
+            },
+            std::fs::File::sync_all,
+        );
+    }
+    #[cfg(feature = "test-hooks")]
+    if config.fail_record_dir_sync {
+        return writer.commit_summary_with_dir_sync(
+            summary_line,
+            std::fs::File::sync_data,
+            |dir| std::fs::File::open(dir),
+            |_| {
+                Err(std::io::Error::other(
+                    "injected record directory sync failure",
+                ))
+            },
+        );
+    }
     let _ = config;
     writer.commit_summary(summary_line)
+}
+
+fn append_secondary_record_error(verdict: &mut Verdict, cause: &str) {
+    match verdict {
+        Verdict::Pass => {}
+        Verdict::Fail { detail, .. }
+        | Verdict::Stall { detail }
+        | Verdict::Timeout { detail }
+        | Verdict::Invalid { detail } => {
+            detail.push_str("; secondary record commit failure: ");
+            detail.push_str(cause);
+        }
+    }
+}
+
+fn apply_summary_commit_result(
+    writer: &mut RecordWriter,
+    summary_line: &str,
+    config: &SoakConfig,
+    verdict: &mut Verdict,
+    committed_record_path: &mut Option<PathBuf>,
+    incomplete_record_path: &mut Option<PathBuf>,
+    record_diagnostic: &mut Option<String>,
+) {
+    match commit_summary_record(writer, summary_line, config) {
+        Ok(path) => {
+            *committed_record_path = Some(path);
+            if let Some(diag) = writer.cleanup_diagnostic() {
+                *record_diagnostic = Some(diag.to_string());
+            }
+        }
+        Err(cause) => {
+            if verdict.is_pass() {
+                *verdict = Verdict::Fail {
+                    rule: "record_write",
+                    detail: cause.clone(),
+                };
+            } else {
+                append_secondary_record_error(verdict, &cause);
+            }
+            *incomplete_record_path = Some(writer.partial_path().to_path_buf());
+            *record_diagnostic = Some(cause);
+        }
+    }
 }
 
 fn wait_for_baseline(
@@ -1834,6 +1949,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let mut summary_committed = false;
     let mut committed_record_path: Option<PathBuf> = None;
     let mut incomplete_record_path: Option<PathBuf> = None;
+    let mut record_diagnostic: Option<String> = None;
     if !verdict.is_pass()
         && let Some(w) = writer.as_mut()
     {
@@ -1880,7 +1996,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             .map_or_else(ResourceSummary::default, |m| {
                 m.resource_summary(primary_pid)
             });
-        let summary = SummaryRecord {
+        let summary_line = SummaryRecord {
             verdict: &verdict,
             totals: totals_semantics,
             achieved_duration_secs: active_secs,
@@ -1903,11 +2019,17 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             resources: res_summary,
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
-        };
-        match commit_summary_record(w, &summary.to_json_line(), config) {
-            Ok(path) => committed_record_path = Some(path),
-            Err(_) => incomplete_record_path = Some(w.partial_path().to_path_buf()),
         }
+        .to_json_line();
+        apply_summary_commit_result(
+            w,
+            &summary_line,
+            config,
+            &mut verdict,
+            &mut committed_record_path,
+            &mut incomplete_record_path,
+            &mut record_diagnostic,
+        );
         summary_committed = true;
     }
 
@@ -2044,7 +2166,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
     if let Some(w) = writer.as_mut()
         && !summary_committed
     {
-        let summary = SummaryRecord {
+        let summary_line = SummaryRecord {
             verdict: &verdict,
             totals: totals_semantics,
             achieved_duration_secs: active_secs,
@@ -2067,19 +2189,17 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             resources: res_summary,
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
-        };
-        match commit_summary_record(w, &summary.to_json_line(), config) {
-            Ok(path) => committed_record_path = Some(path),
-            Err(cause) => {
-                if verdict.is_pass() {
-                    verdict = Verdict::Fail {
-                        rule: "record_write",
-                        detail: cause,
-                    };
-                }
-                incomplete_record_path = Some(w.partial_path().to_path_buf());
-            }
         }
+        .to_json_line();
+        apply_summary_commit_result(
+            w,
+            &summary_line,
+            config,
+            &mut verdict,
+            &mut committed_record_path,
+            &mut incomplete_record_path,
+            &mut record_diagnostic,
+        );
     }
 
     Ok(SoakOutcome {
@@ -2101,6 +2221,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         resources: res_summary,
         record_path: committed_record_path,
         incomplete_record_path,
+        record_diagnostic,
     })
 }
 
@@ -2744,6 +2865,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     let mut summary_committed = false;
     let mut committed_record_path: Option<PathBuf> = None;
     let mut incomplete_record_path: Option<PathBuf> = None;
+    let mut record_diagnostic: Option<String> = None;
     if !verdict.is_pass()
         && let Some(w) = writer.as_mut()
     {
@@ -2793,7 +2915,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             .map_or_else(ResourceSummary::default, |m| {
                 m.resource_summary(primary_pid)
             });
-        let summary = SummaryRecord {
+        let summary_line = SummaryRecord {
             verdict: &verdict,
             totals: totals_semantics,
             achieved_duration_secs: active_secs,
@@ -2816,11 +2938,17 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             resources: res_summary,
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
-        };
-        match commit_summary_record(w, &summary.to_json_line(), config) {
-            Ok(path) => committed_record_path = Some(path),
-            Err(_) => incomplete_record_path = Some(w.partial_path().to_path_buf()),
         }
+        .to_json_line();
+        apply_summary_commit_result(
+            w,
+            &summary_line,
+            config,
+            &mut verdict,
+            &mut committed_record_path,
+            &mut incomplete_record_path,
+            &mut record_diagnostic,
+        );
         summary_committed = true;
     }
 
@@ -2960,7 +3088,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
     if let Some(w) = writer.as_mut()
         && !summary_committed
     {
-        let summary = SummaryRecord {
+        let summary_line = SummaryRecord {
             verdict: &verdict,
             totals: totals_semantics,
             achieved_duration_secs: active_secs,
@@ -2983,19 +3111,17 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             resources: res_summary,
             alloc_count_build: cfg!(feature = "alloc-count"),
             unavailable_metrics: &unavailable,
-        };
-        match commit_summary_record(w, &summary.to_json_line(), config) {
-            Ok(path) => committed_record_path = Some(path),
-            Err(cause) => {
-                if verdict.is_pass() {
-                    verdict = Verdict::Fail {
-                        rule: "record_write",
-                        detail: cause,
-                    };
-                }
-                incomplete_record_path = Some(w.partial_path().to_path_buf());
-            }
         }
+        .to_json_line();
+        apply_summary_commit_result(
+            w,
+            &summary_line,
+            config,
+            &mut verdict,
+            &mut committed_record_path,
+            &mut incomplete_record_path,
+            &mut record_diagnostic,
+        );
     }
 
     Ok(SoakOutcome {
@@ -3017,5 +3143,6 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         resources: res_summary,
         record_path: committed_record_path,
         incomplete_record_path,
+        record_diagnostic,
     })
 }

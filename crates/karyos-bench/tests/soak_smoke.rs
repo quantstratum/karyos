@@ -948,28 +948,878 @@ fn record_writer_stages_partial_commits_atomically_without_overwrite_and_handles
     );
 
     // Injected sync failure leaves `.jsonl.partial` and never publishes `.jsonl`.
-    let sync_dir = TempDir::new("sync-fail");
-    let mut w_fail = RecordWriter::create(&sync_dir.0, "abc1234").unwrap();
-    w_fail.write_line("{\"type\":\"header\"}").unwrap();
-    let err = w_fail
-        .commit_summary_with("{\"type\":\"summary\",\"verdict\":\"pass\"}", |_| {
-            Err(std::io::Error::other("injected sync failure"))
-        })
-        .unwrap_err();
-    assert!(err.contains("sync record file"), "{err}");
-    assert!(w_fail.committed_path().is_none());
-    assert!(w_fail.partial_path().exists());
-    let entries: Vec<_> = std::fs::read_dir(&sync_dir.0)
+    #[cfg(feature = "test-hooks")]
+    {
+        let sync_dir = TempDir::new("sync-fail");
+        let mut w_fail = RecordWriter::create(&sync_dir.0, "abc1234").unwrap();
+        w_fail.write_line("{\"type\":\"header\"}").unwrap();
+        let err = w_fail
+            .commit_summary_with("{\"type\":\"summary\",\"verdict\":\"pass\"}", |_| {
+                Err(std::io::Error::other("injected sync failure"))
+            })
+            .unwrap_err();
+        assert!(err.contains("sync record file"), "{err}");
+        assert!(w_fail.committed_path().is_none());
+        assert!(w_fail.partial_path().exists());
+        let entries: Vec<_> = std::fs::read_dir(&sync_dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries, vec![w_fail.partial_path().to_path_buf()]);
+        assert!(
+            entries
+                .iter()
+                .all(|p| !p.to_string_lossy().ends_with(".jsonl")),
+            "sync failure must never expose a .jsonl file: {entries:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn record_writer_enforces_file_sync_dir_open_link_dir_sync_then_cleanup_order() {
+    let dir = TempDir::new("publish-order");
+    let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let expected_final = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+
+    let steps = std::cell::RefCell::new(Vec::new());
+    let final_path = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            |file| {
+                assert!(partial.exists(), "partial must exist during file sync");
+                assert!(
+                    !expected_final.exists(),
+                    "final link must not exist before file sync"
+                );
+                steps.borrow_mut().push("file_sync");
+                file.sync_data()
+            },
+            |record_dir| {
+                assert_eq!(*steps.borrow(), vec!["file_sync"]);
+                assert!(
+                    !expected_final.exists(),
+                    "final link must not exist before directory open"
+                );
+                steps.borrow_mut().push("open_dir");
+                std::fs::File::open(record_dir)
+            },
+            |dir_file| {
+                assert_eq!(*steps.borrow(), vec!["file_sync", "open_dir"]);
+                assert!(
+                    partial.exists(),
+                    "partial staging file must remain until directory sync succeeds"
+                );
+                assert!(
+                    expected_final.exists(),
+                    "final link must exist before directory sync"
+                );
+                steps.borrow_mut().push("dir_sync");
+                dir_file.sync_all()
+            },
+        )
+        .unwrap();
+
+    assert_eq!(*steps.borrow(), vec!["file_sync", "open_dir", "dir_sync"]);
+    assert_eq!(final_path, expected_final);
+    assert_eq!(writer.committed_path(), Some(final_path.as_path()));
+    assert!(writer.cleanup_diagnostic().is_none());
+    assert!(final_path.exists());
+    assert!(
+        !partial.exists(),
+        "best-effort cleanup should remove partial after directory sync"
+    );
+    assert!(writer.write_line("{\"extra\":true}").is_err());
+    assert!(writer.commit_summary("{\"type\":\"summary\"}").is_err());
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn record_writer_directory_open_failure_prevents_publication_and_refuses_retry() {
+    let dir = TempDir::new("dir-open-fail");
+    let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+
+    let mut dir_sync_called = false;
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |_| Err(std::io::Error::other("injected directory open failure")),
+            |_| {
+                dir_sync_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("directory open failure must fail commit");
+    assert!(err.contains("open record directory"), "{err}");
+    assert!(err.contains("injected directory open failure"), "{err}");
+    assert!(!dir_sync_called);
+    assert!(writer.committed_path().is_none());
+    assert!(partial.exists());
+
+    let entries: Vec<_> = std::fs::read_dir(&dir.0)
         .unwrap()
         .map(|e| e.unwrap().path())
         .collect();
-    assert_eq!(entries, vec![w_fail.partial_path().to_path_buf()]);
-    assert!(
-        entries
-            .iter()
-            .all(|p| !p.to_string_lossy().ends_with(".jsonl")),
-        "sync failure must never expose a .jsonl file: {entries:?}"
+    assert_eq!(entries, vec![partial.clone()]);
+
+    // Neither further writes nor a second commit attempt can succeed after failure.
+    assert!(writer.write_line("{\"extra\":true}").is_err());
+    let retry_err = writer
+        .commit_summary("{\"type\":\"summary\",\"verdict\":\"pass\"}")
+        .expect_err("retry after failed commit must be refused");
+    assert!(retry_err.contains("already failed"), "{retry_err}");
+    assert!(writer.committed_path().is_none());
+    let entries_after: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries_after, vec![partial]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn record_writer_directory_sync_failure_rolls_back_and_preserves_partial() {
+    let dir = TempDir::new("dir-sync-fail");
+    let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+
+    let mut dir_sync_calls = 0u32;
+    let res = writer.commit_summary_with_dir_sync(
+        "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+        std::fs::File::sync_data,
+        |dir| std::fs::File::open(dir),
+        |_| {
+            dir_sync_calls += 1;
+            if dir_sync_calls == 1 {
+                assert!(
+                    partial.exists(),
+                    "partial staging file must still exist during directory sync"
+                );
+                Err(std::io::Error::other("injected directory sync failure"))
+            } else {
+                Ok(())
+            }
+        },
     );
+    let err = res.expect_err("directory sync failure must fail commit");
+    assert!(err.contains("injected directory sync failure"), "{err}");
+    assert!(writer.committed_path().is_none());
+    assert!(
+        partial.exists(),
+        "partial file must be preserved on failure"
+    );
+    assert_eq!(
+        dir_sync_calls, 2,
+        "expected publish sync plus rollback sync"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![partial.clone()]);
+
+    // Retry and further writes must remain refused.
+    assert!(writer.write_line("{\"after_fail\":true}").is_err());
+    let retry_err = writer
+        .commit_summary("{\"type\":\"summary\",\"verdict\":\"pass\"}")
+        .expect_err("duplicate commit after directory sync failure must fail");
+    assert!(retry_err.contains("already failed"), "{retry_err}");
+    assert!(writer.committed_path().is_none());
+    let entries_after: Vec<_> = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries_after, vec![partial]);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_replacement() {
+    // Case 1: primary directory sync fails AND rollback directory sync also fails.
+    let dir_both = TempDir::new("dir-sync-both-fail");
+    let mut writer = RecordWriter::create(&dir_both.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+
+    let mut calls = 0u32;
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| std::fs::File::open(d),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::other("primary directory sync error"))
+                } else {
+                    Err(std::io::Error::other("rollback directory sync error"))
+                }
+            },
+        )
+        .expect_err("double sync failure must fail");
+    assert!(err.contains("primary directory sync error"), "{err}");
+    assert!(err.contains("rollback directory sync error"), "{err}");
+    assert!(writer.committed_path().is_none());
+    assert!(partial.exists());
+    let entries: Vec<_> = std::fs::read_dir(&dir_both.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![partial]);
+
+    // Case 2: same-length replacement at final path before rollback is never
+    // deleted (file length is not identity), and both errors surface.
+    let dir_replace = TempDir::new("dir-sync-replace-same-len");
+    let mut writer = RecordWriter::create(&dir_replace.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let expected_final = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+    let mut same_len_payload = Vec::new();
+
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| std::fs::File::open(d),
+            |_| {
+                let staged_len = usize::try_from(std::fs::metadata(&partial).unwrap().len())
+                    .expect("small staged file length");
+                same_len_payload = vec![b'X'; staged_len];
+                std::fs::remove_file(&expected_final).unwrap();
+                std::fs::write(&expected_final, &same_len_payload).unwrap();
+                assert_eq!(
+                    std::fs::metadata(&expected_final).unwrap().len(),
+                    std::fs::metadata(&partial).unwrap().len(),
+                    "replacement must match staged file length"
+                );
+                Err(std::io::Error::other("primary directory sync error"))
+            },
+        )
+        .expect_err("directory sync failure with same-length replacement must fail");
+    assert!(err.contains("primary directory sync error"), "{err}");
+    assert!(err.contains("rollback skipped"), "{err}");
+    assert!(err.contains("both links may remain"), "{err}");
+    assert!(writer.committed_path().is_none());
+    assert!(partial.exists());
+    assert_eq!(
+        std::fs::read(&expected_final).unwrap(),
+        same_len_payload,
+        "rollback must never delete or overwrite a same-length replacement file"
+    );
+
+    // Case 3: collision with preexisting .jsonl rolls back only this writer's link.
+    let dir_collision = TempDir::new("dir-sync-collision");
+    let mut writer = RecordWriter::create(&dir_collision.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let preexisting = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+    std::fs::write(&preexisting, "{\"preexisting\":true}\n").unwrap();
+
+    let mut calls = 0u32;
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| std::fs::File::open(d),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::other("collision dir sync error"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("collision dir sync failure must fail");
+    assert!(err.contains("collision dir sync error"), "{err}");
+    assert!(writer.committed_path().is_none());
+    assert!(partial.exists());
+    assert_eq!(
+        std::fs::read_to_string(&preexisting).unwrap(),
+        "{\"preexisting\":true}\n",
+        "rollback must never touch preexisting colliding .jsonl"
+    );
+    let mut entries: Vec<_> = std::fs::read_dir(&dir_collision.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    let mut expected = vec![partial, preexisting];
+    expected.sort();
+    assert_eq!(entries, expected);
+
+    // Case 4: file sync failure also locks out retry and further writes.
+    let dir_file_sync = TempDir::new("file-sync-retry");
+    let mut writer = RecordWriter::create(&dir_file_sync.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let _ = writer
+        .commit_summary_with("{\"type\":\"summary\",\"verdict\":\"pass\"}", |_| {
+            Err(std::io::Error::other("injected file sync error"))
+        })
+        .expect_err("file sync failure must fail");
+    assert!(writer.write_line("{\"more\":1}").is_err());
+    assert!(
+        writer
+            .commit_summary("{\"type\":\"summary\",\"verdict\":\"pass\"}")
+            .is_err()
+    );
+    assert!(writer.committed_path().is_none());
+    let entries: Vec<_> = std::fs::read_dir(&dir_file_sync.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries, vec![partial]);
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "test-hooks"))]
+#[test]
+fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_partial_replacements()
+{
+    use std::os::unix::fs::symlink;
+
+    // Case 1: final path replaced by a symlink pointing to the staged partial
+    // file itself (same target inode if followed) must NOT be deleted on rollback.
+    let dir_sym_self = TempDir::new("dir-sync-symlink-self");
+    let mut writer = RecordWriter::create(&dir_sym_self.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let expected_final = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| std::fs::File::open(d),
+            |_| {
+                std::fs::remove_file(&expected_final).unwrap();
+                symlink(&partial, &expected_final).unwrap();
+                Err(std::io::Error::other("symlink self dir sync error"))
+            },
+        )
+        .expect_err("directory sync failure with final symlink must fail");
+    assert!(err.contains("symlink self dir sync error"), "{err}");
+    assert!(err.contains("rollback skipped"), "{err}");
+    assert!(writer.committed_path().is_none());
+    assert!(
+        std::fs::symlink_metadata(&expected_final)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "rollback must never follow or delete a final symlink"
+    );
+    assert!(partial.exists());
+
+    // Case 2: staged partial replaced by a same-length regular file before
+    // hard_link fails closed before creating any final link and leaves the
+    // replacement intact.
+    let dir_partial_pre = TempDir::new("staged-partial-replace-pre");
+    let mut writer = RecordWriter::create(&dir_partial_pre.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let expected_final = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+    let mut replacement_bytes = Vec::new();
+
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| {
+                let staged_len = usize::try_from(std::fs::metadata(&partial).unwrap().len())
+                    .expect("small staged file length");
+                replacement_bytes = vec![b'R'; staged_len];
+                std::fs::remove_file(&partial).unwrap();
+                std::fs::write(&partial, &replacement_bytes).unwrap();
+                std::fs::File::open(d)
+            },
+            std::fs::File::sync_all,
+        )
+        .expect_err("staged partial replacement before hard_link must fail closed");
+    assert!(
+        err.contains("no longer refers to staged file before publication"),
+        "{err}"
+    );
+    assert!(writer.committed_path().is_none());
+    assert!(
+        !expected_final.exists(),
+        "no final link may be created when staged partial was replaced"
+    );
+    assert_eq!(
+        std::fs::read(&partial).unwrap(),
+        replacement_bytes,
+        "pre-link refusal must not delete or modify replacement file"
+    );
+    assert!(writer.write_line("{\"more\":true}").is_err());
+    assert!(writer.commit_summary("{\"type\":\"summary\"}").is_err());
+
+    // Case 3: staged partial replaced by a symlink before hard_link also fails
+    // closed without creating any final link or touching the symlink/target.
+    let dir_partial_sym = TempDir::new("staged-partial-symlink-pre");
+    let mut writer = RecordWriter::create(&dir_partial_sym.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let expected_final = PathBuf::from(partial.to_string_lossy().strip_suffix(".partial").unwrap());
+    let foreign_target = dir_partial_sym.0.join("foreign.txt");
+    std::fs::write(&foreign_target, "foreign\n").unwrap();
+
+    let err = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| {
+                std::fs::remove_file(&partial).unwrap();
+                symlink(&foreign_target, &partial).unwrap();
+                std::fs::File::open(d)
+            },
+            std::fs::File::sync_all,
+        )
+        .expect_err("staged partial symlink before hard_link must fail closed");
+    assert!(
+        err.contains("no longer refers to staged file before publication"),
+        "{err}"
+    );
+    assert!(!expected_final.exists());
+    assert!(
+        std::fs::symlink_metadata(&partial)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&foreign_target).unwrap(),
+        "foreign\n"
+    );
+
+    // Case 4: staged partial replaced by a same-length regular file during
+    // successful directory sync; publication succeeds, best-effort cleanup
+    // refuses to delete the replacement, and cleanup_diagnostic reports it.
+    let dir_partial_post = TempDir::new("staged-partial-replace-post");
+    let mut writer = RecordWriter::create(&dir_partial_post.0, "abc1234").unwrap();
+    writer.write_line("{\"type\":\"header\"}").unwrap();
+    let partial = writer.partial_path().to_path_buf();
+    let mut post_replacement = Vec::new();
+
+    let committed = writer
+        .commit_summary_with_dir_sync(
+            "{\"type\":\"summary\",\"verdict\":\"pass\"}",
+            std::fs::File::sync_data,
+            |d| std::fs::File::open(d),
+            |dir_file| {
+                dir_file.sync_all()?;
+                let staged_len = usize::try_from(std::fs::metadata(&partial).unwrap().len())
+                    .expect("small staged file length");
+                post_replacement = vec![b'P'; staged_len];
+                std::fs::remove_file(&partial).unwrap();
+                std::fs::write(&partial, &post_replacement).unwrap();
+                Ok(())
+            },
+        )
+        .expect("publication after successful directory sync should succeed");
+    assert_eq!(writer.committed_path(), Some(committed.as_path()));
+    assert!(
+        std::fs::read_to_string(&committed)
+            .unwrap()
+            .contains("\"verdict\":\"pass\"")
+    );
+    assert_eq!(
+        std::fs::read(&partial).unwrap(),
+        post_replacement,
+        "post-publish cleanup must never delete a same-length replacement"
+    );
+    let diag = writer
+        .cleanup_diagnostic()
+        .expect("skipped post-publish cleanup must record diagnostic");
+    assert!(diag.contains("cleanup skipped"), "{diag}");
+    assert!(diag.contains("both links may remain"), "{diag}");
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn injected_record_dir_failures_prevent_pass_and_preserve_partial_in_embedded_soak() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (tag, fail_open, expected_substr) in [
+        (
+            "e2e-dir-open-fail",
+            true,
+            "injected record directory open failure",
+        ),
+        (
+            "e2e-dir-sync-fail",
+            false,
+            "injected record directory sync failure",
+        ),
+    ] {
+        let dir = TempDir::new(tag);
+        let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(2));
+        cfg.seed = 19;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.stall_timeout = Duration::from_secs(5);
+        cfg.record_dir = Some(dir.0.clone());
+        if fail_open {
+            cfg.fail_record_dir_open = true;
+        } else {
+            cfg.fail_record_dir_sync = true;
+        }
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            "fail:record_write",
+            "tag={tag} verdict={}",
+            outcome.verdict
+        );
+        assert!(!outcome.verdict.is_pass());
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "tag={tag} detail={}",
+            outcome.verdict.detail()
+        );
+        assert!(
+            outcome
+                .record_diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains(expected_substr)),
+            "tag={tag} diag={:?}",
+            outcome.record_diagnostic
+        );
+        assert!(
+            outcome.record_path.is_none(),
+            "failed directory step must never expose a committed record_path"
+        );
+        let partial = outcome
+            .incomplete_record_path
+            .expect("incomplete_record_path should name the preserved partial file");
+        assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
+        assert!(partial.exists());
+
+        let files: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files, vec![partial]);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propagates_diagnostics() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Site 1 (pre-shutdown early failure): oracle checksum failure + directory sync failure.
+    let dir_early = TempDir::new("e2e-dir-sync-causal-early");
+    let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(5));
+    cfg.seed = 100;
+    cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.stall_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.record_dir = Some(dir_early.0.clone());
+    cfg.fail_record_dir_sync = true;
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:oracle_checksum",
+        "earlier causal failure must not be overwritten by record_write: {}",
+        outcome.verdict
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("secondary record commit failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected record directory sync failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .record_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("injected record directory sync failure")),
+        "{:?}",
+        outcome.record_diagnostic
+    );
+    assert!(outcome.record_path.is_none());
+    let partial = outcome
+        .incomplete_record_path
+        .expect("incomplete_record_path should name the preserved partial file");
+    assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
+    assert!(partial.exists());
+    let files: Vec<_> = std::fs::read_dir(&dir_early.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![partial]);
+
+    // Site 2 (post-shutdown failure): teardown error_log failure + directory sync failure.
+    let dir_late = TempDir::new("e2e-dir-sync-causal-late");
+    let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
+    cfg.seed = 47;
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.stall_timeout = Duration::from_secs(3);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.record_dir = Some(dir_late.0.clone());
+    cfg.diagnostic_fault = Some(karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown);
+    cfg.fail_record_dir_sync = true;
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:error_log",
+        "post-shutdown teardown failure must not be overwritten by record_write: {}",
+        outcome.verdict
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected teardown error during shutdown"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("secondary record commit failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected record directory sync failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .record_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("injected record directory sync failure")),
+        "{:?}",
+        outcome.record_diagnostic
+    );
+    assert!(outcome.record_path.is_none());
+    let partial = outcome
+        .incomplete_record_path
+        .expect("incomplete_record_path should name the preserved partial file");
+    assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
+    assert!(partial.exists());
+    let files: Vec<_> = std::fs::read_dir(&dir_late.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![partial]);
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_paths() {
+    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Post-shutdown pass path on IPC Linux: directory open failure and directory sync failure.
+    for (tag, fail_open, expected_substr) in [
+        (
+            "ipc-dir-open-pass",
+            true,
+            "injected record directory open failure",
+        ),
+        (
+            "ipc-dir-sync-pass",
+            false,
+            "injected record directory sync failure",
+        ),
+    ] {
+        let dir = TempDir::new(tag);
+        let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
+        cfg.seed = 61;
+        cfg.sample_interval = Duration::from_millis(250);
+        cfg.warmup = Some(Duration::from_millis(250));
+        cfg.startup_timeout = Duration::from_secs(3);
+        cfg.stall_timeout = Duration::from_secs(3);
+        cfg.drain_timeout = Duration::from_secs(2);
+        cfg.shutdown_timeout = Duration::from_secs(2);
+        cfg.record_dir = Some(dir.0.clone());
+        if fail_open {
+            cfg.fail_record_dir_open = true;
+        } else {
+            cfg.fail_record_dir_sync = true;
+        }
+
+        let outcome = run(&cfg).unwrap();
+        assert_eq!(
+            outcome.verdict.code(),
+            "fail:record_write",
+            "tag={tag} verdict={}",
+            outcome.verdict
+        );
+        assert!(!outcome.verdict.is_pass());
+        assert!(
+            outcome.verdict.detail().contains(expected_substr),
+            "tag={tag} detail={}",
+            outcome.verdict.detail()
+        );
+        assert!(
+            outcome
+                .record_diagnostic
+                .as_deref()
+                .is_some_and(|d| d.contains(expected_substr)),
+            "tag={tag} diag={:?}",
+            outcome.record_diagnostic
+        );
+        assert!(outcome.record_path.is_none());
+        let partial = outcome
+            .incomplete_record_path
+            .expect("incomplete_record_path should name the preserved partial file");
+        assert!(partial.to_string_lossy().ends_with(".jsonl.partial"));
+        assert!(partial.exists());
+        let files: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files, vec![partial]);
+    }
+
+    // Site 3 (IPC pre-shutdown early failure): oracle checksum failure + directory sync failure.
+    let dir_early = TempDir::new("ipc-dir-sync-causal-early");
+    let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(5));
+    cfg.seed = 200;
+    cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.stall_timeout = Duration::from_secs(2);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.record_dir = Some(dir_early.0.clone());
+    cfg.fail_record_dir_sync = true;
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:oracle_checksum",
+        "earlier IPC causal failure must not be overwritten: {}",
+        outcome.verdict
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("secondary record commit failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected record directory sync failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .record_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("injected record directory sync failure")),
+        "{:?}",
+        outcome.record_diagnostic
+    );
+    assert!(outcome.record_path.is_none());
+    let partial = outcome
+        .incomplete_record_path
+        .expect("incomplete_record_path should name the preserved partial file");
+    assert!(partial.exists());
+    let files: Vec<_> = std::fs::read_dir(&dir_early.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![partial]);
+
+    // Site 4 (IPC post-shutdown failure): teardown error_log failure + directory sync failure.
+    let dir_late = TempDir::new("ipc-dir-sync-causal-late");
+    let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
+    cfg.seed = 67;
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.stall_timeout = Duration::from_secs(3);
+    cfg.drain_timeout = Duration::from_secs(2);
+    cfg.shutdown_timeout = Duration::from_secs(2);
+    cfg.record_dir = Some(dir_late.0.clone());
+    cfg.diagnostic_fault = Some(karyos_bench::soak::DiagnosticFault::ErrorDuringTeardown);
+    cfg.fail_record_dir_sync = true;
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(
+        outcome.verdict.code(),
+        "fail:error_log",
+        "IPC post-shutdown teardown failure must not be overwritten: {}",
+        outcome.verdict
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected teardown error during shutdown"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("secondary record commit failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .verdict
+            .detail()
+            .contains("injected record directory sync failure"),
+        "{}",
+        outcome.verdict.detail()
+    );
+    assert!(
+        outcome
+            .record_diagnostic
+            .as_deref()
+            .is_some_and(|d| d.contains("injected record directory sync failure")),
+        "{:?}",
+        outcome.record_diagnostic
+    );
+    assert!(outcome.record_path.is_none());
+    let partial = outcome
+        .incomplete_record_path
+        .expect("incomplete_record_path should name the preserved partial file");
+    assert!(partial.exists());
+    let files: Vec<_> = std::fs::read_dir(&dir_late.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![partial]);
 }
 
 #[cfg(feature = "test-hooks")]

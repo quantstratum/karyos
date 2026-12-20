@@ -377,13 +377,59 @@ impl SummaryRecord<'_> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommitState {
+    Open,
+    Committed(PathBuf),
+    Failed,
+}
+
 /// Streaming JSONL file writer for one soak run.
 ///
 /// Writes into a new same-directory `*.jsonl.partial` file while the run is in
-/// progress and atomically publishes `*.jsonl` without overwrite via
-/// `hard_link` only after the terminal summary line is flushed and synced via
-/// `sync_data`. If the run is interrupted or sync/commit fails, only the
-/// `*.jsonl.partial` file remains on disk as clearly incomplete evidence.
+/// progress and publishes `*.jsonl` without overwrite via `hard_link`.
+/// Publication with verified file identity and directory sync is supported
+/// only on Linux and macOS; unsupported targets fail closed before creating
+/// any final link.
+///
+/// Terminal publication runs in a fixed order: write and flush the summary line
+/// to `*.jsonl.partial`, flush file contents via `sync_data`, open the output
+/// directory explicitly, verify `*.jsonl.partial` still matches the open staged
+/// file by device and inode (never file length and never following symlinks),
+/// create the non-overwriting `*.jsonl` hard link, verify the linked `*.jsonl`
+/// path matches the open staged file by device and inode, flush the directory
+/// entry via `sync_all` while keeping `*.jsonl.partial` intact, and finally
+/// verify `*.jsonl.partial` by device and inode before best-effort removal.
+///
+/// # Durability, crash window, and limitations
+///
+/// - Publication success is distinct from best-effort partial cleanup: if the
+///   process crashes after `hard_link` and before `*.jsonl.partial` is unlinked
+///   (before or after directory `sync_all`), or if removing `*.jsonl.partial`
+///   fails or is skipped because the staged path changed, both `*.jsonl` and
+///   `*.jsonl.partial` may remain on disk. When [`Self::commit_summary`]
+///   returns `Ok`, the published `*.jsonl` file is complete while any leftover
+///   `*.jsonl.partial` is an uncleaned staging name and any cleanup failure or
+///   skip is recorded in [`Self::cleanup_diagnostic`].
+/// - If a crash occurs after `hard_link` and before directory `sync_all`
+///   completes, whether `*.jsonl` survives recovery depends on the filesystem.
+///   On a non-crash error during directory `sync_all`, the writer rolls back
+///   only a link verified by device and inode (never following symlinks and
+///   never deleting a replacement file) and leaves `*.jsonl.partial` on disk
+///   as incomplete diagnostic evidence.
+/// - A published `*.jsonl` summary never overrides a nonzero run result and
+///   never turns a failing, stalled, timed-out or invalid run into a pass.
+/// - `sync_data` and `sync_all` only request OS-level flushes and do not
+///   guarantee crash durability across volatile write caches, power loss,
+///   filesystem bugs or storage faults. Parent directories created externally
+///   or via `create_dir_all` during [`Self::create`] are not individually
+///   synced.
+/// - This writer does not promise immunity to concurrent adversarial
+///   modification. It assumes the run output directory is trusted and
+///   exclusively controlled by the harness except for cooperative filename
+///   collisions between sibling runs. Path-based device and inode checks narrow
+///   accidental deletion risk but cannot eliminate filesystem TOCTOU windows
+///   under concurrent adversarial modification.
 #[derive(Debug)]
 pub struct RecordWriter {
     dir: PathBuf,
@@ -392,7 +438,8 @@ pub struct RecordWriter {
     safe_commit: String,
     initial_attempt: u64,
     partial_path: PathBuf,
-    committed_path: Option<PathBuf>,
+    state: CommitState,
+    cleanup_diagnostic: Option<String>,
     writer: BufWriter<File>,
 }
 
@@ -439,7 +486,8 @@ impl RecordWriter {
                         safe_commit,
                         initial_attempt: attempt,
                         partial_path,
-                        committed_path: None,
+                        state: CommitState::Open,
+                        cleanup_diagnostic: None,
                         writer: BufWriter::new(file),
                     });
                 }
@@ -464,11 +512,22 @@ impl RecordWriter {
         &self.partial_path
     }
 
-    /// Path of the durably published `*.jsonl` file after [`Self::commit_summary`]
+    /// Path of the published `*.jsonl` file after [`Self::commit_summary`]
     /// succeeds, or `None` while still partial or after a failed commit.
     #[must_use]
     pub fn committed_path(&self) -> Option<&Path> {
-        self.committed_path.as_deref()
+        match &self.state {
+            CommitState::Committed(path) => Some(path.as_path()),
+            CommitState::Open | CommitState::Failed => None,
+        }
+    }
+
+    /// Diagnostic message recorded when post-publication best-effort cleanup
+    /// of `*.jsonl.partial` failed or was skipped, or `None` if cleanup
+    /// succeeded or has not run.
+    #[must_use]
+    pub fn cleanup_diagnostic(&self) -> Option<&str> {
+        self.cleanup_diagnostic.as_deref()
     }
 
     /// Writes one JSONL line and flushes it to the `*.jsonl.partial` file so
@@ -477,82 +536,296 @@ impl RecordWriter {
     ///
     /// # Errors
     ///
-    /// Returns an error if writing or flushing fails.
+    /// Returns an error if the writer is already committed or failed, or if
+    /// writing or flushing fails.
     pub fn write_line(&mut self, line: &str) -> Result<(), String> {
-        if self.committed_path.is_some() {
-            return Err("cannot write to an already committed record file".to_string());
+        match &self.state {
+            CommitState::Open => {}
+            CommitState::Committed(_) => {
+                return Err("cannot write to an already committed record file".to_string());
+            }
+            CommitState::Failed => {
+                return Err("cannot write to a record file after a failed commit".to_string());
+            }
         }
+        self.write_line_raw(line)
+    }
+
+    fn write_line_raw(&mut self, line: &str) -> Result<(), String> {
         writeln!(self.writer, "{line}")
             .and_then(|()| self.writer.flush())
             .map_err(|cause| format!("write record file {}: {cause}", self.partial_path.display()))
     }
 
-    /// Writes the terminal summary JSONL line, flushes and syncs the file via
-    /// `sync_data`, and atomically publishes a non-overwriting `*.jsonl` file
-    /// in the same directory.
+    /// Writes the terminal summary JSONL line, syncs file contents via
+    /// `sync_data`, opens the output directory, verifies staged file identity,
+    /// publishes a non-overwriting `*.jsonl` hard link, verifies the linked
+    /// path identity, syncs the directory via `sync_all`, and then performs
+    /// identity-checked best-effort cleanup of `*.jsonl.partial`.
     ///
-    /// On any write, flush, sync or publication error, no `*.jsonl` file is
-    /// exposed and the `*.jsonl.partial` file remains on disk as incomplete
-    /// evidence.
+    /// On any write, flush, file sync, unsupported platform, directory open,
+    /// identity check, publication or directory sync error, the writer
+    /// transitions to a terminal failed state so neither further writes nor a
+    /// second commit attempt can succeed. Any newly linked `*.jsonl` name
+    /// verified to match this writer's staged file is rolled back while
+    /// preserving `*.jsonl.partial` on disk as incomplete evidence.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing, flushing, syncing or atomic publication
-    /// fails.
+    /// Returns an error if writing, flushing, syncing, platform validation,
+    /// directory open/sync, identity verification or publication fails.
     pub fn commit_summary(&mut self, line: &str) -> Result<PathBuf, String> {
-        self.commit_summary_with(line, File::sync_data)
+        self.commit_summary_inner(line, File::sync_data, |dir| File::open(dir), File::sync_all)
     }
 
-    /// Like [`Self::commit_summary`], with a caller-supplied sync step for
+    /// Like [`Self::commit_summary`], with a caller-supplied file sync step for
     /// controlled sync-failure testing.
+    ///
+    /// Available only under `feature = "test-hooks"`.
     ///
     /// # Errors
     ///
-    /// Returns an error if writing, flushing, `sync_fn` or atomic publication
-    /// fails.
+    /// Returns an error if writing, flushing, `sync_fn`, platform validation,
+    /// directory open/sync, identity verification or publication fails.
+    #[cfg(feature = "test-hooks")]
     pub fn commit_summary_with<F>(&mut self, line: &str, sync_fn: F) -> Result<PathBuf, String>
     where
         F: FnOnce(&File) -> std::io::Result<()>,
     {
-        if self.committed_path.is_some() {
-            return Err("record file already committed".to_string());
+        self.commit_summary_inner(line, sync_fn, |dir| File::open(dir), File::sync_all)
+    }
+
+    /// Like [`Self::commit_summary`], with caller-supplied file sync, directory
+    /// open and directory sync steps for controlled failure testing.
+    ///
+    /// Available only under `feature = "test-hooks"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing, flushing, file sync, platform validation,
+    /// directory open, identity verification, publication or directory sync
+    /// fails. When directory sync fails after linking, the returned error
+    /// surfaces both the primary directory sync failure and any rollback
+    /// failure.
+    #[cfg(feature = "test-hooks")]
+    pub fn commit_summary_with_dir_sync<F, O, D>(
+        &mut self,
+        line: &str,
+        file_sync: F,
+        open_dir: O,
+        dir_sync: D,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnOnce(&File) -> std::io::Result<()>,
+        O: FnOnce(&Path) -> std::io::Result<File>,
+        D: FnMut(&File) -> std::io::Result<()>,
+    {
+        self.commit_summary_inner(line, file_sync, open_dir, dir_sync)
+    }
+
+    fn commit_summary_inner<F, O, D>(
+        &mut self,
+        line: &str,
+        file_sync: F,
+        open_dir: O,
+        mut dir_sync: D,
+    ) -> Result<PathBuf, String>
+    where
+        F: FnOnce(&File) -> std::io::Result<()>,
+        O: FnOnce(&Path) -> std::io::Result<File>,
+        D: FnMut(&File) -> std::io::Result<()>,
+    {
+        match &self.state {
+            CommitState::Open => {}
+            CommitState::Committed(_) => {
+                return Err("record file already committed".to_string());
+            }
+            CommitState::Failed => {
+                return Err("record file commit already failed".to_string());
+            }
         }
-        self.write_line(line)?;
-        sync_fn(self.writer.get_ref()).map_err(|cause| {
+        // Latch terminal failure up front so any error path permanently closes
+        // this writer against further writes or retry attempts.
+        self.state = CommitState::Failed;
+
+        self.write_line_raw(line)?;
+        file_sync(self.writer.get_ref()).map_err(|cause| {
             format!("sync record file {}: {cause}", self.partial_path.display())
         })?;
 
-        for offset in 0u64..10_000 {
-            let attempt = self.initial_attempt.saturating_add(offset);
-            let final_path = self.dir.join(format!(
-                "{}.jsonl",
-                record_stem(self.secs, self.pid, attempt, &self.safe_commit)
-            ));
-            // `hard_link` is atomic and fails with `AlreadyExists` instead of
-            // clobbering an existing `.jsonl` file, avoiding any check-then-replace race.
-            match std::fs::hard_link(&self.partial_path, &final_path) {
-                Ok(()) => {
-                    let _ = std::fs::remove_file(&self.partial_path);
-                    if let Ok(dir_file) = File::open(&self.dir) {
-                        let _ = dir_file.sync_all();
-                    }
-                    self.committed_path = Some(final_path.clone());
-                    return Ok(final_path);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (&open_dir, &mut dir_sync);
+            return Err(
+                "record publication requires Linux or macOS for verified file identity and directory sync"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let dir_file = open_dir(&self.dir).map_err(|cause| {
+                format!("open record directory {}: {cause}", self.dir.display())
+            })?;
+
+            match is_same_file(self.writer.get_ref(), &self.partial_path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "staged partial record path {} no longer refers to staged file before publication",
+                        self.partial_path.display()
+                    ));
                 }
-                Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(cause) => {
                     return Err(format!(
-                        "publish record file {} from {}: {cause}",
-                        final_path.display(),
+                        "verify staged partial record path {} before publication: {cause}",
                         self.partial_path.display()
                     ));
                 }
             }
+
+            let mut published_path = None;
+            for offset in 0u64..10_000 {
+                let Some(attempt) = self.initial_attempt.checked_add(offset) else {
+                    break;
+                };
+                let final_path = self.dir.join(format!(
+                    "{}.jsonl",
+                    record_stem(self.secs, self.pid, attempt, &self.safe_commit)
+                ));
+                // `hard_link` is atomic and fails with `AlreadyExists` instead of
+                // clobbering an existing `.jsonl` file, avoiding any check-then-replace race.
+                match std::fs::hard_link(&self.partial_path, &final_path) {
+                    Ok(()) => {
+                        published_path = Some(final_path);
+                        break;
+                    }
+                    Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(cause) => {
+                        return Err(format!(
+                            "publish record file {} from {}: {cause}",
+                            final_path.display(),
+                            self.partial_path.display()
+                        ));
+                    }
+                }
+            }
+            let Some(final_path) = published_path else {
+                return Err(format!(
+                    "exhausted unique final record file names in {}",
+                    self.dir.display()
+                ));
+            };
+
+            match is_same_file(self.writer.get_ref(), &final_path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(format!(
+                        "published record path {} does not refer to staged file after link; rollback skipped",
+                        final_path.display()
+                    ));
+                }
+                Err(cause) => {
+                    return Err(format!(
+                        "verify published record path {} after link: {cause}; rollback skipped",
+                        final_path.display()
+                    ));
+                }
+            }
+
+            if let Err(sync_err) = dir_sync(&dir_file) {
+                let primary = format!(
+                    "sync record directory {} after linking {}: {sync_err}",
+                    self.dir.display(),
+                    final_path.display()
+                );
+                let rollback_err = rollback_published_link(
+                    self.writer.get_ref(),
+                    &final_path,
+                    &dir_file,
+                    &mut dir_sync,
+                );
+                return match rollback_err {
+                    Ok(()) => Err(primary),
+                    Err(rb_detail) => Err(format!("{primary}; {rb_detail}")),
+                };
+            }
+
+            // Publication is complete and directory-synced. Identity-checked
+            // best-effort cleanup of the staging name is intentionally separate
+            // and happens last.
+            self.state = CommitState::Committed(final_path.clone());
+            match is_same_file(self.writer.get_ref(), &self.partial_path) {
+                Ok(true) => {
+                    if let Err(rm_err) = std::fs::remove_file(&self.partial_path) {
+                        self.cleanup_diagnostic = Some(format!(
+                            "remove staged partial {} after publication failed (both links may remain): {rm_err}",
+                            self.partial_path.display()
+                        ));
+                    }
+                }
+                Ok(false) => {
+                    self.cleanup_diagnostic = Some(format!(
+                        "cleanup skipped because staged partial {} no longer refers to staged file (both links may remain)",
+                        self.partial_path.display()
+                    ));
+                }
+                Err(meta_err) => {
+                    self.cleanup_diagnostic = Some(format!(
+                        "cleanup verification of staged partial {} failed (both links may remain): {meta_err}",
+                        self.partial_path.display()
+                    ));
+                }
+            }
+            Ok(final_path)
         }
-        Err(format!(
-            "exhausted unique final record file names in {}",
-            self.dir.display()
-        ))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_same_file(staged: &File, candidate: &Path) -> Result<bool, std::io::Error> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let staged_meta = staged.metadata()?;
+    let candidate_meta = std::fs::symlink_metadata(candidate)?;
+    Ok(candidate_meta.file_type().is_file()
+        && staged_meta.dev() == candidate_meta.dev()
+        && staged_meta.ino() == candidate_meta.ino())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn rollback_published_link<D>(
+    staged: &File,
+    final_path: &Path,
+    dir_file: &File,
+    dir_sync: &mut D,
+) -> Result<(), String>
+where
+    D: FnMut(&File) -> std::io::Result<()>,
+{
+    match is_same_file(staged, final_path) {
+        Ok(true) => {
+            if let Err(rm_err) = std::fs::remove_file(final_path) {
+                return Err(format!(
+                    "rollback unlink {} also failed (both links may remain): {rm_err}",
+                    final_path.display()
+                ));
+            }
+            if let Err(rb_sync_err) = dir_sync(dir_file) {
+                return Err(format!(
+                    "rollback directory sync also failed: {rb_sync_err}"
+                ));
+            }
+            Ok(())
+        }
+        Ok(false) => Err(format!(
+            "rollback skipped because {} no longer refers to staged file (both links may remain)",
+            final_path.display()
+        )),
+        Err(meta_err) => Err(format!(
+            "rollback verification of {} also failed (both links may remain): {meta_err}",
+            final_path.display()
+        )),
     }
 }
 
