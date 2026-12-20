@@ -154,6 +154,25 @@ jobs:
       - run: rustup toolchain install nightly-2026-10-11 --profile minimal --component miri,rust-src
       - run: make ${{ matrix.part }}
 
+  # Narrow Miri regression for the isolated evaluation workspace's SimMutex
+  # lifecycle tests (karyos#1472). Kept separate from `make miri` and its
+  # shipped matrix; reuses the root Makefile's pinned nightly and verifies
+  # the default bundled Linux x86_64 protoc 3.9.0 checksum.
+  eval-miri:
+    name: Eval Miri (SimMutex)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install pinned Miri toolchain
+        run: |
+          pinned="$(awk '/^MIRI_TOOLCHAIN[[:space:]]*\?=/ { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit }' Makefile)"
+          test "$pinned" = "nightly-2026-10-11"
+          rustup toolchain install nightly-2026-10-11 --profile minimal --component miri,rust-src
+      - name: Run SimMutex under Miri
+        run: env -u PROTOC eval/raft-candidates/check.sh --miri-sim-mutex
+
   deny:
     name: Licences and sources
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

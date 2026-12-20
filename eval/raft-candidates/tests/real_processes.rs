@@ -3405,6 +3405,21 @@ fn distinct(refused: &[karyos_sim::harness::core::Limit]) -> Vec<karyos_sim::har
     seen
 }
 
+/// Formats the `#1472` harness-only companion JSON line for a W2
+/// real-process run, stamping [`w1::HARNESS_EVIDENCE`] and the canonical
+/// [`w1::variant`] string while preserving the `w2` and `result` fields
+/// and JSON escaping.
+fn w2_result_line(core: &str, case_name: &str, summary: &str) -> String {
+    let (variant, _) = w1::variant(core);
+    format!(
+        "{{\"evidence\":\"{}\",\"w2\":\"{}\",\"variant\":\"{}\",\"result\":\"{}\"}}",
+        json_escaped(w1::HARNESS_EVIDENCE),
+        json_escaped(case_name),
+        json_escaped(variant),
+        json_escaped(summary),
+    )
+}
+
 /// W2 case `index` of `w2_cases()` for `core` on 3 processes, judged as
 /// the simulator's W2 tests judge it (`tests/workloads.rs`, `w2`;
 /// `tests/w2_bytes.rs`), with its result as one line (`"w2"`) beside its
@@ -3447,9 +3462,8 @@ fn w2_case_is_judged(core: &str, index: usize) {
     };
     let _ = writeln!(
         std::io::stdout(),
-        "{{\"w2\":\"{}\",\"variant\":\"{core}\",\"result\":\"{}\"}}",
-        json_escaped(&case.name),
-        json_escaped(&summary)
+        "{}",
+        w2_result_line(core, &case.name, &summary)
     );
     let Ok(ran) = result else {
         return;
@@ -4319,5 +4333,38 @@ fn real_process_record_labels_are_1472_harness_only() {
             "custom core (karyos_cluster::consensus)",
             "custom_wire (eval/raft-candidates)"
         )
+    );
+}
+
+/// The W2 real-process companion JSON line carries `w1::HARNESS_EVIDENCE`
+/// and the canonical `w1::variant` string while preserving the `w2` and
+/// `result` fields and JSON escaping across platforms.
+#[test]
+fn w2_result_line_stamps_harness_evidence_variant_and_escaping() {
+    for (core, expected_variant) in [
+        ("raft", "raft 0.7.0, baseline"),
+        ("openraft", "openraft 0.10.2, baseline"),
+        ("custom", "custom core (karyos_cluster::consensus)"),
+    ] {
+        let line = w2_result_line(core, "W2 nominal", "Ok(None); refused []");
+        assert_eq!(
+            line,
+            format!(
+                "{{\"evidence\":\"#1472 harness-only processes\",\"w2\":\"W2 nominal\",\"variant\":\"{expected_variant}\",\"result\":\"Ok(None); refused []\"}}"
+            )
+        );
+        assert!(!line.contains(&format!("\"variant\":\"{core}\"")));
+        assert!(!line.contains("C5"));
+        assert!(!line.contains("alpha.37"));
+    }
+
+    let escaped = w2_result_line(
+        "openraft",
+        "W2 \"quoted\"\\case\n\u{1}",
+        "not demonstrated: \"bad\"\\err\n",
+    );
+    assert_eq!(
+        escaped,
+        "{\"evidence\":\"#1472 harness-only processes\",\"w2\":\"W2 \\\"quoted\\\"\\\\case\\n\\u0001\",\"variant\":\"openraft 0.10.2, baseline\",\"result\":\"not demonstrated: \\\"bad\\\"\\\\err\\n\"}"
     );
 }

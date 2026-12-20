@@ -92,14 +92,61 @@ Every command below validates the local `openraft` `0.10.2` evaluation
 harness only. All emitted lines are diagnostic only and never score for
 C5.
 
-- **Evaluation workspace gate.** Run `make raft-eval` from the repository
-  root (or `eval/raft-candidates/check.sh`). It checks `protoc` 3.x,
-  verifies Tokio is absent from `eval/raft-candidates`, and runs `fmt`,
-  `clippy`, `doc`, and the default `--release --locked` test suite.
-- **Advisory policy and shipped-graph checks.** Run
+- **Evaluation workspace gate (automated).** Run `make raft-eval` from
+  the repository root (or `eval/raft-candidates/check.sh`; part of
+  `make pre-push`). It resolves and verifies `protoc` 3.x, verifies
+  Tokio is absent from `eval/raft-candidates`, and runs `fmt`, `clippy`
+  (`--all-targets --locked -- -D warnings`), `doc`, and the default
+  `--release --locked` test suite (including `tests/sim_mutex.rs`
+  natively).
+- **Advisory policy and shipped-graph checks (automated).** Run
   `python3 -I eval/raft-candidates/check-deny-policy.py eval/raft-candidates/deny.toml`
-  and `make shipped-graph-check` from the repository root.
-- **Optional ignored harness suites (diagnostic only, never scored).**
+  (run in CI `format`) and `make shipped-graph-check` (part of
+  `make pre-push`) from the repository root.
+- **Bundled `protoc` selection.** When `PROTOC` is unset,
+  `eval/raft-candidates/check.sh` locates the locked `protobuf-build`
+  0.14.1 package via `cargo metadata --format-version 1 --locked` and
+  selects its bundled `protoc` 3.9.0 binary: `protoc-linux-x86_64` on
+  Linux x86_64, `protoc-linux-aarch_64` on Linux aarch64, and
+  `protoc-osx-x86_64` on macOS x86_64. On macOS arm64 (Apple Silicon),
+  `check.sh` prefers a native `protoc` 3.x (Homebrew `protobuf@21`, then
+  a 3.x `protoc` on `PATH`) before falling back to `protoc-osx-x86_64`
+  under Rosetta 2. Direct `cargo` invocations outside `check.sh` (such
+  as manual Miri, targeted `cargo test`, or `cargo clippy` runs) do not
+  perform this discovery, so set `PROTOC` explicitly to a usable
+  `protoc` 3.1+ (3.x) binary (such as the bundled `protobuf-build`
+  0.14.1 binary in the local Cargo registry cache or Homebrew
+  `protobuf@21`); `raft-proto` rejects `protoc` 4.x.
+- **Narrow Miri regression for `SimMutex` (automated in CI `eval-miri`).**
+  Run from the repository root with the narrow `check.sh` mode:
+
+  ```sh
+  eval/raft-candidates/check.sh --miri-sim-mutex
+  ```
+
+  This mode reuses the root `Makefile`'s pinned `MIRI_TOOLCHAIN`
+  (`nightly-2026-10-11`, requiring the `miri` and `rust-src` components),
+  runs the same `protoc` 3.x discovery/identity and Tokio-ban checks as
+  the native gate (verifying `libprotoc 3.9.0` SHA-256
+  `30c6f9b5c03fb4ad7c2f0ad2efa0297c1f4e349726b6c968a029a277e864d48e` when
+  the default bundled Linux x86_64 binary is selected, without
+  restricting authorized native `protoc` 3.x), invokes default Miri
+  (`MIRIFLAGS` overrides are refused) with `--locked` in a fresh isolated
+  target directory under build output so stale generated protobuf is
+  never reused, and requires all ten lifecycle tests in
+  `tests/sim_mutex.rs` to run and pass with zero ignored, filtered, or
+  mismatched names. Add `CARGO_NET_OFFLINE=true` (and optionally
+  `CARGO_BUILD_JOBS=2`) for offline runs. In CI, the dedicated Linux
+  `eval-miri` job in `.github/workflows/ci.yml` runs this command
+  separately from shipped `make miri` and its matrix; it is not part of
+  `make raft-eval` or `make pre-push`.
+- **Automated versus manual summary.** Automated checks cover
+  `make raft-eval` (`check.sh` with no arguments),
+  `eval/raft-candidates/check.sh --miri-sim-mutex` (CI `eval-miri` job,
+  separate from `make pre-push` and `make miri`), `check-deny-policy.py`,
+  and `make shipped-graph-check`. Manual checks cover the optional
+  `#[ignore]`d harness suites below.
+- **Optional ignored harness suites (manual, diagnostic only, never scored).**
   Run from `eval/raft-candidates` with `--release --locked` and
   `-- --ignored --nocapture` when needed.
   - Corpus suite (`cargo test --release --locked --test corpus -- --ignored --nocapture`)
@@ -132,9 +179,19 @@ C5.
 - **Single-host process runs.** Real-process runs execute on one host and
   are functional checks rather than multi-host failure-domain or
   performance measurements.
+- **Narrow Miri regression scope (`eval-miri`).**
+  `eval/raft-candidates/check.sh --miri-sim-mutex` and the CI `eval-miri`
+  job verify only the ten `tests/sim_mutex.rs` lifecycle tests under
+  default Miri on Linux x86_64, separately from shipped `make miri` and
+  `make pre-push`. They do not run Miri over the rest of
+  `eval/raft-candidates`, simulator workloads, or real-process tests, and
+  CI remains informational (ADR-0046).
 - **Offline and toolchain prerequisites.** Offline runs require
   `CARGO_NET_OFFLINE=true`, a populated Cargo cache, and a usable
-  `protoc` 3.x binary as enforced by `check.sh`.
+  `protoc` 3.x binary as enforced by `check.sh`. Running
+  `check.sh --miri-sim-mutex` also requires the root `Makefile`'s pinned
+  `MIRI_TOOLCHAIN` (`nightly-2026-10-11`) with the `miri` and `rust-src`
+  components installed.
 - **Adapter scope.** Neither `raft` nor `openraft` implements W5 snapshot
   compaction or install through the adapter, and `openraft` `0.10.2` runs
   on `executor::SimRuntime` with no Tokio.

@@ -8,10 +8,6 @@
 //! test is bounded and deterministic with no sleeps so it runs cleanly
 //! under both native execution and default Miri.
 
-// Test helpers outside #[test] functions are not covered by clippy.toml's
-// test exemptions (ADR-0007 exempts tests from these lints).
-#![allow(clippy::unwrap_used, clippy::panic)]
-
 use std::cell::Cell;
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -86,6 +82,15 @@ fn sim_mutex_and_guards_satisfy_send_and_sync_bounds() {
     let fut = Arc::new(SimMutex::new(0u64)).lock_owned();
     assert_send_val(&fut);
     drop(fut);
+
+    let cell_mutex = SimMutex::new(Cell::new(0u64));
+    let cell_lock_fut = cell_mutex.lock();
+    assert_send_val(&cell_lock_fut);
+    drop(cell_lock_fut);
+
+    let cell_owned_fut = Arc::new(SimMutex::new(Cell::new(0u64))).lock_owned();
+    assert_send_val(&cell_owned_fut);
+    drop(cell_owned_fut);
 }
 
 #[test]
@@ -256,6 +261,106 @@ fn lock_owned_transfers_and_releases_across_threads() {
     };
     assert_eq!(*guard, 3);
     drop(guard);
+}
+
+#[test]
+fn lock_owned_sole_owner_transfers_across_threads_and_drops_value_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mutex = Arc::new(SimMutex::new(DropCounter {
+        value: 7,
+        drops: Arc::clone(&drops),
+    }));
+    let wakes = Arc::new(WakeCounter::default());
+
+    let mut guard = {
+        let mut fut = pin!(mutex.lock_owned());
+        let Poll::Ready(guard) = poll_once(fut.as_mut(), &wakes) else {
+            panic!("unlocked mutex should resolve immediately");
+        };
+        guard
+    };
+    guard.value += 3;
+    assert_eq!(guard.value, 10);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    let drops_in_worker = Arc::clone(&drops);
+    let worker = thread::spawn(move || {
+        assert_eq!(guard.value, 10);
+        guard.value += 5;
+        assert_eq!(guard.value, 15);
+        assert_eq!(drops_in_worker.load(Ordering::SeqCst), 0);
+        drop(guard);
+    });
+    worker.join().unwrap();
+
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cancelled_pending_waiter_as_last_outside_owner_drops_value_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mutex = Arc::new(SimMutex::new(DropCounter {
+        value: 20,
+        drops: Arc::clone(&drops),
+    }));
+    let wakes_holder = Arc::new(WakeCounter::default());
+    let wakes_waiter = Arc::new(WakeCounter::default());
+
+    let mut holder = {
+        let mut fut = pin!(Arc::clone(&mutex).lock_owned());
+        let Poll::Ready(guard) = poll_once(fut.as_mut(), &wakes_holder) else {
+            panic!("unlocked mutex should resolve immediately");
+        };
+        guard
+    };
+    holder.value += 1;
+
+    let mut pending = Box::pin(mutex.lock_owned());
+    assert!(poll_once(pending.as_mut(), &wakes_waiter).is_pending());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    drop(pending);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(holder.value, 21);
+
+    drop(holder);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cancelled_woken_waiter_as_last_outside_owner_drops_value_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mutex = Arc::new(SimMutex::new(DropCounter {
+        value: 30,
+        drops: Arc::clone(&drops),
+    }));
+    let wakes_holder = Arc::new(WakeCounter::default());
+    let wakes_waiter = Arc::new(WakeCounter::default());
+
+    let mut holder = {
+        let mut fut = pin!(Arc::clone(&mutex).lock_owned());
+        let Poll::Ready(guard) = poll_once(fut.as_mut(), &wakes_holder) else {
+            panic!("unlocked mutex should resolve immediately");
+        };
+        guard
+    };
+    holder.value += 2;
+    assert_eq!(holder.value, 32);
+
+    let mut woken = Box::pin(mutex.lock_owned());
+    assert!(poll_once(woken.as_mut(), &wakes_waiter).is_pending());
+    assert_eq!(wakes_waiter.0.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    drop(holder);
+    assert!(
+        wakes_waiter.0.load(Ordering::SeqCst) >= 1,
+        "releasing the lock must wake the sole waiting future"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    drop(woken);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
