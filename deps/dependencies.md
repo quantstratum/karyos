@@ -359,10 +359,22 @@ applies them:
   | `rand` | 0.10.4 | default features off | evaluation only: the executor's seeded `SmallRng` (`openraft-rt`'s `ThreadLocalRng`), already in its graph |
 
   RUSTSEC-2026-0543 (`chrono` 0.4.45 unmaintained, a non-optional
-  dependency of `openraft` and `openraft-macros`) is ignored only by the
-  evaluation workspace's `deny.toml`, as a reviewed amendment of the
-  admission (karyos#690); `eval/raft-candidates/README.md` records the
-  path, the reason, the review and the removal trigger.
+  dependency of `openraft` and `openraft-macros` at `0.10.0-alpha.37`) was
+  temporarily ignored only in `eval/raft-candidates/deny.toml` under a
+  historical amendment (karyos#690, owner decision in karyos#959). That
+  ignore ended at the first of three triggers, so expiry occurred no later
+  than the independently known C5 v3 comparison freeze under
+  quantstratum-docs#1070 at `16f57c50` on 2026-11-26, and the comparison
+  completed under karyos#691 on 2026-11-28. The expired ignore was removed
+  in karyos#1471 with no new exception, and the CI `format` job checks
+  `eval/raft-candidates/deny.toml` with
+  `eval/raft-candidates/check-deny-policy.py`. RUSTSEC-2026-0543 remains
+  an open finding on the pinned evaluation graph kept for historical
+  reproduction only, which does not waive the finding or permit candidate
+  adoption. Only the unpublished evaluation workspace resolves `chrono`,
+  `make shipped-graph-check` keeps the candidates out of every shipped
+  graph, and the root `deny.toml` has never ignored this advisory.
+  `eval/raft-candidates/README.md` records the full history.
 
 - **Versions and features** are exactly the record's: `raft` without
   default features and with `protobuf-codec` only; `openraft` with default
