@@ -6810,4 +6810,173 @@ mod semantic_selection_harness_tests {
             );
         }
     }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn run_semantic_harness_rejects_post_construction_config_mutations_before_callback() {
+        let (_, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let base_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+
+        // Confirm the valid baseline actually invokes the callback so the
+        // zero-callback assertions below are non-vacuous.
+        let mut baseline_callbacks = 0usize;
+        let baseline_report = run_semantic_harness(&suite, &base_cfg, &target, |_, _, _| {
+            baseline_callbacks += 1;
+            SemanticOutcome::Passed
+        })
+        .unwrap();
+        assert!(baseline_callbacks > 0);
+        assert_eq!(baseline_callbacks, baseline_report.executed_ids.len());
+
+        let mut missing_feature = base_cfg.clone();
+        assert!(missing_feature.absent.remove("cluster"));
+
+        let mut overlapping_feature = base_cfg.clone();
+        overlapping_feature.offered.insert("cluster".to_owned());
+
+        let mut unknown_offered = base_cfg.clone();
+        unknown_offered.offered.insert("unknown-feature".to_owned());
+
+        let mut unknown_absent = base_cfg.clone();
+        unknown_absent.absent.insert("unknown-feature".to_owned());
+
+        let mut below_suite_abi = base_cfg.clone();
+        below_suite_abi.target.declared_abi = [0, 1, 2];
+
+        let mut wrong_minor_abi = base_cfg.clone();
+        wrong_minor_abi.target.declared_abi = [0, 2, 0];
+
+        let rest_without_poll_report: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|f| *f != "poll-report")
+            .collect();
+        let abi_10_target = SemanticTarget {
+            declared_abi: [0, 1, 10],
+            ..target.clone()
+        };
+        let mut lowered_abi_for_offered = SemanticRunnerConfig::new(
+            abi_10_target,
+            std::env::consts::OS,
+            "B1",
+            &["poll-report"],
+            &rest_without_poll_report,
+        )
+        .unwrap();
+        lowered_abi_for_offered.target.declared_abi = [0, 1, 9];
+
+        let abi_9_target = SemanticTarget {
+            declared_abi: [0, 1, 9],
+            ..target.clone()
+        };
+        let mut offered_above_abi_floor =
+            SemanticRunnerConfig::new(abi_9_target, std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        assert!(offered_above_abi_floor.absent.remove("poll-report"));
+        offered_above_abi_floor
+            .offered
+            .insert("poll-report".to_owned());
+
+        let mut oob_step = base_cfg.clone();
+        oob_step.step = STEPS.len();
+
+        let mut empty_release = base_cfg.clone();
+        empty_release.target.core_release.clear();
+
+        let mut zero_protocol = base_cfg.clone();
+        zero_protocol.target.protocol_version = 0;
+
+        let op_entry = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap();
+
+        let invalid_cases = [
+            (
+                "missing feature from partition",
+                missing_feature,
+                "neither offered nor absent",
+            ),
+            (
+                "overlapping offered and absent feature",
+                overlapping_feature,
+                "both offered and absent",
+            ),
+            (
+                "unknown offered feature",
+                unknown_offered,
+                "unknown offered feature",
+            ),
+            (
+                "unknown absent feature",
+                unknown_absent,
+                "unknown absent feature",
+            ),
+            (
+                "declared ABI below suite minimum",
+                below_suite_abi,
+                "outside suite range",
+            ),
+            (
+                "declared ABI wrong 0.y minor",
+                wrong_minor_abi,
+                "outside suite range",
+            ),
+            (
+                "declared ABI mutated below offered feature floor",
+                lowered_abi_for_offered,
+                "below its ABI floor",
+            ),
+            (
+                "offered feature mutated above declared ABI floor",
+                offered_above_abi_floor,
+                "below its ABI floor",
+            ),
+            ("out-of-range step", oob_step, "out of range"),
+            ("empty target core_release", empty_release, "core_release"),
+            (
+                "zero target protocol_version",
+                zero_protocol,
+                "protocol_version",
+            ),
+        ];
+
+        for (label, mutated_cfg, expected_err) in invalid_cases {
+            let mut callback_count = 0usize;
+            let err = run_semantic_harness(&suite, &mutated_cfg, &mutated_cfg.target, |_, _, _| {
+                callback_count += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(
+                callback_count, 0,
+                "{label}: callback must not run for invalid mutated config"
+            );
+            assert!(
+                err.contains(expected_err),
+                "{label}: expected error containing `{expected_err}`, got: {err}"
+            );
+
+            let classify_err =
+                classify_semantic_scenario(op_entry.scenario(), op_entry.layer(), &mutated_cfg)
+                    .unwrap_err();
+            assert!(
+                classify_err.contains(expected_err),
+                "{label}: classify_semantic_scenario expected `{expected_err}`, got: {classify_err}"
+            );
+
+            let partition_err = derive_index_row_partition(&suite, &mutated_cfg).unwrap_err();
+            assert!(
+                partition_err.contains(expected_err),
+                "{label}: derive_index_row_partition expected `{expected_err}`, got: {partition_err}"
+            );
+        }
+    }
 }

@@ -1046,62 +1046,82 @@ impl SemanticRunnerConfig {
             .iter()
             .position(|known| *known == step_name)
             .ok_or_else(|| format!("unknown step `{step_name}`"))?;
-        if !suite_runs_on(target.declared_abi) {
-            return Err(format!(
-                "declared ABI {}.{}.{} is outside suite range",
-                target.declared_abi[0], target.declared_abi[1], target.declared_abi[2]
-            ));
-        }
 
         let mut offered_set = BTreeSet::new();
         for &feature in offered {
-            if !FEATURES.contains(&feature) {
-                return Err(format!("unknown offered feature `{feature}`"));
-            }
             if !offered_set.insert(feature.to_owned()) {
                 return Err(format!("offered feature `{feature}` listed twice"));
-            }
-            if !feature_runs_on(feature, target.declared_abi) {
-                return Err(format!(
-                    "offered feature `{feature}` is below its ABI floor for {}.{}.{}",
-                    target.declared_abi[0], target.declared_abi[1], target.declared_abi[2]
-                ));
             }
         }
 
         let mut absent_set = BTreeSet::new();
         for &feature in absent {
-            if !FEATURES.contains(&feature) {
-                return Err(format!("unknown absent feature `{feature}`"));
-            }
             if !absent_set.insert(feature.to_owned()) {
                 return Err(format!("absent feature `{feature}` listed twice"));
             }
-            if offered_set.contains(feature) {
+        }
+
+        let config = Self {
+            target,
+            platform: platform.into(),
+            step,
+            offered: offered_set,
+            absent: absent_set,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validates target, step bounds, suite ABI range, known feature names,
+    /// offered feature ABI floors, and the complete disjoint feature partition.
+    pub fn validate(&self) -> Result<(), String> {
+        self.target.validate()?;
+        let _ = self.step_name()?;
+        if !suite_runs_on(self.target.declared_abi) {
+            return Err(format!(
+                "declared ABI {}.{}.{} is outside suite range",
+                self.target.declared_abi[0],
+                self.target.declared_abi[1],
+                self.target.declared_abi[2]
+            ));
+        }
+
+        for feature in &self.offered {
+            if !FEATURES.contains(&feature.as_str()) {
+                return Err(format!("unknown offered feature `{feature}`"));
+            }
+            if !feature_runs_on(feature, self.target.declared_abi) {
+                return Err(format!(
+                    "offered feature `{feature}` is below its ABI floor for {}.{}.{}",
+                    self.target.declared_abi[0],
+                    self.target.declared_abi[1],
+                    self.target.declared_abi[2]
+                ));
+            }
+        }
+
+        for feature in &self.absent {
+            if !FEATURES.contains(&feature.as_str()) {
+                return Err(format!("unknown absent feature `{feature}`"));
+            }
+            if self.offered.contains(feature) {
                 return Err(format!("feature `{feature}` is both offered and absent"));
             }
         }
 
-        let all_known: BTreeSet<String> = FEATURES.iter().map(|s| (*s).to_owned()).collect();
-        let declared: BTreeSet<String> = offered_set.union(&absent_set).cloned().collect();
-        if declared != all_known {
-            let missing: Vec<&str> = all_known
-                .difference(&declared)
-                .map(String::as_str)
-                .collect();
+        let missing: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|&feature| !self.offered.contains(feature) && !self.absent.contains(feature))
+            .collect();
+        if !missing.is_empty() {
             return Err(format!(
                 "features neither offered nor absent: {}",
                 missing.join(", ")
             ));
         }
 
-        Ok(Self {
-            target,
-            platform: platform.into(),
-            step,
-            offered: offered_set,
-            absent: absent_set,
-        })
+        Ok(())
     }
 
     pub fn step_name(&self) -> Result<&'static str, String> {
@@ -1286,7 +1306,7 @@ pub fn classify_semantic_scenario(
     layer: Layer,
     config: &SemanticRunnerConfig,
 ) -> Result<Option<SemanticOutcome>, String> {
-    let _ = config.step_name()?;
+    config.validate()?;
     if layer != Layer::Semantic {
         return Err(format!(
             "refused to classify ABI-layer scenario `{}` as semantic",
@@ -1318,7 +1338,8 @@ pub fn classify_semantic_scenario(
 
 /// Runs the semantic selection and accountancy harness against `suite`.
 ///
-/// - Verifies `live_target == config.target` before executing any scenario.
+/// - Validates `config` and verifies `live_target == config.target` before
+///   executing any scenario.
 /// - Never lets any `Layer::Abi` (`call`) scenario enter `execute_semantic`.
 /// - Never tags any `Layer::Abi` scenario as `skipped` or `passed`.
 /// - Records every scenario in the separate [`AccountancyLedger`].
@@ -1331,7 +1352,7 @@ pub fn run_semantic_harness<F>(
 where
     F: FnMut(&ValidatedScenario, &BTreeMap<String, i32>, &SemanticTarget) -> SemanticOutcome,
 {
-    config.target.validate()?;
+    config.validate()?;
     live_target.validate()?;
     if live_target != &config.target {
         return Err(format!(
@@ -1540,7 +1561,7 @@ pub fn derive_index_row_partition(
     suite: &ValidatedSuite,
     config: &SemanticRunnerConfig,
 ) -> Result<IndexRowPartition, String> {
-    let _ = config.step_name()?;
+    config.validate()?;
     let suite_by_id: BTreeMap<&str, &ValidatedScenario> = suite
         .scenarios
         .iter()
