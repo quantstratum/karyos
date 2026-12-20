@@ -32,7 +32,9 @@ use karyos_client::{
     ClientConcurrentPublication, ClientPublication, ClientSubscription, ConflatedSubscription,
     GenerationLink, MessageLimit,
 };
-use karyos_protocol::cnc::{CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamKey};
+use karyos_protocol::cnc::{
+    CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamId, StreamKey,
+};
 use karyos_protocol::lanes::drr::{DrrConfig, MAX_LANES};
 use karyos_protocol::trace_hook::PublicationIdentity;
 use karyos_sys::broadcast::{BroadcastTransmitter, HEADER_LENGTH, broadcast};
@@ -43,8 +45,9 @@ use karyos_sys::counters::{Counter, CounterKeys, KIND_NONE};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{
     Conductor, DeadlineError, DeadlineReport, LogBuffer, LogBufferConfig, LossPolicy, Publication,
-    Role, SealReason, SealState,
+    PublicationMode, Role, SealReason, SealState,
 };
+use karyos_sys::sizing::TermLength;
 use karyos_sys::term::{Generation, TermId};
 #[cfg(target_os = "linux")]
 use karyos_sys::term_bytes::SharedTerms;
@@ -607,6 +610,105 @@ pub struct StreamConfig {
     pub on_required_loss: LossPolicy,
     /// Optional keyed conflation table, fed by a required subscriber.
     pub conflation: Option<ConflationConfig>,
+}
+
+/// Publication mode of a local stream declared with
+/// [`EmbeddedDriver::declare_stream`] (karyos#1476).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPublication {
+    /// One exclusive publication handle with a private cached tail.
+    Exclusive,
+    /// Up to `publishers` concurrent publication handles sharing the active
+    /// term's raw tail.
+    Concurrent {
+        /// Concurrent handles at once, at least 1.
+        publishers: u8,
+        /// Allow concurrent mode on `aarch64` without LSE, where `fetch_add`
+        /// is not a single instruction (SPEC.md §4, ADR-0012).
+        allow_non_lse: bool,
+    },
+}
+
+impl LocalPublication {
+    #[inline]
+    const fn into_publication_mode(self) -> PublicationMode {
+        match self {
+            Self::Exclusive => PublicationMode::Exclusive,
+            Self::Concurrent {
+                publishers,
+                allow_non_lse,
+            } => PublicationMode::Concurrent {
+                publishers,
+                allow_non_lse,
+            },
+        }
+    }
+}
+
+/// Configuration of one local stream for [`EmbeddedDriver::declare_stream`]
+/// (karyos#1476).
+///
+/// Every field type is reachable from `karyos` and `karyos-driver` without
+/// naming internal storage types. The driver draws `initial_term_id` at
+/// random and fixes `schedule_capacity` to `0`, because local streams refuse
+/// a schedule ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalStreamConfig {
+    /// Wire stream identifier written in every frame header.
+    pub stream_id: StreamId,
+    /// Session alias written in every frame header (`karyos:ipc` facade
+    /// requests resolve session `0`).
+    pub session_id: i32,
+    /// Lane of this stream's log buffer.
+    pub lane: Lane,
+    /// Length of every term in bytes: a power of two in `65_536..=1_073_741_824`.
+    pub term_length: u32,
+    /// Spare slots beyond the three rotation slots.
+    pub spare_slots: u8,
+    /// Subscriber registry capacity.
+    pub max_subscribers: u8,
+    /// Maximum frame bytes per fragment.
+    pub mtu: u32,
+    /// Maximum bytes one message may reserve (at most `term_length / 8`).
+    pub max_reserved: u32,
+    /// Commit deadline of claims in nanoseconds; at least `1`.
+    pub claim_deadline: u64,
+    /// Exclusive or concurrent publication mode.
+    pub publication: LocalPublication,
+    /// Allow offers while no subscriber is attached (SPEC.md §4).
+    pub allow_unconnected: bool,
+    /// What happens to a required subscriber whose client is lost
+    /// (SPEC.md §4 `on_required_loss`; quantstratum-docs:
+    /// `karyos/design/required-participant-loss.md`).
+    pub on_required_loss: LossPolicy,
+    /// Optional keyed conflation table, fed by a required subscriber.
+    pub conflation: Option<ConflationConfig>,
+}
+
+impl LocalStreamConfig {
+    fn try_into_stream_config(self) -> Result<StreamConfig, DriverError> {
+        let term_length =
+            TermLength::try_new(self.term_length).map_err(karyos_sys::error::SysError::from)?;
+        Ok(StreamConfig {
+            buffer: LogBufferConfig {
+                term_length,
+                spare_slots: self.spare_slots,
+                max_subscribers: self.max_subscribers,
+                mtu: self.mtu,
+                max_reserved: self.max_reserved,
+                initial_term_id: TermId::new(0),
+                lane: self.lane,
+                session_id: self.session_id,
+                stream_id: self.stream_id.get(),
+                publication: self.publication.into_publication_mode(),
+                claim_deadline: self.claim_deadline,
+                schedule_capacity: 0,
+            },
+            allow_unconnected: self.allow_unconnected,
+            on_required_loss: self.on_required_loss,
+            conflation: self.conflation,
+        })
+    }
 }
 
 /// Names a stream of one [`EmbeddedDriver`]. It is distinct from the wire
@@ -3495,6 +3597,58 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// before anything else is validated; it is logged too.
     pub fn add_stream(&mut self, config: StreamConfig) -> Result<StreamHandle, DriverError> {
         self.add_local_stream(config, false)
+    }
+
+    /// Declares a local stream (control path: allocates its log buffer)
+    /// without naming internal storage types (karyos#1476).
+    ///
+    /// Its `initial_term_id` is drawn at random by the driver (SPEC §4,
+    /// initial state) and its `schedule_capacity` is fixed to `0`.
+    /// Validation, error precedence, error logging and lifecycle match
+    /// [`EmbeddedDriver::add_stream`].
+    ///
+    /// Consumers constructing [`LocalStreamConfig`] obtain `Lane` and
+    /// `StreamId` (and `ConflationConfig`, if used) from `karyos`, never
+    /// from `karyos-client` or internal storage crates.
+    ///
+    /// ```
+    /// use karyos_driver::{DriverError, EmbeddedDriver, LocalStreamConfig, StreamHandle};
+    ///
+    /// pub fn declare_local_stream(
+    ///     driver: &mut EmbeddedDriver,
+    ///     config: LocalStreamConfig,
+    /// ) -> Result<StreamHandle, DriverError> {
+    ///     driver.declare_stream(config)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError::Sys`] when `term_length` is not a power of two
+    /// in `65_536..=1_073_741_824` (logged before any random draw or state
+    /// change), and every configuration, duplicate, capacity or allocation
+    /// error of [`EmbeddedDriver::add_stream`]. No stream is added on error,
+    /// and the refusal is recorded in the error log.
+    pub fn declare_stream(
+        &mut self,
+        config: LocalStreamConfig,
+    ) -> Result<StreamHandle, DriverError> {
+        let key = [
+            u64::from(config.stream_id.get().cast_unsigned()),
+            u64::from(config.session_id.cast_unsigned()),
+        ];
+        match config.try_into_stream_config() {
+            Ok(stream_config) => self.add_local_stream(stream_config, false),
+            Err(error) => {
+                self.diagnostics.error(
+                    &mut self.counters,
+                    crate::diagnostics::ErrorCode::StreamConfigRejected,
+                    key,
+                    &error.to_string(),
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Tests: sets the next application trace point id the instance
@@ -7886,6 +8040,8 @@ mod aggregate_subscriber_tests;
 mod aggregate_tests;
 #[cfg(test)]
 mod initial_term_id_tests;
+#[cfg(test)]
+mod local_stream_config_tests;
 #[cfg(test)]
 mod shared_guard_tests;
 #[cfg(test)]
