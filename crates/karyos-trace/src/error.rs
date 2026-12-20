@@ -52,6 +52,12 @@ pub enum TraceError {
     /// zero-padded, a value past the count, or a reserved bit set.
     #[error("application point metadata is invalid")]
     Metadata,
+    /// A layout version 5 `Publish` sampling declaration is invalid: an
+    /// unknown policy or decision class, `Off`, a zero cadence on `Sampled`,
+    /// a nonzero cadence on `All`, a class that contradicts `root` or
+    /// `parent_span_id`, or nonzero reserved bits or words.
+    #[error("publish sampling declaration is invalid")]
+    SamplingPolicy,
     /// An application point recorded into a journal of another client than
     /// the one that registered it; nothing was appended.
     #[error("the trace point belongs to another client than the journal")]

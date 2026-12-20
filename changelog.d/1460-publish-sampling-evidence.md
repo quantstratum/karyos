@@ -1,0 +1,5 @@
+### Added
+
+- `karyos-trace` can record a publisher's sampling decision in a layout version 5 `Publish` record. `TraceAgent::new_with_sampling_evidence` opts in with a table of 16 pending decisions. `TraceAgent::sampling_evidence_counts` reports evictions, missing or ambiguous decisions and encoding refusals. The default agent still writes version 3 for publications (karyos#1460).
+- Use `PublishSampling` and `SamplingClass` with `encode_publish_record_with_sampling` or `TraceWriter::record_publish_with_sampling`. To retain declarations, use `decode_record_with_sampling` or convert a collector with `TraceCollector::into_sampling_collector`. The resulting `SamplingTraceCollector` returns `CollectedWithSampling`. The ordinary decoder and collector omit the declaration.
+- Upgrade readers before enabling version 5. The alpha.8 decoder rejects it with `TraceError::Version`. A standalone trace export cannot establish the wire stream and session identifiers on its own. No deployed writer opts in through this change.

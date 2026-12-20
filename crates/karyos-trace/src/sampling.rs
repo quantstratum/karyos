@@ -18,7 +18,7 @@ use core::num::NonZeroU32;
 use crate::record::TraceIds;
 
 /// A publication's sampling policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sampling {
     /// Trace nothing this publication creates.
     Off,

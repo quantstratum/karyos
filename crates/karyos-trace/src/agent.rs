@@ -4,15 +4,21 @@
 //! (`quantstratum-docs: karyos/design/trace-data-path.md`, batch p6a): a
 //! [`Sampler`], an [`IdSource`], a [`TraceClock`] and a [`TraceWriter`].
 
+use std::collections::VecDeque;
+
 use karyos_protocol::frame::TraceExtension;
 use karyos_protocol::journal::{Append, Stamp};
 use karyos_protocol::trace_hook::{
     Committed, Delivered, PublicationIdentity, PublishContext, SubscriberIdentity, TraceHook,
 };
 
+use crate::error::TraceError;
 use crate::ids::{BufferedIds, OsRandom, RandomSource};
 use crate::journal::TraceWriter;
-use crate::record::{ObservedTime, Point, PublicationId, SubscriberId, TraceIds, TraceRecord};
+use crate::record::{
+    ObservedTime, Point, PublicationId, PublishSampling, SamplingClass, SubscriberId, TraceIds,
+    TraceRecord,
+};
 use crate::sampling::{Decision, IdSource, Sampler, Sampling};
 use crate::trace_clock::{MonotonicClock, TraceClock};
 
@@ -106,11 +112,175 @@ impl AgentCounts {
     }
 }
 
+/// One of the [`SamplingEvidenceCounts`] counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SamplingEvidenceCounter {
+    /// [`SamplingEvidenceCounts::evicted`].
+    Evicted,
+    /// [`SamplingEvidenceCounts::missing_or_ambiguous`].
+    MissingOrAmbiguous,
+    /// [`SamplingEvidenceCounts::encode_refused`].
+    EncodeRefused,
+}
+
+/// Accounting for an opted-in [`TraceAgent`]'s pending sampling-evidence
+/// table. Counters are checked: a counter that would overflow keeps its
+/// value, never wraps or saturates silently, and the first such counter is
+/// reported in `overflowed` (SPEC.md §14, ADR-0007).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SamplingEvidenceCounts {
+    /// Pending decision entries evicted when the bounded table overflowed.
+    pub evicted: u64,
+    /// `Publish` commits on an opted-in agent whose declaration was missing
+    /// (evicted, repeated commit, foreign extension, mismatched publication
+    /// or lane, or invalidated after a sampler sequence rewind) or ambiguous
+    /// (including a `root` or `parent_span_id` disagreement with the pending
+    /// class), and therefore emitted as a legacy layout version 3 record.
+    pub missing_or_ambiguous: u64,
+    /// Declarations refused before any journal append: failed
+    /// [`PublishSampling`] construction or a typed
+    /// [`TraceError::SamplingPolicy`] from the layout version 5 writer. In
+    /// the latter case the agent emits an ordinary layout version 3 `Publish`
+    /// record if it is otherwise valid.
+    pub encode_refused: u64,
+    /// The first counter that would have overflowed; it stays set.
+    pub overflowed: Option<SamplingEvidenceCounter>,
+}
+
+impl SamplingEvidenceCounts {
+    fn count(&mut self, counter: SamplingEvidenceCounter) {
+        let value = match counter {
+            SamplingEvidenceCounter::Evicted => &mut self.evicted,
+            SamplingEvidenceCounter::MissingOrAmbiguous => &mut self.missing_or_ambiguous,
+            SamplingEvidenceCounter::EncodeRefused => &mut self.encode_refused,
+        };
+        match value.checked_add(1) {
+            Some(next) => *value = next,
+            None => {
+                self.overflowed.get_or_insert(counter);
+            }
+        }
+    }
+}
+
 /// Fresh traces decided by [`TraceHook::on_publish`] whose `Publish` was
 /// not recorded yet. A handle commits a message soon after deciding it, so
 /// a few suffice; past this the oldest is forgotten and its `Publish`
 /// records without the `root` flag, which only narrows a tool's scope.
 const PENDING_ROOTS: usize = 16;
+
+/// Bounded preallocated capacity of the opt-in sampling-evidence table.
+const PENDING_SAMPLING: usize = 16;
+
+/// One outstanding sampling decision awaiting its `Publish` commit, bound to
+/// the exact four-field `EXT` identity and [`PublishContext`] (full
+/// [`PublicationIdentity`] and [`karyos_protocol::frame::Lane`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSampling {
+    ids: TraceIds,
+    context: PublishContext,
+    sampling: PublishSampling,
+}
+
+/// Opt-in publisher-declared sampling-evidence state owned by a
+/// [`TraceAgent`]. Allocated once on construction only for opted-in agents.
+#[derive(Debug)]
+struct SamplingEvidence {
+    pending: VecDeque<PendingSampling>,
+    /// Monotonic high-water mark of [`Sampler::next_message_id`], used to
+    /// detect sequence rewinds or repeats after `*sampler_mut() =
+    /// Sampler::resume(...)`.
+    high_water_mark: u64,
+    counts: SamplingEvidenceCounts,
+}
+
+impl SamplingEvidence {
+    fn new(next_message_id: u64) -> Self {
+        Self {
+            pending: VecDeque::with_capacity(PENDING_SAMPLING),
+            high_water_mark: next_message_id,
+            counts: SamplingEvidenceCounts::default(),
+        }
+    }
+
+    fn record_decision(
+        &mut self,
+        ids: TraceIds,
+        context: PublishContext,
+        policy: Sampling,
+        class: SamplingClass,
+    ) {
+        match PublishSampling::new(policy, class) {
+            Ok(sampling) => self.insert(ids, context, sampling),
+            Err(_) => self.counts.count(SamplingEvidenceCounter::EncodeRefused),
+        }
+    }
+
+    fn insert(&mut self, ids: TraceIds, context: PublishContext, sampling: PublishSampling) {
+        // If an entry with the exact same `TraceIds` is already pending,
+        // both are ambiguous: drop the existing entry and refuse to store
+        // the duplicate so commit falls back to legacy version 3.
+        let mut duplicate = false;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self
+                .pending
+                .get(index)
+                .is_some_and(|entry| entry.ids == ids)
+            {
+                let _ = self.pending.remove(index);
+                duplicate = true;
+            } else {
+                index += 1;
+            }
+        }
+        if duplicate {
+            return;
+        }
+        if self.pending.len() == PENDING_SAMPLING {
+            let _ = self.pending.pop_front();
+            self.counts.count(SamplingEvidenceCounter::Evicted);
+        }
+        self.pending.push_back(PendingSampling {
+            ids,
+            context,
+            sampling,
+        });
+    }
+
+    fn take(&mut self, ids: TraceIds, context: PublishContext) -> Option<PublishSampling> {
+        let mut found = None;
+        let mut matches = 0usize;
+        let mut context_mismatch = false;
+        let mut index = 0;
+        while index < self.pending.len() {
+            if self
+                .pending
+                .get(index)
+                .is_some_and(|entry| entry.ids == ids)
+            {
+                if let Some(entry) = self.pending.remove(index) {
+                    if entry.context == context {
+                        found = Some(entry.sampling);
+                    } else {
+                        context_mismatch = true;
+                    }
+                    matches += 1;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if matches == 1 && !context_mismatch {
+            found
+        } else {
+            self.counts
+                .count(SamplingEvidenceCounter::MissingOrAmbiguous);
+            None
+        }
+    }
+}
 
 /// The trace hook of one client handle. It owns its journal's writer; its
 /// clock's domain is the writer's collection clock.
@@ -128,6 +298,9 @@ pub struct TraceAgent<R = OsRandom, C = MonotonicClock> {
     counts: AgentCounts,
     /// `(trace_id, span_id)` of fresh traces awaiting their `Publish`.
     roots: Vec<([u64; 2], u64)>,
+    /// Opt-in layout version 5 sampling-evidence table; `None` for default
+    /// writers.
+    sampling_evidence: Option<SamplingEvidence>,
 }
 
 impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
@@ -136,6 +309,9 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
     /// collection clock must be `clock`'s domain: every stamp is taken from
     /// `clock`, so with another collection clock every record is refused
     /// and counted in [`AgentCounts::refused`].
+    ///
+    /// Emits default layout version 3 records and allocates no sampling
+    /// evidence table.
     #[must_use]
     pub fn new(policy: Sampling, ids: BufferedIds<R>, clock: C, writer: TraceWriter) -> Self {
         Self {
@@ -145,6 +321,35 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
             writer,
             counts: AgentCounts::default(),
             roots: Vec::with_capacity(PENDING_ROOTS),
+            sampling_evidence: None,
+        }
+    }
+
+    /// An opted-in agent that attaches publisher-declared layout version 5
+    /// [`PublishSampling`] evidence to `Publish` records when an exact
+    /// decision match is available, falling back to legacy version 3 on any
+    /// miss or ambiguity (control path).
+    ///
+    /// Preallocates a bounded 16-entry pending table on construction so the
+    /// data path allocates nothing. Enable only after every reader of this
+    /// journal decodes layout version 5.
+    #[must_use]
+    pub fn new_with_sampling_evidence(
+        policy: Sampling,
+        ids: BufferedIds<R>,
+        clock: C,
+        writer: TraceWriter,
+    ) -> Self {
+        let sampler = Sampler::new(policy);
+        let evidence = SamplingEvidence::new(sampler.next_message_id());
+        Self {
+            sampler,
+            ids,
+            clock,
+            writer,
+            counts: AgentCounts::default(),
+            roots: Vec::with_capacity(PENDING_ROOTS),
+            sampling_evidence: Some(evidence),
         }
     }
 
@@ -157,6 +362,13 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
     #[must_use]
     pub fn counts(&self) -> AgentCounts {
         self.counts
+    }
+
+    /// Sampling-evidence accounting for an opted-in agent, or `None` for a
+    /// default agent constructed with [`TraceAgent::new`].
+    #[must_use]
+    pub fn sampling_evidence_counts(&self) -> Option<SamplingEvidenceCounts> {
+        self.sampling_evidence.as_ref().map(|e| e.counts)
     }
 
     /// The clock.
@@ -182,6 +394,35 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
             Err(_) => self.counts.count(AgentCounter::Refused),
         }
     }
+
+    fn record_publish_with_sampling(
+        &mut self,
+        record: TraceRecord,
+        sampling: PublishSampling,
+        observed: ObservedTime,
+    ) {
+        let collected = Stamp {
+            time: observed.time,
+            clock: observed.clock,
+            epoch: observed.epoch,
+        };
+        match self
+            .writer
+            .record_publish_with_sampling(&record, sampling, collected)
+        {
+            Ok(Append::Stored { .. }) => self.counts.count(AgentCounter::Stored),
+            Ok(Append::Dropped { .. }) => self.counts.count(AgentCounter::Dropped),
+            Err(TraceError::SamplingPolicy) => {
+                if let Some(evidence) = self.sampling_evidence.as_mut() {
+                    evidence
+                        .counts
+                        .count(SamplingEvidenceCounter::EncodeRefused);
+                }
+                self.record(record, observed);
+            }
+            Err(_) => self.counts.count(AgentCounter::Refused),
+        }
+    }
 }
 
 impl<R: RandomSource, C: TraceClock> TraceHook for TraceAgent<R, C>
@@ -191,10 +432,25 @@ where
     fn on_publish(
         &mut self,
         incoming: Option<&TraceExtension>,
-        _message: &PublishContext,
+        message: &PublishContext,
     ) -> Option<TraceExtension> {
         // No context, or one whose trace id is zero: a fresh trace.
         let fresh = incoming.is_none_or(|ext| ext.trace_id == [0, 0]);
+        // Detect sampler replacement with a rewound message-id sequence
+        // before deciding, conservatively invalidating pre-rewind entries.
+        let rewound = if let Some(evidence) = self.sampling_evidence.as_mut() {
+            let current_next = self.sampler.next_message_id();
+            if current_next < evidence.high_water_mark {
+                evidence.pending.clear();
+                true
+            } else {
+                evidence.high_water_mark = current_next;
+                false
+            }
+        } else {
+            false
+        };
+        let policy = self.sampler.policy();
         match self
             .sampler
             .decide(incoming.map(|ext| TraceIds::from(*ext)), &mut self.ids)
@@ -206,6 +462,20 @@ where
                     }
                     self.roots.push((ids.trace_id, ids.span_id));
                 }
+                if let Some(evidence) = self.sampling_evidence.as_mut() {
+                    let after_next = self.sampler.next_message_id();
+                    if !rewound && ids.message_id >= evidence.high_water_mark {
+                        evidence.high_water_mark = after_next;
+                        let class = if fresh {
+                            SamplingClass::RootSelected
+                        } else {
+                            SamplingClass::ChildForced
+                        };
+                        evidence.record_decision(ids, *message, policy, class);
+                    } else if after_next > evidence.high_water_mark {
+                        evidence.high_water_mark = after_next;
+                    }
+                }
                 Some(TraceExtension::from(ids))
             }
             Decision::Untraced | Decision::IdsUnavailable | Decision::MessageIdsExhausted => None,
@@ -214,6 +484,13 @@ where
 
     fn on_committed(&mut self, ext: &TraceExtension, at: &Committed) {
         let observed = self.clock.now();
+        // Legacy `self.roots` stays keyed by `(trace_id, span_id)` so default
+        // layout version 3 `root` semantics are preserved unchanged. When an
+        // opt-in agent sees a `PublishContext` mismatch on commit, `evidence.take`
+        // refuses layout version 5 and invalidates the pending entry because a
+        // fallback cannot attest the mismatched declaration for a different
+        // publication or lane; the emitted v3 record therefore matches
+        // `TraceAgent::new` identically without carrying sampling evidence.
         let pending = self
             .roots
             .iter()
@@ -221,21 +498,51 @@ where
         if let Some(index) = pending {
             let _ = self.roots.remove(index);
         }
-        self.record(
-            TraceRecord {
-                point: Point::Publish,
-                publication: at.publication.into(),
-                lane: at.lane.get(),
-                position: at.position,
-                ids: TraceIds::from(*ext),
-                observed,
-                subscriber: None,
-                packet: None,
-                network: None,
-                root: pending.is_some(),
-            },
+        let ids = TraceIds::from(*ext);
+        let root = pending.is_some();
+        let record = TraceRecord {
+            point: Point::Publish,
+            publication: at.publication.into(),
+            lane: at.lane.get(),
+            position: at.position,
+            ids,
             observed,
-        );
+            subscriber: None,
+            packet: None,
+            network: None,
+            root,
+        };
+        let commit_context = PublishContext {
+            publication: at.publication,
+            lane: at.lane,
+        };
+        let sampling = match self.sampling_evidence.as_mut() {
+            Some(evidence) => {
+                if self.sampler.next_message_id() < evidence.high_water_mark {
+                    evidence.pending.clear();
+                }
+                match evidence.take(ids, commit_context) {
+                    Some(sampling)
+                        if sampling.matches_publish_context(root, ids.parent_span_id) =>
+                    {
+                        Some(sampling)
+                    }
+                    Some(_) => {
+                        evidence
+                            .counts
+                            .count(SamplingEvidenceCounter::MissingOrAmbiguous);
+                        None
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        if let Some(sampling) = sampling {
+            self.record_publish_with_sampling(record, sampling, observed);
+        } else {
+            self.record(record, observed);
+        }
     }
 
     fn on_delivered(&mut self, ext: &TraceExtension, at: &Delivered) {
