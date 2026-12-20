@@ -20,7 +20,7 @@ use crate::error::ClientError;
 use crate::generation::{
     End, GenerationLink, Next, Retired, RetiredHandle, Successor, representable,
 };
-use crate::guarded::{Admission, GuardBinding};
+use crate::guarded::{Admission, GuardBinding, RateRefund};
 use crate::link::{Export, Lease, Origin};
 use crate::trace::{PublishTrace, TraceDecision};
 
@@ -189,26 +189,6 @@ pub struct ClientClaim<'a, T: TermBytes = HeapTerms> {
     /// The rate copy's token the claim took, given back unless its commit
     /// is accepted.
     refund: RateRefund<'a>,
-}
-
-/// The rate copy's token of a claim: dropped armed, it is refunded, so an
-/// aborted, dropped or deadline-aborted claim keeps no token (G-e3).
-#[derive(Debug)]
-struct RateRefund<'a>(Option<&'a mut GuardBinding>);
-
-impl RateRefund<'_> {
-    /// The claim was accepted: its token stays spent.
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RateRefund<'_> {
-    fn drop(&mut self) {
-        if let Some(binding) = self.0.take() {
-            binding.refund_rate();
-        }
-    }
 }
 
 impl<T: TermBytes> ClientClaim<'_, T> {
@@ -879,7 +859,7 @@ impl<T: TermBytes> ClientPublication<T> {
                 lane,
                 base,
                 trace,
-                refund: RateRefund(guard.filter(|binding| binding.has_rate())),
+                refund: RateRefund::new(guard),
             }),
             SysClaimOutcome::BackPressured => ClaimOutcome::BackPressured,
             SysClaimOutcome::AdminAction => ClaimOutcome::AdminAction,

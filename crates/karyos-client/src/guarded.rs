@@ -582,6 +582,32 @@ impl GuardBinding {
     }
 }
 
+/// The rate copy's token of a claim: dropped armed, it is refunded, so an
+/// aborted, dropped or deadline-aborted claim keeps no token (G-e3).
+#[derive(Debug)]
+pub(crate) struct RateRefund<'a>(Option<&'a mut GuardBinding>);
+
+impl<'a> RateRefund<'a> {
+    /// Arms a refund when `guard` keeps a rate copy.
+    #[must_use]
+    pub(crate) fn new(guard: Option<&'a mut GuardBinding>) -> Self {
+        Self(guard.filter(|binding| binding.has_rate()))
+    }
+
+    /// The claim was accepted: its token stays spent.
+    pub(crate) fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RateRefund<'_> {
+    fn drop(&mut self) {
+        if let Some(binding) = self.0.take() {
+            binding.refund_rate();
+        }
+    }
+}
+
 /// Whether `kind` is a message's final record, which releases its
 /// reservation.
 const fn is_message(kind: Kind) -> bool {
