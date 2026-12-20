@@ -2349,6 +2349,13 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     /// set, for a failure message.
     #[cfg(test)]
     nak_log: Vec<String>,
+    /// Test only: number of `applied_close` calls on this sender role.
+    #[cfg(test)]
+    applied_close_calls: std::sync::atomic::AtomicU64,
+    /// Test only: number of outbound entries inspected by `applied_close` on
+    /// this sender role.
+    #[cfg(test)]
+    applied_close_scans: std::sync::atomic::AtomicU64,
 }
 
 /// The driver settings a publication's membership follows: the receivers'
@@ -2531,6 +2538,10 @@ pub(super) fn roles<T: StreamTerms>(
             ignore_naks_of: None,
             #[cfg(test)]
             nak_log: Vec::new(),
+            #[cfg(test)]
+            applied_close_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            applied_close_scans: std::sync::atomic::AtomicU64::new(0),
         },
         ReceiverRole {
             key_generation,
@@ -9476,9 +9487,22 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Returns `Some(0)` when a corrupt guard word closed the gate without
     /// a valid epoch to publish.
     fn applied_close(&self, endpoint: EndpointId, alias: Alias) -> Option<u64> {
-        self.publications
+        let index = self
+            .publications
             .iter()
-            .find(|outbound| outbound.serves(endpoint) && outbound.alias() == alias)
+            .position(|outbound| outbound.serves(endpoint) && outbound.alias() == alias);
+        #[cfg(test)]
+        {
+            let scanned = index.map_or(self.publications.len(), |idx| idx.saturating_add(1));
+            self.applied_close_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.applied_close_scans.fetch_add(
+                u64::try_from(scanned).unwrap_or(u64::MAX),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        index
+            .and_then(|idx| self.publications.get(idx))
             .filter(|outbound| outbound_guard_closed(outbound))
             .and_then(|outbound| Some(outbound.guard_gate()?.applied_epoch()))
     }
@@ -9501,9 +9525,13 @@ impl<T: StreamTerms> SenderRole<T> {
     /// class, karyos#1483), or for an authenticated publication its abort is
     /// pending or it is marked terminal.
     fn incarnation_aborting(&self, endpoint: EndpointId, alias: Alias) -> bool {
-        if self.applied_close(endpoint, alias).is_some() {
-            return true;
-        }
+        self.applied_close(endpoint, alias).is_some()
+            || self.authenticated_incarnation_aborting(endpoint, alias)
+    }
+
+    /// Whether the authenticated publication `alias` on `endpoint` has a
+    /// pending abort or is marked terminal for its current session identity.
+    fn authenticated_incarnation_aborting(&self, endpoint: EndpointId, alias: Alias) -> bool {
         let Some(index) = self.publication_auth_index(endpoint, alias) else {
             return false;
         };
@@ -11069,6 +11097,30 @@ impl<T: StreamTerms> SenderRole<T> {
         self.clock = clock;
     }
 
+    /// Resets and returns `(applied_close_calls, applied_close_scans)` on this
+    /// sender role (tests).
+    #[cfg(test)]
+    pub(super) fn take_applied_close_stats(&self) -> (u64, u64) {
+        (
+            self.applied_close_calls
+                .swap(0, std::sync::atomic::Ordering::Relaxed),
+            self.applied_close_scans
+                .swap(0, std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// The sender role's completed duty cycle count (tests).
+    #[cfg(test)]
+    pub(super) fn duty_cycles(&self) -> u64 {
+        self.cycle
+    }
+
+    /// The sender role's current repair round-robin cursor (tests).
+    #[cfg(test)]
+    pub(super) fn repair_cursor(&self) -> usize {
+        self.repair_cursor
+    }
+
     /// The receiver ids the bindings of `alias` learned from their SMs
     /// (tests).
     #[cfg(test)]
@@ -11842,7 +11894,9 @@ impl<T: StreamTerms> SenderRole<T> {
             // pending jobs are cancelled with no outcome; what the backend
             // holds keeps its storage leases until released (design,
             // Session abort, sender step 2).
-            if self.incarnation_aborting(endpoint, alias) {
+            if outbound_guard_closed(outbound)
+                || self.authenticated_incarnation_aborting(endpoint, alias)
+            {
                 let cancelled = self
                     .publications
                     .get_mut(index)

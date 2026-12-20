@@ -2940,3 +2940,910 @@ fn a_closed_trusted_guarded_publication_emits_no_eos_or_controls_during_remove_p
     run(false, false);
     run(false, true);
 }
+
+/// Decoded DATA record extracted from a transmitted `DataBatch` datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecodedDataFrame {
+    endpoint: EndpointId,
+    destination: SocketAddr,
+    alias: Alias,
+    lane: Lane,
+    term_id: karyos_sys::term::TermId,
+    term_offset: u32,
+    extent: u32,
+    payload: Vec<u8>,
+}
+
+/// Decodes every `Data` record from every `DataBatch` datagram in `frames`,
+/// validating each datagram against the publication term parameters and the
+/// batch's `(session_id, stream_id)` alias.
+fn decode_data_frames(frames: &[WireFrame]) -> Vec<DecodedDataFrame> {
+    use karyos_sys::receive::{FrameKind, ImageParams, Item, ValidatedDatagram};
+
+    let mut out = Vec::new();
+    for frame in frames {
+        let Ok(Datagram::DataBatch(batch)) = classify(&frame.bytes) else {
+            continue;
+        };
+        let term = publication(frame.endpoint).term;
+        let term_length = karyos_sys::sizing::TermLength::try_new(term.term_length).unwrap();
+        let params = ImageParams::new(
+            batch.alias().session_id,
+            batch.alias().stream_id,
+            1,
+            term_length,
+            term.mtu,
+        )
+        .unwrap();
+        let validated = ValidatedDatagram::parse(batch.bytes(), &params).unwrap();
+        for item in validated.items() {
+            let Item::Frame(data) = item else {
+                panic!("unexpected heartbeat item inside DataBatch: {item:?}");
+            };
+            assert_eq!(data.kind(), FrameKind::Data);
+            assert_eq!(data.lane(), batch.lane());
+            let header_len = usize::try_from(data.image_word0().flags().header_length()).unwrap();
+            let payload = data.body()[header_len - 8..].to_vec();
+            out.push(DecodedDataFrame {
+                endpoint: frame.endpoint,
+                destination: frame.destination,
+                alias: batch.alias(),
+                lane: data.lane(),
+                term_id: data.term_id(),
+                term_offset: data.term_offset(),
+                extent: data.extent(),
+                payload,
+            });
+        }
+    }
+    out
+}
+
+/// Returns the alias carried by a trusted `WireFrame` (DATA, Heartbeat, or
+/// Control), if any.
+fn trusted_frame_alias(frame: &WireFrame) -> Option<Alias> {
+    match classify(&frame.bytes) {
+        Ok(Datagram::DataBatch(batch) | Datagram::Heartbeat(batch)) => Some(batch.alias()),
+        Ok(Datagram::Control(_)) => frame.control_alias(),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+/// Builds a `DecodedDataFrame` for a single 1000-byte payload frame on lane 0
+/// of the default test publication term.
+fn expected_data_frame(alias: Alias, term_offset: u32, payload: &[u8]) -> DecodedDataFrame {
+    let term = publication(ENDPOINT).term;
+    DecodedDataFrame {
+        endpoint: ENDPOINT,
+        destination: destination(),
+        alias,
+        lane: Lane::ZERO,
+        term_id: karyos_sys::term::TermId::new(u32::try_from(term.initial_term_id).unwrap()),
+        term_offset,
+        extent: 1056,
+        payload: payload.to_vec(),
+    }
+}
+
+/// Builds a test `PublicationAuth` for `(ENDPOINT, alias, identity)` using
+/// static channel and pairwise test keys.
+fn test_publication_auth(
+    alias: Alias,
+    identity: karyos_protocol::network::Identity,
+) -> super::super::publish_auth::PublicationAuth {
+    let channel = crate::wire_keys::parse(
+        "3-1.key",
+        b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=1111111111111111111111111111111111111111111111111111111111111111\nchannel_id=7\nstream_id=6\n",
+    )
+    .unwrap();
+    let pair = crate::wire_keys::parse(
+        "9-1.key",
+        b"format=karyos-wire-key-v1\nkey_id=9\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=2222222222222222222222222222222222222222222222222222222222222222\nreceiver_id=66\npublisher_id=5\n",
+    )
+    .unwrap();
+    super::super::publish_auth::PublicationAuth::new(
+        ENDPOINT,
+        alias,
+        identity,
+        1,
+        &channel,
+        &[&[&pair]],
+    )
+    .unwrap()
+}
+
+/// Verifies a signed `SESSION_ABORT` datagram against `verifier` and checks
+/// every decoded field of `SessionAbort`.
+fn assert_signed_abort(
+    frame: &WireFrame,
+    key_id: u32,
+    verifier: &crate::authority::Ed25519Verifier,
+    expected: karyos_protocol::network::authenticated::SessionAbort,
+) {
+    use karyos_protocol::network::authenticated::AuthControl;
+    use karyos_protocol::protection::signed::{SignedBinding, SignedDomain, open_signed};
+
+    assert_eq!(frame.endpoint, ENDPOINT);
+    assert_eq!(frame.destination, destination());
+    let binding = SignedBinding {
+        domain: SignedDomain::SessionAbort,
+        party_epoch: 0,
+        session_id: expected.alias.session_id,
+        stream_id: expected.alias.stream_id,
+        key_id,
+    };
+    let opened = open_signed(&frame.bytes, &binding, verifier).unwrap();
+    let body = &frame.bytes[opened.start..opened.start + opened.body];
+    let decoded = AuthControl::decode(body).unwrap();
+    let AuthControl::Abort(abort) = decoded else {
+        panic!("expected AuthControl::Abort, got {decoded:?}");
+    };
+    assert_eq!(abort, expected);
+}
+
+/// Multi-publication test harness with `count` guarded publications on
+/// distinct aliases and identities sharing one `SenderRole` and
+/// `ScriptedSocket`.
+struct MultiPubHarness {
+    sender: super::super::SenderRole,
+    receiver: super::super::ReceiverRole,
+    halves: Halves,
+    frames: Arc<Mutex<Vec<WireFrame>>>,
+    aliases: Vec<Alias>,
+    identities: Vec<karyos_protocol::network::Identity>,
+    words: Vec<Arc<karyos_client::HeapWords>>,
+    cells: Vec<Arc<AppliedEpoch>>,
+    logs: Vec<super::super::super::data::testing::TestLog>,
+}
+
+impl MultiPubHarness {
+    fn new(pub_count: usize) -> Self {
+        let config = AgentConfig::default();
+        let (mut sender, mut receiver) = super::super::roles(&config).unwrap();
+        let peer = destination();
+        let ring_cap = pub_count.saturating_mul(2).max(16).next_power_of_two();
+        let (replies, _keep) =
+            super::super::ring::ring::<AgentEvent<OsSocket>>(NonZeroUsize::new(ring_cap).unwrap());
+
+        let mut aliases = Vec::with_capacity(pub_count);
+        let mut identities = Vec::with_capacity(pub_count);
+        let mut words = Vec::with_capacity(pub_count);
+        let mut cells = Vec::with_capacity(pub_count);
+        let mut logs = Vec::with_capacity(pub_count);
+
+        for i in 0..pub_count {
+            let pub_alias = Alias {
+                session_id: alias().session_id,
+                stream_id: alias().stream_id + i32::try_from(i).unwrap(),
+            };
+            let pub_identity = karyos_protocol::network::Identity {
+                driver_id: identity().driver_id,
+                registration_id: identity().registration_id + u64::try_from(i).unwrap(),
+                incarnation: 1,
+            };
+            let mut pub_spec = publication(ENDPOINT);
+            pub_spec.alias = pub_alias;
+            pub_spec.identity = pub_identity;
+
+            let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+            word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+            assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+            let cell = Arc::new(AppliedEpoch::new());
+
+            let (path, log) = super::super::super::data::testing::outbound(
+                ENDPOINT,
+                pub_alias,
+                peer,
+                pub_spec.term,
+                1,
+                true,
+            );
+            let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+                reply: replies.reserve().unwrap(),
+                publication: pub_spec,
+                outbound: path,
+                guard: Some(super::super::super::data::GuardSpec {
+                    lease: None,
+                    handoff_bound: 0,
+                    word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
+                    cell: Arc::clone(&cell),
+                    epoch: 2,
+                    empty_since: None,
+                    rate: None,
+                    reserve: None,
+                    policy: None,
+                    frontier: Default::default(),
+                }),
+                roles: None,
+            });
+            assert!(matches!(
+                added,
+                Some((_, AgentEvent::PublicationAdded { .. }))
+            ));
+            let published = receiver.command(AgentCommand::<OsSocket>::AddPublishedAlias {
+                reply: replies.reserve().unwrap(),
+                endpoint: ENDPOINT,
+                alias: pub_alias,
+            });
+            assert!(matches!(
+                published,
+                Some((_, AgentEvent::Configured { accepted: true, .. }))
+            ));
+
+            aliases.push(pub_alias);
+            identities.push(pub_identity);
+            words.push(word);
+            cells.push(cell);
+            logs.push(log);
+        }
+
+        let socket = ScriptedSocket::new();
+        let observer = socket.observer();
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&frames);
+        observer.set_send_hook(Box::new(move |route, datagrams| {
+            let mut log = recorded.lock().unwrap();
+            for datagram in datagrams {
+                log.push(WireFrame {
+                    endpoint: ENDPOINT,
+                    destination: route.address(),
+                    bytes: datagram.to_vec(),
+                });
+            }
+        }));
+        for _ in 0..4096 {
+            observer.push_send(SendResult::Sent {
+                sent: 1,
+                error: None,
+            });
+        }
+        let instance = InstanceId::new(std::num::NonZeroU32::new(1).unwrap());
+        let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
+        let (tx, _rx) = endpoint.split().unwrap();
+        let halves: Halves = vec![(ENDPOINT, Half::Tx(Box::new(tx)))];
+
+        Self {
+            sender,
+            receiver,
+            halves,
+            frames,
+            aliases,
+            identities,
+            words,
+            cells,
+            logs,
+        }
+    }
+
+    fn receive_control(&mut self, control: &Control, now: u64) {
+        let (events, _keep) = event_ring();
+        let mut rx = intake(&mut self.receiver, &events, now);
+        rx.bytes_in(destination(), &encoded(control));
+    }
+
+    fn duty(&mut self, now: u64) -> u32 {
+        self.sender.duty(&mut self.halves, now).unwrap()
+    }
+
+    fn frame_count(&self) -> usize {
+        self.frames.lock().unwrap().len()
+    }
+
+    fn frames_since(&self, start: usize) -> Vec<WireFrame> {
+        self.frames.lock().unwrap()[start..].to_vec()
+    }
+
+    /// Establishes all publications on distinct aliases, spacing challenges
+    /// under the default 20/s answer rate, and returns the timestamp after
+    /// the last establishment step.
+    fn establish_all(&mut self, start_ns: u64) -> u64 {
+        let _ = self.duty(start_ns);
+        let spacing_ns = 60_000_000u64;
+        for i in 0..self.aliases.len() {
+            let t = start_ns + (u64::try_from(i).unwrap() + 1) * spacing_ns;
+            let challenge = Control::Challenge(RspChallenge {
+                alias: self.aliases[i],
+                identity: self.identities[i],
+                challenge: ChallengeBlock {
+                    receiver_boot_id: RECEIVER_BOOT,
+                    nonce: [100 + u64::try_from(i).unwrap(), 200],
+                },
+            });
+            self.receive_control(&challenge, t);
+            let _ = self.duty(t);
+
+            let mut status = sm_status(RECEIVER_BOOT, 0);
+            status.alias = self.aliases[i];
+            status.identity = self.identities[i];
+            self.receive_control(&Control::Status(status), t + 1);
+            let _ = self.duty(t + 1);
+            assert_eq!(self.sender.bound_receivers(self.aliases[i]), vec![Some(1)]);
+        }
+        start_ns + (u64::try_from(self.aliases.len()).unwrap() + 1) * spacing_ns
+    }
+
+    fn nak(&mut self, pub_index: usize, start: u64, length: u32, now: u64) {
+        let control = Control::Nak(Nak {
+            alias: self.aliases[pub_index],
+            identity: self.identities[pub_index],
+            receiver: Receiver {
+                receiver_boot_id: RECEIVER_BOOT,
+                receiver_id: 1,
+            },
+            range: karyos_protocol::network::NakRange {
+                lane: Lane::ZERO,
+                start,
+                length,
+            },
+        });
+        self.receive_control(&control, now);
+    }
+}
+
+/// karyos#1483 (PR #1488): `SenderRole::serve_repairs` already holds the
+/// `&Outbound` at `self.publications[index]` for each publication in its loop,
+/// so checking guard closure directly avoids re-scanning `self.publications`
+/// via `applied_close` on idle trusted publications (note that authenticated
+/// publications still scan `self.publication_auth` by `(endpoint, alias)`).
+/// Over `PUB_COUNT` idle trusted publications on distinct aliases, one idle
+/// duty cycle must perform zero `applied_close` calls and zero outbound scans
+/// rather than `PUB_COUNT` calls and `PUB_COUNT * (PUB_COUNT + 1) / 2` scans.
+#[test]
+fn idle_serve_repairs_does_not_rescan_outbound_entries_via_applied_close() {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    const PUB_COUNT: usize = 24;
+    let mut harness = MultiPubHarness::new(PUB_COUNT);
+    let t_ctrl1 = harness.establish_all(T0);
+
+    // Nonempty repair control 1: prove `serve_repairs` actively serves a
+    // valid NAK for an open publication on the last alias, verifying exact
+    // alias, term, range, and payload for both first send and repair.
+    let last = PUB_COUNT - 1;
+    let payload_last_first = [0x5Au8; 1000];
+    let _ = harness.logs[last].publications[0]
+        .append(&payload_last_first, AppendOptions::default())
+        .unwrap();
+    let before_first = harness.frame_count();
+    let _ = harness.duty(t_ctrl1);
+    let first_data = decode_data_frames(&harness.frames_since(before_first));
+    assert_eq!(
+        first_data,
+        vec![expected_data_frame(
+            harness.aliases[last],
+            0,
+            &payload_last_first
+        )],
+        "control 1 must transmit exact first DATA for the last alias before testing repair"
+    );
+
+    let before_repair = harness.frame_count();
+    let counters_before_repair = harness.sender.counters();
+    harness.nak(last, 0, 1056, t_ctrl1 + 1_000);
+    let _ = harness.duty(t_ctrl1 + 1_000);
+    let repair_data = decode_data_frames(&harness.frames_since(before_repair));
+    assert_eq!(
+        repair_data,
+        vec![expected_data_frame(
+            harness.aliases[last],
+            0,
+            &payload_last_first
+        )],
+        "control 1 must emit exact repair DATA for the open last alias"
+    );
+    assert_eq!(
+        harness.sender.counters().naks,
+        counters_before_repair.naks + 1
+    );
+    assert_eq!(
+        harness.sender.counters().repairs,
+        counters_before_repair.repairs + 1
+    );
+
+    // Run one settling duty so no periodic heartbeats or controls are due,
+    // then measure a single strictly idle duty cycle across all PUB_COUNT
+    // trusted publications with zero pending work.
+    let t_settle = t_ctrl1 + 2_000;
+    let _ = harness.duty(t_settle);
+
+    let _ = harness.sender.take_applied_close_stats();
+    let cycles_before = harness.sender.duty_cycles();
+    let cursor_before = harness.sender.repair_cursor();
+    let frames_before_idle = harness.frame_count();
+    let counters_before_idle = harness.sender.counters();
+
+    let t_idle = t_settle + 1_000;
+    let idle_work = harness.duty(t_idle);
+    let (measured_calls, measured_scans) = harness.sender.take_applied_close_stats();
+
+    // Prove the idle duty actually executed `serve_repairs` with zero work.
+    assert_eq!(harness.sender.publications.len(), PUB_COUNT);
+    assert_eq!(idle_work, 0, "idle duty must perform zero work");
+    assert_eq!(
+        harness.sender.duty_cycles(),
+        cycles_before + 1,
+        "idle duty must advance sender duty cycle count"
+    );
+    assert_eq!(
+        harness.sender.repair_cursor(),
+        (cursor_before + 1) % PUB_COUNT,
+        "idle duty must step serve_repairs cursor"
+    );
+    assert!(
+        harness.frames_since(frames_before_idle).is_empty(),
+        "idle duty must emit zero wire frames"
+    );
+    assert_eq!(
+        harness.sender.counters(),
+        counters_before_idle,
+        "idle duty must leave sender counters unchanged"
+    );
+
+    // Nonempty repair control 2: queue repairs on both publication 0 (open)
+    // and publication `last` (closed), then prove the closed publication
+    // cancels its queued repair and emits zero frames after closure while
+    // the open sibling still serves its exact queued repair.
+    let t_ctrl2 = t_idle + 1_000;
+    let payload_first = [0xA5u8; 1000];
+    let payload_last_second = [0x3Cu8; 1000];
+    let _ = harness.logs[0].publications[0]
+        .append(&payload_first, AppendOptions::default())
+        .unwrap();
+    let _ = harness.logs[last].publications[0]
+        .append(&payload_last_second, AppendOptions::default())
+        .unwrap();
+    let before_ctrl2_first = harness.frame_count();
+    let _ = harness.duty(t_ctrl2);
+    let ctrl2_first_data = decode_data_frames(&harness.frames_since(before_ctrl2_first));
+    assert_eq!(
+        ctrl2_first_data,
+        vec![
+            expected_data_frame(harness.aliases[0], 0, &payload_first),
+            expected_data_frame(harness.aliases[last], 1056, &payload_last_second),
+        ],
+        "control 2 must transmit exact first DATA for both publication 0 and publication last"
+    );
+
+    let saved_budget = harness.sender.repair.budget;
+    harness.sender.repair.budget.loads = 0;
+
+    let counters_before_queue = harness.sender.counters();
+    harness.nak(0, 0, 1056, t_ctrl2 + 1_000);
+    harness.nak(last, 1056, 1056, t_ctrl2 + 1_000);
+    let _ = harness.duty(t_ctrl2 + 1_000);
+    assert_eq!(
+        harness.sender.counters().naks,
+        counters_before_queue.naks + 2
+    );
+    assert_eq!(
+        harness.sender.counters().repairs,
+        counters_before_queue.repairs
+    );
+
+    let before_close = harness.frame_count();
+    let closed = karyos_sys::guard::close(&harness.words[last].words()[0]).unwrap();
+    assert_eq!(closed, karyos_sys::guard::Closed::Now { epoch: 3 });
+    let _ = harness.duty(t_ctrl2 + 2_000);
+    assert_eq!(harness.cells[last].try_read().unwrap().epoch, 3);
+
+    let before_ctrl2_serve = harness.frame_count();
+    let counters_before_ctrl2_serve = harness.sender.counters();
+    harness.sender.repair.budget = saved_budget;
+    let _ = harness.duty(t_ctrl2 + 3_000);
+
+    let post_close_frames = harness.frames_since(before_close);
+    let closed_alias_frames: Vec<_> = post_close_frames
+        .iter()
+        .filter(|frame| trusted_frame_alias(frame) == Some(harness.aliases[last]))
+        .collect();
+    assert!(
+        closed_alias_frames.is_empty(),
+        "closed alias {:?} must emit zero wire frames after closure; got {closed_alias_frames:?}",
+        harness.aliases[last]
+    );
+
+    let ctrl2_repair_data = decode_data_frames(&harness.frames_since(before_ctrl2_serve));
+    let counters_after_ctrl2 = harness.sender.counters();
+    assert_eq!(
+        ctrl2_repair_data,
+        vec![expected_data_frame(harness.aliases[0], 0, &payload_first)],
+        "control 2 must serve only the open sibling's exact queued repair"
+    );
+    assert_eq!(
+        counters_after_ctrl2.repairs,
+        counters_before_ctrl2_serve.repairs + 1
+    );
+    assert_eq!(
+        counters_after_ctrl2.repairs_cancelled,
+        counters_before_ctrl2_serve.repairs_cancelled + 1
+    );
+
+    // Regression assertion: one idle duty over PUB_COUNT trusted publications
+    // with zero pending work must not re-scan `self.publications` through
+    // `applied_close`. Without the direct guard check in `serve_repairs`,
+    // `incarnation_aborting` -> `applied_close` runs for each outbound entry,
+    // measuring `PUB_COUNT` calls and `PUB_COUNT * (PUB_COUNT + 1) / 2` scans.
+    let expected_calls = 0u64;
+    let expected_scans = 0u64;
+    let quadratic_scans = u64::try_from(PUB_COUNT * (PUB_COUNT + 1) / 2).unwrap();
+    assert_eq!(
+        (measured_calls, measured_scans),
+        (expected_calls, expected_scans),
+        "idle serve_repairs over {PUB_COUNT} trusted publications repeated applied_close lookups: measured calls={measured_calls}, scans={measured_scans} vs expected calls={expected_calls}, scans={expected_scans} (full O(N^2) scan is {quadratic_scans})"
+    );
+}
+
+/// karyos#1483: `SenderRole::serve_repairs` must resolve authenticated
+/// abort state in `self.publication_auth` by `(endpoint, alias)` rather than
+/// by the outbound index in `self.publications`. When `publication_auth` is
+/// sparse and registered in a different order than `self.publications`:
+/// - an unauthenticated open publication at outbound index 0 is not cancelled
+///   even though `publication_auth[0]` belongs to an aborting publication,
+/// - an authenticated open publication at outbound index 1 still serves its
+///   queued repair, and
+/// - an authenticated publication at outbound index 2 (past `publication_auth`
+///   length) whose guard remains open still cancels its queued repair once
+///   marked aborting via `request_abort`.
+#[test]
+fn serve_repairs_checks_sparse_publication_auth_by_alias_not_outbound_index() {
+    use super::super::publish_auth::AbortAuthority;
+    use crate::authority::Ed25519Signer;
+    use karyos_protocol::network::authenticated::{GUARD_CLOSED, SessionAbort};
+    use karyos_sys::log_buffer::AppendOptions;
+
+    const ABORT_KEY_ID: u32 = 10;
+    const ABORT_AUTHORITY_ID: u64 = 42;
+    const ABORT_GUARD_ID: u64 = 11;
+
+    let mut harness = MultiPubHarness::new(3);
+    let t_send = harness.establish_all(T0);
+
+    let payload0 = [0xA1u8; 1000];
+    let payload1 = [0xB2u8; 1000];
+    let payload2 = [0xC3u8; 1000];
+    let _ = harness.logs[0].publications[0]
+        .append(&payload0, AppendOptions::default())
+        .unwrap();
+    let _ = harness.logs[1].publications[0]
+        .append(&payload1, AppendOptions::default())
+        .unwrap();
+    let _ = harness.logs[2].publications[0]
+        .append(&payload2, AppendOptions::default())
+        .unwrap();
+
+    let before_first = harness.frame_count();
+    let _ = harness.duty(t_send);
+    assert_eq!(
+        decode_data_frames(&harness.frames_since(before_first)),
+        vec![
+            expected_data_frame(harness.aliases[0], 0, &payload0),
+            expected_data_frame(harness.aliases[1], 0, &payload1),
+            expected_data_frame(harness.aliases[2], 0, &payload2),
+        ],
+        "first send must emit exact DATA for all three publications"
+    );
+
+    // Queue repairs on all three publications before enabling repair budget.
+    let saved_budget = harness.sender.repair.budget;
+    harness.sender.repair.budget.loads = 0;
+    let counters_before_queue = harness.sender.counters();
+    harness.nak(0, 0, 1056, t_send + 1_000);
+    harness.nak(1, 0, 1056, t_send + 1_000);
+    harness.nak(2, 0, 1056, t_send + 1_000);
+    let _ = harness.duty(t_send + 1_000);
+    assert_eq!(
+        harness.sender.counters().naks,
+        counters_before_queue.naks + 3
+    );
+    assert_eq!(
+        harness.sender.counters().repairs,
+        counters_before_queue.repairs
+    );
+
+    // Populate `publication_auth` sparsely and out of outbound order:
+    // - `publication_auth[0]` -> outbound index 2 (will abort with open guard)
+    // - `publication_auth[1]` -> outbound index 1 (stays open)
+    // - outbound index 0 has no `publication_auth` entry at all.
+    harness
+        .sender
+        .authenticate_publication(test_publication_auth(
+            harness.aliases[2],
+            harness.identities[2],
+        ));
+    harness
+        .sender
+        .authenticate_publication(test_publication_auth(
+            harness.aliases[1],
+            harness.identities[1],
+        ));
+
+    let signer = Ed25519Signer::from_seed(&[17; 32]);
+    let verifier = signer.verifier();
+    harness.sender.set_abort_authority(
+        ENDPOINT,
+        harness.aliases[2],
+        AbortAuthority::new(signer, ABORT_KEY_ID, ABORT_AUTHORITY_ID),
+    );
+    harness
+        .sender
+        .set_abort_guard(ENDPOINT, harness.aliases[2], ABORT_GUARD_ID);
+    assert!(harness.sender.request_abort(
+        ENDPOINT,
+        harness.aliases[2],
+        GUARD_CLOSED,
+        ABORT_GUARD_ID,
+        3,
+        t_send + 2_000,
+    ));
+
+    // Guard on outbound index 2 remains open so cancellation depends solely
+    // on `authenticated_incarnation_aborting`, not `outbound_guard_closed`.
+    assert!(
+        !harness.sender.publications[2]
+            .guard_gate()
+            .unwrap()
+            .guard_closed(),
+        "sparse auth control requires outbound index 2's guard gate to stay open"
+    );
+
+    let before_serve = harness.frame_count();
+    let counters_before_serve = harness.sender.counters();
+    harness.sender.repair.budget = saved_budget;
+    let _ = harness.duty(t_send + 2_000);
+
+    let serve_frames = harness.frames_since(before_serve);
+    let mut repaired = decode_data_frames(&serve_frames);
+    repaired.sort_by_key(|frame| frame.alias.stream_id);
+    assert_eq!(
+        repaired,
+        vec![
+            expected_data_frame(harness.aliases[0], 0, &payload0),
+            expected_data_frame(harness.aliases[1], 0, &payload1),
+        ],
+        "sparse auth control must serve exact repairs for open outbound 0 and 1 only"
+    );
+    assert!(
+        serve_frames
+            .iter()
+            .all(|frame| trusted_frame_alias(frame) != Some(harness.aliases[2])),
+        "aborted authenticated outbound index 2 must emit no trusted DATA or control frames"
+    );
+
+    let non_data_frames: Vec<_> = serve_frames
+        .iter()
+        .filter(|frame| classify(&frame.bytes).is_err())
+        .collect();
+    assert_eq!(
+        non_data_frames.len(),
+        1,
+        "aborted authenticated outbound index 2 must emit one signed SESSION_ABORT; got {non_data_frames:?}"
+    );
+    assert_signed_abort(
+        non_data_frames[0],
+        ABORT_KEY_ID,
+        &verifier,
+        SessionAbort {
+            alias: harness.aliases[2],
+            identity: harness.identities[2],
+            authority_id: ABORT_AUTHORITY_ID,
+            guard_id: ABORT_GUARD_ID,
+            guard_epoch: 3,
+            reason: GUARD_CLOSED,
+        },
+    );
+
+    let counters_after_serve = harness.sender.counters();
+    assert_eq!(
+        counters_after_serve.repairs,
+        counters_before_serve.repairs + 2
+    );
+    assert_eq!(
+        counters_after_serve.repairs_cancelled,
+        counters_before_serve.repairs_cancelled + 1
+    );
+}
+
+/// karyos#1483 (guards-and-abort.md, Session abort): an authenticated guarded
+/// publication with a preceding lane `AbortCause::Fault` must:
+/// 1. keep the incarnation open and emit no abort while the guard stays open,
+/// 2. preserve fault provenance and transmit a signed `SESSION_ABORT` with the
+///    applied closed epoch when a valid guard close is applied, and
+/// 3. preserve fault provenance and retire interrupted without inventing an
+///    epoch or transmitting a `SESSION_ABORT` when a corrupt guard word (both
+///    epoch 0 and a non-zero epoch with invalid parity) closes the gate.
+#[test]
+fn an_authenticated_faulted_lane_handles_valid_guard_close_and_corrupt_epoch() {
+    use super::super::publish_auth::AbortAuthority;
+    use crate::authority::Ed25519Signer;
+    use crate::guard_gate::AbortCause;
+    use karyos_io::backend::{
+        Authority, BackendEpoch, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
+    };
+    use karyos_io::lanes::LaneGate;
+    use karyos_protocol::network::authenticated::{GUARD_CLOSED, SessionAbort};
+
+    const ABORT_KEY_ID: u32 = 10;
+    const ABORT_AUTHORITY_ID: u64 = 42;
+    const ABORT_GUARD_ID: u64 = 11;
+
+    #[derive(Clone, Copy)]
+    enum Outcome {
+        OpenControl,
+        ValidGuardClose,
+        CorruptWord(u64),
+    }
+
+    let run = |outcome: Outcome| {
+        let mut harness = GuardedHarness::new(AgentConfig::default(), true, false);
+        harness.establish(T0);
+
+        harness
+            .sender
+            .authenticate_publication(test_publication_auth(alias(), identity()));
+        let signer = Ed25519Signer::from_seed(&[9; 32]);
+        let verifier = signer.verifier();
+        harness.sender.set_abort_authority(
+            ENDPOINT,
+            alias(),
+            AbortAuthority::new(signer, ABORT_KEY_ID, ABORT_AUTHORITY_ID),
+        );
+        harness
+            .sender
+            .set_abort_guard(ENDPOINT, alias(), ABORT_GUARD_ID);
+
+        // Latch `AbortCause::Fault` on lane 0 before any guard close.
+        {
+            let outbound = harness
+                .sender
+                .publications
+                .iter_mut()
+                .find(|outbound| outbound.serves(ENDPOINT) && outbound.alias() == alias())
+                .unwrap();
+            let gate = outbound.guard_gate_mut().unwrap();
+            gate.flushing(0);
+            let tokens = [SenderToken::new(999)];
+            let lengths = [64u16];
+            let exposure = Exposure {
+                authority: Authority::FIRST,
+                route: RouteId::new(BackendEpoch::FIRST, 0, core::num::NonZeroU32::MIN),
+                epoch: BackendEpoch::FIRST,
+                tokens: &tokens,
+                lengths: &lengths,
+            };
+            assert_eq!(gate.check(&exposure), GateDecision::Deny);
+            assert_eq!(gate.abort_cause(0), Some(AbortCause::Fault));
+            assert!(!gate.guard_closed());
+            assert_eq!(gate.applied_epoch(), 0);
+        }
+
+        let quiet_frames = harness.frame_count();
+        let quiet_counters = harness.sender.counters();
+
+        match outcome {
+            Outcome::OpenControl => {}
+            Outcome::ValidGuardClose => {
+                let closed = karyos_sys::guard::close(&harness.word.words()[0]).unwrap();
+                assert_eq!(closed, karyos_sys::guard::Closed::Now { epoch: 3 });
+            }
+            Outcome::CorruptWord(word) => {
+                assert!(karyos_sys::guard::decode(word).is_err());
+                harness.word.words()[0].store(word, Ordering::Release);
+            }
+        }
+
+        // First duty applies the guard transition in `between_gates`; second
+        // duty runs `abort_closed_guards` and `send_aborts`.
+        harness.duty(T0 + 10);
+        harness.duty(T0 + 11);
+
+        let after_frames = harness.frames_since(quiet_frames);
+        let after_counters = harness.sender.counters();
+
+        // Fault provenance on lane 0 must remain intact in all cases.
+        {
+            let outbound = harness
+                .sender
+                .publications
+                .iter()
+                .find(|outbound| outbound.serves(ENDPOINT) && outbound.alias() == alias())
+                .unwrap();
+            let gate = outbound.guard_gate().unwrap();
+            assert_eq!(gate.abort_cause(0), Some(AbortCause::Fault));
+            match outcome {
+                Outcome::OpenControl => {
+                    assert!(!gate.guard_closed());
+                    assert_eq!(gate.applied_epoch(), 0);
+                    assert_eq!(harness.cell.try_read().unwrap().epoch, 0);
+                }
+                Outcome::ValidGuardClose => {
+                    assert!(gate.guard_closed());
+                    assert_eq!(gate.applied_epoch(), 3);
+                    assert_eq!(harness.cell.try_read().unwrap().epoch, 3);
+                    assert_eq!(harness.cell.try_read().unwrap().in_flight, 0);
+                }
+                Outcome::CorruptWord(_) => {
+                    assert!(gate.guard_closed());
+                    assert_eq!(gate.applied_epoch(), 0);
+                    assert!(gate.counts().corrupt >= 1);
+                    assert_eq!(harness.cell.try_read().unwrap().epoch, 0);
+                }
+            }
+        }
+
+        match outcome {
+            Outcome::OpenControl => {
+                assert!(!harness.sender.incarnation_aborting(ENDPOINT, alias()));
+                assert!(!harness.sender.establishment_blocked(ENDPOINT, alias()));
+                assert!(
+                    after_frames.is_empty(),
+                    "fault-only open control must emit no SESSION_ABORT; got {after_frames:?}"
+                );
+                assert_eq!(after_counters.aborts_sent, quiet_counters.aborts_sent);
+                assert_eq!(
+                    after_counters.aborts_unrequested,
+                    quiet_counters.aborts_unrequested
+                );
+                assert_eq!(
+                    after_counters.aborts_interrupted,
+                    quiet_counters.aborts_interrupted
+                );
+                assert_eq!(harness.sender.pending_aborts(), 0);
+            }
+            Outcome::ValidGuardClose => {
+                assert!(harness.sender.incarnation_aborting(ENDPOINT, alias()));
+                assert!(harness.sender.establishment_blocked(ENDPOINT, alias()));
+                assert_eq!(
+                    after_frames.len(),
+                    1,
+                    "faulted lane with valid guard close must emit one signed SESSION_ABORT; got {after_frames:?}"
+                );
+                assert_signed_abort(
+                    &after_frames[0],
+                    ABORT_KEY_ID,
+                    &verifier,
+                    SessionAbort {
+                        alias: alias(),
+                        identity: identity(),
+                        authority_id: ABORT_AUTHORITY_ID,
+                        guard_id: ABORT_GUARD_ID,
+                        guard_epoch: 3,
+                        reason: GUARD_CLOSED,
+                    },
+                );
+                assert_eq!(after_counters.aborts_sent, quiet_counters.aborts_sent + 1);
+                assert_eq!(
+                    after_counters.aborts_unrequested,
+                    quiet_counters.aborts_unrequested
+                );
+                assert_eq!(
+                    after_counters.aborts_interrupted,
+                    quiet_counters.aborts_interrupted
+                );
+                assert_eq!(harness.sender.pending_aborts(), 1);
+            }
+            Outcome::CorruptWord(word) => {
+                assert!(harness.sender.incarnation_aborting(ENDPOINT, alias()));
+                assert!(harness.sender.establishment_blocked(ENDPOINT, alias()));
+                assert!(
+                    after_frames.is_empty(),
+                    "faulted lane with corrupt guard word {word:#x} must not emit SESSION_ABORT; got {after_frames:?}"
+                );
+                assert_eq!(after_counters.aborts_sent, quiet_counters.aborts_sent);
+                assert_eq!(
+                    after_counters.aborts_unrequested,
+                    quiet_counters.aborts_unrequested + 1
+                );
+                assert_eq!(
+                    after_counters.aborts_interrupted,
+                    quiet_counters.aborts_interrupted + 1
+                );
+                assert_eq!(harness.sender.pending_aborts(), 0);
+            }
+        }
+    };
+
+    run(Outcome::OpenControl);
+    run(Outcome::ValidGuardClose);
+    run(Outcome::CorruptWord(0));
+    run(Outcome::CorruptWord((3u64 << 1) | 1));
+}
