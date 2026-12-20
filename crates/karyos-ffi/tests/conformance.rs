@@ -2603,6 +2603,37 @@ pub(crate) fn acquire_scenario_execution_guard<F: FnMut()>(
     }
 }
 
+/// Provisions the local scenario variables shared by the ABI reference runner
+/// (`run`) and the semantic harness adapter (`execute_via_reference_adapter`):
+/// the provided driver (for semantic scenarios without `embedded-driver`) and
+/// the loopback network URIs (`network_uri` and `network_lanes_uri`, for
+/// `embedded-network`). Must be called while the caller holds the shared
+/// scenario execution guard; never acquires the guard itself.
+pub(crate) fn provision_local_semantic_variables(
+    scenario: &Scenario,
+    semantic: bool,
+    adapter: &mut semantic::Adapter,
+    variables: &mut BTreeMap<String, Value>,
+) {
+    if semantic && !scenario.features.contains("embedded-driver") {
+        variables.insert("driver".to_owned(), adapter.provided_driver());
+    }
+    if scenario.features.contains("embedded-network") {
+        // A free loopback port for the scenario's own network channel.
+        let port = test_port();
+        variables.insert(
+            "network_uri".to_owned(),
+            Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}")),
+        );
+        // The same endpoint, with four lanes where a network stream's
+        // default is one (karyos#1429).
+        variables.insert(
+            "network_lanes_uri".to_owned(),
+            Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4")),
+        );
+    }
+}
+
 /// Substitutes bound variables in `step.arguments`.
 pub(crate) fn bind_step_arguments(
     step: &Step,
@@ -2740,23 +2771,7 @@ fn run(
         .steps
         .first()
         .is_some_and(|step| step.layer == Layer::Semantic);
-    if semantic && !scenario.features.contains("embedded-driver") {
-        variables.insert("driver".to_owned(), adapter.provided_driver());
-    }
-    if scenario.features.contains("embedded-network") {
-        // A free loopback port for the scenario's own network channel.
-        let port = test_port();
-        variables.insert(
-            "network_uri".to_owned(),
-            Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}")),
-        );
-        // The same endpoint, with four lanes where a network stream's
-        // default is one (karyos#1429).
-        variables.insert(
-            "network_lanes_uri".to_owned(),
-            Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4")),
-        );
-    }
+    provision_local_semantic_variables(scenario, semantic, &mut adapter, &mut variables);
     if scenario.features.contains("remote-driver") {
         let provided = runner
             .archive
@@ -7453,6 +7468,671 @@ mod semantic_selection_harness_tests {
                     "{label} verify {step}: expected platform error, got: {err}"
                 );
             }
+        }
+    }
+
+    /// Applies literal outcome and row-partition deltas onto a base manifest,
+    /// asserting that every replaced scenario id and index row existed in the
+    /// base fixture.
+    fn apply_manifest_deltas(
+        manifest: &mut RequiredManifest,
+        outcome_updates: &[(&str, SemanticOutcome)],
+        promoted_rows: &[&str],
+        ineligible_updates: &[(&str, bool, &[IneligibleReason])],
+    ) {
+        for (id, outcome) in outcome_updates {
+            let prev = manifest
+                .required_semantic_outcomes
+                .insert((*id).to_owned(), outcome.clone());
+            assert!(
+                prev.is_some(),
+                "delta referenced unknown semantic scenario `{id}`"
+            );
+        }
+
+        for row in promoted_rows {
+            let pos = manifest
+                .row_partition
+                .ineligible_semantic_rows
+                .iter()
+                .position(|(name, _)| name == row)
+                .unwrap_or_else(|| panic!("promoted row `{row}` not found in ineligible rows"));
+            manifest.row_partition.ineligible_semantic_rows.remove(pos);
+            manifest
+                .row_partition
+                .applicable_rows
+                .push((*row).to_owned());
+        }
+        manifest.row_partition.applicable_rows.sort();
+
+        for (row, mixed_with_abi, reasons) in ineligible_updates {
+            let entry = manifest
+                .row_partition
+                .ineligible_semantic_rows
+                .iter_mut()
+                .find(|(name, _)| name == row)
+                .unwrap_or_else(|| panic!("ineligible row `{row}` not found"));
+            entry.1 = IneligibleRowDetail {
+                mixed_with_abi: *mixed_with_abi,
+                reasons: reasons.iter().cloned().collect(),
+            };
+        }
+        manifest
+            .row_partition
+            .ineligible_semantic_rows
+            .sort_by(|(a, _), (b, _)| a.cmp(b));
+    }
+
+    /// Independently frozen B2 fixture manifest for the local embedded-network
+    /// profile (offers `embedded-driver`, `embedded-network`, `every-lane`,
+    /// `image-wait`; the remaining 12 features declared absent). Derived from
+    /// the B1 baseline plus literal deltas from the 78 scenarios and FORMAT.md,
+    /// never from the run report or production partition selector.
+    fn b2_embedded_network_fixture_manifest(
+        suite: &ValidatedSuite,
+        target: &SemanticTarget,
+    ) -> RequiredManifest {
+        let mut manifest = b1_minimal_fixture_manifest(suite, target);
+        manifest.fixture_name = "local-fixture-b2-embedded-network".to_owned();
+        manifest.step = "B2".to_owned();
+        for offered in [
+            "embedded-driver",
+            "embedded-network",
+            "every-lane",
+            "image-wait",
+        ] {
+            assert!(
+                manifest.approved_absent_features.remove(offered),
+                "expected `{offered}` in B1 absent set"
+            );
+        }
+        assert_eq!(manifest.approved_absent_features.len(), 12);
+
+        apply_manifest_deltas(
+            &mut manifest,
+            &[
+                // Newly eligible at B2 with the four offered features.
+                ("op.clock.monotonic", SemanticOutcome::Passed),
+                ("op.network.channel", SemanticOutcome::Passed),
+                ("op.network.lanes", SemanticOutcome::Passed),
+                ("op.network.lanes.every", SemanticOutcome::Passed),
+                // B2 scenarios blocked by an absent feature (sorted first).
+                (
+                    "op.clock.tai",
+                    SemanticOutcome::Unsupported("tai-clock".to_owned()),
+                ),
+                (
+                    "op.network.guarded",
+                    SemanticOutcome::Unsupported("guarded-publication".to_owned()),
+                ),
+                (
+                    "op.network.scheduled",
+                    SemanticOutcome::Unsupported("remote-driver".to_owned()),
+                ),
+                (
+                    "op.poll.report.closed",
+                    SemanticOutcome::Unsupported("poll-report".to_owned()),
+                ),
+                (
+                    "op.poll.report.resumed",
+                    SemanticOutcome::Unsupported("poll-report".to_owned()),
+                ),
+                (
+                    "op.remote.lanes.every",
+                    SemanticOutcome::Unsupported("remote-driver".to_owned()),
+                ),
+                // B1 scenarios whose first missing feature advances once
+                // `embedded-driver` is offered.
+                (
+                    "op.panic.poisons",
+                    SemanticOutcome::Unsupported("fault-hook".to_owned()),
+                ),
+                (
+                    "op.stream.cap",
+                    SemanticOutcome::Unsupported("stream-cap".to_owned()),
+                ),
+            ],
+            &["clocks", "lanes", "network channels"],
+            &[
+                (
+                    "guarded publications",
+                    false,
+                    &[IneligibleReason::Unsupported(
+                        "guarded-publication".to_owned(),
+                    )],
+                ),
+                (
+                    "panic poisons the handle and does not unwind",
+                    false,
+                    &[IneligibleReason::Unsupported("fault-hook".to_owned())],
+                ),
+                (
+                    "poll report",
+                    false,
+                    &[IneligibleReason::Unsupported("poll-report".to_owned())],
+                ),
+                (
+                    "scheduled publications",
+                    false,
+                    &[IneligibleReason::Unsupported("remote-driver".to_owned())],
+                ),
+                (
+                    "stream cap",
+                    false,
+                    &[IneligibleReason::Unsupported("stream-cap".to_owned())],
+                ),
+            ],
+        );
+
+        assert_eq!(manifest.required_semantic_outcomes.len(), 32);
+        assert_eq!(manifest.row_partition.applicable_rows.len(), 7);
+        assert_eq!(manifest.row_partition.ineligible_semantic_rows.len(), 10);
+        manifest
+    }
+
+    /// Independently frozen B3 fixture manifest for the local embedded-network
+    /// profile. Derived from the frozen B2 fixture plus literal B3 deltas from
+    /// the 78 scenarios and FORMAT.md, never from the run report or production
+    /// partition selector.
+    fn b3_embedded_network_fixture_manifest(
+        suite: &ValidatedSuite,
+        target: &SemanticTarget,
+    ) -> RequiredManifest {
+        let mut manifest = b2_embedded_network_fixture_manifest(suite, target);
+        manifest.fixture_name = "local-fixture-b3-embedded-network".to_owned();
+        manifest.step = "B3".to_owned();
+
+        apply_manifest_deltas(
+            &mut manifest,
+            &[
+                // Newly eligible at B3.
+                ("op.embedded.network", SemanticOutcome::Passed),
+                // B3 scenarios blocked by an absent feature (sorted first).
+                (
+                    "op.remote.conflated",
+                    SemanticOutcome::Unsupported("conflation".to_owned()),
+                ),
+                (
+                    "op.remote.outcomes",
+                    SemanticOutcome::Unsupported("guarded-publication".to_owned()),
+                ),
+                (
+                    "op.replay.complete",
+                    SemanticOutcome::Unsupported("archive-replay".to_owned()),
+                ),
+                (
+                    "op.replay.refused",
+                    SemanticOutcome::Unsupported("archive-replay".to_owned()),
+                ),
+                (
+                    "op.replay.stopped",
+                    SemanticOutcome::Unsupported("archive-replay".to_owned()),
+                ),
+                (
+                    "op.replay.u64",
+                    SemanticOutcome::Unsupported("archive-replay".to_owned()),
+                ),
+                (
+                    "publication.timed.offer",
+                    SemanticOutcome::Unsupported("remote-driver".to_owned()),
+                ),
+            ],
+            &["embedded network"],
+            &[
+                (
+                    "archive replays",
+                    false,
+                    &[IneligibleReason::Unsupported("archive-replay".to_owned())],
+                ),
+                (
+                    "remote driver",
+                    false,
+                    &[
+                        IneligibleReason::Unsupported("conflation".to_owned()),
+                        IneligibleReason::Unsupported("guarded-publication".to_owned()),
+                    ],
+                ),
+                (
+                    "typed status codes",
+                    true,
+                    &[
+                        IneligibleReason::Unsupported("concurrent-publication".to_owned()),
+                        IneligibleReason::Unsupported("guarded-publication".to_owned()),
+                        IneligibleReason::Unsupported("remote-driver".to_owned()),
+                    ],
+                ),
+            ],
+        );
+
+        assert_eq!(manifest.required_semantic_outcomes.len(), 32);
+        assert_eq!(manifest.row_partition.applicable_rows.len(), 8);
+        assert_eq!(manifest.row_partition.ineligible_semantic_rows.len(), 9);
+        manifest
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
+    )]
+    fn reference_adapter_provisions_embedded_network_uris_for_real_b2_and_b3_scenarios() {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let offered = [
+            "embedded-driver",
+            "embedded-network",
+            "every-lane",
+            "image-wait",
+        ];
+        let absent: Vec<&str> = FEATURES
+            .iter()
+            .copied()
+            .filter(|feature| !offered.contains(feature))
+            .collect();
+
+        let expected_b2_executed: BTreeSet<String> = [
+            "op.library.version",
+            "op.claim.published",
+            "op.double.close",
+            "op.parent.close",
+            "op.use.after.close",
+            "op.clock.monotonic",
+            "op.network.channel",
+            "op.network.lanes",
+            "op.network.lanes.every",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut expected_b3_executed = expected_b2_executed.clone();
+        expected_b3_executed.insert("op.embedded.network".to_owned());
+
+        // B2: exercises op.network.channel ($network_uri), op.network.lanes
+        // ($network_lanes_uri), and op.network.lanes.every ($network_lanes_uri),
+        // while keeping op.embedded.network and the `embedded network` row
+        // staged as `later`.
+        let b2_cfg = SemanticRunnerConfig::new(
+            target.clone(),
+            std::env::consts::OS,
+            "B2",
+            &offered,
+            &absent,
+        )
+        .unwrap();
+        let b2_report =
+            run_semantic_harness(&suite, &b2_cfg, &target, execute_via_reference_adapter).unwrap();
+        assert_eq!(
+            b2_report.executed_ids, expected_b2_executed,
+            "B2 executed set must match the independently frozen 9-scenario set"
+        );
+        assert!(
+            !b2_report
+                .semantic_report
+                .values()
+                .any(|outcome| matches!(outcome, SemanticOutcome::Skipped)),
+            "B2 report must contain no hidden skips"
+        );
+        for id in [
+            "op.network.channel",
+            "op.network.lanes",
+            "op.network.lanes.every",
+        ] {
+            assert_eq!(
+                b2_report.semantic_report.get(id),
+                Some(&SemanticOutcome::Passed),
+                "B2 network scenario `{id}` failed: {:?}",
+                b2_report.semantic_report.get(id)
+            );
+        }
+        assert_eq!(
+            b2_report.semantic_report.get("op.embedded.network"),
+            Some(&SemanticOutcome::Later),
+            "op.embedded.network must remain `later` at B2"
+        );
+        let b2_manifest = b2_embedded_network_fixture_manifest(&suite, &target);
+        assert!(
+            b2_manifest
+                .row_partition
+                .applicable_rows
+                .iter()
+                .any(|row| row == "network channels")
+                && b2_manifest
+                    .row_partition
+                    .applicable_rows
+                    .iter()
+                    .any(|row| row == "lanes")
+                && !b2_manifest
+                    .row_partition
+                    .applicable_rows
+                    .iter()
+                    .any(|row| row == "embedded network"),
+            "B2 must promote `network channels` and `lanes` while keeping `embedded network` ineligible"
+        );
+        assert!(
+            b2_manifest
+                .row_partition
+                .ineligible_semantic_rows
+                .iter()
+                .any(|(row, detail)| {
+                    row == "embedded network"
+                        && !detail.mixed_with_abi
+                        && detail.reasons == BTreeSet::from([IneligibleReason::Later])
+                }),
+            "B2 must record `embedded network` as ineligible with reason `later`"
+        );
+        verify_manifest(&b2_report, &b2_manifest, &suite).unwrap();
+
+        // B3: keeps the B2 network scenarios passing and promotes
+        // op.embedded.network ($network_uri) and the `embedded network` row.
+        let b3_cfg = SemanticRunnerConfig::new(
+            target.clone(),
+            std::env::consts::OS,
+            "B3",
+            &offered,
+            &absent,
+        )
+        .unwrap();
+        let b3_report =
+            run_semantic_harness(&suite, &b3_cfg, &target, execute_via_reference_adapter).unwrap();
+        assert_eq!(
+            b3_report.executed_ids, expected_b3_executed,
+            "B3 executed set must match the independently frozen 10-scenario set"
+        );
+        assert!(
+            !b3_report
+                .semantic_report
+                .values()
+                .any(|outcome| matches!(outcome, SemanticOutcome::Skipped)),
+            "B3 report must contain no hidden skips"
+        );
+        for id in [
+            "op.network.channel",
+            "op.network.lanes",
+            "op.network.lanes.every",
+            "op.embedded.network",
+        ] {
+            assert_eq!(
+                b3_report.semantic_report.get(id),
+                Some(&SemanticOutcome::Passed),
+                "B3 network scenario `{id}` failed: {:?}",
+                b3_report.semantic_report.get(id)
+            );
+        }
+        let b3_manifest = b3_embedded_network_fixture_manifest(&suite, &target);
+        assert!(
+            b3_manifest
+                .row_partition
+                .applicable_rows
+                .iter()
+                .any(|row| row == "network channels")
+                && b3_manifest
+                    .row_partition
+                    .applicable_rows
+                    .iter()
+                    .any(|row| row == "lanes")
+                && b3_manifest
+                    .row_partition
+                    .applicable_rows
+                    .iter()
+                    .any(|row| row == "embedded network")
+                && !b3_manifest
+                    .row_partition
+                    .ineligible_semantic_rows
+                    .iter()
+                    .any(|(row, _)| row == "embedded network"),
+            "B3 must include `network channels`, `lanes`, and `embedded network` as applicable"
+        );
+        verify_manifest(&b3_report, &b3_manifest, &suite).unwrap();
+
+        // Negative controls: stale omissions of newly applicable rows or newly
+        // eligible scenarios must fail verification rather than silently pass.
+        let mut stale_b2_row = b2_manifest.clone();
+        stale_b2_row
+            .row_partition
+            .applicable_rows
+            .retain(|row| row != "network channels");
+        stale_b2_row.row_partition.ineligible_semantic_rows.push((
+            "network channels".to_owned(),
+            IneligibleRowDetail {
+                mixed_with_abi: false,
+                reasons: BTreeSet::from([IneligibleReason::Later]),
+            },
+        ));
+        let err = verify_manifest(&b2_report, &stale_b2_row, &suite).unwrap_err();
+        assert!(
+            err.contains("applicable rows mismatch") && err.contains("network channels"),
+            "stale B2 row omission must fail verification, got: {err}"
+        );
+
+        let mut stale_b2_scenario = b2_manifest.clone();
+        stale_b2_scenario
+            .required_semantic_outcomes
+            .insert("op.network.lanes.every".to_owned(), SemanticOutcome::Later);
+        let err = verify_manifest(&b2_report, &stale_b2_scenario, &suite).unwrap_err();
+        assert!(
+            err.contains("op.network.lanes.every"),
+            "stale B2 scenario omission must fail verification, got: {err}"
+        );
+
+        let mut stale_b3_row = b3_manifest.clone();
+        stale_b3_row
+            .row_partition
+            .applicable_rows
+            .retain(|row| row != "embedded network");
+        stale_b3_row.row_partition.ineligible_semantic_rows.push((
+            "embedded network".to_owned(),
+            IneligibleRowDetail {
+                mixed_with_abi: false,
+                reasons: BTreeSet::from([IneligibleReason::Later]),
+            },
+        ));
+        let err = verify_manifest(&b3_report, &stale_b3_row, &suite).unwrap_err();
+        assert!(
+            err.contains("applicable rows mismatch") && err.contains("embedded network"),
+            "stale B3 row omission must fail verification, got: {err}"
+        );
+
+        let mut stale_b3_scenario = b3_manifest.clone();
+        stale_b3_scenario
+            .required_semantic_outcomes
+            .insert("op.embedded.network".to_owned(), SemanticOutcome::Later);
+        let err = verify_manifest(&b3_report, &stale_b3_scenario, &suite).unwrap_err();
+        assert!(
+            err.contains("op.embedded.network"),
+            "stale B3 scenario omission must fail verification, got: {err}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
+    )]
+    fn reference_adapter_explicitly_fails_unprovisioned_external_host_features_without_panicking() {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+
+        let cases: &[(&str, &str, &[&str], &[&str])] = &[
+            (
+                "incompatible-driver",
+                "B1",
+                &["incompatible-driver"],
+                &["op.connect.refused", "op.connect.other.version"],
+            ),
+            (
+                "remote-driver",
+                "B2",
+                &[
+                    "remote-driver",
+                    "guarded-publication",
+                    "image-wait",
+                    "every-lane",
+                ],
+                &[
+                    "op.network.guarded",
+                    "op.network.scheduled",
+                    "op.remote.lanes.every",
+                ],
+            ),
+            (
+                "archive-replay",
+                "B3",
+                &["archive-replay"],
+                &[
+                    "op.replay.complete",
+                    "op.replay.refused",
+                    "op.replay.stopped",
+                    "op.replay.u64",
+                ],
+            ),
+        ];
+
+        for (unprovisioned_feature, step, offered, expected_ids) in cases {
+            let absent: Vec<&str> = FEATURES
+                .iter()
+                .copied()
+                .filter(|feature| !offered.contains(feature))
+                .collect();
+            let cfg = SemanticRunnerConfig::new(
+                target.clone(),
+                std::env::consts::OS,
+                step,
+                offered,
+                &absent,
+            )
+            .unwrap();
+            let report =
+                run_semantic_harness(&suite, &cfg, &target, execute_via_reference_adapter).unwrap();
+
+            for id in *expected_ids {
+                assert!(
+                    report.executed_ids.contains(*id),
+                    "eligible scenario `{id}` for `{unprovisioned_feature}` must enter execution"
+                );
+                let outcome = report.semantic_report.get(*id);
+                match outcome {
+                    Some(SemanticOutcome::Failed(msg)) => {
+                        assert!(
+                            msg.contains(unprovisioned_feature) && !msg.contains("is unbound"),
+                            "scenario `{id}` must fail with an actionable diagnostic naming `{unprovisioned_feature}` rather than panicking on an unbound variable, got: {msg}"
+                        );
+                    }
+                    other => {
+                        panic!(
+                            "scenario `{id}` for `{unprovisioned_feature}` must be SemanticOutcome::Failed, got: {other:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "reads the suite's files, which Miri's isolation forbids"
+    )]
+    fn core_release_with_control_characters_is_rejected_before_executor() {
+        let (_source, suite) = load_real_suite();
+        let target = live_semantic_target();
+        let b1_cfg =
+            SemanticRunnerConfig::new(target.clone(), std::env::consts::OS, "B1", &[], &FEATURES)
+                .unwrap();
+        let b1_report =
+            run_semantic_harness(&suite, &b1_cfg, &target, |_, _, _| SemanticOutcome::Passed)
+                .unwrap();
+        let b1_manifest = b1_minimal_fixture_manifest(&suite, &target);
+        let lib_ver = suite
+            .scenarios()
+            .iter()
+            .find(|s| s.scenario().id == "op.library.version")
+            .unwrap();
+
+        let bad_releases = [
+            ("embedded NUL", "0.1.0\0"),
+            ("only NUL", "\0"),
+            ("embedded ESC", "0.1.0\x1b[31m"),
+            ("only ESC", "\x1b"),
+            ("embedded BEL", "0.1.0\x07"),
+            ("embedded DEL", "0.1.0\x7f"),
+            ("embedded C1 control", "0.1.0\u{009b}"),
+            ("embedded newline", "0.1.0\nnext"),
+            ("embedded space", "0.1.0 extra"),
+        ];
+
+        for (label, bad_release) in bad_releases {
+            let bad_target = SemanticTarget {
+                core_release: bad_release.to_owned(),
+                ..target.clone()
+            };
+
+            let err = SemanticRunnerConfig::new(
+                bad_target.clone(),
+                std::env::consts::OS,
+                "B1",
+                &[],
+                &FEATURES,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("core_release"),
+                "{label} config: expected core_release error, got: {err}"
+            );
+
+            let mut mutated_cfg = b1_cfg.clone();
+            mutated_cfg.target = bad_target.clone();
+
+            let mut live_callbacks = 0usize;
+            let err = run_semantic_harness(&suite, &mutated_cfg, &bad_target, |_, _, _| {
+                live_callbacks += 1;
+                SemanticOutcome::Passed
+            })
+            .unwrap_err();
+            assert_eq!(
+                live_callbacks, 0,
+                "{label} live harness: executor must not run for invalid core_release"
+            );
+            assert!(
+                err.contains("core_release"),
+                "{label} live harness: expected core_release error, got: {err}"
+            );
+
+            let mut synthetic_callbacks = 0usize;
+            let err = run_semantic_harness_with_synthetic_target(
+                &suite,
+                &mutated_cfg,
+                &bad_target,
+                |_, _, _| {
+                    synthetic_callbacks += 1;
+                    SemanticOutcome::Passed
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                synthetic_callbacks, 0,
+                "{label} synthetic harness: executor must not run for invalid core_release"
+            );
+            assert!(
+                err.contains("core_release"),
+                "{label} synthetic harness: expected core_release error, got: {err}"
+            );
+
+            let mut bad_report = b1_report.clone();
+            bad_report.target = bad_target.clone();
+            bad_report.pinning_line = bad_target.pinning_line(suite.suite_identity());
+            let mut bad_manifest = b1_manifest.clone();
+            bad_manifest.target = bad_target.clone();
+            let err = verify_manifest(&bad_report, &bad_manifest, &suite).unwrap_err();
+            assert!(
+                err.contains("core_release"),
+                "{label} verify_manifest: expected core_release error, got: {err}"
+            );
+
+            let outcome = execute_via_reference_adapter(lib_ver, suite.statuses(), &bad_target);
+            assert!(
+                matches!(&outcome, SemanticOutcome::Failed(msg) if msg.contains("core_release")),
+                "{label} execute_via_reference_adapter: expected core_release failure, got: {outcome:?}"
+            );
         }
     }
 }

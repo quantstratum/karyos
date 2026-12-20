@@ -14,8 +14,8 @@ use std::path::{Component, Path};
 use crate::{
     Expected, FEATURES, FORMATS, Layer, MAX_SCENARIOS, STEPS, Scenario, Value,
     acquire_scenario_execution_guard, bind_step_arguments, check_index, check_step_results,
-    feature_runs_on, parse_index, run_semantic_op_step, runs, suite_identity, suite_runs_on,
-    try_parse_text,
+    feature_runs_on, parse_index, provision_local_semantic_variables, run_semantic_op_step, runs,
+    suite_identity, suite_runs_on, try_parse_text,
 };
 
 use super::semantic;
@@ -1138,11 +1138,16 @@ pub struct SemanticTarget {
 
 impl SemanticTarget {
     /// Validates that `core_release` is a non-empty token with no whitespace
-    /// and `protocol_version` is non-zero.
+    /// or control characters and `protocol_version` is non-zero.
     pub fn validate(&self) -> Result<(), String> {
-        if self.core_release.is_empty() || self.core_release.chars().any(char::is_whitespace) {
+        if self.core_release.is_empty()
+            || self
+                .core_release
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
             return Err(format!(
-                "invalid semantic target core_release `{}`: must be non-empty and contain no whitespace",
+                "invalid semantic target core_release `{}`: must be non-empty and contain no whitespace or control characters",
                 self.core_release
             ));
         }
@@ -1708,14 +1713,28 @@ pub fn execute_via_reference_adapter(
         ));
     }
     let scenario = &entry.scenario;
+    // Features whose fixture variables require an external host Runner
+    // (`runner.archive` or `runner.incompatible`), which the local reference
+    // adapter does not provision.
+    const UNPROVISIONED_LOCAL_ADAPTER_FEATURES: [&str; 3] =
+        ["archive-replay", "incompatible-driver", "remote-driver"];
+    let unprovisioned: Vec<&str> = UNPROVISIONED_LOCAL_ADAPTER_FEATURES
+        .into_iter()
+        .filter(|feature| scenario.features.contains(*feature))
+        .collect();
+    if !unprovisioned.is_empty() {
+        return SemanticOutcome::Failed(format!(
+            "local reference adapter cannot execute scenario `{}`: required external host feature(s) not provisioned: {} (no Runner host is available for these features)",
+            scenario.id,
+            unprovisioned.join(", ")
+        ));
+    }
     let name = scenario.file.display();
     let _guard = acquire_scenario_execution_guard(|| {});
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut adapter = semantic::Adapter::new(statuses);
         let mut variables: BTreeMap<String, Value> = BTreeMap::new();
-        if !scenario.features.contains("embedded-driver") {
-            variables.insert("driver".to_owned(), adapter.provided_driver());
-        }
+        provision_local_semantic_variables(scenario, true, &mut adapter, &mut variables);
         for step in &scenario.steps {
             let at = format!("{name}:{}", step.line);
             assert_eq!(
