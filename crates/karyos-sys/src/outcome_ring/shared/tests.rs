@@ -377,3 +377,909 @@ fn a_slot_never_issued_is_taken_back() {
     assert_eq!(writer.attach(0), Err(OutcomeError::Layout));
     assert!(!writer.revoke(1));
 }
+
+/// Sentinel payload used to distinguish an intentional user-callback unwind
+/// from an incidental panic.
+struct HandlerPanic;
+
+#[test]
+fn shared_panic_control_owned_reserved_pair_redelivers_after_unwind() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let first = Record {
+        kind: Kind::Submitted,
+        lane: 1,
+        receiver: 0,
+        incarnation: 7,
+        start: 128,
+        end: 192,
+        epoch: 8,
+        reason: 0,
+        lost: 0,
+    };
+    let second = Record {
+        kind: Kind::Rejected,
+        lane: 0,
+        receiver: 0,
+        incarnation: 7,
+        start: 256,
+        end: 320,
+        epoch: 8,
+        reason: 3,
+        lost: 0,
+    };
+    assert_eq!(
+        writer.produce(&ring, &refs, first),
+        Ok(SharedProduced::Written(1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, second),
+        Ok(SharedProduced::Written(2))
+    );
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 2, 0, 0).unwrap();
+    assert!(reader.reserve(1, 128));
+    assert!(reader.reserve(0, 256));
+    assert_eq!(reader.outstanding(), 2);
+
+    let mut first_seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring.as_slice(), &cells[0], 2, |sequence, outcome| {
+            first_seen.push((sequence, outcome));
+            std::panic::panic_any(HandlerPanic);
+        })
+    }));
+    let payload = caught.expect_err("user callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(first_seen, [(1, SharedRecord::Delivered(first))]);
+
+    let post_consumed = cells[0].load(Ordering::Acquire);
+    let post_outstanding = reader.outstanding();
+    let post_ended = reader.ended();
+
+    let mut redelivered = Vec::new();
+    let retry_count = reader
+        .poll(&ring.as_slice(), &cells[0], 1, |sequence, outcome| {
+            redelivered.push((sequence, outcome));
+        })
+        .unwrap();
+
+    assert_eq!(post_consumed, 0, "record must not be consumed on unwind");
+    assert!(!post_ended, "reader must not end on non-terminal unwind");
+    assert_eq!(
+        (post_outstanding, retry_count, redelivered.as_slice()),
+        (2, 1, &[(1, SharedRecord::Delivered(first))][..]),
+        "unwinding must keep reservation intact and redeliver the exact record once"
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 1);
+    assert_eq!(reader.outstanding(), 1);
+    assert!(!reader.ended());
+
+    let mut next_seen = Vec::new();
+    let next_count = reader
+        .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            next_seen.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(next_count, 1);
+    assert_eq!(next_seen, [(2, SharedRecord::Delivered(second))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 2);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(!reader.ended());
+
+    let mut after = Vec::new();
+    let after_count = reader
+        .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            after.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(after_count, 0);
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_own_outcomes_lost_redelivers_after_unwind() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let first = message(64);
+    assert_eq!(
+        writer.produce(&ring, &refs, first),
+        Ok(SharedProduced::Written(1))
+    );
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    assert!(reader.reserve(0, 64));
+    let mut initial = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+                initial.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(initial, [(1, SharedRecord::Delivered(first))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 1);
+    assert!(!reader.ended());
+
+    writer.abandon(&ring).unwrap();
+    assert!(writer.faulted(0));
+
+    let expected_lost = Record {
+        kind: Kind::OutcomesLost,
+        lane: 0,
+        receiver: 0,
+        incarnation: 0,
+        start: 0,
+        end: 0,
+        epoch: 0,
+        reason: 0,
+        lost: LOST_UNKNOWN,
+    };
+
+    let mut first_seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            first_seen.push((sequence, outcome));
+            std::panic::panic_any(HandlerPanic);
+        })
+    }));
+    let payload = caught.expect_err("user callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(first_seen, [(2, SharedRecord::Delivered(expected_lost))]);
+
+    let post_consumed = cells[0].load(Ordering::Acquire);
+    let post_ended = reader.ended();
+
+    let mut redelivered = Vec::new();
+    let retry_count = reader
+        .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            redelivered.push((sequence, outcome));
+        })
+        .unwrap();
+
+    assert_eq!(
+        post_consumed, 1,
+        "own OutcomesLost must not be consumed on unwind"
+    );
+    assert_eq!(
+        (post_ended, retry_count, redelivered.as_slice()),
+        (false, 1, &[(2, SharedRecord::Delivered(expected_lost))][..]),
+        "unwinding on own OutcomesLost must keep reader unended and redeliver once"
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 2);
+    assert!(reader.ended());
+
+    let mut after = Vec::new();
+    let after_count = reader
+        .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            after.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(after_count, 0);
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_lapped_terminal_redelivers_after_unwind() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    for _ in 0..36 {
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        let _ = writer.produce(&ring, &refs, message(0)).unwrap();
+        let written = writer.written();
+        cells[0].store(written, Ordering::Release);
+        cells[2].store(written, Ordering::Release);
+    }
+    assert!(writer.faulted(1) && !writer.faulted(0) && !writer.faulted(2));
+    assert!(
+        writer.written() > 16 + 18,
+        "slot 1's OutcomesLost must be overwritten by later rounds"
+    );
+
+    let expected_lost = lapped_end();
+    let mut lapped = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+
+    let mut first_seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lapped.poll(&ring.as_slice(), &cells[1], 64, |sequence, outcome| {
+            first_seen.push((sequence, outcome));
+            std::panic::panic_any(HandlerPanic);
+        })
+    }));
+    let payload = caught.expect_err("user callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(first_seen, [(1, SharedRecord::Delivered(expected_lost))]);
+
+    let post_consumed = cells[1].load(Ordering::Acquire);
+    let post_ended = lapped.ended();
+
+    let mut redelivered = Vec::new();
+    let retry_count = lapped
+        .poll(&ring.as_slice(), &cells[1], 64, |sequence, outcome| {
+            redelivered.push((sequence, outcome));
+        })
+        .unwrap();
+
+    assert_eq!(
+        post_consumed, 0,
+        "lapped terminal record must not advance consumed on unwind"
+    );
+    assert_eq!(
+        (post_ended, retry_count, redelivered.as_slice()),
+        (false, 1, &[(1, SharedRecord::Delivered(expected_lost))][..]),
+        "unwinding on lapped terminal must keep reader unended and redeliver once"
+    );
+    assert!(lapped.ended());
+
+    let mut after = Vec::new();
+    let after_count = lapped
+        .poll(&ring.as_slice(), &cells[1], 64, |sequence, outcome| {
+            after.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(after_count, 0);
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_non_owner_skipped_redelivers_after_unwind() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    assert_eq!(writer.attach(1), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let other = message(64);
+    let owned = message(128);
+    assert_eq!(
+        writer.produce(&ring, &refs, other),
+        Ok(SharedProduced::Written(1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, owned),
+        Ok(SharedProduced::Written(2))
+    );
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    assert!(reader.reserve(0, 128));
+    assert_eq!(reader.outstanding(), 1);
+
+    let mut first_seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring.as_slice(), &cells[0], 2, |sequence, outcome| {
+            first_seen.push((sequence, outcome));
+            std::panic::panic_any(HandlerPanic);
+        })
+    }));
+    let payload = caught.expect_err("user callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(first_seen, [(1, SharedRecord::Skipped)]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 0);
+    assert_eq!(reader.outstanding(), 1);
+    assert!(!reader.ended());
+
+    let mut retry_seen = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 1, |sequence, outcome| {
+                retry_seen.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(retry_seen, [(1, SharedRecord::Skipped)]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 1);
+    assert_eq!(reader.outstanding(), 1);
+    assert!(!reader.ended());
+
+    let mut next_seen = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+                next_seen.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(next_seen, [(2, SharedRecord::Delivered(owned))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 2);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(!reader.ended());
+}
+
+#[test]
+fn shared_panic_control_non_owner_filtering_and_limit_positive() {
+    let binding = SharedBinding {
+        messages: 1,
+        ranges: 1,
+        guard_index: 5,
+        epoch: 8,
+        handles: 2,
+    };
+    let ring = ring(&binding);
+    init(&ring, &binding).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&binding).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    assert_eq!(writer.attach(1), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1]];
+
+    let other_msg = message(64);
+    let owned_first = message(128);
+    let range_rec = Record {
+        kind: Kind::Range,
+        lane: 0,
+        receiver: 1,
+        incarnation: 1,
+        start: 0,
+        end: 192,
+        epoch: 8,
+        reason: 2,
+        lost: 0,
+    };
+    assert_eq!(
+        writer.produce(&ring, &refs, other_msg),
+        Ok(SharedProduced::Written(1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, owned_first),
+        Ok(SharedProduced::Written(2))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, range_rec),
+        Ok(SharedProduced::Written(3))
+    );
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    assert!(reader.reserve(0, 128));
+
+    // Limit 2 stops after seq 2, leaving seq 3 unread.
+    let mut batch1 = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 2, |sequence, outcome| {
+                batch1.push((sequence, outcome));
+            })
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        batch1,
+        [
+            (1, SharedRecord::Skipped),
+            (2, SharedRecord::Delivered(owned_first)),
+        ]
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 2);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(!reader.ended());
+
+    // Limit 1 reads the range record at seq 3.
+    let mut batch2 = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 1, |sequence, outcome| {
+                batch2.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(batch2, [(3, SharedRecord::Delivered(range_rec))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 3);
+
+    // Slot 1 still sits at 0 (3 unread == ordinary_bound), so the next produce
+    // faults slot 1 at seq 4 and writes the new record at seq 5.
+    let owned_second = message(192);
+    assert_eq!(
+        writer.produce(&ring, &refs, owned_second),
+        Ok(SharedProduced::Written(5))
+    );
+    assert!(!writer.faulted(0) && writer.faulted(1));
+    assert!(reader.reserve(0, 192));
+
+    // Limit 1 skips slot 1's OutcomesLost at seq 4 without ending slot 0.
+    let mut batch3 = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 1, |sequence, outcome| {
+                batch3.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(batch3, [(4, SharedRecord::Skipped)]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 4);
+    assert_eq!(reader.outstanding(), 1);
+    assert!(!reader.ended());
+
+    // Next poll delivers seq 5 and releases the reservation.
+    let mut batch4 = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+                batch4.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(batch4, [(5, SharedRecord::Delivered(owned_second))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 5);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(!reader.ended());
+}
+
+#[test]
+fn shared_panic_control_successful_callback_positive_owned_and_own_lost() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let owned = Record {
+        kind: Kind::Submitted,
+        lane: 1,
+        receiver: 0,
+        incarnation: 9,
+        start: 256,
+        end: 320,
+        epoch: 8,
+        reason: 0,
+        lost: 0,
+    };
+    let range_rec = Record {
+        kind: Kind::Ended,
+        lane: 0,
+        receiver: 0,
+        incarnation: 9,
+        start: 0,
+        end: 320,
+        epoch: 8,
+        reason: 1,
+        lost: 0,
+    };
+    assert_eq!(
+        writer.produce(&ring, &refs, owned),
+        Ok(SharedProduced::Written(1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, range_rec),
+        Ok(SharedProduced::Written(2))
+    );
+    writer.abandon(&ring).unwrap();
+
+    let expected_lost = Record {
+        kind: Kind::OutcomesLost,
+        lane: 0,
+        receiver: 0,
+        incarnation: 0,
+        start: 0,
+        end: 0,
+        epoch: 0,
+        reason: 0,
+        lost: LOST_UNKNOWN,
+    };
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 2, 0, 0).unwrap();
+    assert!(reader.reserve(1, 256));
+    assert_eq!(reader.outstanding(), 1);
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 8, |sequence, outcome| {
+                seen.push((sequence, outcome));
+            })
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        seen,
+        [
+            (1, SharedRecord::Delivered(owned)),
+            (2, SharedRecord::Delivered(range_rec)),
+            (3, SharedRecord::Delivered(expected_lost)),
+        ]
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 3);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(reader.ended());
+
+    let mut after = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 8, |sequence, outcome| {
+                after.push((sequence, outcome));
+            })
+            .unwrap(),
+        0
+    );
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_successful_callback_positive_lapped_terminal() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    for _ in 0..36 {
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        let _ = writer.produce(&ring, &refs, message(0)).unwrap();
+        let written = writer.written();
+        cells[0].store(written, Ordering::Release);
+        cells[2].store(written, Ordering::Release);
+    }
+    assert!(writer.faulted(1) && !writer.faulted(0) && !writer.faulted(2));
+
+    let mut lapped = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    let mut seen = Vec::new();
+    assert_eq!(
+        lapped
+            .poll(&ring.as_slice(), &cells[1], 64, |sequence, outcome| {
+                seen.push((sequence, outcome));
+            })
+            .unwrap(),
+        1
+    );
+    assert_eq!(seen, [(1, SharedRecord::Delivered(lapped_end()))]);
+    assert!(lapped.ended());
+
+    let mut after = Vec::new();
+    assert_eq!(
+        lapped
+            .poll(&ring.as_slice(), &cells[1], 64, |sequence, outcome| {
+                after.push((sequence, outcome));
+            })
+            .unwrap(),
+        0
+    );
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_mid_batch_unwind_commits_prior_and_redelivers_failed() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let first = Record {
+        kind: Kind::Submitted,
+        lane: 0,
+        receiver: 0,
+        incarnation: 11,
+        start: 64,
+        end: 128,
+        epoch: 8,
+        reason: 0,
+        lost: 0,
+    };
+    let second = Record {
+        kind: Kind::Rejected,
+        lane: 1,
+        receiver: 0,
+        incarnation: 11,
+        start: 192,
+        end: 256,
+        epoch: 8,
+        reason: 4,
+        lost: 0,
+    };
+    assert_eq!(
+        writer.produce(&ring, &refs, first),
+        Ok(SharedProduced::Written(1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, second),
+        Ok(SharedProduced::Written(2))
+    );
+    writer.abandon(&ring).unwrap();
+
+    let expected_lost = Record {
+        kind: Kind::OutcomesLost,
+        lane: 0,
+        receiver: 0,
+        incarnation: 0,
+        start: 0,
+        end: 0,
+        epoch: 0,
+        reason: 0,
+        lost: LOST_UNKNOWN,
+    };
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 2, 0, 0).unwrap();
+    assert!(reader.reserve(0, 64));
+    assert!(reader.reserve(1, 192));
+    assert_eq!(reader.outstanding(), 2);
+
+    let mut first_batch = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            first_batch.push((sequence, outcome));
+            if sequence == 2 {
+                std::panic::panic_any(HandlerPanic);
+            }
+        })
+    }));
+    let payload = caught.expect_err("second callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(
+        first_batch,
+        [
+            (1, SharedRecord::Delivered(first)),
+            (2, SharedRecord::Delivered(second)),
+        ]
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 1);
+    assert_eq!(reader.outstanding(), 1);
+    assert!(!reader.ended());
+
+    let mut retry_batch = Vec::new();
+    let retry_count = reader
+        .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            retry_batch.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(retry_count, 2);
+    assert_eq!(
+        retry_batch,
+        [
+            (2, SharedRecord::Delivered(second)),
+            (3, SharedRecord::Delivered(expected_lost)),
+        ]
+    );
+    assert_eq!(cells[0].load(Ordering::Acquire), 3);
+    assert_eq!(reader.outstanding(), 0);
+    assert!(reader.ended());
+
+    let mut after = Vec::new();
+    assert_eq!(
+        reader
+            .poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+                after.push((sequence, outcome));
+            })
+            .unwrap(),
+        0
+    );
+    assert!(after.is_empty());
+}
+
+#[test]
+fn shared_panic_control_owned_reserved_unwind_then_fault_and_wrap_delivers_lapped_terminal() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+
+    let first = Record {
+        kind: Kind::Submitted,
+        lane: 0,
+        receiver: 0,
+        incarnation: 7,
+        start: 64,
+        end: 128,
+        epoch: 8,
+        reason: 0,
+        lost: 0,
+    };
+    assert_eq!(
+        writer.produce(&ring, &refs, first),
+        Ok(SharedProduced::Written(1))
+    );
+
+    let mut reader0 = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    let mut reader1 = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    let mut reader2 = SharedOutcomeReader::attach(&ring.as_slice(), 1, 2, 0).unwrap();
+    assert!(reader0.reserve(0, 64));
+    assert_eq!(reader0.outstanding(), 1);
+
+    // Slot 0 unwinds on its first owned reserved delivery at sequence 1.
+    let mut first_seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader0.poll(&ring.as_slice(), &cells[0], 4, |sequence, outcome| {
+            first_seen.push((sequence, outcome));
+            std::panic::panic_any(HandlerPanic);
+        })
+    }));
+    let payload = caught.expect_err("user callback must unwind");
+    assert!(
+        payload.is::<HandlerPanic>(),
+        "caught panic must be the intentional HandlerPanic sentinel"
+    );
+    assert_eq!(first_seen, [(1, SharedRecord::Delivered(first))]);
+    assert_eq!(cells[0].load(Ordering::Acquire), 0);
+    assert_eq!(reader0.outstanding(), 1);
+    assert!(!reader0.ended());
+    assert!(!writer.faulted(0));
+
+    // Other readers consume sequence 1 and keep progressing while the writer
+    // faults slot 0 for falling behind and wraps past slot 1's ring entry.
+    assert_eq!(
+        reader1
+            .poll(&ring.as_slice(), &cells[1], 4, |_, _| {})
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        reader2
+            .poll(&ring.as_slice(), &cells[2], 4, |_, _| {})
+            .unwrap(),
+        1
+    );
+
+    let capacity = O1.capacity().unwrap();
+    for step in 1..=20u64 {
+        let next_record = message(step * 64 + 64);
+        let produced = writer.produce(&ring, &refs, next_record).unwrap();
+        assert!(matches!(produced, SharedProduced::Written(_)));
+        let _ = reader1
+            .poll(&ring.as_slice(), &cells[1], 4, |_, _| {})
+            .unwrap();
+        let _ = reader2
+            .poll(&ring.as_slice(), &cells[2], 4, |_, _| {})
+            .unwrap();
+    }
+
+    assert!(writer.faulted(0) && !writer.faulted(1) && !writer.faulted(2));
+    assert!(!reader1.ended() && !reader2.ended());
+    assert!(
+        writer.written() > capacity,
+        "writer must wrap past sequence 1's slot"
+    );
+    let slot1_head = ring[slot_base(capacity, 1).unwrap()].load(Ordering::Acquire);
+    assert!(
+        slot1_head > 1 && (slot1_head - 1).is_multiple_of(capacity),
+        "sequence 1's slot must hold a later round's record"
+    );
+
+    // Retry observes exactly one synthetic terminal OutcomesLost and no
+    // spurious delivery of the original Submitted record.
+    let mut retry_seen = Vec::new();
+    let retry_count = reader0
+        .poll(&ring.as_slice(), &cells[0], 64, |sequence, outcome| {
+            retry_seen.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(retry_count, 1);
+    assert_eq!(retry_seen, [(1, SharedRecord::Delivered(lapped_end()))]);
+    assert!(reader0.ended());
+    assert_eq!(reader0.outstanding(), 1);
+    assert_eq!(cells[0].load(Ordering::Acquire), 0);
+
+    let mut after = Vec::new();
+    let after_count = reader0
+        .poll(&ring.as_slice(), &cells[0], 64, |sequence, outcome| {
+            after.push((sequence, outcome));
+        })
+        .unwrap();
+    assert_eq!(after_count, 0);
+    assert!(after.is_empty());
+}
+
+/// Polls `reader` with a handler that unwinds, and returns what it saw.
+fn poll_unwinding(
+    reader: &mut SharedOutcomeReader,
+    ring: &[AtomicU64],
+    cell: &AtomicU64,
+) -> Vec<(u64, SharedRecord)> {
+    let mut seen = Vec::new();
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring, cell, 4, |sequence, outcome| {
+            seen.push((sequence, outcome));
+            std::panic::resume_unwind(Box::new(HandlerPanic));
+        })
+    }));
+    assert!(caught.is_err_and(|payload| payload.is::<HandlerPanic>()));
+    seen
+}
+
+#[test]
+fn shared_panic_control_repeated_unwinds_keep_every_kind_of_record_pending() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    assert_eq!(writer.attach(0), Ok(0));
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let foreign = message(64);
+    let owned = message(128);
+    for record in [foreign, owned] {
+        let _ = writer.produce(&ring, &refs, record).unwrap();
+    }
+    writer.abandon(&ring).unwrap();
+
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    assert!(reader.reserve(0, 128));
+    let expected = [
+        (1, SharedRecord::Skipped, 1),
+        (2, SharedRecord::Delivered(owned), 0),
+        (3, SharedRecord::Delivered(lapped_end()), 0),
+    ];
+    for (sequence, outcome, outstanding_after) in expected {
+        let outstanding = reader.outstanding();
+        for _ in 0..3 {
+            assert_eq!(
+                poll_unwinding(&mut reader, &ring, &cells[0]),
+                [(sequence, outcome)]
+            );
+            assert_eq!(cells[0].load(Ordering::Acquire), sequence - 1);
+            assert_eq!(reader.outstanding(), outstanding);
+            assert!(!reader.ended());
+        }
+        let mut seen = Vec::new();
+        assert_eq!(
+            reader.poll(&ring.as_slice(), &cells[0], 1, |sequence, outcome| {
+                seen.push((sequence, outcome));
+            }),
+            Ok(1)
+        );
+        assert_eq!(seen, [(sequence, outcome)]);
+        assert_eq!(cells[0].load(Ordering::Acquire), sequence);
+        assert_eq!(reader.outstanding(), outstanding_after);
+    }
+    assert!(reader.ended());
+}
+
+#[test]
+fn shared_panic_control_repeated_unwinds_keep_a_lapped_terminal_pending() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let cell = AtomicU64::new(0);
+    // A later round's record in the slot of sequence 1.
+    write_record(&ring, O1.capacity().unwrap() + 1, 1, 64);
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            poll_unwinding(&mut reader, &ring, &cell),
+            [(1, SharedRecord::Delivered(lapped_end()))]
+        );
+        assert!(!reader.ended());
+    }
+    assert_eq!(reader.poll(&ring.as_slice(), &cell, 4, |_, _| {}), Ok(1));
+    assert!(reader.ended());
+    assert_eq!(cell.load(Ordering::Acquire), 0);
+}
