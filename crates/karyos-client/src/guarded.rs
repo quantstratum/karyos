@@ -225,17 +225,17 @@ impl GuardBinding {
     }
 
     /// Binds a concurrent handle to slot `slot` of its incarnation's shared
-    /// outcome ring `ring` (layout version 3, ADR-0092), which reads only
-    /// the records after sequence `after`, with guard word `index` of
-    /// `guard`, admitted under open epoch `epoch`, for a publication with
-    /// `lanes` lanes. Its quota `C_m` is the ring's: the handle admits a
+    /// outcome ring `ring` (layout version 4, ADR-0092 and ADR-0141), which
+    /// reads only the records after sequence `after`, with guard word
+    /// `index` of `guard`, admitted under open epoch `epoch`, for a
+    /// publication with `lanes` lanes. Its quota `C_m` is the ring's: the handle admits a
     /// message only while fewer than `C_m` of its own blocks wait for
     /// their records.
     ///
     /// # Errors
     ///
     /// [`ClientError::Outcomes`] for a ring whose header is not a valid
-    /// version 3 binding of this guard word and epoch, or a slot outside
+    /// version 4 binding of this guard word and epoch, or a slot outside
     /// it.
     #[expect(
         clippy::too_many_arguments,
@@ -672,6 +672,40 @@ mod tests {
         // Past the quota: the set refuses the pair.
         bound.reserve_block(0, 64);
         assert_eq!(bound.admission(), Admission::Lost);
+    }
+
+    /// karyos#1497, ADR-0141: a handle does not bind to a shared ring of
+    /// layout 3, whose header has the same words, nor to a layout this
+    /// build does not know; it binds to the same ring at layout 4.
+    #[test]
+    fn a_shared_ring_of_another_layout_is_not_bound() {
+        let binding = SharedBinding {
+            messages: 1,
+            ranges: 1,
+            guard_index: 0,
+            epoch: 2,
+            handles: 1,
+        };
+        let capacity = usize::try_from(binding.capacity().unwrap()).unwrap();
+        let ring = Arc::new(HeapWords::zeroed(
+            karyos_sys::outcome_ring::ring_words(capacity).unwrap(),
+        ));
+        init(ring.words(), &binding).unwrap();
+        for (version, refused) in [(3, true), (5, true), (4, false)] {
+            ring.words()[0].store(version, karyos_sys::sync::Ordering::Relaxed);
+            let bound = GuardBinding::new_shared(
+                Arc::new(HeapWords::zeroed(1)),
+                0,
+                2,
+                ring.clone(),
+                Arc::new(AtomicU64::new(0)),
+                1,
+                0,
+                0,
+            );
+            let expected = refused.then_some(ClientError::Outcomes(OutcomeError::Version(version)));
+            assert_eq!(bound.err(), expected);
+        }
     }
 
     #[test]

@@ -623,35 +623,6 @@ fn write(ring: &[AtomicU64], capacity: u64, sequence: u64, fields: [u64; 7]) -> 
     true
 }
 
-/// Stores a shared-ring record using a two-phase `head` protocol:
-/// clear `head` to `0` before writing any field, then publish `sequence`.
-pub(super) fn write_shared(
-    ring: &[AtomicU64],
-    capacity: u64,
-    sequence: u64,
-    fields: [u64; 7],
-) -> bool {
-    let Some(base) = slot_base(capacity, sequence) else {
-        return false;
-    };
-    let Some(slot) = base
-        .checked_add(RECORD_WORDS)
-        .and_then(|end| ring.get(base..end))
-    else {
-        return false;
-    };
-    let [head, rest @ ..] = slot else {
-        return false;
-    };
-    head.store(0, Ordering::Release);
-    crate::sync::fence(Ordering::SeqCst);
-    for (word, value) in rest.iter().zip(fields) {
-        word.store(value, Ordering::Release);
-    }
-    head.store(sequence, Ordering::Release);
-    true
-}
-
 /// The client's reader of one ring.
 #[derive(Debug)]
 pub struct OutcomeReader {

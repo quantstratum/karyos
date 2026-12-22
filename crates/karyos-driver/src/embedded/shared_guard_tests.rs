@@ -99,7 +99,7 @@ fn slots_come_from_the_publisher_count_and_one_client_holds_them() {
     assert_eq!(first.binding.handles, 2);
     assert_eq!(first.binding.messages, 2);
     assert_eq!(first.binding.epoch, 2);
-    // The ring's header, layout version 3: `H * C_m + C_r + H` slots.
+    // The ring's header, layout version 4: `H * C_m + C_r + H` slots.
     assert_eq!(
         karyos_sys::outcome_ring::shared::binding(&*first.ring, 64),
         Ok(first.binding)

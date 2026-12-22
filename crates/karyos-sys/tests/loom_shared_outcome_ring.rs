@@ -1,27 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Loom model of the shared outcome ring's concurrent overlap between a slow
-//! `SharedOutcomeReader` and `SharedOutcomeWriter` wrapping a slot
-//! (`karyos#1497`).
+//! Loom models of the shared outcome ring's slot reuse (karyos#1497,
+//! ADR-0141), on the production writer and reader: the writer reuses a slot
+//! while a faulted handle copies the record it held, and while a live
+//! handle waits for the record it will hold.
+//!
+//! Each negative control leaves out one step of the protocol through
+//! `without_step` and must deliver a wrong record: `wrong record` is raised
+//! only by the handler, on a record the reader accepted.
 //!
 //! Run with `make loom`.
 
 #![cfg(loom)]
 #![allow(
     clippy::unwrap_used,
-    clippy::indexing_slicing,
     clippy::panic,
     reason = "a test model, as ADR-0007 allows in tests"
 )]
 
+use std::sync::atomic::{AtomicUsize as Tally, Ordering as TallyOrdering};
+
 use karyos_sys::outcome_ring::shared::{
-    self, SharedBinding, SharedOutcomeReader, SharedOutcomeWriter, SharedProduced, SharedRecord,
+    self, ReuseStep, SharedBinding, SharedOutcomeReader, SharedOutcomeWriter, SharedProduced,
+    SharedRecord,
 };
-use karyos_sys::outcome_ring::{HEADER_WORDS, Kind, LOST_UNKNOWN, Record, ring_words};
+use karyos_sys::outcome_ring::{Kind, LOST_UNKNOWN, Record, ring_words};
 use karyos_sys::sync::{AtomicU64, Ordering};
 use loom::sync::Arc;
 use loom::thread;
 
+/// Two handles of quota 1 and no range: four slots, two ordinary records
+/// unread at most.
 const BINDING: SharedBinding = SharedBinding {
     messages: 1,
     ranges: 0,
@@ -29,142 +38,217 @@ const BINDING: SharedBinding = SharedBinding {
     epoch: 2,
     handles: 2,
 };
+/// The sequence whose record is replaced, and the one that replaces it.
+const OLD: u64 = 1;
+const NEW: u64 = 5;
 
-fn message_record(start: u64) -> Record {
+/// The range record of `sequence`, which every handle delivers: each field
+/// that may differ between two records does.
+fn range(sequence: u64) -> Record {
     Record {
-        kind: Kind::Submitted,
+        kind: Kind::Range,
         lane: 0,
         receiver: 0,
-        incarnation: 1,
-        start,
-        end: start + 64,
+        incarnation: sequence,
+        start: sequence * 64,
+        end: sequence * 64 + 64,
         epoch: 2,
-        reason: 0,
+        reason: sequence,
         lost: 0,
     }
 }
 
-fn range_record(start: u64) -> Record {
-    Record {
-        kind: Kind::Range,
-        ..message_record(start)
+/// Which handle polls while the writer reuses the slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// The faulted one, which expects `OLD`.
+    Old,
+    /// The live one, which expects `NEW`.
+    New,
+}
+
+/// What the writer writes over the slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writes {
+    /// An ordinary record.
+    Range,
+    /// The live handle's `OutcomesLost`.
+    Terminal,
+}
+
+/// How many executions delivered the record expected, found the handle
+/// lapped, and found nothing yet.
+#[derive(Default)]
+struct Seen {
+    record: Tally,
+    lapped: Tally,
+    pending: Tally,
+}
+
+/// Polls once and checks what the handler was given: the record expected,
+/// whole, or for the faulted handle its loss. `false` when nothing was read.
+fn poll(
+    reader: &mut SharedOutcomeReader,
+    ring: &[AtomicU64],
+    cell: &AtomicU64,
+    (reads, writes): (Reads, Writes),
+    seen: &Seen,
+) -> bool {
+    let expected = match reads {
+        Reads::Old => OLD,
+        Reads::New => NEW,
+    };
+    let mut delivered = None;
+    let read = reader
+        .poll(&ring, cell, 1, |sequence, record| {
+            assert_eq!(sequence, expected);
+            delivered = Some(record);
+        })
+        .unwrap();
+    let Some(record) = delivered else {
+        assert_eq!((read, cell.load(Ordering::Relaxed)), (0, expected - 1));
+        assert!(!reader.ended());
+        let _ = seen.pending.fetch_add(1, TallyOrdering::Relaxed);
+        return false;
+    };
+    assert_eq!(read, 1);
+    let lost = Record {
+        kind: Kind::OutcomesLost,
+        incarnation: 0,
+        start: 0,
+        end: 0,
+        epoch: 0,
+        reason: 0,
+        lost: LOST_UNKNOWN,
+        ..range(expected)
+    };
+    if reads == Reads::Old && record == SharedRecord::Delivered(lost) {
+        // Lapped: ended, and nothing is credited.
+        assert!(reader.ended());
+        assert_eq!(cell.load(Ordering::Relaxed), expected - 1);
+        let _ = seen.lapped.fetch_add(1, TallyOrdering::Relaxed);
+        return true;
+    }
+    let whole = match (reads, writes) {
+        (Reads::New, Writes::Terminal) => lost,
+        _ => range(expected),
+    };
+    assert_eq!(record, SharedRecord::Delivered(whole), "wrong record");
+    assert_eq!(cell.load(Ordering::Relaxed), expected);
+    let _ = seen.record.fetch_add(1, TallyOrdering::Relaxed);
+    true
+}
+
+fn model(reads: Reads, writes: Writes, omitted: Option<ReuseStep>) -> std::sync::Arc<Seen> {
+    let seen = std::sync::Arc::new(Seen::default());
+    let tally = std::sync::Arc::clone(&seen);
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(move || {
+        let words = ring_words(usize::try_from(BINDING.capacity().unwrap()).unwrap()).unwrap();
+        let ring: Arc<Vec<AtomicU64>> = Arc::new((0..words).map(|_| AtomicU64::new(0)).collect());
+        shared::init(&ring, &BINDING).unwrap();
+        let slow = Arc::new(AtomicU64::new(0));
+        let live = Arc::new(AtomicU64::new(0));
+        let mut writer = SharedOutcomeWriter::new(&BINDING).unwrap();
+        if let Some(step) = omitted {
+            writer = writer.without_step(step);
+        }
+        assert_eq!((writer.attach(0), writer.attach(1)), (Ok(0), Ok(0)));
+
+        // Before the race: records 1 and 2, then handle 0, which read
+        // nothing, is faulted by record 3, and the third range is record 4.
+        // Record 5 is next and takes record 1's slot.
+        let cells = [&*slow, &*live];
+        for sequence in [1, 2, 4] {
+            assert_eq!(
+                writer.produce(&ring, &cells, range(sequence)),
+                Ok(SharedProduced::Written(sequence))
+            );
+            live.store(sequence, Ordering::Relaxed);
+        }
+        assert!(writer.faulted(0) && !writer.faulted(1));
+
+        let (slot, cell, after) = match reads {
+            Reads::Old => (0, &slow, OLD - 1),
+            Reads::New => (1, &live, NEW - 1),
+        };
+        let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, slot, after).unwrap();
+        if let Some(step) = omitted {
+            reader = reader.without_step(step);
+        }
+        let polling = {
+            let (ring, cell) = (Arc::clone(&ring), Arc::clone(cell));
+            let tally = std::sync::Arc::clone(&tally);
+            thread::spawn(move || {
+                let read = poll(&mut reader, &ring, &cell, (reads, writes), &tally);
+                (reader, read)
+            })
+        };
+        match writes {
+            Writes::Range => assert_eq!(
+                writer.produce(&ring, &[&*slow, &*live], range(NEW)),
+                Ok(SharedProduced::Written(NEW))
+            ),
+            Writes::Terminal => writer.abandon(&ring).unwrap(),
+        }
+        let (mut reader, read) = polling.join().unwrap();
+        assert_eq!(writer.written(), NEW);
+        // A poll that met the slot being written read nothing; the next one,
+        // after the write, does.
+        assert!(read || poll(&mut reader, &ring, cell, (reads, writes), &tally));
+    });
+    seen
+}
+
+fn count(tally: &Tally) -> usize {
+    tally.load(TallyOrdering::Relaxed)
+}
+
+#[test]
+fn a_lapped_reader_delivers_its_record_or_the_loss() {
+    for writes in [Writes::Range, Writes::Terminal] {
+        let seen = model(Reads::Old, writes, None);
+        assert!(count(&seen.record) > 0 && count(&seen.lapped) > 0);
+        assert!(count(&seen.pending) > 0);
     }
 }
 
 #[test]
-fn shared_reader_never_observes_torn_or_replaced_record_during_slot_reuse() {
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(2);
-    builder.check(|| {
-        let capacity = BINDING.capacity().unwrap();
-        let words = ring_words(usize::try_from(capacity).unwrap()).unwrap();
-        let ring: Arc<Vec<AtomicU64>> = Arc::new((0..words).map(|_| AtomicU64::new(0)).collect());
-        shared::init(&ring, &BINDING).unwrap();
-        let consumed0 = Arc::new(AtomicU64::new(0));
-        let consumed1 = Arc::new(AtomicU64::new(0));
-
-        let mut writer = SharedOutcomeWriter::new(&BINDING).unwrap();
-        assert_eq!(writer.attach(0), Ok(0));
-        assert_eq!(writer.attach(1), Ok(0));
-
-        let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
-        assert!(slow.reserve(0, 64));
-
-        // Write sequence 1 into slot 0 before spawning so both threads race on
-        // reading slot 0 vs faulting handle 0 and reusing slot 0 for sequence 4.
-        let cells = [&*consumed0, &*consumed1];
-        assert_eq!(
-            writer.produce(&ring, &cells, message_record(64)),
-            Ok(SharedProduced::Written(1))
-        );
-        consumed1.store(1, Ordering::Release);
-
-        let reader_thread = {
-            let ring = Arc::clone(&ring);
-            let consumed0 = Arc::clone(&consumed0);
-            thread::spawn(move || {
-                slow.poll(&ring.as_slice(), &consumed0, 2, |sequence, record| {
-                    if let SharedRecord::Delivered(rec) = record {
-                        if rec.kind == Kind::OutcomesLost {
-                            assert_eq!(rec.lost, LOST_UNKNOWN);
-                        } else {
-                            match sequence {
-                                1 => assert_eq!(rec, message_record(64), "torn or replaced record"),
-                                2 => assert_eq!(rec, range_record(200), "torn or replaced record"),
-                                4 => assert_eq!(rec, range_record(300), "torn or replaced record"),
-                                5 => assert_eq!(rec, range_record(4000), "torn or replaced record"),
-                                _ => panic!("unexpected sequence {sequence}"),
-                            }
-                        }
-                    }
-                })
-                .unwrap();
-            })
-        };
-
-        // Fault handle 0 (at sequence 3), write sequence 4, and overwrite slot 0
-        // with sequence 5.
-        let cells = [&*consumed0, &*consumed1];
-        let _ = writer.produce(&ring, &cells, range_record(200)).unwrap();
-        consumed1.store(writer.written(), Ordering::Release);
-        let _ = writer.produce(&ring, &cells, range_record(300)).unwrap();
-        consumed1.store(writer.written(), Ordering::Release);
-        let _ = writer.produce(&ring, &cells, range_record(4000)).unwrap();
-
-        reader_thread.join().unwrap();
-    });
+fn a_waiting_reader_delivers_the_new_record_or_nothing_yet() {
+    for writes in [Writes::Range, Writes::Terminal] {
+        let seen = model(Reads::New, writes, None);
+        assert!(count(&seen.record) > 0 && count(&seen.pending) > 0);
+        assert_eq!(count(&seen.lapped), 0);
+    }
 }
 
 #[test]
-#[should_panic(expected = "torn or replaced record")]
-fn negative_control_without_head_clear_allows_torn_read() {
-    let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = Some(2);
-    builder.check(|| {
-        let capacity = BINDING.capacity().unwrap();
-        let words = ring_words(usize::try_from(capacity).unwrap()).unwrap();
-        let ring: Arc<Vec<AtomicU64>> = Arc::new((0..words).map(|_| AtomicU64::new(0)).collect());
-        shared::init(&ring, &BINDING).unwrap();
-        let consumed0 = Arc::new(AtomicU64::new(0));
-        let consumed1 = Arc::new(AtomicU64::new(0));
+#[should_panic(expected = "wrong record")]
+fn control_a_reused_slot_not_invalidated() {
+    let _ = model(Reads::Old, Writes::Range, Some(ReuseStep::Invalidation));
+}
 
-        let mut writer = SharedOutcomeWriter::new(&BINDING).unwrap();
-        assert_eq!(writer.attach(0), Ok(0));
-        assert_eq!(writer.attach(1), Ok(0));
+#[test]
+#[should_panic(expected = "wrong record")]
+fn control_no_release_fence_after_the_invalidation() {
+    let _ = model(Reads::Old, Writes::Range, Some(ReuseStep::ReleaseFence));
+}
 
-        let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
-        assert!(slow.reserve(0, 64));
+#[test]
+#[should_panic(expected = "wrong record")]
+fn control_no_acquire_fence_before_the_second_load() {
+    let _ = model(Reads::Old, Writes::Range, Some(ReuseStep::AcquireFence));
+}
 
-        let cells = [&*consumed0, &*consumed1];
-        assert_eq!(
-            writer.produce(&ring, &cells, message_record(64)),
-            Ok(SharedProduced::Written(1))
-        );
+#[test]
+#[should_panic(expected = "wrong record")]
+fn control_a_relaxed_publication() {
+    let _ = model(Reads::New, Writes::Range, Some(ReuseStep::PublishRelease));
+}
 
-        let reader_thread = {
-            let ring = Arc::clone(&ring);
-            let consumed0 = Arc::clone(&consumed0);
-            thread::spawn(move || {
-                let _ = slow.poll(&ring.as_slice(), &consumed0, 1, |sequence, record| {
-                    if let SharedRecord::Delivered(rec) = record
-                        && rec.kind != Kind::OutcomesLost
-                    {
-                        assert_eq!(sequence, 1);
-                        assert_eq!(rec, message_record(64), "torn or replaced record");
-                    }
-                });
-            })
-        };
-
-        // Negative control: overwrite slot 0's payload directly without
-        // clearing `head` to 0 first, then publish sequence 4.
-        let slot0 = HEADER_WORDS;
-        let replacement = [u64::from(Kind::Submitted as u8), 1, 4000, 4064, 2, 0, 0];
-        for (i, val) in replacement.into_iter().enumerate() {
-            ring[slot0 + 1 + i].store(val, Ordering::Relaxed);
-        }
-        ring[slot0].store(4, Ordering::Release);
-
-        reader_thread.join().unwrap();
-    });
+#[test]
+#[should_panic(expected = "wrong record")]
+fn control_a_relaxed_first_load() {
+    let _ = model(Reads::New, Writes::Range, Some(ReuseStep::InitialAcquire));
 }

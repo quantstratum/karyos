@@ -74,7 +74,7 @@ config = 1
 [[column]]
 name = "main"
 [column.versions]
-admission = 7
+admission = 8
 frame = 1
 c_abi = "0.1.10"
 archive_control = 1
@@ -367,19 +367,26 @@ reason = "no Karyos build runs on Windows"
 # `karyos_subscription_poll_with` does not link to the 0.1.9 library,
 # which has no such symbol; the probe references it weakly, so that the
 # refusal observed is the header's rule, as before.
+# karyos#1497 makes main's admission protocol 8 (ADR-0141: the shared
+# outcome ring's layout 4), which changes the two admission entries from
+# interoperate, observed while main spoke protocol 7, to refuse. Observed
+# by `scripts/compat-test.sh <tree of v0.1.0-alpha.8> 0.1.0-alpha.5` (its
+# run, head and command: the pull request of karyos#1497) with the Rust
+# client and the C client of each build. The frame version and the C ABI
+# version are the same as before it.
 [[entry]]
 surface = "admission"
 from = "main"
 to = "0.1.0-alpha.5"
-outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a main client attaches to the karyosd of 0.1.0-alpha.8 (protocol 7 on both)"
+outcome = "refuse"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the karyosd of 0.1.0-alpha.8 (protocol 7) refuses main's protocol 8 and states its own; the Rust client reads AttachError::IncompatibleVersion { driver: Some(7) }, the C client KARYOS_E_INCOMPATIBLE_DRIVER with value 7, no handle and no region mapped"
 
 [[entry]]
 surface = "admission"
 from = "0.1.0-alpha.5"
 to = "main"
-outcome = "interoperate"
-reason = "observed by scripts/compat-test.sh: a client of 0.1.0-alpha.8 attaches to the main karyosd (protocol 7 on both)"
+outcome = "refuse"
+reason = "IncompatibleVersion, observed by scripts/compat-test.sh: the main karyosd (protocol 8) refuses protocol 7 and states its own; the Rust client of 0.1.0-alpha.8 reads AttachError::IncompatibleVersion { driver: Some(8) }, its C client KARYOS_E_INCOMPATIBLE_DRIVER with value 8, no handle and no region mapped"
 
 [[entry]]
 surface = "frame"

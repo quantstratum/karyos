@@ -603,6 +603,70 @@ fn remote_concurrent_guarded_handles_read_only_their_own_outcomes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// karyos#1497, ADR-0141: a client of admission version 7 (0.1.0-alpha.8),
+/// whose reader does not check a shared outcome slot again, is refused at
+/// its `Hello` by the driver of a guarded concurrent stream. It receives
+/// one message, the typed refusal, and no descriptor; nothing is granted,
+/// and no ring slot or ownership of the incarnation is taken: the next
+/// client gets all `H` handles.
+#[test]
+fn a_version_7_client_is_refused_before_any_guarded_grant() {
+    use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION};
+    use karyos_sys::ipc::{self, PidFd, Recv, Sent};
+    use std::os::fd::AsFd;
+
+    let dir = dir("version7");
+    let mut driver = driver(&dir);
+    let stream = driver.add_stream(concurrent_config(2)).unwrap();
+    let guard = driver.add_guard("orders").unwrap();
+    driver.guard_stream(stream, guard, 2, None).unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+
+    let socket = ipc::connect(&dir, Duration::from_millis(20)).unwrap();
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let length = Message::Hello { version: 7 }.encode(&mut buffer).unwrap();
+    let pidfd = PidFd::of_self().unwrap();
+    assert_eq!(
+        ipc::send(socket.as_fd(), &buffer[..length], Some(pidfd.as_fd())).unwrap(),
+        Sent::Sent
+    );
+    let mut received = Vec::new();
+    serve_until(&mut driver, |_| {
+        match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+            Recv::Message(message) => {
+                assert!(message.fd.is_none(), "a descriptor was granted");
+                received.push(Message::decode(&buffer[..message.len]).unwrap());
+                false
+            }
+            Recv::WouldBlock => false,
+            Recv::PeerClosed => true,
+        }
+    });
+    assert_eq!(
+        received,
+        [Message::incompatible_version(
+            core::num::NonZeroU64::new(VERSION).unwrap()
+        )]
+    );
+    assert_eq!(driver.clients(), 0);
+    assert_eq!(counter(&driver, "grants exported"), 0);
+
+    let mut client = attach_serving(&mut driver, &dir).unwrap();
+    let handles = serve_while(&mut driver, || {
+        [(); 2].map(|()| {
+            let _ = client.add_concurrent_publication(KEY, true).unwrap();
+            let Outcome::Fetchable(grant) = completion(&mut client) else {
+                panic!("expected a fetchable grant");
+            };
+            client.take_concurrent_publication(&grant).unwrap()
+        })
+    });
+    drop(handles);
+    drop(client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Review of #1157: after a guard close and reopen, a remote concurrent
 /// handle registers on the fresh incarnation, bound to the new epoch,
 /// rather than being refused on the sealed one.

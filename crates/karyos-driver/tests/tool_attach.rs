@@ -400,6 +400,13 @@ fn tool_hellos_that_break_the_profile_are_refused() {
         raw_hello(&mut driver, &dir, &alpha2, None),
         refused(refusal::INCOMPATIBLE_VERSION)
     );
+    // An alpha.5 through alpha.8 tool (admission version 7) is refused
+    // too (karyos#1497: protocol 8).
+    let alpha8 = encode(&Message::ToolHello { version: 7 });
+    assert_eq!(
+        raw_hello(&mut driver, &dir, &alpha8, None),
+        refused(refusal::INCOMPATIBLE_VERSION)
+    );
     let hello = encode(&Message::ToolHello { version: VERSION });
     let pidfd = PidFd::of_self().unwrap();
     assert_eq!(
@@ -413,7 +420,7 @@ fn tool_hellos_that_break_the_profile_are_refused() {
         refused(refusal::PROFILE)
     );
     assert_eq!(driver.tools(), 0);
-    assert_eq!(hello_rejections(&driver, refusal::INCOMPATIBLE_VERSION), 2);
+    assert_eq!(hello_rejections(&driver, refusal::INCOMPATIBLE_VERSION), 3);
     assert_eq!(hello_rejections(&driver, refusal::PROFILE), 2);
 }
 
@@ -886,6 +893,33 @@ fn a_bad_tool_bootstrap_rolls_back_with_every_descriptor_closed() {
                     } if *version == VERSION + 1
                 )
             },
+        ),
+        (
+            "version 7 ToolAdmitted (karyos#1497)",
+            Box::new(move |socket, fake| {
+                offer(
+                    socket.as_fd(),
+                    &Message::ToolAdmitted {
+                        instance: fake.instance,
+                        version: 7,
+                        records: fake.records(),
+                    },
+                    None,
+                );
+                full(socket, fake, 6);
+            }),
+            |error| matches!(error, AttachError::IncompatibleVersion { driver: Some(7) }),
+        ),
+        (
+            "version 7 driver refusal (karyos#1497)",
+            Box::new(move |socket, _| {
+                offer(
+                    socket.as_fd(),
+                    &Message::incompatible_version(core::num::NonZeroU64::new(7).unwrap()),
+                    None,
+                );
+            }),
+            |error| matches!(error, AttachError::IncompatibleVersion { driver: Some(7) }),
         ),
         (
             "a client's Admitted",

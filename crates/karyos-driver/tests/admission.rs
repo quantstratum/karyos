@@ -514,7 +514,7 @@ fn hellos_that_break_the_profile_are_refused() {
     );
     // Version 2, an alpha.2 client's (karyos#637: version 3 since the
     // roles commands).
-    assert_eq!(VERSION, 7);
+    assert_eq!(VERSION, 8);
     assert_eq!(
         raw_hello(
             &mut driver,
@@ -567,6 +567,18 @@ fn hellos_that_break_the_profile_are_refused() {
         ),
         refused(refusal::INCOMPATIBLE_VERSION)
     );
+    // Version 7, an alpha.5 through alpha.8 client's (karyos#1497:
+    // version 8 since shared guarded outcome slot synchronization
+    // changed).
+    assert_eq!(
+        raw_hello(
+            &mut driver,
+            &dir,
+            &encode(&Message::Hello { version: 7 }),
+            Some(&own)
+        ),
+        refused(refusal::INCOMPATIBLE_VERSION)
+    );
     // Not a Hello: closed without an answer.
     assert_eq!(
         raw_hello(&mut driver, &dir, &encode(&Message::Leave), None),
@@ -574,7 +586,7 @@ fn hellos_that_break_the_profile_are_refused() {
     );
     assert_eq!(driver.clients(), 0);
     // Each refusal reached the error log, keyed by its code: three
-    // profile refusals and seven version refusals (P7 o3).
+    // profile refusals and eight version refusals (P7 o3).
     let mut occurrences = std::collections::HashMap::new();
     let _ = driver.error_log().scan(&mut 0, |record| {
         assert_eq!(
@@ -586,9 +598,219 @@ fn hellos_that_break_the_profile_are_refused() {
     assert_eq!(occurrences.get(&[0, refusal::PROFILE]), Some(&3));
     assert_eq!(
         occurrences.get(&[0, refusal::INCOMPATIBLE_VERSION]),
-        Some(&7)
+        Some(&8)
     );
     assert_eq!(occurrences.len(), 2);
+}
+
+/// karyos#1497 (SPEC.md §10.2): an alpha.5 through alpha.8 client
+/// (protocol 7) and a protocol 8 driver refuse each other at initial
+/// admission before any grant or mapping, in both directions, with no
+/// fallback; an empty directory with no driver stays a system error.
+#[test]
+fn version_seven_and_eight_refuse_each_other_before_mapping_with_no_fallback() {
+    assert_eq!(VERSION, 8);
+    // Direction 1: older v7 client against a real production v8 driver.
+    let driver_dir = dir("v7-client-to-v8-driver");
+    let mut driver = system_driver(&driver_dir);
+    let socket = ipc::connect(&driver_dir, Duration::from_millis(20)).unwrap();
+    let own = own_pidfd();
+    assert_eq!(
+        ipc::send(
+            socket.as_fd(),
+            &encode(&Message::Hello { version: 7 }),
+            Some(own.as_fd()),
+        )
+        .unwrap(),
+        Sent::Sent
+    );
+    let expected_refusal =
+        Message::incompatible_version(core::num::NonZeroU64::new(VERSION).unwrap());
+    let expected_bytes = encode(&expected_refusal);
+    let start = Instant::now();
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let refusal = loop {
+        let _ = driver.do_work().unwrap();
+        match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+            Recv::Message(received) => {
+                assert!(
+                    received.fd.is_none(),
+                    "version refusal must not carry a region descriptor"
+                );
+                assert_eq!(
+                    &buffer[..received.len],
+                    expected_bytes.as_slice(),
+                    "version refusal must match exact production encoding"
+                );
+                break Message::decode(&buffer[..received.len]).unwrap();
+            }
+            Recv::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            }
+            Recv::PeerClosed => panic!("driver closed without sending refusal"),
+        }
+    };
+    assert_eq!(refusal, expected_refusal);
+    assert_eq!(
+        refusal.refuser_version().map(core::num::NonZeroU64::get),
+        Some(8)
+    );
+    // No Admitted, no Region grant, no fallback: the driver closes the
+    // connection and admits zero clients.
+    loop {
+        let _ = driver.do_work().unwrap();
+        match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+            Recv::PeerClosed => break,
+            Recv::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            }
+            Recv::Message(unexpected) => {
+                panic!("unexpected message after refusal: len={}", unexpected.len);
+            }
+        }
+    }
+    assert_eq!(driver.clients(), 0);
+    drop(socket);
+    drop(driver);
+    let _ = std::fs::remove_dir_all(&driver_dir);
+
+    // Direction 2: real production v8 client against an older v7 driver
+    // (both a v7 refusal stating version 7 and an Admitted at version 7).
+    let answers = [
+        (
+            "v8-client-to-v7-refusing-driver",
+            Message::incompatible_version(core::num::NonZeroU64::new(7).unwrap()),
+        ),
+        (
+            "v8-client-to-v7-admitting-driver",
+            Message::Admitted {
+                instance: 1,
+                version: 7,
+                client: 1,
+                records: Vec::new(),
+            },
+        ),
+    ];
+    for (name, answer) in answers {
+        let fake_dir = dir(name);
+        let listener = ipc::listen(&fake_dir, 4).unwrap();
+        let result = std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let start = Instant::now();
+                let peer = loop {
+                    assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+                    if let Some(peer) = ipc::accept(listener.as_fd()).unwrap() {
+                        break peer;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                };
+                let mut buf = [0u8; MAX_MESSAGE_LENGTH];
+                loop {
+                    assert!(start.elapsed() < Duration::from_secs(5), "no Hello");
+                    match ipc::recv(peer.as_fd(), &mut buf).unwrap() {
+                        Recv::Message(received) => {
+                            assert!(received.fd.is_some(), "client Hello must carry pidfd");
+                            assert_eq!(
+                                Message::decode(&buf[..received.len]),
+                                Ok(Message::Hello { version: 8 })
+                            );
+                            break;
+                        }
+                        Recv::WouldBlock => std::thread::sleep(Duration::from_micros(100)),
+                        Recv::PeerClosed => panic!("client closed before Hello"),
+                    }
+                }
+                let encoded = encode(&answer);
+                assert_eq!(ipc::send(peer.as_fd(), &encoded, None).unwrap(), Sent::Sent);
+                // On bootstrap failure the client deliberately sends a
+                // single Leave cleanup message with no descriptor before
+                // closing (ipc::attach_with); assert that cleanup alone,
+                // with no downgrade, retry, extra message or new
+                // connection attempt.
+                let mut leaves = 0u32;
+                loop {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "{name}: client did not close"
+                    );
+                    assert!(
+                        ipc::accept(listener.as_fd()).unwrap().is_none(),
+                        "{name}: client must not open a new connection"
+                    );
+                    match ipc::recv(peer.as_fd(), &mut buf).unwrap() {
+                        Recv::PeerClosed => break,
+                        Recv::WouldBlock => std::thread::sleep(Duration::from_micros(100)),
+                        Recv::Message(received) => {
+                            assert!(
+                                received.fd.is_none(),
+                                "{name}: cleanup message must not carry a descriptor"
+                            );
+                            let decoded = Message::decode(&buf[..received.len]).unwrap_or_else(
+                                |error| {
+                                    panic!(
+                                        "{name}: undecodable message after refusal (len={}, error={error:?})",
+                                        received.len
+                                    )
+                                },
+                            );
+                            assert_eq!(
+                                decoded,
+                                Message::Leave,
+                                "{name}: unexpected message after version mismatch"
+                            );
+                            leaves += 1;
+                            assert_eq!(
+                                leaves, 1,
+                                "{name}: extra cleanup message after Leave"
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    leaves, 1,
+                    "{name}: expected exactly one Leave cleanup message before close"
+                );
+            });
+            let attached = attach(&fake_dir, Duration::from_secs(5), 16);
+            server.join().unwrap();
+            attached
+        });
+        assert!(
+            ipc::accept(listener.as_fd()).unwrap().is_none(),
+            "{name}: client must not retry with a new connection"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(AttachError::IncompatibleVersion { driver: Some(7) })
+            ),
+            "{name}: unexpected result: {}",
+            match result {
+                Ok(_) => "Ok".to_owned(),
+                Err(error) => format!("Err({error:?})"),
+            }
+        );
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+    }
+
+    // No-driver negative check: an empty private directory returns Sys
+    // with ENOENT (2) from stat(socket), never IncompatibleVersion.
+    let empty_dir = dir("v8-no-driver");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::set_permissions(
+        &empty_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    assert!(matches!(
+        attach(&empty_dir, Duration::from_millis(50), 16),
+        Err(AttachError::Sys(karyos_sys::SysError::Os {
+            operation: "stat(socket)",
+            errno: 2,
+        }))
+    ));
+    let _ = std::fs::remove_dir_all(&empty_dir);
 }
 
 #[test]

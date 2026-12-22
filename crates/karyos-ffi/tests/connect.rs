@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use karyos_driver::{DriverConfig, EmbeddedDriver, IpcConfig, SystemClock};
 use karyos_ffi as _;
 use karyos_protocol::admission::{MAX_MESSAGE_LENGTH, Message, VERSION, refusal};
-use karyos_sys::ipc::{self, Recv};
+use karyos_sys::ipc::{self, PidFd, Recv, Sent};
 use karyos_sys::term_bytes::SharedTerms;
 
 mod support {
@@ -140,13 +140,13 @@ fn a_driver_that_admits_at_another_version_is_incompatible() {
 }
 
 /// SPEC.md §13, C ABI boundary row (karyos#637): an alpha.2 driver speaks
-/// admission version 2 and this client version 7 (3 until karyos#740, 4 until karyos#844, 5 until karyos#738, 6 until karyos#683), so the pair is
+/// admission version 2 and this client version 8 (3 until karyos#740, 4 until karyos#844, 5 until karyos#738, 6 until karyos#683, 7 until karyos#1497), so the pair is
 /// incompatible whichever way the driver answers: `Admitted` at version 2
 /// here, and a `Refused` with `INCOMPATIBLE_VERSION` above.
 #[test]
 fn an_alpha2_driver_is_incompatible() {
     let _serial = serial();
-    assert_eq!(VERSION, 7);
+    assert_eq!(VERSION, 8);
     let dir = dir("alpha2");
     let admitted = Message::Admitted {
         instance: 1,
@@ -162,8 +162,9 @@ fn an_alpha2_driver_is_incompatible() {
 }
 
 /// karyos#683: a driver from before the managed guard commands speaks
-/// admission version 6, and this client version 7: `Hello` needs the
-/// exact version, so the client refuses the pair and sends nothing more.
+/// admission version 6, and this client version 8 (7 until karyos#1497):
+/// `Hello` needs the exact version, so the client refuses the pair and
+/// sends nothing more.
 #[test]
 fn a_version_6_driver_is_incompatible() {
     let _serial = serial();
@@ -179,6 +180,228 @@ fn a_version_6_driver_is_incompatible() {
     assert_eq!(client, 0);
     assert_eq!(detail.value, 6);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// karyos#1497 (SPEC.md §10.2): an alpha.5 through alpha.8 driver speaks
+/// admission version 7, and this C ABI client speaks version 8. Whether
+/// the older driver refuses `Hello` stating version 7 or replies
+/// `Admitted` at version 7, `karyos_client_connect` fails before any
+/// mapping with `KARYOS_E_INCOMPATIBLE_DRIVER`, issues no handle, names
+/// driver version 7 in `detail->value`, and sends no fallback message.
+#[test]
+fn a_version_7_driver_is_incompatible_before_mapping_with_no_fallback() {
+    let _serial = serial();
+    assert_eq!(VERSION, 8);
+    let cases = [
+        (
+            "version7-refused",
+            Message::incompatible_version(core::num::NonZeroU64::new(7).unwrap()),
+        ),
+        (
+            "version7-admitted",
+            Message::Admitted {
+                instance: 1,
+                version: 7,
+                client: 1,
+                records: Vec::new(),
+            },
+        ),
+    ];
+    for (name, answer) in cases {
+        let dir = dir(name);
+        let listener = ipc::listen(&dir, 4).unwrap();
+        let path = c_path(&dir);
+        let (status, client, detail) = std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let start = Instant::now();
+                let socket = loop {
+                    assert!(start.elapsed() < Duration::from_secs(5), "no connection");
+                    if let Some(socket) = ipc::accept(listener.as_fd()).unwrap() {
+                        break socket;
+                    }
+                    std::thread::sleep(Duration::from_micros(100));
+                };
+                let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+                loop {
+                    assert!(start.elapsed() < Duration::from_secs(5), "no Hello");
+                    match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+                        Recv::Message(received) => {
+                            assert!(received.fd.is_some(), "client Hello must carry pidfd");
+                            assert_eq!(
+                                Message::decode(&buffer[..received.len]),
+                                Ok(Message::Hello { version: 8 })
+                            );
+                            break;
+                        }
+                        Recv::WouldBlock => std::thread::sleep(Duration::from_micros(100)),
+                        Recv::PeerClosed => panic!("the client closed first"),
+                    }
+                }
+                let mut out = [0u8; MAX_MESSAGE_LENGTH];
+                let length = answer.encode(&mut out).unwrap();
+                assert_eq!(
+                    ipc::send(socket.as_fd(), &out[..length], None).unwrap(),
+                    Sent::Sent
+                );
+                // On bootstrap failure the client deliberately sends a
+                // single Leave cleanup message with no descriptor before
+                // closing (ipc::attach_with); assert that cleanup alone,
+                // with no downgrade, retry, extra message or new
+                // connection attempt.
+                let mut leaves = 0u32;
+                loop {
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "{name}: client stayed open"
+                    );
+                    assert!(
+                        ipc::accept(listener.as_fd()).unwrap().is_none(),
+                        "{name}: client must not open a new connection"
+                    );
+                    match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+                        Recv::PeerClosed => break,
+                        Recv::WouldBlock => std::thread::sleep(Duration::from_micros(100)),
+                        Recv::Message(received) => {
+                            assert!(
+                                received.fd.is_none(),
+                                "{name}: cleanup message must not carry a descriptor"
+                            );
+                            let decoded =
+                                Message::decode(&buffer[..received.len]).unwrap_or_else(|error| {
+                                    panic!(
+                                        "{name}: undecodable message after refusal (len={}, error={error:?})",
+                                        received.len
+                                    )
+                                });
+                            assert_eq!(
+                                decoded,
+                                Message::Leave,
+                                "{name}: unexpected message after version mismatch"
+                            );
+                            leaves += 1;
+                            assert_eq!(leaves, 1, "{name}: extra cleanup message after Leave");
+                        }
+                    }
+                }
+                assert_eq!(
+                    leaves, 1,
+                    "{name}: expected exactly one Leave cleanup message before close"
+                );
+            });
+            let connected = abi::client_connect(&path);
+            server.join().unwrap();
+            connected
+        });
+        assert!(
+            ipc::accept(listener.as_fd()).unwrap().is_none(),
+            "{name}: client must not retry with a new connection"
+        );
+        assert_eq!(status, INCOMPATIBLE_DRIVER, "{name}");
+        assert_eq!(client, 0, "{name}");
+        assert_eq!((detail.code, detail.value), (0, 7), "{name}");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// karyos#1497 (SPEC.md §10.2): an older v7 client connecting to a real
+/// production v8 driver is refused at `Hello` with `INCOMPATIBLE_VERSION`
+/// stating version 8 and no region grant or fallback; an empty directory
+/// with no driver answers `KARYOS_E_SYSTEM` through `karyos_client_connect`.
+#[test]
+fn a_version_7_client_is_refused_by_a_new_driver_and_no_driver_is_system() {
+    let _serial = serial();
+    assert_eq!(VERSION, 8);
+    let driver_dir = dir("v7-to-v8-real");
+    let config = IpcConfig {
+        dir: driver_dir.clone(),
+        max_pending_hellos: 4,
+        hello_timeout: 5_000_000_000,
+        max_outbound_per_client: 8,
+        fetch_deadline: 5_000_000_000,
+        max_exports_per_client: 16,
+        max_fetches_per_client: 4,
+        max_regions_per_fetch: 4,
+        max_fetch_bytes: 1 << 30,
+        max_tools: 1,
+        client_send_buffer: None,
+    };
+    let mut driver: EmbeddedDriver<SharedTerms> = EmbeddedDriver::with_ipc(
+        DriverConfig::default(),
+        config,
+        Box::new(SystemClock::new()),
+    )
+    .unwrap();
+    let socket = ipc::connect(&driver_dir, Duration::from_millis(20)).unwrap();
+    let pidfd = PidFd::of_self().unwrap();
+    let mut out = [0u8; MAX_MESSAGE_LENGTH];
+    let length = Message::Hello { version: 7 }.encode(&mut out).unwrap();
+    assert_eq!(
+        ipc::send(socket.as_fd(), &out[..length], Some(pidfd.as_fd())).unwrap(),
+        Sent::Sent
+    );
+    let expected_refusal =
+        Message::incompatible_version(core::num::NonZeroU64::new(VERSION).unwrap());
+    let mut expected_out = [0u8; MAX_MESSAGE_LENGTH];
+    let expected_len = expected_refusal.encode(&mut expected_out).unwrap();
+    let start = Instant::now();
+    let mut buffer = [0u8; MAX_MESSAGE_LENGTH];
+    let refusal = loop {
+        let _ = driver.do_work().unwrap();
+        match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+            Recv::Message(received) => {
+                assert!(
+                    received.fd.is_none(),
+                    "version refusal must not carry a region descriptor"
+                );
+                assert_eq!(
+                    &buffer[..received.len],
+                    &expected_out[..expected_len],
+                    "version refusal must match exact production encoding"
+                );
+                break Message::decode(&buffer[..received.len]).unwrap();
+            }
+            Recv::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            }
+            Recv::PeerClosed => panic!("driver closed without refusal"),
+        }
+    };
+    assert_eq!(refusal, expected_refusal);
+    assert_eq!(
+        refusal.refuser_version().map(core::num::NonZeroU64::get),
+        Some(8)
+    );
+    loop {
+        let _ = driver.do_work().unwrap();
+        match ipc::recv(socket.as_fd(), &mut buffer).unwrap() {
+            Recv::PeerClosed => break,
+            Recv::WouldBlock => {
+                assert!(start.elapsed() < Duration::from_secs(5), "timed out");
+            }
+            Recv::Message(unexpected) => {
+                panic!("driver sent message after refusal (len={})", unexpected.len);
+            }
+        }
+    }
+    assert_eq!(driver.clients(), 0);
+    drop(socket);
+    drop(driver);
+    let _ = std::fs::remove_dir_all(&driver_dir);
+
+    // No-driver negative check through C ABI: ENOENT (2) from stat(socket).
+    let empty_dir = dir("no-driver");
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    std::fs::set_permissions(
+        &empty_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let (status, client, detail) = abi::client_connect(&c_path(&empty_dir));
+    assert_eq!(status, SYSTEM);
+    assert_eq!(client, 0);
+    assert_eq!((detail.code, detail.value), (0, 2));
+    let _ = std::fs::remove_dir_all(&empty_dir);
 }
 
 #[test]

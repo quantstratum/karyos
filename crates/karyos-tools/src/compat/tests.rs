@@ -89,6 +89,36 @@ fn an_equal_frame_version_is_not_enough() {
     assert_eq!(durable.outcome, Outcome::Absent);
 }
 
+/// karyos#1497: main (admission protocol 8) and 0.1.0-alpha.5 through
+/// 0.1.0-alpha.8 (column 0.1.0-alpha.5, protocol 7) refuse admission in
+/// both directions while keeping frame interoperability.
+#[test]
+fn main_and_alpha5_through_alpha8_refuse_admission_in_both_directions() {
+    let matrix = matrix().unwrap();
+    let main = side_of(&matrix, "column:main").unwrap();
+    let alpha5 = side_of(&matrix, "column:0.1.0-alpha.5").unwrap();
+    assert_eq!(main.tuple.admission, Some(8));
+    assert_eq!(alpha5.tuple.admission, Some(7));
+    assert_eq!(main.tuple.frame, alpha5.tuple.frame);
+    for (from, to) in [(&main, &alpha5), (&alpha5, &main)] {
+        let decision = decide(&matrix, from, to);
+        assert_eq!(decision.outcome, Outcome::Refuse);
+        assert_eq!(decision.exit(), EXIT_REFUSE);
+        let admission = decision
+            .surfaces
+            .iter()
+            .find(|surface| surface.surface == "admission")
+            .unwrap();
+        assert_eq!(admission.outcome, Outcome::Refuse);
+        let frame = decision
+            .surfaces
+            .iter()
+            .find(|surface| surface.surface == "frame")
+            .unwrap();
+        assert_eq!(frame.outcome, Outcome::Interoperate);
+    }
+}
+
 /// A tuple without a column, or a field the matrix does not know, is not
 /// covered, never decided by a guess.
 #[test]

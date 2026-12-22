@@ -180,25 +180,27 @@ fn a_step_answers_four_probes_and_refuses_the_fifth() {
         }
     }
     assert_eq!((states, limits), (MAX_PROBES_PER_STEP, 1));
-    let socket = sent(
-        &dir,
-        &encode(&Message::ProbeHello {
-            version: VERSION + 1,
-        }),
-    );
-    // Refused, stating this driver's version (karyos#879).
-    let refusal = answer(&mut driver, &socket).0;
-    assert!(matches!(
-        refusal,
-        Message::Refused {
-            code: refusal::INCOMPATIBLE_VERSION,
-            ..
-        }
-    ));
-    assert_eq!(
-        refusal.refuser_version().map(core::num::NonZeroU64::get),
-        Some(VERSION)
-    );
+    for bad_version in [VERSION + 1, 7] {
+        let socket = sent(
+            &dir,
+            &encode(&Message::ProbeHello {
+                version: bad_version,
+            }),
+        );
+        // Refused, stating this driver's version (karyos#879, karyos#1497).
+        let refusal = answer(&mut driver, &socket).0;
+        assert!(matches!(
+            refusal,
+            Message::Refused {
+                code: refusal::INCOMPATIBLE_VERSION,
+                ..
+            }
+        ));
+        assert_eq!(
+            refusal.refuser_version().map(core::num::NonZeroU64::get),
+            Some(VERSION)
+        );
+    }
 }
 
 /// A directory without a driver is unreachable, not ready.
