@@ -14,21 +14,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use openraft::raft::{
-    AppendEntriesRequest, StreamAppendError, TransferLeaderError, TransferLeaderRequest,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, TransferLeaderError, TransferLeaderRequest, VoteRequest, VoteResponse,
 };
 use openraft::{EntryPayload, Membership};
 
-use crate::openraft_core::{Command, Message, Request, Response, TypeConfig};
+use crate::openraft_core::{AppendAnswer, Command, Message, Request, Response, TypeConfig};
 
 type C = TypeConfig;
 type OEntry = <C as openraft::RaftTypeConfig>::Entry;
 type OVote = <C as openraft::RaftTypeConfig>::Vote;
 type Clid = <<C as openraft::RaftTypeConfig>::LeaderId as openraft::vote::RaftLeaderId>::Committed;
 type OLogId = openraft::LogId<Clid>;
-type OMembership =
-    Membership<<C as openraft::RaftTypeConfig>::NodeId, <C as openraft::RaftTypeConfig>::Node>;
-type OPayload = EntryPayload<<C as openraft::RaftTypeConfig>::D, OMembership>;
+type OPayload = <C as openraft::RaftTypeConfig>::Payload;
 
 /// Encodes `message`; `None` for what the adapter never sends (a joint
 /// membership).
@@ -226,6 +223,13 @@ fn request_to(out: &mut Vec<u8>, request: &Request) -> Option<()> {
             });
             vote_to(out, &rpc.vote);
             log_id_to(out, rpc.last_log_id.as_ref());
+            match &rpc.leadership_transfer_from {
+                None => out.push(0),
+                Some(from) => {
+                    out.push(1);
+                    vote_to(out, from);
+                }
+            }
         }
         Request::TransferLeader(rpc) => {
             out.push(3);
@@ -242,16 +246,13 @@ fn response_to(out: &mut Vec<u8>, response: &Response) {
         Response::Append(answer) => {
             out.push(0);
             match answer.as_ref() {
-                Ok(None) => out.push(0),
-                Ok(Some(matching)) => {
+                AppendAnswer::Success => out.push(0),
+                AppendAnswer::Partial(matching) => {
                     out.push(1);
-                    log_id_to(out, Some(matching));
+                    log_id_to(out, matching.as_ref());
                 }
-                Err(StreamAppendError::Conflict(matching)) => {
-                    out.push(2);
-                    log_id_to(out, Some(matching));
-                }
-                Err(StreamAppendError::HigherVote(vote)) => {
+                AppendAnswer::Conflict => out.push(2),
+                AppendAnswer::HigherVote(vote) => {
                     out.push(3);
                     vote_to(out, vote);
                 }
@@ -432,7 +433,13 @@ impl Reader<'_> {
             tag @ (1 | 2) => {
                 let vote = self.vote()?;
                 let last_log_id = self.log_id()?;
-                let rpc = Arc::new(VoteRequest::new(vote, last_log_id));
+                let mut rpc = VoteRequest::new(vote, last_log_id);
+                rpc.leadership_transfer_from = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.vote()?),
+                    _ => return None,
+                };
+                let rpc = Arc::new(rpc);
                 if tag == 1 {
                     Request::Vote(rpc)
                 } else {
@@ -452,10 +459,10 @@ impl Reader<'_> {
     fn response(&mut self) -> Option<Response> {
         Some(match self.u8()? {
             0 => Response::Append(Arc::new(match self.u8()? {
-                0 => Ok(None),
-                1 => Ok(self.log_id()?),
-                2 => Err(StreamAppendError::Conflict(self.log_id()??)),
-                3 => Err(StreamAppendError::HigherVote(self.vote()?)),
+                0 => AppendAnswer::Success,
+                1 => AppendAnswer::Partial(self.log_id()?),
+                2 => AppendAnswer::Conflict,
+                3 => AppendAnswer::HigherVote(self.vote()?),
                 _ => return None,
             })),
             1 => {
@@ -613,12 +620,10 @@ mod tests {
             });
         }
         for response in [
-            Response::Append(Arc::new(Ok(None))),
-            Response::Append(Arc::new(Ok(Some(openraft::LogId::new(Clid::new(4), 9))))),
-            Response::Append(Arc::new(Err(StreamAppendError::Conflict(
-                openraft::LogId::new(Clid::new(4), 9),
-            )))),
-            Response::Append(Arc::new(Err(StreamAppendError::HigherVote(vote(8))))),
+            Response::Append(Arc::new(AppendAnswer::Success)),
+            Response::Append(Arc::new(AppendAnswer::Partial(None))),
+            Response::Append(Arc::new(AppendAnswer::Conflict)),
+            Response::Append(Arc::new(AppendAnswer::HigherVote(vote(8)))),
             Response::Vote(Arc::new(VoteResponse::new(vote(4), None, true))),
             Response::TransferLeader(Arc::new(Ok(()))),
             Response::TransferLeader(Arc::new(Err(TransferLeaderError::VoteChanged {
@@ -651,5 +656,130 @@ mod tests {
         let at = 1 + 8 + 8 + 1 + 17 + 17;
         bytes[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn append_answers_and_ordinary_votes_keep_alpha37_golden_bytes() {
+        // Response::Append tags 0..=3 keep exact alpha.37 wire bytes.
+        assert_eq!(
+            response_bytes(&Response::Append(Arc::new(AppendAnswer::Success))),
+            vec![0, 0]
+        );
+        assert_eq!(
+            response_bytes(&Response::Append(Arc::new(AppendAnswer::Partial(None)))),
+            vec![0, 1, 0]
+        );
+        let mut expected_partial = vec![0, 1, 1];
+        expected_partial.extend_from_slice(&3u64.to_le_bytes());
+        expected_partial.extend_from_slice(&5u64.to_le_bytes());
+        assert_eq!(
+            response_bytes(&Response::Append(Arc::new(AppendAnswer::Partial(Some(
+                openraft::LogId::new(Clid::new(3), 5)
+            ))))),
+            expected_partial
+        );
+        assert_eq!(
+            response_bytes(&Response::Append(Arc::new(AppendAnswer::Conflict))),
+            vec![0, 2]
+        );
+        let mut expected_higher = vec![0, 3];
+        expected_higher.extend_from_slice(&8u64.to_le_bytes());
+        expected_higher.extend_from_slice(&1u64.to_le_bytes());
+        expected_higher.push(1);
+        assert_eq!(
+            response_bytes(&Response::Append(Arc::new(AppendAnswer::HigherVote(vote(
+                8
+            ))))),
+            expected_higher
+        );
+
+        // An ordinary VoteRequest (leadership_transfer_from: None) ends with 0.
+        let ordinary = Request::Vote(Arc::new(VoteRequest::new(vote(4), None)));
+        let mut expected_vote = vec![1];
+        expected_vote.extend_from_slice(&4u64.to_le_bytes());
+        expected_vote.extend_from_slice(&1u64.to_le_bytes());
+        expected_vote.push(1); // committed
+        expected_vote.push(0); // last_log_id: None
+        expected_vote.push(0); // leadership_transfer_from: None
+        assert_eq!(request_bytes(&ordinary).unwrap(), expected_vote);
+    }
+
+    #[test]
+    fn a_transfer_vote_round_trips_and_grows_by_one_vote() {
+        let ordinary = VoteRequest::new(vote(5), Some(openraft::LogId::new(Clid::new(4), 9)));
+        let mut transfer = ordinary.clone();
+        transfer.leadership_transfer_from = Some(vote(4));
+        let ordinary_bytes = request_bytes(&Request::Vote(Arc::new(ordinary))).unwrap();
+        let transfer_req = Request::Vote(Arc::new(transfer.clone()));
+        let transfer_bytes = request_bytes(&transfer_req).unwrap();
+        // Transfer vote adds the 17-byte authorizing vote (term + voted_for + committed).
+        assert_eq!(transfer_bytes.len(), ordinary_bytes.len() + 17);
+        assert_eq!(ordinary_bytes[ordinary_bytes.len() - 1], 0);
+        assert_eq!(transfer_bytes[ordinary_bytes.len() - 1], 1);
+
+        round_trip(&Message::Request {
+            id: 7,
+            incarnation: 42,
+            request: transfer_req,
+        });
+        round_trip(&Message::Request {
+            id: 8,
+            incarnation: 42,
+            request: Request::PreVote(Arc::new(transfer)),
+        });
+
+        // A transfer tag other than 0 or 1 is refused for both Vote and PreVote.
+        for req in [
+            Request::Vote(Arc::new(VoteRequest::new(vote(5), None))),
+            Request::PreVote(Arc::new(VoteRequest::new(vote(5), None))),
+        ] {
+            let mut bad = encode(&Message::Request {
+                id: 7,
+                incarnation: 42,
+                request: req,
+            })
+            .unwrap();
+            let last = bad.len() - 1;
+            bad[last] = 2;
+            assert!(decode(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_wire_tags_for_requests_and_append_answers_are_refused() {
+        // Request tags are 0..=3; tag 4 is refused.
+        let mut bad_req = encode(&Message::Request {
+            id: 1,
+            incarnation: 2,
+            request: Request::Vote(Arc::new(VoteRequest::new(vote(5), None))),
+        })
+        .unwrap();
+        // Byte 0: message tag (0), bytes 1..9: id, bytes 9..17: incarnation, byte 17: request tag.
+        bad_req[17] = 4;
+        assert!(decode(&bad_req).is_none());
+
+        // Response::Append tags are 0..=3; tag 4 is refused.
+        let mut bad_append_answer = encode(&Message::Response {
+            id: 1,
+            incarnation: 2,
+            request: append(),
+            response: Some(Response::Append(Arc::new(AppendAnswer::Success))),
+        })
+        .unwrap();
+        let last = bad_append_answer.len() - 1;
+        bad_append_answer[last] = 4;
+        assert!(decode(&bad_append_answer).is_none());
+
+        // AppendAnswer::Partial carries an Option<LogId> tag (0 or 1); tag 2 is refused.
+        let mut bad_partial_opt = encode(&Message::Response {
+            id: 1,
+            incarnation: 2,
+            request: append(),
+            response: Some(Response::Append(Arc::new(AppendAnswer::Partial(None)))),
+        })
+        .unwrap();
+        let last = bad_partial_opt.len() - 1;
+        bad_partial_opt[last] = 2;
+        assert!(decode(&bad_partial_opt).is_none());
     }
 }

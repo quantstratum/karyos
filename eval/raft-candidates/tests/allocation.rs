@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The allocation hard gate for the `raft` adapter (ADR-0008's counting
+//! Allocation-probe checks for the evaluation adapters, using the
+//! historical C5 allocation hard-gate method (ADR-0008's counting
 //! allocator through the harness's probe; quantstratum-docs:
 //! karyos/evaluations/c5-raft-comparison-v1.md, Hard gates: "0
 //! allocations and 0 frees per replicated entry on the declared
 //! replication path after initialisation"; plan issue 060, karyos#678).
 //!
-//! The adapter reports its counts rather than being excused: raft-rs
+//! The adapter reports its counts rather than being excused. raft-rs
 //! builds owned vectors per proposal, per Ready and per message, and the
 //! adapter copies entries between raft-rs's and C4's types, so it fails
-//! the gate. The counts are written to stderr for the run record.
+//! the gate. At the #1472 OpenRaft 0.10.2 pin, the counts written to
+//! stderr or stdout are harness-only diagnostics, separate from the
+//! immutable historical C5 comparison and never scored as C5 evidence.
 
 // Test helpers outside #[test] functions are not covered by clippy.toml's
 // test exemptions (ADR-0007 exempts tests from these lints).
@@ -42,10 +45,20 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The measurement's raw line on stderr, for the run record: the case,
-/// the seed, the warm-up, the forms the harness drove the core through,
-/// and the counts in total and per stage (karyos#691).
-fn report(core: &str, variant: &str, case: &Case, seed: u64, report: &AllocationReport) {
+/// Evidence label for simulator allocation lines at the #1472 OpenRaft
+/// 0.10.2 pin: harness-only, never C5 evidence.
+const HARNESS_EVIDENCE: &str = "#1472 harness-only simulator";
+
+/// Formats one allocation measurement line: the case, the seed, the
+/// warm-up, the forms the harness drove the core through, and the counts
+/// in total and per stage (karyos#691).
+fn format_report(
+    core: &str,
+    variant: &str,
+    case: &Case,
+    seed: u64,
+    report: &AllocationReport,
+) -> String {
     let (allocations, frees) = report.per_entry().unwrap();
     let stages: Vec<String> = report
         .stages
@@ -59,9 +72,8 @@ fn report(core: &str, variant: &str, case: &Case, seed: u64, report: &Allocation
             )
         })
         .collect();
-    let _ = writeln!(
-        std::io::stderr(),
-        "{{\"evidence\":\"C5 v1\",\"core\":\"{core}\",\"variant\":\"{variant}\",\
+    format!(
+        "{{\"evidence\":\"{HARNESS_EVIDENCE}\",\"core\":\"{core}\",\"variant\":\"{variant}\",\
          \"forms\":\"borrowed: propose_slice, ready_into\",\"workload\":\"W1\",\"batch_entries\":16,\
          \"case\":\"{}\",\"servers\":{},\"clients\":{},\"operations\":{},\
          \"payload\":{},\"seed\":{seed},\"warmup\":{WARMUP},\"entries\":{},\
@@ -76,7 +88,7 @@ fn report(core: &str, variant: &str, case: &Case, seed: u64, report: &Allocation
         report.counts.allocations,
         report.counts.frees,
         stages.join(","),
-    );
+    )
 }
 
 #[test]
@@ -87,7 +99,13 @@ fn raft_replication_path_allocates_and_the_gate_reports_it() {
     let case = W1::skeleton().cases().into_iter().nth(1).unwrap();
     let measured = measure::<RaftRsBatch16>(&case, 1).unwrap();
     assert_eq!(workloads::pass(&case, &measured.outcome), Ok(None));
-    report("raft 0.7.0", VARIANT.label(), &case, 1, &measured);
+    let line = format_report("raft 0.7.0", VARIANT.label(), &case, 1, &measured);
+    assert!(
+        line.contains("\"evidence\":\"#1472 harness-only simulator\""),
+        "{line}"
+    );
+    assert!(!line.contains("C5"), "{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
     // The gate is 0 and 0: it fails, and says so.
     let (allocations, frees) = measured.per_entry().unwrap();
     assert!(allocations > 0 && frees > 0, "{measured:?}");
@@ -102,30 +120,41 @@ fn openraft_replication_path_allocates_and_the_gate_reports_it() {
     let case = W1::skeleton().cases().into_iter().nth(1).unwrap();
     let measured = measure::<OpenRaftBatch16>(&case, 1).unwrap();
     assert_eq!(workloads::pass(&case, &measured.outcome), Ok(None));
-    report(
+    let line = format_report(
         "openraft 0.10.2",
         OPENRAFT_VARIANT.label(),
         &case,
         1,
         &measured,
     );
+    assert!(
+        line.contains("\"evidence\":\"#1472 harness-only simulator\""),
+        "{line}"
+    );
+    assert!(line.contains("\"core\":\"openraft 0.10.2\""), "{line}");
+    assert!(!line.contains("C5"), "{line}");
+    let _ = writeln!(std::io::stderr(), "{line}");
     let (allocations, frees) = measured.per_entry().unwrap();
     assert!(allocations > 0 && frees > 0, "{measured:?}");
 }
 
-/// C5 version 2's allocation gate in the simulator, for every variant at
-/// one commit (quantstratum-docs: karyos/evaluations/c5-raft-comparison-v2.md,
-/// "One probe, one revision"; version 1's gate counts W1 and W2): each
-/// variant measured with `harness::probe` on W1's allocation case (version
-/// 1's, `W1 n=3 payload=32 clients=32`, batch limit 16) and on W2's
-/// nominal case under the manifest's declared limits, seed 1, one line per
-/// measurement on stdout for the run record. W2's declared limits set each
-/// core's batching, so it runs the evaluated builds, not the batch-16 ones.
-/// The counts are the gate's evidence, scored by the report: this asserts
-/// only that each run passes its case and the probe measured entries.
-/// Ignored by default: the run record runs it at its run commit.
+/// #1472 harness-only simulator allocation check across every variant,
+/// using the historical C5 version 2 method (quantstratum-docs:
+/// karyos/evaluations/c5-raft-comparison-v2.md, "One probe, one revision";
+/// version 1's gate counts W1 and W2). Each variant is measured with
+/// `harness::probe` on W1's allocation case (version 1's, `W1 n=3
+/// payload=32 clients=32`, batch limit 16) and on W2's nominal case under
+/// the manifest's declared limits, seed 1, writing one diagnostic line
+/// per measurement to stdout. W2's declared limits set each core's
+/// batching, so it runs the evaluated builds rather than the batch-16
+/// ones. At the #1472 OpenRaft 0.10.2 pin, these lines are harness-only
+/// diagnostics and are never scored as immutable historical C5 comparison
+/// evidence or run-record data. This test asserts only that each run
+/// passes its case and the probe measured entries. The stable test name
+/// is retained from the historical C5 v3 harness. Ignored by default
+/// because it is an optional harness diagnostic run on request.
 #[test]
-#[ignore = "C5 v3's allocation measurement; the run record runs it at its commit"]
+#[ignore = "#1472 harness-only allocation check; not C5 evidence"]
 fn the_c5_v3_allocation_lines() {
     use karyos_raft_eval::openraft_core::OpenRaft;
     use karyos_raft_eval::raft_rs::RaftRs;
@@ -141,7 +170,7 @@ fn the_c5_v3_allocation_lines() {
         .find(|case| case.name.ends_with("nominal"))
         .unwrap();
     let raft = ("raft 0.7.0", VARIANT.label());
-    let openraft = ("openraft 0.10.0-alpha.37", OPENRAFT_VARIANT.label());
+    let openraft = ("openraft 0.10.2", OPENRAFT_VARIANT.label());
     let custom = ("custom core (karyos_cluster::consensus)", "not applicable");
     let runs: [(&str, &str, &Case, AllocationReport); 6] = [
         (
@@ -192,7 +221,7 @@ fn the_c5_v3_allocation_lines() {
             .collect();
         let _ = writeln!(
             std::io::stdout(),
-            "{{\"evidence\":\"C5 v3 simulator\",\"core\":\"{core}\",\"variant\":\"{variant}\",\
+            "{{\"evidence\":\"{HARNESS_EVIDENCE}\",\"core\":\"{core}\",\"variant\":\"{variant}\",\
              \"forms\":\"borrowed: propose_slice, ready_into, entries_into\",\
              \"case\":\"{}\",\"servers\":{},\"clients\":{},\"operations\":{},\
              \"payload\":{},\"limits\":{},\"seed\":1,\"warmup\":{WARMUP},\"entries\":{},\

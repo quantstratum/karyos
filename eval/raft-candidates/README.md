@@ -22,19 +22,205 @@ to the workspace's exact pins (`cargo metadata --offline` in this
 directory); `make raft-eval` runs `--locked` and fails otherwise
 (`rules/global_rules.md`, Dependencies).
 
+## Current evaluation reference (karyos#1472, evaluation only)
+
+karyos#1472 moved the evaluation reference of OpenRaft from the historical
+C5 baseline (`0.10.0-alpha.37`) to `0.10.2`, admitted for this isolated
+evaluation only (quantstratum-docs:
+karyos/reviews/dependency-admission-raft-candidates-0.10.2.md; owner
+decision of 2026-12-22, quantstratum-docs#1502; evaluation manifest
+karyos/evaluations/1472-openraft-0.10.2-port.md). It admits nothing to a
+shipped graph and does not change the C5 comparison.
+
+- **Effective features at `0.10.2`.** `openraft` `=0.10.2` is declared
+  with `default-features = false` (leaving `tokio-rt` and `clap` off) and
+  resolves with no features enabled. `openraft-rt` `=0.10.2` is declared
+  with `default-features = false` and transitively activates its empty
+  `default` feature through `openraft`, while `single-threaded` stays
+  off. `openraft-macros` `0.10.2` is pinned in `Cargo.lock` and resolves
+  with no features enabled. `chrono` is absent from
+  `eval/raft-candidates/Cargo.lock`.
+- **Dependency delta.** `quorum-set` moves from 0.2.3 to 0.6.2 with
+  OpenRaft, and `chrono` leaves `Cargo.lock` with the platform crates it
+  brought in.
+- **Adapter differences from `0.10.0-alpha.37`.**
+  - `RaftNetworkV2::append_entries` returns `AppendResult<C>`
+    (`Result<Option<LogId>, AppendError<C>>`) in place of
+    `AppendEntriesResponse`. The adapter's `AppendAnswer` keeps the four
+    wire tags and bytes of `0.10.0-alpha.37`, and each answer is checked
+    against the request it echoes: an acknowledgement that is not a
+    prefix of that request never counts as progress.
+  - `EntryPayload`, `StoredMembership`, `SnapshotMeta` and `Snapshot`
+    take the membership type in place of separate `NodeId` and `Node`
+    parameters, and `Config.backoff` is an `Option<String>`.
+  - `VoteRequest` replaces the `leadership_transfer` flag with
+    `leadership_transfer_from`, the vote of the leader that authorised the
+    transfer. The wire carries it: without it, a voter under a live lease
+    that has not received the transfer notice refuses the target.
+  - `openraft_rt::Instant` adds `checked_add` and `checked_sub`, and
+    `SimInstant` counts nanoseconds while the clock advances in whole
+    milliseconds, so the `Duration::from_nanos(1)` past the lease in
+    `ElectionDeadline` wakes on the next tick instead of stalling.
+  - `AsyncRuntime::spawn_blocking` runs inline: its default would start an
+    OS thread outside the executor.
+- **Historical versus current data.** All C5 findings, measurements, and
+  methods below were recorded against the historical admitted
+  `0.10.0-alpha.37` baseline and are retained verbatim as historical
+  evidence. Any output produced at the `0.10.2` pin is diagnostic
+  only and never scores for C5.
+- **Mutex ownership.** The adapter wraps the inner mutex in
+  an `Arc`. Each call to `lock` returns a
+  `futures_util::lock::OwnedMutexGuard<T>` that retains the inner mutex
+  independently. At the 0.10.2 pin a lifecycle check with the
+  previous borrowed guard produced two diagnostics under default Miri
+  when the last owner dropped. See `tests/sim_mutex.rs` for the
+  regression cases. This change adds one allocation at construction
+  and atomic reference count operations at acquisition and release.
+  The historical `502b597399cb5805e9e5ff54fd1e4a8f4017df43` adapter used
+  a borrowed `futures_util::lock::MutexGuard`. Its measurements apply
+  only to that revision. This check covers the local adapter only.
+
 ## Evaluation manifest
 
 | Item | Value |
 | --- | --- |
 | `raft` | `=0.7.0`, default features off, `protobuf-codec` (`raft-proto` 0.7.0, `protobuf` 2.28.0) |
-| `openraft` | `=0.10.2`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.2`; `openraft-macros` pinned to `0.10.2` in `Cargo.lock` (updated from the frozen `0.10.0-alpha.37` comparison in karyos#1472; `quorum-set` 0.6.2, `chrono` removed) |
+| `openraft` (current reference, karyos#1472, evaluation only) | `=0.10.2` declared with default features off (no `tokio-rt` or `clap`, resolves with no features enabled), `openraft-rt` `=0.10.2` declared with default features off (transitively activates its empty `default` feature through `openraft`, `single-threaded` off), and `openraft-macros` `0.10.2` pinned in `Cargo.lock` (resolves with no features enabled). `chrono` is absent from `Cargo.lock`. Admission record `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and manifest `karyos/evaluations/1472-openraft-0.10.2-port.md` (owner decision of 2026-12-22, quantstratum-docs#1502). |
+| `openraft` (historical admitted C5 baseline, karyos#690) | `=0.10.0-alpha.37`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.0-alpha.37` and `openraft-macros` pinned to 0.10.0-alpha.37 in `Cargo.lock`. Pinned for historical C5 reproduction at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. |
 | Runtime | `executor::SimRuntime`: the bounded, manually pumped executor behind `openraft-rt`'s `AsyncRuntime`; no Tokio anywhere in the graph (`check.sh` fails if one appears) |
 | Variant | baseline for both: the crates.io releases, no local patch (`raft_rs::VARIANT`, `openraft_core::VARIANT`) |
 | Patch records | none |
 | `protoc` (condition 5) | 3.9.0, the prebuilt binary bundled in `protobuf-build` 0.14.1 from crates.io (checksum pinned by `Cargo.lock`); `protoc-osx-x86_64` (SHA-256 `5baf2162793b6608f2361c083c53e276ea84c2ed2adcf400ec07bb524399f4dc`), on macOS aarch64 a native protoc 3.x is preferred (Homebrew's `protobuf@21`, libprotoc 3.21, then a 3.x `protoc` on `PATH`), then that x86_64 binary under Rosetta 2; with none of them `check.sh` fails and says how to get one, it never skips; `protoc-linux-x86_64` or `protoc-linux-aarch_64` on Linux. `PROTOC` overrides it (a path or a command on `PATH`, resolved to an absolute file). `check.sh` refuses anything but 3.1 or later in 3.x before building and prints the version, path and SHA-256 it used. A system `protoc` 4.x or later is refused by `raft-proto` |
 | Toolchain | the repository's `rust-toolchain.toml` (1.99.0) |
 | Advisories ignored here only (condition 4) | RUSTSEC-2024-0437 (`protobuf` 2.28.0), RUSTSEC-2025-0057 (`fxhash` 0.2.1) |
-| Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the pinned graph. |
+| Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the historical `0.10.0-alpha.37` graph. |
+| Current advisory status (karyos#1472) | `chrono` is absent at the `0.10.2` pin. `deny.toml` and `check-deny-policy.py` stay unchanged and continue to reject RUSTSEC-2026-0543. |
+
+## Reproduction instructions and limitations
+
+### Historical C5 comparison reproduction (not at the current pin)
+
+Instructions and test commands that claim to generate C5 comparison
+evidence or run-record scores are historical and do not apply at the
+current `0.10.2` pin.
+To reproduce the historical C5 comparison on the admitted
+`openraft` `0.10.0-alpha.37` baseline, check out commit
+`502b597399cb5805e9e5ff54fd1e4a8f4017df43`. The historical findings,
+measurements, and methods recorded below belong to that baseline and are
+retained verbatim.
+
+### Current harness-only reproduction (karyos#1472, diagnostic only)
+
+Every command below validates the `openraft` `0.10.2` evaluation
+harness only. All emitted lines are diagnostic only and never score for
+C5.
+
+- **Evaluation workspace gate (automated).** Run `make raft-eval` from
+  the repository root (or `eval/raft-candidates/check.sh`; part of
+  `make pre-push`). It resolves and verifies `protoc` 3.x, verifies
+  Tokio is absent from `eval/raft-candidates`, and runs `fmt`, `clippy`
+  (`--all-targets --locked -- -D warnings`), `doc`, and the default
+  `--release --locked` test suite (including `tests/sim_mutex.rs`
+  natively).
+- **Advisory policy and shipped-graph checks (automated).** Run
+  `python3 -I eval/raft-candidates/check-deny-policy.py eval/raft-candidates/deny.toml`
+  (run in CI `format`) and `make shipped-graph-check` (part of
+  `make pre-push`) from the repository root.
+- **Bundled `protoc` selection.** When `PROTOC` is unset,
+  `eval/raft-candidates/check.sh` locates the locked `protobuf-build`
+  0.14.1 package via `cargo metadata --format-version 1 --locked` and
+  selects its bundled `protoc` 3.9.0 binary: `protoc-linux-x86_64` on
+  Linux x86_64, `protoc-linux-aarch_64` on Linux aarch64, and
+  `protoc-osx-x86_64` on macOS x86_64. On macOS arm64 (Apple Silicon),
+  `check.sh` prefers a native `protoc` 3.x (Homebrew `protobuf@21`, then
+  a 3.x `protoc` on `PATH`) before falling back to `protoc-osx-x86_64`
+  under Rosetta 2. Direct `cargo` invocations outside `check.sh` (such
+  as manual Miri, targeted `cargo test`, or `cargo clippy` runs) do not
+  perform this discovery, so set `PROTOC` explicitly to a usable
+  `protoc` 3.1+ (3.x) binary (such as the bundled `protobuf-build`
+  0.14.1 binary in the local Cargo registry cache or Homebrew
+  `protobuf@21`); `raft-proto` rejects `protoc` 4.x.
+- **Narrow Miri regression for `SimMutex` (automated in CI `eval-miri`).**
+  Run from the repository root with the narrow `check.sh` mode:
+
+  ```sh
+  eval/raft-candidates/check.sh --miri-sim-mutex
+  ```
+
+  This mode reuses the root `Makefile`'s pinned `MIRI_TOOLCHAIN`
+  (`nightly-2026-10-11`, requiring the `miri` and `rust-src` components),
+  runs the same `protoc` 3.x discovery/identity and Tokio-ban checks as
+  the native gate (verifying `libprotoc 3.9.0` SHA-256
+  `30c6f9b5c03fb4ad7c2f0ad2efa0297c1f4e349726b6c968a029a277e864d48e` when
+  the default bundled Linux x86_64 binary is selected, without
+  restricting authorized native `protoc` 3.x), invokes default Miri
+  (`MIRIFLAGS` overrides are refused) with `--locked` in a fresh isolated
+  target directory under build output so stale generated protobuf is
+  never reused, and requires all ten lifecycle tests in
+  `tests/sim_mutex.rs` to run and pass with zero ignored, filtered, or
+  mismatched names. Add `CARGO_NET_OFFLINE=true` (and optionally
+  `CARGO_BUILD_JOBS=2`) for offline runs. In CI, the dedicated Linux
+  `eval-miri` job in `.github/workflows/ci.yml` runs this command
+  separately from shipped `make miri` and its matrix; it is not part of
+  `make raft-eval` or `make pre-push`.
+- **Automated versus manual summary.** Automated checks cover
+  `make raft-eval` (`check.sh` with no arguments),
+  `eval/raft-candidates/check.sh --miri-sim-mutex` (CI `eval-miri` job,
+  separate from `make pre-push` and `make miri`), `check-deny-policy.py`,
+  and `make shipped-graph-check`. Manual checks cover the optional
+  `#[ignore]`d harness suites below.
+- **Optional ignored harness suites (manual, diagnostic only, never scored).**
+  Run from `eval/raft-candidates` with `--release --locked` and
+  `-- --ignored --nocapture` when needed.
+  - Corpus suite (`cargo test --release --locked --test corpus -- --ignored --nocapture`)
+    supports `KARYOS_C5_SEEDS=FIRST..=LAST`, `KARYOS_C5_CORES`,
+    `KARYOS_C5_PROFILE`, `KARYOS_C5_REPETITIONS`, and `KARYOS_C5_OUT`. It
+    writes `1472-harness-<core>-<first>-<last>.jsonl` and
+    `1472-harness-<core>-<first>-<last>.traces/` and stamps every line
+    `"evidence":"harness validation, not C5 evidence"` regardless of
+    profile or git status.
+  - W2 byte-case oracle (`cargo test --release --locked --test w2_bytes -- --ignored --nocapture the_byte_case_over_the_corpus_seeds`)
+    writes `1472-harness-w2-bytes-<core>-<first>-<last>.jsonl` stamped
+    `"evidence":"#1472 harness-only w2-bytes"`.
+  - Simulator allocation probe (`cargo test --release --locked --test allocation -- --ignored --nocapture the_c5_v3_allocation_lines`)
+    emits lines stamped `"evidence":"#1472 harness-only simulator"`.
+  - Real-process matrices (`cargo test --release --locked --test real_processes -- --ignored --nocapture w1_full_matrix`
+    and `w2_full`) emit lines stamped
+    `"evidence":"#1472 harness-only processes"`.
+
+### Limitations
+
+- **Diagnostic only.** The admission of `0.10.2` covers this isolated
+  evaluation only (quantstratum-docs#1502). Output produced at
+  the `0.10.2` pin never scores for C5 and does not replace historical C5
+  evidence.
+- **Platform clock scope.** Cross-process safety checks over merged
+  timestamps (`workloads::outcome`) run only on Linux where processes
+  share `CLOCK_MONOTONIC`. Other platforms run per-server smoke and held
+  checks only.
+- **Single-host process runs.** Real-process runs execute on one host and
+  are functional checks rather than multi-host failure-domain or
+  performance measurements.
+- **Narrow Miri regression scope (`eval-miri`).**
+  `eval/raft-candidates/check.sh --miri-sim-mutex` and the CI `eval-miri`
+  job verify only the ten `tests/sim_mutex.rs` lifecycle tests under
+  default Miri on Linux x86_64, separately from shipped `make miri` and
+  `make pre-push`. They do not run Miri over the rest of
+  `eval/raft-candidates`, simulator workloads, or real-process tests, and
+  CI remains informational (ADR-0046).
+- **Offline and toolchain prerequisites.** Offline runs require
+  `CARGO_NET_OFFLINE=true`, a populated Cargo cache, and a usable
+  `protoc` 3.x binary as enforced by `check.sh`. Running
+  `check.sh --miri-sim-mutex` also requires the root `Makefile`'s pinned
+  `MIRI_TOOLCHAIN` (`nightly-2026-10-11`) with the `miri` and `rust-src`
+  components installed.
+- **Adapter scope.** Neither `raft` nor `openraft` implements W5 snapshot
+  compaction or install through the adapter, and `openraft` `0.10.2` runs
+  on `executor::SimRuntime` with no Tokio.
+
+The sections below retain the historical C5 measurements, methods, and
+`#1471` policy evidence verbatim from the admitted `0.10.0-alpha.37`
+baseline.
 
 ## Findings, `raft` 0.7.0 (karyos#678)
 
@@ -265,43 +451,16 @@ every other check fails the run whatever the host did.
   change, 8 runs of each variant a side on one host, within each other's
   run-to-run range).
 
-## Qualification of `openraft` 0.10.2 (karyos#1472)
+## Amendment: RUSTSEC-2026-0543 (`chrono` unmaintained), karyos#690
 
-The C5 v3 comparison manifest froze at `16f57c50` (`0.10.0-alpha.37`,
-karyos#690 and karyos#691). After expiry of the historical `chrono`
-amendment (karyos#1471), karyos#1472 moved the isolated comparison
-reference to `openraft` `0.10.2`, `openraft-rt` `0.10.2`, and
-`openraft-macros` `0.10.2` with the same direct feature selection
-(`default-features = false`, no `tokio-rt`).
-
-- **Version and feature delta.** `openraft`, `openraft-rt`, and
-  `openraft-macros` moved from `0.10.0-alpha.37` to `0.10.2`;
-  `quorum-set` moved from `0.2.3` to `0.6.2`; `chrono` `0.4.45` and its
-  platform/time transitive crates were removed from `Cargo.lock`.
-- **Advisory, source, ban, and license review.** `eval/raft-candidates`
-  passes `cargo deny --manifest-path eval/raft-candidates/Cargo.lock`
-  checks (advisories, bans, licenses, sources) with no expired ignore
-  and no new policy exception; `make shipped-graph-check` confirms no
-  evaluation dependency enters any shipped graph.
-- **Adapter differences from `0.10.0-alpha.37`.**
-  - `RaftNetworkV2::append_entries` returns `AppendResult<C>`
-    (`Result<Option<LogId>, AppendError<C>>`), encoded on the wire as
-    `StreamAppendResult<C>` (`StreamAppendError::{Conflict, HigherVote}`).
-  - `EntryPayload`, `StoredMembership`, `SnapshotMeta`, and `Snapshot`
-    take `Membership<u64, EmptyNode>` instead of separate `NodeId`/`Node`
-    type parameters.
-  - `VoteRequest` drops `leadership_transfer`; `Config.backoff` is
-    `Option<String>`.
-  - `openraft_rt::Instant` adds `checked_add` and `checked_sub`;
-    `SimInstant` stores nanoseconds (1 tick = 1 ms) so `0.10.2`'s
-    `Duration::from_nanos(1)` lease boundary (`ElectionDeadline`)
-    advances past the current tick instead of stalling
-    `DeadlineNotifier`.
-- **Separation.** Historical `0.10.0-alpha.37` findings (`karyos#690`,
-  `karyos#679`) remain preserved for reproduction; this `0.10.2` adapter
-  is a separate differential reference; the production `Cluster`
-  continues to use the custom core (`ADR-0105`) with zero production
-  changes.
+This section is retained verbatim as the historical `#1471` policy
+record from when `eval/raft-candidates/Cargo.lock` still pinned
+`openraft` `0.10.0-alpha.37`. At the current `0.10.2`
+reference pin (karyos#1472), `chrono` is absent from `eval/raft-candidates/Cargo.lock`,
+while `eval/raft-candidates/deny.toml` and
+`eval/raft-candidates/check-deny-policy.py` remain unchanged. Historical
+reproduction of the `0.10.0-alpha.37` baseline requires commit
+`502b597399cb5805e9e5ff54fd1e4a8f4017df43`.
 
 Published after the admission record, which found no advisory in the
 `openraft` graph. Handled as an explicitly reviewed amendment of that

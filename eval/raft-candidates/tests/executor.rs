@@ -247,3 +247,84 @@ fn a_task_that_wakes_itself_as_it_finishes_leaves_no_queued_wake() {
     assert_eq!(pumped.polls, 100);
     assert_eq!(pumped.left, 0, "stale wakes left in the queue");
 }
+
+#[test]
+fn sim_instant_checked_arithmetic_and_sub_millisecond_deadlines() {
+    use karyos_raft_eval::executor::SimInstant;
+
+    let zero = SimInstant::from_millis(0);
+    let max = SimInstant::from_millis(u64::MAX);
+    assert_eq!(
+        zero.checked_add(Duration::from_millis(5)),
+        Some(SimInstant::from_millis(5))
+    );
+    assert_eq!(
+        SimInstant::from_millis(5).checked_sub(Duration::from_millis(5)),
+        Some(zero)
+    );
+    assert_eq!(zero.checked_sub(Duration::from_nanos(1)), None);
+    assert_eq!(max.checked_add(Duration::from_nanos(1)), None);
+    assert_eq!(zero.checked_add(Duration::MAX), None);
+    assert_eq!(max.checked_sub(Duration::MAX), None);
+    // Saturating operators remain saturating.
+    assert_eq!(max + Duration::from_millis(1), max);
+    assert_eq!(zero - Duration::from_millis(1), zero);
+
+    // A sub-millisecond offset (such as OpenRaft's lease_expires_at + 1ns)
+    // is strictly greater and wakes at the next millisecond tick.
+    let base = SimInstant::from_millis(10);
+    let past = base + Duration::from_nanos(1);
+    assert!(past > base);
+    let executor = Executor::new(1);
+    let woke = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&woke);
+    executor.enter(|| {
+        let _handle = SimRuntime::spawn(async move {
+            SimRuntime::sleep_until(past).await;
+            *slot.lock().unwrap() = Some(<SimRuntime as AsyncRuntime>::Instant::now());
+        });
+    });
+    let _ = executor.pump(16);
+    assert_eq!(executor.next_deadline(), Some(11));
+    executor.advance_to(10);
+    let _ = executor.pump(16);
+    assert_eq!(*woke.lock().unwrap(), None);
+    executor.advance_to(11);
+    let _ = executor.pump(16);
+    let at = woke.lock().unwrap().unwrap();
+    assert!(at > base);
+    assert_eq!(at.millis(), 11);
+}
+
+#[test]
+fn mpsc_buffer_size_range_matches_futures_channel_bound() {
+    use karyos_raft_eval::executor::channels::SimMpsc;
+    use openraft_rt::mpsc::Mpsc;
+
+    let range = SimMpsc::buffer_size_range();
+    assert_eq!(*range.start(), 0);
+    assert_eq!(*range.end(), (usize::MAX >> 2) - 1);
+    assert!(!range.contains(&(usize::MAX >> 2)));
+    let _ = SimMpsc::channel::<u64>(*range.start());
+    let _ = SimMpsc::channel::<u64>(*range.end());
+}
+
+#[test]
+fn spawn_blocking_runs_inline_and_reports_panics() {
+    let mut runtime = SimRuntime::new(1);
+    let caller = std::thread::current().id();
+    let (ran_on, value) = runtime
+        .block_on(SimRuntime::spawn_blocking(move || {
+            (std::thread::current().id(), 42u64)
+        }))
+        .unwrap();
+    assert_eq!(ran_on, caller, "spawn_blocking must not spawn an OS thread");
+    assert_eq!(value, 42);
+
+    let err = runtime
+        .block_on(SimRuntime::spawn_blocking(|| -> u64 {
+            panic!("boom");
+        }))
+        .unwrap_err();
+    assert!(err.to_string().contains("boom"), "{err}");
+}

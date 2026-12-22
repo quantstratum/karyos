@@ -2,7 +2,7 @@
 
 //! ADR-0043's workloads W1 to W6 over both candidates' adapters and,
 //! in C5 version 2, the custom core (ADR-0105; karyos#681, karyos#691), `raft`
-//! 0.7.0 (plan issue 060, karyos#678) and `openraft` 0.10.0-alpha.37 on
+//! 0.7.0 (plan issue 060, karyos#678) and `openraft` 0.10.2 on
 //! the manually pumped executor (plan issue 076, karyos#690), with the
 //! same cases, seeds and parameters for both: what passes, which gaps are
 //! allowed, and what is not demonstrated yet, each asserted rather than

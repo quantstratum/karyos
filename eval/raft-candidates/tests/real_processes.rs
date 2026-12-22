@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The frozen W1 workload on real processes, for every variant (plan
-//! issues 060 and 076, karyos#678 and karyos#690: each adapter "runs
-//! unchanged under `karyos-sim` and in real processes"; quantstratum-docs:
-//! karyos/evaluations/c5-raft-comparison-v1.md, Environments: "W1 and W2
-//! functionally, and the allocation gate on real processes"; C5 v2,
-//! "Processes", karyos#691).
+//! #1472 harness-only real-process diagnostics over the frozen W1 and W2
+//! workloads for every variant, using the historical C5 process-runner
+//! method (plan issues 060 and 076, karyos#678 and karyos#690: each
+//! adapter "runs unchanged under `karyos-sim` and in real processes";
+//! quantstratum-docs: karyos/evaluations/c5-raft-comparison-v1.md,
+//! Environments: "W1 and W2 functionally, and the allocation gate on real
+//! processes"; C5 v2, "Processes", karyos#691). At the #1472 OpenRaft
+//! 0.10.2 pin, all lines emitted here are harness-only diagnostics,
+//! separate from the immutable historical C5 comparison and never scored
+//! as C5 evidence.
 //!
 //! Each run takes one case of the harness's frozen W1
 //! (`process::w1_cases()`, `W1::skeleton().cases()`) and starts its
@@ -44,30 +48,32 @@
 //! the same runner on W1's case of 32 clients and 32-byte payloads, judged
 //! per server only (every client finishes; every server ends up, at the
 //! same last applied index with the same state digest), with no stamp
-//! ordering across processes, and their run-record lines.
+//! ordering across processes, and their diagnostic record lines.
 //!
 //! **Timing.** One core tick is [`TICK_MS`] (10 ms) of process time,
 //! version 1's frozen tick: each adapter's heartbeat and election
 //! timeouts, in ticks, are that many 10 ms on a process, and so are the
 //! case's ticks.
 //!
-//! **The run record.** Each run writes one line to stdout for the C5 v2
-//! run record (quantstratum-docs:
-//! karyos/evaluations/c5-raft-comparison-v2-run-record.md): the variant,
-//! the processes, the commit, the tick, the encoding, the host, the
-//! warm-up, the case, the clock, and the allocation probe's counts in
-//! total and per stage, summed over the servers, with `entries` the most
-//! any server committed past the warm-up while it led (each leader
-//! reports its own highest commit index, so the maximum, as the
-//! simulator's probe takes it across leaders, counts every entry once;
-//! Codex review of #1256). The counts are the gate's evidence, not
-//! asserted here (the gate is the report's to score). These are
-//! functional runs on one host (version 1, Environments): five processes
-//! on it are not five failure domains, and nothing here is a performance
-//! result.
+//! **Diagnostic record lines.** Each run writes one diagnostic line to
+//! stdout, following the historical C5 v2 run-record field schema
+//! (quantstratum-docs:
+//! karyos/evaluations/c5-raft-comparison-v2-run-record.md): the
+//! `#1472 harness-only processes` evidence label, the variant, the
+//! processes, the commit, the tick, the encoding, the host, the warm-up,
+//! the case, the clock, and the allocation probe's counts in total and
+//! per stage, summed over the servers, with `entries` the most any server
+//! committed past the warm-up while it led (each leader reports its own
+//! highest commit index, so the maximum, as the simulator's probe takes
+//! it across leaders, counts every entry once; Codex review of #1256).
+//! At the #1472 OpenRaft 0.10.2 pin, these counts are harness-only
+//! diagnostics, not immutable historical C5 comparison evidence and never
+//! scored for C5. These are functional runs on one host (version 1,
+//! Environments): five processes on it are not five failure domains, and
+//! nothing here is a performance result.
 //!
-//! **Buffer recycling on this path** (C5 v2, "Buffer recycling"), for
-//! the run record:
+//! **Buffer recycling on this path** (historical C5 v2, "Buffer
+//! recycling"), as reflected in the diagnostic lines:
 //! - The runner reuses its receive buffer, its outbox and its `ReadyBuf`
 //!   between loops. Each message's encoding, its datagrams (a 13-byte
 //!   header and the body, cut into fragments of at most `MAX_DATAGRAM`)
@@ -80,7 +86,7 @@
 //! - `raft` (raft-rs 0.7.0): recycles nothing; raft-rs's messages and
 //!   entries are owned `protobuf` values, and their encoding
 //!   (`protobuf` 2.28.0) builds a new vector per message.
-//! - `openraft` (0.10.0-alpha.37): recycles nothing; its encoding
+//! - `openraft` (0.10.2): recycles nothing; its encoding
 //!   (`openraft_wire`) builds a new vector per message.
 //! - `custom`: the adapter's own pool, one per thread, prefilled at
 //!   initialisation, as in the simulator (`harness::custom`); its
@@ -342,13 +348,17 @@ mod w1 {
         }
     }
 
-    /// The variant, its revision and its encoding, as the run record names
-    /// them.
-    fn variant(core: &str) -> (&'static str, &'static str) {
+    /// Evidence label for real-process lines at the #1472 OpenRaft 0.10.2
+    /// pin: harness-only, never C5 evidence.
+    pub(super) const HARNESS_EVIDENCE: &str = "#1472 harness-only processes";
+
+    /// The variant, its revision and its encoding, using the historical
+    /// run-record naming for diagnostic lines.
+    pub(super) fn variant(core: &str) -> (&'static str, &'static str) {
         match core {
             "raft" => ("raft 0.7.0, baseline", "protobuf 2.28.0 (raft-proto)"),
             "openraft" => (
-                "openraft 0.10.0-alpha.37, baseline",
+                "openraft 0.10.2, baseline",
                 "openraft_wire (eval/raft-candidates)",
             ),
             "custom" => (
@@ -370,8 +380,17 @@ mod w1 {
             .map_or_else(|| "unknown".to_owned(), |text| text.trim().to_owned())
     }
 
-    /// The run's line for the C5 v2 run record, on stdout, summed over the
-    /// servers; `entries` the most any leader measured past the warm-up.
+    /// Writes one `#1472` harness-only diagnostic line to stdout,
+    /// following the historical C5 v2 run-record schema (not immutable
+    /// historical C5 comparison evidence and never scored for C5). Probe
+    /// counts are summed over the servers, and `entries` is the most any
+    /// leader measured past the warm-up.
+    ///
+    /// The `commit` field comes only from `KARYOS_COMMIT` when set, or
+    /// from `git rev-parse HEAD` otherwise (with `unknown` if git cannot
+    /// run). It does not record working-tree dirtiness. A dirty tree
+    /// therefore requires a separate diff digest and cannot be cited as
+    /// exact commit evidence.
     fn record_line(core: &str, case: &Case, probes: &[Probe]) {
         use std::io::Write as _;
         let entries: u64 = probes.iter().map(|probe| probe.entries).max().unwrap_or(0);
@@ -400,7 +419,7 @@ mod w1 {
         let host = json_escaped(&output_of("uname", &["-n"]));
         let _ = writeln!(
             std::io::stdout(),
-            "{{\"evidence\":\"C5 v3 processes\",\"variant\":\"{variant}\",\
+            "{{\"evidence\":\"{HARNESS_EVIDENCE}\",\"variant\":\"{variant}\",\
              \"processes\":{},\"commit\":\"{commit}\",\"tick_ms\":{TICK_MS},\
              \"encoding\":\"{encoding}\",\"host\":\"{host}\",\"warmup\":{WARMUP},\
              \"entries\":{entries},\"allocations\":{allocations},\"frees\":{frees},\
@@ -612,7 +631,7 @@ mod w1 {
     }
 
     /// Runs case `index` of `cases()` for variant `core` on processes, one
-    /// run at a time, and writes its run-record line.
+    /// run at a time, and writes its diagnostic record line.
     pub fn run_case(core: &str, index: usize, case: &Case) -> Ran {
         run_case_with(core, index, case, &Faults::default())
     }
@@ -639,7 +658,7 @@ mod w1 {
         for attempt in 1..=ATTEMPTS {
             match run_once(core, index, case, faults) {
                 Ok(ran) => {
-                    // A faulted run is no evidence for the run record.
+                    // A faulted run emits no diagnostic record line.
                     if *faults == Faults::default() {
                         record_line(core, case, &ran.probes);
                     }
@@ -1866,7 +1885,7 @@ mod w1 {
     /// server is up, and all end at the same last applied index with the
     /// same state digest (the test service's digest covers every value in
     /// the order applied); the probe measured entries past its warm-up.
-    /// Its run-record line is written as every run's.
+    /// Its diagnostic record line is written as every run's.
     ///
     /// A proposal that a core accepted and that is in no log entry
     /// ([`Mark::Lost`]) fails the run, for every variant: its request
@@ -1900,11 +1919,12 @@ mod w1 {
         );
         // The harness's application past the warm-up: the test service,
         // prefilled to the case's bounds, a reply's pooled bytes and its
-        // kept frame, allocate nothing (C5 v3), shown on the custom core.
+        // kept frame, allocate nothing (historical C5 v3 baseline), shown
+        // on the custom core.
         if core == "custom" {
-            // The custom core on processes past the warm-up (C5 v3, run
-            // record): its own and the harness's stages allocate and free
-            // nothing.
+            // The custom core on processes past the warm-up (historical
+            // C5 v3 baseline): its own and the harness's stages allocate
+            // and free nothing.
             for stage in [
                 "step_leader",
                 "step_follower",
@@ -1924,9 +1944,9 @@ mod w1 {
                     ran.pools
                 );
             }
-            // What the run record declares, capped near what was measured
-            // at the v3 run commit, so a regression shows (per entry,
-            // summed over the servers):
+            // What the historical C5 v3 run record declared, capped near
+            // what was measured at the historical v3 run commit, so a
+            // regression shows (per entry, summed over the servers):
             // - advance: C4's persistence on the real disk (the log's
             //   append, sync and hard state), about 1.7 allocations and
             //   1.4 frees per server; capped at 2 each.
@@ -2153,7 +2173,8 @@ mod w1 {
     }
 
     /// The most entries any server measured past the warm-up while it
-    /// led: each entry once, as the run record counts it.
+    /// led, counting each entry once as in the historical run-record
+    /// schema.
     pub fn entries_of(probes: &[Probe]) -> u64 {
         probes.iter().map(|probe| probe.entries).max().unwrap_or(0)
     }
@@ -2190,8 +2211,8 @@ pub fn json_escaped(text: &str) -> String {
     out
 }
 
-/// The run record's strings are escaped: a quote, a backslash and a
-/// control character cannot break its line (Codex review of #1256).
+/// Diagnostic record-line strings are escaped so a quote, a backslash and
+/// a control character cannot break a line (Codex review of #1256).
 #[test]
 fn the_run_record_escapes_its_strings() {
     assert_eq!(json_escaped("plain-host"), "plain-host");
@@ -3293,11 +3314,12 @@ fn custom_passes_w1_on_three_and_five_processes() {
     w1_operating_point_passes("custom");
 }
 
-/// Every W1 case, on 3 and 5 servers, for every variant: see the module
-/// for the command.
+/// #1472 harness-only diagnostic check over every W1 case on 3 and 5
+/// servers for every variant (not C5 comparison evidence). See the module
+/// docs for the command.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "the full W1 matrix on processes takes minutes; run it with --ignored"]
+#[ignore = "#1472 harness-only W1 matrix on processes; not C5 evidence; takes minutes, run with --ignored"]
 fn w1_full_matrix() {
     for core in ["raft", "openraft", "custom"] {
         for index in 0..karyos_raft_eval::process::w1_cases().len() {
@@ -3383,15 +3405,30 @@ fn distinct(refused: &[karyos_sim::harness::core::Limit]) -> Vec<karyos_sim::har
     seen
 }
 
+/// Formats the `#1472` harness-only companion JSON line for a W2
+/// real-process run, stamping [`w1::HARNESS_EVIDENCE`] and the canonical
+/// [`w1::variant`] string while preserving the `w2` and `result` fields
+/// and JSON escaping.
+fn w2_result_line(core: &str, case_name: &str, summary: &str) -> String {
+    let (variant, _) = w1::variant(core);
+    format!(
+        "{{\"evidence\":\"{}\",\"w2\":\"{}\",\"variant\":\"{}\",\"result\":\"{}\"}}",
+        json_escaped(w1::HARNESS_EVIDENCE),
+        json_escaped(case_name),
+        json_escaped(variant),
+        json_escaped(summary),
+    )
+}
+
 /// W2 case `index` of `w2_cases()` for `core` on 3 processes, judged as
 /// the simulator's W2 tests judge it (`tests/workloads.rs`, `w2`;
 /// `tests/w2_bytes.rs`), with its result as one line (`"w2"`) beside its
-/// run record:
+/// #1472 harness-only diagnostic record line (not C5 evidence):
 /// - safety holds in every case;
 /// - only the queue burst is refused, each refusal a typed
 ///   `Backpressure(Queue)`; the byte case's candidates refuse every
 ///   command over their share, a typed `Backpressure(InFlightBytes)`, as
-///   their result to report;
+///   their diagnostic result;
 /// - every case passes `workloads::pass`, but a slow follower's or a
 ///   log-read burst's leader may commit fewer entries than the case
 ///   requires while the follower is cut off: a typed
@@ -3425,9 +3462,8 @@ fn w2_case_is_judged(core: &str, index: usize) {
     };
     let _ = writeln!(
         std::io::stdout(),
-        "{{\"w2\":\"{}\",\"variant\":\"{core}\",\"result\":\"{}\"}}",
-        json_escaped(&case.name),
-        json_escaped(&summary)
+        "{}",
+        w2_result_line(core, &case.name, &summary)
     );
     let Ok(ran) = result else {
         return;
@@ -3480,11 +3516,12 @@ fn every_variant_passes_w2_nominal_on_three_processes() {
     }
 }
 
-/// Every W2 case, the manifest's and v2's byte case, on 3 processes for
-/// every variant: see the module for the command.
+/// #1472 harness-only diagnostic check over every W2 case (the manifest's
+/// and the historical C5 v2 byte case) on 3 processes for every variant
+/// (not C5 comparison evidence). See the module docs for the command.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "W2 on processes takes many minutes; run it with --ignored"]
+#[ignore = "#1472 harness-only W2 on processes; not C5 evidence; takes many minutes, run with --ignored"]
 fn w2_full() {
     for core in ["raft", "openraft", "custom"] {
         for index in 0..karyos_raft_eval::process::w2_cases().len() {
@@ -3552,7 +3589,7 @@ const W2_BOUNDS: [(&str, u64, u64); 6] = [
 /// (about three minutes), as `w2_full`.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "W2 on processes takes minutes; run it with --ignored"]
+#[ignore = "#1472 harness-only W2 custom regression on processes; not C5 evidence; takes minutes, run with --ignored"]
 fn custom_w2_replication_stays_near_zero_after_the_warm_up() {
     let core = "custom";
     let offset = karyos_raft_eval::process::w1_cases().len();
@@ -4268,5 +4305,66 @@ fn the_longest_wait_is_between_an_invocation_and_its_return() {
     assert_eq!(
         w1::longest_wait(&[invoke(10, 5), ret(20, 5), invoke(30, 5), leading]),
         20
+    );
+}
+
+/// At the #1472 OpenRaft 0.10.2 pin, real-process lines carry the #1472
+/// harness-only evidence label and the 0.10.2 variant string, never C5
+/// evidence or alpha.37.
+#[test]
+fn real_process_record_labels_are_1472_harness_only() {
+    assert_eq!(w1::HARNESS_EVIDENCE, "#1472 harness-only processes");
+    assert!(!w1::HARNESS_EVIDENCE.contains("C5"));
+    assert!(!w1::HARNESS_EVIDENCE.contains("1471"));
+    assert_eq!(
+        w1::variant("raft"),
+        ("raft 0.7.0, baseline", "protobuf 2.28.0 (raft-proto)")
+    );
+    assert_eq!(
+        w1::variant("openraft"),
+        (
+            "openraft 0.10.2, baseline",
+            "openraft_wire (eval/raft-candidates)"
+        )
+    );
+    assert_eq!(
+        w1::variant("custom"),
+        (
+            "custom core (karyos_cluster::consensus)",
+            "custom_wire (eval/raft-candidates)"
+        )
+    );
+}
+
+/// The W2 real-process companion JSON line carries `w1::HARNESS_EVIDENCE`
+/// and the canonical `w1::variant` string while preserving the `w2` and
+/// `result` fields and JSON escaping across platforms.
+#[test]
+fn w2_result_line_stamps_harness_evidence_variant_and_escaping() {
+    for (core, expected_variant) in [
+        ("raft", "raft 0.7.0, baseline"),
+        ("openraft", "openraft 0.10.2, baseline"),
+        ("custom", "custom core (karyos_cluster::consensus)"),
+    ] {
+        let line = w2_result_line(core, "W2 nominal", "Ok(None); refused []");
+        assert_eq!(
+            line,
+            format!(
+                "{{\"evidence\":\"#1472 harness-only processes\",\"w2\":\"W2 nominal\",\"variant\":\"{expected_variant}\",\"result\":\"Ok(None); refused []\"}}"
+            )
+        );
+        assert!(!line.contains(&format!("\"variant\":\"{core}\"")));
+        assert!(!line.contains("C5"));
+        assert!(!line.contains("alpha.37"));
+    }
+
+    let escaped = w2_result_line(
+        "openraft",
+        "W2 \"quoted\"\\case\n\u{1}",
+        "not demonstrated: \"bad\"\\err\n",
+    );
+    assert_eq!(
+        escaped,
+        "{\"evidence\":\"#1472 harness-only processes\",\"w2\":\"W2 \\\"quoted\\\"\\\\case\\n\\u0001\",\"variant\":\"openraft 0.10.2, baseline\",\"result\":\"not demonstrated: \\\"bad\\\"\\\\err\\n\"}"
     );
 }

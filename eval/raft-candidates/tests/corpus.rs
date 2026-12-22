@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The C5 comparison's corpus runner over its three cores (version 2;
+//! #1472 harness-only corpus runner over the three evaluation cores,
+//! using the historical C5 comparison corpus method (version 2;
 //! karyos#691, karyos#681; quantstratum-docs:
 //! karyos/evaluations/c5-raft-comparison-v1.md and -v2.md, Seed corpora
-//! and Hard gates): `raft` 0.7.0, `openraft` 0.10.0-alpha.37 and the
+//! and Hard gates): `raft` 0.7.0, `openraft` 0.10.2 and the
 //! custom core (ADR-0105), each over every case of W2 to W6 and every seed
 //! of the corpus, through `karyos_sim::harness::corpus::run_corpus`.
+//! All output from this runner at the #1472 OpenRaft 0.10.2 pin is
+//! diagnostic only, separate from the immutable historical C5 comparison,
+//! and is never scored as C5 evidence.
 //!
 //! **Profiles.** W2 and W5 run their manifest values (W2's 10,000-entry
 //! catch-up, W5's compaction every 1,000 entries keeping 100) and W2 adds
@@ -15,16 +19,18 @@
 //! W2's and W5's skeletons instead, for a quick look; its lines say so.
 //!
 //! **Lines.** Each core writes its own JSON lines file, one line per run,
-//! marked `"evidence":"C5 version 3"` only in the manifest profile at a
-//! clean, known revision (`harness validation, not C5 evidence`
-//! otherwise), naming the core, its build
-//! ([`Variant`]), the profile and the `karyos` revision it ran at, with
-//! `-dirty` when the checkout had changes. A line's verdict is the
+//! marked `"evidence":"harness validation, not C5 evidence"` at this
+//! #1472 OpenRaft 0.10.2 pin irrespective of profile or git status, even
+//! on the other cores (ADR-0043, ADR-0105), naming the core, its version
+//! and build ([`Variant`]), the profile and the `karyos` revision it ran
+//! at, with `-dirty` when the checkout had changes. A line's verdict is the
 //! harness's (`pass`, `liveness_gap`, `failed_*`, `error`,
 //! `not_demonstrated`); the byte case's oracle is `tests/w2_bytes.rs`'s,
-//! not a line's. `"repetitions"` is the determinism mode: with 1, a W6 run
-//! is not replayed, and the report scores determinism from a run with 2 or
-//! more (`KARYOS_C5_REPETITIONS`).
+//! not a line's. `"repetitions"` is the determinism replay mode
+//! (`KARYOS_C5_REPETITIONS`). With 1, a W6 run is not replayed. Values of
+//! 2 or more enable local W6 determinism replay in this diagnostic
+//! harness, following the historical C5 method, and are never scored as
+//! C5 comparison evidence.
 //!
 //! Ignored by default, as it takes long; run with
 //! `cargo test --release --locked --test corpus -- --ignored --nocapture`
@@ -33,8 +39,8 @@
 //! to 101,000, split by range across processes), `KARYOS_C5_CORES` a
 //! comma-separated subset of `raft,openraft,custom`, and `KARYOS_C5_OUT`
 //! the directory the files go in (default: Cargo's `CARGO_TARGET_TMPDIR`
-//! for this test), named `c5-v3-<core>-<first>-<last>.jsonl`, with the
-//! named seeds' and minimised traces under `c5-v3-<core>-<first>-<last>.traces/`,
+//! for this test), named `1472-harness-<core>-<first>-<last>.jsonl`, with the
+//! named seeds' and minimised traces under `1472-harness-<core>-<first>-<last>.traces/`,
 //! each referenced from its line (`harness::corpus::run_corpus_with_traces`). A gate's
 //! failure is a result in the lines, never a failed test; the test fails
 //! only when the runner cannot run or write them.
@@ -60,7 +66,8 @@ use karyos_sim::harness::workloads::{Case, W2, W3, W4, W5, W6};
 /// The manifest's CI seeds.
 const CI_SEEDS: RangeInclusive<u64> = 1..=1_000;
 
-/// The cores of version 2, by name: each with its build.
+/// The three evaluated cores by name, each with its build, following the
+/// historical C5 version 2 set.
 const CORES: [(&str, Variant); 3] = [
     ("raft", raft_rs::VARIANT),
     ("openraft", openraft_core::VARIANT),
@@ -148,21 +155,31 @@ fn workloads(manifest: bool) -> [Workload<'static>; 5] {
     }
 }
 
-/// What a run's lines are evidence of: C5 version 3 only in the
-/// manifest profile at a clean, known revision; anything else is a check
-/// of the harness, and its lines say so.
-fn evidence(profile: &str, revision: &str) -> Evidence {
-    if profile == "manifest" && revision != "unknown" && !revision.ends_with("-dirty") {
-        Evidence::C5Version3
-    } else {
-        Evidence::HarnessValidation
+/// What a run's lines are evidence of: at the #1472 OpenRaft 0.10.2 pin,
+/// no run is C5 evidence irrespective of profile or git status, even on
+/// the other cores (ADR-0043, ADR-0105).
+fn evidence(_profile: &str, _revision: &str) -> Evidence {
+    Evidence::HarnessValidation
+}
+
+/// The versioned core name carried in each run's label.
+fn versioned_core(name: &str) -> &'static str {
+    match name {
+        "raft" => "raft 0.7.0",
+        "openraft" => "openraft 0.10.2",
+        "custom" => "custom",
+        _ => panic!("unknown core {name}: raft, openraft or custom"),
     }
 }
 
-/// The name a line gives a core: its name, its build, the profile and
-/// the revision.
+/// The name a line gives a core: its versioned name, its build, the
+/// profile and the revision.
 fn label(name: &str, variant: Variant, profile: &str, revision: &str) -> String {
-    format!("{name} ({}) {profile} @{revision}", variant.label())
+    format!(
+        "{} ({}) {profile} @{revision}",
+        versioned_core(name),
+        variant.label()
+    )
 }
 
 /// Runs `workloads` of core `name` over `seeds` into `out`, flushed and
@@ -210,8 +227,12 @@ fn variant(name: &str) -> Variant {
         .unwrap_or_else(|| panic!("unknown core {name}: raft, openraft or custom"))
 }
 
+/// #1472 harness-only corpus diagnostic over every core, using the
+/// historical C5 corpus method (not immutable historical C5 comparison
+/// evidence). The stable test name is retained from the historical C5 v3
+/// harness.
 #[test]
-#[ignore = "the corpus takes long; run on request"]
+#[ignore = "#1472 harness-only corpus check; not C5 evidence; takes long, run on request"]
 #[allow(
     clippy::print_stdout,
     reason = "each core's summary and timing, for the report"
@@ -234,7 +255,7 @@ fn the_c5_version_3_corpus_over_every_core() {
     for name in wanted.split(',') {
         let core = label(name, variant(name), &profile, &revision);
         let out = dir.join(format!(
-            "c5-v3-{name}-{}-{}.jsonl",
+            "1472-harness-{name}-{}-{}.jsonl",
             seeds.start(),
             seeds.end()
         ));
@@ -248,7 +269,7 @@ fn the_c5_version_3_corpus_over_every_core() {
             &out,
         );
         println!(
-            "c5 v2 corpus: {core}, seeds {seeds:?}, repetitions {repetitions}{}, runs {}, passed {}, liveness gaps {}, step bound {}, failed {}, errors {}, not demonstrated {}, {:.1} s, {}",
+            "#1472 harness-only corpus: {core}, seeds {seeds:?}, repetitions {repetitions}{}, runs {}, passed {}, liveness gaps {}, step bound {}, failed {}, errors {}, not demonstrated {}, {:.1} s, {}",
             if repetitions < 2 {
                 " (determinism not replayed)"
             } else {
@@ -289,10 +310,11 @@ fn field<'a>(line: &'a str, name: &str) -> &'a str {
 }
 
 /// The runner on one seed of W5's skeleton for every core: one line per
-/// case and core, in order, each marked harness validation (a skeleton
-/// run is never C5 evidence), naming its
-/// core, build, profile and revision, its workload, case and seed, and a
-/// verdict of the harness's; the custom core's W5 runs are never errors.
+/// case and core, in order, each marked harness validation (at the #1472
+/// OpenRaft 0.10.2 pin, no run is C5 evidence regardless of profile or
+/// git status), naming its core, build, profile and revision, its
+/// workload, case and seed, and a verdict of the harness's; the custom
+/// core's W5 runs are never errors.
 #[test]
 fn every_core_writes_one_marked_line_per_run() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
@@ -301,7 +323,7 @@ fn every_core_writes_one_marked_line_per_run() {
     let revision = revision();
     assert_ne!(revision, "unknown", "the checkout's revision");
     for (name, variant) in CORES {
-        let out = dir.join(format!("c5-v3-check-{name}.jsonl"));
+        let out = dir.join(format!("1472-harness-check-{name}.jsonl"));
         let core = label(name, variant, "skeleton", &revision);
         let summary = corpus(
             name,
@@ -350,6 +372,14 @@ fn every_core_writes_one_marked_line_per_run() {
         }
     }
     assert_eq!(
+        label("raft", raft_rs::VARIANT, "manifest", "abc"),
+        "raft 0.7.0 (baseline) manifest @abc"
+    );
+    assert_eq!(
+        label("openraft", openraft_core::VARIANT, "manifest", "abc"),
+        "openraft 0.10.2 (baseline) manifest @abc"
+    );
+    assert_eq!(
         label("custom", CUSTOM, "manifest", "abc"),
         "custom (in-tree) manifest @abc"
     );
@@ -373,12 +403,12 @@ fn the_manifest_profile_runs_the_frozen_cases() {
     );
 }
 
-/// Only a manifest run at a clean, known revision is C5 version 3
-/// evidence.
+/// At the #1472 OpenRaft 0.10.2 pin, no run is C5 evidence irrespective
+/// of profile or git status, even under clean known `manifest` values.
 #[test]
-fn only_a_clean_manifest_run_is_c5_evidence() {
-    assert_eq!(evidence("manifest", "0034dca0a1b2"), Evidence::C5Version3);
+fn no_run_at_this_pin_is_c5_evidence() {
     for (profile, revision) in [
+        ("manifest", "0034dca0a1b2"),
         ("skeleton", "0034dca0a1b2"),
         ("manifest", "0034dca0a1b2-dirty"),
         ("manifest", "unknown"),

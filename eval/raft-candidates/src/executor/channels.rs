@@ -138,6 +138,11 @@ impl<T> Clone for SimWeakSender<T> {
 /// An mpsc receiver.
 pub struct SimReceiver<T>(mpsc::Receiver<T>);
 
+/// The maximum buffer size `futures-channel` 0.3.34 accepts in `mpsc::channel`:
+/// `MAX_CAPACITY = usize::MAX >> 1`, `MAX_BUFFER = MAX_CAPACITY >> 1`, and
+/// `mpsc::channel` asserts `buffer < MAX_BUFFER`.
+const MAX_MPSC_BUFFER: usize = (usize::MAX >> 2) - 1;
+
 impl Mpsc for SimMpsc {
     type Sender<T: OptionalSend> = SimSender<T>;
     type Receiver<T: OptionalSend> = SimReceiver<T>;
@@ -152,6 +157,10 @@ impl Mpsc for SimMpsc {
             }))),
             SimReceiver(receiver),
         )
+    }
+
+    fn buffer_size_range() -> std::ops::RangeInclusive<usize> {
+        0..=MAX_MPSC_BUFFER
     }
 }
 
@@ -281,21 +290,25 @@ impl<T: OptionalSend> OneshotSender<T> for SimOneshotSender<T> {
     }
 }
 
-/// The async mutex: `futures-util`'s.
-pub struct SimMutex<T>(futures_util::lock::Mutex<T>);
+/// The async mutex: `futures-util`'s async mutex wrapped in an `Arc` so
+/// `lock` yields `futures_util::lock::OwnedMutexGuard<T>`.
+///
+/// Wrapping the inner mutex adds one `Arc` allocation per construction and
+/// atomic reference count operations on acquire and release.
+pub struct SimMutex<T>(Arc<futures_util::lock::Mutex<T>>);
 
 impl<T: OptionalSend + 'static> openraft_rt::Mutex<T> for SimMutex<T> {
     type Guard<'a>
-        = futures_util::lock::MutexGuard<'a, T>
+        = futures_util::lock::OwnedMutexGuard<T>
     where
         Self: 'a;
 
     fn new(value: T) -> Self {
-        Self(futures_util::lock::Mutex::new(value))
+        Self(Arc::new(futures_util::lock::Mutex::new(value)))
     }
 
     fn lock(&self) -> impl Future<Output = Self::Guard<'_>> + OptionalSend {
-        self.0.lock()
+        Arc::clone(&self.0).lock_owned()
     }
 }
 

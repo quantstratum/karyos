@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! C5 version 2's W2 in-flight byte case (quantstratum-docs:
+//! #1472 harness-only W2 in-flight byte-case diagnostics, using the
+//! historical C5 version 2 W2 in-flight byte case (quantstratum-docs:
 //! karyos/evaluations/c5-raft-comparison-v2.md, "W2: an in-flight byte
 //! case that reaches its bound"; ADR-0105, decision 4; karyos#691): 3
 //! servers, 32 clients each keeping 4 requests open, 8,192-byte request
 //! values, 256 KiB (262,144 bytes) in flight per follower and version 1's
 //! 64 entries, queue of 1,024 and log read of 1 MiB per duty, 128
-//! operations per client (32 on each of its 4 sessions).
+//! operations per client (32 on each of its 4 sessions). At the #1472
+//! OpenRaft 0.10.2 pin, all emitted lines are harness-only diagnostics,
+//! separate from the immutable historical C5 comparison and never scored
+//! as C5 evidence.
 //!
 //! **Bytes.** The caps count an entry's payload as the harness's `Limits`
 //! define it: the client's value in the harness's request encoding, 8,209
@@ -33,9 +37,9 @@
 //!
 //! The candidates' adapters keep the byte cap by entry size: every
 //! 8,192-byte command is over their 4 KiB share and refused with a typed
-//! `Backpressure(InFlightBytes)`. The case shows that refusal for them, as
-//! their result to report separately; their metered window is not
-//! demonstrated, and no per-entry count is made from a case with no
+//! `Backpressure(InFlightBytes)`. Under the historical C5 v2 method, the
+//! case records that refusal separately for them; their metered window is
+//! not demonstrated, and no per-entry count is made from a case with no
 //! replicated command.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
@@ -299,9 +303,9 @@ fn the_custom_core_fills_a_small_byte_window_and_no_more() {
 }
 
 /// The candidates refuse each 8,192-byte command with
-/// `Backpressure(InFlightBytes)`: their result, reported separately. No
-/// command is ever replicated, so nothing is in flight but leaders'
-/// empty entries, and safety holds.
+/// `Backpressure(InFlightBytes)`, their diagnostic result under the
+/// historical C5 v2 byte-cap method. No command is ever replicated, so
+/// nothing is in flight but leaders' empty entries, and safety holds.
 #[test]
 fn the_candidates_refuse_every_command_over_their_share() {
     fn check<C: Read>(name: &str) {
@@ -359,25 +363,33 @@ fn the_oracle_counts_each_unacknowledged_index_once() {
     assert_eq!((trace.largest, trace.commands), (100, 9));
 }
 
-/// The byte case's oracle over the corpus seeds, for the run record (C5
-/// v2 run record, "W2 in-flight byte case"): one JSON line per core and
-/// seed into `KARYOS_C5_OUT/c5-v3-w2-bytes-<core>-<first>-<last>.jsonl`,
-/// with the most bytes unacknowledged to one follower, the largest entry,
-/// the commands replicated, the refusals by kind, safety and the harness
-/// verdict, and whether the seed meets the frozen pass (bound held,
-/// reached once, typed refusals only, W1's pass after the load). A result
-/// is a line, never a failed test. Ignored by default; `KARYOS_C5_SEEDS`
-/// as the corpus runner's (default 1..=1000), `KARYOS_C5_CORES` a subset
-/// of `raft,openraft,custom`.
+/// The byte case's oracle over the corpus seeds, for the #1472
+/// harness-only diagnostic run (using the historical C5 v2 W2 in-flight
+/// byte-case method; never immutable historical C5 comparison evidence or
+/// run-record scores). Writes one diagnostic JSON line per core and seed
+/// into `KARYOS_C5_OUT/1472-harness-w2-bytes-<core>-<first>-<last>.jsonl`,
+/// stamped `"evidence":"#1472 harness-only w2-bytes"`, with the most
+/// bytes unacknowledged to one follower, the largest entry, the commands
+/// replicated, the refusals by kind, safety and the harness verdict, and
+/// whether the seed meets the frozen pass (bound held, reached once,
+/// typed refusals only, W1's pass after the load). A result is a line,
+/// never a failed test. Ignored by default; `KARYOS_C5_SEEDS` follows the
+/// corpus runner (default 1..=1000), and `KARYOS_C5_CORES` selects a
+/// subset of `raft,openraft,custom`.
 #[test]
-#[ignore = "the corpus seeds take long; run on request"]
+#[ignore = "#1472 harness-only W2 byte-case check; not C5 evidence; takes long, run on request"]
 #[allow(clippy::print_stdout, reason = "each core's count, for the report")]
 fn the_byte_case_over_the_corpus_seeds() {
     use std::io::Write as _;
-    fn over<C: Read>(name: &str, seeds: std::ops::RangeInclusive<u64>, dir: &std::path::Path) {
+    fn over<C: Read>(
+        name: &str,
+        variant: &str,
+        seeds: std::ops::RangeInclusive<u64>,
+        dir: &std::path::Path,
+    ) {
         let case = case();
         let path = dir.join(format!(
-            "c5-v3-w2-bytes-{name}-{}-{}.jsonl",
+            "1472-harness-w2-bytes-{name}-{}-{}.jsonl",
             seeds.start(),
             seeds.end()
         ));
@@ -407,7 +419,7 @@ fn the_byte_case_over_the_corpus_seeds() {
             passed += u64::from(pass);
             writeln!(
                 out,
-                "{{\"core\":\"{name}\",\"seed\":{seed},\"most\":{},\"largest\":{},\"commands\":{},\"refused_in_flight_bytes\":{bytes},\"refused_queue\":{queue},\"refusals_typed\":{typed},\"safety\":{},\"verdict\":\"{verdict:?}\",\"pass\":{pass}}}",
+                "{{\"evidence\":\"#1472 harness-only w2-bytes\",\"core\":\"{name}\",\"variant\":\"{variant}\",\"seed\":{seed},\"most\":{},\"largest\":{},\"commands\":{},\"refused_in_flight_bytes\":{bytes},\"refused_queue\":{queue},\"refusals_typed\":{typed},\"safety\":{},\"verdict\":\"{verdict:?}\",\"pass\":{pass}}}",
                 trace.most,
                 trace.largest,
                 trace.commands,
@@ -417,7 +429,7 @@ fn the_byte_case_over_the_corpus_seeds() {
         }
         out.into_inner().unwrap().sync_all().unwrap();
         println!(
-            "c5 v2 W2 bytes: {name}, runs {runs}, pass {passed}, {}",
+            "#1472 harness-only W2 bytes: {variant}, runs {runs}, pass {passed}, {}",
             path.display()
         );
     }
@@ -434,9 +446,9 @@ fn the_byte_case_over_the_corpus_seeds() {
     let cores = std::env::var("KARYOS_C5_CORES").unwrap_or_else(|_| "raft,openraft,custom".into());
     for name in cores.split(',') {
         match name {
-            "raft" => over::<RaftRs>(name, seeds.clone(), &dir),
-            "openraft" => over::<OpenRaft>(name, seeds.clone(), &dir),
-            "custom" => over::<Custom>(name, seeds.clone(), &dir),
+            "raft" => over::<RaftRs>(name, "raft 0.7.0, baseline", seeds.clone(), &dir),
+            "openraft" => over::<OpenRaft>(name, "openraft 0.10.2, baseline", seeds.clone(), &dir),
+            "custom" => over::<Custom>(name, "custom (in-tree)", seeds.clone(), &dir),
             _ => panic!("unknown core {name}: raft, openraft or custom"),
         }
     }

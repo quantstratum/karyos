@@ -13,7 +13,7 @@
 //!
 //! - [`executor`]: the bounded, manually pumped executor behind
 //!   `openraft-rt`'s runtime abstraction (owner item 33).
-//! - [`openraft_core`]: `openraft` 0.10.0-alpha.37, default features off,
+//! - [`openraft_core`]: `openraft` 0.10.2, default features off,
 //!   on that executor.
 //! - [`openraft_wire`]: the bytes of its messages between processes.
 //! - [`raft_rs`]: `raft` 0.7.0 (TiKV's raft-rs), its `RawNode` driven by
