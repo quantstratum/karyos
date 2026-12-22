@@ -551,8 +551,12 @@ fn a_registry_commitment_missing_from_the_ledger_verifies_nothing() {
 fn a_record_rejected_at_its_position_is_never_verified() {
     let mut scenario = Scenario::new();
     let mut records = scenario.records();
-    // A copy of range record 2 after the last record: its counter repeats.
-    records.push(records[2]);
+    // A range record after the last record whose counter repeats and whose
+    // bytes are not already covered: rejected at position 7, never verified.
+    let mut repeated = records[2];
+    repeated.start = 48;
+    repeated.end = 56;
+    records.push(repeated);
     let held = scenario.anchors.clone();
     let verification = verify_records(&scenario, &records, None, &Held(&held));
     assert_eq!(verification.journal_break, Some(7));
@@ -1101,4 +1105,90 @@ fn record_removed_from_middle_reports_no_byte_in_two_ranges() {
     assert_eq!(tail.outcome, Outcome::Inconsistent);
     assert_eq!(tail.reasons, vec![Reason::Corruption]);
     assert_eq!(tail.first_inconsistent, Some(3));
+}
+
+fn assert_no_overlapping_bytes(ranges: &[RangeReport]) {
+    let mut by_recording: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
+    for range in ranges {
+        by_recording
+            .entry(range.recording)
+            .or_default()
+            .push((range.start, range.end));
+    }
+    for (recording, mut intervals) in by_recording {
+        intervals.sort_unstable();
+        for pair in intervals.windows(2) {
+            assert!(
+                pair[0].1 <= pair[1].0,
+                "recording {recording} has overlapping ranges: {:?} and {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicated_seal_record_is_not_reported_under_two_outcomes() {
+    // 1) Without anchor: accepted range stays BeyondAnchor, duplicate record 7 adds no second range,
+    // and journal_break names 7.
+    {
+        let mut scenario = Scenario::new();
+        scenario.anchors.clear();
+        let mut records = scenario.records();
+        let duplicate = records[2];
+        records.push(duplicate);
+        let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+        assert_eq!(verification.journal_break, Some(7));
+        assert_no_overlapping_bytes(&verification.ranges);
+        assert_eq!(
+            verification
+                .ranges
+                .iter()
+                .filter(|r| (r.start, r.end) == (8, 16))
+                .count(),
+            1
+        );
+    }
+    // 2) With anchor at record 4: no byte in two ranges, journal_break names 7.
+    {
+        let mut scenario = Scenario::new();
+        let mut records = scenario.records();
+        let duplicate = records[2];
+        records.push(duplicate);
+        let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+        assert_eq!(verification.journal_break, Some(7));
+        assert_no_overlapping_bytes(&verification.ranges);
+    }
+}
+
+#[test]
+fn rejected_records_overlapping_accepted_or_each_other_emit_uncovered_bytes_only() {
+    let mut scenario = Scenario::new();
+    scenario.heads.clear();
+    scenario.anchors.clear();
+    let mut records = scenario.records();
+    // Accepted prefix covers [0, 48).
+    // Append a rejected record partially overlapping [40, 56) -> only [48, 56) emitted.
+    let mut partial = records[6];
+    partial.start = 40;
+    partial.end = 56;
+    records.push(partial);
+    // Append a second rejected record overlapping the first [52, 64) -> only [56, 64) emitted.
+    let mut second = records[6];
+    second.start = 52;
+    second.end = 64;
+    records.push(second);
+
+    let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+    assert_eq!(verification.journal_break, Some(7));
+    assert_no_overlapping_bytes(&verification.ranges);
+    let tail_ranges: Vec<(u64, u64)> = verification
+        .ranges
+        .iter()
+        .filter(|r| r.start >= 48)
+        .map(|r| (r.start, r.end))
+        .collect();
+    assert_eq!(tail_ranges, vec![(48, 56), (56, 64)]);
 }

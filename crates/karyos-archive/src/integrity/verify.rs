@@ -471,7 +471,8 @@ pub fn verify(
     let purge_of = purges_by_range(records, &in_prefix);
     let offloads = Offloads::of(records, &in_prefix);
     let mut ranges = Vec::new();
-    let mut reported_ends: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut covered_intervals: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
     for (position, record) in records.iter().enumerate() {
         if !record.kind.is_range() {
             continue;
@@ -489,19 +490,23 @@ pub fn verify(
             residency: Residency::Local,
         };
         if let Some(broken) = chain_break.filter(|broken| *broken <= position) {
-            report.reasons.push(Reason::Corruption);
-            report.first_inconsistent = Some(broken);
-            reported_ends
-                .entry(record.subject)
-                .and_modify(|end| *end = (*end).max(record.end))
-                .or_insert(record.end);
-            ranges.push(report);
+            let covered = covered_intervals.entry(record.subject).or_default();
+            for (start, end) in subtract_intervals(record.start, record.end, covered) {
+                let mut part = report.clone();
+                part.start = start;
+                part.end = end;
+                part.reasons.push(Reason::Corruption);
+                part.first_inconsistent = Some(broken);
+                insert_interval(covered, start, end);
+                ranges.push(part);
+            }
             continue;
         }
-        reported_ends
-            .entry(record.subject)
-            .and_modify(|end| *end = (*end).max(record.end))
-            .or_insert(record.end);
+        insert_interval(
+            covered_intervals.entry(record.subject).or_default(),
+            record.start,
+            record.end,
+        );
         // A later purge record covering this range.
         let purge = usize::try_from(position)
             .ok()
@@ -609,7 +614,10 @@ pub fn verify(
         Outcome::Inconsistent
     };
     for &(recording, written) in evidence.written {
-        let start = reported_ends.get(&recording).copied().unwrap_or(0);
+        let start = covered_intervals
+            .get(&recording)
+            .and_then(|intervals| intervals.iter().map(|&(_, end)| end).max())
+            .unwrap_or(0);
         if written > start {
             ranges.push(RangeReport {
                 recording,
@@ -632,6 +640,40 @@ pub fn verify(
         journal_break,
         time: TimeEvidence::NotEvaluated,
     }
+}
+
+fn insert_interval(intervals: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    if start < end {
+        intervals.push((start, end));
+        intervals.sort_unstable();
+    }
+}
+
+fn subtract_intervals(start: u64, end: u64, covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut cursor = start;
+    let mut out = Vec::new();
+    for &(c_start, c_end) in covered {
+        if c_end <= cursor {
+            continue;
+        }
+        if c_start >= end {
+            break;
+        }
+        if c_start > cursor {
+            out.push((cursor, c_start));
+        }
+        cursor = cursor.max(c_end);
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        out.push((cursor, end));
+    }
+    out
 }
 
 /// The highest chain position an external anchor proves was anchored
