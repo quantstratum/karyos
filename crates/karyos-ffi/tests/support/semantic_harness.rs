@@ -810,9 +810,11 @@ fn parse_index_row_kinds(
 }
 
 /// Statically validates an entire `SuiteSource` before any filtering or
-/// execution. Fails on any violation in any file, including ABI-layer `call`
-/// scenarios that a semantic runner will exclude from execution, unsupported
-/// top-level files, and nested or traversal paths under `scenarios/`.
+/// execution: the suite's paths, every scenario as the parser and
+/// [`validate_scenario_statically`] check it, including the ABI-layer `call`
+/// scenarios a semantic runner excludes from execution, and the index. What
+/// only a run can tell (a variable's value, a result) is not checked, nor is the
+/// width of an `op`'s integers or their type.
 pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
     let mut sorted_files = source.files.clone();
     sorted_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -981,11 +983,122 @@ fn validate_payload_or_length(
     Ok(())
 }
 
+/// Checks a `call`'s literal argument against its C type in `karyos.h`
+/// (`FORMAT.md`, Values, Calls): an integer that fits it, a string, or for the
+/// roles lists a string or `null`. A variable's value is known only in a run.
+/// An argument with no type here is refused, so a new one cannot go unchecked.
+fn validate_abi_argument(
+    function: &str,
+    name: &str,
+    value: &Value,
+    at: &str,
+) -> Result<(), String> {
+    let (lowest, highest) = match name {
+        "uri" | "payload" | "handler" => {
+            return match value {
+                Value::Text(_) | Value::Variable(_) => Ok(()),
+                other => Err(format!("{at}: `{name}` must be a string, got {other:?}")),
+            };
+        }
+        "required" | "tags" => {
+            let text = match value {
+                Value::Text(text) => text,
+                Value::Null | Value::Variable(_) => return Ok(()),
+                other => {
+                    return Err(format!(
+                        "{at}: `{name}` must be a string or null, got {other:?}"
+                    ));
+                }
+            };
+            let is_word = |word: &str| word.parse::<u64>().is_ok();
+            let malformed = text.split(',').find(|entry| match name {
+                "tags" => !entry
+                    .split_once(':')
+                    .is_some_and(|(id, tag)| is_word(id) && is_word(tag)),
+                _ => !is_word(entry),
+            });
+            return match malformed {
+                Some(entry) if !text.is_empty() => Err(format!("{at}: `{name}` holds `{entry}`")),
+                _ => Ok(()),
+            };
+        }
+        "identity" | "primary" | "standby" => (0, i128::from(u8::MAX)),
+        "status" | "stream_id" | "requests" | "responses" | "replay_stream_id" => {
+            (i128::from(i32::MIN), i128::from(i32::MAX))
+        }
+        "reserved_value" => (i128::from(i64::MIN), i128::from(i64::MAX)),
+        "length" if function == "karyos_publication_claim" => (0, i128::from(u32::MAX)),
+        // `size_t`.
+        "length" | "required_count" | "tag_count" => (0, usize::MAX as i128),
+        "accepted_size"
+        | "allow_unconnected"
+        | "attempt"
+        | "conflation_keys"
+        | "conflation_value_capacity"
+        | "detail_size"
+        | "domain"
+        | "idle_strategy"
+        | "key_budget"
+        | "lane"
+        | "lanes"
+        | "limit"
+        | "publication_mode"
+        | "publishers"
+        | "rejoin"
+        | "reply"
+        | "reserved"
+        | "reserved1"
+        | "response_bytes"
+        | "role"
+        | "schedule_capacity"
+        | "secondary"
+        | "sessions"
+        | "size"
+        | "strategy"
+        | "window" => (0, i128::from(u32::MAX)),
+        "after_id"
+        | "archive"
+        | "archive_client_id"
+        | "claim"
+        | "client"
+        | "client_id"
+        | "cluster"
+        | "conflated"
+        | "conflation_journal_capacity"
+        | "deadline_ns"
+        | "driver"
+        | "epoch"
+        | "generation"
+        | "group_tag"
+        | "idle_sleep_ns"
+        | "leader"
+        | "publication"
+        | "receiver_id"
+        | "required_fill"
+        | "sequence"
+        | "subscription"
+        | "tagged_group"
+        | "ttl_ns"
+        | "tx_time"
+        | "value" => (0, i128::from(u64::MAX)),
+        _ => return Err(format!("{at}: `{function}` has no type for `{name}`")),
+    };
+    match value {
+        Value::Variable(_) => Ok(()),
+        Value::Integer(integer) if (lowest..=highest).contains(integer) => Ok(()),
+        Value::Integer(integer) => Err(format!(
+            "{at}: `{name}` does not fit its C type, got {integer}"
+        )),
+        other => Err(format!("{at}: `{name}` must be an integer, got {other:?}")),
+    }
+}
+
 /// Static validation of every step in a scenario, including ABI-layer `call`
 /// scenarios that a semantic runner excludes from execution: closed function
-/// names, closed argument sets, required arguments, null-only and
-/// payload-or-length rules, allowed expect keys, header status validity,
-/// cluster feature requirement, and variable binding order.
+/// names, closed argument sets, required arguments, the type and width of each
+/// literal argument of a `call`, null-only and payload-or-length rules, allowed
+/// expect keys, header status validity, cluster feature requirement, and
+/// variable binding order.
 fn validate_scenario_statically(
     scenario: &Scenario,
     layer: Layer,
@@ -1062,6 +1175,11 @@ fn validate_scenario_statically(
                     return Err(format!(
                         "{at}: `{null_arg}` takes only null, got {arg_value:?}"
                     ));
+                }
+            }
+            for (arg_name, arg_value) in &step.arguments {
+                if !spec.null_only.contains(&arg_name.as_str()) {
+                    validate_abi_argument(spec.name, arg_name, arg_value, &at)?;
                 }
             }
             if spec.message_arg {
@@ -1193,9 +1311,12 @@ fn live_protocol_version() -> Result<u32, String> {
     Err("include/karyos.h does not define KARYOS_PROTOCOL_VERSION".to_owned())
 }
 
-/// Actual live semantic target pinned to the linked binary: this crate's
-/// `CARGO_PKG_VERSION`, the binary's `KARYOS_PROTOCOL_VERSION`, and the
-/// `[major, minor, patch]` returned by `karyos_abi_version`.
+/// The live semantic target. Only `declared_abi` is read from the linked
+/// library, by calling `karyos_abi_version`. `core_release` is this test
+/// crate's `CARGO_PKG_VERSION`, and `protocol_version` is
+/// `KARYOS_PROTOCOL_VERSION` as `karyos_ffi` defines it, or as the package's
+/// `karyos.h` does under `karyos_package`: a library of the same ABI version
+/// built from another release is not detected.
 pub fn live_binary_target() -> Result<SemanticTarget, String> {
     let (status, declared_abi) = crate::abi::abi_version();
     if status != 0 {
