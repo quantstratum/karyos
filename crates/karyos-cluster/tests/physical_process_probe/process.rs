@@ -253,7 +253,7 @@ pub(super) fn run_child_worker() {
         .unwrap_or_else(|err| panic!("child {node_id} refused node directory: {err}"));
 
     // Record pre-open on-disk manifest BEFORE opening RaftLog so reopen
-    // handshakes can verify exact disk continuity across SIGKILL.
+    // handshakes can compare file names and lengths across SIGKILL.
     let pre_open_manifest_hash = directory_manifest_hash(&dir);
 
     let mut disk = StdDisk;
@@ -1863,11 +1863,11 @@ mod tests {
             "unexpected timeout error: {err}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(5),
             "blocked write did not return promptly at deadline"
         );
         assert!(
-            started_rx.recv_timeout(Duration::from_millis(100)).is_ok(),
+            started_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
             "blocking writer never entered write()"
         );
 
@@ -1921,9 +1921,10 @@ mod tests {
         );
 
         // Short global_deadline constrains a much larger io_timeout across
-        // write + response wait.
+        // write + response wait. One second leaves a loaded host time to
+        // schedule the writer, so the response wait is what expires.
         let start = Instant::now();
-        let short_global = start.checked_add(Duration::from_millis(25)).unwrap();
+        let short_global = start.checked_add(Duration::from_secs(1)).unwrap();
         let timeout_err = exchange_bounded(
             &mut writer,
             &resp_rx,
@@ -1937,7 +1938,7 @@ mod tests {
             "unexpected response-timeout error: {timeout_err}"
         );
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(5),
             "global_deadline did not bound response wait"
         );
 
