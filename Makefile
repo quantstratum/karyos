@@ -4,7 +4,7 @@ CARGO ?= cargo
 # Pinned nightly for Miri: rustc 1.101.0-nightly (6f5da406b 2026-10-10).
 MIRI_TOOLCHAIN ?= nightly-2026-10-11
 
-.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
+.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-log-buffer-heap miri-sys-log-buffer-shared miri-sys-rest miri-ffi build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
 
 fmt:
 	$(CARGO) fmt --all
@@ -87,8 +87,13 @@ timing-build-check:
 # run takes about 10 h on a shared Linux host, beyond one job's 6 h limit.
 miri: miri-sys-log-buffer miri-sys-rest miri-ffi
 
-miri-sys-log-buffer:
-	$(CARGO) +$(MIRI_TOOLCHAIN) miri test -p karyos-sys --lib --locked log_buffer::
+miri-sys-log-buffer: miri-sys-log-buffer-heap miri-sys-log-buffer-shared
+
+miri-sys-log-buffer-heap:
+	$(CARGO) +$(MIRI_TOOLCHAIN) miri test -p karyos-sys --lib --locked log_buffer::heap_tests
+
+miri-sys-log-buffer-shared:
+	$(CARGO) +$(MIRI_TOOLCHAIN) miri test -p karyos-sys --lib --locked log_buffer::shared_tests
 
 miri-sys-rest:
 	$(CARGO) +$(MIRI_TOOLCHAIN) miri test -p karyos-sys --lib --locked -- --skip log_buffer::
