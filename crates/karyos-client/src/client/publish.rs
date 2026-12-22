@@ -58,7 +58,12 @@ pub enum OfferError {
     /// unconnected offers.
     #[error("no subscriber is connected")]
     NotConnected,
-    /// The flow-control limit does not admit the message; retry later.
+    /// The flow-control limit does not admit the message; retry later. On a
+    /// guarded publication also: its quota of messages whose outcome it has
+    /// not read is full. Only its outcome poll
+    /// ([`Publication::poll_outcomes_on`],
+    /// [`ConcurrentPublisher::poll_outcomes_on`]) frees that quota;
+    /// retrying alone never does.
     #[error("back pressured")]
     BackPressured,
     /// The call only padded or rotated, or waits for the driver; retry.
@@ -97,8 +102,10 @@ pub enum OfferError {
         /// What is wrong.
         reason: &'static str,
     },
-    /// The lane is not one the stream configures.
-    #[error("lane {lane:?} is not configured")]
+    /// The publication does not serve the lane: the stream does not
+    /// configure it, or it is another lane than lane 0 of a
+    /// [`ConcurrentPublisher`], whatever the stream configures.
+    #[error("lane {lane:?} is not served by this publication")]
     InvalidLane {
         /// The lane asked for.
         lane: Lane,
@@ -633,6 +640,13 @@ impl<T: TermBytes> Claim<'_, T> {
 /// processed a release. A slot taken again shows only that a writer slot
 /// was free. On a guarded stream the writers of one incarnation are also
 /// bounded by its handle slots, which no removal gives back (ADR-0092).
+///
+/// A guarded publisher must also poll its outcomes
+/// ([`ConcurrentPublisher::poll_outcomes_on`]): every block it reserves,
+/// aborted ones included, counts against its message quota until it reads
+/// the block's final record. With the quota full, offers and claims return
+/// [`OfferError::BackPressured`] until it polls, however often they are
+/// retried.
 #[derive(Debug)]
 pub struct ConcurrentPublisher<T: TermBytes> {
     inner: ClientConcurrentPublication<T>,
@@ -847,6 +861,16 @@ impl<T: TermBytes> ConcurrentPublisher<T> {
     /// `OutcomesLost`), which is at most `limit` and may be `0` when all
     /// examined records belonged to other handles.
     ///
+    /// A record is consumed only after `handler` returns. If `handler`
+    /// panics, the next poll delivers that record again, or `OutcomesLost`
+    /// if the driver has since written over it, which it does only to a
+    /// publisher it already counts as lost.
+    ///
+    /// `OutcomesLost` ends this publisher. Once `handler` has returned from
+    /// it, polls deliver nothing more and no offer or claim is accepted
+    /// again: on a connected stream that is not sealed, each fails with
+    /// [`ClientError::OutcomesLost`] as [`OfferError::Client`].
+    ///
     /// Any claim forgotten with `mem::forget` is resolved first, even when
     /// `lane` is invalid, `limit` is 0, or the handle is unguarded.
     ///
@@ -870,6 +894,11 @@ impl<T: TermBytes> ConcurrentPublisher<T> {
 /// block, which subscribers skip. A claim forgotten with `mem::forget` is
 /// aborted by the publisher's next mutable operation, or when the publisher
 /// is dropped.
+///
+/// On a guarded stream with a rate limit, a claim takes one token when it
+/// is granted. The token comes back if the claim is aborted, dropped or
+/// found aborted by its deadline at commit. It stays spent if the commit is
+/// accepted or the claim is forgotten with `mem::forget`.
 ///
 /// The claim cannot outlive its publisher:
 ///
@@ -1771,19 +1800,33 @@ mod tests {
         }
     }
 
-    /// ADR-0140 decision 4: one call is one attempt. The offer that only
-    /// rotates the term says so, having appended nothing, and leaves the
-    /// retry to the caller.
+    /// ADR-0140 decision 4: one call is one attempt. The offer or claim that
+    /// only rotates the term says so, having appended nothing, and leaves
+    /// the retry to the caller.
     #[test]
-    fn a_concurrent_offer_that_rotates_the_term_is_not_retried_inside() {
-        let (_buffer, mut conductor) = concurrent_buffer(1);
-        let mut publisher = concurrent_publisher(&mut conductor, true);
-        let mut last = publisher.offer(&[1; 1000]).unwrap();
-        // The window is less than a term: the conductor moves it on.
-        let refused = (0..200)
-            .find_map(|_| match publisher.offer(&[1; 1000]) {
+    fn a_concurrent_attempt_that_rotates_the_term_is_not_retried_inside() {
+        type Attempt = fn(&mut ConcurrentPublisher<HeapTerms>) -> Result<Accepted, OfferError>;
+        let attempts: [(&str, Attempt); 3] = [
+            ("offer", |publisher| publisher.offer(&[1; 1000])),
+            ("offer_on_with", |publisher| {
+                publisher.offer_on_with(Lane::ZERO, &[1; 1000], OfferOptions::new())
+            }),
+            ("try_claim", |publisher| {
+                publisher
+                    .try_claim(MessageLength::try_new(1000).unwrap())?
+                    .commit()
+            }),
+        ];
+        for (name, attempt) in attempts {
+            let (_buffer, mut conductor) = concurrent_buffer(1);
+            let mut publisher = concurrent_publisher(&mut conductor, true);
+            let mut last = attempt(&mut publisher).unwrap();
+            // The window is less than a term: the conductor moves it on.
+            let refused = (0..200).find_map(|_| match attempt(&mut publisher) {
                 Ok(accepted) => {
-                    assert!(accepted.position() > last.position());
+                    // One block of at least 1000 bytes and less than 2000.
+                    let step = accepted.position() - last.position();
+                    assert!((1000..2000).contains(&step), "{name}: {step}");
                     last = accepted;
                     None
                 }
@@ -1792,10 +1835,12 @@ mod tests {
                     None
                 }
                 Err(error) => Some(error),
-            })
-            .expect("a term of 64 KiB holds fewer than 200 such messages");
-        assert_eq!(refused, OfferError::AdminAction);
-        assert!(publisher.offer(&[1; 1000]).unwrap().position() > last.position());
+            });
+            // A term of 64 KiB holds fewer than 200 such messages.
+            assert_eq!(refused, Some(OfferError::AdminAction), "{name}");
+            let next = attempt(&mut publisher).unwrap();
+            assert!(next.position() > last.position(), "{name}");
+        }
     }
 
     /// Every concurrent claim refusal maps to its own error, including

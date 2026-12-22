@@ -2375,6 +2375,13 @@ impl<C: Connection> Client<C> {
     /// while no subscriber is connected, unless the stream allows
     /// unconnected offers.
     ///
+    /// A guarded stream adds two refusals (ADR-0092). All the writers of
+    /// one guarded incarnation belong to the client that took the first:
+    /// another client gets `InvalidPublicationMode`, as does any client of
+    /// a driver in its own process. `GuardHandlesExhausted`, with the
+    /// stream's handle count as its detail, means the incarnation has
+    /// issued every handle slot; removing a publisher gives none back.
+    ///
     /// # Errors
     ///
     /// As [`Client::add_concurrent_publication`].
