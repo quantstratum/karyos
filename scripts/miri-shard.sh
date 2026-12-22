@@ -15,7 +15,9 @@
 # `check` builds the list natively. It fails unless every library test of
 # karyos-sys is in exactly one part (a log buffer shard or `rest`), no part
 # is empty, and the Miri matrix of .github/workflows/ci.yml has exactly the
-# parts of `make miri`.
+# parts of `make miri`. It checks what each part is given, not what runs: a
+# test that Miri ignores or compiles out counts as given to its part, and
+# only the `:=` line of MIRI_PARTS is read.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"

@@ -12,7 +12,8 @@ IronSBE admission record's condition 4 requires
 
 The schemas in `schemas/` are Real Logic's SBE examples
 (<https://github.com/real-logic/simple-binary-encoding>, tag `1.42.0`),
-under the Apache License 2.0, the licence of this repository.
+under the Apache License 2.0, the licence of this repository. Its text is
+`LICENSE.md`, beside this file.
 
 ## IronSBE: MIT License
 

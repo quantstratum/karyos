@@ -23,7 +23,7 @@ categories = ["encoding", "network-programming"]
 # generator reads the schemas, at build time, and it brings the parser
 # itself.
 [dependencies]
-karyos-feed = { path = "../karyos-feed", version = "=0.1.0-alpha.8" }
+karyos-feed = { path = "../karyos-feed", version = "=0.1.0-alpha.9" }
 ironsbe-core = "=0.9.1"
 thiserror.workspace = true
 
