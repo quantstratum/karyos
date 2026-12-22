@@ -1870,6 +1870,135 @@ fn a_closed_trusted_dynamic_guarded_publication_refuses_pending_registrants_firs
     run(true, true);
 }
 
+/// karyos#1483: a REGISTER sealed in domain 7 reaches
+/// `SenderRole::register_sealed`, not `SenderRole::register`, and its
+/// `ERR REGISTRATION` leaves bare, past every check keyed by alias. After an
+/// effective guard close a full dynamic publication must therefore refuse it
+/// silently, before its MAC or the registration table. The open control
+/// proves the same envelope elicits `DestinationsFull`.
+#[test]
+fn a_closed_authenticated_dynamic_guarded_publication_refuses_sealed_register() {
+    use crate::wire_auth::{Proof, ProofKind};
+    use karyos_protocol::network::RegistrationReason;
+
+    const RECEIVER_ID: u64 = 66;
+
+    let run = |close_guard: bool| {
+        let mut harness = GuardedHarness::new(AgentConfig::default(), true, true);
+        let member: SocketAddr = "10.0.0.12:5000".parse().unwrap();
+        let registrant: SocketAddr = "10.0.0.13:5000".parse().unwrap();
+        let member_boot = [21u64, 22];
+
+        // One registrant takes the only slot, so the next REGISTER is refused.
+        let receiver = Receiver {
+            receiver_boot_id: member_boot,
+            receiver_id: 2,
+        };
+        let register = Control::Register(RspRegister {
+            stream_id: alias().stream_id,
+            receiver,
+        });
+        harness.receive_control(member, &register, T0);
+        harness.duty(T0);
+        let challenge = Control::Challenge(RspChallenge {
+            alias: alias(),
+            identity: identity(),
+            challenge: ChallengeBlock {
+                receiver_boot_id: member_boot,
+                nonce: [2, 3],
+            },
+        });
+        harness.receive_control(member, &challenge, T0 + 1);
+        harness.duty(T0 + 1);
+        let mut status = sm_status(member_boot, 0);
+        status.receiver = receiver;
+        harness.receive_control(member, &Control::Status(status), T0 + 2);
+        harness.duty(T0 + 2);
+        assert_eq!(harness.sender.counters().registrants_joined, 1);
+
+        // The publication then takes registrations under its roster key.
+        let pair = test_pairwise_key();
+        let mut auth = test_publication_auth(alias(), identity());
+        auth.enable_registration(&[&[&pair]]).unwrap();
+        harness.sender.authenticate_publication(auth);
+        harness.receiver.published_auth.push((ENDPOINT, alias()));
+
+        let close_at = T0 + 10;
+        if close_guard {
+            harness.close_guard_effectively(close_at);
+        } else {
+            harness.duty(close_at);
+        }
+
+        let proof = Proof::new(
+            ProofKind::Register {
+                receiver_id: RECEIVER_ID,
+            },
+            Alias {
+                session_id: 0,
+                stream_id: alias().stream_id,
+            },
+            Some(&pair),
+            [&pair],
+            1,
+        )
+        .unwrap();
+        let mut sealed = [0u8; 256];
+        let frames = Control::Register(RspRegister {
+            stream_id: alias().stream_id,
+            receiver: Receiver {
+                receiver_boot_id: [31, 32],
+                receiver_id: RECEIVER_ID,
+            },
+        })
+        .encode(&mut sealed)
+        .unwrap();
+        let length = proof.seal_at(&mut sealed, frames, 0).unwrap();
+
+        let quiet_frames = harness.frame_count();
+        let quiet_counters = harness.sender.counters();
+        let quiet_refused = harness.sender.registrations.counters().refused_full;
+        let at = close_at + 5;
+        {
+            let (events, _keep) = event_ring();
+            let mut rx = intake(&mut harness.receiver, &events, at);
+            rx.bytes_in(registrant, &sealed[..length]);
+        }
+        harness.duty(at);
+
+        let after_frames = harness.frames_since(quiet_frames);
+        let after_counters = harness.sender.counters();
+        let refused = harness.sender.registrations.counters().refused_full - quiet_refused;
+        if close_guard {
+            assert!(
+                after_frames.is_empty(),
+                "closed guard must emit no reply to a sealed REGISTER; got {after_frames:?}"
+            );
+            assert_eq!(after_counters.sent, quiet_counters.sent);
+            assert_eq!(refused, 0);
+            assert_eq!(
+                after_counters.registers_unknown,
+                quiet_counters.registers_unknown + 1,
+                "the sealed REGISTER must reach the sender and be refused there"
+            );
+        } else {
+            assert_eq!(after_frames.len(), 1, "got {after_frames:?}");
+            assert_eq!(after_frames[0].destination, registrant);
+            assert!(matches!(
+                after_frames[0].control(),
+                Some(Control::Registration(err))
+                    if err.stream_id == alias().stream_id
+                        && err.reason == RegistrationReason::DestinationsFull
+            ));
+            assert_eq!(after_counters.sent, quiet_counters.sent + 1);
+            assert_eq!(refused, 1);
+        }
+    };
+
+    run(false);
+    run(true);
+}
+
 /// karyos#1483 (guards-and-abort.md, Trusted sockets): a routed trusted
 /// guarded publication whose guard close has taken effect must emit no
 /// `PATH_HB` on any idle path. The open-guard positive control proves the
@@ -2314,11 +2443,7 @@ fn an_authenticated_corrupt_guard_retires_interrupted_without_invented_epoch_abo
             b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=1111111111111111111111111111111111111111111111111111111111111111\nchannel_id=7\nstream_id=6\n",
         )
         .unwrap();
-        let pair = crate::wire_keys::parse(
-            "9-1.key",
-            b"format=karyos-wire-key-v1\nkey_id=9\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=2222222222222222222222222222222222222222222222222222222222222222\nreceiver_id=66\npublisher_id=5\n",
-        )
-        .unwrap();
+        let pair = test_pairwise_key();
         let auth =
             PublicationAuth::new(ENDPOINT, alias(), identity(), 1, &channel, &[&[&pair]]).unwrap();
         harness.sender.authenticate_publication(auth);
@@ -3023,6 +3148,15 @@ fn expected_data_frame(alias: Alias, term_offset: u32, payload: &[u8]) -> Decode
         extent: 1056,
         payload: payload.to_vec(),
     }
+}
+
+/// The pairwise key of receiver 66, the one entry of the test roster.
+fn test_pairwise_key() -> crate::wire_keys::KeyFile {
+    crate::wire_keys::parse(
+            "9-1.key",
+            b"format=karyos-wire-key-v1\nkey_id=9\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=2222222222222222222222222222222222222222222222222222222222222222\nreceiver_id=66\npublisher_id=5\n",
+        )
+        .unwrap()
 }
 
 /// Builds a test `PublicationAuth` for `(ENDPOINT, alias, identity)` using
