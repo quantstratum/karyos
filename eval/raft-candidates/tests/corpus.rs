@@ -7,7 +7,7 @@
 //! and Hard gates): `raft` 0.7.0, `openraft` 0.10.2 and the
 //! custom core (ADR-0105), each over every case of W2 to W6 and every seed
 //! of the corpus, through `karyos_sim::harness::corpus::run_corpus`.
-//! All output from this runner at the local #1472 OpenRaft 0.10.2 pin is
+//! All output from this runner at the #1472 OpenRaft 0.10.2 pin is
 //! diagnostic only, separate from the immutable historical C5 comparison,
 //! and is never scored as C5 evidence.
 //!

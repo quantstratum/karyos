@@ -1,7 +1,9 @@
 ### Changed
 
-- The isolated Raft evaluation proposes OpenRaft 0.10.2 as a differential
-  reference (karyos#1472). Its adapter now uses an owned mutex guard.
+- The isolated Raft evaluation uses OpenRaft 0.10.2 as its differential
+  reference (karyos#1472), admitted for that evaluation only
+  (quantstratum-docs#1502). Its adapter now uses an owned mutex
+  guard.
   The new lifecycle tests cover release, cancellation (including last
   outside owner pending and woken waiters), unwinding, cross-thread
   sole-owner transfer, and `Cell` future `Send` bounds. The Linux W2
@@ -13,4 +15,3 @@
   Makefile's pinned nightly, and the evaluation README documents the
   reproduction commands, bundled `protoc` selection, and limitations.
   The shipped Cluster and the historical C5 comparison are unchanged.
-  This proposal awaits admission.

@@ -22,16 +22,15 @@ to the workspace's exact pins (`cargo metadata --offline` in this
 directory); `make raft-eval` runs `--locked` and fails otherwise
 (`rules/global_rules.md`, Dependencies).
 
-## Current proposed evaluation reference (karyos#1472, local only, not admitted)
+## Current evaluation reference (karyos#1472, evaluation only)
 
-This branch (`fix/1472-evaluation-reference`, karyos#1472) proposes moving
-the local evaluation reference of OpenRaft from the historical admitted
-C5 baseline (`0.10.0-alpha.37`) to `0.10.2`. This proposed reference is
-local only and is not yet admitted. Proposed records in
-`quantstratum-docs` are
-`karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
-`karyos/evaluations/1472-openraft-0.10.2-port.md`. All reviews and
-admission decisions remain outstanding.
+karyos#1472 moved the evaluation reference of OpenRaft from the historical
+C5 baseline (`0.10.0-alpha.37`) to `0.10.2`, admitted for this isolated
+evaluation only (quantstratum-docs:
+karyos/reviews/dependency-admission-raft-candidates-0.10.2.md; owner
+decision of 2026-12-22, quantstratum-docs#1502; evaluation manifest
+karyos/evaluations/1472-openraft-0.10.2-port.md). It admits nothing to a
+shipped graph and does not change the C5 comparison.
 
 - **Effective features at `0.10.2`.** `openraft` `=0.10.2` is declared
   with `default-features = false` (leaving `tokio-rt` and `clap` off) and
@@ -44,12 +43,12 @@ admission decisions remain outstanding.
 - **Historical versus current data.** All C5 findings, measurements, and
   methods below were recorded against the historical admitted
   `0.10.0-alpha.37` baseline and are retained verbatim as historical
-  evidence. Any output produced at the local `0.10.2` pin is diagnostic
+  evidence. Any output produced at the `0.10.2` pin is diagnostic
   only and never scores for C5.
-- **Mutex ownership.** The proposed adapter wraps the inner mutex in
+- **Mutex ownership.** The adapter wraps the inner mutex in
   an `Arc`. Each call to `lock` returns a
   `futures_util::lock::OwnedMutexGuard<T>` that retains the inner mutex
-  independently. At the proposed 0.10.2 pin a lifecycle check with the
+  independently. At the 0.10.2 pin a lifecycle check with the
   previous borrowed guard produced two diagnostics under default Miri
   when the last owner dropped. See `tests/sim_mutex.rs` for the
   regression cases. This change adds one allocation at construction
@@ -63,7 +62,7 @@ admission decisions remain outstanding.
 | Item | Value |
 | --- | --- |
 | `raft` | `=0.7.0`, default features off, `protobuf-codec` (`raft-proto` 0.7.0, `protobuf` 2.28.0) |
-| `openraft` (current proposed local reference, karyos#1472, not yet admitted) | `=0.10.2` declared with default features off (no `tokio-rt` or `clap`, resolves with no features enabled), `openraft-rt` `=0.10.2` declared with default features off (transitively activates its empty `default` feature through `openraft`, `single-threaded` off), and `openraft-macros` `0.10.2` pinned in `Cargo.lock` (resolves with no features enabled). `chrono` is absent from `Cargo.lock`. Proposed records are `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and `karyos/evaluations/1472-openraft-0.10.2-port.md` (reviews and decisions outstanding). |
+| `openraft` (current reference, karyos#1472, evaluation only) | `=0.10.2` declared with default features off (no `tokio-rt` or `clap`, resolves with no features enabled), `openraft-rt` `=0.10.2` declared with default features off (transitively activates its empty `default` feature through `openraft`, `single-threaded` off), and `openraft-macros` `0.10.2` pinned in `Cargo.lock` (resolves with no features enabled). `chrono` is absent from `Cargo.lock`. Admission record `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and manifest `karyos/evaluations/1472-openraft-0.10.2-port.md` (owner decision of 2026-12-22, quantstratum-docs#1502). |
 | `openraft` (historical admitted C5 baseline, karyos#690) | `=0.10.0-alpha.37`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.0-alpha.37` and `openraft-macros` pinned to 0.10.0-alpha.37 in `Cargo.lock`. Pinned for historical C5 reproduction at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. |
 | Runtime | `executor::SimRuntime`: the bounded, manually pumped executor behind `openraft-rt`'s `AsyncRuntime`; no Tokio anywhere in the graph (`check.sh` fails if one appears) |
 | Variant | baseline for both: the crates.io releases, no local patch (`raft_rs::VARIANT`, `openraft_core::VARIANT`) |
@@ -71,15 +70,16 @@ admission decisions remain outstanding.
 | `protoc` (condition 5) | 3.9.0, the prebuilt binary bundled in `protobuf-build` 0.14.1 from crates.io (checksum pinned by `Cargo.lock`); `protoc-osx-x86_64` (SHA-256 `5baf2162793b6608f2361c083c53e276ea84c2ed2adcf400ec07bb524399f4dc`), on macOS aarch64 a native protoc 3.x is preferred (Homebrew's `protobuf@21`, libprotoc 3.21, then a 3.x `protoc` on `PATH`), then that x86_64 binary under Rosetta 2; with none of them `check.sh` fails and says how to get one, it never skips; `protoc-linux-x86_64` or `protoc-linux-aarch_64` on Linux. `PROTOC` overrides it (a path or a command on `PATH`, resolved to an absolute file). `check.sh` refuses anything but 3.1 or later in 3.x before building and prints the version, path and SHA-256 it used. A system `protoc` 4.x or later is refused by `raft-proto` |
 | Toolchain | the repository's `rust-toolchain.toml` (1.99.0) |
 | Advisories ignored here only (condition 4) | RUSTSEC-2024-0437 (`protobuf` 2.28.0), RUSTSEC-2025-0057 (`fxhash` 0.2.1) |
-| Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the pinned graph. |
-| Current advisory status (karyos#1472, local) | `chrono` is absent at the local `0.10.2` pin. `deny.toml` and `check-deny-policy.py` stay unchanged and continue to reject RUSTSEC-2026-0543. |
+| Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the historical `0.10.0-alpha.37` graph. |
+| Current advisory status (karyos#1472) | `chrono` is absent at the `0.10.2` pin. `deny.toml` and `check-deny-policy.py` stay unchanged and continue to reject RUSTSEC-2026-0543. |
 
 ## Reproduction instructions and limitations
 
-### Historical C5 comparison reproduction (obsolete on this branch)
+### Historical C5 comparison reproduction (not at the current pin)
 
 Instructions and test commands that claim to generate C5 comparison
-evidence or run-record scores are historical and obsolete on this branch.
+evidence or run-record scores are historical and do not apply at the
+current `0.10.2` pin.
 To reproduce the historical C5 comparison on the admitted
 `openraft` `0.10.0-alpha.37` baseline, check out commit
 `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. The historical findings,
@@ -88,7 +88,7 @@ retained verbatim.
 
 ### Current harness-only reproduction (karyos#1472, diagnostic only)
 
-Every command below validates the local `openraft` `0.10.2` evaluation
+Every command below validates the `openraft` `0.10.2` evaluation
 harness only. All emitted lines are diagnostic only and never score for
 C5.
 
@@ -167,11 +167,10 @@ C5.
 
 ### Limitations
 
-- **Diagnostic only and unadmitted.** Output produced at the local
-  `0.10.2` pin never scores for C5 and does not replace historical C5
-  evidence. Reviews and decisions on
-  `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
-  `karyos/evaluations/1472-openraft-0.10.2-port.md` remain outstanding.
+- **Diagnostic only.** The admission of `0.10.2` covers this isolated
+  evaluation only (quantstratum-docs#1502). Output produced at
+  the `0.10.2` pin never scores for C5 and does not replace historical C5
+  evidence.
 - **Platform clock scope.** Cross-process safety checks over merged
   timestamps (`workloads::outcome`) run only on Linux where processes
   share `CLOCK_MONOTONIC`. Other platforms run per-server smoke and held
@@ -433,8 +432,8 @@ every other check fails the run whatever the host did.
 
 This section is retained verbatim as the historical `#1471` policy
 record from when `eval/raft-candidates/Cargo.lock` still pinned
-`openraft` `0.10.0-alpha.37`. At the current local `#1472` `0.10.2`
-reference pin, `chrono` is absent from `eval/raft-candidates/Cargo.lock`,
+`openraft` `0.10.0-alpha.37`. At the current `0.10.2`
+reference pin (karyos#1472), `chrono` is absent from `eval/raft-candidates/Cargo.lock`,
 while `eval/raft-candidates/deny.toml` and
 `eval/raft-candidates/check-deny-policy.py` remain unchanged. Historical
 reproduction of the `0.10.0-alpha.37` baseline requires commit

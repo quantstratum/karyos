@@ -314,22 +314,19 @@ decision ACS 71206, 2026-11-12; karyos#677). That record admits nothing to
 a shipped graph, and the runtime admission of the selected core is a
 separate record (plan issue 074).
 
-In this local branch (`fix/1472-evaluation-reference`, karyos#1472),
-`eval/raft-candidates/Cargo.toml` and `eval/raft-candidates/Cargo.lock`
-propose moving the evaluation reference from the historical admitted
-`openraft` `0.10.0-alpha.37` baseline to `openraft` `0.10.2`,
-`openraft-rt` `0.10.2`, and `openraft-macros` `0.10.2`. This proposed
-reference is local only and is not yet admitted. Proposed records in
-`quantstratum-docs` are
-`karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
-`karyos/evaluations/1472-openraft-0.10.2-port.md`, and all reviews and
-decisions remain outstanding. Historical C5 comparison reproduction stays
-pinned at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. Any output
-generated at the local `0.10.2` reference is diagnostic only and never
-scores for C5.
+karyos#1472 moves the evaluation reference from the historical
+`openraft` `0.10.0-alpha.37` baseline to `openraft`, `openraft-rt` and
+`openraft-macros` `0.10.2`, admitted for the isolated evaluation only
+(quantstratum-docs:
+karyos/reviews/dependency-admission-raft-candidates-0.10.2.md; owner
+decision of 2026-12-22, quantstratum-docs#1502; evaluation manifest
+karyos/evaluations/1472-openraft-0.10.2-port.md). That addendum admits
+nothing to a shipped graph either. Historical C5 comparison reproduction
+stays pinned at commit `502b597399cb5805e9e5ff54fd1e4a8f4017df43`. Any
+output generated at `0.10.2` is diagnostic only and never scores for C5.
 
-Its conditions, as this repository
-applies them:
+The conditions of the evaluation admission, as this repository applies
+them:
 
 - **Mechanism: a separate crate.** The candidates enter only
   `karyos-raft-eval`, an unpublished crate (`publish = false`) in its own
@@ -368,8 +365,8 @@ applies them:
   | `raft` | `=0.7.0` | default features off; `protobuf-codec` | evaluation only, `karyos-raft-eval` (karyos#678) |
   | `protobuf` | `=2.28.0` | default features off | evaluation only: `raft-proto`'s codec, already in `raft`'s graph; encodes raft-rs messages between the real processes |
   | `slog` | 2.8.2 | default features off | evaluation only: `raft`'s own logger crate, already in its graph; `RawNode::new` takes a `slog::Logger`, given a discarding one |
-  | `openraft` | `=0.10.2` (proposed local reference, karyos#1472, not yet admitted, historical admitted baseline `=0.10.0-alpha.37`) | declared with default features off (no `tokio-rt` or `clap`), resolves with no features enabled | evaluation only, `karyos-raft-eval` (historical baseline karyos#690, proposed local port karyos#1472) |
-  | `openraft-rt` | `=0.10.2` (proposed local reference, karyos#1472, not yet admitted, historical admitted baseline `=0.10.0-alpha.37`) | declared with default features off, transitively activates its empty `default` feature through `openraft` (`single-threaded` stays off) | evaluation only, the `AsyncRuntime` the manually pumped executor implements |
+  | `openraft` | `=0.10.2` (historical C5 baseline `=0.10.0-alpha.37`) | declared with default features off (no `tokio-rt` or `clap`), resolves with no features enabled | evaluation only, `karyos-raft-eval` (karyos#1472, quantstratum-docs#1502; historical baseline karyos#690) |
+  | `openraft-rt` | `=0.10.2` (historical C5 baseline `=0.10.0-alpha.37`) | declared with default features off, transitively activates its empty `default` feature through `openraft` (`single-threaded` stays off) | evaluation only, the `AsyncRuntime` the manually pumped executor implements |
   | `futures-channel` | 0.3.34 | default features off; `std` | evaluation only: the executor's mpsc and oneshot, already in `openraft-rt`'s graph |
   | `futures-util` | 0.3.34 | default features off; `std` | evaluation only: the executor's async mutex and stream helpers, already in `openraft-rt`'s graph |
   | `rand` | 0.10.4 | default features off | evaluation only: the executor's seeded `SmallRng` (`openraft-rt`'s `ThreadLocalRng`), already in its graph |
@@ -396,7 +393,7 @@ applies them:
   graph, and the root `deny.toml` has never ignored this advisory.
   `eval/raft-candidates/README.md` records the full history.
 
-  At the current local `#1472` `openraft` `0.10.2` reference pin, `chrono`
+  At the current `openraft` `0.10.2` pin (karyos#1472), `chrono`
   is absent from `eval/raft-candidates/Cargo.lock`. Both
   `eval/raft-candidates/deny.toml` and
   `eval/raft-candidates/check-deny-policy.py` remain unchanged so
@@ -408,8 +405,8 @@ applies them:
   `raft` `=0.7.0` without default features and with `protobuf-codec` only,
   `openraft` `=0.10.0-alpha.37` and `openraft-rt` `=0.10.0-alpha.37` with
   default features off, and `openraft-macros` `0.10.0-alpha.37` in
-  `eval/raft-candidates/Cargo.lock`. The current local proposed reference
-  (karyos#1472, not yet admitted) keeps `raft` `=0.7.0` unchanged and
+  `eval/raft-candidates/Cargo.lock`. The current reference
+  (karyos#1472, quantstratum-docs#1502) keeps `raft` `=0.7.0` unchanged and
   pins `openraft` `=0.10.2` (declared with default features off, resolving
   with no features enabled, so `tokio-rt` and `clap` remain off),
   `openraft-rt` `=0.10.2` (declared with default features off,
@@ -417,9 +414,7 @@ applies them:
   with `single-threaded` off), and `openraft-macros` `0.10.2` in
   `eval/raft-candidates/Cargo.lock` (resolving with no features enabled).
   A change of either candidate requires a reviewed change of the admission
-  record. Reviews and decisions on
-  `karyos/reviews/dependency-admission-raft-candidates-0.10.2.md` and
-  `karyos/evaluations/1472-openraft-0.10.2-port.md` remain outstanding.
+  record.
 - **Advisories.** RUSTSEC-2024-0437 (`protobuf` 2.28.0) and
   RUSTSEC-2025-0057 (`fxhash` 0.2.1) in the `raft` graph are ignored only
   by the evaluation workspace's own `deny.toml`, never by this one; they

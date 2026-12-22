@@ -98,8 +98,9 @@ use crate::process::{Cause, noted};
 use crate::variant::Variant;
 use openraft_rt::AsyncRuntime as _;
 
-/// The build of `openraft` this adapter runs: the proposed `0.10.2`
-/// crates.io release (karyos#1472, not yet admitted), unpatched.
+/// The build of `openraft` this adapter runs: the `0.10.2` crates.io
+/// release, unpatched, admitted for the isolated evaluation only
+/// (karyos#1472, quantstratum-docs#1502).
 pub const VARIANT: Variant = Variant::Baseline;
 
 /// Polls one core call pumps at most: the work budget of a call.
