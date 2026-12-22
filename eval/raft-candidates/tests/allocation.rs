@@ -103,7 +103,7 @@ fn openraft_replication_path_allocates_and_the_gate_reports_it() {
     let measured = measure::<OpenRaftBatch16>(&case, 1).unwrap();
     assert_eq!(workloads::pass(&case, &measured.outcome), Ok(None));
     report(
-        "openraft 0.10.0-alpha.37",
+        "openraft 0.10.2",
         OPENRAFT_VARIANT.label(),
         &case,
         1,

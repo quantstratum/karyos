@@ -334,8 +334,9 @@ impl Executor {
             }
             state.now = now;
             state.record(Event::Clock(now));
+            let now_ns = now.saturating_mul(1_000_000);
             while let Some(entry) = state.timers.first_entry() {
-                if entry.key().0 > now {
+                if entry.key().0 > now_ns {
                     break;
                 }
                 due.push(entry.remove());
@@ -365,10 +366,14 @@ impl Executor {
         lock(&self.state).ready.len()
     }
 
-    /// The earliest sleep's deadline, if any sleeps.
+    /// The earliest sleep's deadline in milliseconds (rounded up), if any sleeps.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        lock(&self.state).timers.keys().next().map(|(at, _)| *at)
+        lock(&self.state)
+            .timers
+            .keys()
+            .next()
+            .map(|(at, _)| at.div_ceil(NANOS_PER_MILLI))
     }
 
     /// The last [`TRACE_KEPT`] events.
@@ -452,35 +457,37 @@ impl<T> Future for JoinHandle<T> {
     }
 }
 
-/// The executor's virtual instant: milliseconds since its start.
+/// The executor's virtual instant: nanoseconds since its start (one tick = 1 ms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct SimInstant(u64);
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
 
 impl SimInstant {
     /// The instant `millis` after the start.
     #[must_use]
     pub fn from_millis(millis: u64) -> Self {
-        Self(millis)
+        Self(millis.saturating_mul(NANOS_PER_MILLI))
     }
 
     /// Milliseconds since the start.
     #[must_use]
     pub fn millis(self) -> u64 {
-        self.0
+        self.0 / NANOS_PER_MILLI
     }
 }
 
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 impl Add<Duration> for SimInstant {
     type Output = Self;
 
     fn add(self, duration: Duration) -> Self {
-        // Time saturates at the end of u64 milliseconds: a deadline that
+        // Time saturates at the end of u64 nanoseconds: a deadline that
         // far is never reached, which is the meaning of an unbounded wait.
-        Self(self.0.saturating_add(millis(duration)))
+        Self(self.0.saturating_add(nanos(duration)))
     }
 }
 
@@ -495,7 +502,7 @@ impl Sub<Duration> for SimInstant {
 
     fn sub(self, duration: Duration) -> Self {
         // Before the start is the start.
-        Self(self.0.saturating_sub(millis(duration)))
+        Self(self.0.saturating_sub(nanos(duration)))
     }
 }
 
@@ -510,13 +517,23 @@ impl Sub<SimInstant> for SimInstant {
 
     fn sub(self, earlier: Self) -> Duration {
         // A later instant minus an earlier one; the other way is zero.
-        Duration::from_millis(self.0.saturating_sub(earlier.0))
+        Duration::from_nanos(self.0.saturating_sub(earlier.0))
     }
 }
 
 impl openraft_rt::Instant for SimInstant {
     fn now() -> Self {
-        Self(current().map_or(0, |state| lock(&state).now))
+        Self::from_millis(current().map_or(0, |state| lock(&state).now))
+    }
+
+    fn checked_add(&self, duration: Duration) -> Option<Self> {
+        let ns = u64::try_from(duration.as_nanos()).ok()?;
+        self.0.checked_add(ns).map(Self)
+    }
+
+    fn checked_sub(&self, duration: Duration) -> Option<Self> {
+        let ns = u64::try_from(duration.as_nanos()).ok()?;
+        self.0.checked_sub(ns).map(Self)
     }
 }
 
@@ -549,7 +566,7 @@ impl Future for Sleep {
             return Poll::Pending;
         };
         let mut state = lock(&state);
-        if state.now >= this.deadline {
+        if state.now.saturating_mul(NANOS_PER_MILLI) >= this.deadline {
             if let Some(timer) = this.timer.take() {
                 let _ = state.timers.remove(&(this.deadline, timer));
             }
