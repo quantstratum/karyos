@@ -1031,8 +1031,15 @@ fn a_missed_deadline_seals_a_network_lane() {
     let (mut a, mut b, publication, _reader) = timed_pair(4, options, true);
     let stream = publication.lane(Lane::ZERO).unwrap();
     let mut lane = a.publication(stream).unwrap();
-    // 50 ms in the past, far beyond the 1 ms tolerance.
-    let past = karyos_sys::host_clock::host_monotonic_ns() - 50_000_000;
+    // 50 ms in the past, far beyond the 1 ms tolerance. Off Linux the
+    // clock starts at the process's first reading: let it pass 50 ms.
+    let past = loop {
+        let now = karyos_sys::host_clock::host_monotonic_ns();
+        if let Some(past) = now.checked_sub(50_000_000).filter(|&past| past > 0) {
+            break past;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
     assert!(matches!(
         lane.offer_at(&[1; 16], past).unwrap(),
         OfferOutcome::Accepted { .. }
