@@ -968,3 +968,137 @@ fn a_restore_record_makes_the_range_local_again() {
     assert_eq!(second.residency, Residency::Local);
     assert_eq!(second.outcome, Outcome::Inconsistent, "read back missing");
 }
+
+#[test]
+fn truncated_tail_below_head_anchor_or_both_is_inconsistent_with_first_lost() {
+    // 1) Cut below trusted head only (records 0..5, head at 6, anchor at 3).
+    {
+        let mut scenario = Scenario::new();
+        scenario.anchors.clear();
+        scenario.anchor(3);
+        let mut records = scenario.records();
+        records.truncate(5);
+        let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+        let tail = verification.ranges.last().unwrap();
+        assert_eq!(tail.counter, None);
+        assert_eq!(tail.start, 32);
+        assert_eq!(tail.end, 48);
+        assert_eq!(tail.outcome, Outcome::Inconsistent);
+        assert_eq!(
+            tail.reasons,
+            vec![Reason::Corruption, Reason::MissingEvidence]
+        );
+        assert_eq!(tail.first_inconsistent, Some(5));
+    }
+    // 2) Cut below counting anchor only (records 0..4, head at 3, anchor at 4).
+    {
+        let mut scenario = Scenario::new();
+        scenario.heads.clear();
+        let records = scenario.records();
+        scenario.heads.push(sign(&records[3]).encode());
+        let truncated = records[..4].to_vec();
+        let verification = verify_records(&scenario, &truncated, None, &Held(&scenario.anchors));
+        let tail = verification.ranges.last().unwrap();
+        assert_eq!(tail.counter, None);
+        assert_eq!(tail.outcome, Outcome::Inconsistent);
+        assert_eq!(
+            tail.reasons,
+            vec![Reason::ConflictingAnchors, Reason::MissingEvidence]
+        );
+        assert_eq!(tail.first_inconsistent, Some(4));
+    }
+    // 3) Cut below both head (6) and anchor (4), and cut to no surviving seal (records 0..1).
+    {
+        let mut scenario = Scenario::new();
+        let records = scenario.records();
+        let verification = verify_records(&scenario, &records[..1], None, &Held(&scenario.anchors));
+        assert_eq!(verification.ranges.len(), 1);
+        let tail = &verification.ranges[0];
+        assert_eq!(tail.counter, None);
+        assert_eq!((tail.start, tail.end), (0, 48));
+        assert_eq!(tail.outcome, Outcome::Inconsistent);
+        assert_eq!(
+            tail.reasons,
+            vec![
+                Reason::Corruption,
+                Reason::ConflictingAnchors,
+                Reason::MissingEvidence
+            ]
+        );
+        assert_eq!(tail.first_inconsistent, Some(1));
+    }
+}
+
+#[test]
+fn rollback_rewritten_past_anchored_counter_marks_tail_inconsistent() {
+    let mut scenario = Scenario::new();
+    scenario.heads.clear();
+    let mut records = scenario.records();
+    scenario.heads.push(sign(&records[2]).encode());
+    // Replace record 4 (anchored) and append a rewritten tail at 5.
+    let mut alt = IntegrityJournal::open(FaultDisk::default(), Path::new(DIR))
+        .unwrap()
+        .journal;
+    let mut ledger =
+        Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(FaultDisk::default(), Path::new(DIR), KEYS_FILE)
+            .unwrap();
+    KeyRegistry::new(trust())
+        .append(&registration(), &mut alt, &mut ledger)
+        .unwrap();
+    for index in 0..3 {
+        alt.seal_segment(3, index * 8, &range(index), false)
+            .unwrap();
+    }
+    alt.seal_segment(3, 24, &[99u8; 8], false).unwrap();
+    let alt_records = alt.records().unwrap();
+    records.truncate(4);
+    records.push(alt_records[4]);
+    // Make written extend past sealed range to observe tail.
+    scenario.written = vec![(3, 56)];
+    let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+    let tail = verification.ranges.last().unwrap();
+    assert_eq!(tail.counter, None);
+    assert_eq!(tail.outcome, Outcome::Inconsistent);
+    assert!(tail.reasons.contains(&Reason::ConflictingAnchors));
+    assert!(tail.reasons.contains(&Reason::MissingEvidence));
+    assert_eq!(tail.first_inconsistent, Some(4));
+}
+
+#[test]
+fn truncation_after_head_and_anchor_stays_unsealed() {
+    let mut scenario = Scenario::new();
+    scenario.written = vec![(3, 64)];
+    let verification = scenario.verify();
+    let tail = verification.ranges.last().unwrap();
+    assert_eq!(tail.counter, None);
+    assert_eq!((tail.start, tail.end), (48, 64));
+    assert_eq!(tail.outcome, Outcome::Unsealed);
+    assert!(tail.reasons.is_empty());
+    assert_eq!(tail.first_inconsistent, None);
+}
+
+#[test]
+fn record_removed_from_middle_reports_no_byte_in_two_ranges() {
+    let mut scenario = Scenario::new();
+    scenario.heads.clear();
+    scenario.anchors.clear();
+    let mut records = scenario.records();
+    // Remove record 3 ([16, 24)), breaking the chain at index 3.
+    records.remove(3);
+    scenario.written = vec![(3, 64)];
+    let verification = verify_records(&scenario, &records, None, &Held(&scenario.anchors));
+    for pair in verification.ranges.windows(2) {
+        assert!(
+            pair[0].end <= pair[1].start,
+            "overlapping ranges: {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let tail = verification.ranges.last().unwrap();
+    assert_eq!(tail.counter, None);
+    assert_eq!((tail.start, tail.end), (48, 64));
+    assert_eq!(tail.outcome, Outcome::Inconsistent);
+    assert_eq!(tail.reasons, vec![Reason::Corruption]);
+    assert_eq!(tail.first_inconsistent, Some(3));
+}

@@ -403,6 +403,7 @@ pub fn verify(
     }
     let mut signed_through: Option<u64> = None;
     let mut custody: Option<Custody> = None;
+    let mut head_first_lost: Option<u64> = None;
     if let Some(registry) = &registry {
         for bytes in evidence.heads {
             let Ok(signed) = SignedHead::decode(bytes) else {
@@ -438,6 +439,14 @@ pub fn verify(
                         }
                     } else {
                         push_unique(&mut global, Reason::Corruption);
+                        let lost = if !in_prefix(counter) {
+                            chain_break.unwrap_or(counter).min(counter)
+                        } else if counter >= records_len {
+                            records_len
+                        } else {
+                            counter
+                        };
+                        head_first_lost = Some(head_first_lost.map_or(lost, |prev| prev.min(lost)));
                     }
                 }
                 HeadVerdict::Invalid(HeadReason::UnknownKey)
@@ -462,7 +471,7 @@ pub fn verify(
     let purge_of = purges_by_range(records, &in_prefix);
     let offloads = Offloads::of(records, &in_prefix);
     let mut ranges = Vec::new();
-    let mut sealed_ends: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    let mut reported_ends: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
     for (position, record) in records.iter().enumerate() {
         if !record.kind.is_range() {
             continue;
@@ -482,10 +491,17 @@ pub fn verify(
         if let Some(broken) = chain_break.filter(|broken| *broken <= position) {
             report.reasons.push(Reason::Corruption);
             report.first_inconsistent = Some(broken);
+            reported_ends
+                .entry(record.subject)
+                .and_modify(|end| *end = (*end).max(record.end))
+                .or_insert(record.end);
             ranges.push(report);
             continue;
         }
-        sealed_ends.insert(record.subject, record.end);
+        reported_ends
+            .entry(record.subject)
+            .and_modify(|end| *end = (*end).max(record.end))
+            .or_insert(record.end);
         // A later purge record covering this range.
         let purge = usize::try_from(position)
             .ok()
@@ -564,17 +580,45 @@ pub fn verify(
         }
         ranges.push(report);
     }
+    let anchor_first_lost = anchors
+        .findings
+        .iter()
+        .filter_map(|finding| match finding {
+            AnchorFinding::Truncated { records, .. } => Some(*records),
+            AnchorFinding::Rollback { counter } => Some(*counter),
+            _ => None,
+        })
+        .min();
+    let mut tail_reasons = Vec::new();
+    if head_first_lost.is_some() || chain_break.is_some() {
+        tail_reasons.push(Reason::Corruption);
+    }
+    if anchor_first_lost.is_some() {
+        push_unique(&mut tail_reasons, Reason::ConflictingAnchors);
+    }
+    if head_first_lost.is_some() || anchor_first_lost.is_some() {
+        push_unique(&mut tail_reasons, Reason::MissingEvidence);
+    }
+    let tail_first = [head_first_lost, anchor_first_lost, chain_break]
+        .into_iter()
+        .flatten()
+        .min();
+    let tail_outcome = if tail_reasons.is_empty() {
+        Outcome::Unsealed
+    } else {
+        Outcome::Inconsistent
+    };
     for &(recording, written) in evidence.written {
-        let start = sealed_ends.get(&recording).copied().unwrap_or(0);
+        let start = reported_ends.get(&recording).copied().unwrap_or(0);
         if written > start {
             ranges.push(RangeReport {
                 recording,
                 start,
                 end: written,
                 counter: None,
-                outcome: Outcome::Unsealed,
-                reasons: Vec::new(),
-                first_inconsistent: None,
+                outcome: tail_outcome,
+                reasons: tail_reasons.clone(),
+                first_inconsistent: tail_first,
                 residency: Residency::Local,
             });
         }

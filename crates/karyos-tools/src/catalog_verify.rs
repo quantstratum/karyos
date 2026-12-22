@@ -1532,7 +1532,7 @@ impl UnsealedLoss {
     /// The loss `range` holds, if it is an unsealed range with one in
     /// `losses`.
     fn of(losses: &[Self], range: &RangeReport) -> Option<(u64, u64)> {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             return None;
         }
         losses
@@ -1577,7 +1577,7 @@ impl UnreadTail {
     /// The tail `range` is, if it is the range reported for one of
     /// `tails`.
     fn of(tails: &[Self], range: &RangeReport) -> Option<Self> {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             return None;
         }
         tails
@@ -1753,7 +1753,7 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
     // says: the first loss it recorded inside the range (karyos#1380).
     let mut losses = Vec::new();
     for range in &verification.ranges {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             continue;
         }
         if let Some(store) = stores.store(range.recording)?
