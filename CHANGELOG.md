@@ -106,6 +106,8 @@ release may break APIs, wire formats and shared-memory layouts.
 
 - Prepared `karyos-feed` and `karyos-sbe` crate READMEs, crate documentation, and release checklist guidance for their first publication, as internal, unstable crates with no compatibility or API promise (karyos#1461).
 
+- The `karyos-sbe` package has the text of the Apache License 2.0, `LICENSE.md`, for the Real Logic example schemas it carries, and its `THIRD-PARTY-NOTICES.md` names that file (karyos#1461).
+
 - The isolated Raft evaluation uses OpenRaft 0.10.2 as its differential
   reference (karyos#1472), admitted for that evaluation only
   (quantstratum-docs#1502). Its adapter now uses an owned mutex
