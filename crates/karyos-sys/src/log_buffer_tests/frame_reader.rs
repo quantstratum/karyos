@@ -126,9 +126,7 @@ fn fr_poll_all(subscription: &mut Subscription<&LogBuffer<Terms>>, out: &mut Vec
 
 /// A message of `length` bytes, fragmented above one MTU.
 fn fr_message(sequence: u32, length: usize) -> Vec<u8> {
-    (0..length.max(4))
-        .map(|i| (i as u8).wrapping_mul(31) ^ (sequence as u8))
-        .collect()
+    pattern(length.max(4), |i| i.wrapping_mul(31) ^ (sequence as u8))
 }
 
 #[test]

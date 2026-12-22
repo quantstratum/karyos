@@ -7,9 +7,7 @@
 /// A message of `len` bytes tagged with its writer and sequence, so a
 /// reader can tell interleaved or torn fragments apart.
 fn tagged_message(writer: u8, sequence: u32, len: usize) -> Vec<u8> {
-    let mut data: Vec<u8> = (0..len)
-        .map(|i| (i as u8).wrapping_mul(31) ^ writer ^ (sequence as u8))
-        .collect();
+    let mut data = pattern(len, |i| i.wrapping_mul(31) ^ writer ^ (sequence as u8));
     data[0] = writer;
     data[1..5].copy_from_slice(&sequence.to_le_bytes());
     data

@@ -5,6 +5,7 @@
 
 use crate::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH};
 use super::concurrent::WriterPause;
+use super::test_bytes::pattern;
 
 const TERM: u64 = MIN_TERM_LENGTH as u64;
 
@@ -27,7 +28,7 @@ fn config(spare_slots: u8, max_subscribers: u8) -> LogBufferConfig {
 
 fn message(sequence: u32) -> Vec<u8> {
     let len = 24 + (sequence as usize * 53) % 3000;
-    let mut data: Vec<u8> = (0..len).map(|i| (i as u8) ^ (sequence as u8)).collect();
+    let mut data = pattern(len, |i| i ^ (sequence as u8));
     data[..4].copy_from_slice(&sequence.to_le_bytes());
     data
 }
@@ -633,7 +634,7 @@ fn capabilities_are_issued_once() {
 }
 
 fn sized_message(sequence: u32, len: usize) -> Vec<u8> {
-    let mut data: Vec<u8> = (0..len).map(|i| (i as u8) ^ (sequence as u8)).collect();
+    let mut data = pattern(len, |i| i ^ (sequence as u8));
     data[..4].copy_from_slice(&sequence.to_le_bytes());
     data
 }
@@ -764,7 +765,7 @@ fn every_short_length_and_the_maximum_round_trip() {
     cases.push((1, max as usize));
     let mut out = vec![0u8; maximum];
     for (round, len) in cases {
-        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31) ^ round).collect();
+        let data = pattern(len, |i| i.wrapping_mul(31) ^ round);
         let extension = [round.wrapping_add(len as u8); EXTENSION_LENGTH as usize];
         let options = AppendOptions {
             extension: (round == 1).then_some(extension),
