@@ -40,7 +40,7 @@ struct Rule {
     embedded: bool,
 }
 
-const RULES: [Rule; 6] = [
+const RULES: [Rule; 7] = [
     Rule {
         file: "../karyos/tests/facade_surface.rs",
         crates: &["karyos"],
@@ -58,6 +58,12 @@ const RULES: [Rule; 6] = [
     },
     Rule {
         file: "tests/karyosd_trace_propagation.rs",
+        crates: &["karyos"],
+        embedded: false,
+    },
+    // The concurrent publisher on the facade alone (karyos#1480).
+    Rule {
+        file: "../karyos/tests/concurrent_publisher_surface.rs",
         crates: &["karyos"],
         embedded: false,
     },

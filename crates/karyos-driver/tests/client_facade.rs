@@ -2742,6 +2742,60 @@ fn concurrent_uri_lanes_multi_lane_refuses_mismatched_cardinality() {
     });
 }
 
+/// ADR-0140: the supported publisher checks a named lane count as the handle
+/// does, with the configured count as detail and no writer slot taken, and
+/// uses lane 0 alone of a stream with two.
+#[test]
+fn a_concurrent_publisher_checks_the_lane_count_and_uses_lane_zero_alone() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::PublicationMode;
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let mut config = heap_aggregate(4, 2);
+    config.stream.buffer.publication = PublicationMode::Concurrent {
+        publishers: 1,
+        allow_non_lse: true,
+    };
+    let aggregate = driver.add_aggregate(config).unwrap();
+    let one = Lane::try_new(1).unwrap();
+    let lanes = [Lane::ZERO, one].map(|lane| aggregate.lane(lane).unwrap());
+    let mut client = Client::with_conductor(driver.connect().unwrap(), context());
+
+    for uri in ["karyos:ipc?lanes=1", "karyos:ipc?lanes=4"] {
+        let refused = serve(&mut driver, || {
+            client.add_concurrent_publisher(uri, StreamId::new(4)).err()
+        });
+        assert_eq!(
+            refused,
+            Some(ClientError::Refused {
+                code: ErrorCode::LaneMismatch,
+                detail: 2,
+            }),
+            "{uri}"
+        );
+        assert_eq!(driver.live_leases(lanes[0]).unwrap(), 0, "{uri}");
+    }
+    // The only writer slot is still free.
+    let mut publisher = serve(&mut driver, || {
+        client.add_concurrent_publisher("karyos:ipc?lanes=2", StreamId::new(4))
+    })
+    .unwrap();
+    assert_eq!(driver.live_leases(lanes[0]).unwrap(), 1);
+    assert_eq!(driver.live_leases(lanes[1]).unwrap(), 0);
+    assert_eq!(publisher.lane_count(), 1);
+    assert!(publisher.max_message_length(Lane::ZERO).is_some());
+    assert_eq!(publisher.max_message_length(one), None);
+    assert_eq!(
+        publisher.offer_on(one, b"no"),
+        Err(OfferError::InvalidLane { lane: one })
+    );
+    assert_eq!(publisher.offer(b"lane 0").unwrap().lane(), Lane::ZERO);
+    serve(&mut driver, || {
+        client.remove_concurrent_publisher(publisher);
+    });
+    assert_eq!(client.publication_releases_failed(), 0);
+}
+
 /// karyos#1491: naming `lanes` on a concurrent publication URI preserves
 /// `InvalidPublicationMode` precedence on exclusive streams (single-lane
 /// and multi-lane), `UnknownStream` for an unconfigured id, and

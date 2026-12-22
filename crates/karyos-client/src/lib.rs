@@ -49,11 +49,11 @@ pub mod trace;
 /// fragment of every attempt of it (`MessageTrace::try_new`; karyos#1463).
 pub use client::MessageTrace;
 pub use client::{
-    Accepted, Claim, Client, Connection, Context, ContextBuilder, DEFAULT_MAX_IMAGES,
-    DEFAULT_MAX_PENDING, DEFAULT_TIMEOUT, IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss,
-    MessageLength, NotRejoinable, OfferError, OfferOptions, Publication, RejoiningSubscription,
-    ReleaseOutcome, ReplayTargetSubscriber, Subscription, SubscriptionError, SubscriptionLanes,
-    SubscriptionOptions, SubscriptionPoll,
+    Accepted, Claim, Client, ConcurrentPublisher, ConcurrentPublisherClaim, Connection, Context,
+    ContextBuilder, DEFAULT_MAX_IMAGES, DEFAULT_MAX_PENDING, DEFAULT_TIMEOUT, IdleStrategy,
+    ImageChange, ImageEnd, ImageStop, JoinLoss, MessageLength, NotRejoinable, OfferError,
+    OfferOptions, Publication, RejoiningSubscription, ReleaseOutcome, ReplayTargetSubscriber,
+    Subscription, SubscriptionError, SubscriptionLanes, SubscriptionOptions, SubscriptionPoll,
 };
 pub use concurrent::{
     ClientConcurrentClaim, ClientConcurrentPublication, ConcurrentClaimOutcome,

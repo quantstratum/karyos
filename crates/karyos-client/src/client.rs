@@ -99,7 +99,8 @@ mod rejoin;
 mod targets;
 
 pub use publish::{
-    Accepted, Claim, MessageLength, MessageTrace, OfferError, OfferOptions, Publication,
+    Accepted, Claim, ConcurrentPublisher, ConcurrentPublisherClaim, MessageLength, MessageTrace,
+    OfferError, OfferOptions, Publication,
 };
 pub use rejoin::{NotRejoinable, RejoiningSubscription};
 pub use targets::ReplayTargetSubscriber;
@@ -2361,6 +2362,31 @@ impl<C: Connection> Client<C> {
         }
     }
 
+    /// A concurrent publisher of `stream_id` on the `karyos:ipc` channel
+    /// `uri` (SPEC §4, §10; karyos#1480): one writer on lane 0 of the
+    /// stream, with its own registration. It is
+    /// [`Client::add_concurrent_publication`] with the supported
+    /// [`ConcurrentPublisher`] as its result, by the same request to the
+    /// driver and with the same refusals: `InvalidPublicationMode` for an
+    /// exclusive stream, `LaneMismatch`, with the configured count as its
+    /// detail, for a URI that names another lane count than the stream's,
+    /// `PublicationTaken` once every writer slot is held, and
+    /// `UnsupportedChannel` for a `karyos:udp` channel. Offers are refused
+    /// while no subscriber is connected, unless the stream allows
+    /// unconnected offers.
+    ///
+    /// # Errors
+    ///
+    /// As [`Client::add_concurrent_publication`].
+    pub fn add_concurrent_publisher(
+        &mut self,
+        uri: &str,
+        stream_id: StreamId,
+    ) -> Result<ConcurrentPublisher<C::Terms>, ClientError> {
+        self.add_concurrent_publication(uri, stream_id)
+            .map(ConcurrentPublisher::new)
+    }
+
     /// The subscription of every lane of the `karyos:ipc` stream whose
     /// lane 0 is `first` (karyos#1433): lanes 1 and above are attached
     /// one after another until the stream configures no more. A count the
@@ -2533,6 +2559,16 @@ impl<C: Connection> Client<C> {
         if !self.connection.release_concurrent_publication(publication) {
             bump(&mut self.releases_failed);
         }
+    }
+
+    /// Removes a concurrent publisher this client granted
+    /// ([`Client::add_concurrent_publisher`]), as
+    /// [`Client::remove_concurrent_publication`] does a handle. A removal
+    /// that could not be submitted is counted by
+    /// [`Client::publication_releases_failed`]; the count says nothing of
+    /// what the driver did with a submitted one, nor of a later detach.
+    pub fn remove_concurrent_publisher(&mut self, publisher: ConcurrentPublisher<C::Terms>) {
+        self.remove_concurrent_publication(publisher.into_inner());
     }
 
     /// Removes a subscription this client handed out, as
@@ -7402,5 +7438,187 @@ mod tests {
         );
         assert_eq!(images_unsealed.released.lock().unwrap().len(), 2);
         assert_eq!(images_unsealed.changes_lost, 0);
+    }
+
+    /// karyos#1480: `Client::add_concurrent_publisher` and
+    /// `Client::remove_concurrent_publisher` delegate to the existing
+    /// concurrent publication path, including release failure counting when
+    /// the command ring cannot take the removal.
+    #[test]
+    fn add_and_remove_concurrent_publisher_delegate_and_count_release_failures() {
+        use crate::link::{
+            Capability, ClientLink, HandOverEntry, Lease, LeaseEnd, Owner, StreamLeases,
+        };
+        use karyos_protocol::cnc::{MAX_RESPONSE_LENGTH, RequestId, Response};
+
+        let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+        let (producer, mut consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+        let link = Arc::new(ClientLink::new());
+        let conductor = ClientConductor::new(
+            Owner {
+                driver: 1,
+                client: 1,
+            },
+            producer,
+            transmitter.receiver(),
+            Arc::clone(&link),
+            4,
+        );
+        let mut client = Client::with_conductor(conductor, Context::builder().build().unwrap());
+
+        let buffer = Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 3,
+                max_subscribers: 1,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 2,
+                stream_id: 2,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: karyos_sys::log_buffer::PublicationMode::Concurrent {
+                    publishers: 2,
+                    allow_non_lse: true,
+                },
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let mut log = buffer.conductor_owned().unwrap();
+        let mut sub = ClientSubscription::new(log.subscribe(Role::Required).unwrap());
+        let leases = Arc::new(StreamLeases::default());
+
+        // Grant each concurrent publisher right before requesting it, so
+        // the conductor has the pending sequence when it polls the response.
+        let mut grant = |sequence: u64, key: u64, registration: u64| {
+            link.hold(HandOverEntry {
+                key,
+                capability: Capability::ConcurrentPublication {
+                    inner: log.concurrent_publication().unwrap().unwrap(),
+                    allow_unconnected: false,
+                },
+                lease: Lease::acquire(&leases, &Arc::new(LeaseEnd::default())),
+                generation: None,
+                publication: None,
+            });
+            let response = Response::PublicationReady {
+                request: RequestId {
+                    client: 1,
+                    sequence,
+                },
+                registration,
+                key,
+            };
+            let mut payload = [0u8; MAX_RESPONSE_LENGTH];
+            let length = response.encode(&mut payload).unwrap();
+            let _ = transmitter
+                .transmit(response.type_id(), &payload[..length])
+                .unwrap();
+        };
+
+        grant(1, 5, 11);
+        let mut first = client
+            .add_concurrent_publisher("karyos:ipc", StreamId::new(2))
+            .unwrap();
+        grant(2, 6, 12);
+        let second = client
+            .add_concurrent_publisher("karyos:ipc", StreamId::new(2))
+            .unwrap();
+        assert_eq!(first.lane_count(), 1);
+        assert!(first.offer(b"hello").is_ok());
+        let mut received = None;
+        let _ = sub
+            .poll(
+                |bytes, _| received = Some(bytes.to_vec()),
+                MessageLimit::new(1),
+            )
+            .unwrap();
+        assert_eq!(received, Some(b"hello".to_vec()));
+
+        // Drain the two AddConcurrentPublication commands so the ring has
+        // space for the first removal.
+        let mut drained = 0usize;
+        while consumer.read().unwrap().is_some() {
+            drained += 1;
+        }
+        assert_eq!(drained, 2);
+
+        client.remove_concurrent_publisher(first);
+        assert_eq!(client.publication_releases_failed(), 0);
+        let mut removed = 0usize;
+        while consumer.read().unwrap().is_some() {
+            removed += 1;
+        }
+        assert_eq!(removed, 1);
+
+        // Fill the command ring without draining so the second removal
+        // cannot be enqueued and is counted as a release failure.
+        while client
+            .connection
+            .add_network_concurrent_publication("karyos:ipc", 2, false)
+            .is_ok()
+        {}
+        client.remove_concurrent_publisher(second);
+        assert_eq!(client.publication_releases_failed(), 1);
+    }
+
+    /// karyos#1480: `Client::add_concurrent_publisher` preserves driver
+    /// refusals for UDP channels (`UnsupportedChannel`) and wrong
+    /// publication modes (`InvalidPublicationMode`).
+    #[test]
+    fn add_concurrent_publisher_preserves_udp_and_wrong_mode_refusals() {
+        use crate::link::{ClientLink, Owner};
+        use karyos_protocol::cnc::{MAX_RESPONSE_LENGTH, RequestId, Response};
+
+        for (uri, code, expected) in [
+            (
+                "karyos:udp?endpoint=127.0.0.1:40123",
+                ErrorCode::UnsupportedChannel,
+                ClientError::UnsupportedChannel { detail: 0 },
+            ),
+            (
+                "karyos:ipc",
+                ErrorCode::InvalidPublicationMode,
+                ClientError::Refused {
+                    code: ErrorCode::InvalidPublicationMode,
+                    detail: 0,
+                },
+            ),
+        ] {
+            let mut transmitter = karyos_sys::broadcast::broadcast(4096).unwrap();
+            let (producer, _consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+            let link = Arc::new(ClientLink::new());
+            let conductor = ClientConductor::new(
+                Owner {
+                    driver: 1,
+                    client: 1,
+                },
+                producer,
+                transmitter.receiver(),
+                link,
+                4,
+            );
+            let mut client = Client::with_conductor(conductor, Context::builder().build().unwrap());
+            let response = Response::Error {
+                request: RequestId {
+                    client: 1,
+                    sequence: 1,
+                },
+                code,
+                detail: 0,
+            };
+            let mut payload = [0u8; MAX_RESPONSE_LENGTH];
+            let length = response.encode(&mut payload).unwrap();
+            let _ = transmitter
+                .transmit(response.type_id(), &payload[..length])
+                .unwrap();
+
+            let err = client
+                .add_concurrent_publisher(uri, StreamId::new(2))
+                .unwrap_err();
+            assert_eq!(err, expected);
+        }
     }
 }

@@ -134,6 +134,8 @@ withdrawn HeapTerms HeapTerms
 withdrawn OutcomeKind Kind
 withdrawn ClientConductor ClientConductor
 withdrawn OfferError OfferError
+withdrawn ConcurrentPublisher ConcurrentPublisher
+withdrawn ConcurrentPublisherClaim ConcurrentPublisherClaim
 withdrawn archive::ControlStreams ControlStreams
 withdrawn archive::FailKind FailKind
 withdrawn cluster::ClusterId ClusterId
