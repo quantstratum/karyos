@@ -7797,3 +7797,7 @@ fn an_unsent_answer_is_recovered_by_the_receivers_retry() {
 
 /// The H8 invariants of the authenticated class (karyos#648).
 mod invariants;
+
+/// Trusted guarded publications emit no control frames after effective guard
+/// close (karyos#1483).
+mod trusted_guard_close;
