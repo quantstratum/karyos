@@ -383,7 +383,16 @@ impl<T: TermBytes> Publication<T> {
             .map(ClientPublication::max_message_length)
     }
 
+    fn resolve_forgotten_claims(&mut self) {
+        for lane in &mut self.lanes {
+            lane.resolve_forgotten_claim();
+        }
+    }
+
     fn lane(&mut self, lane: Lane) -> Result<&mut ClientPublication<T>, OfferError> {
+        // Resolve any outstanding forgotten claim across all lanes before
+        // lane validation or any mutable operation on another lane.
+        self.resolve_forgotten_claims();
         self.lanes
             .get_mut(usize::from(lane.get()))
             .ok_or(OfferError::InvalidLane { lane })
@@ -1072,5 +1081,244 @@ mod tests {
         assert!(accepted.is_ok());
         assert_eq!(operations, 0, "the traced offer allocated or freed");
         assert!(poll_one(&mut subscription).is_some());
+    }
+
+    fn two_lane_buffer(
+        lane_index: Lane,
+        stream_id: i32,
+    ) -> (
+        std::sync::Arc<karyos_sys::log_buffer::LogBuffer>,
+        karyos_sys::log_buffer::Conductor<std::sync::Arc<karyos_sys::log_buffer::LogBuffer>>,
+    ) {
+        use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, PublicationMode};
+        use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+
+        let buffer = std::sync::Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 3,
+                max_subscribers: 1,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: karyos_sys::term::TermId::new(7),
+                lane: lane_index,
+                session_id: 1,
+                stream_id,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: PublicationMode::Exclusive,
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let conductor = buffer.conductor_owned().unwrap();
+        (buffer, conductor)
+    }
+
+    fn concurrent_buffer() -> (
+        std::sync::Arc<karyos_sys::log_buffer::LogBuffer>,
+        karyos_sys::log_buffer::Conductor<std::sync::Arc<karyos_sys::log_buffer::LogBuffer>>,
+    ) {
+        use karyos_sys::log_buffer::{LogBuffer, LogBufferConfig, PublicationMode};
+        use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+
+        let buffer = std::sync::Arc::new(
+            LogBuffer::new(LogBufferConfig {
+                term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+                spare_slots: 3,
+                max_subscribers: 1,
+                mtu: DEFAULT_MTU,
+                max_reserved: MIN_TERM_LENGTH / 8,
+                initial_term_id: karyos_sys::term::TermId::new(7),
+                lane: Lane::ZERO,
+                session_id: 1,
+                stream_id: 9,
+                claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+                publication: PublicationMode::Concurrent {
+                    publishers: 1,
+                    allow_non_lse: true,
+                },
+                schedule_capacity: 0,
+            })
+            .unwrap(),
+        );
+        let conductor = buffer.conductor_owned().unwrap();
+        (buffer, conductor)
+    }
+
+    #[test]
+    fn forgotten_control_explicit_abort_and_same_lane_offer() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buffer, mut conductor) = buffer_with_conductor();
+        let mut sub = crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+        let mut pub_ = high_level(&buffer, true);
+
+        let claim = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+        assert_eq!(poll_one(&mut sub), None);
+        assert_eq!(sub.position(), 0);
+        claim.abort();
+        assert_eq!(poll_one(&mut sub), None);
+        assert!(sub.position() > 0);
+
+        let pos_after_abort = sub.position();
+        let claim2 = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+        core::mem::forget(claim2);
+        assert_eq!(poll_one(&mut sub), None);
+        assert_eq!(sub.position(), pos_after_abort);
+
+        let accepted = pub_.offer(b"after").unwrap();
+        assert!(accepted.position > pos_after_abort);
+        assert_eq!(poll_one(&mut sub), None);
+        assert_eq!(poll_one(&mut sub).unwrap().0, b"after");
+    }
+
+    #[test]
+    fn forgotten_control_facade_invalid_lane_offer_claim_and_poll() {
+        use karyos_sys::log_buffer::Role;
+
+        let invalid = lane(3);
+        // 1) invalid lane offer_on
+        {
+            let (buffer, mut conductor) = buffer_with_conductor();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ = high_level(&buffer, true);
+            let claim = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+            core::mem::forget(claim);
+            assert_eq!(sub.position(), 0);
+
+            assert_eq!(
+                pub_.offer_on(invalid, b"bad"),
+                Err(OfferError::InvalidLane { lane: invalid })
+            );
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
+        // 2) invalid lane try_claim_on
+        {
+            let (buffer, mut conductor) = buffer_with_conductor();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ = high_level(&buffer, true);
+            let claim = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+            core::mem::forget(claim);
+
+            assert_eq!(
+                pub_.try_claim_on(invalid, MessageLength::try_new(8).unwrap())
+                    .err(),
+                Some(OfferError::InvalidLane { lane: invalid })
+            );
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
+        // 3) invalid lane poll_outcomes_on
+        {
+            let (buffer, mut conductor) = buffer_with_conductor();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ = high_level(&buffer, true);
+            let claim = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+            core::mem::forget(claim);
+
+            let mut called = false;
+            assert_eq!(
+                pub_.poll_outcomes_on(invalid, 0, |_, _| called = true),
+                Err(OfferError::InvalidLane { lane: invalid })
+            );
+            assert!(!called);
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
+    }
+
+    #[test]
+    fn forgotten_control_facade_second_lane_offer_resolves_first_lane() {
+        use karyos_sys::log_buffer::Role;
+
+        let (buf0, mut cond0) = two_lane_buffer(lane(0), 21);
+        let (buf1, mut cond1) = two_lane_buffer(lane(1), 21);
+        let mut sub0 = crate::ClientSubscription::new(cond0.subscribe(Role::Required).unwrap());
+        let mut sub1 = crate::ClientSubscription::new(cond1.subscribe(Role::Required).unwrap());
+
+        let mut pub_ = Publication::from_handles(vec![
+            ClientPublication::new(buf0.publication_owned().unwrap().unwrap(), true),
+            ClientPublication::new(buf1.publication_owned().unwrap().unwrap(), true),
+        ])
+        .unwrap();
+
+        let claim = pub_
+            .try_claim_on(lane(0), MessageLength::try_new(8).unwrap())
+            .unwrap();
+        core::mem::forget(claim);
+        assert_eq!(poll_one(&mut sub0), None);
+        assert_eq!(sub0.position(), 0);
+
+        let accepted = pub_.offer_on(lane(1), b"lane1").unwrap();
+        assert_eq!(accepted.lane, lane(1));
+        assert_eq!(poll_one(&mut sub1).unwrap().0, b"lane1");
+        assert_eq!(poll_one(&mut sub0), None);
+        assert!(sub0.position() > 0);
+    }
+
+    #[test]
+    fn forgotten_control_unguarded_zero_limit_poll_outcomes() {
+        use karyos_sys::log_buffer::Role;
+
+        // 1) Facade Publication::poll_outcomes_on
+        {
+            let (buffer, mut conductor) = buffer_with_conductor();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ = high_level(&buffer, true);
+            let claim = pub_.try_claim(MessageLength::try_new(8).unwrap()).unwrap();
+            core::mem::forget(claim);
+
+            let mut called = false;
+            assert_eq!(
+                pub_.poll_outcomes_on(Lane::ZERO, 0, |_, _| called = true),
+                Ok(0)
+            );
+            assert!(!called);
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
+        // 2) ClientPublication::poll_outcomes
+        {
+            let (buffer, mut conductor) = buffer_with_conductor();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ =
+                ClientPublication::new(buffer.publication_owned().unwrap().unwrap(), true);
+            let ClaimOutcome::Claimed(claim) = pub_.try_claim(8).unwrap() else {
+                panic!("expected claimed");
+            };
+            core::mem::forget(claim);
+
+            let mut called = false;
+            assert_eq!(pub_.poll_outcomes(0, |_, _| called = true), Ok(0));
+            assert!(!called);
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
+        // 3) ClientConcurrentPublication::poll_outcomes
+        {
+            let (_buffer, mut conductor) = concurrent_buffer();
+            let mut sub =
+                crate::ClientSubscription::new(conductor.subscribe(Role::Required).unwrap());
+            let mut pub_ = crate::ClientConcurrentPublication::new(
+                conductor.concurrent_publication().unwrap().unwrap(),
+                true,
+            );
+            let crate::ConcurrentClaimOutcome::Claimed(claim) = pub_.try_claim(8).unwrap() else {
+                panic!("expected claimed");
+            };
+            core::mem::forget(claim);
+
+            let mut called = false;
+            assert_eq!(pub_.poll_outcomes(0, |_, _| called = true), Ok(0));
+            assert!(!called);
+            assert_eq!(poll_one(&mut sub), None);
+            assert!(sub.position() > 0);
+        }
     }
 }

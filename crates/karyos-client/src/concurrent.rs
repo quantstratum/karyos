@@ -22,7 +22,7 @@ use crate::error::ClientError;
 use crate::generation::{
     End, GenerationLink, Next, Retired, RetiredHandle, Successor, representable,
 };
-use crate::guarded::{Admission, GuardBinding};
+use crate::guarded::{Admission, GuardBinding, RateRefund};
 use crate::link::{Export, Lease, Origin};
 use crate::publication::CommitOutcome;
 use crate::trace::{PublishTrace, TraceDecision};
@@ -111,6 +111,15 @@ pub enum ConcurrentClaimOutcome<'a, T: TermBytes = HeapTerms> {
 /// it. A claim forgotten with `mem::forget` is aborted by the publication's
 /// next mutable operation, or when the publication is dropped.
 ///
+/// On a rate-limited guarded handle, the claim takes one local rate token at
+/// `try_claim`. An accepted commit or a claim leaked with `mem::forget` keeps
+/// that token spent. An explicit [`ClientConcurrentClaim::abort`], dropping
+/// the claim uncommitted, or a commit rejected as [`CommitOutcome::Aborted`]
+/// (for example when its deadline expires) refunds that token once, matching
+/// [`GuardBinding::with_rate`] while keeping the claim's outcome reservation.
+/// Sealing the stream blocks new reservations without aborting an already
+/// claimed block.
+///
 /// The payload cannot outlive the claim:
 ///
 /// ```compile_fail,E0597
@@ -145,6 +154,9 @@ pub struct ClientConcurrentClaim<'a, T: TermBytes = HeapTerms> {
     base: u64,
     /// The handle's trace and the claim's extension, for a traced claim.
     trace: Option<(&'a mut PublishTrace, TraceExtension)>,
+    /// The rate copy's token the claim took, given back unless its commit
+    /// is accepted.
+    refund: RateRefund<'a>,
 }
 
 impl<T: TermBytes> ClientConcurrentClaim<'_, T> {
@@ -167,11 +179,14 @@ impl<T: TermBytes> ClientConcurrentClaim<'_, T> {
 
     /// Commits the block: exactly one of commit and abort wins. A traced
     /// claim records its `Publish` observation after a winning commit; an
-    /// aborted one records nothing.
+    /// aborted one records nothing. On a rate-limited guarded handle, an
+    /// accepted commit keeps its rate token spent and an aborted commit
+    /// refunds it once.
     pub fn commit(self) -> CommitOutcome {
         let (lane, base) = (self.lane, self.base);
         match self.inner.commit() {
             SysCommitOutcome::Committed { position } => {
+                self.refund.keep();
                 let position = base + position;
                 if let Some((trace, extension)) = self.trace {
                     trace.committed(&extension, lane, position);
@@ -185,7 +200,8 @@ impl<T: TermBytes> ClientConcurrentClaim<'_, T> {
         }
     }
 
-    /// Aborts the block; subscribers skip it.
+    /// Aborts the block; subscribers skip it. On a rate-limited guarded
+    /// handle, the claim's local rate token is refunded once.
     pub fn abort(self) {
         self.inner.abort();
     }
@@ -291,8 +307,10 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
     /// sequence order: the final records of the blocks it reserved, every
     /// range-side record, and its own `OutcomesLost`, which ends its
     /// stream; other handles' records are skipped. 0 for an unguarded one.
-    /// A handle whose admission is not open first releases if its buffer
-    /// is sealed, as an exclusive guarded handle does.
+    /// Resolves any forgotten claim on this handle first, even when
+    /// unguarded or open with `limit == 0`. A guarded handle whose
+    /// admission is not open first releases if its buffer is sealed, as an
+    /// exclusive guarded handle does.
     ///
     /// # Errors
     ///
@@ -302,6 +320,7 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
         limit: usize,
         handler: impl FnMut(u64, karyos_sys::outcome_ring::Record),
     ) -> Result<usize, ClientError> {
+        self.inner.resolve_forgotten_claim();
         let Some(binding) = &mut self.guard else {
             return Ok(0);
         };
@@ -635,6 +654,7 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
         let lane = self.inner.buffer().lane();
         let base = self.base;
         let end = End::peek(self.link.as_deref());
+        let mut guard = self.guard.as_mut();
         let trace = match (extension, &mut self.trace) {
             (Some(extension), Some(trace)) => Some((trace, extension)),
             _ => None,
@@ -642,7 +662,7 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
         let outcome = self.inner.try_claim(length, options)?;
         // A guarded handle's claimed or aborted block gets its final
         // record; a claim takes its rate token when it is claimed.
-        if let Some(binding) = &mut self.guard {
+        if let Some(binding) = guard.as_deref_mut() {
             match &outcome {
                 SysClaimOutcome::Claimed(claim) => {
                     binding.reserve_block(lane.get(), base + claim.position());
@@ -654,8 +674,7 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
                 _ => {}
             }
         }
-        let guarded = self.guard.is_some();
-        Ok(claim_outcome(outcome, lane, base, end, trace, guarded))
+        Ok(claim_outcome(outcome, lane, base, end, trace, guard))
     }
 
     /// What an ended handle's offer reports: `Gated` for a guarded handle
@@ -826,14 +845,16 @@ fn claim_outcome<'a, T: TermBytes>(
     base: u64,
     end: End,
     trace: Option<(&'a mut PublishTrace, TraceExtension)>,
-    guarded: bool,
+    guard: Option<&'a mut GuardBinding>,
 ) -> ConcurrentClaimOutcome<'a, T> {
+    let guarded = guard.is_some();
     match outcome {
         SysClaimOutcome::Claimed(inner) => ConcurrentClaimOutcome::Claimed(ClientConcurrentClaim {
             inner,
             lane,
             base,
             trace,
+            refund: RateRefund::new(guard),
         }),
         SysClaimOutcome::BackPressured => ConcurrentClaimOutcome::BackPressured,
         SysClaimOutcome::AdminAction => ConcurrentClaimOutcome::AdminAction,
@@ -849,6 +870,7 @@ fn claim_outcome<'a, T: TermBytes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guarded::HeapWords;
     use karyos_sys::log_buffer::{
         Conductor, DEFAULT_CLAIM_DEADLINE, LogBufferConfig, PublicationMode, Role,
     };
@@ -890,7 +912,14 @@ mod tests {
             ConcurrentOfferOutcome::AdminAction
         );
         assert!(matches!(
-            claim_outcome::<HeapTerms>(SysClaimOutcome::Aborted { position: 128 }, lane, 1000, End::Closed, None, false),
+            claim_outcome::<HeapTerms>(
+                SysClaimOutcome::Aborted { position: 128 },
+                lane,
+                1000,
+                End::Closed,
+                None,
+                None
+            ),
             ConcurrentClaimOutcome::Aborted { lane: l, position: 1128 } if l == lane
         ));
         assert!(matches!(
@@ -900,7 +929,7 @@ mod tests {
                 1000,
                 End::Closed,
                 None,
-                false
+                None
             ),
             ConcurrentClaimOutcome::BackPressured
         ));
@@ -911,7 +940,7 @@ mod tests {
                 1000,
                 End::Closed,
                 None,
-                false
+                None
             ),
             ConcurrentClaimOutcome::AdminAction
         ));
@@ -926,7 +955,7 @@ mod tests {
                 1000,
                 End::Closed,
                 None,
-                false
+                None
             ),
             ConcurrentClaimOutcome::Closed
         ));
@@ -939,20 +968,25 @@ mod tests {
             offer_outcome(SysOfferOutcome::Gated, lane, 1000, false),
             ConcurrentOfferOutcome::Closed
         );
+        let (_rig, mut guarded_publication) = guarded_concurrent_with_rate(None);
         assert!(matches!(
-            claim_outcome::<HeapTerms>(SysClaimOutcome::Gated, lane, 1000, End::Closed, None, true),
+            claim_outcome::<HeapTerms>(
+                SysClaimOutcome::Gated,
+                lane,
+                1000,
+                End::Closed,
+                None,
+                guarded_publication.guard.as_mut()
+            ),
             ConcurrentClaimOutcome::Gated
+        ));
+        assert!(matches!(
+            claim_outcome::<HeapTerms>(SysClaimOutcome::Gated, lane, 1000, End::Closed, None, None),
+            ConcurrentClaimOutcome::Closed
         ));
         // A cutover is coming: the just-closed handle retries.
         assert!(matches!(
-            claim_outcome::<HeapTerms>(
-                SysClaimOutcome::Closed,
-                lane,
-                1000,
-                End::Retry,
-                None,
-                false
-            ),
+            claim_outcome::<HeapTerms>(SysClaimOutcome::Closed, lane, 1000, End::Retry, None, None),
             ConcurrentClaimOutcome::AdminAction
         ));
     }
@@ -1133,5 +1167,760 @@ mod tests {
             drop(link.take_retired());
             assert_eq!(detached.load(std::sync::atomic::Ordering::Relaxed), 1);
         }
+    }
+
+    thread_local! {
+        /// The rate copy's clock in these tests, per test thread: it moves
+        /// only by [`advance`].
+        static NOW: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    }
+
+    fn now() -> u64 {
+        NOW.with(core::cell::Cell::get)
+    }
+
+    fn advance(nanos: u64) {
+        NOW.with(|now| now.set(now.get() + nanos));
+    }
+
+    /// The driver's side of a guarded handle: its conductor and the outcome
+    /// ring the handle reads, at slot 0.
+    struct GuardedRig {
+        conductor: Conductor<Arc<LogBuffer>>,
+        binding: karyos_sys::outcome_ring::shared::SharedBinding,
+        ring: Arc<HeapWords>,
+        consumed: Arc<karyos_sys::sync::AtomicU64>,
+    }
+
+    fn guarded_concurrent_with_quota_and_rate(
+        messages: u64,
+        policy: Option<karyos_sys::rate_limit::RatePolicy>,
+    ) -> (GuardedRig, ClientConcurrentPublication) {
+        use crate::guarded::{ConsumedCell, SharedWords};
+        use karyos_sys::guard;
+        use karyos_sys::outcome_ring::ring_words;
+        use karyos_sys::outcome_ring::shared::{SharedBinding, init};
+        use karyos_sys::sync::{AtomicU64, Ordering};
+
+        let shared_binding = SharedBinding {
+            messages,
+            ranges: 4,
+            guard_index: 1,
+            epoch: 2,
+            handles: 2,
+        };
+        let capacity = usize::try_from(shared_binding.capacity().unwrap()).unwrap();
+        let ring = Arc::new(HeapWords::zeroed(ring_words(capacity).unwrap()));
+        init(ring.words(), &shared_binding).unwrap();
+
+        let guard_words = Arc::new(HeapWords::zeroed(2));
+        guard_words.words()[1].store(guard::created(), Ordering::Relaxed);
+        assert_eq!(guard::reopen(&guard_words.words()[1], 1), Ok(2));
+
+        let consumed = Arc::new(AtomicU64::new(0));
+        let mut binding = GuardBinding::new_shared(
+            Arc::clone(&guard_words) as Arc<dyn SharedWords>,
+            1,
+            2,
+            Arc::clone(&ring) as Arc<dyn SharedWords>,
+            Arc::clone(&consumed) as Arc<dyn ConsumedCell>,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        if let Some(policy) = policy {
+            binding = binding.with_rate(policy, now);
+        }
+
+        let buffer = concurrent_buffer();
+        let mut conductor: Conductor<Arc<LogBuffer>> = buffer.conductor_owned().unwrap();
+        let inner = conductor.concurrent_publication().unwrap().unwrap();
+        let publication = ClientConcurrentPublication::new(inner, true).with_guard(binding);
+        let rig = GuardedRig {
+            conductor,
+            binding: shared_binding,
+            ring,
+            consumed,
+        };
+        (rig, publication)
+    }
+
+    fn guarded_concurrent_with_rate(
+        policy: Option<karyos_sys::rate_limit::RatePolicy>,
+    ) -> (GuardedRig, ClientConcurrentPublication) {
+        guarded_concurrent_with_quota_and_rate(16, policy)
+    }
+
+    fn guarded_concurrent_single_token() -> (GuardedRig, ClientConcurrentPublication) {
+        use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+        guarded_concurrent_with_rate(Some(RatePolicy {
+            messages: Rate {
+                per_second: 1,
+                burst: 1,
+            },
+            bytes: None,
+        }))
+    }
+
+    #[test]
+    fn concurrent_refund_control_explicit_abort_refunds_token_and_admits_next_call() {
+        let (_rig, mut publication) = guarded_concurrent_single_token();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        claim.abort();
+
+        let tokens_after = publication.guard().unwrap().rate_tokens();
+        let next = publication.offer(b"next").unwrap();
+        assert_eq!(
+            tokens_after,
+            Some(1),
+            "explicit abort must refund rate token; next offer returned {next:?}"
+        );
+        assert!(
+            matches!(next, ConcurrentOfferOutcome::Accepted { .. }),
+            "next call must be admitted after explicit abort, got {next:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_refund_control_dropped_claim_refunds_token_and_admits_next_call() {
+        let (_rig, mut publication) = guarded_concurrent_single_token();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        drop(claim);
+
+        let tokens_after = publication.guard().unwrap().rate_tokens();
+        let next = publication.offer(b"next").unwrap();
+        assert_eq!(
+            tokens_after,
+            Some(1),
+            "dropping uncommitted claim must refund rate token; next offer returned {next:?}"
+        );
+        assert!(
+            matches!(next, ConcurrentOfferOutcome::Accepted { .. }),
+            "next call must be admitted after dropped claim, got {next:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_refund_control_deadline_abort_at_commit_refunds_token_and_admits_next_call() {
+        let (GuardedRig { mut conductor, .. }, mut publication) = guarded_concurrent_single_token();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        let observed = conductor.service_deadlines(&mut || 0).unwrap();
+        assert!(observed.waiting, "deadline service should observe claim");
+        assert_eq!(observed.aborted, 0);
+
+        let expired = conductor
+            .service_deadlines(&mut || DEFAULT_CLAIM_DEADLINE)
+            .unwrap();
+        assert_eq!(expired.aborted, 1, "deadline service should abort claim");
+
+        let commit_outcome = claim.commit();
+        assert!(
+            matches!(commit_outcome, CommitOutcome::Aborted { .. }),
+            "commit should observe deadline abort, got {commit_outcome:?}"
+        );
+
+        let tokens_after = publication.guard().unwrap().rate_tokens();
+        let next = publication.offer(b"next").unwrap();
+        assert_eq!(
+            tokens_after,
+            Some(1),
+            "deadline abort observed at commit must refund rate token; next offer returned {next:?}"
+        );
+        assert!(
+            matches!(next, ConcurrentOfferOutcome::Accepted { .. }),
+            "next call must be admitted after deadline abort, got {next:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_refund_control_accepted_commit_keeps_token_spent() {
+        let (_rig, mut publication) = guarded_concurrent_single_token();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+
+        let ConcurrentClaimOutcome::Claimed(mut claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        claim.payload().fill(1);
+        let commit_outcome = claim.commit();
+        assert!(
+            matches!(commit_outcome, CommitOutcome::Accepted { .. }),
+            "commit should succeed, got {commit_outcome:?}"
+        );
+
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(0));
+        assert_eq!(
+            publication.offer(b"next").unwrap(),
+            ConcurrentOfferOutcome::RateLimited
+        );
+        assert!(matches!(
+            publication.try_claim(8).unwrap(),
+            ConcurrentClaimOutcome::RateLimited
+        ));
+    }
+
+    #[test]
+    fn concurrent_refund_control_forgotten_claim_keeps_token_spent() {
+        let (_rig, mut publication) = guarded_concurrent_single_token();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        core::mem::forget(claim);
+
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(0));
+        assert_eq!(
+            publication.offer(b"next").unwrap(),
+            ConcurrentOfferOutcome::RateLimited
+        );
+        assert!(matches!(
+            publication.try_claim(8).unwrap(),
+            ConcurrentClaimOutcome::RateLimited
+        ));
+    }
+
+    #[test]
+    fn concurrent_refund_gives_back_one_token_exactly_with_zero_allocations_and_preserves_reservations()
+     {
+        use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+        let (GuardedRig { mut conductor, .. }, mut publication) =
+            guarded_concurrent_with_rate(Some(RatePolicy {
+                messages: Rate {
+                    per_second: 10,
+                    burst: 3,
+                },
+                bytes: None,
+            }));
+        assert!(matches!(
+            publication.offer(b"spend-one").unwrap(),
+            ConcurrentOfferOutcome::Accepted { .. }
+        ));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(2));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+
+        // Explicit abort refunds exactly one token, allocates nothing, and
+        // preserves the aborted block's outcome reservation.
+        let ((), ops) = karyos_sys::alloc_count::count(|| {
+            let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+                panic!("expected Claimed");
+            };
+            claim.abort();
+        });
+        assert_eq!(ops, 0, "claim + abort allocated or freed");
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(2));
+        assert_eq!(publication.guard().unwrap().outstanding(), 2);
+
+        // Dropping an uncommitted claim refunds exactly one token, allocates
+        // nothing, and preserves the outcome reservation.
+        let ((), ops) = karyos_sys::alloc_count::count(|| {
+            let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+                panic!("expected Claimed");
+            };
+            drop(claim);
+        });
+        assert_eq!(ops, 0, "claim + drop allocated or freed");
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(2));
+        assert_eq!(publication.guard().unwrap().outstanding(), 3);
+
+        // A deadline-aborted commit refunds exactly one token, allocates
+        // nothing, and preserves the outcome reservation.
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        let observed = conductor.service_deadlines(&mut || 0).unwrap();
+        assert!(observed.waiting);
+        let expired = conductor
+            .service_deadlines(&mut || DEFAULT_CLAIM_DEADLINE)
+            .unwrap();
+        assert_eq!(expired.aborted, 1);
+        let (outcome, ops) = karyos_sys::alloc_count::count(|| claim.commit());
+        assert_eq!(ops, 0, "aborted commit refund allocated or freed");
+        assert!(matches!(outcome, CommitOutcome::Aborted { .. }));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(2));
+        assert_eq!(publication.guard().unwrap().outstanding(), 4);
+    }
+
+    #[test]
+    fn concurrent_refund_sealed_deadline_aborted_commit_refunds_token_and_reports_seal() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let (GuardedRig { mut conductor, .. }, mut publication) = guarded_concurrent_single_token();
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        conductor.seal_with_reason(SealReason::GuardClosed).unwrap();
+        let observed = conductor.service_deadlines(&mut || 0).unwrap();
+        assert!(observed.waiting);
+        let expired = conductor
+            .service_deadlines(&mut || DEFAULT_CLAIM_DEADLINE)
+            .unwrap();
+        assert_eq!(expired.aborted, 1);
+
+        assert!(matches!(claim.commit(), CommitOutcome::Aborted { .. }));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+        assert_eq!(
+            publication.offer(b"after-seal").unwrap(),
+            ConcurrentOfferOutcome::Gated
+        );
+    }
+
+    #[test]
+    fn concurrent_refund_seal_without_deadline_abort_still_commits_and_keeps_token_spent() {
+        use karyos_sys::log_buffer::SealReason;
+
+        let (GuardedRig { mut conductor, .. }, mut publication) = guarded_concurrent_single_token();
+        let ConcurrentClaimOutcome::Claimed(mut claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        claim.payload().fill(3);
+        conductor.seal_with_reason(SealReason::GuardClosed).unwrap();
+
+        // Without an expired deadline, an already marked claim still commits
+        // and keeps its local rate token charged while new reservations report
+        // the gate seal.
+        assert!(matches!(claim.commit(), CommitOutcome::Accepted { .. }));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(0));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+        assert_eq!(
+            publication.offer(b"after-seal").unwrap(),
+            ConcurrentOfferOutcome::Gated
+        );
+        assert!(matches!(
+            publication.try_claim(8).unwrap(),
+            ConcurrentClaimOutcome::Gated
+        ));
+        assert_eq!(publication.seal_reason(), Some(SealReason::GuardClosed));
+    }
+
+    #[test]
+    fn concurrent_refund_quota_remaining_after_rate_refund_admits_until_backpressured() {
+        use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+        let (_rig, mut publication) = guarded_concurrent_with_quota_and_rate(
+            2,
+            Some(RatePolicy {
+                messages: Rate {
+                    per_second: 1,
+                    burst: 1,
+                },
+                bytes: None,
+            }),
+        );
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 0);
+
+        // First abort refunds the rate token and leaves one quota slot open.
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        claim.abort();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+
+        // Second claim is admitted using the refunded token and the remaining
+        // quota slot. Dropping it refunds the token again while filling the
+        // outcome reservation quota.
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        drop(claim);
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 2);
+
+        // With the outcome reservation quota full, new calls report
+        // BackPressured even though the rate token was refunded.
+        assert_eq!(
+            publication.offer(b"over-quota").unwrap(),
+            ConcurrentOfferOutcome::BackPressured
+        );
+        assert!(matches!(
+            publication.try_claim(8).unwrap(),
+            ConcurrentClaimOutcome::BackPressured
+        ));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 2);
+    }
+
+    #[test]
+    fn concurrent_refund_panicking_trace_hook_after_accepted_commit_keeps_token_spent() {
+        use karyos_protocol::trace_hook::{Committed, Delivered, PublishContext};
+
+        struct PanickingCommitHook;
+
+        #[allow(clippy::panic, reason = "tests, as ADR-0007 allows")]
+        impl TraceHook for PanickingCommitHook {
+            fn on_publish(
+                &mut self,
+                _incoming: Option<&TraceExtension>,
+                _message: &PublishContext,
+            ) -> Option<TraceExtension> {
+                Some(TraceExtension {
+                    trace_id: [1, 1],
+                    span_id: 101,
+                    parent_span_id: 0,
+                    message_id: 1,
+                    ..TraceExtension::default()
+                })
+            }
+
+            fn on_committed(&mut self, _ext: &TraceExtension, _at: &Committed) {
+                panic!("trace hook panic after accepted commit");
+            }
+
+            fn on_delivered(&mut self, _ext: &TraceExtension, _at: &Delivered) {}
+
+            fn maintain(&mut self) {}
+        }
+
+        let identity = PublicationIdentity {
+            driver: [1, 2],
+            registration: 3,
+            stream_id: 2,
+            session_id: 1,
+            incarnation: 1,
+        };
+        let (_rig, publication) = guarded_concurrent_single_token();
+        let mut publication = publication.with_trace(Box::new(PanickingCommitHook), identity);
+
+        let decision = publication.trace_message(None);
+        assert!(decision.is_traced());
+
+        let ConcurrentClaimOutcome::Claimed(mut claim) =
+            publication.try_claim_with_trace(8, &decision).unwrap()
+        else {
+            panic!("expected Claimed");
+        };
+        claim.payload().fill(5);
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = claim.commit();
+        }));
+        assert!(caught.is_err(), "trace hook should panic after commit");
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(0));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+        assert_eq!(
+            publication.offer(b"after-panic").unwrap(),
+            ConcurrentOfferOutcome::RateLimited
+        );
+    }
+
+    /// Every way a claim ends.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Ending {
+        Abort,
+        Drop,
+        Deadline,
+        Commit,
+        Forget,
+    }
+
+    impl Ending {
+        const ALL: [Self; 5] = [
+            Self::Abort,
+            Self::Drop,
+            Self::Deadline,
+            Self::Commit,
+            Self::Forget,
+        ];
+
+        /// Ends `claim` this way and returns the allocator operations of
+        /// the ending itself.
+        fn end(
+            self,
+            conductor: &mut Conductor<Arc<LogBuffer>>,
+            claim: ClientConcurrentClaim<'_>,
+        ) -> u64 {
+            if self == Self::Deadline {
+                assert!(conductor.service_deadlines(&mut || 0).unwrap().waiting);
+                let expired = conductor
+                    .service_deadlines(&mut || DEFAULT_CLAIM_DEADLINE)
+                    .unwrap();
+                assert_eq!(expired.aborted, 1);
+            }
+            let (outcome, operations) = karyos_sys::alloc_count::count(|| match self {
+                Self::Abort => {
+                    claim.abort();
+                    None
+                }
+                Self::Drop => {
+                    drop(claim);
+                    None
+                }
+                Self::Deadline | Self::Commit => Some(claim.commit()),
+                Self::Forget => {
+                    core::mem::forget(claim);
+                    None
+                }
+            });
+            assert_eq!(
+                outcome.map(|outcome| matches!(outcome, CommitOutcome::Accepted { .. })),
+                match self {
+                    Self::Commit => Some(true),
+                    Self::Deadline => Some(false),
+                    Self::Abort | Self::Drop | Self::Forget => None,
+                },
+                "{self:?}"
+            );
+            operations
+        }
+    }
+
+    /// Ordinary and traced claims refund alike, without allocating, and the
+    /// rate copy changes nothing else: the claim's position, its trace
+    /// observation, its reservation and the next message's position are
+    /// those of a guarded handle with no rate policy and, the reservation
+    /// aside, of an unguarded handle.
+    #[test]
+    fn concurrent_refund_leaves_everything_but_the_token_as_without_a_rate_or_a_guard() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Limit {
+            NoGuard,
+            NoRate,
+            OneToken,
+        }
+        let run = |limit: Limit, traced: bool, ending: Ending| {
+            let (mut conductor, publication) = match limit {
+                Limit::NoGuard => {
+                    let mut conductor = concurrent_buffer().conductor_owned().unwrap();
+                    let inner = conductor.concurrent_publication().unwrap().unwrap();
+                    (conductor, ClientConcurrentPublication::new(inner, true))
+                }
+                Limit::NoRate => {
+                    let (rig, publication) = guarded_concurrent_with_rate(None);
+                    (rig.conductor, publication)
+                }
+                Limit::OneToken => {
+                    let (rig, publication) = guarded_concurrent_single_token();
+                    (rig.conductor, publication)
+                }
+            };
+            let (hook, seen) = crate::trace::test_hook::recording(true);
+            seen.lock().unwrap().committed.reserve(1);
+            let mut publication = publication.with_trace(
+                hook,
+                PublicationIdentity {
+                    driver: [1, 2],
+                    registration: 3,
+                    stream_id: 2,
+                    session_id: 1,
+                    incarnation: 1,
+                },
+            );
+            let decision = if traced {
+                publication.trace_message(None)
+            } else {
+                TraceDecision::UNTRACED
+            };
+            assert_eq!(decision.is_traced(), traced);
+            let (claimed, claiming) = karyos_sys::alloc_count::count(|| {
+                if traced {
+                    publication.try_claim_with_trace(8, &decision)
+                } else {
+                    publication.try_claim(8)
+                }
+            });
+            let ConcurrentClaimOutcome::Claimed(claim) = claimed.unwrap() else {
+                panic!("expected Claimed");
+            };
+            let position = claim.position();
+            let ending_operations = ending.end(&mut conductor, claim);
+            let case = format!("{limit:?}, traced {traced}, {ending:?}");
+            assert_eq!((claiming, ending_operations), (0, 0), "{case}: allocated");
+            let tokens = publication.guard().and_then(GuardBinding::rate_tokens);
+            let outstanding = publication.guard().map(GuardBinding::outstanding);
+            let observed = seen.lock().unwrap().committed.len();
+            assert_eq!(
+                observed,
+                usize::from(traced && ending == Ending::Commit),
+                "{case}"
+            );
+            let next = publication.offer(b"next").unwrap();
+            (tokens, outstanding, position, next)
+        };
+        for traced in [false, true] {
+            for ending in Ending::ALL {
+                let case = format!("traced {traced}, {ending:?}");
+                let (tokens, outstanding, position, next) = run(Limit::NoGuard, traced, ending);
+                assert_eq!((tokens, outstanding), (None, None), "{case}");
+                assert!(
+                    matches!(next, ConcurrentOfferOutcome::Accepted { position: after, .. }
+                        if after > position),
+                    "{case}: {next:?}"
+                );
+                assert_eq!(
+                    run(Limit::NoRate, traced, ending),
+                    (None, Some(1), position, next),
+                    "{case}"
+                );
+                let limited = if matches!(ending, Ending::Commit | Ending::Forget) {
+                    (
+                        Some(0),
+                        Some(1),
+                        position,
+                        ConcurrentOfferOutcome::RateLimited,
+                    )
+                } else {
+                    (Some(1), Some(1), position, next)
+                };
+                assert_eq!(run(Limit::OneToken, traced, ending), limited, "{case}");
+            }
+        }
+    }
+
+    /// karyos#1494 with karyos#1492: the operation that resolves a forgotten
+    /// claim aborts its block and refunds nothing, however it returns; only
+    /// the clock earns the token again.
+    #[test]
+    fn a_forgotten_claim_stays_charged_when_a_later_operation_resolves_it() {
+        type Resolve = fn(&mut ClientConcurrentPublication);
+        let resolvers: [(&str, Resolve); 4] = [
+            ("poll_outcomes", |publication| {
+                assert_eq!(publication.poll_outcomes(0, |_, _| {}).unwrap(), 0);
+            }),
+            ("offer", |publication| {
+                assert_eq!(
+                    publication.offer(b"held").unwrap(),
+                    ConcurrentOfferOutcome::RateLimited
+                );
+            }),
+            ("try_claim", |publication| {
+                assert!(matches!(
+                    publication.try_claim(8).unwrap(),
+                    ConcurrentClaimOutcome::RateLimited
+                ));
+            }),
+            ("try_claim_with_trace", |publication| {
+                assert!(matches!(
+                    publication
+                        .try_claim_with_trace(8, &TraceDecision::UNTRACED)
+                        .unwrap(),
+                    ConcurrentClaimOutcome::RateLimited
+                ));
+            }),
+        ];
+        for (name, resolve) in resolvers {
+            let (mut rig, mut publication) = guarded_concurrent_single_token();
+            let mut subscription =
+                crate::ClientSubscription::new(rig.conductor.subscribe(Role::Required).unwrap());
+            let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+                panic!("expected Claimed");
+            };
+            core::mem::forget(claim);
+            let _ = subscription
+                .poll(|_, _| {}, crate::MessageLimit::new(8))
+                .unwrap();
+            assert_eq!(subscription.position(), 0, "{name}: still claimed");
+
+            resolve(&mut publication);
+            let _ = subscription
+                .poll(|_, _| {}, crate::MessageLimit::new(8))
+                .unwrap();
+            assert!(subscription.position() > 0, "{name}: resolved");
+            let guard = publication.guard().unwrap();
+            assert_eq!(guard.rate_tokens(), Some(0), "{name}: stays charged");
+            assert_eq!(guard.outstanding(), 1, "{name}: keeps its reservation");
+
+            // One second earns one token, not the forgotten one beside it.
+            advance(1_000_000_000);
+            assert!(
+                matches!(
+                    publication.offer(b"earned").unwrap(),
+                    ConcurrentOfferOutcome::Accepted { .. }
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                publication.offer(b"over").unwrap(),
+                ConcurrentOfferOutcome::RateLimited,
+                "{name}"
+            );
+        }
+    }
+
+    /// A refund never lifts the copy above its burst: not when the clock
+    /// earned the token back while the claim was held, and not on a full
+    /// bucket.
+    #[test]
+    fn concurrent_refund_saturates_at_the_burst() {
+        let (_rig, mut publication) = guarded_concurrent_single_token();
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        advance(10_000_000_000);
+        claim.abort();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        drop(RateRefund::new(publication.guard.as_mut()));
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert!(matches!(
+            publication.offer(b"one").unwrap(),
+            ConcurrentOfferOutcome::Accepted { .. }
+        ));
+        assert_eq!(
+            publication.offer(b"two").unwrap(),
+            ConcurrentOfferOutcome::RateLimited
+        );
+    }
+
+    /// The refunded claim's block still gets its one final record, which
+    /// releases its reservation and moves no token.
+    #[test]
+    fn a_refunded_claims_final_record_releases_its_reservation_once() {
+        use karyos_sys::outcome_ring::shared::{SharedOutcomeWriter, SharedProduced};
+        use karyos_sys::outcome_ring::{Kind, Record};
+
+        let (rig, mut publication) = guarded_concurrent_single_token();
+        let mut writer = SharedOutcomeWriter::new(&rig.binding).unwrap();
+        assert_eq!(writer.attach(0).unwrap(), 0);
+        let ConcurrentClaimOutcome::Claimed(claim) = publication.try_claim(8).unwrap() else {
+            panic!("expected Claimed");
+        };
+        let start = claim.position();
+        claim.abort();
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 1);
+
+        let record = Record {
+            kind: Kind::Aborted,
+            lane: 0,
+            receiver: 0,
+            incarnation: 1,
+            start,
+            end: start + 64,
+            epoch: 2,
+            reason: 0,
+            lost: 0,
+        };
+        let unused = karyos_sys::sync::AtomicU64::new(0);
+        assert_eq!(
+            writer
+                .produce(rig.ring.words(), &[&rig.consumed, &unused], record)
+                .unwrap(),
+            SharedProduced::Written(1)
+        );
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let _ = publication
+                .poll_outcomes(8, |sequence, record| records.push((sequence, record)))
+                .unwrap();
+        }
+        assert_eq!(records, [(1, record)]);
+        assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
+        assert_eq!(publication.guard().unwrap().outstanding(), 0);
     }
 }

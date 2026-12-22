@@ -8,7 +8,10 @@
 use std::ffi::OsString;
 
 use super::{run_export, run_verify_export};
-use crate::catalog_verify::tests::{OPERATOR, RECORDING, archive, hex, open_journal};
+use crate::catalog_verify::run_verify;
+use crate::catalog_verify::tests::{
+    OPERATOR, RECORDING, archive, catalogued, head_over, hex, keep_records, open_journal,
+};
 
 fn run(
     f: fn(Vec<OsString>, &mut dyn std::io::Write, &mut dyn std::io::Write) -> u8,
@@ -80,6 +83,158 @@ fn an_exported_recording_verifies_offline_as_online() {
     // #1196 review: the unsealed tail travels and verifies as online.
     assert!(out.contains("recording 3 [48, 52) unsealed"), "{out}");
     let _ = std::fs::remove_file(&file);
+}
+
+/// ADR-0142 (karyos#1505): over a journal that lost records, an export
+/// verifies offline with the outcomes `karyos-catalog verify` gives on the
+/// directory it was written from. The export carries the evidence that
+/// proves the loss: the head past the journal's end, which the last seal it
+/// needs is below, and the journal through the record where its chain
+/// breaks or a head is contradicted.
+#[test]
+fn an_export_of_a_journal_that_lost_records_verifies_as_online() {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::ledger::Ledger;
+    use karyos_archive::integrity::test_key::TestKey;
+    use karyos_archive::integrity::trust::{HEADS_FILE, SIGNED_HEAD_LENGTH};
+    /// What is done to the journal of an archive's directory.
+    type Damage = fn(&std::path::Path);
+    // The head is at record 6, the anchor at record 4; recording 3's seals
+    // are records 1 to 6.
+    let cases: [(&str, Damage); 7] = [
+        ("two-heads", |dir| {
+            // The head at record 6 and one at record 4 by a key that no
+            // registry holds, which proves nothing.
+            let record = open_journal(dir).records().unwrap()[4];
+            let unknown = head_over(&mut TestKey::from_seed([77; 32]), &record);
+            Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, dir, HEADS_FILE)
+                .unwrap()
+                .append(unknown.encode())
+                .unwrap();
+            keep_records(dir, |at| at < 3);
+        }),
+        ("head", |dir| keep_records(dir, |at| at < 5)),
+        ("both", |dir| keep_records(dir, |at| at < 3)),
+        ("no-seal", |dir| keep_records(dir, |at| at < 1)),
+        ("middle", |dir| keep_records(dir, |at| at != 3)),
+        ("only-break", |dir| {
+            // Recording 3 keeps no seal; the break is past them all.
+            keep_records(dir, |at| at < 1);
+            let mut journal = open_journal(dir);
+            for index in 0..3 {
+                journal.seal_segment(9, index * 8, &[0; 8], false).unwrap();
+            }
+            drop(journal);
+            keep_records(dir, |at| at != 2);
+            std::fs::remove_file(dir.join(HEADS_FILE)).unwrap();
+        }),
+        ("rewritten", |dir| {
+            keep_records(dir, |at| at < 3);
+            let mut journal = open_journal(dir);
+            for index in 0..5 {
+                journal.seal_segment(9, index * 8, &[0; 8], false).unwrap();
+            }
+        }),
+    ];
+    // Recording 3's ranges and outcomes, from either report.
+    let ranges = |out: &str| -> Vec<String> {
+        out.lines()
+            .filter_map(|line| line.split_once("recording 3 ").map(|(_, range)| range))
+            .filter(|range| range.starts_with('['))
+            .map(|range| range.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect()
+    };
+    for (name, damage) in cases {
+        for anchored in [true, false] {
+            let archive = archive(&format!("export-lost-{name}-{anchored}"));
+            catalogued(&archive);
+            damage(&archive.dir());
+            let file = archive.dir().with_extension("kxe");
+            let mut evidence = vec!["--trust".to_owned(), archive.trust().display().to_string()];
+            if anchored {
+                evidence.push("--anchors".to_owned());
+                evidence.push(format!(
+                    "{}={}",
+                    hex(&OPERATOR),
+                    archive.anchors().display()
+                ));
+            }
+            let with = |first: &std::path::Path, rest: &[&str]| -> Vec<String> {
+                std::iter::once(first.display().to_string())
+                    .chain(evidence.iter().cloned())
+                    .chain(rest.iter().map(|&arg| arg.to_owned()))
+                    .collect()
+            };
+            let (status, online, err) = run(
+                |argv, out, err| run_verify(argv, out, err),
+                &with(&archive.dir(), &[]),
+            );
+            assert_eq!(
+                (status, err.as_str()),
+                (1, ""),
+                "{name} {anchored}: {online}"
+            );
+            let out_file = file.display().to_string();
+            let (status, out, err) = run(
+                export,
+                &with(&archive.dir(), &["--recording", "3", "--out", &out_file]),
+            );
+            assert_eq!((status, err.as_str()), (0, ""), "{name} {anchored}: {out}");
+            let (status, offline, err) = run(verify, &with(&file, &[]));
+            assert_eq!(
+                (status, err.as_str()),
+                (1, ""),
+                "{name} {anchored}: {offline}"
+            );
+            assert_eq!(ranges(&offline), ranges(&online), "{name} {anchored}");
+            assert!(!ranges(&online).is_empty(), "{name} {anchored}: {online}");
+            assert!(
+                ranges(&online)
+                    .iter()
+                    .all(|range| range.ends_with(" inconsistent")),
+                "{name} {anchored}: {online}"
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+}
+
+/// ADR-0142 (karyos#1505): a journal with a record that does not decode is
+/// not exported, whether or not a signed head proves the loss: the export
+/// could not say what `verify` reports. The error names the journal and the
+/// record, and no file is written.
+#[test]
+fn a_journal_with_a_record_that_does_not_decode_is_not_exported() {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::SEAL_RECORD_LENGTH;
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::integrity::trust::HEADS_FILE;
+    for signed in [true, false] {
+        let archive = archive(&format!("export-malformed-{signed}"));
+        let dir = archive.dir();
+        let path = IntegrityJournal::<StdDisk>::path(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[3 * SEAL_RECORD_LENGTH..4 * SEAL_RECORD_LENGTH].fill(0xFF);
+        std::fs::write(&path, bytes).unwrap();
+        if !signed {
+            std::fs::remove_file(dir.join(HEADS_FILE)).unwrap();
+        }
+        let file = dir.with_extension("kxe");
+        let (status, out, err) = run(export, &export_args(&archive, &file));
+        assert_eq!(
+            (status, out.as_str()),
+            (crate::catalog::EXIT_ERROR, ""),
+            "{err}"
+        );
+        assert!(
+            err.starts_with(&format!(
+                "karyos-catalog: {}: seal record at index 3 is malformed: ",
+                path.display()
+            )),
+            "{err}"
+        );
+        assert!(!file.exists());
+    }
 }
 
 /// A damaged export is refused, the error status.

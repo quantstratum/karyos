@@ -71,6 +71,22 @@
 //! (`timeouts.rs`): this host's timer overshoot, or the UDP round trip to
 //! an `echo` on another host, each printed as one JSON line with the
 //! host's load through the run.
+//!
+//! ```text
+//! karyos-bench soak --mode embedded|ipc-process --duration <dur>
+//!              [--seed <u64>] [--rate <messages/s>] [--term-length <bytes>]
+//!              [--stall <dur>] [--sample-interval <dur>]
+//!              [--startup-timeout <dur>] [--drain-timeout <dur>]
+//!              [--shutdown-timeout <dur>] [--warmup <dur>]
+//!              [--rss-slack <bytes>]
+//!              [--idle yield-then-sleep|yield|busy-spin|sleep]
+//!              [--record <dir>]
+//! ```
+//!
+//! runs a bounded functional soak of one exclusive publication and one
+//! required subscription (`soak/mod.rs`). The command verifies every payload
+//! at the receiver, checks drain and counter invariants, samples process
+//! resources, and writes JSONL evidence when `--record` is set.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -476,7 +492,287 @@ fn timeouts(args: &[String], out: &mut impl Write, err: &mut impl Write) -> Exit
     }
 }
 
+/// `karyos-bench soak ...`: bounded functional soak run.
+fn soak_command(args: &[String], out: &mut impl Write, err: &mut impl Write) -> ExitCode {
+    use karyos_bench::soak::{self, SoakConfig, SoakIdle, SoakMode};
+    let usage = "usage: karyos-bench soak --mode embedded|ipc-process --duration <dur> [--seed <u64>] [--rate <messages/s>] [--term-length <bytes>] [--stall <dur>] [--sample-interval <dur>] [--startup-timeout <dur>] [--drain-timeout <dur>] [--shutdown-timeout <dur>] [--warmup <dur>] [--rss-slack <bytes>] [--idle yield-then-sleep|yield|busy-spin|sleep] [--record <dir>]";
+    let mut mode = SoakMode::Embedded;
+    let mut duration = None;
+    let mut seed = 1u64;
+    let mut rate = None;
+    let mut term_length = soak::DEFAULT_TERM_LENGTH;
+    let mut stall = soak::DEFAULT_STALL_TIMEOUT;
+    let mut sample_interval = soak::DEFAULT_SAMPLE_INTERVAL;
+    let mut startup_timeout = soak::DEFAULT_STARTUP_TIMEOUT;
+    let mut drain_timeout = soak::DEFAULT_DRAIN_TIMEOUT;
+    let mut shutdown_timeout = soak::DEFAULT_SHUTDOWN_TIMEOUT;
+    let mut warmup = None;
+    let mut rss_slack = soak::DEFAULT_RSS_SLACK_BYTES;
+    let mut idle = SoakIdle::YieldThenSleep;
+    let mut record_dir = None;
+
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let Some(value) = rest.next() else {
+            let _ = writeln!(err, "karyos-bench soak: {flag} needs a value\n{usage}");
+            return ExitCode::from(2);
+        };
+        match flag.as_str() {
+            "--mode" => match SoakMode::parse(value) {
+                Some(m) => mode = m,
+                None => {
+                    let _ = writeln!(err, "karyos-bench soak: unknown mode {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--duration" => match soak::parse_duration(value) {
+                Ok(d) => duration = Some(d),
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--seed" => match value.parse::<u64>() {
+                Ok(v) => seed = v,
+                Err(_) => {
+                    let _ = writeln!(err, "karyos-bench soak: bad --seed {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--rate" => match value.parse::<u64>() {
+                Ok(v) if v > 0 => rate = Some(v),
+                _ => {
+                    let _ = writeln!(err, "karyos-bench soak: bad --rate {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--term-length" => match value.parse::<u32>() {
+                Ok(v) => term_length = v,
+                Err(_) => {
+                    let _ = writeln!(err, "karyos-bench soak: bad --term-length {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--stall" => match soak::parse_duration(value) {
+                Ok(d) => stall = d,
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--sample-interval" => match soak::parse_duration(value) {
+                Ok(d) if d >= std::time::Duration::from_millis(100) => sample_interval = d,
+                _ => {
+                    let _ = writeln!(
+                        err,
+                        "karyos-bench soak: --sample-interval must be at least 100ms\n{usage}"
+                    );
+                    return ExitCode::from(2);
+                }
+            },
+            "--startup-timeout" => match soak::parse_duration(value) {
+                Ok(d) => startup_timeout = d,
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--drain-timeout" => match soak::parse_duration(value) {
+                Ok(d) => drain_timeout = d,
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--shutdown-timeout" => match soak::parse_duration(value) {
+                Ok(d) => shutdown_timeout = d,
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--warmup" => match soak::parse_duration(value) {
+                Ok(d) => warmup = Some(d),
+                Err(msg) => {
+                    let _ = writeln!(err, "karyos-bench soak: {msg}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--rss-slack" => match value.parse::<u64>() {
+                Ok(v) => rss_slack = v,
+                Err(_) => {
+                    let _ = writeln!(err, "karyos-bench soak: bad --rss-slack {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--idle" => match SoakIdle::parse(value) {
+                Some(i) => idle = i,
+                None => {
+                    let _ = writeln!(err, "karyos-bench soak: unknown idle {value}\n{usage}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--record" => record_dir = Some(PathBuf::from(value)),
+            other => {
+                let _ = writeln!(err, "karyos-bench soak: unknown argument {other}\n{usage}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let Some(duration) = duration else {
+        let _ = writeln!(err, "karyos-bench soak: --duration is required\n{usage}");
+        return ExitCode::from(2);
+    };
+
+    let mut config = SoakConfig::new(mode, duration);
+    config.seed = seed;
+    config.target_rate = rate;
+    config.term_length = term_length;
+    config.stall_timeout = stall;
+    config.sample_interval = sample_interval;
+    config.startup_timeout = startup_timeout;
+    config.drain_timeout = drain_timeout;
+    config.shutdown_timeout = shutdown_timeout;
+    config.warmup = warmup;
+    config.rss_slack_bytes = rss_slack;
+    config.idle = idle;
+    config.record_dir = record_dir;
+
+    // CLI-only absolute watchdog: exits nonzero with explicit timeout evidence
+    // if the soak call ever exceeds its hard deadline plus grace margin.
+    let watchdog_done =
+        std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let watchdog_budget = config
+        .hard_deadline()
+        .saturating_add(std::time::Duration::from_secs(10));
+    if std::time::Instant::now()
+        .checked_add(watchdog_budget)
+        .is_none()
+    {
+        let _ = writeln!(
+            err,
+            "karyos-bench soak: deadlines overflow system clock\n{usage}"
+        );
+        return ExitCode::from(2);
+    }
+    let watchdog_handle = {
+        let done = std::sync::Arc::clone(&watchdog_done);
+        let mode_name = config.mode.name();
+        let record_dir_copy = config.record_dir.clone();
+        std::thread::spawn(move || {
+            let (lock, cvar) = &*done;
+            let Ok(guard) = lock.lock() else {
+                return;
+            };
+            let result = cvar.wait_timeout_while(guard, watchdog_budget, |finished| !*finished);
+            if let Ok((finished, _)) = result
+                && !*finished
+            {
+                let mut stderr = std::io::stderr();
+                let _ = writeln!(
+                    stderr,
+                    "karyos-bench soak: verdict=timeout mode={mode_name} absolute watchdog fired after {} ms",
+                    watchdog_budget.as_millis()
+                );
+                if let Some(dir) = record_dir_copy {
+                    let _ = writeln!(
+                        stderr,
+                        "karyos-bench soak: timeout watchdog record_dir={} (any *.jsonl.partial file is incomplete evidence)",
+                        dir.display()
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                karyos_bench::soak::ipc::cleanup_active_private_dirs();
+                let _ = stderr.flush();
+                std::process::exit(1);
+            }
+        })
+    };
+
+    let run_result = soak::run(&config);
+
+    {
+        let (lock, cvar) = &*watchdog_done;
+        if let Ok(mut finished) = lock.lock() {
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+    let _ = watchdog_handle.join();
+
+    if render_soak_result(config.mode, run_result, out, err) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// Renders one soak run result to `out` and `err`, returning `true` when the
+/// run passed and `false` otherwise.
+#[must_use]
+fn render_soak_result(
+    mode: karyos_bench::soak::SoakMode,
+    run_result: Result<karyos_bench::soak::SoakOutcome, String>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> bool {
+    match run_result {
+        Ok(outcome) => {
+            let _ = writeln!(
+                out,
+                "soak {} verdict={} duration={:.3}s accepted={} received={} fragmented={} rotations={} floor_delta={} mean_rate={:.1} msg/s",
+                mode,
+                outcome.verdict.code(),
+                outcome.achieved_duration_secs,
+                outcome.accepted,
+                outcome.received,
+                outcome.fragmented_received,
+                outcome.term_rotations_estimate,
+                outcome.stream_floor_delta,
+                outcome.achieved_rate_mean,
+            );
+            if let Some(path) = &outcome.record_path {
+                let _ = writeln!(out, "record={}", path.display());
+                if outcome.incomplete_record_path.is_none()
+                    && let Some(diag) = &outcome.record_diagnostic
+                {
+                    let _ = writeln!(err, "karyos-bench soak: warning: record published; {diag}");
+                }
+            }
+            if let Some(path) = &outcome.incomplete_record_path {
+                let _ = writeln!(
+                    err,
+                    "karyos-bench soak: incomplete_record={} (summary sync or commit failed; not valid evidence)",
+                    path.display()
+                );
+            }
+            if outcome.verdict.is_pass() {
+                true
+            } else {
+                let _ = writeln!(err, "karyos-bench soak: {}", outcome.verdict);
+                false
+            }
+        }
+        Err(cause) => {
+            let _ = writeln!(err, "karyos-bench soak: {cause}");
+            false
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    // The child of an IPC soak runs its part and nothing else.
+    #[cfg(target_os = "linux")]
+    if let Some(result) = karyos_bench::soak::ipc::child() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(cause) => {
+                let _ = writeln!(std::io::stderr(), "karyos-bench soak child: {cause}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The child of an IPC workload runs its part and nothing else.
     #[cfg(target_os = "linux")]
     if let Some(result) = karyos_bench::ipc::child() {
@@ -498,9 +794,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("soak") {
+        // Dispatch soak before locking stdout/stderr so the absolute watchdog
+        // thread can write timeout evidence to stderr without deadlocking.
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        return soak_command(args.get(1..).unwrap_or_default(), &mut out, &mut err);
+    }
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("enc-cost") {
         return match enc_cost_command(args.get(1..).unwrap_or_default()) {
             Ok(rows) => {
@@ -634,4 +937,161 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use karyos_bench::soak::monitor::{ResourceSummary, Verdict};
+    use karyos_bench::soak::{SoakMode, SoakOutcome};
+
+    fn sample_outcome(verdict: Verdict) -> SoakOutcome {
+        SoakOutcome {
+            verdict,
+            achieved_duration_secs: 1.0,
+            accepted: 100,
+            received: 100,
+            bytes_accepted: 10_000,
+            bytes_received: 10_000,
+            fragmented_received: 10,
+            publisher_digest: 1,
+            subscriber_digest: 1,
+            back_pressured: 0,
+            admin_action: 0,
+            not_connected: 0,
+            stream_floor_delta: 65_536,
+            term_rotations_estimate: 1,
+            achieved_rate_mean: 100.0,
+            resources: ResourceSummary::default(),
+            record_path: None,
+            incomplete_record_path: None,
+            record_diagnostic: None,
+        }
+    }
+
+    #[test]
+    fn soak_cli_render_surfaces_post_publish_cleanup_warning_cleanly() {
+        // Control: passing run with published record and no cleanup diagnostic emits no stderr warning.
+        let mut clean = sample_outcome(Verdict::Pass);
+        clean.record_path = Some(PathBuf::from("/tmp/soak-clean.jsonl"));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(render_soak_result(
+            SoakMode::Embedded,
+            Ok(clean),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=pass"), "{out_str}");
+        assert!(
+            out_str.contains("record=/tmp/soak-clean.jsonl"),
+            "{out_str}"
+        );
+        assert!(
+            err_str.is_empty(),
+            "clean published run should emit nothing on stderr: {err_str}"
+        );
+
+        // Passing run with published record and post-publish cleanup diagnostic:
+        // stays a pass, prints record=, emits warning on stderr, and never marks incomplete.
+        let mut pass_warn = sample_outcome(Verdict::Pass);
+        pass_warn.record_path = Some(PathBuf::from("/tmp/soak-pass.jsonl"));
+        pass_warn.record_diagnostic = Some(
+            "cleanup skipped because staged partial /tmp/soak-pass.jsonl.partial no longer refers to staged file (both links may remain)"
+                .to_string(),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(render_soak_result(
+            SoakMode::Embedded,
+            Ok(pass_warn),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=pass"), "{out_str}");
+        assert!(out_str.contains("record=/tmp/soak-pass.jsonl"), "{out_str}");
+        assert!(
+            err_str.contains("karyos-bench soak: warning: record published; cleanup skipped"),
+            "{err_str}"
+        );
+        assert!(
+            !err_str.contains("incomplete_record="),
+            "published record with cleanup warning must not be reported as incomplete: {err_str}"
+        );
+
+        // Prior failing verdict with published record and post-publish cleanup diagnostic:
+        // stays a failure, surfaces cleanup warning alongside the primary verdict without duplicating it.
+        let mut fail_warn = sample_outcome(Verdict::Stall {
+            detail: "subscriber stalled for 500 ms".to_string(),
+        });
+        fail_warn.record_path = Some(PathBuf::from("/tmp/soak-fail.jsonl"));
+        fail_warn.record_diagnostic = Some(
+            "remove staged partial /tmp/soak-fail.jsonl.partial after publication failed (both links may remain): permission denied"
+                .to_string(),
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(!render_soak_result(
+            SoakMode::Embedded,
+            Ok(fail_warn),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(out_str.contains("verdict=stall"), "{out_str}");
+        assert!(out_str.contains("record=/tmp/soak-fail.jsonl"), "{out_str}");
+        assert!(
+            err_str.contains("karyos-bench soak: warning: record published; remove staged partial"),
+            "{err_str}"
+        );
+        assert!(
+            err_str.contains("karyos-bench soak: stall (subscriber stalled for 500 ms)"),
+            "{err_str}"
+        );
+        assert_eq!(
+            err_str.matches("subscriber stalled for 500 ms").count(),
+            1,
+            "primary failure must not be duplicated: {err_str}"
+        );
+        assert!(!err_str.contains("incomplete_record="), "{err_str}");
+
+        // Commit failure (no published record_path, incomplete_record_path set):
+        // reports incomplete_record and primary failure once without emitting a published warning.
+        let commit_err = "sync record directory /tmp after linking /tmp/soak.jsonl: injected error";
+        let mut commit_fail = sample_outcome(Verdict::Fail {
+            rule: "record_write",
+            detail: commit_err.to_string(),
+        });
+        commit_fail.incomplete_record_path = Some(PathBuf::from("/tmp/soak.jsonl.partial"));
+        commit_fail.record_diagnostic = Some(commit_err.to_string());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert!(!render_soak_result(
+            SoakMode::Embedded,
+            Ok(commit_fail),
+            &mut out,
+            &mut err
+        ));
+        let out_str = String::from_utf8(out).unwrap();
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(!out_str.contains("record="), "{out_str}");
+        assert!(
+            err_str.contains("incomplete_record=/tmp/soak.jsonl.partial"),
+            "{err_str}"
+        );
+        assert!(
+            !err_str.contains("warning: record published"),
+            "failed commit must not emit published warning: {err_str}"
+        );
+        assert_eq!(
+            err_str.matches(commit_err).count(),
+            1,
+            "primary record commit failure must not be duplicated: {err_str}"
+        );
+    }
 }

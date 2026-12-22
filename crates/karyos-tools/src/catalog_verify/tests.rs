@@ -149,6 +149,22 @@ pub(crate) fn archive(name: &str) -> Archive {
     archive
 }
 
+/// `signer`'s head over `record`.
+pub(crate) fn head_over(signer: &mut TestKey, record: &SealRecord) -> SignedHead {
+    let head = ChainHead {
+        archive_id: ARCHIVE,
+        journal_id: 0,
+        counter: record.counter,
+        digest: record.digest(),
+    };
+    SignedHead {
+        head,
+        key_id: signer.key_id(),
+        custody: Custody::NoSeparation,
+        signature: signer.sign(&head).unwrap(),
+    }
+}
+
 fn run(args: &[&Path], flags: &[&str]) -> (u8, String, String) {
     let mut argv: Vec<OsString> = args.iter().map(|path| path.as_os_str().into()).collect();
     argv.extend(flags.iter().map(OsString::from));
@@ -1463,26 +1479,17 @@ fn verify_names_the_bytes_between_what_it_could_read_and_the_recorded_stop() {
     }
 }
 
-/// Seals made at recovery are verified like any other under the trust of
-/// the deployment: a signed head over them and an anchor make the first
-/// `verified` and leave the last `beyond_anchor`, each with its mark,
-/// and the status is 0. The mark is the only thing that tells them from
-/// a run's seals, which is why the report carries it (ADR-0132;
-/// karyos#1391).
-#[test]
-fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
-    let root = std::env::temp_dir().join(format!(
-        "karyos-verify-recovery-trust-{}",
-        std::process::id()
-    ));
+/// An archive directory as a deployment prepares it: its signer's key
+/// registered at record 0, a trust file and an empty operator directory.
+fn registered(name: &str) -> (Archive, TestKey) {
+    let root = std::env::temp_dir().join(format!("karyos-verify-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let archive = Archive { root };
     let dir = archive.dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::create_dir_all(archive.anchors()).unwrap();
-    // The key registry first, as in a deployment's directory.
     let authority = TestKey::from_seed([1; 32]);
-    let mut signer = TestKey::from_seed(SIGNER_SEED);
+    let signer = TestKey::from_seed(SIGNER_SEED);
     let mut entry = RegistryEntry {
         action: RegistryAction::Register,
         algorithm: Algorithm::Ed25519,
@@ -1499,13 +1506,261 @@ fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
         archive_id: ARCHIVE,
         authorities: vec![authority.public()],
     };
-    {
-        let mut journal = open_journal(&dir);
-        let mut keys = Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(StdDisk, &dir, KEYS_FILE).unwrap();
-        KeyRegistry::new(trust)
-            .append(&entry, &mut journal, &mut keys)
+    let mut journal = open_journal(&dir);
+    let mut keys = Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(StdDisk, &dir, KEYS_FILE).unwrap();
+    KeyRegistry::new(trust)
+        .append(&entry, &mut journal, &mut keys)
+        .unwrap();
+    std::fs::write(
+        archive.trust(),
+        format!(
+            "# test trust\narchive {}\nauthority {}\njournal 0\n",
+            hex(&ARCHIVE),
+            hex(&authority.public())
+        ),
+    )
+    .unwrap();
+    (archive, signer)
+}
+
+/// Gives `archive` a catalog that names its recording, as a deployment's
+/// does: with every seal gone, the catalog alone names it. The two
+/// recordings before it wrote nothing.
+pub(crate) fn catalogued(archive: &Archive) {
+    use karyos_archive::catalog::{Catalog, NewRecording, SourceIncarnation, StreamFormat};
+
+    let mut catalog = Catalog::open(StdDisk, &archive.dir()).unwrap().catalog;
+    for id in 1..=RECORDING {
+        let started = catalog
+            .start(NewRecording {
+                stream_id: 0,
+                session_id: 0,
+                channel: b"karyos:ipc",
+                start: 0,
+                start_time_ns: 0,
+                geometry: Geometry::new(64, 128).unwrap(),
+                policy: SyncPolicy::None,
+                format: StreamFormat {
+                    lane: karyos_sys::frame::Lane::ZERO,
+                    initial_term_id: 0,
+                    mtu: core::num::NonZeroU32::new(1408).unwrap(),
+                    source: SourceIncarnation {
+                        driver: [0, 0],
+                        registration: 0,
+                        incarnation: 0,
+                    },
+                },
+                required: false,
+            })
             .unwrap();
+        assert_eq!(started, id);
     }
+}
+
+/// Rewrites the integrity journal of `dir` as the records `keep` leaves
+/// of it, by position.
+pub(crate) fn keep_records(dir: &Path, keep: impl Fn(usize) -> bool) {
+    use karyos_archive::integrity::SEAL_RECORD_LENGTH;
+    use karyos_archive::integrity::journal::JOURNAL_FILE;
+
+    let path = dir.join(JOURNAL_FILE);
+    let kept: Vec<u8> = std::fs::read(&path)
+        .unwrap()
+        .chunks(SEAL_RECORD_LENGTH)
+        .enumerate()
+        .filter(|(position, _)| keep(*position))
+        .flat_map(|(_, record)| record.to_vec())
+        .collect();
+    std::fs::write(&path, kept).unwrap();
+}
+
+/// ADR-0142 (karyos#1505): over a journal cut below its signed head, the
+/// report names the lost seals' bytes `inconsistent`, with the reasons and
+/// the first record lost, and the status is 1.
+#[test]
+fn verify_reports_bytes_whose_seals_were_cut_off_as_inconsistent() {
+    let archive = archive("cut");
+    catalogued(&archive);
+    // The head is at record 6, the anchor at record 4.
+    for (kept, tail) in [
+        (
+            5,
+            "recording 3 [32, 52) inconsistent reasons=corruption,missing_evidence \
+             first_inconsistent=5 unverifiable",
+        ),
+        (
+            1,
+            "recording 3 [0, 52) inconsistent \
+             reasons=conflicting_anchors,corruption,missing_evidence \
+             first_inconsistent=1 unverifiable",
+        ),
+    ] {
+        keep_records(&archive.dir(), |position| position < kept);
+        let (status, out, err) = full(&archive, false);
+        assert_eq!((status, err.as_str()), (EXIT_INCONSISTENT, ""), "{out}");
+        assert_eq!(lines_of(&out, RECORDING).last().unwrap(), tail, "{out}");
+        assert!(!out.contains(" unsealed "), "{out}");
+    }
+}
+
+/// A head read before the records proves a loss when it is past them; one
+/// appended since counts only for a record read (ADR-0142; karyos#1505).
+#[test]
+fn a_head_appended_after_the_records_were_read_proves_no_loss() {
+    let archive = archive("later-head");
+    let dir = archive.dir();
+    // The archive's one head is at record 6.
+    let records = open_journal(&dir).records().unwrap();
+    let stored: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+        read_entries(&mut StdDisk, &dir, HEADS_FILE).unwrap();
+    let over = |earlier: &[[u8; SIGNED_HEAD_LENGTH]], held: usize| {
+        heads_over(&mut StdDisk, &dir, earlier.to_vec(), &records[..held]).unwrap()
+    };
+    assert_eq!(over(&stored, 6), stored);
+    assert!(over(&[], 6).is_empty());
+    assert_eq!(over(&[], 7), stored);
+}
+
+/// ADR-0142 (karyos#1505): a record sealed, signed and anchored while
+/// `verify` reads the directory is not a loss of records. The trust file is
+/// a FIFO, read after the heads and before the anchors, so the Archive's
+/// writes land between the two: had the records been read with the
+/// first heads, the new anchor would name a record not read, and had the
+/// heads not been read again, the new record would have no head.
+#[test]
+fn verify_takes_no_record_sealed_while_it_reads_for_a_loss() {
+    let archive = archive("running");
+    let (dir, trust, anchors) = (archive.dir(), archive.trust(), archive.anchors());
+    let text = std::fs::read(&trust).unwrap();
+    std::fs::remove_file(&trust).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&trust)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = VerifyArgs {
+        dir: dir.clone(),
+        trust: Some(trust.clone()),
+        anchors: vec![(OPERATOR, anchors.clone())],
+        json: false,
+        time_requirement: None,
+        time_anchors: Vec::new(),
+        recording: None,
+    };
+    let running = std::thread::spawn(move || {
+        // Opens once the verifier opens it to read.
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&trust)
+            .unwrap();
+        let mut journal = open_journal(&dir);
+        journal.seal_segment(RECORDING, 48, b"tail", false).unwrap();
+        let sealed = *journal.records().unwrap().last().unwrap();
+        let signed = head_over(&mut TestKey::from_seed(SIGNER_SEED), &sealed);
+        Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, &dir, HEADS_FILE)
+            .unwrap()
+            .append(signed.encode())
+            .unwrap();
+        let mut store = LedgerAnchorStore::open(StdDisk, &anchors, OPERATOR).unwrap();
+        publish_due(
+            &mut store,
+            None,
+            Some(&signed),
+            std::num::NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        std::io::Write::write_all(&mut fifo, &text).unwrap();
+    });
+    let verification = checked(&args, Chain::Integrity)
+        .unwrap()
+        .verified()
+        .unwrap();
+    running.join().unwrap();
+    assert_eq!(verification.loss, None);
+    let last = verification.ranges.last().unwrap();
+    assert_eq!(
+        (last.start, last.end, last.outcome),
+        (48, 52, Outcome::Verified)
+    );
+}
+
+/// ADR-0142, decisions 2 and 7: with a proved loss of records, the notes
+/// on a recorded loss and on a tail that cannot be read stay on their
+/// ranges, now `inconsistent`, in the text report and in the JSON one.
+/// Before the cut the same two ranges are `unsealed`.
+#[test]
+fn verify_keeps_the_notes_on_ranges_whose_seals_were_cut_off() {
+    let (archive, mut signer) = registered("cut-notes");
+    let dir = archive.dir();
+    let mut catalog = karyos_archive::catalog::Catalog::open(StdDisk, &dir)
+        .unwrap()
+        .catalog;
+    let lossy = stopped_unsealed(&mut catalog, &dir, true, true);
+    let unread = stopped_unsealed(&mut catalog, &dir, false, false);
+    drop(catalog);
+    for extension in ["seg", "idx"] {
+        std::fs::remove_file(dir.join(format!("{unread:016x}-{:016x}.{extension}", 0))).unwrap();
+    }
+    // A head over the seal of the first recording, record 1.
+    let sealed = open_journal(&dir).records().unwrap()[1];
+    let signed = head_over(&mut signer, &sealed);
+    Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, &dir, HEADS_FILE)
+        .unwrap()
+        .append(signed.encode())
+        .unwrap();
+    let unread_note = "the recording's files hold no readable data past 0, and the catalog \
+                       records its stop at 1920: these bytes are in no seal and cannot be checked";
+    let trust = archive.trust();
+    let verify = |flags: &[&str]| run(&[&dir, Path::new("--trust"), &trust], flags);
+    let (_, out, err) = verify(&[]);
+    for line in [
+        format!("recording {lossy} [960, 4800) unsealed unverifiable: {UNSEALED_AT_A_LOSS}"),
+        format!("recording {unread} [0, 1920) unsealed unverifiable: {unread_note}"),
+    ] {
+        assert!(
+            out.lines().any(|found| found == line),
+            "{line}:\n{out}{err}"
+        );
+    }
+
+    keep_records(&dir, |position| position == 0);
+    let (status, out, err) = verify(&[]);
+    assert_eq!((status, err.as_str()), (EXIT_INCONSISTENT, ""), "{out}");
+    let (json_status, json_out, _) = verify(&["--json"]);
+    assert_eq!(json_status, EXIT_INCONSISTENT, "{json_out}");
+    for (recording, end, note) in [
+        (lossy, 4800, UNSEALED_AT_A_LOSS),
+        (unread, 1920, unread_note),
+    ] {
+        assert_eq!(
+            lines_of(&out, recording),
+            [format!(
+                "recording {recording} [0, {end}) inconsistent \
+                 reasons=corruption,missing_evidence first_inconsistent=1 unverifiable: {note}"
+            )]
+        );
+        let object = format!(
+            "{{\"recording\":{recording},\"start\":0,\"end\":{end},\"seal\":null,\
+             \"outcome\":\"inconsistent\",\"reasons\":[\"corruption\",\"missing_evidence\"],\
+             \"first_inconsistent\":1,\"unverifiable\":true,\"statement\":\"{note}\","
+        );
+        assert!(json_out.contains(&object), "{object}:\n{json_out}");
+    }
+}
+
+/// Seals made at recovery are verified like any other under the trust of
+/// the deployment: a signed head over them and an anchor make the first
+/// `verified` and leave the last `beyond_anchor`, each with its mark,
+/// and the status is 0. The mark is the only thing that tells them from
+/// a run's seals, which is why the report carries it (ADR-0132;
+/// karyos#1391).
+#[test]
+fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
+    let (archive, mut signer) = registered("recovery-trust");
+    let dir = archive.dir();
     // Two crashes: one with a seal of its run, one with none.
     let geometry = Geometry::new(4096, 8192).unwrap();
     let first = crashed_unsealed(&dir, geometry, 4096, 3, 1);
@@ -1559,15 +1814,6 @@ fn verify_reports_recovery_seals_verified_and_beyond_anchor_under_trust() {
         std::num::NonZeroU64::new(1).unwrap(),
     )
     .unwrap()
-    .unwrap();
-    std::fs::write(
-        archive.trust(),
-        format!(
-            "# test trust\narchive {}\nauthority {}\njournal 0\n",
-            hex(&ARCHIVE),
-            hex(&authority.public())
-        ),
-    )
     .unwrap();
 
     let (status, out, err) = full(&archive, false);

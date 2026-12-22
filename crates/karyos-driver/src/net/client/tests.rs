@@ -2005,3 +2005,818 @@ fn a_dynamic_uri_from_a_client_is_refused_as_an_unsupported_channel() {
         );
     }
 }
+
+/// Four-lane UDP publisher/subscriber rig for karyos#1479 retirement tests:
+/// a `SubscriptionLanes::Every` client attached to a live 4-lane image,
+/// plus a raw broadcast receiver on the reading driver to inspect exact
+/// `ImageUnavailable`, `PublicationClosed`, and attach-refusal ordering.
+struct FourLaneUdpRig {
+    reading: EmbeddedDriver,
+    writing: Option<EmbeddedDriver>,
+    observer: karyos_sys::broadcast::BroadcastReceiver,
+    reader: Option<karyos_client::Client<ClientConductor>>,
+    publisher: Option<karyos_client::Client<ClientConductor>>,
+    subscription: Option<karyos_client::Subscription<karyos_sys::term_bytes::HeapTerms>>,
+    publication: Option<karyos_client::Publication<karyos_sys::term_bytes::HeapTerms>>,
+    attached: karyos_client::ImageChange,
+    image_handle: crate::embedded::AggregateHandle,
+    port: u16,
+}
+
+fn setup_four_lane_udp_image(liveness_ms: u64) -> FourLaneUdpRig {
+    use karyos_client::{Client, Context, StreamId, SubscriptionLanes, SubscriptionOptions};
+    use karyos_sys::broadcast::Received;
+
+    const MS: u64 = 1_000_000;
+    let make_driver = || {
+        driver_with(|config| {
+            if let Some(network) = &mut config.network {
+                network.agents.image_liveness_timeout = liveness_ms * MS;
+                network.stream_defaults.publication_linger = 50 * MS;
+            }
+        })
+    };
+    let mut reading = make_driver();
+    let mut writing = make_driver();
+    let mut observer = reading.broadcast.receiver();
+    let ours = reading.connect().unwrap();
+    let theirs = writing.connect().unwrap();
+    let mut reader = Client::with_conductor(ours, Context::builder().build().unwrap());
+    let mut publisher = Client::with_conductor(theirs, Context::builder().build().unwrap());
+
+    let port = port();
+    let sub_uri = format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4");
+    let pub_uri = format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1|lanes=4");
+
+    let mut subscription = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            reader.add_subscription_with(
+                &sub_uri,
+                StreamId::new(8),
+                SubscriptionOptions::default().with_lanes(SubscriptionLanes::Every),
+            )
+        });
+        while !handle.is_finished() {
+            let _ = reading.do_work().unwrap();
+            std::thread::yield_now();
+        }
+        handle.join().unwrap().unwrap()
+    });
+
+    let mut publication = std::thread::scope(|scope| {
+        let handle =
+            scope.spawn(|| publisher.add_exclusive_publication(&pub_uri, StreamId::new(8)));
+        while !handle.is_finished() {
+            let _ = writing.do_work().unwrap();
+            std::thread::yield_now();
+        }
+        handle.join().unwrap().unwrap()
+    });
+
+    let mut delivered = 0u32;
+    let start = std::time::Instant::now();
+    while delivered == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no delivery");
+        let _ = reading.do_work().unwrap();
+        let _ = writing.do_work().unwrap();
+        let _ = (publisher.poll(), reader.poll());
+        let _ = publication.offer(b"end");
+        let summary = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        delivered += summary.delivered;
+        std::thread::yield_now();
+    }
+    let attached = loop {
+        assert!(start.elapsed() < Duration::from_secs(30), "no arrival");
+        let _ = reading.do_work().unwrap();
+        let _ = reader.poll();
+        let _ = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        if let Some(change) = subscription.next_image_change() {
+            break change;
+        }
+        std::thread::yield_now();
+    };
+    assert!(attached.available);
+    assert_eq!(attached.end, None);
+    assert_eq!(subscription.image_count(), 1);
+
+    let Some((image_handle, _)) = reading.network_images(8).into_iter().next() else {
+        panic!("live image aggregate");
+    };
+
+    // Drain setup and arrival messages from the broadcast receiver so only
+    // retirement-phase records remain.
+    while matches!(observer.receive(), Received::Message { .. }) {}
+
+    FourLaneUdpRig {
+        reading,
+        writing: Some(writing),
+        observer,
+        reader: Some(reader),
+        publisher: Some(publisher),
+        subscription: Some(subscription),
+        publication: Some(publication),
+        attached,
+        image_handle,
+        port,
+    }
+}
+
+/// Decoded broadcast record in exact wire order (responses and events).
+#[derive(Debug)]
+enum BroadcastRecord {
+    Response(karyos_protocol::cnc::Response),
+    Event(Event),
+}
+
+fn drain_broadcast(
+    observer: &mut karyos_sys::broadcast::BroadcastReceiver,
+    out: &mut Vec<BroadcastRecord>,
+) {
+    use karyos_protocol::cnc::Response;
+    use karyos_sys::broadcast::Received;
+
+    while let Received::Message {
+        type_id, payload, ..
+    } = observer.receive()
+    {
+        if let Ok(response) = Response::decode(type_id, payload) {
+            out.push(BroadcastRecord::Response(response));
+        } else if let Ok(event) = Event::decode(type_id, payload) {
+            out.push(BroadcastRecord::Event(event));
+        }
+    }
+}
+
+fn write_cnc_command(
+    producer: &mut karyos_sys::command_ring::RingProducer,
+    cmd: karyos_protocol::cnc::Command,
+) {
+    let mut buf = [0u8; 256];
+    let type_id = cmd.type_id();
+    let len = cmd.encode(&mut buf).unwrap();
+    producer.write(type_id, &buf[..len]).unwrap();
+}
+
+/// Asserts that `ImageUnavailable` for `image_reg` precedes every
+/// `PublicationClosed` for `image_reg`, that the `PublicationClosed` events
+/// match `expected_closed` in exact lane order and reason, and that no
+/// command response interleaves between `ImageUnavailable` and the last
+/// `PublicationClosed`. Returns `(unavailable_at, last_closed_at)`.
+fn assert_retire_broadcast_order(
+    records: &[BroadcastRecord],
+    image_reg: u64,
+    expected_closed: &[(u8, karyos_protocol::cnc::CloseReason)],
+) -> (usize, usize) {
+    let Some(unavailable_at) = records.iter().position(|r| {
+        matches!(
+            r,
+            BroadcastRecord::Event(Event::ImageUnavailable { image, .. })
+                if *image == image_reg
+        )
+    }) else {
+        panic!("ImageUnavailable must be emitted for image {image_reg}: {records:?}");
+    };
+    let closed: Vec<_> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| match r {
+            BroadcastRecord::Event(Event::PublicationClosed {
+                lane,
+                reason,
+                image,
+                ..
+            }) if *image == image_reg => Some((idx, lane.get(), *reason)),
+            _ => None,
+        })
+        .collect();
+    let closed_lanes: Vec<_> = closed
+        .iter()
+        .map(|&(_, lane, reason)| (lane, reason))
+        .collect();
+    assert_eq!(
+        closed_lanes, expected_closed,
+        "unexpected PublicationClosed sequence: {closed:?}"
+    );
+    for &(idx, _, _) in &closed {
+        assert!(
+            unavailable_at < idx,
+            "ImageUnavailable at {unavailable_at} must precede PublicationClosed at {idx}"
+        );
+    }
+    let last_closed = closed.last().map_or(unavailable_at, |&(idx, _, _)| idx);
+    assert!(
+        records[unavailable_at..=last_closed]
+            .iter()
+            .all(|r| !matches!(r, BroadcastRecord::Response(_))),
+        "command response interleaved during retirement broadcast: {:?}",
+        &records[unavailable_at..=last_closed]
+    );
+    (unavailable_at, last_closed)
+}
+
+/// Observations captured synchronously inside `set_after_retire_announce`.
+#[derive(Default)]
+struct RetireProbeState {
+    ran: bool,
+    image_count_before: Option<usize>,
+    image_count_after: Option<usize>,
+    early_changes: Vec<karyos_client::ImageChange>,
+}
+
+/// Shared fixture for karyos#1479 after-announce retirement probes.
+///
+/// Inside `set_after_retire_announce` (right after `announce_image(..., false)`
+/// and before retirement completion or `conductor.duty_cycle()`):
+/// 1. Verifies the client observes and adopts `ImageUnavailable` immediately
+///    (`image_count` drops from 1 to 0).
+/// 2. Verifies the retirement stays pending seal positioning (`next_image_change`
+///    returns `None`), which fails immediately on old code that announced
+///    `ImageUnavailable` before sealing the lanes.
+/// 3. After the retirement `do_work()` finishes (positioning the seals),
+///    verifies the positioned `ImageChange` records, `ImageUnavailable` before
+///    ordered `PublicationClosed`, and `StreamsRemoved` accounting.
+fn run_after_announce_retirement_probe(
+    liveness_ms: u64,
+    before_retire: impl FnOnce(&mut FourLaneUdpRig),
+    trigger_retire: impl FnOnce(&mut FourLaneUdpRig),
+    expected_changes: &[(u8, karyos_sys::log_buffer::SealReason)],
+    expected_closed: &[(u8, karyos_protocol::cnc::CloseReason)],
+) {
+    use std::sync::{Arc, Mutex};
+
+    let mut rig = setup_four_lane_udp_image(liveness_ms);
+    before_retire(&mut rig);
+    let image_id = rig.attached.image_id;
+    let image_reg = rig.image_handle.registration();
+    let removed_before = rig
+        .reading
+        .counters
+        .value(crate::counters::Event::StreamsRemoved);
+
+    let client = Arc::new(Mutex::new((
+        rig.reader.take().unwrap(),
+        rig.subscription.take().unwrap(),
+    )));
+    let probe_state = Arc::new(Mutex::new(RetireProbeState::default()));
+
+    let client_probe = Arc::clone(&client);
+    let probe_state_hook = Arc::clone(&probe_state);
+    rig.reading.set_after_retire_announce(move || {
+        let mut guard = client_probe.lock().unwrap();
+        let (reader, subscription) = &mut *guard;
+        let before = subscription.image_count();
+        let _ = reader.poll();
+        let _ = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        let after = subscription.image_count();
+        let mut early = Vec::new();
+        while let Some(change) = subscription.next_image_change() {
+            early.push(change);
+        }
+        let mut state = probe_state_hook.lock().unwrap();
+        state.ran = true;
+        state.image_count_before = Some(before);
+        state.image_count_after = Some(after);
+        state.early_changes.extend(early);
+        // Explicitly verify client observed and adopted retirement inside the
+        // probe, and that the retirement is held pending seal positioning
+        // rather than emitted early (which triggers red on unsealed lanes).
+        assert_eq!(
+            before, 1,
+            "image must be attached before after-announce probe polls"
+        );
+        assert_eq!(
+            after, 0,
+            "client must observe and adopt ImageUnavailable inside the after-announce probe"
+        );
+        assert!(
+            state.early_changes.is_empty(),
+            "retired image must stay pending seal positioning inside the probe, not emit early: {:?}",
+            state.early_changes
+        );
+    });
+
+    trigger_retire(&mut rig);
+
+    let mut records = Vec::new();
+    let start = std::time::Instant::now();
+    loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "after-announce probe did not fire"
+        );
+        if let Some(writing) = rig.writing.as_mut() {
+            let _ = writing.do_work().unwrap();
+        }
+        let _ = rig.reading.do_work().unwrap();
+        if let Some(publisher) = rig.publisher.as_mut() {
+            let _ = publisher.poll();
+        }
+        drain_broadcast(&mut rig.observer, &mut records);
+        if probe_state.lock().unwrap().ran {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    // The retirement `do_work()` already ran `duty()` on every lane after
+    // `serve_network()`, positioning the seals; drain until all expected
+    // positioned changes arrive.
+    let mut collected = Vec::new();
+    let ready_start = std::time::Instant::now();
+    loop {
+        {
+            let mut guard = client.lock().unwrap();
+            let (reader, subscription) = &mut *guard;
+            let _ = reader.poll();
+            let _ = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+            while let Some(change) = subscription.next_image_change() {
+                assert!(
+                    change.end.is_some_and(|end| end.position.is_some()),
+                    "retired change must carry a positioned terminal seal: {change:?}"
+                );
+                collected.push(change);
+            }
+        }
+        if collected.len() >= expected_changes.len() {
+            break;
+        }
+        assert!(
+            ready_start.elapsed() < Duration::from_secs(30),
+            "expected {} positioned changes, got {collected:?}",
+            expected_changes.len()
+        );
+        let _ = rig.reading.do_work().unwrap();
+        drain_broadcast(&mut rig.observer, &mut records);
+        std::thread::yield_now();
+    }
+
+    // Step once more and drain to confirm no spurious extra changes or
+    // `PublicationClosed` events arrive.
+    let _ = rig.reading.do_work().unwrap();
+    {
+        let mut guard = client.lock().unwrap();
+        let (reader, subscription) = &mut *guard;
+        let _ = reader.poll();
+        let _ = subscription.poll(|_, _| {}, MessageLimit::new(8)).unwrap();
+        while let Some(change) = subscription.next_image_change() {
+            collected.push(change);
+        }
+    }
+    drain_broadcast(&mut rig.observer, &mut records);
+
+    {
+        let state = probe_state.lock().unwrap();
+        assert!(state.ran, "after-announce probe did not fire");
+        assert_eq!(state.image_count_before, Some(1));
+        assert_eq!(state.image_count_after, Some(0));
+        assert!(state.early_changes.is_empty());
+    }
+
+    let summary: Vec<_> = collected
+        .iter()
+        .map(|c| {
+            (
+                c.image_id,
+                c.available,
+                c.lane.get(),
+                c.end.map(|e| (e.reason, e.position.is_some())),
+            )
+        })
+        .collect();
+    let expected_summary: Vec<_> = expected_changes
+        .iter()
+        .map(|&(lane, reason)| (image_id, false, lane, Some((reason, true))))
+        .collect();
+    assert_eq!(summary, expected_summary);
+
+    let _ = assert_retire_broadcast_order(&records, image_reg, expected_closed);
+    assert_eq!(
+        rig.reading
+            .counters
+            .value(crate::counters::Event::StreamsRemoved),
+        removed_before + 4
+    );
+}
+
+/// karyos#1479: when a 4-lane UDP image retires cleanly (`remove_publication`),
+/// a client that polls `ImageUnavailable` and adopts it in the exact window
+/// right after `announce_image(..., false)` and before retirement completion
+/// observes the retirement held pending seal positioning, then receives a
+/// single collapsed clean lane-0 `EndOfStream` change with position once the
+/// lanes position, and observes `ImageUnavailable` before the 4 ordered
+/// `PublicationClosed` events in the broadcast.
+#[test]
+fn image_unavailable_is_not_announced_before_lanes_are_sealed_on_graceful_retirement() {
+    use karyos_protocol::cnc::CloseReason;
+    use karyos_sys::log_buffer::SealReason;
+
+    run_after_announce_retirement_probe(
+        1_000,
+        |_| {},
+        |rig| {
+            let publication = rig.publication.take().unwrap();
+            rig.publisher
+                .as_mut()
+                .unwrap()
+                .remove_publication(publication);
+        },
+        &[(0, SealReason::EndOfStream)],
+        &[
+            (0, CloseReason::EndOfStream),
+            (1, CloseReason::EndOfStream),
+            (2, CloseReason::EndOfStream),
+            (3, CloseReason::EndOfStream),
+        ],
+    );
+}
+
+/// karyos#1479: when a 4-lane UDP image retires abruptly (sender disappears
+/// and liveness expires, `complete == false`), a client adopting
+/// `ImageUnavailable` at the after-announce interleaving observes the
+/// retirement held pending seal positioning, then receives all 4 lanes sealed
+/// with positioned `ImageRetired` ends, and observes `ImageUnavailable`
+/// before the 4 ordered `PublicationClosed` events.
+#[test]
+fn image_unavailable_is_not_announced_before_lanes_are_sealed_on_abrupt_retirement() {
+    use karyos_protocol::cnc::CloseReason;
+    use karyos_sys::log_buffer::SealReason;
+
+    run_after_announce_retirement_probe(
+        500,
+        |_| {},
+        |rig| {
+            // Drop the publishing side without `remove_publication` so the
+            // image retires abruptly on liveness expiry.
+            rig.publication.take();
+            rig.publisher.take();
+            rig.writing.take();
+        },
+        &[
+            (0, SealReason::ImageRetired),
+            (1, SealReason::ImageRetired),
+            (2, SealReason::ImageRetired),
+            (3, SealReason::ImageRetired),
+        ],
+        &[
+            (0, CloseReason::ImageRetired),
+            (1, CloseReason::ImageRetired),
+            (2, CloseReason::ImageRetired),
+            (3, CloseReason::ImageRetired),
+        ],
+    );
+}
+
+/// karyos#1479: when some lanes of a 4-lane image were presealed before
+/// retirement, those lanes keep their first-writer seal reason and do not
+/// emit `PublicationClosed`, while the ordinary (previously active) lanes
+/// seal before `ImageUnavailable` and emit `PublicationClosed` in lane order
+/// after `ImageUnavailable`.
+#[test]
+fn presealed_lanes_keep_first_reason_and_skip_publication_closed_on_retirement() {
+    use karyos_protocol::cnc::CloseReason;
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::SealReason;
+
+    run_after_announce_retirement_probe(
+        1_000,
+        |rig| {
+            // Pre-seal lanes 1 and 3 with distinct first-writer reasons,
+            // leaving lanes 0 and 2 active.
+            rig.reading
+                .stream(rig.image_handle.lane(Lane::try_new(1).unwrap()).unwrap())
+                .unwrap()
+                .conductor
+                .seal_with_reason(SealReason::ScheduleViolation)
+                .unwrap();
+            rig.reading
+                .stream(rig.image_handle.lane(Lane::try_new(3).unwrap()).unwrap())
+                .unwrap()
+                .conductor
+                .seal_with_reason(SealReason::GuardClosed)
+                .unwrap();
+        },
+        |rig| {
+            let publication = rig.publication.take().unwrap();
+            rig.publisher
+                .as_mut()
+                .unwrap()
+                .remove_publication(publication);
+        },
+        &[
+            (0, SealReason::EndOfStream),
+            (1, SealReason::ScheduleViolation),
+            (2, SealReason::EndOfStream),
+            (3, SealReason::GuardClosed),
+        ],
+        &[(0, CloseReason::EndOfStream), (2, CloseReason::EndOfStream)],
+    );
+}
+
+/// karyos#1479 + karyos#1433: in a bounded deterministic schedule with no
+/// linger-time attach churn, a pre-attach control succeeds on both lane 0
+/// and a nonzero lane while the image is live; then in the single retirement
+/// duty step, `ImageUnavailable` and all 4 ordered `PublicationClosed` events
+/// are broadcast without response interleave, and both lane 0 and nonzero
+/// lane attach attempts enqueued right after `ImageUnavailable` are refused
+/// strictly after the last `PublicationClosed`.
+#[test]
+fn retired_image_unavailable_and_publication_closed_precede_attach_refusal() {
+    use karyos_client::link::ClientLink;
+    use karyos_protocol::cnc::{ChannelUri, CloseReason, Command, Response};
+    use karyos_sys::frame::Lane;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut rig = setup_four_lane_udp_image(1_000);
+    let image_reg = rig.image_handle.registration();
+    let port = rig.port;
+    let nonzero_lane = Lane::try_new(2).unwrap();
+
+    let (mut producer, consumer) = karyos_sys::command_ring::command_ring(1024).unwrap();
+    let link = Arc::new(ClientLink::new());
+    let _client = rig
+        .reading
+        .admit(consumer, Arc::clone(&link), None)
+        .unwrap();
+
+    write_cnc_command(
+        &mut producer,
+        Command::AddNetworkSubscription {
+            sequence: 1,
+            stream_id: 8,
+            role: SubscriberRole::Optional,
+            uri: ChannelUri::new(&format!("karyos:udp?endpoint=127.0.0.1:{port}|lanes=4")).unwrap(),
+        },
+    );
+    let mut records = Vec::new();
+    let mut parent = None;
+    for _ in 0..64 {
+        let _ = rig.reading.do_work().unwrap();
+        drain_broadcast(&mut rig.observer, &mut records);
+        parent = records.iter().find_map(|r| match r {
+            BroadcastRecord::Response(Response::NetworkSubscriptionReady {
+                request,
+                registration,
+                ..
+            }) if request.sequence == 1 => Some(*registration),
+            _ => None,
+        });
+        if parent.is_some() {
+            break;
+        }
+    }
+    let parent = parent.expect("parent network subscription must be ready");
+    records.clear();
+
+    // Pre-attach control: while the 4-lane image is live, attaching both
+    // lane 0 and a nonzero lane succeeds.
+    write_cnc_command(
+        &mut producer,
+        Command::AddImageSubscriptionOf {
+            sequence: 2,
+            image: image_reg,
+            parent,
+            lane: Lane::ZERO,
+        },
+    );
+    write_cnc_command(
+        &mut producer,
+        Command::AddImageSubscriptionOf {
+            sequence: 3,
+            image: image_reg,
+            parent,
+            lane: nonzero_lane,
+        },
+    );
+    let mut pre_granted = Vec::new();
+    for _ in 0..64 {
+        let _ = rig.reading.do_work().unwrap();
+        let prev_len = records.len();
+        drain_broadcast(&mut rig.observer, &mut records);
+        for rec in &records[prev_len..] {
+            if let BroadcastRecord::Response(Response::SubscriptionReady { request, key, .. }) = rec
+            {
+                drop(link.take(*key));
+                pre_granted.push(request.sequence);
+            }
+        }
+        if pre_granted.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        pre_granted,
+        [2, 3],
+        "pre-attach control must succeed on lane 0 and nonzero lane while image is live"
+    );
+    records.clear();
+
+    // Deterministic retirement schedule: do not spam attaches during linger.
+    // Instead, enqueue exactly one lane-0 attach and one nonzero-lane attach
+    // right after `ImageUnavailable` in the retirement duty step so the very
+    // next `serve_commands()` serves and refuses both.
+    let producer = Arc::new(Mutex::new(producer));
+    let probe_ran = Arc::new(AtomicBool::new(false));
+    let producer_probe = Arc::clone(&producer);
+    let probe_ran_hook = Arc::clone(&probe_ran);
+    rig.reading.set_after_retire_announce(move || {
+        probe_ran_hook.store(true, Ordering::Release);
+        let mut prod = producer_probe.lock().unwrap();
+        write_cnc_command(
+            &mut prod,
+            Command::AddImageSubscriptionOf {
+                sequence: 4,
+                image: image_reg,
+                parent,
+                lane: Lane::ZERO,
+            },
+        );
+        write_cnc_command(
+            &mut prod,
+            Command::AddImageSubscriptionOf {
+                sequence: 5,
+                image: image_reg,
+                parent,
+                lane: nonzero_lane,
+            },
+        );
+    });
+
+    let publication = rig.publication.take().unwrap();
+    rig.publisher
+        .as_mut()
+        .unwrap()
+        .remove_publication(publication);
+
+    let retire_start = std::time::Instant::now();
+    loop {
+        assert!(
+            retire_start.elapsed() < Duration::from_secs(30),
+            "image did not retire"
+        );
+        producer.lock().unwrap().beat().unwrap();
+        let _ = rig.writing.as_mut().unwrap().do_work().unwrap();
+        let _ = rig.reading.do_work().unwrap();
+        let _ = rig.publisher.as_mut().unwrap().poll();
+        drain_broadcast(&mut rig.observer, &mut records);
+        if probe_ran.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+
+    // Two deterministic duty steps serve the two queued post-retirement
+    // attaches (one command per client per `serve_commands` pass) and emit
+    // their `UnknownRegistration` refusals after the retirement broadcast.
+    for _ in 0..2 {
+        let _ = rig.reading.do_work().unwrap();
+        drain_broadcast(&mut rig.observer, &mut records);
+    }
+
+    assert!(probe_ran.load(Ordering::Acquire));
+    assert!(
+        !records.iter().any(|r| matches!(
+            r,
+            BroadcastRecord::Response(Response::SubscriptionReady { .. })
+        )),
+        "no attach may succeed once retirement starts: {records:?}"
+    );
+    let (_unavailable_at, last_closed) = assert_retire_broadcast_order(
+        &records,
+        image_reg,
+        &[
+            (0, CloseReason::EndOfStream),
+            (1, CloseReason::EndOfStream),
+            (2, CloseReason::EndOfStream),
+            (3, CloseReason::EndOfStream),
+        ],
+    );
+    let parent_unavailable_at = records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                BroadcastRecord::Event(Event::ImageUnavailable {
+                    registration,
+                    image,
+                    ..
+                }) if *registration == parent && *image == image_reg
+            )
+        })
+        .expect("parent ImageUnavailable must be emitted");
+    let lane0_refusal_at = records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                BroadcastRecord::Response(Response::Error {
+                    request,
+                    code: ErrorCode::UnknownRegistration,
+                    detail,
+                }) if request.sequence == 4 && *detail == parent
+            )
+        })
+        .expect("lane 0 attach refusal must occur");
+    let nonzero_refusal_at = records
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                BroadcastRecord::Response(Response::Error {
+                    request,
+                    code: ErrorCode::UnknownRegistration,
+                    detail,
+                }) if request.sequence == 5 && *detail == parent
+            )
+        })
+        .expect("nonzero lane attach refusal must occur");
+    assert!(
+        parent_unavailable_at < last_closed
+            && last_closed < lane0_refusal_at
+            && lane0_refusal_at < nonzero_refusal_at,
+        "expected parent ImageUnavailable ({parent_unavailable_at}) < last PublicationClosed ({last_closed}) < lane 0 refusal ({lane0_refusal_at}) < nonzero lane refusal ({nonzero_refusal_at})"
+    );
+}
+
+/// karyos#1491: a mismatched `lanes` count on a concurrent `karyos:ipc`
+/// publication request is refused with `LaneMismatch` and the configured
+/// cardinality as detail, without advancing `next_registration`.
+#[test]
+fn concurrent_ipc_lane_mismatch_consumes_no_registration() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::{
+        DEFAULT_CLAIM_DEADLINE, LogBufferConfig, LossPolicy, PublicationMode,
+    };
+    use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+    use karyos_sys::term::TermId;
+
+    use crate::embedded::{AggregateConfig, StreamConfig};
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let base = |stream_id: i32| StreamConfig {
+        buffer: LogBufferConfig {
+            term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+            spare_slots: 3,
+            max_subscribers: 4,
+            mtu: DEFAULT_MTU,
+            max_reserved: MIN_TERM_LENGTH / 8,
+            initial_term_id: TermId::new(0),
+            lane: Lane::ZERO,
+            session_id: stream_id,
+            stream_id,
+            claim_deadline: DEFAULT_CLAIM_DEADLINE,
+            publication: PublicationMode::Concurrent {
+                publishers: 2,
+                allow_non_lse: true,
+            },
+            schedule_capacity: 0,
+        },
+        allow_unconnected: false,
+        on_required_loss: LossPolicy::Hold,
+        conflation: None,
+    };
+    let _ = driver.add_stream(base(10)).unwrap();
+    let _ = driver
+        .add_aggregate(AggregateConfig {
+            stream: base(11),
+            quanta: vec![u64::from(DEFAULT_MTU) * 4; 2],
+        })
+        .unwrap();
+
+    let mut client = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+    let before = driver.next_registration;
+
+    let cases = [
+        (10, "karyos:ipc?lanes=2", 1u64),
+        (11, "karyos:ipc?lanes=1", 2u64),
+        (11, "karyos:ipc?lanes=4", 2u64),
+    ];
+    for (stream_id, uri, expected_detail) in cases {
+        let sequence = client
+            .add_network_concurrent_publication(uri, stream_id, false)
+            .unwrap();
+        run(
+            &mut [&mut driver],
+            &mut [&mut client],
+            &mut outcomes,
+            |seen, _| seen.iter().any(|(_, seq, _)| *seq == sequence),
+        );
+        assert!(
+            matches!(
+                take(&mut outcomes, sequence),
+                Outcome::Refused {
+                    code: ErrorCode::LaneMismatch,
+                    detail,
+                } if detail == expected_detail
+            ),
+            "{uri} on stream {stream_id}"
+        );
+        assert_eq!(
+            driver.next_registration, before,
+            "refusal for {uri} on stream {stream_id} must not consume a registration"
+        );
+    }
+}

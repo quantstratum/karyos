@@ -21,6 +21,13 @@
 //! Relaxed, and the client's consumed store weakened to Relaxed (a race on
 //! the witness: a slot rewritten while its record is read).
 //!
+//! A second model runs the shared ring's writer and reader
+//! (`karyos_sys::outcome_ring::shared`) with one handle. The writer writes
+//! two records and the handle's `OutcomesLost` without waiting for the
+//! client, whose handler unwinds on the first delivery of each record: the
+//! retry must deliver the same whole record, so the writer must not have
+//! reused its slot in between (karyos#1493).
+//!
 //! Run with `make loom`.
 
 #![cfg(loom)]
@@ -32,6 +39,9 @@
     reason = "a test model, as ADR-0007 allows in tests"
 )]
 
+use karyos_sys::outcome_ring::shared::{
+    self, SharedBinding, SharedOutcomeReader, SharedOutcomeWriter, SharedProduced, SharedRecord,
+};
 use karyos_sys::outcome_ring::{
     Binding, HEADER_WORDS, Kind, OutcomeReader, OutcomeWriter, Produced, RECORD_WORDS, Record,
     Witness, init, ring_words,
@@ -186,4 +196,87 @@ fn control_a_relaxed_consumed_load() {
 #[should_panic(expected = "Causality violation")]
 fn control_a_relaxed_consumed_store() {
     model(Variant::RelaxedStore);
+}
+
+/// The payload of the handler's intentional unwind.
+struct HandlerUnwind;
+
+#[test]
+fn a_shared_record_stays_pending_across_an_unwinding_handler() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        // One handle of quota 1 and no ranges: two slots, one of them the
+        // room for the handle's `OutcomesLost`.
+        let binding = SharedBinding {
+            messages: CAPACITY - 1,
+            ranges: 0,
+            guard_index: 0,
+            epoch: 2,
+            handles: 1,
+        };
+        assert_eq!(binding.capacity(), Some(CAPACITY));
+        let words = ring_words(usize::try_from(CAPACITY).unwrap()).unwrap();
+        let ring: Arc<Vec<AtomicU64>> = Arc::new((0..words).map(|_| AtomicU64::new(0)).collect());
+        shared::init(&ring, &binding).unwrap();
+        let consumed = Arc::new(AtomicU64::new(0));
+        let mut writer = SharedOutcomeWriter::new(&binding).unwrap();
+        assert_eq!(writer.attach(0), Ok(0));
+        let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+        assert!(reader.reserve(0, record(1).start));
+        let range = Record {
+            kind: Kind::Range,
+            ..record(2)
+        };
+        let client = {
+            let ring = Arc::clone(&ring);
+            let consumed = Arc::clone(&consumed);
+            thread::spawn(move || {
+                let mut unwound = None;
+                let mut next = 1;
+                while !reader.ended() {
+                    let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reader.poll(&ring.as_slice(), &consumed, 1, |sequence, read| {
+                            assert_eq!(sequence, next, "out of order");
+                            let SharedRecord::Delivered(read) = read else {
+                                panic!("lost record");
+                            };
+                            match unwound.take() {
+                                None => {
+                                    unwound = Some(read);
+                                    std::panic::resume_unwind(Box::new(HandlerUnwind));
+                                }
+                                Some(first) => assert_eq!(read, first, "changed record"),
+                            }
+                            match sequence {
+                                1 => assert_eq!(read, record(1), "torn record"),
+                                _ if read.kind == Kind::OutcomesLost => {}
+                                _ => assert_eq!(read, range, "torn record"),
+                            }
+                            next += 1;
+                        })
+                    }));
+                    match polled {
+                        Ok(read) => {
+                            let _ = read.unwrap();
+                        }
+                        Err(payload) if payload.is::<HandlerUnwind>() => {}
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    }
+                    assert_eq!(reader.outstanding(), usize::from(next == 1), "reservation");
+                    thread::yield_now();
+                }
+            })
+        };
+        // Nothing waits for the client: a record it left pending keeps its
+        // slot because the writer faults the handle instead.
+        let cells = [&*consumed];
+        assert_eq!(
+            writer.produce(&ring, &cells, record(1)),
+            Ok(SharedProduced::Written(1))
+        );
+        let _ = writer.produce(&ring, &cells, range).unwrap();
+        writer.abandon(&ring).unwrap();
+        client.join().unwrap();
+    });
 }
