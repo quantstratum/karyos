@@ -618,13 +618,14 @@ pub(super) fn emit_phase2_leader_sigkill(
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
     writeln!(
         stdout,
-        "{{\"event\":\"phase2_leader_sigkill\",\"trial\":{trial},\"seed\":{trial_seed},\"chosen_failpoint\":\"{}\",\"killed_node\":{},\"killed_pid\":{killed_pid},\"pre_kill_term\":{},\"pre_kill_identity\":{{\"term\":{},\"index\":{},\"op_id\":{}}},\"reply_enqueued_to_client\":false,\"routed_frames_for_k\":{routed_json},\"unrouted_peer_append_frames\":{},\"confirmed_signal\":{killed_sig},\"discarded_frames\":{discarded_frames}}}",
+        "{{\"event\":\"phase2_leader_sigkill\",\"trial\":{trial},\"seed\":{trial_seed},\"chosen_failpoint\":\"{}\",\"killed_node\":{},\"killed_pid\":{killed_pid},\"pre_kill_term\":{},\"pre_kill_identity\":{{\"term\":{},\"index\":{},\"op_id\":{}}},\"reply_enqueued_to_client\":{},\"routed_frames_for_k\":{routed_json},\"unrouted_peer_append_frames\":{},\"confirmed_signal\":{killed_sig},\"discarded_frames\":{discarded_frames}}}",
         pre_kill.failpoint.as_str(),
         pre_kill.leader,
         pre_kill.leader_term,
         pre_kill.op_identity.term,
         pre_kill.op_identity.index,
         pre_kill.op_identity.op_id,
+        pre_kill.reply_enqueued_to_client,
         pre_kill.unrouted_peer_append_frames,
     )
     .unwrap();
@@ -674,13 +675,14 @@ pub(super) fn emit_phase3_whole_cluster_sigkill(
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
     writeln!(
         stdout,
-        "{{\"event\":\"phase3_whole_cluster_sigkill\",\"trial\":{trial},\"seed\":{trial_seed},\"chosen_failpoint\":\"{}\",\"pre_kill_leader\":{},\"pre_kill_term\":{},\"pre_kill_identity\":{{\"term\":{},\"index\":{},\"op_id\":{}}},\"reply_enqueued_to_client\":false,\"routed_frames_for_k\":{routed_json},\"unrouted_peer_append_frames\":{},\"killed_pids\":[{},{},{}],\"confirmed_signals\":[{},{},{}]}}",
+        "{{\"event\":\"phase3_whole_cluster_sigkill\",\"trial\":{trial},\"seed\":{trial_seed},\"chosen_failpoint\":\"{}\",\"pre_kill_leader\":{},\"pre_kill_term\":{},\"pre_kill_identity\":{{\"term\":{},\"index\":{},\"op_id\":{}}},\"reply_enqueued_to_client\":{},\"routed_frames_for_k\":{routed_json},\"unrouted_peer_append_frames\":{},\"killed_pids\":[{},{},{}],\"confirmed_signals\":[{},{},{}]}}",
         pre_kill.failpoint.as_str(),
         pre_kill.leader,
         pre_kill.leader_term,
         pre_kill.op_identity.term,
         pre_kill.op_identity.index,
         pre_kill.op_identity.op_id,
+        pre_kill.reply_enqueued_to_client,
         pre_kill.unrouted_peer_append_frames,
         killed_all[0].0,
         killed_all[1].0,
@@ -855,6 +857,43 @@ mod tests {
                 reorders: 4,
                 fault_drops: 1,
             },
+        }
+    }
+
+    #[test]
+    fn kill_events_report_the_captured_reply_and_routing_state() {
+        let capture = PreKillCapture {
+            failpoint: LeaderKillFailpoint::PreReplicationKill,
+            leader: 0,
+            leader_term: 2,
+            op_identity: OpIdentity {
+                term: 2,
+                index: 7,
+                op_id: 3,
+            },
+            expected_tag: 33,
+            held_reply: None,
+            reply_enqueued_to_client: true,
+            routed_frames_for_k: Some(2),
+            unrouted_peer_append_frames: 1,
+            dumps: Vec::new(),
+        };
+        let mut leader_kill = Vec::new();
+        emit_phase2_leader_sigkill(&mut leader_kill, 0, 1, &capture, 10, 9, 0);
+        let mut whole_kill = Vec::new();
+        emit_phase3_whole_cluster_sigkill(
+            &mut whole_kill,
+            0,
+            1,
+            &capture,
+            [(10, 9), (11, 9), (12, 9)],
+        );
+        for event in [leader_kill, whole_kill] {
+            let text = String::from_utf8(event).unwrap();
+            assert!(
+                text.contains("\"reply_enqueued_to_client\":true,\"routed_frames_for_k\":2"),
+                "{text}"
+            );
         }
     }
 

@@ -180,36 +180,46 @@
 //!   provided by the coordinator; unset or invalid values are reported as
 //!   `"unknown"`.
 //!
-//! **Safe filtering and invocation:**
-//! - Regular in-memory unit tests only (no child processes, no signals;
-//!   `KARYOS_PROCESS_PROBE` unset):
+//! The run stops with a failure once it exceeds its wall budget: 180 s plus
+//! half a second for each operation per phase and trial (220 s for 20 trials
+//! of 4 operations).
+//!
+//! **Prerequisites:**
+//! - macOS or Linux, the toolchain of `rust-toolchain.toml` and the committed
+//!   `Cargo.lock`. No network, container, privilege or extra tool is needed.
+//! - A clean checkout (`git status --porcelain` prints nothing): the probe
+//!   reports the revision it is given and cannot check it against the sources.
+//! - `TMPDIR` naming a private, empty directory on a real disk. A `tmpfs`
+//!   would keep the logs in memory. The run leaves it empty when it passes.
+//!
+//! **Unit tests** (the evidence checker and its negative controls; the kill
+//! checks also start a few short lived `sh` and `cat` children):
 //! ```text
-//! CARGO_BUILD_JOBS=2 \
-//!   cargo test --locked --offline -p karyos-cluster --test physical_process_probe
+//! cargo test --locked -p karyos-cluster --test physical_process_probe
 //! ```
-//! - Always filter the ignored probe with `--exact physical_process_sigkill_probe`
-//!   (never run `--ignored` unfiltered) so `physical_process_probe_child_worker`
-//!   is never invoked directly.
-//! - Quick 2-trial smoke run:
+//!
+//! **Full 20-trial run.** Keep the whole log as raw evidence. Use fewer trials
+//! for a smoke run. Repeat with `RUST_TEST_THREADS=1` to cover the serial
+//! libtest banner. Always pass `--exact physical_process_sigkill_probe`: the
+//! other ignored entry is the child worker and refuses to run on its own.
 //! ```text
-//! CARGO_BUILD_JOBS=2 \
-//!   KARYOS_PROCESS_PROBE=1 \
-//!   KARYOS_PROCESS_PROBE_TRIALS=2 \
-//!   KARYOS_PROCESS_PROBE_OPS_PER_PHASE=4 \
-//!   KARYOS_PROCESS_PROBE_SEED=0x5ced0001 \
-//!   cargo test -p karyos-cluster --release --locked --test physical_process_probe \
-//!   -- --ignored --exact physical_process_sigkill_probe --nocapture
-//! ```
-//! - Full 20-trial diagnostic run (with optional coordinator-supplied revision):
-//! ```text
-//! CARGO_BUILD_JOBS=2 \
+//! mkdir -m 700 /path/on/disk/probe-tmp
+//! TMPDIR=/path/on/disk/probe-tmp \
 //!   KARYOS_PROCESS_PROBE=1 \
 //!   KARYOS_PROCESS_PROBE_TRIALS=20 \
 //!   KARYOS_PROCESS_PROBE_OPS_PER_PHASE=4 \
-//!   KARYOS_PROCESS_PROBE_SEED=0x00150001 \
-//!   KARYOS_PROCESS_PROBE_REVISION=<40-hex-git-hash> \
-//!   cargo test -p karyos-cluster --release --locked --test physical_process_probe \
-//!   -- --ignored --exact physical_process_sigkill_probe --nocapture
+//!   KARYOS_PROCESS_PROBE_SEED=0x5ced0001 \
+//!   KARYOS_PROCESS_PROBE_REVISION="$(git rev-parse HEAD)" \
+//!   cargo test --release --locked -p karyos-cluster --test physical_process_probe \
+//!   -- --ignored --exact physical_process_sigkill_probe --nocapture > probe.log 2>&1
+//! ```
+//!
+//! **Comparing two runs.** Runs of one revision, seed, trial count and
+//! operation count must be equal once the host names, the process identifiers
+//! and the two checksums that cover process identifiers are removed. Apply this
+//! to each log and `diff` the results:
+//! ```text
+//! grep '^{' probe.log | sed -E 's/"(os|arch|parent_pid|child_pids|killed_pids?|reopened_pids?|(phase3_)?pre_retry_snapshot_hash)":("[^"]*"|\[[^]]*\]|[0-9]+),//g'
 //! ```
 
 #![allow(

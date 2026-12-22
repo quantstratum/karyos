@@ -2279,6 +2279,42 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_whose_reply_or_frames_escaped_the_failpoint_is_rejected() {
+        let (op1, op2, _) = base_ops_and_ledger();
+        let leaderless = make_dump(1, 2, false, vec![op1, op2]);
+        let k = leaderless.status.received.unwrap() + 1;
+        let mut leader = make_dump(0, 2, true, vec![op1, op2]);
+        leader.status.received = Some(k);
+        let capture = PreKillCapture {
+            failpoint: LeaderKillFailpoint::PreReplicationKill,
+            leader: 0,
+            leader_term: 2,
+            op_identity: OpIdentity {
+                term: 2,
+                index: k,
+                op_id: 3,
+            },
+            expected_tag: 33,
+            held_reply: None,
+            reply_enqueued_to_client: false,
+            routed_frames_for_k: Some(0),
+            unrouted_peer_append_frames: 2,
+            dumps: vec![leader, leaderless, make_dump(2, 2, false, vec![op1, op2])],
+        };
+        assert_eq!(verify_pre_kill_capture(&capture, 2), Ok(()));
+
+        let mut replied = capture.clone();
+        replied.reply_enqueued_to_client = true;
+        let err = verify_pre_kill_capture(&replied, 2).unwrap_err();
+        assert!(err.contains("enqueued to client"), "unexpected err: {err}");
+
+        let mut routed = capture;
+        routed.routed_frames_for_k = Some(1);
+        let err = verify_pre_kill_capture(&routed, 2).unwrap_err();
+        assert!(err.contains("0 routed frames"), "unexpected err: {err}");
+    }
+
+    #[test]
     fn adjudicate_ledger_rejects_empty_identities_for_nonempty_history_and_bad_node_ids() {
         let (op1, op2, ledger) = base_ops_and_ledger();
         let valid_dumps = vec![

@@ -212,6 +212,7 @@ pub(super) struct ProcessClusterHost {
     fault_drop_budget: u64,
     dropped_to_absent: u64,
     pub(super) redirects_observed: u64,
+    kills_issued: u64,
 }
 
 impl ProcessClusterHost {
@@ -301,6 +302,7 @@ impl ProcessClusterHost {
             fault_drop_budget,
             dropped_to_absent: 0,
             redirects_observed: 0,
+            kills_issued: 0,
         }
     }
 
@@ -310,6 +312,22 @@ impl ProcessClusterHost {
 
     pub(super) fn reorders_enabled(&self) -> bool {
         self.reorders_enabled
+    }
+
+    /// `SIGKILL`s this host has sent to its own children.
+    pub(super) fn kills_issued(&self) -> u64 {
+        self.kills_issued
+    }
+
+    /// Whether any reply has reached the client side of the hub.
+    pub(super) fn client_reply_pending(&self) -> bool {
+        !self.client_inbox.is_empty()
+    }
+
+    /// Frames accepted for routing and not delivered yet. A step drains the
+    /// queue, so between steps every routed frame would still be counted here.
+    pub(super) fn pending_routes(&self) -> usize {
+        self.queue.len()
     }
 
     pub(super) fn pids(&self) -> [Option<u32>; SERVERS as usize] {
@@ -1474,6 +1492,7 @@ impl ProcessClusterHost {
             .take()
             .unwrap_or_else(|| panic!("node {id} already stopped"));
         proc.send_sigkill_only();
+        self.kills_issued = self.kills_issued.checked_add(1).unwrap();
         let (pid, sig) = proc.wait_and_verify_sigkill();
 
         let before_q = self.queue.len();
@@ -1501,6 +1520,7 @@ impl ProcessClusterHost {
         // Issue SIGKILL to all three without waiting between kills.
         for proc in &mut procs {
             proc.send_sigkill_only();
+            self.kills_issued = self.kills_issued.checked_add(1).unwrap();
         }
         // Reap and verify signal == 9 for all three.
         let mut results = [(0u32, 0i32); SERVERS as usize];

@@ -1608,7 +1608,8 @@ impl Drop for ChildProcess {
 }
 
 // ============================================================================
-// Focused in-memory unit tests (no OS processes, no signals, no long sleeps)
+// Focused unit tests. Only the kill checks start processes: a short lived
+// `sh` or `cat` child each, signaled through its own handle.
 // ============================================================================
 
 #[cfg(test)]
@@ -1701,6 +1702,106 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.path);
             }
         }
+    }
+
+    /// Wraps a real child without the IPC helper threads, so the kill and
+    /// termination checks run against a status the operating system reports.
+    #[cfg(unix)]
+    fn child_process_for(command: &mut Command) -> ChildProcess {
+        let child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = OwnedChild::new(child, std::process::id());
+        let pid = child.expected_pid;
+        ChildProcess {
+            node_id: 0,
+            pid,
+            nonce: 0,
+            child,
+            writer: None,
+            stdout_rx: None,
+            stdout_stats: Arc::new(StdoutReaderStats::new()),
+            stdout_thread: None,
+            stderr_thread: None,
+            handshake_done: false,
+            completed_calls: 0,
+            last_status: NodeStatus {
+                pid,
+                node_id: 0,
+                is_up: false,
+                halted: false,
+                early_sends: 0,
+                term: 0,
+                leads: false,
+                received: None,
+                committed: None,
+                applied: None,
+                apply_count: 0,
+                gate_dropped: 0,
+            },
+            pre_open_manifest_hash: 0,
+        }
+    }
+
+    #[cfg(unix)]
+    fn panic_text(f: impl FnOnce()) -> String {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+            .expect_err("the check must refuse");
+        payload.downcast_ref::<String>().unwrap().clone()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_live_owned_child_is_reported_killed_with_its_pid_and_signal() {
+        // `cat` lives until its stdin closes, and the handle keeps it open.
+        let mut proc = child_process_for(&mut Command::new("cat"));
+        let pid = proc.pid;
+        proc.send_sigkill_only();
+        assert_eq!(proc.wait_and_verify_sigkill(), (pid, SIGKILL_SIGNAL));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_that_ended_without_sigkill_is_never_reported_as_killed() {
+        for (script, status) in [
+            ("exit 0", "unix_wait_status(0)"),
+            ("kill -TERM $$", "unix_wait_status(15)"),
+        ] {
+            let mut proc = child_process_for(Command::new("sh").args(["-c", script]));
+            let text = panic_text(|| {
+                proc.wait_and_verify_sigkill();
+            });
+            assert!(
+                text.contains("expected SIGKILL (signal 9)") && text.contains(status),
+                "{script}: {text}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_child_and_a_foreign_pid_are_not_signaled() {
+        // Exited but not reaped yet: the kill is refused, not reported.
+        let mut exited = child_process_for(Command::new("sh").args(["-c", "exit 0"]));
+        let deadline = Instant::now() + CHILD_WAIT_TIMEOUT;
+        while exited.child.peek_state_label() == "alive" {
+            assert!(Instant::now() < deadline, "sh did not exit");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let text = panic_text(|| exited.send_sigkill_only());
+        assert!(text.contains("already-exited child"), "{text}");
+
+        // A handle whose pid is not the one recorded at spawn is left alone.
+        let mut foreign = child_process_for(&mut Command::new("cat"));
+        let own_pid = foreign.child.expected_pid;
+        foreign.child.expected_pid = own_pid + 1;
+        let text = panic_text(|| foreign.send_sigkill_only());
+        assert!(text.contains("mismatched child handle pid"), "{text}");
+        assert_eq!(foreign.child.peek_state_label(), "alive");
+        foreign.child.expected_pid = own_pid;
     }
 
     #[test]

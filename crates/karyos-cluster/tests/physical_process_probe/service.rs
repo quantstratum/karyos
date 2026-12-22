@@ -32,7 +32,8 @@ const SEGMENT_LENGTH: u32 = 65_536;
 pub(super) const COMMAND_BYTES: usize = 16;
 pub(super) const REPLY_BYTES: usize = 16;
 
-pub(super) const GLOBAL_TEST_BUDGET: Duration = Duration::from_secs(180);
+/// Wall time every run may use, before the share of the requested operations.
+const BASE_WALL_BUDGET_SECS: u64 = 180;
 pub(super) const FNV1A_EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
 
 const ENV_OPT_IN: &str = "KARYOS_PROCESS_PROBE";
@@ -143,6 +144,14 @@ impl ProbeConfig {
             seed,
             source_revision,
         }
+    }
+
+    /// Wall time the whole run may use: a fixed part plus half a second for
+    /// each operation requested per phase and trial. Bounded, because both
+    /// factors are.
+    pub(super) fn wall_budget(&self) -> Duration {
+        let ops = u64::try_from(self.trials).unwrap() * self.ops_per_phase;
+        Duration::from_secs(BASE_WALL_BUDGET_SECS + ops / 2)
     }
 }
 
@@ -778,6 +787,25 @@ impl Drop for TrialDirs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_budget_grows_with_the_requested_operations() {
+        let budget = |trials, ops_per_phase| {
+            ProbeConfig {
+                trials,
+                ops_per_phase,
+                seed: 1,
+                source_revision: UNKNOWN_REVISION.to_owned(),
+            }
+            .wall_budget()
+        };
+        assert_eq!(budget(1, 1), Duration::from_secs(180));
+        assert_eq!(budget(20, 4), Duration::from_secs(220));
+        assert_eq!(
+            budget(MAX_TRIALS, MAX_OPS_PER_PHASE),
+            Duration::from_secs(820)
+        );
+    }
 
     #[test]
     fn parse_source_revision_accepts_only_40_hex_and_defaults_to_unknown() {

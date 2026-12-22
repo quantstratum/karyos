@@ -35,10 +35,9 @@ use super::report::{
     emit_phase4_trial_complete, emit_probe_failure, emit_summary,
 };
 use super::service::{
-    AppliedOp, CLIENT, EntryKind, FNV1A_EMPTY, GLOBAL_TEST_BUDGET, NO_FAULT_BASELINE_OPS,
-    OpIdentity, ProbeConfig, REPLY_BYTES, SERVERS, SplitMix64, TrialDirs, baseline_seed_for,
-    cluster_id_for_trial, decode_reply, encode_command, make_tag, next_unique_nonce,
-    trial_seed_for,
+    AppliedOp, CLIENT, EntryKind, FNV1A_EMPTY, NO_FAULT_BASELINE_OPS, OpIdentity, ProbeConfig,
+    REPLY_BYTES, SERVERS, SplitMix64, TrialDirs, baseline_seed_for, cluster_id_for_trial,
+    decode_reply, encode_command, make_tag, next_unique_nonce, trial_seed_for,
 };
 use super::verify::{
     CoordinatorLedger, FrozenPreRetrySnapshot, LeaderKillFailpoint, NoFaultBaselineTracker,
@@ -704,6 +703,7 @@ fn run_no_fault_baseline(
         });
 
     let acked_ops = ledger.acked_count();
+    let kills_issued = host.kills_issued();
     host.shutdown_all_cleanly();
     drop(host);
     dirs.cleanup_checked()
@@ -716,7 +716,7 @@ fn run_no_fault_baseline(
         term,
         fault_drop_budget,
         reorders_enabled,
-        kills_issued: 0,
+        kills_issued,
         acked_ops,
         retry_count,
         dedup_retained_count,
@@ -899,7 +899,7 @@ fn run_trial(
                 op_identity,
                 expected_tag: ambig_tag,
                 held_reply: Some(held_reply.clone()),
-                reply_enqueued_to_client: false,
+                reply_enqueued_to_client: host.client_reply_pending(),
                 routed_frames_for_k: None,
                 unrouted_peer_append_frames: 0,
                 dumps,
@@ -928,8 +928,8 @@ fn run_trial(
                 op_identity,
                 expected_tag: ambig_tag,
                 held_reply: None,
-                reply_enqueued_to_client: false,
-                routed_frames_for_k: Some(0),
+                reply_enqueued_to_client: host.client_reply_pending(),
+                routed_frames_for_k: Some(host.pending_routes()),
                 unrouted_peer_append_frames: unrouted_frames,
                 dumps,
             };
@@ -1140,7 +1140,7 @@ fn run_trial(
                 op_identity,
                 expected_tag: whole_ambig_tag,
                 held_reply: Some(held_reply.clone()),
-                reply_enqueued_to_client: false,
+                reply_enqueued_to_client: host.client_reply_pending(),
                 routed_frames_for_k: None,
                 unrouted_peer_append_frames: 0,
                 dumps,
@@ -1174,8 +1174,8 @@ fn run_trial(
                 op_identity,
                 expected_tag: whole_ambig_tag,
                 held_reply: None,
-                reply_enqueued_to_client: false,
-                routed_frames_for_k: Some(0),
+                reply_enqueued_to_client: host.client_reply_pending(),
+                routed_frames_for_k: Some(host.pending_routes()),
                 unrouted_peer_append_frames: unrouted_frames,
                 dumps,
             };
@@ -1474,7 +1474,7 @@ fn run_probe_with<W, B, F>(
 
 pub(super) fn run_probe() {
     let cfg = ProbeConfig::from_env();
-    let global_deadline = Instant::now() + GLOBAL_TEST_BUDGET;
+    let global_deadline = Instant::now() + cfg.wall_budget();
     let mut stdout = std::io::stdout().lock();
     run_probe_with(
         &cfg,
