@@ -13,7 +13,13 @@
 #
 # The caller makes the old worktree (git worktree add <path> <tag>); this
 # script only reads it. Cases, each in both directions where it has two:
-#   admission  a client of one build attaching to the other's karyosd
+#   admission  a client of one build attaching to the other's karyosd: the
+#              Rust facade's, then a C one of the same build
+#              (scripts/compat-probe/c_connect.c), which must agree, and
+#              which on a refusal must hold no handle and no region
+#              (karyos#1497). Each build's C client on its own karyosd is
+#              the control. A build whose header has no
+#              karyos_client_connect runs the Rust client alone
 #   frame      a karyos:udp publication on one build's karyosd and a
 #              subscription on the other's, on loopback (the same frame
 #              version on both: R-CORE-36's case)
@@ -169,6 +175,31 @@ for pair in "new old" "old new"; do
     set -- "$a" "$b"
     line="$(probe "$1" attach "/tmp/d-$2")"
     check admission "$1" "$2" "$(attach_outcome "$line")" "$line"
+done
+
+# The C client of each build, on its own driver as the control, then on the
+# other's.
+for pair in "new new" "old old" "new old" "old new"; do
+    read -r a b <<<"$pair"
+    set -- "$a" "$b"
+    header="/$1/crates/karyos-ffi/include"
+    if ! grep -q 'karyos_client_connect(' "$header/karyos.h"; then
+        printf '%-10s %-14s -> %-14s %s\n' admission "$(name "$1")" "$(name "$2")" \
+            "not run: no karyos_client_connect in this header"
+        continue
+    fi
+    client="/tmp/c-connect-$1"
+    cc -std=c11 -Wall -Werror -I"$header" /new/scripts/compat-probe/c_connect.c -o "$client" \
+        -L"/target/$1/release" -lkaryos_ffi -Wl,-rpath,"/target/$1/release"
+    line="$("$client" "/tmp/d-$2")"
+    outcome="$(attach_outcome "$line")"
+    if [ "$1" = "$2" ]; then
+        printf '%-10s %-14s -> %-14s %-12s %s  [C: %s]\n' admission "$(name "$1")" \
+            "$(name "$2")" "$outcome" "control" "$line"
+        [ "$outcome" = interoperate ] || failures=$((failures + 1))
+    else
+        check admission "$1" "$2" "$outcome" "C: $line"
+    fi
 done
 
 # Frame: a publication on one build's driver, a subscription on the

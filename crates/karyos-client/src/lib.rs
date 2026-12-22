@@ -93,7 +93,7 @@ pub use karyos_protocol::frame::TraceExtension;
 /// with `AttachError::IncompatibleVersion`, naming its own. Written out,
 /// not aliased, so a protocol change has to update the public value on
 /// purpose; it is asserted equal at compile time.
-pub const PROTOCOL_VERSION: u64 = 7;
+pub const PROTOCOL_VERSION: u64 = 8;
 const _: () = assert!(PROTOCOL_VERSION == karyos_protocol::admission::VERSION);
 /// The borrowed roles `PublicationRoles::roles` returns (karyos#1357).
 pub use karyos_protocol::roles::Roles;

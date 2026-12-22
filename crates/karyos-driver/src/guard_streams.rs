@@ -24,7 +24,7 @@
 //!   `OutcomesLost`.
 //! - **Concurrent streams (ADR-0092).** A concurrent stream is guarded
 //!   with `H` handle slots, its publisher slot count. Its first guarded
-//!   handle creates one shared outcome ring (layout version 3) bound to
+//!   handle creates one shared outcome ring (layout version 4) bound to
 //!   the guard's open epoch and to that handle's client; a handle of any
 //!   other client is refused (`GC-7-client`), and one beyond `H` too. The
 //!   walker writes every record into the shared ring through one

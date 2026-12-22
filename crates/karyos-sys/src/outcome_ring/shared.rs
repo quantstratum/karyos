@@ -5,9 +5,13 @@
 //! karyos/design/guards-and-abort.md`, "Concurrent guarded and scheduled
 //! publications (GC-7 lifted)").
 //!
-//! - **Layout version 3.** Header words 0 to 13 keep their version 2
+//! - **Layout version 4.** Header words 0 to 13 keep their version 2
 //!   meanings, word 2 being each handle's message quota `C_m`; word 14 is
-//!   the handle slot count `H`. The ring holds `H * C_m + C_r + H` records.
+//!   the handle slot count `H` and word 15 is zero. The ring holds
+//!   `H * C_m + C_r + H` records. Version 3 had the same words without the
+//!   slot reuse protocol below, so neither side of it may share a ring
+//!   with this one (ADR-0141): admission protocol 8 refuses such a peer
+//!   before anything is mapped, and the version word is the second check.
 //! - **One client.** Every handle of the incarnation belongs to one client
 //!   (ADR-0092 decision 2); the driver enforces that at admission, not here.
 //! - **Room budget.** An ordinary record is written while fewer than
@@ -28,16 +32,37 @@
 //!   others may lap it: a reader that finds a later round's record in the
 //!   slot it expects was faulted, and its stream ends there as at its
 //!   overwritten `OutcomesLost` record, the lost count unknown.
+//! - **Slot reuse (ADR-0141, karyos#1497).** A faulted handle can still be
+//!   copying a record when the writer reuses its slot. So the writer, on
+//!   every reuse, first stores 0 to the slot's head (Relaxed), then runs a
+//!   Release fence, then stores the fields (Relaxed) and publishes the
+//!   sequence (Release). The first use of a slot replaces nothing and needs
+//!   neither the 0 nor the fence. The reader loads the head (Acquire),
+//!   copies the fields (Relaxed), runs an Acquire fence and loads the head
+//!   again (Relaxed): only the expected sequence both times makes the copy
+//!   a record.
+//!   - The first load synchronizes with the publication of that sequence,
+//!     so no field comes from an earlier use of the slot.
+//!   - A field from a later use was stored after the writer's fence and
+//!     loaded before the reader's, so the fences synchronize and the second
+//!     load sees the 0 or something later, never the expected sequence,
+//!     which is published once.
+//!   - A head of 0 at the first load is a record not written yet, or one
+//!     being written: the poll stops there, with nothing consumed, and
+//!     never waits. At the second load it says the handle was lapped.
 
 use super::{
     CAPACITY, EPOCH, GUARD_INDEX, HEADER_WORDS, Kind, LOST_UNKNOWN, MESSAGES, OutcomeError, RANGES,
-    Record, VERSION, check_layout, slot_base, write_shared,
+    RECORD_WORDS, Record, VERSION, check_layout, slot_base,
 };
 use crate::load_words::LoadWords;
-use crate::sync::{AtomicU64, Ordering};
+use crate::sync::{AtomicU64, Ordering, fence};
 
-/// The shared ring's layout version.
-pub const SHARED_OUTCOME_LAYOUT_VERSION: u64 = 3;
+/// The shared ring's layout version: 4 since karyos#1497 (ADR-0141), whose
+/// writer invalidates a slot before it reuses it and whose reader checks
+/// the slot again after it copied it. Version 3, of 0.1.0-alpha.8 and
+/// before, has the same words and neither step.
+pub const SHARED_OUTCOME_LAYOUT_VERSION: u64 = 4;
 /// Header word: `H`, the handle slot count.
 pub const HANDLES: usize = 14;
 /// The most handle slots a shared ring has.
@@ -47,6 +72,54 @@ const HANDLE_SHIFT: u32 = 32;
 const HANDLE_MASK: u64 = 0xFF << HANDLE_SHIFT;
 
 const _: () = assert!(HANDLES > super::REINCARNATED_AT && HANDLES < HEADER_WORDS);
+
+/// The steps of the slot reuse protocol (module documentation), each of
+/// which a Loom control leaves out.
+mod reuse {
+    /// One step. Without it, a wrong record is delivered as a right one:
+    /// `tests/loom_shared_outcome_ring.rs` shows it for each.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReuseStep {
+        /// The writer's store of 0 to the head of a slot it reuses.
+        Invalidation,
+        /// The writer's Release fence after that store.
+        ReleaseFence,
+        /// The Release ordering of the writer's store of the sequence.
+        PublishRelease,
+        /// The Acquire ordering of the reader's first load of the head.
+        InitialAcquire,
+        /// The reader's Acquire fence before it loads the head again.
+        AcquireFence,
+    }
+
+    /// The steps in force: all of them, except the one a Loom control
+    /// leaves out. Empty in every other build, so the controls run the
+    /// statements production runs.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct ReuseSteps {
+        #[cfg(loom)]
+        pub(super) omitted: Option<ReuseStep>,
+    }
+
+    impl ReuseSteps {
+        #[cfg(loom)]
+        pub(super) fn runs(self, step: ReuseStep) -> bool {
+            self.omitted != Some(step)
+        }
+
+        #[cfg(not(loom))]
+        #[inline]
+        pub(super) const fn runs(self, _: ReuseStep) -> bool {
+            true
+        }
+    }
+}
+#[cfg(loom)]
+#[doc(hidden)]
+pub use reuse::ReuseStep;
+#[cfg(not(loom))]
+use reuse::ReuseStep;
+use reuse::ReuseSteps;
 
 /// What a shared ring's header says of its incarnation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,7 +193,7 @@ pub fn init(ring: &[AtomicU64], binding: &SharedBinding) -> Result<(), OutcomeEr
 }
 
 /// The binding a shared ring's header names, checked for a client given
-/// `guard_words` guard words: version 3, the slot count `H * C_m + C_r +
+/// `guard_words` guard words: version 4, the slot count `H * C_m + C_r +
 /// H`, the guard's index within them and an open epoch.
 ///
 /// # Errors
@@ -167,6 +240,45 @@ fn lost_fields(slot: u64) -> Option<[u64; 7]> {
     Some([lost_word1(slot)?, 0, 0, 0, 0, 0, LOST_UNKNOWN])
 }
 
+/// Stores the record `sequence`. A slot used before is invalidated first,
+/// so that a lapped reader still copying the record it held cannot take
+/// any of the new fields for it (module documentation).
+fn write_shared(
+    ring: &[AtomicU64],
+    capacity: u64,
+    sequence: u64,
+    fields: [u64; 7],
+    steps: ReuseSteps,
+) -> bool {
+    let Some(base) = slot_base(capacity, sequence) else {
+        return false;
+    };
+    let Some([head, rest @ ..]) = base
+        .checked_add(RECORD_WORDS)
+        .and_then(|end| ring.get(base..end))
+    else {
+        return false;
+    };
+    if sequence > capacity {
+        if steps.runs(ReuseStep::Invalidation) {
+            head.store(0, Ordering::Relaxed);
+        }
+        if steps.runs(ReuseStep::ReleaseFence) {
+            fence(Ordering::Release);
+        }
+    }
+    for (word, value) in rest.iter().zip(fields) {
+        word.store(value, Ordering::Relaxed);
+    }
+    let publish = if steps.runs(ReuseStep::PublishRelease) {
+        Ordering::Release
+    } else {
+        Ordering::Relaxed
+    };
+    head.store(sequence, publish);
+    true
+}
+
 /// One handle's state in the writer.
 #[derive(Debug, Clone, Copy, Default)]
 struct HandleState {
@@ -205,6 +317,7 @@ pub struct SharedOutcomeWriter {
     handles: Vec<HandleState>,
     /// Records counted while no handle was live.
     unread: u64,
+    steps: ReuseSteps,
 }
 
 impl SharedOutcomeWriter {
@@ -229,7 +342,17 @@ impl SharedOutcomeWriter {
             written: 0,
             handles,
             unread: 0,
+            steps: ReuseSteps::default(),
         })
+    }
+
+    /// Loom only: a negative control's writer, without `step`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_step(mut self, step: ReuseStep) -> Self {
+        self.steps.omitted = Some(step);
+        self
     }
 
     /// Admits handle `slot`, whose consumed count starts at the last
@@ -334,7 +457,7 @@ impl SharedOutcomeWriter {
             // most `written`.
             if self.written - minimum < self.ordinary_bound {
                 let sequence = self.written.checked_add(1).ok_or(OutcomeError::Exhausted)?;
-                if !write_shared(ring, self.capacity, sequence, fields) {
+                if !write_shared(ring, self.capacity, sequence, fields, self.steps) {
                     return Err(OutcomeError::Layout);
                 }
                 self.written = sequence;
@@ -409,7 +532,7 @@ impl SharedOutcomeWriter {
             .and_then(lost_fields)
             .ok_or(OutcomeError::Layout)?;
         let sequence = self.written.checked_add(1).ok_or(OutcomeError::Exhausted)?;
-        if !write_shared(ring, self.capacity, sequence, fields) {
+        if !write_shared(ring, self.capacity, sequence, fields, self.steps) {
             return Err(OutcomeError::Layout);
         }
         self.written = sequence;
@@ -473,6 +596,7 @@ pub struct SharedOutcomeReader {
     /// sequence exists. Independent of `ended`, which is reserved for this
     /// handle's terminal `OutcomesLost` event.
     exhausted: bool,
+    steps: ReuseSteps,
 }
 
 impl SharedOutcomeReader {
@@ -528,7 +652,17 @@ impl SharedOutcomeReader {
             next: after.checked_add(1).ok_or(OutcomeError::Exhausted)?,
             ended: false,
             exhausted: false,
+            steps: ReuseSteps::default(),
         })
+    }
+
+    /// Loom only: a negative control's reader, without `step`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn without_step(mut self, step: ReuseStep) -> Self {
+        self.steps.omitted = Some(step);
+        self
     }
 
     /// Records a block this handle reserved at `start` on `lane`; `false`
@@ -563,6 +697,8 @@ impl SharedOutcomeReader {
     /// record while that slot has not been overwritten, or a synthetic
     /// terminal `OutcomesLost` with an unknown lost count if this handle
     /// was faulted and lapped before the retry (ADR-0092 decision 7).
+    /// While the writer is still writing over that slot, a poll reads
+    /// nothing.
     /// Returns how many were read.
     ///
     /// A zero `limit` does nothing and returns `Ok(0)`.
@@ -604,7 +740,12 @@ impl SharedOutcomeReader {
             let sequence = self.next;
             let corrupt = OutcomeError::Corrupt { sequence };
             let base = slot_base(self.capacity, sequence).ok_or(corrupt)?;
-            let head1 = ring.load_acquire(base).ok_or(corrupt)?;
+            let head1 = if self.steps.runs(ReuseStep::InitialAcquire) {
+                ring.load_acquire(base)
+            } else {
+                ring.load(base)
+            }
+            .ok_or(corrupt)?;
             if head1 != sequence {
                 if head1 == 0
                     || sequence
@@ -634,9 +775,13 @@ impl SharedOutcomeReader {
                 *field = ring.load(word).ok_or(corrupt)?;
                 on_probe(index);
             }
-            crate::sync::fence(Ordering::Acquire);
-            let head2 = ring.load_acquire(base).ok_or(corrupt)?;
+            if self.steps.runs(ReuseStep::AcquireFence) {
+                fence(Ordering::Acquire);
+            }
+            let head2 = ring.load(base).ok_or(corrupt)?;
             if head2 != sequence {
+                // The slot was reused during the copy, which is discarded:
+                // lapped, as above. Anything else was never written there.
                 if head2 == 0
                     || (head2 > sequence && (head2 - sequence).is_multiple_of(self.capacity))
                 {

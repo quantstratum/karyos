@@ -36,17 +36,17 @@ fn le_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-/// ADR-0092 O-1: the header of a version 3 ring. The vector's epoch is 7;
+/// ADR-0092 O-1: the header of a version 4 ring (3 until ADR-0141). The vector's epoch is 7;
 /// a ring's epoch is open (even), so the header test writes 7 directly and
 /// the binding check is exercised with the open epoch 8.
 #[test]
-fn o1_the_header_of_a_version_3_ring() {
+fn o1_the_header_of_a_version_4_ring() {
     let binding = SharedBinding { epoch: 7, ..O1 };
     let ring = ring(&O1);
     init(&ring, &binding).unwrap();
     let header = words(&ring);
-    assert_eq!(header, [3, 18, 4, 3, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0]);
-    let expected: Vec<u8> = "03 00 00 00 00 00 00 00 12 00 00 00 00 00 00 00 \
+    assert_eq!(header, [4, 18, 4, 3, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0]);
+    let expected: Vec<u8> = "04 00 00 00 00 00 00 00 12 00 00 00 00 00 00 00 \
         04 00 00 00 00 00 00 00 03 00 00 00 00 00 00 00 \
         05 00 00 00 00 00 00 00 07 00 00 00 00 00 00 00 \
         00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 \
@@ -239,7 +239,13 @@ fn write_record(ring: &[AtomicU64], sequence: u64, word1: u64, start: u64) {
         0,
         if word1 & 0xFF == 19 { LOST_UNKNOWN } else { 0 },
     ];
-    assert!(write_shared(ring, 18, sequence, fields));
+    assert!(write_shared(
+        ring,
+        18,
+        sequence,
+        fields,
+        ReuseSteps::default()
+    ));
 }
 
 fn delivered(reader: &mut SharedOutcomeReader, ring: &[AtomicU64]) -> Vec<u64> {
@@ -2081,8 +2087,9 @@ fn real_writer_overlap_during_in_flight_zero_head_interval() {
                     // Simulate the interval after write_shared clears head to 0
                     // before publishing sequence 19.
                     let base = slot_base(18, 19).unwrap();
-                    ring[base].store(0, Ordering::Release);
-                    ring[base + 4].store(19_064, Ordering::Release);
+                    ring[base].store(0, Ordering::Relaxed);
+                    fence(Ordering::Release);
+                    ring[base + 4].store(19_064, Ordering::Relaxed);
                 }
             },
         )
@@ -2220,4 +2227,196 @@ fn synthetic_partial_replacement_while_old_head_stays_visible_control() {
         panic!("expected synthetic torn record when head stays 1, got {seen:?}");
     };
     assert_eq!((rec.start, rec.end), (64, 19_064));
+}
+
+/// Polls `reader` with `handler`, running `during` once, after the first
+/// three fields were copied.
+fn poll_during(
+    reader: &mut SharedOutcomeReader,
+    ring: &[AtomicU64],
+    cell: &AtomicU64,
+    handler: impl FnMut(u64, SharedRecord),
+    during: impl FnOnce(),
+) -> Result<usize, OutcomeError> {
+    let mut during = Some(during);
+    reader.poll_with_probe(&ring, cell, 4, handler, |stage| {
+        if stage == 3
+            && let Some(during) = during.take()
+        {
+            during();
+        }
+    })
+}
+
+/// ADR-0141, decision 5, on the loss the second load of the head finds: a
+/// handler that unwinds gets it again, however often, and nothing is
+/// credited, released or ended until it returns; nor is the count then. The
+/// second round is the last sequence, over the record it replaces.
+#[test]
+fn a_loss_found_after_the_copy_is_delivered_until_its_handler_returns() {
+    let capacity = O1.capacity().unwrap();
+    for after in [0, u64::MAX - capacity - 1] {
+        let sequence = after + 1;
+        let ring = ring(&O1);
+        init(&ring, &O1).unwrap();
+        write_record(&ring, sequence, 1, 64);
+        let cell = AtomicU64::new(after);
+        let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, after).unwrap();
+        assert!(reader.reserve(0, 64));
+
+        let mut seen = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            poll_during(
+                &mut reader,
+                &ring,
+                &cell,
+                |sequence, outcome| {
+                    seen.push((sequence, outcome));
+                    std::panic::resume_unwind(Box::new(HandlerPanic));
+                },
+                || write_record(&ring, sequence + capacity, 1, 19_000),
+            )
+        }));
+        assert!(caught.is_err_and(|payload| payload.is::<HandlerPanic>()));
+        let lost = (sequence, SharedRecord::Delivered(lapped_end()));
+        assert_eq!(seen, [lost]);
+        for _ in 0..3 {
+            assert_eq!(cell.load(Ordering::Relaxed), after);
+            assert_eq!((reader.outstanding(), reader.ended()), (1, false));
+            assert_eq!(poll_unwinding(&mut reader, &ring, &cell), [lost]);
+        }
+        let mut seen = Vec::new();
+        assert_eq!(
+            reader.poll(&ring.as_slice(), &cell, 4, |sequence, outcome| {
+                seen.push((sequence, outcome));
+            }),
+            Ok(1)
+        );
+        assert_eq!(seen, [lost]);
+        assert_eq!(cell.load(Ordering::Relaxed), after);
+        assert_eq!((reader.outstanding(), reader.ended()), (1, true));
+        assert_eq!(
+            reader.poll(&ring.as_slice(), &cell, 4, |_, _| panic!("ended")),
+            Ok(0)
+        );
+    }
+}
+
+/// The same loss, to a handler that returns: the stream ends, and the
+/// sequence is neither credited nor its reservation released.
+#[test]
+fn a_loss_found_after_the_copy_credits_and_releases_nothing() {
+    for head in [0, 19, 37] {
+        let ring = ring(&O1);
+        init(&ring, &O1).unwrap();
+        write_record(&ring, 1, 1, 64);
+        let cell = AtomicU64::new(0);
+        let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+        assert!(reader.reserve(0, 64));
+        let mut seen = Vec::new();
+        assert_eq!(
+            poll_during(
+                &mut reader,
+                &ring,
+                &cell,
+                |sequence, outcome| seen.push((sequence, outcome)),
+                || ring[slot_base(18, 1).unwrap()].store(head, Ordering::Relaxed),
+            ),
+            Ok(1)
+        );
+        assert_eq!(seen, [(1, SharedRecord::Delivered(lapped_end()))]);
+        assert_eq!(cell.load(Ordering::Relaxed), 0);
+        assert_eq!((reader.outstanding(), reader.ended()), (1, true));
+    }
+}
+
+/// The same unwind while the writer has only invalidated the slot: polls
+/// then read nothing, for as long as the writer is stopped there, and the
+/// loss is delivered once the new record is published.
+#[test]
+fn a_loss_found_in_an_invalidated_slot_waits_for_the_new_record_after_an_unwind() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    write_record(&ring, 1, 1, 64);
+    let cell = AtomicU64::new(0);
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).unwrap();
+    assert!(reader.reserve(0, 64));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        poll_during(
+            &mut reader,
+            &ring,
+            &cell,
+            |sequence, outcome| {
+                assert_eq!(
+                    (sequence, outcome),
+                    (1, SharedRecord::Delivered(lapped_end()))
+                );
+                std::panic::resume_unwind(Box::new(HandlerPanic));
+            },
+            || ring[slot_base(18, 1).unwrap()].store(0, Ordering::Relaxed),
+        )
+    }));
+    assert!(caught.is_err_and(|payload| payload.is::<HandlerPanic>()));
+    for _ in 0..3 {
+        assert_eq!(
+            reader.poll(&ring.as_slice(), &cell, 4, |_, _| panic!("not written")),
+            Ok(0)
+        );
+        assert_eq!(cell.load(Ordering::Relaxed), 0);
+        assert_eq!((reader.outstanding(), reader.ended()), (1, false));
+    }
+    write_record(&ring, 19, 1, 19_000);
+    assert_eq!(
+        poll_unwinding(&mut reader, &ring, &cell),
+        [(1, SharedRecord::Delivered(lapped_end()))]
+    );
+    assert_eq!(reader.poll(&ring.as_slice(), &cell, 4, |_, _| {}), Ok(1));
+    assert!(reader.ended());
+    assert_eq!(cell.load(Ordering::Relaxed), 0);
+}
+
+/// A head that changes during the copy to anything but 0 or a later
+/// sequence of the slot is corrupt, the record it replaced included:
+/// nothing is delivered, and nothing changes.
+#[test]
+fn a_head_that_changes_to_no_later_round_is_corrupt() {
+    for head in [1, 2, 18, 20, 36, 38, u64::MAX] {
+        let ring = ring(&O1);
+        init(&ring, &O1).unwrap();
+        write_record(&ring, 19, 1, 64);
+        let cell = AtomicU64::new(18);
+        let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 18).unwrap();
+        assert!(reader.reserve(0, 64));
+        assert_eq!(
+            poll_during(
+                &mut reader,
+                &ring,
+                &cell,
+                |_, _| panic!("delivered under head {head}"),
+                || ring[slot_base(18, 19).unwrap()].store(head, Ordering::Relaxed),
+            ),
+            Err(OutcomeError::Corrupt { sequence: 19 }),
+            "{head}"
+        );
+        assert_eq!(cell.load(Ordering::Relaxed), 18);
+        assert_eq!((reader.outstanding(), reader.ended()), (1, false));
+    }
+}
+
+/// ADR-0141, the second check behind the admission version: neither side
+/// of layout 3, which has the same words, nor a layout this build does not
+/// know is read.
+#[test]
+fn a_ring_of_another_layout_is_refused() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    assert_eq!(binding_of(&ring), Ok(O1));
+    for version in [0, 1, super::super::OUTCOME_LAYOUT_VERSION, 3, 5, u64::MAX] {
+        ring[VERSION].store(version, Ordering::Relaxed);
+        assert_eq!(binding_of(&ring), Err(OutcomeError::Version(version)));
+        assert_eq!(
+            SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 0).err(),
+            Some(OutcomeError::Version(version))
+        );
+    }
 }
