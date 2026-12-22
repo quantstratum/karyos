@@ -149,6 +149,22 @@ pub(crate) fn archive(name: &str) -> Archive {
     archive
 }
 
+/// `signer`'s head over `record`.
+fn head_over(signer: &mut TestKey, record: &SealRecord) -> SignedHead {
+    let head = ChainHead {
+        archive_id: ARCHIVE,
+        journal_id: 0,
+        counter: record.counter,
+        digest: record.digest(),
+    };
+    SignedHead {
+        head,
+        key_id: signer.key_id(),
+        custody: Custody::NoSeparation,
+        signature: signer.sign(&head).unwrap(),
+    }
+}
+
 fn run(args: &[&Path], flags: &[&str]) -> (u8, String, String) {
     let mut argv: Vec<OsString> = args.iter().map(|path| path.as_os_str().into()).collect();
     argv.extend(flags.iter().map(OsString::from));
@@ -1587,6 +1603,90 @@ fn verify_reports_bytes_whose_seals_were_cut_off_as_inconsistent() {
     }
 }
 
+/// A head read before the records proves a loss when it is past them; one
+/// appended since counts only for a record read (ADR-0142; karyos#1505).
+#[test]
+fn a_head_appended_after_the_records_were_read_proves_no_loss() {
+    let archive = archive("later-head");
+    let dir = archive.dir();
+    // The archive's one head is at record 6.
+    let records = open_journal(&dir).records().unwrap();
+    let stored: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+        read_entries(&mut StdDisk, &dir, HEADS_FILE).unwrap();
+    let over = |earlier: &[[u8; SIGNED_HEAD_LENGTH]], held: usize| {
+        heads_over(&mut StdDisk, &dir, earlier.to_vec(), &records[..held]).unwrap()
+    };
+    assert_eq!(over(&stored, 6), stored);
+    assert!(over(&[], 6).is_empty());
+    assert_eq!(over(&[], 7), stored);
+}
+
+/// ADR-0142 (karyos#1505): a record sealed, signed and anchored while
+/// `verify` reads the directory is not a loss of records. The trust file is
+/// a FIFO, read after the heads and before the anchors, so the Archive's
+/// writes land between the two: had the records been read with the
+/// first heads, the new anchor would name a record not read, and had the
+/// heads not been read again, the new record would have no head.
+#[test]
+fn verify_takes_no_record_sealed_while_it_reads_for_a_loss() {
+    let archive = archive("running");
+    let (dir, trust, anchors) = (archive.dir(), archive.trust(), archive.anchors());
+    let text = std::fs::read(&trust).unwrap();
+    std::fs::remove_file(&trust).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&trust)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = VerifyArgs {
+        dir: dir.clone(),
+        trust: Some(trust.clone()),
+        anchors: vec![(OPERATOR, anchors.clone())],
+        json: false,
+        time_requirement: None,
+        time_anchors: Vec::new(),
+        recording: None,
+    };
+    let running = std::thread::spawn(move || {
+        // Opens once the verifier opens it to read.
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&trust)
+            .unwrap();
+        let mut journal = open_journal(&dir);
+        journal.seal_segment(RECORDING, 48, b"tail", false).unwrap();
+        let sealed = *journal.records().unwrap().last().unwrap();
+        let signed = head_over(&mut TestKey::from_seed(SIGNER_SEED), &sealed);
+        Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, &dir, HEADS_FILE)
+            .unwrap()
+            .append(signed.encode())
+            .unwrap();
+        let mut store = LedgerAnchorStore::open(StdDisk, &anchors, OPERATOR).unwrap();
+        publish_due(
+            &mut store,
+            None,
+            Some(&signed),
+            std::num::NonZeroU64::new(1).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        std::io::Write::write_all(&mut fifo, &text).unwrap();
+    });
+    let verification = checked(&args, Chain::Integrity)
+        .unwrap()
+        .verified()
+        .unwrap();
+    running.join().unwrap();
+    assert_eq!(verification.loss, None);
+    let last = verification.ranges.last().unwrap();
+    assert_eq!(
+        (last.start, last.end, last.outcome),
+        (48, 52, Outcome::Verified)
+    );
+}
+
 /// ADR-0142, decisions 2 and 7: with a proved loss of records, the notes
 /// on a recorded loss and on a tail that cannot be read stay on their
 /// ranges, now `inconsistent`, in the text report and in the JSON one.
@@ -1606,18 +1706,7 @@ fn verify_keeps_the_notes_on_ranges_whose_seals_were_cut_off() {
     }
     // A head over the seal of the first recording, record 1.
     let sealed = open_journal(&dir).records().unwrap()[1];
-    let head = ChainHead {
-        archive_id: ARCHIVE,
-        journal_id: 0,
-        counter: sealed.counter,
-        digest: sealed.digest(),
-    };
-    let signed = SignedHead {
-        head,
-        key_id: signer.key_id(),
-        custody: Custody::NoSeparation,
-        signature: signer.sign(&head).unwrap(),
-    };
+    let signed = head_over(&mut signer, &sealed);
     Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, &dir, HEADS_FILE)
         .unwrap()
         .append(signed.encode())

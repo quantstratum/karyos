@@ -44,7 +44,7 @@ use karyos_archive::integrity::{ChainCheck, SealKind, SealRecord, digest};
 use karyos_archive::segment::{SegmentStore, SyncPolicy, recorded_geometry};
 
 use crate::catalog::EXIT_ERROR;
-use crate::catalog_verify::{hex32, parse_trust_journals};
+use crate::catalog_verify::{heads_over, hex32, parse_trust_journals};
 
 /// Why an export or its verification failed.
 #[derive(Debug, thiserror::Error)]
@@ -234,17 +234,18 @@ fn journal(
         source,
     };
     let mut disk = ReadOnly(StdDisk);
-    // The heads before the records: a head signed by a running Archive
-    // between the two reads would name a record not read, a loss that is
-    // none.
-    let heads: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+    // The heads before the records, as `verify` reads them: a head signed
+    // by a running Archive between the two reads would name a record not
+    // read, a loss that is none.
+    let earlier: Vec<[u8; SIGNED_HEAD_LENGTH]> =
         read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
-    let heads: Vec<SignedHead> = heads
+    let (records, _) = read_records(&mut disk, dir).map_err(at)?;
+    let heads: Vec<SignedHead> = heads_over(&mut disk, dir, earlier, &records)
+        .map_err(at)?
         .iter()
         .filter_map(|bytes| SignedHead::decode(bytes).ok())
         .filter(|head| head.head.journal_id == id)
         .collect();
-    let (records, _) = read_records(&mut disk, dir).map_err(at)?;
     let anchors: Vec<Anchor> = stores
         .iter()
         .flat_map(StoredAnchors::anchors)

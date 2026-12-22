@@ -32,10 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use karyos_archive::catalog::{CatalogError, list};
-use karyos_archive::disk::{Disk as _, ReadOnly, StdDisk};
+use karyos_archive::disk::{Disk, ReadOnly, StdDisk};
 use karyos_archive::integrity::anchor::{ANCHOR_FILE, ANCHOR_LENGTH, Externality, StoredAnchors};
 use karyos_archive::integrity::copies::{
     COPIES_FILE, COPY_RECORD_LENGTH, CopyRecord, CopyState, Enforcement, replay_current,
@@ -46,7 +46,7 @@ use karyos_archive::integrity::time::{self, Requirement, Verdict};
 use karyos_archive::integrity::time_evidence;
 use karyos_archive::integrity::trust::{
     Custody, HEADS_FILE, KEYS_FILE, PUBLIC_KEY_LENGTH, REGISTRY_ENTRY_LENGTH, SIGNED_HEAD_LENGTH,
-    TrustRoot,
+    SignedHead, TrustRoot,
 };
 use karyos_archive::integrity::verify::{
     Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, RangeReport, Residency, Verification, verify,
@@ -1640,6 +1640,31 @@ enum Chain {
     TimeEvidence,
 }
 
+/// The signed heads of `dir` to verify `records` with: the `earlier` ones,
+/// read before the records, so that one past them proves a loss of records
+/// (ADR-0142), and those appended since that name a record read, so that a
+/// record sealed and signed between the two reads has its head. One
+/// appended since that is past the records is left out: a running Archive
+/// may have sealed what it names after they were read.
+pub(crate) fn heads_over(
+    disk: &mut impl Disk,
+    dir: &Path,
+    earlier: Vec<[u8; SIGNED_HEAD_LENGTH]>,
+    records: &[SealRecord],
+) -> io::Result<Vec<[u8; SIGNED_HEAD_LENGTH]>> {
+    let past = |counter: u64| usize::try_from(counter).is_ok_and(|at| at >= records.len());
+    let since: Vec<[u8; SIGNED_HEAD_LENGTH]> = read_entries(disk, dir, HEADS_FILE)?;
+    let known = earlier.len();
+    let mut heads = earlier;
+    heads.extend(
+        since
+            .into_iter()
+            .skip(known)
+            .filter(|bytes| !SignedHead::decode(bytes).is_ok_and(|head| past(head.head.counter))),
+    );
+    Ok(heads)
+}
+
 /// [`run_checks`] of `args.dir` as the journal `chain`, keeping the
 /// journal snapshot it verified: its heads and anchors must name that
 /// journal's identity, so another chain's anchor is refused as
@@ -1651,10 +1676,10 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         source,
     };
     let mut disk = ReadOnly(StdDisk);
-    let (records, journal_fault) = read_records(&mut disk, dir).map_err(at)?;
-    let keys: Vec<[u8; REGISTRY_ENTRY_LENGTH]> =
-        read_entries(&mut disk, dir, KEYS_FILE).map_err(at)?;
-    let heads: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+    // The heads and the anchors before the records: one that a running
+    // Archive signs or publishes between the two reads would name a record
+    // not read, a loss that is none (ADR-0142).
+    let earlier: Vec<[u8; SIGNED_HEAD_LENGTH]> =
         read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
     let (trust, externality, journal_id) = match &args.trust {
         Some(path) => {
@@ -1703,6 +1728,13 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         anchor_faults = anchor_faults.saturating_add(stored.malformed());
         anchor_stores.push(stored);
     }
+    let (records, journal_fault) = read_records(&mut disk, dir).map_err(at)?;
+    let heads = heads_over(&mut disk, dir, earlier, &records).map_err(at)?;
+    // The registry after the records: an entry is written before the record
+    // that commits it, so every entry the records name is read, and one
+    // they do not name yet is skipped.
+    let keys: Vec<[u8; REGISTRY_ENTRY_LENGTH]> =
+        read_entries(&mut disk, dir, KEYS_FILE).map_err(at)?;
 
     // Every recording the catalog or the chain names, with its written end.
     let mut recordings: BTreeSet<u64> = records
