@@ -2739,3 +2739,84 @@ fn retired_image_unavailable_and_publication_closed_precede_attach_refusal() {
         "expected parent ImageUnavailable ({parent_unavailable_at}) < last PublicationClosed ({last_closed}) < lane 0 refusal ({lane0_refusal_at}) < nonzero lane refusal ({nonzero_refusal_at})"
     );
 }
+
+/// karyos#1491: a mismatched `lanes` count on a concurrent `karyos:ipc`
+/// publication request is refused with `LaneMismatch` and the configured
+/// cardinality as detail, without advancing `next_registration`.
+#[test]
+fn concurrent_ipc_lane_mismatch_consumes_no_registration() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::{
+        DEFAULT_CLAIM_DEADLINE, LogBufferConfig, LossPolicy, PublicationMode,
+    };
+    use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+    use karyos_sys::term::TermId;
+
+    use crate::embedded::{AggregateConfig, StreamConfig};
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let base = |stream_id: i32| StreamConfig {
+        buffer: LogBufferConfig {
+            term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+            spare_slots: 3,
+            max_subscribers: 4,
+            mtu: DEFAULT_MTU,
+            max_reserved: MIN_TERM_LENGTH / 8,
+            initial_term_id: TermId::new(0),
+            lane: Lane::ZERO,
+            session_id: stream_id,
+            stream_id,
+            claim_deadline: DEFAULT_CLAIM_DEADLINE,
+            publication: PublicationMode::Concurrent {
+                publishers: 2,
+                allow_non_lse: true,
+            },
+            schedule_capacity: 0,
+        },
+        allow_unconnected: false,
+        on_required_loss: LossPolicy::Hold,
+        conflation: None,
+    };
+    let _ = driver.add_stream(base(10)).unwrap();
+    let _ = driver
+        .add_aggregate(AggregateConfig {
+            stream: base(11),
+            quanta: vec![u64::from(DEFAULT_MTU) * 4; 2],
+        })
+        .unwrap();
+
+    let mut client = driver.connect().unwrap();
+    let mut outcomes = Vec::new();
+    let before = driver.next_registration;
+
+    let cases = [
+        (10, "karyos:ipc?lanes=2", 1u64),
+        (11, "karyos:ipc?lanes=1", 2u64),
+        (11, "karyos:ipc?lanes=4", 2u64),
+    ];
+    for (stream_id, uri, expected_detail) in cases {
+        let sequence = client
+            .add_network_concurrent_publication(uri, stream_id, false)
+            .unwrap();
+        run(
+            &mut [&mut driver],
+            &mut [&mut client],
+            &mut outcomes,
+            |seen, _| seen.iter().any(|(_, seq, _)| *seq == sequence),
+        );
+        assert!(
+            matches!(
+                take(&mut outcomes, sequence),
+                Outcome::Refused {
+                    code: ErrorCode::LaneMismatch,
+                    detail,
+                } if detail == expected_detail
+            ),
+            "{uri} on stream {stream_id}"
+        );
+        assert_eq!(
+            driver.next_registration, before,
+            "refusal for {uri} on stream {stream_id} must not consume a registration"
+        );
+    }
+}

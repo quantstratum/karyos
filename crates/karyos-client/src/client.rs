@@ -2327,8 +2327,20 @@ impl<C: Connection> Client<C> {
     /// A concurrent publication of `stream_id` on the `karyos:ipc` channel
     /// `uri`: a handle on lane 0 of the only stream of the id, shared with
     /// its other publishers (SPEC §4, concurrent publication; M11). The
-    /// stream must be configured concurrent: the driver refuses an
-    /// exclusive one with `InvalidPublicationMode`, and a `karyos:udp`
+    /// handle always operates on lane 0, even when the stream configures
+    /// more than one lane.
+    ///
+    /// A URI that names `lanes` names the stream's configured lane count
+    /// independently of the lane 0 handle: the driver refuses a count other
+    /// than the stream's with `LaneMismatch` (its detail the configured
+    /// lane count) before acquiring a publisher slot or consuming a
+    /// registration. Omitting `lanes` accepts the stream's configured
+    /// cardinality.
+    ///
+    /// The stream must be configured concurrent: the driver refuses an
+    /// exclusive stream or an in-process command-ring request on a guarded
+    /// stream with `InvalidPublicationMode` (even when `lanes` is named),
+    /// an unknown stream with `UnknownStream`, and a `karyos:udp`
     /// channel with `UnsupportedChannel`, as a network publication is
     /// exclusive. Offers are refused while no subscriber is connected.
     ///
