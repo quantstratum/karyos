@@ -1567,7 +1567,7 @@ mod sampling_evidence {
     }
 
     /// Test-only consumer-side duplicate-evidence ledger keyed by
-    /// [`RecordIdentityKey`] under proposed ADR 0138.
+    /// [`RecordIdentityKey`] under ADR-0138.
     ///
     /// A single `(source_epoch, journal, sequence)` key delivered twice with
     /// identical 25 words counts as one record, and page-only binding
@@ -4004,7 +4004,7 @@ mod sampling_evidence {
 
     /// Verifies test-only consumer-side record identity and duplicate
     /// evidence controls on the actual golden export page and 25-word
-    /// payloads under proposed ADR 0138:
+    /// payloads under ADR-0138:
     ///
     /// - Record identity is `(source_epoch, record.journal, record.sequence)`,
     ///   excluding mirror ring cursor `record.seq`.
@@ -4422,5 +4422,146 @@ mod sampling_evidence {
             collided_page.records[record_index].sequence = page.records[0].sequence;
             assert_bidirectional_conflict(&collided_page, record_index, first_differing_word);
         }
+    }
+
+    /// One delivery of a record to the test-only message rule: its key when
+    /// the source states the driver instance, its 25 words, and whether this
+    /// delivery attests it. Attestation is modelled here, since no source
+    /// attests a record today.
+    #[derive(Debug, Clone, Copy)]
+    struct Delivery {
+        key: Option<RecordIdentityKey>,
+        words: [u64; RECORD_WORDS],
+        attested: bool,
+    }
+
+    /// The results of ADR-0138, decision 6, that need a held `Publish`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum MessagePolicy {
+        Declared(PublishSampling),
+        Conflicting,
+        JournalUnattested,
+        Undeclared,
+    }
+
+    /// Test-only consumer rule of ADR-0138, decisions 5 and 6, over the
+    /// deliveries of one message. Deliveries with equal keys and equal words
+    /// are one record and share an attestation; a delivery without a key is
+    /// a record of its own.
+    fn message_policy(deliveries: &[Delivery]) -> MessagePolicy {
+        let mut records: Vec<Delivery> = Vec::new();
+        for delivery in deliveries {
+            let same_key = records
+                .iter_mut()
+                .find(|record| delivery.key.is_some() && record.key == delivery.key);
+            match same_key {
+                Some(record) if record.words != delivery.words => {
+                    return MessagePolicy::Conflicting;
+                }
+                Some(record) => record.attested |= delivery.attested,
+                None => records.push(*delivery),
+            }
+        }
+        let declarations: Vec<_> = records
+            .iter()
+            .map(|record| decode_record_with_sampling(&record.words).unwrap().1)
+            .collect();
+        let first = declarations[0];
+        if declarations.iter().any(|declared| *declared != first) {
+            return MessagePolicy::Conflicting;
+        }
+        match first {
+            None => MessagePolicy::Undeclared,
+            Some(_) if records.iter().any(|record| !record.attested) => {
+                MessagePolicy::JournalUnattested
+            }
+            Some(sampling) => MessagePolicy::Declared(sampling),
+        }
+    }
+
+    /// ADR-0138, Validation, "Mixed provenance" and the reason order: the
+    /// record key decides, equal words alone merge nothing, a repeated
+    /// commit's version 3 record voids the declaration, and the order of
+    /// arrival changes no result.
+    #[test]
+    fn mixed_provenance_follows_the_record_key_in_both_arrival_orders() {
+        let ids = TraceIds {
+            trace_id: [0x51, 0x62],
+            span_id: 0x73,
+            parent_span_id: 0,
+            message_id: 1,
+        };
+        let (publish, stamp) = sample_publish_record(41, 13, 2, 64, ids, true);
+        let declare = |policy| PublishSampling::new(policy, SamplingClass::RootSelected).unwrap();
+        let all = declare(Sampling::All);
+        let one = declare(Sampling::Sampled(NonZeroU32::MIN));
+        let encode =
+            |sampling| encode_publish_record_with_sampling(&publish, sampling, stamp).unwrap();
+        let key = |sequence| {
+            Some(RecordIdentityKey {
+                source_epoch: EPOCH,
+                journal: 10,
+                sequence,
+            })
+        };
+        let attested = Delivery {
+            key: key(0),
+            words: encode(all),
+            attested: true,
+        };
+        let copy = Delivery {
+            attested: false,
+            ..attested
+        };
+        let keyless = Delivery { key: None, ..copy };
+        let mut changed = copy;
+        changed.words[6] ^= 64;
+        let legacy = Delivery {
+            words: encode_record(&publish, stamp).unwrap(),
+            ..attested
+        };
+        let cases = [
+            // The same key and words from another source: the same record.
+            (attested, copy, MessagePolicy::Declared(all)),
+            // A keyless copy is a second record without attestation.
+            (attested, keyless, MessagePolicy::JournalUnattested),
+            // Two keyless copies never merge into an attested record.
+            (keyless, keyless, MessagePolicy::JournalUnattested),
+            // A keyless copy with another declaration.
+            (
+                attested,
+                Delivery {
+                    words: encode(one),
+                    ..keyless
+                },
+                MessagePolicy::Conflicting,
+            ),
+            // The same key with one word changed: a record conflict.
+            (attested, changed, MessagePolicy::Conflicting),
+            // A repeated commit: version 5, then version 3.
+            (
+                attested,
+                Delivery {
+                    key: key(1),
+                    ..legacy
+                },
+                MessagePolicy::Conflicting,
+            ),
+            // Two version 3 records under different keys.
+            (
+                legacy,
+                Delivery {
+                    key: key(1),
+                    ..legacy
+                },
+                MessagePolicy::Undeclared,
+            ),
+        ];
+        for (first, second, expected) in cases {
+            assert_eq!(message_policy(&[first, second]), expected);
+            assert_eq!(message_policy(&[second, first]), expected);
+        }
+        assert_eq!(message_policy(&[attested]), MessagePolicy::Declared(all));
+        assert_eq!(message_policy(&[copy]), MessagePolicy::JournalUnattested);
     }
 }

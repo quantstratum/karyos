@@ -1348,7 +1348,7 @@ fn opt_in_agent_counts_declaration_encode_refusal_and_falls_back_to_v3_with_one_
 }
 
 #[test]
-fn opt_in_agent_counts_failed_declaration_construction_as_encode_refusal() {
+fn a_decision_without_a_valid_declaration_is_counted_once_as_a_miss_at_its_commit() {
     let (mut agent, mut consumer, _) = new_raw_agent(Sampling::All, 64, 8, true);
     let ids = TraceIds {
         trace_id: [1, 2],
@@ -1360,18 +1360,19 @@ fn opt_in_agent_counts_failed_declaration_construction_as_encode_refusal() {
     evidence.record_decision(ids, context(), Sampling::Off, SamplingClass::RootSelected);
     evidence.record_decision(ids, context(), Sampling::Off, SamplingClass::ChildForced);
     assert!(evidence.pending.is_empty());
+    assert_eq!(evidence.counts, SamplingEvidenceCounts::default());
 
+    commit_at(&mut agent, &TraceExtension::from(ids), 64);
+    let items = take_raw_records(&mut consumer);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0[0] & 0xFF, u64::from(RECORD_VERSION));
     assert_eq!(
         agent.sampling_evidence_counts(),
         Some(SamplingEvidenceCounts {
-            evicted: 0,
-            missing_or_ambiguous: 0,
-            encode_refused: 2,
-            overflowed: None,
+            missing_or_ambiguous: 1,
+            ..SamplingEvidenceCounts::default()
         })
     );
-    assert_eq!(agent.counts(), AgentCounts::default());
-    assert_eq!(consumer.losses().attempted, 0);
 }
 
 #[test]
@@ -1424,7 +1425,7 @@ fn opt_in_agent_encode_refused_overflow_keeps_max_and_still_emits_v3_fallback() 
 }
 
 #[test]
-fn opt_in_agent_never_retries_on_journal_refusal_drop_stamp_error_or_non_declaration_error() {
+fn opt_in_agent_never_retries_a_drop_or_a_journal_refusal_and_counts_every_encode_refusal() {
     let root_decl = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
 
     // 1. Full journal drop (`Append::Dropped`): no retry, no double-append, no encode_refused.
@@ -1588,22 +1589,22 @@ fn opt_in_agent_never_retries_on_journal_refusal_drop_stamp_error_or_non_declara
         assert_eq!(consumer.losses().attempted, 0);
     }
 
-    // 5. Non-declaration record validation errors (`TraceError::Lane`, `TraceError::Version`):
-    // no retry, no encode_refused, no sequence consumed.
+    // 5. Any other version 5 encode error (`TraceError::Lane`, `TraceError::Packet`)
+    // is an encode refusal too. The version 3 record is then tried, and here it is
+    // refused for the same field, with no sequence consumed.
     {
         let (mut agent, mut consumer, _) = new_raw_agent(Sampling::All, 64, 8, true);
         let mut bad_lane = publish_record_for_test(true, 0, 64);
         bad_lane.lane = crate::record::MAX_LANE + 1;
         agent.record_publish_with_sampling(bad_lane, root_decl, bad_lane.observed);
 
-        let mut bad_point = publish_record_for_test(false, 0, 128);
-        bad_point.point = Point::SubscriberPoll;
-        bad_point.subscriber = Some(SubscriberId {
-            driver: [1, 2],
-            registration: 9,
-            incarnation: 1,
+        let mut bad_packet = publish_record_for_test(true, 0, 128);
+        bad_packet.packet = Some(crate::record::PacketId {
+            packet: 7,
+            path: 0,
+            attempt: 0,
         });
-        agent.record_publish_with_sampling(bad_point, root_decl, bad_point.observed);
+        agent.record_publish_with_sampling(bad_packet, root_decl, bad_packet.observed);
 
         assert_eq!(
             agent.counts(),
@@ -1616,7 +1617,10 @@ fn opt_in_agent_never_retries_on_journal_refusal_drop_stamp_error_or_non_declara
         );
         assert_eq!(
             agent.sampling_evidence_counts(),
-            Some(SamplingEvidenceCounts::default())
+            Some(SamplingEvidenceCounts {
+                encode_refused: 2,
+                ..SamplingEvidenceCounts::default()
+            })
         );
         assert_eq!(consumer.losses().attempted, 0);
     }
@@ -1648,5 +1652,307 @@ fn opt_in_agent_never_retries_on_journal_refusal_drop_stamp_error_or_non_declara
             })
         );
         assert_eq!(consumer.losses().attempted, 0);
+    }
+}
+
+/// A clock that steps forward, except that every 13th reading steps back,
+/// which the journal refuses as a stamp regression.
+struct SteppingClock {
+    reads: u64,
+}
+
+impl TraceClock for SteppingClock {
+    fn now(&mut self) -> ObservedTime {
+        self.reads += 1;
+        ObservedTime {
+            time: if self.reads.is_multiple_of(13) {
+                1
+            } else {
+                self.reads * 10
+            },
+            clock: DOMAIN,
+            epoch: 1,
+            uncertainty: 0,
+        }
+    }
+}
+
+fn stepping_agent(
+    policy: Sampling,
+    capacity: usize,
+    opt_in: bool,
+) -> (TraceAgent<Words, SteppingClock>, JournalConsumer) {
+    let source = Words {
+        next: 0,
+        armed: Arc::new(AtomicBool::new(false)),
+    };
+    let ids = BufferedIds::new(16_384, source).unwrap();
+    let observer = ObserverId {
+        driver: [1, 2],
+        journal: 7,
+    };
+    let (raw, consumer) = record_journal(capacity, RECORD_WORDS, 8).unwrap();
+    let writer = trace_writer(raw, observer, DOMAIN).unwrap();
+    let clock = SteppingClock { reads: 0 };
+    let agent = if opt_in {
+        TraceAgent::new_with_sampling_evidence(policy, ids, clock, writer)
+    } else {
+        TraceAgent::new(policy, ids, clock, writer)
+    };
+    (agent, consumer)
+}
+
+/// The accounting of trace-records.md ("Counts"): over a long mixed input
+/// (roots, children, abandoned, repeated, foreign and reordered commits,
+/// other lanes, policy changes, rewinds, a full journal, stamp regressions
+/// and a closed journal) each commit ends in exactly one of the four ways,
+/// the ways add up to the commits, and the records and the ordinary counts
+/// equal a default agent's.
+#[test]
+fn every_commit_ends_in_one_of_four_ways_and_ordinary_counts_match_a_default_agent() {
+    const COMMITS: u64 = 4_000;
+    let (mut opted, mut opted_journal) = stepping_agent(Sampling::All, 8, true);
+    let (mut plain, mut plain_journal) = stepping_agent(Sampling::All, 8, false);
+    let policies = [
+        Sampling::All,
+        Sampling::Sampled(NonZeroU32::new(1).unwrap()),
+        Sampling::Sampled(NonZeroU32::new(3).unwrap()),
+        Sampling::Off,
+    ];
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = |bound: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % bound
+    };
+    let mut pending: Vec<TraceExtension> = Vec::new();
+    let mut last = None;
+    let (mut v5_stored, mut v5_dropped, mut v5_refused) = (0u64, 0u64, 0u64);
+    let mut v5_read = 0u64;
+    let mut commits = 0u64;
+    while commits < COMMITS {
+        if commits == COMMITS - 100 {
+            opted.close();
+            plain.close();
+        }
+        match random(100) {
+            0..=1 => {
+                let policy = policies[usize::try_from(random(4)).unwrap()];
+                opted.sampler_mut().set_policy(policy);
+                plain.sampler_mut().set_policy(policy);
+            }
+            2 => {
+                let next = opted.sampler_mut().next_message_id().saturating_sub(5);
+                *opted.sampler_mut() = Sampler::resume(Sampling::All, next);
+                *plain.sampler_mut() = Sampler::resume(Sampling::All, next);
+            }
+            3..=54 => {
+                let incoming = if random(3) == 0 { last } else { None };
+                let decided = opted.on_publish(incoming.as_ref(), &context());
+                assert_eq!(decided, plain.on_publish(incoming.as_ref(), &context()));
+                if let Some(ext) = decided {
+                    last = decided;
+                    if random(20) != 0 {
+                        pending.push(ext);
+                    }
+                }
+            }
+            _ => {
+                let ext = match random(12) {
+                    0 => last,
+                    1 => last.map(|ext| TraceExtension {
+                        parent_span_id: ext.parent_span_id ^ 1,
+                        ..ext
+                    }),
+                    _ if pending.is_empty() => None,
+                    _ => {
+                        let index = random(pending.len() as u64);
+                        Some(pending.remove(usize::try_from(index).unwrap()))
+                    }
+                };
+                let Some(ext) = ext else { continue };
+                let at = Committed {
+                    publication: PUBLICATION,
+                    lane: Lane::try_new(u8::from(random(15) == 0)).unwrap(),
+                    position: commits * 64,
+                };
+                let before = (opted.counts(), opted.sampling_evidence_counts().unwrap());
+                opted.on_committed(&ext, &at);
+                plain.on_committed(&ext, &at);
+                commits += 1;
+                let after = (opted.counts(), opted.sampling_evidence_counts().unwrap());
+                assert_eq!(after.0, plain.counts());
+                assert_eq!(after.1.evicted, before.1.evicted);
+                let stored = after.0.stored - before.0.stored;
+                let dropped = after.0.dropped - before.0.dropped;
+                let refused = after.0.refused - before.0.refused;
+                assert_eq!(stored + dropped + refused, 1);
+                let fallback = after.1.missing_or_ambiguous - before.1.missing_or_ambiguous
+                    + after.1.encode_refused
+                    - before.1.encode_refused;
+                assert!(fallback <= 1);
+                if fallback == 0 {
+                    v5_stored += stored;
+                    v5_dropped += dropped;
+                    v5_refused += refused;
+                }
+            }
+        }
+        if random(10) == 0 {
+            let written = take_raw_records(&mut opted_journal);
+            let default = take_raw_records(&mut plain_journal);
+            assert_eq!(written.len(), default.len());
+            for ((words, record, sampling), (plain_words, plain_record, _)) in
+                written.iter().zip(&default)
+            {
+                // The projection is the record a default agent writes.
+                assert_eq!(record, plain_record);
+                if sampling.is_some() {
+                    v5_read += 1;
+                    assert_eq!(words[0] & 0xFF, u64::from(RECORD_VERSION_5));
+                } else {
+                    assert_eq!(words, plain_words);
+                }
+            }
+        }
+    }
+    v5_read += take_raw_records(&mut opted_journal)
+        .iter()
+        .filter(|(_, _, sampling)| sampling.is_some())
+        .count() as u64;
+    let evidence = opted.sampling_evidence_counts().unwrap();
+    assert_eq!(v5_read, v5_stored);
+    assert_eq!(evidence.encode_refused, 0);
+    assert_eq!(
+        commits,
+        v5_stored
+            + v5_dropped
+            + v5_refused
+            + evidence.encode_refused
+            + evidence.missing_or_ambiguous
+    );
+    // The input reached every way but the encode refusal, which no input of
+    // the hook produces.
+    for reached in [
+        v5_stored,
+        v5_dropped,
+        v5_refused,
+        evidence.missing_or_ambiguous,
+        evidence.evicted,
+    ] {
+        assert!(reached > 0, "{evidence:?} {:?}", opted.counts());
+    }
+}
+
+/// Review of #1490: a declaration that matches a commit the journal refuses
+/// (closed, or a refused stamp) moves `refused` once and no
+/// sampling-evidence count. It is consumed: a second commit is a miss.
+#[test]
+fn a_matching_declaration_the_journal_refuses_is_consumed_and_moves_only_refused() {
+    // The 13th reading steps back, so the 13th commit's stamp is refused.
+    let (mut agent, mut consumer) = stepping_agent(Sampling::All, 32, true);
+    let commit = |agent: &mut TraceAgent<Words, SteppingClock>, ext: &TraceExtension| {
+        agent.on_committed(
+            ext,
+            &Committed {
+                publication: PUBLICATION,
+                lane: Lane::ZERO,
+                position: 64,
+            },
+        );
+    };
+    for _ in 0..12 {
+        let ext = agent.on_publish(None, &context()).unwrap();
+        commit(&mut agent, &ext);
+    }
+    let regressed = agent.on_publish(None, &context()).unwrap();
+    commit(&mut agent, &regressed);
+    let expect = |agent: &TraceAgent<Words, SteppingClock>, stored, refused, missing| {
+        assert_eq!(
+            agent.counts(),
+            AgentCounts {
+                stored,
+                refused,
+                ..AgentCounts::default()
+            }
+        );
+        assert_eq!(
+            agent.sampling_evidence_counts(),
+            Some(SamplingEvidenceCounts {
+                missing_or_ambiguous: missing,
+                ..SamplingEvidenceCounts::default()
+            })
+        );
+    };
+    expect(&agent, 12, 1, 0);
+    // The entry went with the refusal.
+    commit(&mut agent, &regressed);
+    expect(&agent, 13, 1, 1);
+
+    let closed = agent.on_publish(None, &context()).unwrap();
+    agent.close();
+    commit(&mut agent, &closed);
+    expect(&agent, 13, 2, 1);
+    commit(&mut agent, &closed);
+    expect(&agent, 13, 3, 2);
+    assert_eq!(consumer.losses().attempted, 13);
+}
+
+/// The stated limit of the mark (ADR-0138, decision 4, "Rebuild"): an agent
+/// rebuilt within one incarnation has its own mark, so a sampler that starts
+/// again at message 1 declares for an id the earlier agent used.
+#[test]
+fn an_agent_rebuilt_within_one_incarnation_declares_for_reused_message_ids() {
+    let sampled = Sampling::Sampled(NonZeroU32::new(5).unwrap());
+    for policy in [Sampling::All, sampled] {
+        let (mut agent, mut consumer, _) = new_raw_agent(policy, 64, 8, true);
+        let ext = agent.on_publish(None, &context()).unwrap();
+        assert_eq!(ext.message_id, 1);
+        commit_at(&mut agent, &ext, 64);
+        let items = take_raw_records(&mut consumer);
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].2,
+            Some(PublishSampling::new(policy, SamplingClass::RootSelected).unwrap())
+        );
+    }
+}
+
+/// Two agents of one incarnation, each with its own table: neither resolves
+/// the other's decision, and each records its own policy.
+#[test]
+fn two_agents_of_one_incarnation_each_record_their_own_policy() {
+    let sampled = Sampling::Sampled(NonZeroU32::new(5).unwrap());
+    let (mut first, mut first_journal, _) = new_raw_agent(Sampling::All, 64, 8, true);
+    let (mut second, mut second_journal, _) = new_raw_agent(Sampling::All, 64, 8, true);
+    // The second's ids differ, as those of two random sources do: an
+    // abandoned decision moves its id source ahead of the first's.
+    *second.sampler_mut() = Sampler::resume(Sampling::All, 50);
+    let _abandoned = second.on_publish(None, &context()).unwrap();
+    *second.sampler_mut() = Sampler::resume(sampled, 100);
+    let from_first = first.on_publish(None, &context()).unwrap();
+    let from_second = second.on_publish(None, &context()).unwrap();
+    // Crossed commits are foreign to each agent.
+    commit_at(&mut first, &from_second, 64);
+    commit_at(&mut second, &from_first, 64);
+    commit_at(&mut first, &from_first, 128);
+    commit_at(&mut second, &from_second, 128);
+    for (agent, journal, policy) in [
+        (&first, &mut first_journal, Sampling::All),
+        (&second, &mut second_journal, sampled),
+    ] {
+        let declared: Vec<_> = take_raw_records(journal)
+            .into_iter()
+            .map(|(_, _, sampling)| sampling.map(PublishSampling::policy))
+            .collect();
+        assert_eq!(declared, [None, Some(policy)]);
+        assert_eq!(
+            agent
+                .sampling_evidence_counts()
+                .unwrap()
+                .missing_or_ambiguous,
+            1
+        );
     }
 }

@@ -702,8 +702,10 @@ impl TraceRecord {
     /// with its publisher-declared sampling evidence in word 16.
     ///
     /// Default writers continue to call [`TraceRecord::encode`] (layout
-    /// version 3). Layout version 5 is opt-in and requires readers to be
-    /// upgraded first.
+    /// version 3). Layout version 5 is opt-in, unstable instrumentation: the
+    /// preconditions of
+    /// [`TraceAgent::new_with_sampling_evidence`](crate::TraceAgent::new_with_sampling_evidence)
+    /// apply.
     ///
     /// # Errors
     ///
@@ -934,6 +936,10 @@ pub fn encode_record(
 
 /// Encodes a layout version 5 `Publish` journal record with its
 /// publisher-declared sampling evidence and collection stamp.
+///
+/// Unstable instrumentation: the preconditions of
+/// [`TraceAgent::new_with_sampling_evidence`](crate::TraceAgent::new_with_sampling_evidence)
+/// apply.
 ///
 /// # Errors
 ///

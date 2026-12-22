@@ -243,7 +243,10 @@ pub(crate) mod mirror {
     use karyos_sys::record_journal::JournalLayout;
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
     use karyos_sys::term::TermId;
-    use karyos_trace::{HostMonotonicClock, TraceClock, TraceWriter, trace_writer};
+    use karyos_trace::{
+        HostMonotonicClock, PublishSampling, Sampling, SamplingClass, TraceClock, TraceWriter,
+        trace_writer,
+    };
 
     use super::*;
 
@@ -412,6 +415,43 @@ pub(crate) mod mirror {
         // One pair: an interval where the driver knows both clients share
         // its time namespace, unavailable where it cannot tell.
         assert_eq!(lane.available + lane.unavailable, 1);
+    }
+
+    /// karyos#1460 (ADR-0138, decision 10): a layout version 5 `Publish`
+    /// pairs with its poll as a version 3 one does, and is not malformed.
+    #[test]
+    fn a_version_5_publish_pairs_with_its_poll() {
+        let mut traced = traced(DriverConfig::default());
+        let observed = HostMonotonicClock::new(1).now();
+        let mut publish = record(Point::Publish, 0, observed.time);
+        publish.publication = traced.publication;
+        publish.observed = observed;
+        let stamp = Stamp {
+            time: observed.time,
+            clock: observed.clock,
+            epoch: observed.epoch,
+        };
+        let sampling = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+        let _ = traced
+            .publisher
+            .record_publish_with_sampling(&publish, sampling, stamp)
+            .unwrap();
+        let publication = traced.publication;
+        write(
+            &mut traced.subscriber,
+            publication,
+            Point::SubscriberPoll,
+            0,
+        );
+        for _ in 0..8 {
+            let _ = traced.driver.do_work().unwrap();
+        }
+        let mut window = TraceWindow::new(WindowConfig::default(), traced.driver_id);
+        window.scan(&traced.driver.trace_mirror(), 1);
+        let (lanes, counts) = window.view(1);
+        assert_eq!((counts.records, counts.malformed), (2, 0), "{counts:?}");
+        assert_eq!(lanes.len(), 1, "{lanes:?}");
+        assert_eq!(lanes[0].available + lanes[0].unavailable, 1);
     }
 
     /// Ten records through a mirror ring of four between two scans: the

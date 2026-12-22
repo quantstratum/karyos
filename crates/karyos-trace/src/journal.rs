@@ -158,6 +158,10 @@ impl TraceWriter {
     /// journal's collection clock or epoch are refused before the journal
     /// assigns a sequence.
     ///
+    /// Unstable instrumentation: the preconditions of
+    /// [`TraceAgent::new_with_sampling_evidence`](crate::TraceAgent::new_with_sampling_evidence)
+    /// apply.
+    ///
     /// # Errors
     ///
     /// Returns [`TraceError::CollectionClock`] for another clock or an epoch
@@ -376,8 +380,8 @@ impl TraceCollector {
 ///
 /// Unlike [`TraceCollector::take`], [`SamplingTraceCollector::take`] preserves
 /// layout version 5 [`PublishSampling`] declarations and the intact raw journal
-/// words for lossless copying. This experimental instrumentation reader is
-/// separate from the supported [`JournalSource`](crate::JournalSource) and
+/// words for lossless copying. This reader is unstable instrumentation with
+/// no compatibility promise, separate from the supported [`JournalSource`](crate::JournalSource) and
 /// [`TraceReport`](crate::TraceReport) API.
 #[derive(Debug)]
 pub struct SamplingTraceCollector {

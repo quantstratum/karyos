@@ -89,8 +89,10 @@ pub struct AgentCounts {
     pub stored: u64,
     /// Records the full journal dropped (also counted in its drop ranges).
     pub dropped: u64,
-    /// Records the journal refused (closed, exhausted, a collection clock
-    /// other than the writer's).
+    /// Records the journal or its writer refused: closed, exhausted, a stamp
+    /// regression, or a collection clock other than the writer's. A
+    /// `Publish` whose sampling declaration matched counts here too when it
+    /// is refused this way, and in none of [`SamplingEvidenceCounts`].
     pub refused: u64,
     /// The first counter that would have overflowed; it stays set.
     pub overflowed: Option<AgentCounter>,
@@ -125,7 +127,31 @@ pub enum SamplingEvidenceCounter {
 }
 
 /// Accounting for an opted-in [`TraceAgent`]'s pending sampling-evidence
-/// table. Counters are checked: a counter that would overflow keeps its
+/// table (unstable instrumentation, as
+/// [`TraceAgent::new_with_sampling_evidence`]).
+///
+/// On an opted-in agent every commit that carries an extension ends in
+/// exactly one of four ways (`quantstratum-docs:
+/// karyos/design/trace-records.md`, layout version 5, "Counts"):
+///
+/// 1. its version 5 record is appended: [`AgentCounts::stored`] or
+///    [`AgentCounts::dropped`] moves and none of these counts does;
+/// 2. the journal or its writer refuses its version 5 record (closed,
+///    exhausted, a stamp regression, another collection clock):
+///    [`AgentCounts::refused`] moves and none of these counts does. The
+///    declaration is consumed and nothing is written in its place;
+/// 3. the version 5 encoding is refused: [`Self::encode_refused`] moves and
+///    the `Publish` is written as version 3;
+/// 4. no usable decision is found: [`Self::missing_or_ambiguous`] moves and
+///    the `Publish` is written as version 3.
+///
+/// The version 3 record of the last two moves [`AgentCounts`] as any record
+/// does, so `stored`, `dropped` and `refused` equal those of a default agent
+/// for the same input. `refused` alone therefore does not tell the second
+/// way from a refused version 3 record. [`Self::evicted`] moves at the
+/// decision that overflows the table, never at a commit.
+///
+/// Counters are checked: a counter that would overflow keeps its
 /// value, never wraps or saturates silently, and the first such counter is
 /// reported in `overflowed` (SPEC.md §14, ADR-0007).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -138,11 +164,11 @@ pub struct SamplingEvidenceCounts {
     /// (including a `root` or `parent_span_id` disagreement with the pending
     /// class), and therefore emitted as a legacy layout version 3 record.
     pub missing_or_ambiguous: u64,
-    /// Declarations refused before any journal append: failed
-    /// [`PublishSampling`] construction or a typed
-    /// [`TraceError::SamplingPolicy`] from the layout version 5 writer. In
-    /// the latter case the agent emits an ordinary layout version 3 `Publish`
-    /// record if it is otherwise valid.
+    /// Commits whose matched declaration the layout version 5 encoding
+    /// refused, before the journal assigned a sequence. The agent then writes
+    /// the `Publish` as an ordinary layout version 3 record. The agent builds
+    /// declarations only from its sampler's decisions, so a nonzero count is
+    /// a defect.
     pub encode_refused: u64,
     /// The first counter that would have overflowed; it stays set.
     pub overflowed: Option<SamplingEvidenceCounter>,
@@ -211,9 +237,10 @@ impl SamplingEvidence {
         policy: Sampling,
         class: SamplingClass,
     ) {
-        match PublishSampling::new(policy, class) {
-            Ok(sampling) => self.insert(ids, context, sampling),
-            Err(_) => self.counts.count(SamplingEvidenceCounter::EncodeRefused),
+        // Only `Off` is refused, and it traces nothing. A decision without an
+        // entry is counted once, as a miss, when it commits.
+        if let Ok(sampling) = PublishSampling::new(policy, class) {
+            self.insert(ids, context, sampling);
         }
     }
 
@@ -331,8 +358,41 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
     /// miss or ambiguity (control path).
     ///
     /// Preallocates a bounded 16-entry pending table on construction so the
-    /// data path allocates nothing. Enable only after every reader of this
-    /// journal decodes layout version 5.
+    /// data path allocates nothing. The choice is fixed here: opting in or
+    /// out rebuilds the agent, and a rebuild within one publication
+    /// incarnation continues the message ids with [`Sampler::resume`].
+    ///
+    /// # Unstable instrumentation
+    ///
+    /// Unsupported, with no compatibility promise and outside the crate's
+    /// supported analysis surface. The same holds for
+    /// [`TraceAgent::sampling_evidence_counts`], the version 5 encoders and
+    /// [`SamplingTraceCollector`](crate::SamplingTraceCollector). Nothing in
+    /// the crate enforces the preconditions below: they are the operator's.
+    ///
+    /// # Preconditions for a deployment
+    ///
+    /// ADR-0138 (decision 10 and Follow-ups) forbids opting in within a
+    /// deployment until all of these hold. No released reader or export
+    /// meets them today:
+    ///
+    /// - every running process that decodes records of this journal, from the
+    ///   mirror, the trace export or a recording, runs a decoder that accepts
+    ///   layout version 5, against an inventory of those processes. A release
+    ///   that contains the decoder is not enough. An older reader refuses
+    ///   each version 5 `Publish`, and a `karyosd` without the decoder loses
+    ///   complete capture of the sealed ranges that hold one, for good;
+    /// - the old reader cursor check is recorded for each reader kind and
+    ///   cursor position, and every reader that fails it is replaced;
+    /// - the page binding checks are recorded on the released candidate;
+    /// - the trace export members that bind a record to its journal (`epoch`,
+    ///   `kind`, `registration`, `stream`, `lane` and `incarnation`) have an
+    ///   accepted definition;
+    /// - an accepted and deployed authoritative mapping gives the wire stream
+    ///   id and the session id of a publication. Without it a consumer must
+    ///   treat every declaration as unattested;
+    /// - the full live check, from a client through a running daemon to an
+    ///   independent consumer with a recording and its replay, is recorded.
     #[must_use]
     pub fn new_with_sampling_evidence(
         policy: Sampling,
@@ -365,7 +425,8 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
     }
 
     /// Sampling-evidence accounting for an opted-in agent, or `None` for a
-    /// default agent constructed with [`TraceAgent::new`].
+    /// default agent constructed with [`TraceAgent::new`]. Unstable
+    /// instrumentation, as [`TraceAgent::new_with_sampling_evidence`].
     #[must_use]
     pub fn sampling_evidence_counts(&self) -> Option<SamplingEvidenceCounts> {
         self.sampling_evidence.as_ref().map(|e| e.counts)
@@ -412,7 +473,15 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
         {
             Ok(Append::Stored { .. }) => self.counts.count(AgentCounter::Stored),
             Ok(Append::Dropped { .. }) => self.counts.count(AgentCounter::Dropped),
-            Err(TraceError::SamplingPolicy) => {
+            // The journal or its writer refused an encoded record. The
+            // matched declaration is gone with it: no version 3 record is
+            // tried, and no sampling-evidence count moves.
+            Err(TraceError::CollectionClock | TraceError::Journal(_)) => {
+                self.counts.count(AgentCounter::Refused);
+            }
+            // Every other error is the version 5 encoding's, before a
+            // sequence was assigned.
+            Err(_) => {
                 if let Some(evidence) = self.sampling_evidence.as_mut() {
                     evidence
                         .counts
@@ -420,7 +489,6 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
                 }
                 self.record(record, observed);
             }
-            Err(_) => self.counts.count(AgentCounter::Refused),
         }
     }
 }

@@ -36,6 +36,13 @@
 //! - and the types those signatures name: [`TraceError`], [`Verdict`],
 //!   [`AttributionConfig`], [`ClockProvenance`], [`Collected`],
 //!   [`ObserverId`] and the record types of [`record`] a source yields;
+//! - the two decoders of a journal record, [`decode_record`] and the
+//!   lossless [`decode_record_with_sampling`], which returns a layout
+//!   version 5 declaration, with the types that declaration names:
+//!   [`PublishSampling`], [`SamplingClass`] and [`Sampling`] (ADR-0138,
+//!   decision 8; karyos#1460). A declaration is the publisher's claim: a
+//!   consumer applies the consumer rule of that ADR before it reports a
+//!   policy;
 //! - the journal types those signatures carry, re-exported from
 //!   `karyos-protocol` so a crate that depends only on `karyos-trace` can
 //!   implement [`JournalSource`]: [`Stamp`] (the collection stamp of
@@ -63,7 +70,11 @@
 //! Everything else is internal and unstable in alpha, with no
 //! compatibility promise: the writers, collectors and journals
 //! ([`journal`]), the trace agents ([`agent`], [`network_agent`]),
-//! sampling ([`sampling`]), id sources ([`ids`]), trace clocks
+//! sampling ([`sampling`] beyond the [`Sampling`] policy), the version 5
+//! instrumentation ([`TraceAgent::new_with_sampling_evidence`], its counts,
+//! [`encode_publish_record_with_sampling`],
+//! [`TraceWriter::record_publish_with_sampling`] and
+//! [`SamplingTraceCollector`]), id sources ([`ids`]), trace clocks
 //! ([`trace_clock`]) and the attributor's own state ([`attribution`]
 //! beyond [`Verdict`] and [`AttributionConfig`]). The C ABI of
 //! `karyos-ffi` keeps its own `0.y.z` rule.
