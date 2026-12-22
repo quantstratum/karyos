@@ -641,7 +641,7 @@ fn a_remote_concurrent_handle_after_a_reopen_binds_the_fresh_incarnation() {
 /// the real Linux IPC admission socket, a remote facade client naming a
 /// mismatched `lanes` count is refused with `LaneMismatch` and the configured
 /// cardinality (2) before admission, without pinning the incarnation's owner
-/// or consuming a guarded `H` slot, lease or export. Another remote client
+/// or consuming a guarded `H` slot, grant or export. Another remote client
 /// then acquires both `H = 2` handles with matching and omitted `lanes` URIs
 /// and uses both slots end to end.
 #[test]
@@ -680,7 +680,9 @@ fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_
 
     // The first remote client sends explicit mismatched counts before any
     // grant exists: refused with `LaneMismatch` and detail 2, with no owner
-    // pinned, no `H` slot consumed and no lease or export allocated.
+    // pinned, no `H` slot consumed and no grant reserved or exported. A
+    // remote registration holds a grant, never an in-process lease, so the
+    // grant counters are what a leak would move.
     let first_client = serve_while(&mut driver, move || {
         for uri in ["karyos:ipc?lanes=1", "karyos:ipc?lanes=4"] {
             assert_eq!(
@@ -697,10 +699,6 @@ fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_
         }
         first_client
     });
-    for lane in lanes {
-        assert_eq!(driver.live_leases(lane).unwrap(), 0);
-    }
-    assert_eq!(counter(&driver, "stream leases live"), 0);
     assert_eq!(counter(&driver, "grants reserved"), 0);
     assert_eq!(counter(&driver, "grants exported"), 0);
 
@@ -757,8 +755,11 @@ fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_
         assert_eq!(second.guard().unwrap().outstanding(), 0);
         (owner_client, first, second)
     });
-    assert_eq!(driver.live_leases(lanes[0]).unwrap(), 2);
-    assert_eq!(driver.live_leases(lanes[1]).unwrap(), 0);
+    // Two grants for the two handles, each of four exports (its log buffer
+    // slot, the shared ring, its cell and the guard words); none for the
+    // refusals between them.
+    assert_eq!(counter(&driver, "grants reserved"), 2);
+    assert_eq!(counter(&driver, "grants exported"), 8);
 
     // Releasing one handle frees its publisher slot while keeping `H = 2`
     // exhausted on this incarnation and `owner_client` as the sole owner.
@@ -802,10 +803,7 @@ fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_
     drop(first_client);
     drop(owner_client);
     serve_until(&mut driver, |driver| driver.clients() == 0);
-    for lane in lanes {
-        assert_eq!(driver.live_leases(lane).unwrap(), 0);
-    }
-    assert_eq!(counter(&driver, "stream leases live"), 0);
+    assert_eq!(counter(&driver, "grants reserved"), 2);
     assert_eq!(counter(&driver, "grants exported"), 8);
     assert_eq!(counter(&driver, "grants detached"), 8);
     let _ = std::fs::remove_dir_all(&dir);
