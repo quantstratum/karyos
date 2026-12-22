@@ -2805,6 +2805,184 @@ fn concurrent_uri_lanes_preserves_wrong_mode_unknown_stream_and_udp_refusals() {
     });
 }
 
+fn driver_counter(driver: &EmbeddedDriver, label: &str) -> u64 {
+    let reader = driver.counters();
+    (0..reader.capacity())
+        .find_map(|index| match reader.read(index) {
+            karyos_sys::counters::CellRead::Allocated {
+                metadata, value, ..
+            } if metadata.label() == label.as_bytes() => Some(value),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// karyos#1491 regression: on a one-lane guarded concurrent `karyos:ipc`
+/// stream, an in-process (command ring) client must be refused with
+/// `InvalidPublicationMode` and the stream id as detail for omitted, equal
+/// and mismatched `lanes` counts alike, without leaking any grant, lease,
+/// hand-over entry or publisher/outcome-ring slot.
+#[test]
+fn concurrent_uri_lanes_guarded_single_lane_refuses_local_client_with_invalid_publication_mode() {
+    use karyos_driver::DriverError;
+    use karyos_sys::log_buffer::PublicationMode;
+    use karyos_sys::sizing::MIN_TERM_LENGTH;
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let mut shared = heap_stream(14);
+    shared.buffer.spare_slots = 6;
+    shared.buffer.max_reserved = MIN_TERM_LENGTH / 16;
+    shared.buffer.publication = PublicationMode::Concurrent {
+        publishers: 2,
+        allow_non_lse: true,
+    };
+    let stream = driver.add_stream(shared).unwrap();
+    let guard = driver.add_guard("orders-single").unwrap();
+    driver.guard_stream(stream, guard, 2, None).unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+
+    let mut client = Client::with_conductor(driver.connect().unwrap(), context());
+
+    for uri in [
+        "karyos:ipc",
+        "karyos:ipc?lanes=1",
+        "karyos:ipc?lanes=2",
+        "karyos:ipc?lanes=4",
+    ] {
+        let refused_before = driver_counter(&driver, "commands refused");
+        let refused = serve(&mut driver, || {
+            client
+                .add_concurrent_publication(uri, StreamId::new(14))
+                .err()
+        });
+        assert_eq!(
+            refused,
+            Some(ClientError::Refused {
+                code: ErrorCode::InvalidPublicationMode,
+                detail: 14,
+            }),
+            "{uri}"
+        );
+        assert_eq!(
+            driver_counter(&driver, "commands refused"),
+            refused_before + 1,
+            "{uri}"
+        );
+        assert_eq!(driver.live_leases(stream).unwrap(), 0, "{uri}");
+        assert_eq!(
+            driver_counter(&driver, "hand-over entries held"),
+            0,
+            "{uri}"
+        );
+        assert_eq!(driver_counter(&driver, "stream leases live"), 0, "{uri}");
+        assert_eq!(driver_counter(&driver, "grants reserved"), 0, "{uri}");
+        assert_eq!(driver_counter(&driver, "grants exported"), 0, "{uri}");
+        assert_eq!(client.publication_releases_failed(), 0, "{uri}");
+    }
+
+    // Both publisher slots and shared outcome-ring slots remain unconsumed.
+    let first = driver.concurrent_publication(stream).unwrap();
+    assert_eq!(first.guard().unwrap().epoch(), 2);
+    let second = driver.concurrent_publication(stream).unwrap();
+    assert_eq!(second.guard().unwrap().epoch(), 2);
+    assert_eq!(
+        driver.concurrent_publication(stream).err(),
+        Some(DriverError::PublicationTaken)
+    );
+    assert_eq!(driver.live_leases(stream).unwrap(), 2);
+    drop(first);
+    drop(second);
+    assert_eq!(driver.live_leases(stream).unwrap(), 0);
+}
+
+/// karyos#1491 regression: on a two-lane guarded concurrent `karyos:ipc`
+/// aggregate, an in-process (command ring) client must be refused with
+/// `InvalidPublicationMode` and the stream id as detail for omitted, equal
+/// and mismatched `lanes` counts in both directions, without leaking any
+/// grant, lease, hand-over entry or publisher/outcome-ring slot.
+#[test]
+fn concurrent_uri_lanes_guarded_multi_lane_refuses_local_client_with_invalid_publication_mode() {
+    use karyos_driver::DriverError;
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::PublicationMode;
+    use karyos_sys::sizing::MIN_TERM_LENGTH;
+
+    let mut driver = EmbeddedDriver::new().unwrap();
+    let mut config = heap_aggregate(15, 2);
+    config.stream.buffer.spare_slots = 6;
+    config.stream.buffer.max_reserved = MIN_TERM_LENGTH / 16;
+    config.stream.buffer.publication = PublicationMode::Concurrent {
+        publishers: 2,
+        allow_non_lse: true,
+    };
+    let aggregate = driver.add_aggregate(config).unwrap();
+    let lanes = [Lane::ZERO, Lane::try_new(1).unwrap()].map(|lane| aggregate.lane(lane).unwrap());
+    let guard = driver.add_guard("orders-multi").unwrap();
+    for lane in lanes {
+        driver.guard_stream(lane, guard, 2, None).unwrap();
+    }
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+
+    let mut client = Client::with_conductor(driver.connect().unwrap(), context());
+
+    for uri in [
+        "karyos:ipc",
+        "karyos:ipc?lanes=2",
+        "karyos:ipc?lanes=1",
+        "karyos:ipc?lanes=4",
+    ] {
+        let refused_before = driver_counter(&driver, "commands refused");
+        let refused = serve(&mut driver, || {
+            client
+                .add_concurrent_publication(uri, StreamId::new(15))
+                .err()
+        });
+        assert_eq!(
+            refused,
+            Some(ClientError::Refused {
+                code: ErrorCode::InvalidPublicationMode,
+                detail: 15,
+            }),
+            "{uri}"
+        );
+        assert_eq!(
+            driver_counter(&driver, "commands refused"),
+            refused_before + 1,
+            "{uri}"
+        );
+        for lane in lanes {
+            assert_eq!(driver.live_leases(lane).unwrap(), 0, "{uri}");
+        }
+        assert_eq!(
+            driver_counter(&driver, "hand-over entries held"),
+            0,
+            "{uri}"
+        );
+        assert_eq!(driver_counter(&driver, "stream leases live"), 0, "{uri}");
+        assert_eq!(driver_counter(&driver, "grants reserved"), 0, "{uri}");
+        assert_eq!(driver_counter(&driver, "grants exported"), 0, "{uri}");
+        assert_eq!(client.publication_releases_failed(), 0, "{uri}");
+    }
+
+    // Both publisher slots and shared outcome-ring slots on lane 0 remain
+    // unconsumed; lane 1 holds no lease.
+    let first = driver.concurrent_publication(lanes[0]).unwrap();
+    assert_eq!(first.guard().unwrap().epoch(), 2);
+    let second = driver.concurrent_publication(lanes[0]).unwrap();
+    assert_eq!(second.guard().unwrap().epoch(), 2);
+    assert_eq!(
+        driver.concurrent_publication(lanes[0]).err(),
+        Some(DriverError::PublicationTaken)
+    );
+    assert_eq!(driver.live_leases(lanes[0]).unwrap(), 2);
+    assert_eq!(driver.live_leases(lanes[1]).unwrap(), 0);
+    drop(first);
+    drop(second);
+    for lane in lanes {
+        assert_eq!(driver.live_leases(lane).unwrap(), 0);
+    }
+}
+
 /// karyos#490: one driver holds both ends of a `karyos:udp` endpoint. Its
 /// own network publication's loopback image shares the publication's key,
 /// and is exposed beside it: a subscription of the driver reads what a

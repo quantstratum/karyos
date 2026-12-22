@@ -2338,8 +2338,9 @@ impl<C: Connection> Client<C> {
     /// cardinality.
     ///
     /// The stream must be configured concurrent: the driver refuses an
-    /// exclusive one with `InvalidPublicationMode` (even when `lanes` is
-    /// named), an unknown stream with `UnknownStream`, and a `karyos:udp`
+    /// exclusive stream or an in-process command-ring request on a guarded
+    /// stream with `InvalidPublicationMode` (even when `lanes` is named),
+    /// an unknown stream with `UnknownStream`, and a `karyos:udp`
     /// channel with `UnsupportedChannel`, as a network publication is
     /// exclusive. Offers are refused while no subscriber is connected.
     ///
