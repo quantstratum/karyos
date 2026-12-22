@@ -150,7 +150,7 @@ pub(crate) fn archive(name: &str) -> Archive {
 }
 
 /// `signer`'s head over `record`.
-fn head_over(signer: &mut TestKey, record: &SealRecord) -> SignedHead {
+pub(crate) fn head_over(signer: &mut TestKey, record: &SealRecord) -> SignedHead {
     let head = ChainHead {
         archive_id: ARCHIVE,
         journal_id: 0,

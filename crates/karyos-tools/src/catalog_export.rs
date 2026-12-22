@@ -209,7 +209,9 @@ fn stores(anchors: &[([u8; 32], PathBuf)]) -> Result<Vec<StoredAnchors>, ExportC
 /// The last counter an export carries so that the offline verifier finds
 /// the loss of records the online one finds (ADR-0142): that of the latest
 /// of `heads` the journal does not hold, and that of the record where its
-/// chain breaks. `None` for a journal that holds every head and chains.
+/// chain breaks. `None` for a journal that holds every head and chains. The
+/// latest head and not the earliest: whether a head is trusted is the
+/// verifier's to say, so an earlier one may prove nothing.
 fn loss_through(records: &[SealRecord], heads: &[SignedHead]) -> Option<u64> {
     let contradicted = heads
         .iter()

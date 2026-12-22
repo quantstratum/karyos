@@ -10,7 +10,7 @@ use std::ffi::OsString;
 use super::{run_export, run_verify_export};
 use crate::catalog_verify::run_verify;
 use crate::catalog_verify::tests::{
-    OPERATOR, RECORDING, archive, catalogued, hex, keep_records, open_journal,
+    OPERATOR, RECORDING, archive, catalogued, head_over, hex, keep_records, open_journal,
 };
 
 fn run(
@@ -93,11 +93,26 @@ fn an_exported_recording_verifies_offline_as_online() {
 /// breaks or a head is contradicted.
 #[test]
 fn an_export_of_a_journal_that_lost_records_verifies_as_online() {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::ledger::Ledger;
+    use karyos_archive::integrity::test_key::TestKey;
+    use karyos_archive::integrity::trust::{HEADS_FILE, SIGNED_HEAD_LENGTH};
     /// What is done to the journal of an archive's directory.
     type Damage = fn(&std::path::Path);
     // The head is at record 6, the anchor at record 4; recording 3's seals
     // are records 1 to 6.
-    let cases: [(&str, Damage); 6] = [
+    let cases: [(&str, Damage); 7] = [
+        ("two-heads", |dir| {
+            // The head at record 6 and one at record 4 by a key that no
+            // registry holds, which proves nothing.
+            let record = open_journal(dir).records().unwrap()[4];
+            let unknown = head_over(&mut TestKey::from_seed([77; 32]), &record);
+            Ledger::<_, SIGNED_HEAD_LENGTH>::open(StdDisk, dir, HEADS_FILE)
+                .unwrap()
+                .append(unknown.encode())
+                .unwrap();
+            keep_records(dir, |at| at < 3);
+        }),
         ("head", |dir| keep_records(dir, |at| at < 5)),
         ("both", |dir| keep_records(dir, |at| at < 3)),
         ("no-seal", |dir| keep_records(dir, |at| at < 1)),
@@ -111,7 +126,7 @@ fn an_export_of_a_journal_that_lost_records_verifies_as_online() {
             }
             drop(journal);
             keep_records(dir, |at| at != 2);
-            std::fs::remove_file(dir.join(karyos_archive::integrity::trust::HEADS_FILE)).unwrap();
+            std::fs::remove_file(dir.join(HEADS_FILE)).unwrap();
         }),
         ("rewritten", |dir| {
             keep_records(dir, |at| at < 3);
