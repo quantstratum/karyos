@@ -525,16 +525,27 @@ impl GuardBinding {
         self.reserved += 1;
     }
 
-    /// Reads up to `limit` records in sequence order. A final message
-    /// record releases one reservation once `handler` returns; a handler
-    /// that panics gets the record again.
+    /// Examines up to `limit` ring records in sequence order and delivers
+    /// this handle's records to `handler`, returning how many were
+    /// delivered. On a shared handle, foreign final message records and
+    /// other handles' `OutcomesLost` records are skipped rather than
+    /// delivered, and skipped records still count toward `limit`.
+    ///
+    /// Reservation release, stream end, the `consumed` Release store and
+    /// sequence advancement take effect only after `handler` returns. If
+    /// `handler` unwinds, the next poll retries the same sequence,
+    /// delivering the original record while that slot remains available,
+    /// or on a shared handle that was faulted and lapped before the retry,
+    /// a synthetic terminal `OutcomesLost` with an unknown lost count
+    /// (ADR-0092 decision 7).
     ///
     /// # Errors
     ///
     /// [`ClientError::Outcomes`] for a corrupt record, which is never
-    /// skipped, and for a final message record with no outstanding
-    /// reservation (a driver that broke the reservation protocol), which
-    /// is consumed but releases nothing.
+    /// skipped, for sequence overflow ([`OutcomeError::Exhausted`]), and
+    /// on an exclusive handle for a final message record with no
+    /// outstanding reservation (a driver that broke the reservation
+    /// protocol), which is consumed but releases nothing.
     pub fn poll_outcomes(
         &mut self,
         limit: usize,
@@ -550,8 +561,8 @@ impl GuardBinding {
         } = self;
         let reader = match reader {
             Reader::Shared(reader) => {
-                // The reader releases a block's pair as it delivers its
-                // record; another handle's records are skipped.
+                // The reader releases a block's pair after `handler`
+                // returns, and foreign records are skipped.
                 let mut delivered = 0;
                 let _ = reader.poll(&**ring, consumed.cell(), limit, |sequence, record| {
                     if let SharedRecord::Delivered(record) = record {
@@ -660,5 +671,263 @@ mod tests {
         // Past the quota: the set refuses the pair.
         bound.reserve_block(0, 64);
         assert_eq!(bound.admission(), Admission::Lost);
+    }
+
+    #[test]
+    fn shared_poll_outcomes_unwind_preserves_reservation_and_redelivers() {
+        use karyos_sys::outcome_ring::shared::{SharedOutcomeWriter, SharedProduced};
+        use karyos_sys::sync::Ordering;
+
+        struct CallbackPanic;
+
+        let binding = SharedBinding {
+            messages: 2,
+            ranges: 1,
+            guard_index: 0,
+            epoch: 2,
+            handles: 2,
+        };
+        let capacity = usize::try_from(binding.capacity().unwrap()).unwrap();
+        let ring = Arc::new(HeapWords::zeroed(
+            karyos_sys::outcome_ring::ring_words(capacity).unwrap(),
+        ));
+        init(ring.words(), &binding).unwrap();
+
+        let mut writer = SharedOutcomeWriter::new(&binding).unwrap();
+        assert_eq!(writer.attach(0), Ok(0));
+        assert_eq!(writer.attach(1), Ok(0));
+
+        let consumed0 = Arc::new(AtomicU64::new(0));
+        let consumed1 = Arc::new(AtomicU64::new(0));
+        let refs = [consumed0.as_ref(), consumed1.as_ref()];
+
+        let first = Record {
+            kind: Kind::Submitted,
+            lane: 0,
+            receiver: 0,
+            incarnation: 3,
+            start: 64,
+            end: 128,
+            epoch: 2,
+            reason: 0,
+            lost: 0,
+        };
+        let second = Record {
+            kind: Kind::Rejected,
+            lane: 1,
+            receiver: 0,
+            incarnation: 3,
+            start: 128,
+            end: 192,
+            epoch: 2,
+            reason: 4,
+            lost: 0,
+        };
+        let other_handle = Record {
+            kind: Kind::Submitted,
+            lane: 0,
+            receiver: 0,
+            incarnation: 3,
+            start: 256,
+            end: 320,
+            epoch: 2,
+            reason: 0,
+            lost: 0,
+        };
+        assert_eq!(
+            writer.produce(ring.words(), &refs, first),
+            Ok(SharedProduced::Written(1))
+        );
+        assert_eq!(
+            writer.produce(ring.words(), &refs, second),
+            Ok(SharedProduced::Written(2))
+        );
+        assert_eq!(
+            writer.produce(ring.words(), &refs, other_handle),
+            Ok(SharedProduced::Written(3))
+        );
+
+        let guard = HeapWords::zeroed(1);
+        guard.words()[0].store(5, Ordering::Relaxed);
+        let mut bound = GuardBinding::new_shared(
+            Arc::new(guard),
+            0,
+            2,
+            ring.clone(),
+            consumed0.clone(),
+            2,
+            0,
+            0,
+        )
+        .unwrap();
+
+        bound.reserve_block(0, 64);
+        bound.reserve_block(1, 128);
+        assert_eq!(bound.outstanding(), 2);
+        assert_eq!(bound.admission(), Admission::BackPressured);
+
+        let mut first_batch = Vec::new();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bound.poll_outcomes(4, |sequence, record| {
+                first_batch.push((sequence, record));
+                if sequence == 2 {
+                    std::panic::panic_any(CallbackPanic);
+                }
+            })
+        }));
+        let payload = caught.expect_err("second callback must unwind");
+        assert!(payload.is::<CallbackPanic>());
+        assert_eq!(first_batch, [(1, first), (2, second)]);
+
+        // Preceding record was consumed and its reservation released.
+        // The unwinding record's reservation remains outstanding.
+        assert_eq!(consumed0.load(Ordering::Acquire), 1);
+        assert_eq!(bound.outstanding(), 1);
+        assert_eq!(bound.admission(), Admission::Open);
+        assert!(!bound.outcomes_ended());
+
+        // Reserve a following block using the freed slot and produce its record.
+        let following = Record {
+            kind: Kind::Submitted,
+            lane: 0,
+            receiver: 0,
+            incarnation: 3,
+            start: 320,
+            end: 384,
+            epoch: 2,
+            reason: 0,
+            lost: 0,
+        };
+        bound.reserve_block(0, 320);
+        assert_eq!(bound.outstanding(), 2);
+        assert_eq!(bound.admission(), Admission::BackPressured);
+        assert_eq!(
+            writer.produce(ring.words(), &refs, following),
+            Ok(SharedProduced::Written(4))
+        );
+
+        // Retry redelivers sequence 2, skips sequence 3 and delivers sequence 4
+        // without double counting or leaking reservations.
+        let mut retry_delivered = Vec::new();
+        let retry_count = bound
+            .poll_outcomes(4, |sequence, record| {
+                retry_delivered.push((sequence, record));
+            })
+            .unwrap();
+        assert_eq!(retry_count, 2);
+        assert_eq!(retry_delivered, [(2, second), (4, following)]);
+        assert_eq!(consumed0.load(Ordering::Acquire), 4);
+        assert_eq!(bound.outstanding(), 0);
+        assert_eq!(bound.admission(), Admission::Open);
+        assert!(!bound.outcomes_ended());
+
+        let mut after = Vec::new();
+        assert_eq!(
+            bound
+                .poll_outcomes(4, |sequence, record| {
+                    after.push((sequence, record));
+                })
+                .unwrap(),
+            0
+        );
+        assert!(after.is_empty());
+    }
+
+    /// A shared handle's own `OutcomesLost` ends its stream only once the
+    /// handler returned, however often it unwinds first, and a poll that
+    /// delivers, skips or ends allocates nothing.
+    #[test]
+    fn a_shared_terminal_record_ends_the_handle_only_after_its_handler_returns() {
+        use karyos_sys::outcome_ring::shared::SharedOutcomeWriter;
+        use karyos_sys::sync::Ordering;
+
+        struct CallbackPanic;
+
+        let binding = SharedBinding {
+            messages: 2,
+            ranges: 1,
+            guard_index: 0,
+            epoch: 2,
+            handles: 1,
+        };
+        let capacity = usize::try_from(binding.capacity().unwrap()).unwrap();
+        let ring = Arc::new(HeapWords::zeroed(
+            karyos_sys::outcome_ring::ring_words(capacity).unwrap(),
+        ));
+        init(ring.words(), &binding).unwrap();
+        let mut writer = SharedOutcomeWriter::new(&binding).unwrap();
+        assert_eq!(writer.attach(0), Ok(0));
+        let consumed = Arc::new(AtomicU64::new(0));
+        for start in [64, 128] {
+            let record = Record {
+                kind: Kind::Submitted,
+                lane: 0,
+                receiver: 0,
+                incarnation: 3,
+                start,
+                end: start + 64,
+                epoch: 2,
+                reason: 0,
+                lost: 0,
+            };
+            let _ = writer
+                .produce(ring.words(), &[consumed.as_ref()], record)
+                .unwrap();
+        }
+        writer.abandon(ring.words()).unwrap();
+
+        let guard = HeapWords::zeroed(1);
+        guard.words()[0].store(5, Ordering::Relaxed);
+        let mut bound = GuardBinding::new_shared(
+            Arc::new(guard),
+            0,
+            2,
+            ring.clone(),
+            consumed.clone(),
+            1,
+            0,
+            0,
+        )
+        .unwrap();
+        // The record at 64 is another handle's; the one at 128 is its own.
+        bound.reserve_block(0, 128);
+
+        let mut own = None;
+        let (polled, operations) = karyos_sys::alloc_count::count(|| {
+            bound.poll_outcomes(2, |sequence, record| own = Some((sequence, record.start)))
+        });
+        assert_eq!(polled.unwrap(), 1);
+        assert_eq!(operations, 0, "a poll allocates and frees nothing");
+        assert_eq!(own, Some((2, 128)));
+
+        for _ in 0..2 {
+            let mut seen = Vec::new();
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bound.poll_outcomes(4, |sequence, record| {
+                    seen.push((sequence, record.kind));
+                    if record.kind == Kind::OutcomesLost {
+                        std::panic::panic_any(CallbackPanic);
+                    }
+                })
+            }));
+            assert!(caught.is_err_and(|payload| payload.is::<CallbackPanic>()));
+            assert_eq!(seen, [(3, Kind::OutcomesLost)]);
+            assert_eq!(consumed.load(Ordering::Acquire), 2);
+            assert_eq!(bound.outstanding(), 0);
+            assert!(!bound.outcomes_ended());
+            assert_eq!(bound.admission(), Admission::Open);
+        }
+
+        let mut last = None;
+        let (polled, operations) = karyos_sys::alloc_count::count(|| {
+            bound.poll_outcomes(4, |sequence, record| last = Some((sequence, record.kind)))
+        });
+        assert_eq!(polled.unwrap(), 1);
+        assert_eq!(operations, 0, "a poll allocates and frees nothing");
+        assert_eq!(last, Some((3, Kind::OutcomesLost)));
+        assert_eq!(consumed.load(Ordering::Acquire), 3);
+        assert!(bound.outcomes_ended());
+        assert_eq!(bound.admission(), Admission::Lost);
+        assert_eq!(bound.poll_outcomes(4, |_, _| {}).unwrap(), 0);
     }
 }
