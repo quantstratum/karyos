@@ -327,6 +327,14 @@ fn an_exited_writer_leaves_its_journal_writer_lost() {
         (4, None),
         "every committed record was drained first"
     );
+    // The ids outlive the process that published (ADR-0144).
+    assert_eq!(
+        lost[0].wire,
+        Some(WireIds {
+            stream_id: KEY.stream_id,
+            session_id: KEY.session_id,
+        })
+    );
     // Another process in the driver's time namespace, checked through its
     // pidfd when the journal was created.
     assert_eq!(

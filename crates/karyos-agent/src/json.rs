@@ -1526,7 +1526,9 @@ fn export_journal(out: &mut Out<'_>, journal: &ExportJournal) {
                 .option(entry.boundary, |out, value| out.number(value));
             // The publication's signed wire ids as the driver holds them
             // (ADR-0144), read in one copy with the rest of the entry;
-            // `null` when the driver states none (one from before it did).
+            // `null` when the entry has none: a driver from before it did, or
+            // ids the reader dropped because the entry's flags contradict
+            // them.
             if entry.kind == JournalKind::Publisher {
                 fields.key("wire").option(entry.wire, |out, wire| {
                     out.object(|fields| {

@@ -410,6 +410,8 @@ fn a_hostile_journal_faults_its_client_without_a_panic() {
         let faulted = entry(&driver, bad.journal());
         assert_eq!(faulted.state, JournalState::WriterLost, "case {case}");
         assert_eq!(faulted.mirrored, 0, "case {case}");
+        let ids = faulted.wire.map(|wire| (wire.stream_id, wire.session_id));
+        assert_eq!(ids, Some((KEY.stream_id, KEY.session_id)), "case {case}");
         assert_eq!(counter(&driver, "trace journal faults"), case as u64 + 1);
         let mut found = false;
         let _ = driver.error_log().scan(&mut 0, |record| {
@@ -599,6 +601,11 @@ fn a_gone_writer_is_drained_and_marked_writer_lost() {
         (lost.state, lost.boundary, lost.mirrored),
         (JournalState::WriterLost, None, 3)
     );
+    let wire = WireIds {
+        stream_id: KEY.stream_id,
+        session_id: KEY.session_id,
+    };
+    assert_eq!(lost.wire, Some(wire), "a lost writer keeps the ids");
     let ended = entry(&driver, closed.journal());
     assert_eq!((ended.state, ended.mirrored), (JournalState::Closed, 2));
     // The writer's later records are never drained.
@@ -722,6 +729,42 @@ fn a_publisher_entry_states_its_streams_wire_ids_for_its_life() {
     registrations.dedup();
     assert_eq!(registrations.len(), 3);
     assert_ne!(registrations[0], registrations[2], "never reused");
+}
+
+/// ADR-0144: with several streams live at once, each publisher journal
+/// states the ids of its own publication's stream, whatever the order in
+/// which the streams were added and the journals created.
+#[test]
+fn each_publisher_entry_states_its_own_streams_wire_ids() {
+    let key = |stream_id, session_id| karyos_protocol::cnc::StreamKey {
+        stream_id,
+        session_id,
+    };
+    // Each pair of streams differs in both ids, or in only one of them.
+    let keys = [KEY, key(-1001, i32::MIN), key(KEY.stream_id, 7), key(6, 7)];
+    let mut driver = driver(8, 64, 64);
+    let mut conductor = driver.connect().unwrap();
+    let mut live = Vec::new();
+    for key in keys {
+        let handle = stream_of(&mut driver, key);
+        let aggregate = driver.trace_identity(handle).unwrap().registration;
+        let (publication, registration) = publish_on(&mut driver, &mut conductor, key);
+        live.push((key, aggregate, publication, registration));
+    }
+    let mut journals = Vec::new();
+    for (key, aggregate, _, registration) in live.iter().rev() {
+        let journal = journal(&mut driver, &mut conductor, *registration);
+        journals.push((*key, *aggregate, journal));
+    }
+    let _ = driver.do_work().unwrap();
+    for (key, aggregate, journal) in &journals {
+        let read = entry(&driver, journal.journal());
+        let wire = WireIds {
+            stream_id: key.stream_id,
+            session_id: key.session_id,
+        };
+        assert_eq!((read.stream, read.wire), (*aggregate, Some(wire)));
+    }
 }
 
 /// ADR-0144: a replaced incarnation keeps the wire ids and the aggregate

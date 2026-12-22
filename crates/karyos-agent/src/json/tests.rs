@@ -878,18 +878,23 @@ fn a_network_journal_exports_its_facts_with_unknown_as_null() {
 }
 
 /// ADR-0144: a live publisher journal states the signed wire ids of its
-/// publication, `null` when its driver states none, never a pair of zeros
-/// for an absent one; no other kind has the member.
+/// publication, `null` when its entry has none, never a pair of zeros
+/// for an absent one; no other kind has the member, nor has a journal that
+/// is not live.
 #[test]
 fn a_live_publisher_journal_exports_its_wire_ids() {
     use crate::api::ExportJournal;
-    use karyos_sys::trace_mirror::{JournalEntry, JournalKind, NetworkFacts, WireIds};
+    use karyos_sys::trace_mirror::{
+        JournalEntry, JournalKind, JournalState, MAX_RECYCLE_PAIRS, NetworkFacts, NotedPublisher,
+        RecycledJournal, WireIds,
+    };
 
-    let text = |entry: JournalEntry| {
+    let encoded = |journal: &ExportJournal| {
         let mut text = String::new();
-        export_journal(&mut Out(&mut text), &ExportJournal::Live(Box::new(entry)));
+        export_journal(&mut Out(&mut text), journal);
         text
     };
+    let text = |entry: JournalEntry| encoded(&ExportJournal::Live(Box::new(entry)));
     let mut publisher = JournalEntry::open(9, 5, JournalKind::Publisher, 25, 1);
     for (wire, member) in [
         (None, r#""boundary":null,"wire":null,"payload_words":25,"#),
@@ -915,11 +920,35 @@ fn a_live_publisher_journal_exports_its_wire_ids() {
     }
     let mut sender = JournalEntry::open(9, 0, JournalKind::NetworkSender, 25, 1);
     sender.network = Some(NetworkFacts::default());
-    for entry in [
-        JournalEntry::open(9, 5, JournalKind::Subscriber, 25, 1),
-        sender,
+    let mut receiver = JournalEntry::open(9, 0, JournalKind::NetworkReceiver, 25, 1);
+    receiver.network = Some(NetworkFacts::default());
+    let recycled = RecycledJournal {
+        journal: 9,
+        stream: 3,
+        lane: karyos_sys::frame::Lane::ZERO,
+        incarnation: 1,
+        state: JournalState::Closed,
+        boundary: None,
+        pairs: [NotedPublisher::default(); MAX_RECYCLE_PAIRS],
+        pair_count: 0,
+        sequence: 1,
+    };
+    for journal in [
+        ExportJournal::Live(Box::new(JournalEntry::open(
+            9,
+            5,
+            JournalKind::Subscriber,
+            25,
+            1,
+        ))),
+        ExportJournal::Live(Box::new(sender)),
+        ExportJournal::Live(Box::new(receiver)),
+        ExportJournal::Recycled(Box::new(recycled)),
+        ExportJournal::Unknown { journal: 9 },
+        ExportJournal::Unreadable { journal: 9 },
     ] {
-        let text = text(entry);
+        let text = encoded(&journal);
+        assert!(text.contains(r#""journal":9"#), "{text}");
         assert!(!text.contains("wire"), "{text}");
     }
 }

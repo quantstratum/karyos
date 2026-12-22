@@ -85,7 +85,8 @@
 //! The wire ids of word 4 leave the layout version at 1: a reader that does
 //! not know their flag reads the entry as before, with no join, because
 //! word 4 counts only under the join flag, which a publisher journal never
-//! sets.
+//! sets. That matters between builds of one admission version: tools of
+//! another are refused before they map the mirror.
 //!
 //! Readers issue only `Relaxed` loads and `Acquire` fences, so they work
 //! over a read-only mapping.
@@ -377,8 +378,9 @@ pub struct JournalEntry {
     pub join: Option<u64>,
     /// The wire ids of the publication a publisher journal observes, as the
     /// driver itself holds them, never from the client's word (ADR-0144);
-    /// `None` for every other kind and in an entry whose driver states
-    /// none. Fixed for the entry's life.
+    /// `None` for every other kind, in an entry whose driver states none,
+    /// and in one whose flags contradict them (a join flag beside theirs).
+    /// Fixed for the entry's life.
     pub wire: Option<WireIds>,
     /// Its final delivery boundary (`CloseJournal`), when known.
     pub boundary: Option<u64>,
@@ -459,11 +461,13 @@ impl JournalEntry {
     /// Whether the entry keeps the rules of its kind, which both the
     /// writer and the reader check: a client journal has no network facts;
     /// a network journal has them, no client, no join or boundary in words
-    /// 4 and 5, and a first gap only on the receiver side; only a publisher
-    /// journal has wire ids, and then no join, which shares their word.
+    /// 4 and 5, and a first gap only on the receiver side; a publisher
+    /// journal has no join, whose word holds its wire ids, and no other
+    /// kind has wire ids.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        if self.wire.is_some() && (self.kind != JournalKind::Publisher || self.join.is_some()) {
+        let publisher = self.kind == JournalKind::Publisher;
+        if (publisher && self.join.is_some()) || (!publisher && self.wire.is_some()) {
             return false;
         }
         match (self.kind.is_network(), self.network) {
@@ -609,15 +613,21 @@ impl JournalEntry {
         } else {
             None
         };
-        // A network entry keeps words 4 and 5 zero with their flags clear.
-        if kind.is_network() && (word(4) != 0 || word(5) != 0) {
+        // A network entry keeps words 4 and 5 zero with their flags clear
+        // (`is_valid` refuses a join or a boundary): one that claims wire
+        // ids is refused whole, a pair of zeros included.
+        if kind.is_network() && (word(4) != 0 || word(5) != 0 || flags & HAS_WIRE != 0) {
             return None;
         }
-        // Wire ids a driver cannot have stated (another kind, or beside a
-        // join) are absent; the rest of the entry stands.
-        let wire = (kind == JournalKind::Publisher && flags & HAS_JOIN == 0)
-            .then(|| when(HAS_WIRE, word(4)).map(WireIds::from_word))
-            .flatten();
+        // Word 4 of a client journal is a subscriber's join or a
+        // publisher's wire ids. No driver states ids for a subscriber, or a
+        // join for a publisher: either is absent, and beside a join flag so
+        // are a publisher's ids; the rest of the entry stands.
+        let publisher = kind == JournalKind::Publisher;
+        let join = when(HAS_JOIN, word(4)).filter(|_| !publisher);
+        let wire = when(HAS_WIRE, word(4))
+            .filter(|_| publisher && flags & HAS_JOIN == 0)
+            .map(WireIds::from_word);
         let mut ranges = [DropRange::default(); MIRROR_RANGES];
         for (range, chunk) in ranges
             .iter_mut()
@@ -651,7 +661,7 @@ impl JournalEntry {
             incarnation: word(17),
             time_namespace,
             provenance: word(19),
-            join: when(HAS_JOIN, word(4)),
+            join,
             wire,
             boundary: when(HAS_BOUNDARY, word(5)),
             last_record: when(HAS_LAST, word(6)),
@@ -1863,9 +1873,10 @@ mod tests {
         assert_eq!(reader.entry(0), EntryRead::Entry(publisher(13, None)));
     }
 
-    /// Only a publisher journal without a join has wire ids: the writer
-    /// refuses any other entry, and the reader takes no ids from one, nor
-    /// from word 4 without the flag, and still reads the entry.
+    /// Only a publisher journal has wire ids, and it has no join: the writer
+    /// refuses any other entry. The reader keeps a client journal's entry
+    /// without the ids or the join it cannot have, and refuses a network
+    /// journal's whole.
     #[test]
     fn wire_ids_are_a_publisher_journals_only() {
         let mut mirror = trace_mirror(1, 1, 2).unwrap();
@@ -1882,14 +1893,46 @@ mod tests {
         network.network = Some(NetworkFacts::default());
         assert!(network.is_valid());
         network.wire = Some(WIRE);
-        for refused in [subscriber, joined, network] {
+        let only_joined = JournalEntry {
+            wire: None,
+            ..joined
+        };
+        for refused in [subscriber, joined, only_joined, network] {
             assert!(!mirror.write_entry(0, Some(&refused)), "{refused:?}");
             assert_eq!(mirror.reader().entry(0), EntryRead::Free);
         }
         let read = JournalEntry::decode(&subscriber.encode()).unwrap();
         assert_eq!((read.wire, read.join), (None, None));
-        let read = JournalEntry::decode(&joined.encode()).unwrap();
-        assert_eq!((read.wire, read.join), (None, Some(4)));
+        let mut both = subscriber.encode();
+        both[3] |= HAS_JOIN << 8;
+        let read = JournalEntry::decode(&both).unwrap();
+        assert_eq!((read.wire, read.join), (None, Some(WIRE.word())));
+        // A publisher's word 4 is never read as a join, with or without the
+        // ids' flag beside the join's.
+        let mut both = publisher(11, Some(WIRE)).encode();
+        both[3] |= HAS_JOIN << 8;
+        let mut join_only = both;
+        join_only[3] &= !(HAS_WIRE << 8);
+        for words in [both, join_only] {
+            assert_eq!(JournalEntry::decode(&words), Some(publisher(11, None)));
+        }
+        // A network entry keeps word 4 zero and its flags clear
+        // (trace-network.md section 5): refused, also for a pair of zeros.
+        for ids in [WIRE.word(), 0] {
+            for kind in [JournalKind::NetworkSender, JournalKind::NetworkReceiver] {
+                let clean = JournalEntry {
+                    kind,
+                    wire: None,
+                    ..network
+                }
+                .encode();
+                assert!(JournalEntry::decode(&clean).is_some());
+                let mut words = clean;
+                words[3] |= HAS_WIRE << 8;
+                words[4] = ids;
+                assert_eq!(JournalEntry::decode(&words), None, "{kind:?} {ids:#x}");
+            }
+        }
         let mut unflagged = publisher(11, Some(WIRE)).encode();
         unflagged[3] &= !(HAS_WIRE << 8);
         assert_eq!(
@@ -1899,12 +1942,13 @@ mod tests {
         );
     }
 
-    /// The layout version stays 1 because a reader of `v0.1.0-alpha.8`
-    /// reads an entry with wire ids as the entry without them. Its rules for
-    /// the words the ids touch, frozen here: a join only under the join flag,
-    /// unknown flags ignored, words 70 to 79 zero for a client journal.
+    /// The layout version stays 1 because a decoder built before the wire
+    /// ids reads an entry with them as the entry without them. This checks
+    /// the words only, not such a decoder, whose rules for the words the ids
+    /// touch are: a join only under the join flag, unknown flags ignored,
+    /// words 70 to 79 zero for a client journal.
     #[test]
-    fn an_alpha_8_reader_reads_the_entry_without_its_wire_ids() {
+    fn wire_ids_change_only_what_an_earlier_decoder_ignores() {
         let with = publisher(11, Some(WIRE)).encode();
         let without = publisher(11, None).encode();
         let differing: Vec<usize> = (0..ENTRY_WORDS)
