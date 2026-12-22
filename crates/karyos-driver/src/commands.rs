@@ -85,7 +85,7 @@ use karyos_sys::host_clock::age_ns;
 use karyos_sys::log_buffer::{LossPolicy, PublicationEnd, Revocation, Role, SealState};
 use karyos_sys::record_journal::{JournalDrain, JournalLayout};
 use karyos_sys::registration;
-use karyos_sys::trace_mirror::{JournalKind, TimeNamespace};
+use karyos_sys::trace_mirror::{JournalKind, TimeNamespace, WireIds};
 
 use crate::client_counters::Refusal;
 use crate::counters::Event;
@@ -2072,11 +2072,14 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 };
             }
         };
-        let Some((publication, lane)) = self
-            .streams
-            .iter()
-            .find(|s| s.id == live.stream)
-            .map(|s| (s.aggregate.registration, s.config.lane))
+        let Some((publication, lane, wire)) =
+            self.streams.iter().find(|s| s.id == live.stream).map(|s| {
+                let wire = WireIds {
+                    stream_id: s.stream_id,
+                    session_id: s.session_id,
+                };
+                (s.aggregate.registration, s.config.lane, wire)
+            })
         else {
             return Response::Error {
                 request,
@@ -2092,6 +2095,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             // The incarnation the observed registration was made on.
             incarnation: live.incarnation,
             join,
+            // The driver's own ids of that stream: a replaced incarnation
+            // and a mapping cutover keep them (ADR-0144).
+            wire: (kind == JournalKind::Publisher).then_some(wire),
             time_namespace: TimeNamespace::Unknown,
             provenance,
             network: None,

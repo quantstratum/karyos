@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 
 use super::abi;
-use crate::Value;
+use crate::{CLUSTER_REPLIES, Value};
 
 /// What an object is, for the ops that take it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,9 @@ enum Kind {
     Claim,
     /// An Archive connection (`archive-replay`).
     Archive,
+    /// A Cluster client (`cluster`), with no parent: it is transport
+    /// neutral.
+    Cluster,
 }
 
 /// The Archive's control streams a runner's karyosd serves
@@ -235,6 +238,7 @@ impl Adapter {
                 Kind::Conflated => abi::conflated_close(handle),
                 Kind::Claim => abi::claim_abort(handle),
                 Kind::Archive => abi::archive_close(handle),
+                Kind::Cluster => abi::cluster_client_close(handle),
             };
             self.objects[index].closed = true;
         }
@@ -1185,7 +1189,7 @@ impl Adapter {
                 ]))
             }
             "driver.close" | "client.close" | "publication.close" | "subscription.close"
-            | "conflated.close" | "claim.abort" | "archive.close" => {
+            | "conflated.close" | "claim.abort" | "archive.close" | "cluster.close" => {
                 let (name, kind) = match op {
                     "driver.close" => ("driver", Kind::Driver),
                     "client.close" => ("client", Kind::Client),
@@ -1193,10 +1197,151 @@ impl Adapter {
                     "subscription.close" => ("subscription", Kind::Subscription),
                     "conflated.close" => ("conflated", Kind::Conflated),
                     "archive.close" => ("archive", Kind::Archive),
+                    "cluster.close" => ("cluster", Kind::Cluster),
                     _ => ("claim", Kind::Claim),
                 };
                 let index = args.object(name);
                 self.close(index, kind, op == "claim.abort", at)
+            }
+            "cluster.open" => {
+                let mut options = abi::cluster_client_options();
+                options.client_id = args.narrow("client_id", Some(9));
+                if let Some(leader) = args.given("leader") {
+                    options.has_leader = 1;
+                    options.leader = leader;
+                }
+                options.primary = args.identity("primary");
+                if args.arguments.contains_key("standby") {
+                    options.has_standby = 1;
+                    options.standby = args.identity("standby");
+                }
+                let size = u32::try_from(size_of::<abi::ClusterClientOptions>()).unwrap();
+                let (status, handle) = abi::cluster_client_open_sized(&options, size);
+                if status != 0 {
+                    return Answer::Status(self.name(status, at));
+                }
+                Answer::Ok(results([(
+                    "cluster",
+                    self.insert(Kind::Cluster, handle, None),
+                )]))
+            }
+            other if other.starts_with("cluster.") => self.cluster_op(other, &args, at),
+            other => panic!("{at}: this runner does not know op `{other}`"),
+        }
+    }
+
+    /// An op on an open Cluster client (FORMAT.md, Cluster client), through
+    /// the C ABI's public calls: a scenario feeds the client what a cluster
+    /// would answer, as an application's transport does.
+    fn cluster_op(&mut self, op: &str, args: &Args<'_>, at: &str) -> Answer {
+        let index = args.object("cluster");
+        if let Some(closed) = self.open(index, Kind::Cluster, at) {
+            return closed;
+        }
+        let handle = self.objects[index].handle;
+        let key = || {
+            (
+                args.narrow("epoch", None),
+                args.narrow("sequence", None),
+                args.narrow("attempt", None),
+            )
+        };
+        match op {
+            "cluster.registered" => {
+                let bounds = abi::ClusterBounds {
+                    size: u32::try_from(size_of::<abi::ClusterBounds>()).unwrap(),
+                    sessions: args.narrow("sessions", Some(4)),
+                    window: args.narrow("window", Some(4)),
+                    response_bytes: args.narrow("response_bytes", Some(64)),
+                    ttl_ns: args.narrow("ttl_ns", Some(1_000_000)),
+                };
+                let epoch = args.narrow("epoch", None);
+                self.plain(
+                    abi::cluster_client_registered(handle, epoch, &bounds, &args.stamp()),
+                    at,
+                )
+            }
+            "cluster.submit" | "cluster.retry" => {
+                let (status, send, _) = if op == "cluster.submit" {
+                    let size = u32::try_from(size_of::<abi::ClusterSend>()).unwrap();
+                    abi::cluster_client_submit_sized(handle, size)
+                } else {
+                    abi::cluster_client_retry(handle, args.narrow("sequence", None))
+                };
+                if status != 0 {
+                    return Answer::Status(self.name(status, at));
+                }
+                let (attempt, to, epoch, sequence, lowest) = abi::cluster_send_fields(&send)
+                    .unwrap_or_else(|| panic!("{at}: an accepted request wrote no send"));
+                Answer::Ok(results([
+                    ("to", Value::Integer(i128::from(to))),
+                    ("epoch", Value::Integer(i128::from(epoch))),
+                    ("sequence", Value::Integer(i128::from(sequence))),
+                    ("attempt", Value::Integer(i128::from(attempt))),
+                    ("lowest_unanswered", Value::Integer(i128::from(lowest))),
+                ]))
+            }
+            "cluster.replied" => {
+                let reply = args.text("reply").unwrap_or_default();
+                let code = CLUSTER_REPLIES
+                    .iter()
+                    .position(|name| *name == reply)
+                    .unwrap_or_else(|| panic!("{at}: no reply `{reply}`"));
+                self.plain(
+                    abi::cluster_client_replied(
+                        handle,
+                        key(),
+                        &args.stamp(),
+                        u32::try_from(code + 1).unwrap(),
+                        args.narrow("value", Some(0)),
+                    ),
+                    at,
+                )
+            }
+            "cluster.leader_changed" => self.plain(
+                abi::cluster_client_leader_changed(handle, args.given("leader"), &args.stamp()),
+                at,
+            ),
+            "cluster.timed_out" => self.plain(abi::cluster_client_timed_out(handle, key()), at),
+            "cluster.generation" => match abi::cluster_client_generation(handle) {
+                (0, generation) => Answer::Ok(results([(
+                    "generation",
+                    Value::Integer(i128::from(generation)),
+                )])),
+                (status, _) => Answer::Status(self.name(status, at)),
+            },
+            "cluster.poll" => {
+                let limit = args.narrow("limit", Some(16));
+                let (status, delivered, events, _) =
+                    abi::cluster_client_poll(handle, limit, abi::OnClusterEvent::Keep);
+                if status != 0 {
+                    return Answer::Status(self.name(status, at));
+                }
+                assert_eq!(
+                    usize::try_from(delivered).unwrap(),
+                    events.len(),
+                    "{at}: the count is the handler's calls"
+                );
+                let events: Vec<ClusterEvent> = events
+                    .iter()
+                    .map(|event| ClusterEvent {
+                        kind: crate::cluster_event_name(event.kind),
+                        status: self
+                            .name_or_ok(event.status, at)
+                            .unwrap_or_else(|| "ok".to_owned()),
+                        sequence: event.sequence,
+                        value: event.value,
+                        generation: event.generation,
+                        to: (event.has_to == 1).then_some(event.to),
+                        attempt: event.attempt,
+                        reply: usize::try_from(event.reply)
+                            .ok()
+                            .and_then(|code| code.checked_sub(1))
+                            .and_then(|at| CLUSTER_REPLIES.get(at).copied()),
+                        identity: event.cluster[0],
+                    })
+                    .collect();
+                Answer::Ok(cluster_events(&events))
             }
             other => panic!("{at}: this runner does not know op `{other}`"),
         }
@@ -1243,6 +1388,7 @@ impl Adapter {
                 self.stop_replays_of(index);
                 abi::archive_close(handle)
             }
+            Kind::Cluster => abi::cluster_client_close(handle),
         };
         if status == 0 {
             self.objects[index].closed = true;
@@ -1303,6 +1449,73 @@ impl Adapter {
             ("position", Value::Integer(i128::from(position))),
         ]))
     }
+}
+
+/// A Cluster client's event, as a binding's public API gives it.
+#[derive(Debug, Clone)]
+pub struct ClusterEvent {
+    pub kind: &'static str,
+    /// `ok`, or the status name of its typed outcome.
+    pub status: String,
+    pub sequence: u64,
+    pub value: u64,
+    pub generation: u64,
+    pub to: Option<u64>,
+    pub attempt: u32,
+    pub reply: Option<&'static str>,
+    /// The first byte of its cluster identity.
+    pub identity: u8,
+}
+
+/// The results of `cluster.poll` (FORMAT.md, Cluster client): the count,
+/// every event's kind and status, and of the last event only the fields its
+/// kind carries, so a field that means nothing is never expected.
+pub fn cluster_events(events: &[ClusterEvent]) -> BTreeMap<String, Value> {
+    let list = |names: Vec<&str>| Value::Text(names.join(","));
+    let mut answer = results([
+        (
+            "delivered",
+            Value::Integer(i128::try_from(events.len()).unwrap()),
+        ),
+        (
+            "kinds",
+            list(events.iter().map(|event| event.kind).collect()),
+        ),
+        (
+            "statuses",
+            list(events.iter().map(|event| event.status.as_str()).collect()),
+        ),
+    ]);
+    let Some(last) = events.last() else {
+        return answer;
+    };
+    let fields: &[&str] = match last.kind {
+        "completed" if last.reply == Some("reply_too_large") => &["sequence", "reply", "value"],
+        "completed" => &["sequence", "reply"],
+        "resend" => &["sequence", "attempt", "to", "identity"],
+        "unknown" | "no_leader" => &["sequence"],
+        "expired" => &["value"],
+        "stale_generation" | "generation_changed" => &["generation", "value"],
+        "foreign_cluster" => &["identity"],
+        "busy" | "out_of_order" => &["sequence", "value"],
+        "leader_changed" => &["to"],
+        other => panic!("no Cluster event `{other}`"),
+    };
+    for field in fields {
+        let value = match *field {
+            "sequence" => Some(Value::Integer(i128::from(last.sequence))),
+            "value" => Some(Value::Integer(i128::from(last.value))),
+            "generation" => Some(Value::Integer(i128::from(last.generation))),
+            "to" => last.to.map(|to| Value::Integer(i128::from(to))),
+            "attempt" => Some(Value::Integer(i128::from(last.attempt))),
+            "reply" => last.reply.map(|reply| Value::Text(reply.to_owned())),
+            _ => Some(Value::Integer(i128::from(last.identity))),
+        };
+        if let Some(value) = value {
+            answer.insert((*field).to_owned(), value);
+        }
+    }
+    answer
 }
 
 /// An outcome record's kind as `poll_outcomes` answers it: the header's
@@ -1377,13 +1590,34 @@ fn results<const N: usize>(pairs: [(&str, Value); N]) -> BTreeMap<String, Value>
 }
 
 /// An op's bound arguments; the parser has checked their names.
-struct Args<'a> {
-    arguments: &'a BTreeMap<String, Value>,
-    at: &'a str,
+pub struct Args<'a> {
+    pub arguments: &'a BTreeMap<String, Value>,
+    pub at: &'a str,
 }
 
 impl Args<'_> {
-    fn object(&self, name: &str) -> usize {
+    /// An optional integer, `None` when it is left out.
+    pub fn given(&self, name: &str) -> Option<u64> {
+        self.arguments
+            .contains_key(name)
+            .then(|| self.narrow(name, None))
+    }
+
+    /// The 32-byte cluster identity of one repeated byte, 17 by default.
+    pub fn identity(&self, name: &str) -> [u8; 32] {
+        [self.narrow(name, Some(17)); 32]
+    }
+
+    fn stamp(&self) -> abi::ClusterStamp {
+        abi::ClusterStamp {
+            size: u32::try_from(size_of::<abi::ClusterStamp>()).unwrap(),
+            reserved: 0,
+            generation: self.narrow("generation", Some(1)),
+            cluster: self.identity("identity"),
+        }
+    }
+
+    pub fn object(&self, name: &str) -> usize {
         match self.arguments.get(name) {
             Some(Value::Object(index)) => *index,
             other => panic!("{}: `{name}` must be an object, got {other:?}", self.at),
@@ -1391,7 +1625,7 @@ impl Args<'_> {
     }
 
     /// An integer argument that fits `T`, or `default` (`None`: required).
-    fn narrow<T: TryFrom<i128>>(&self, name: &str, default: Option<T>) -> T {
+    pub fn narrow<T: TryFrom<i128>>(&self, name: &str, default: Option<T>) -> T {
         match self.arguments.get(name) {
             None => default.unwrap_or_else(|| panic!("{}: `{name}` is required", self.at)),
             Some(Value::Integer(value)) => T::try_from(*value)
@@ -1400,7 +1634,7 @@ impl Args<'_> {
         }
     }
 
-    fn text(&self, name: &str) -> Option<String> {
+    pub fn text(&self, name: &str) -> Option<String> {
         match self.arguments.get(name) {
             None => None,
             Some(Value::Text(text)) => Some(text.clone()),

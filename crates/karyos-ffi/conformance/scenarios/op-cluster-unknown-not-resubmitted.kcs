@@ -1,0 +1,43 @@
+# The semantic counterpart of cluster.unknown.not.resubmitted
+# (karyos#1475; ADR-0139; owner item 44): an unknown outcome is reported as
+# unknown and never sent again on its own. After a leader change, a late
+# redirect of its old attempt and a timeout report nothing and resend
+# nothing; only the caller's retry sends it, the same request under a new
+# attempt. A second request becomes unknown by its timeout alone.
+format 2
+id op.cluster.unknown.not.resubmitted
+abi 0.1
+covers "cluster client"
+since B4
+feature cluster
+
+op cluster.open leader=1
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7
+expect ok
+op cluster.submit cluster=$cluster
+expect ok to=1 sequence=0 attempt=0
+op cluster.leader_changed cluster=$cluster leader=2
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=3 kinds="generation_changed,unknown,leader_changed" statuses="ok,outcome_unknown,ok" to=2
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply="redirect" value=3
+expect ok
+op cluster.timed_out cluster=$cluster epoch=7 sequence=0 attempt=0
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=0 kinds="" statuses=""
+op cluster.retry cluster=$cluster sequence=0
+expect ok to=2 epoch=7 sequence=0 attempt=1 lowest_unanswered=0
+op cluster.poll cluster=$cluster
+expect ok delivered=0
+op cluster.submit cluster=$cluster
+expect ok to=2 sequence=1 attempt=0
+op cluster.timed_out cluster=$cluster epoch=7 sequence=1 attempt=0
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="unknown" statuses="outcome_unknown" sequence=1
+op cluster.poll cluster=$cluster
+expect ok delivered=0
+op cluster.close cluster=$cluster
+expect ok

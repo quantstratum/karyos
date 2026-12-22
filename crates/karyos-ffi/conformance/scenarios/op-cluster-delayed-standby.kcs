@@ -1,0 +1,39 @@
+# The semantic counterpart of cluster.delayed.standby (karyos#1475;
+# ADR-0139): a resend polled late names the cluster followed at the poll.
+# The primary redirects request 0 to server 3, then the accepted standby,
+# at generation 2, redirects request 1 to server 5, before any poll;
+# request 0's resend is handed over for the standby's identity and server
+# 5, never the former primary.
+format 2
+id op.cluster.delayed.standby
+abi 0.1
+covers "cluster client"
+since B4
+feature cluster
+
+op cluster.open leader=1 standby=34
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="generation_changed" generation=1 value=0
+op cluster.submit cluster=$cluster
+expect ok to=1 epoch=7 sequence=0 attempt=0 lowest_unanswered=0
+op cluster.submit cluster=$cluster
+expect ok to=1 epoch=7 sequence=1 attempt=0 lowest_unanswered=0
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply="redirect" value=3
+expect ok
+op cluster.replied cluster=$cluster epoch=7 sequence=1 attempt=0 reply="redirect" value=5 identity=34 generation=2
+expect ok
+op cluster.poll cluster=$cluster limit=1
+expect ok delivered=1 kinds="resend" sequence=0 attempt=1 to=5 identity=34
+op cluster.poll cluster=$cluster limit=1
+expect ok delivered=1 kinds="leader_changed" to=3
+op cluster.poll cluster=$cluster limit=1
+expect ok delivered=1 kinds="resend" sequence=1 attempt=1 to=5 identity=34
+op cluster.poll cluster=$cluster limit=1
+expect ok delivered=1 kinds="generation_changed" generation=2 value=1
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="leader_changed" to=5
+op cluster.close cluster=$cluster
+expect ok

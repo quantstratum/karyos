@@ -872,3 +872,124 @@ fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_
     assert_eq!(counter(&driver, "grants detached"), 8);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ADR-0140 across processes: `add_concurrent_publisher` refuses another
+/// lane count than the stream's two, an exclusive stream and a UDP channel,
+/// each with its own typed error, and takes no writer slot for them; the
+/// publisher then granted uses lane 0 alone.
+#[test]
+fn a_remote_concurrent_publisher_keeps_each_refusal_typed_and_uses_lane_zero_alone() {
+    use karyos_client::{
+        ClientError, MessageLength, MessageLimit, MessageTrace, OfferError, OfferOptions,
+    };
+    use karyos_driver::AggregateConfig;
+    use karyos_protocol::frame::TraceExtension;
+
+    let dir = dir("publisher-refusals");
+    let mut driver = driver(&dir);
+    let _ = driver
+        .add_aggregate(AggregateConfig {
+            stream: concurrent_config(1),
+            quanta: vec![u64::from(DEFAULT_MTU) * 4; 2],
+        })
+        .unwrap();
+    let mut exclusive = stream_config();
+    exclusive.buffer.stream_id = 3;
+    let _ = driver.add_stream(exclusive).unwrap();
+
+    let client = serve_while(&mut driver, || {
+        let mut client = Client::connect(
+            Context::builder()
+                .dir(&dir)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+        for uri in ["karyos:ipc?lanes=1", "karyos:ipc?lanes=4"] {
+            assert_eq!(
+                client.add_concurrent_publisher(uri, StreamId::new(2)).err(),
+                Some(ClientError::Refused {
+                    code: ErrorCode::LaneMismatch,
+                    detail: 2,
+                }),
+                "{uri}"
+            );
+        }
+        assert!(matches!(
+            client.add_concurrent_publisher("karyos:ipc", StreamId::new(3)),
+            Err(ClientError::Refused {
+                code: ErrorCode::InvalidPublicationMode,
+                ..
+            })
+        ));
+        assert!(matches!(
+            client.add_concurrent_publisher(
+                "karyos:udp?endpoint=127.0.0.1:40123|interface=127.0.0.1",
+                StreamId::new(2)
+            ),
+            Err(ClientError::UnsupportedChannel { .. })
+        ));
+
+        // The only writer slot is still free.
+        let mut publisher = client
+            .add_concurrent_publisher("karyos:ipc?lanes=2", StreamId::new(2))
+            .unwrap();
+        let one = Lane::try_new(1).unwrap();
+        assert_eq!(publisher.lane_count(), 1);
+        assert_eq!(publisher.max_message_length(one), None);
+        assert_eq!(
+            publisher.offer_on(one, b"no"),
+            Err(OfferError::InvalidLane { lane: one })
+        );
+        // The reserved value and the trace cross to a subscriber as given.
+        let trace = MessageTrace::try_new(TraceExtension {
+            trace_id: [1, 2],
+            span_id: 3,
+            message_id: 4,
+            ..TraceExtension::default()
+        })
+        .unwrap();
+        let options = OfferOptions::new()
+            .with_reserved_value(-7)
+            .with_trace(trace);
+        let mut subscription = client
+            .add_subscription("karyos:ipc", StreamId::new(2))
+            .unwrap();
+        let accepted = publisher
+            .offer_on_with(Lane::ZERO, b"offered", options)
+            .unwrap();
+        assert_eq!(accepted.lane(), Lane::ZERO);
+        let mut claim = publisher
+            .try_claim_on_with(Lane::ZERO, MessageLength::try_new(7).unwrap(), options)
+            .unwrap();
+        claim.payload().copy_from_slice(b"claimed");
+        assert!(claim.commit().unwrap().position() > accepted.position());
+        let mut read = Vec::new();
+        let start = Instant::now();
+        while read.len() < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "read {read:?}");
+            let _ = subscription
+                .poll(
+                    |bytes, info| read.push((bytes.to_vec(), info.reserved_value, info.trace())),
+                    MessageLimit::new(8),
+                )
+                .unwrap();
+        }
+        let extension = Some(trace.extension());
+        assert_eq!(
+            read,
+            [
+                (b"offered".to_vec(), -7, extension),
+                (b"claimed".to_vec(), -7, extension)
+            ]
+        );
+        drop(subscription);
+        client.remove_concurrent_publisher(publisher);
+        assert_eq!(client.publication_releases_failed(), 0);
+        client
+    });
+    drop(client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

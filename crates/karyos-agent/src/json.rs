@@ -1524,6 +1524,19 @@ fn export_journal(out: &mut Out<'_>, journal: &ExportJournal) {
             fields
                 .key("boundary")
                 .option(entry.boundary, |out, value| out.number(value));
+            // The publication's signed wire ids as the driver holds them
+            // (ADR-0144), read in one copy with the rest of the entry;
+            // `null` when the entry has none: a driver from before it did, or
+            // ids the reader dropped because the entry's flags contradict
+            // them.
+            if entry.kind == JournalKind::Publisher {
+                fields.key("wire").option(entry.wire, |out, wire| {
+                    out.object(|fields| {
+                        fields.number("stream_id", wire.stream_id);
+                        fields.number("session_id", wire.session_id);
+                    });
+                });
+            }
             if entry.kind.is_network() {
                 // NT-4: a fact whose validity flag is clear is unknown,
                 // `null`, never 0 (karyos#931).

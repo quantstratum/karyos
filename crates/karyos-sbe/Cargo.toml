@@ -9,8 +9,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-publish.workspace = true
+publish = true
 readme = "README.md"
+keywords = ["sbe", "feed", "low-latency", "trading", "ipc"]
+categories = ["encoding", "network-programming"]
 
 # The SBE adapters plug into the feed's A/B arbitration (SPEC §7.2, §10.1):
 # `karyos-sbe` depends on `karyos-feed`, never the reverse, which
@@ -21,7 +23,7 @@ readme = "README.md"
 # generator reads the schemas, at build time, and it brings the parser
 # itself.
 [dependencies]
-karyos-feed = { path = "../karyos-feed" }
+karyos-feed = { path = "../karyos-feed", version = "=0.1.0-alpha.8" }
 ironsbe-core = "=0.9.1"
 thiserror.workspace = true
 

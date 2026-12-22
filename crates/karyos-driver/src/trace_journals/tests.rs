@@ -22,7 +22,7 @@ use karyos_sys::counters::CellRead;
 use karyos_sys::record_journal::{Append, JournalLayout, Stamp};
 use karyos_sys::trace_mirror::{
     EntryRead, JournalEntry, JournalKind, JournalState, LogRead, MAX_RECYCLE_PAIRS, NotedPublisher,
-    RecycledJournal, TimeNamespace,
+    RecycledJournal, TimeNamespace, WireIds,
 };
 
 use super::journal_bytes;
@@ -114,8 +114,17 @@ fn publish(
     driver: &mut EmbeddedDriver,
     conductor: &mut ClientConductor,
 ) -> (karyos_client::ClientPublication, u64) {
+    publish_on(driver, conductor, KEY)
+}
+
+/// [`publish`] on the stream of `key`.
+fn publish_on(
+    driver: &mut EmbeddedDriver,
+    conductor: &mut ClientConductor,
+    key: karyos_protocol::cnc::StreamKey,
+) -> (karyos_client::ClientPublication, u64) {
     let outcome = complete(driver, conductor, |conductor| {
-        conductor.add_publication(KEY, true)
+        conductor.add_publication(key, true)
     });
     let Outcome::Publication(publication) = outcome else {
         panic!("expected a publication, got {outcome:?}");
@@ -401,6 +410,8 @@ fn a_hostile_journal_faults_its_client_without_a_panic() {
         let faulted = entry(&driver, bad.journal());
         assert_eq!(faulted.state, JournalState::WriterLost, "case {case}");
         assert_eq!(faulted.mirrored, 0, "case {case}");
+        let ids = faulted.wire.map(|wire| (wire.stream_id, wire.session_id));
+        assert_eq!(ids, Some((KEY.stream_id, KEY.session_id)), "case {case}");
         assert_eq!(counter(&driver, "trace journal faults"), case as u64 + 1);
         let mut found = false;
         let _ = driver.error_log().scan(&mut 0, |record| {
@@ -590,6 +601,11 @@ fn a_gone_writer_is_drained_and_marked_writer_lost() {
         (lost.state, lost.boundary, lost.mirrored),
         (JournalState::WriterLost, None, 3)
     );
+    let wire = WireIds {
+        stream_id: KEY.stream_id,
+        session_id: KEY.session_id,
+    };
+    assert_eq!(lost.wire, Some(wire), "a lost writer keeps the ids");
     let ended = entry(&driver, closed.journal());
     assert_eq!((ended.state, ended.mirrored), (JournalState::Closed, 2));
     // The writer's later records are never drained.
@@ -660,9 +676,143 @@ fn an_untaken_journal_ends_with_its_client() {
     assert_eq!(entries(&driver)[0].state, JournalState::Closed);
 }
 
+/// ADR-0144: a publisher journal's entry states the wire ids of the stream
+/// its publication is registered on, as the driver holds them, and keeps
+/// them after the publication, the stream and the journal ended. A stream
+/// added later under the same wire ids is another registration, whose
+/// journals name it. An entry reused by a journal of other ids states only
+/// those.
+#[test]
+fn a_publisher_entry_states_its_streams_wire_ids_for_its_life() {
+    const OTHER: karyos_protocol::cnc::StreamKey = karyos_protocol::cnc::StreamKey {
+        stream_id: -1001,
+        session_id: i32::MIN,
+    };
+    let wire = |key: karyos_protocol::cnc::StreamKey| {
+        Some(WireIds {
+            stream_id: key.stream_id,
+            session_id: key.session_id,
+        })
+    };
+    let mut driver = driver(1, 64, 64);
+    let mut conductor = driver.connect().unwrap();
+    let mut registrations = Vec::new();
+    for key in [OTHER, KEY, OTHER] {
+        let handle = stream_of(&mut driver, key);
+        let aggregate = driver.trace_identity(handle).unwrap().registration;
+        let (publication, registration) = publish_on(&mut driver, &mut conductor, key);
+        let mut journal = journal(&mut driver, &mut conductor, registration);
+        let number = journal.journal();
+        let opened = entry(&driver, number);
+        assert_eq!((opened.stream, opened.wire), (aggregate, wire(key)));
+        let _ = append(&mut journal, [1]);
+        let _ = driver.do_work().unwrap();
+        assert_eq!(entry(&driver, number).wire, wire(key), "after a drain");
+        // The publication and its stream end; the journal is still there.
+        drop(publication);
+        driver.remove_stream(handle).unwrap();
+        for _ in 0..4 {
+            let _ = driver.do_work().unwrap();
+        }
+        assert!(driver.trace_identity(handle).is_err(), "the stream is gone");
+        assert_eq!(entry(&driver, number).wire, wire(key), "after the stream");
+        drop(journal);
+        let _ = driver.do_work().unwrap();
+        let ended = entry(&driver, number);
+        assert_eq!((ended.state, ended.wire), (JournalState::Closed, wire(key)));
+        registrations.push(aggregate);
+        // Push its records out of the ring, so the only entry is reusable.
+        for _ in 0..64 {
+            let _ = driver.trace_journals.mirror.append(number, 0, &[0]);
+        }
+    }
+    registrations.dedup();
+    assert_eq!(registrations.len(), 3);
+    assert_ne!(registrations[0], registrations[2], "never reused");
+}
+
+/// ADR-0144: with several streams live at once, each publisher journal
+/// states the ids of its own publication's stream, whatever the order in
+/// which the streams were added and the journals created.
+#[test]
+fn each_publisher_entry_states_its_own_streams_wire_ids() {
+    let key = |stream_id, session_id| karyos_protocol::cnc::StreamKey {
+        stream_id,
+        session_id,
+    };
+    // Each pair of streams differs in both ids, or in only one of them.
+    let keys = [KEY, key(-1001, i32::MIN), key(KEY.stream_id, 7), key(6, 7)];
+    let mut driver = driver(8, 64, 64);
+    let mut conductor = driver.connect().unwrap();
+    let mut live = Vec::new();
+    for key in keys {
+        let handle = stream_of(&mut driver, key);
+        let aggregate = driver.trace_identity(handle).unwrap().registration;
+        let (publication, registration) = publish_on(&mut driver, &mut conductor, key);
+        live.push((key, aggregate, publication, registration));
+    }
+    let mut journals = Vec::new();
+    for (key, aggregate, _, registration) in live.iter().rev() {
+        let journal = journal(&mut driver, &mut conductor, *registration);
+        journals.push((*key, *aggregate, journal));
+    }
+    let _ = driver.do_work().unwrap();
+    for (key, aggregate, journal) in &journals {
+        let read = entry(&driver, journal.journal());
+        let wire = WireIds {
+            stream_id: key.stream_id,
+            session_id: key.session_id,
+        };
+        assert_eq!((read.stream, read.wire), (*aggregate, Some(wire)));
+    }
+}
+
+/// ADR-0144: a replaced incarnation keeps the wire ids and the aggregate
+/// registration of its stream, the fields a publisher journal's entry is
+/// filled from; only the incarnation changes. The conductor client of
+/// these tests may not publish on a guarded stream, so the stream itself
+/// is read.
+#[test]
+fn a_replaced_incarnation_keeps_the_wire_ids() {
+    let mut driver = driver(4, 64, 64);
+    let handle = stream(&mut driver);
+    let guard = driver.add_guard("orders").unwrap();
+    driver.guard_stream(handle, guard, 4, None).unwrap();
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+    let first = driver.trace_identity(handle).unwrap();
+    let mut publication = driver.publication(handle).unwrap();
+    assert!(matches!(
+        publication.offer(b"x").unwrap(),
+        karyos_client::OfferOutcome::Accepted { .. }
+    ));
+    let _ = driver.close_guard(guard, 2).unwrap();
+    drop(publication);
+    let _ = driver.do_work().unwrap();
+    assert_eq!(driver.reopen_guard(guard, 3, 3), Ok(4));
+    drop(driver.publication(handle).unwrap());
+    let second = driver.trace_identity(handle).unwrap();
+    assert_eq!((first.incarnation, second.incarnation), (1, 2));
+    assert_eq!(
+        (first.registration, first.stream_id, first.session_id),
+        (second.registration, second.stream_id, second.session_id)
+    );
+    assert_eq!(
+        (second.stream_id, second.session_id),
+        (KEY.stream_id, KEY.session_id)
+    );
+}
+
 /// A stream that accepts offers without a subscriber, so that a later
 /// subscription joins at a nonzero position.
 fn stream(driver: &mut EmbeddedDriver) -> crate::StreamHandle {
+    stream_of(driver, KEY)
+}
+
+/// [`stream`] under `key`.
+fn stream_of(
+    driver: &mut EmbeddedDriver,
+    key: karyos_protocol::cnc::StreamKey,
+) -> crate::StreamHandle {
     use karyos_sys::frame::Lane;
     use karyos_sys::log_buffer::{LogBufferConfig, LossPolicy, PublicationMode};
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
@@ -678,8 +828,8 @@ fn stream(driver: &mut EmbeddedDriver) -> crate::StreamHandle {
                 max_reserved: MIN_TERM_LENGTH / 8,
                 initial_term_id: TermId::new(7),
                 lane: Lane::ZERO,
-                session_id: 1,
-                stream_id: 5,
+                session_id: key.session_id,
+                stream_id: key.stream_id,
                 claim_deadline: 100,
                 publication: PublicationMode::Exclusive,
                 schedule_capacity: 0,
@@ -791,6 +941,15 @@ fn a_journal_derives_its_kind_from_the_named_registration() {
     assert_eq!(
         (publisher.provenance, publisher.time_namespace),
         (PROVENANCE, own_namespace())
+    );
+    // Only the publisher journal states the publication's wire ids.
+    assert_eq!(observed.wire, None);
+    assert_eq!(
+        publisher.wire,
+        Some(WireIds {
+            stream_id: KEY.stream_id,
+            session_id: KEY.session_id
+        })
     );
     // Registration 0 names nothing: refused before it is sent.
     assert_eq!(

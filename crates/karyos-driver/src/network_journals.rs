@@ -516,6 +516,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             lane,
             incarnation: publication.incarnation,
             join: None,
+            wire: None,
             time_namespace: TimeNamespace::Same,
             provenance: HOST_MONOTONIC_PROVENANCE,
             network: Some(NetworkFacts {

@@ -788,6 +788,123 @@ fn opt_in_agent_conservatively_invalidates_on_sampler_rewind_and_repeat() {
     );
 }
 
+/// The decision after a rewind clears the pending table itself: once later
+/// decisions carry the sequence back past the mark, the commit no longer
+/// sees a rewind, and a declaration left pending would attach to its
+/// message (karyos#1460).
+#[test]
+fn opt_in_agent_clears_pending_entries_at_the_decision_after_a_rewind() {
+    let (mut agent, mut consumer, _) = new_raw_agent(Sampling::All, 128, 16, true);
+    let pre1 = agent.on_publish(None, &context()).unwrap();
+    let pre2 = agent.on_publish(None, &context()).unwrap();
+    assert_eq!((pre1.message_id, pre2.message_id), (1, 2));
+
+    *agent.sampler_mut() = Sampler::resume(Sampling::All, 1);
+    let later: Vec<TraceExtension> = (0..3)
+        .map(|_| agent.on_publish(None, &context()).unwrap())
+        .collect();
+    let message_ids: Vec<u64> = later.iter().map(|ext| ext.message_id).collect();
+    assert_eq!(message_ids, [1, 2, 3]);
+    // The sequence is past the old mark of 3: no rewind shows at a commit.
+    assert_eq!(agent.sampler_mut().next_message_id(), 4);
+
+    commit_at(&mut agent, &pre1, 10);
+    commit_at(&mut agent, &pre2, 20);
+    // The control: id 3 was never issued before, so it declares.
+    commit_at(&mut agent, &later[2], 30);
+
+    let items = take_raw_records(&mut consumer);
+    let versions: Vec<u64> = items.iter().map(|item| item.0[0] & 0xFF).collect();
+    assert_eq!(
+        versions,
+        [RECORD_VERSION, RECORD_VERSION, RECORD_VERSION_5].map(u64::from)
+    );
+    assert_eq!((items[0].2, items[1].2), (None, None));
+    assert_eq!(
+        items[2].2,
+        Some(PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap())
+    );
+    assert_eq!(
+        agent.sampling_evidence_counts(),
+        Some(SamplingEvidenceCounts {
+            missing_or_ambiguous: 2,
+            ..SamplingEvidenceCounts::default()
+        })
+    );
+}
+
+#[test]
+fn opt_in_agent_clears_pending_on_rewind_detected_at_on_publish_before_commit() {
+    // The pending table is cleared when `on_publish` detects a rewind, even
+    // when no commit has yet flushed the pre-rewind entries.  A commit of a
+    // pre-rewind extension that arrives after `on_publish` cleared the table
+    // must produce a legacy version 3 record, not a version 5 one.
+    let sampled_2 = Sampling::Sampled(NonZeroU32::new(2).unwrap());
+    let (mut agent, mut consumer, _) = new_raw_agent(sampled_2, 128, 16, true);
+
+    // Decide ids 1 and 2; high_water_mark advances to 3.
+    let pre1 = agent.on_publish(None, &context()).unwrap();
+    let pre2 = agent.on_publish(Some(&pre1), &context()).unwrap();
+    assert_eq!((pre1.message_id, pre2.message_id), (1, 2));
+
+    // Rewind the sampler to message id 1 without committing anything.
+    *agent.sampler_mut() = Sampler::resume(Sampling::All, 1);
+
+    // Three new on_publish calls: the first detects the rewind and clears the
+    // pending table; the remaining two run with an empty table.
+    let rep1 = agent.on_publish(None, &context()).unwrap();
+    let rep2 = agent.on_publish(None, &context()).unwrap();
+    let rep3 = agent.on_publish(None, &context()).unwrap();
+    assert_eq!(
+        (rep1.message_id, rep2.message_id, rep3.message_id),
+        (1, 2, 3)
+    );
+
+    // Now commit the pre-rewind extensions.  The pending table was already
+    // cleared by on_publish, so take() finds nothing and both records fall
+    // back to legacy version 3.
+    commit_at(&mut agent, &pre1, 10);
+    commit_at(&mut agent, &pre2, 20);
+
+    // Commit the post-rewind decisions.  rep1 and rep2 were decided during the
+    // rewind window (message ids 1 and 2 were below the high-water mark after
+    // the clear), so they also produce version 3.  rep3 is the first id that
+    // reached the high-water mark again (3), so it carries version 5.
+    commit_at(&mut agent, &rep1, 30);
+    commit_at(&mut agent, &rep2, 40);
+    commit_at(&mut agent, &rep3, 50);
+
+    let items = take_raw_records(&mut consumer);
+    assert_eq!(items.len(), 5);
+    // pre1 -> v3: pending was cleared before commit
+    assert_eq!(items[0].0[0] & 0xFF, u64::from(RECORD_VERSION));
+    assert_eq!(items[0].2, None);
+    // pre2 -> v3: same reason
+    assert_eq!(items[1].0[0] & 0xFF, u64::from(RECORD_VERSION));
+    assert_eq!(items[1].2, None);
+    // rep1 -> v3: decided under rewind (id 1 < high_water_mark 3 after clear)
+    assert_eq!(items[2].0[0] & 0xFF, u64::from(RECORD_VERSION));
+    assert_eq!(items[2].2, None);
+    // rep2 -> v3: decided under rewind (id 2 < high_water_mark 3 after clear)
+    assert_eq!(items[3].0[0] & 0xFF, u64::from(RECORD_VERSION));
+    assert_eq!(items[3].2, None);
+    // rep3 -> v5: first id >= high_water_mark (3), declarations resume
+    assert_eq!(items[4].0[0] & 0xFF, u64::from(RECORD_VERSION_5));
+    assert_eq!(
+        items[4].2,
+        Some(PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap())
+    );
+    assert_eq!(
+        agent.sampling_evidence_counts(),
+        Some(SamplingEvidenceCounts {
+            evicted: 0,
+            missing_or_ambiguous: 4,
+            encode_refused: 0,
+            overflowed: None,
+        })
+    );
+}
+
 #[test]
 fn sampling_evidence_counters_are_checked_on_overflow() {
     let mut counts = SamplingEvidenceCounts {

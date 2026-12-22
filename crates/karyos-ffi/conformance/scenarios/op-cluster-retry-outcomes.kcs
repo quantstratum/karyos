@@ -1,0 +1,60 @@
+# The semantic counterpart of cluster.retry.outcomes (karyos#1475;
+# ADR-0139; owner items 35 and 37): every outcome of the deduplicated retry
+# reaches the caller as a typed event. A full window (value: the
+# advertised window), out of order (value: the expected sequence), a reply
+# too large (value: the advertised reply bytes), a payload mismatch, a
+# duplicate, a retained reply, and an expired session whose outstanding
+# request is unknown (value: the advertised TTL).
+format 2
+id op.cluster.retry.outcomes
+abi 0.1
+covers "cluster client"
+since B4
+feature cluster
+
+op cluster.open leader=1
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7 window=2 response_bytes=64 ttl_ns=5000
+expect ok
+op cluster.submit cluster=$cluster
+expect ok sequence=0
+op cluster.submit cluster=$cluster
+expect ok sequence=1
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply="window_full"
+expect ok
+op cluster.replied cluster=$cluster epoch=7 sequence=1 attempt=0 reply="out_of_order" value=0
+expect ok
+op cluster.poll cluster=$cluster limit=2
+expect ok delivered=2 kinds="generation_changed,busy" statuses="ok,window_full" sequence=0 value=2
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="out_of_order" statuses="out_of_order" sequence=1 value=0
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply="reply_too_large"
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="completed" statuses="reply_too_large" sequence=0 reply="reply_too_large" value=64
+op cluster.replied cluster=$cluster epoch=7 sequence=1 attempt=0 reply="payload_mismatch"
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="completed" statuses="payload_mismatch" sequence=1 reply="payload_mismatch"
+op cluster.submit cluster=$cluster
+expect ok sequence=2 lowest_unanswered=2
+op cluster.replied cluster=$cluster epoch=7 sequence=2 attempt=0 reply="duplicate"
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="completed" statuses="duplicate" sequence=2 reply="duplicate"
+op cluster.submit cluster=$cluster
+expect ok sequence=3
+op cluster.replied cluster=$cluster epoch=7 sequence=3 attempt=0 reply="retained"
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="completed" statuses="ok" sequence=3 reply="retained"
+op cluster.submit cluster=$cluster
+expect ok sequence=4
+op cluster.replied cluster=$cluster epoch=7 sequence=4 attempt=0 reply="session_expired"
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=2 kinds="unknown,expired" statuses="outcome_unknown,session_expired" value=5000
+op cluster.submit cluster=$cluster
+expect status=not_registered
+op cluster.close cluster=$cluster
+expect ok

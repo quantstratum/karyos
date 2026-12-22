@@ -252,7 +252,7 @@ pub(crate) mod mirror {
 
     const KEY: StreamKey = StreamKey {
         stream_id: 5,
-        session_id: 1,
+        session_id: -7,
     };
 
     fn complete(

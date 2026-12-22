@@ -388,9 +388,11 @@ impl<R: RandomSource, C: TraceClock> TraceAgent<R, C> {
     /// - the trace export members that bind a record to its journal (`epoch`,
     ///   `kind`, `registration`, `stream`, `lane` and `incarnation`) have an
     ///   accepted definition;
-    /// - an accepted and deployed authoritative mapping gives the wire stream
-    ///   id and the session id of a publication. Without it a consumer must
-    ///   treat every declaration as unattested;
+    /// - the driver's statement of the wire stream id and the session id of a
+    ///   publication, the `wire` member of its live journal entry in the
+    ///   trace export (ADR-0144), is accepted, and both the driver and the
+    ///   management agent run a release that carries it. Without it a
+    ///   consumer must treat every declaration as unattested;
     /// - the full live check, from a client through a running daemon to an
     ///   independent consumer with a recording and its replay, is recorded.
     #[must_use]
