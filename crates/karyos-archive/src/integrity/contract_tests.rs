@@ -430,6 +430,60 @@ fn test_retention_integrity_bytes_whose_seals_were_truncated_are_inconsistent() 
     }
 }
 
+/// `kept` and `count` records of recording 9 chained after them.
+fn rewritten_from(kept: &[SealRecord], count: u64) -> Vec<SealRecord> {
+    let mut records = kept.to_vec();
+    for index in 0..count {
+        let last = records.last().unwrap();
+        records.push(SealRecord {
+            counter: last.counter + 1,
+            previous: last.digest(),
+            subject: 9,
+            start: index * 8,
+            end: index * 8 + 8,
+            content: digest(&range(index)),
+            ..*last
+        });
+    }
+    assert!(verify_chain(&records).is_ok());
+    records
+}
+
+/// ADR-0142, decisions 1 and 5: two trusted anchors that name different
+/// records at one counter prove a loss, since the journal holds at most one
+/// of them, although neither gives coverage. Online and offline agree.
+#[test]
+fn test_retention_integrity_equivocal_anchors_prove_a_loss_and_no_coverage() {
+    let reasons = &[Reason::ConflictingAnchors, Reason::MissingEvidence];
+    let mut scenario = Scenario::new();
+    let records = scenario.records();
+    let rewritten = rewritten_from(&records[..4], 2);
+    // The anchor of the rewritten record 4 joins that of the old one.
+    scenario.anchors.push(Anchor {
+        external_counter: 1,
+        signed: sign(&rewritten[4]),
+        ..scenario.anchors[0]
+    });
+    // Rolled back below record 4 and rewritten through it, the heads rolled
+    // back too and signed again; then cut below it, with no head.
+    for (journal, heads, sealed, first) in [
+        (&rewritten[..], vec![sign(&rewritten[5]).encode()], 24, 4),
+        (&records[..3], Vec::new(), 16, 3),
+    ] {
+        scenario.heads = heads;
+        let online = scenario.verify_records(journal, intact);
+        assert_eq!(
+            online.anchors.findings,
+            [AnchorFinding::Equivocation { counter: 4 }]
+        );
+        assert_eq!(online.coverage.anchored_through, None);
+        assert_eq!(tails(&online), [lost(3, (sealed, 48), reasons, first)]);
+        never_verified(&online);
+        let offline = exported(&scenario, journal, (0..6).flat_map(range).collect());
+        assert_eq!(tails(&offline), tails(&online));
+    }
+}
+
 /// ADR-0142, decisions 1 and 4: a journal rolled back and rewritten holds
 /// other records at the counters the evidence names. The record named is
 /// the lowest counter contradicted, or the journal's end when a rewrite
@@ -459,21 +513,7 @@ fn test_retention_integrity_rewritten_rollback_leaves_no_unsealed_tail() {
         if !with_anchor {
             scenario.anchors.clear();
         }
-        let mut records = scenario.records();
-        records.truncate(3);
-        for index in 0..rewritten {
-            let last = records.last().unwrap();
-            records.push(SealRecord {
-                counter: last.counter + 1,
-                previous: last.digest(),
-                subject: 9,
-                start: index * 8,
-                end: index * 8 + 8,
-                content: digest(&range(index)),
-                ..*last
-            });
-        }
-        assert!(verify_chain(&records).is_ok());
+        let records = rewritten_from(&scenario.records()[..3], rewritten);
         let verification = scenario.verify_records(&records, intact);
         assert_eq!(
             tails(&verification),
@@ -517,8 +557,8 @@ fn test_retention_integrity_tail_with_no_proved_loss_stays_unsealed() {
 }
 
 /// ADR-0142, decision 8: with a record removed from the middle, the bytes
-/// with no surviving seal are `inconsistent` from the break, and every
-/// byte is in exactly one range: the removed record's own bytes, which lie
+/// with no surviving seal are `inconsistent` from the break, and none of
+/// them is in another range: the removed record's own bytes, which lie
 /// between two reported ranges, and the tail past the last of them.
 #[test]
 fn test_retention_integrity_broken_chain_reports_each_byte_once() {
@@ -558,7 +598,7 @@ fn test_retention_integrity_broken_chain_reports_each_byte_once() {
         );
     }
     // A rejected record's own range is not trusted to be one: inverted, it
-    // covers nothing, and no byte is reported twice for it.
+    // covers nothing, and no byte is given a second range for it.
     let mut scenario = Scenario::new();
     scenario.written = vec![(3, 52)];
     scenario.heads.clear();
@@ -583,6 +623,33 @@ fn test_retention_integrity_broken_chain_reports_each_byte_once() {
     let verification = scenario.verify_records(&records, intact);
     assert_eq!(verification.journal_break, Some(3));
     assert_eq!(tails(&verification), [lost(3, (48, 52), &[Corruption], 3)]);
+    // It covers no range either: those before the break are not
+    // `beyond_anchor`.
+    for range in &verification.ranges[..2] {
+        assert_eq!(range.outcome, Outcome::Inconsistent);
+        assert_eq!(range.reasons, [Corruption, MissingEvidence]);
+    }
+    assert_eq!(verification.coverage.signed_through, None);
+}
+
+/// ADR-0142, decision 8: the gaps a break leaves are those of the bytes
+/// written, whatever order the rejected records are in and wherever their
+/// ranges lie.
+#[test]
+fn test_retention_integrity_broken_chain_gaps_ignore_order_and_stop_at_the_end() {
+    let gap = |to| [lost(3, (16, to), &[Reason::Corruption], 3)];
+    let mut scenario = Scenario::new();
+    scenario.heads.clear();
+    scenario.anchors.clear();
+    let mut records = scenario.records();
+    records.remove(3);
+    // The bytes end inside the gap, below every rejected range.
+    scenario.written = vec![(3, 20)];
+    assert_eq!(tails(&scenario.verify_records(&records, intact)), gap(20));
+    // The ranges at 24 and 32 in the other order.
+    scenario.written = vec![(3, 48)];
+    records.swap(3, 4);
+    assert_eq!(tails(&scenario.verify_records(&records, intact)), gap(24));
 }
 
 #[test]

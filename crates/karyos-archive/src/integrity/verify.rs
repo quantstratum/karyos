@@ -230,9 +230,10 @@ pub struct RangeReport {
 /// The proof that a journal lost records (ADR-0142): what every range with
 /// no surviving seal is reported with.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct JournalLoss {
-    /// Why: [`Reason::ConflictingAnchors`] for a contradicted anchor and
-    /// [`Reason::Corruption`] for a contradicted signed head, either with
+    /// Why: [`Reason::ConflictingAnchors`] for a contradicted anchor, or two
+    /// that contradict each other, and [`Reason::Corruption`] for a contradicted signed head, either with
     /// [`Reason::MissingEvidence`]; [`Reason::Corruption`] alone for a
     /// break in the chain.
     pub reasons: Vec<Reason>,
@@ -252,6 +253,7 @@ pub enum TimeEvidence {
 
 /// What [`verify`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Verification {
     /// Each range, in chain order, then the ranges with no seal.
     pub ranges: Vec<RangeReport>,
@@ -476,12 +478,17 @@ pub fn verify(
     }
     // The lowest counter each kind of evidence proves lost or replaced: the
     // journal ends before it, or holds another record there (ADR-0142).
+    // Two trusted anchors with different digests at one counter prove a loss
+    // too (decisions 1 and 5): the journal holds at most one record there, so
+    // at least one of the two records named is not in it, whichever is the
+    // true one. Neither says what the journal held, so neither gives coverage.
     let anchor_loss = anchors
         .findings
         .iter()
         .filter_map(|finding| match finding {
             AnchorFinding::Truncated { records, .. } => Some(*records),
             AnchorFinding::Rollback { counter } => Some(*counter),
+            AnchorFinding::Equivocation { counter } => Some((*counter).min(records_len)),
             _ => None,
         })
         .min();
