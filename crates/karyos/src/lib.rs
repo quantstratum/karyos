@@ -76,6 +76,17 @@
 //! Every type a signature of the two modules names is exported by them or
 //! by the facade, as for the rest of it (below).
 //!
+//! # Concurrent publication
+//!
+//! [`Client::add_concurrent_publisher`] registers one writer of a
+//! concurrent IPC stream and gives a [`ConcurrentPublisher`]; its claims
+//! are [`ConcurrentPublisherClaim`]s. Both are supported surface
+//! (ADR-0140, owner decision D133 of 2026-12-22, karyos#1480). Their
+//! results are those of a [`Publication`]: [`Accepted`], which is local
+//! acceptance only, or the [`OfferError`] of the one attempt made. The
+//! handle of [`Client::add_concurrent_publication`] stays in
+//! [`embedded`], outside the supported surface.
+//!
 //! # Conflated views
 //!
 //! [`Client::add_conflated_subscription`] gives a
@@ -257,21 +268,21 @@ pub use karyos_client::PROTOCOL_VERSION;
 #[cfg(target_os = "linux")]
 pub use karyos_client::RemoteClient;
 pub use karyos_client::{
-    Aborted, Accepted, Claim, Client, ClientCounterHandle, ClientError, ConductorError,
-    ConflatedBudget, ConflatedLimits, ConflatedOptions, ConflatedPollReport, ConflatedSubscription,
-    ConflatedValue, ConflationConfig, ConflationError, ConflationShape, Connection, Context,
-    ContextBuilder, CounterError, CounterKind, ErrorCode, Freshness, GapReason, HeapTerms,
-    IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss, Lane, LayoutError, MergeError,
-    MessageInfo, MessageLength, MessageLimit, MessageTrace, NetworkAdmission, NotRejoinable,
-    OfferError, OfferOptions, OutcomeError, OutcomeKind, OutcomeRecord, Overrun, PollError,
-    PollSummary, ProtocolError, Publication, PublicationIdentity, PublicationRoles, ReaderCounts,
-    ReceiverIdentity, RejoinOutcome, RejoinPolicy, RejoiningSubscription, Replay,
-    ReplayFallbackReason, ReplayProvider, ReplayRequest, ReplayStatus, ReplayStop,
-    ReplayTargetSubscriber, ReplayUnavailable, Roles, ScheduleError, SealReason, Secondary,
-    SecondaryOutcome, SharedTerms, SkipReason, Skipped, SnapshotFailed, SnapshotSource, Strategy,
-    StreamId, SubscriberRole, Subscription, SubscriptionError, SubscriptionLanes,
-    SubscriptionOptions, SubscriptionPoll, SysError, TermBytes, TraceExtension, TracePointHandle,
-    UnknownCode, ViewClosed, ViewTerminal,
+    Aborted, Accepted, Claim, Client, ClientCounterHandle, ClientError, ConcurrentPublisher,
+    ConcurrentPublisherClaim, ConductorError, ConflatedBudget, ConflatedLimits, ConflatedOptions,
+    ConflatedPollReport, ConflatedSubscription, ConflatedValue, ConflationConfig, ConflationError,
+    ConflationShape, Connection, Context, ContextBuilder, CounterError, CounterKind, ErrorCode,
+    Freshness, GapReason, HeapTerms, IdleStrategy, ImageChange, ImageEnd, ImageStop, JoinLoss,
+    Lane, LayoutError, MergeError, MessageInfo, MessageLength, MessageLimit, MessageTrace,
+    NetworkAdmission, NotRejoinable, OfferError, OfferOptions, OutcomeError, OutcomeKind,
+    OutcomeRecord, Overrun, PollError, PollSummary, ProtocolError, Publication,
+    PublicationIdentity, PublicationRoles, ReaderCounts, ReceiverIdentity, RejoinOutcome,
+    RejoinPolicy, RejoiningSubscription, Replay, ReplayFallbackReason, ReplayProvider,
+    ReplayRequest, ReplayStatus, ReplayStop, ReplayTargetSubscriber, ReplayUnavailable, Roles,
+    ScheduleError, SealReason, Secondary, SecondaryOutcome, SharedTerms, SkipReason, Skipped,
+    SnapshotFailed, SnapshotSource, Strategy, StreamId, SubscriberRole, Subscription,
+    SubscriptionError, SubscriptionLanes, SubscriptionOptions, SubscriptionPoll, SysError,
+    TermBytes, TraceExtension, TracePointHandle, UnknownCode, ViewClosed, ViewTerminal,
 };
 
 /// The low-level client API: the conductor and the per-lane handles with

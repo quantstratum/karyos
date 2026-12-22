@@ -442,6 +442,13 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
         self.inner.buffer().max_message_length()
     }
 
+    /// Aborts any claim forgotten with `mem::forget` on the underlying
+    /// concurrent handle; a no-op without one.
+    #[inline]
+    pub(crate) fn resolve_forgotten_claim(&mut self) {
+        self.inner.resolve_forgotten_claim();
+    }
+
     /// Offers one message.
     ///
     /// # Errors
@@ -870,10 +877,12 @@ fn claim_outcome<'a, T: TermBytes>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::{ConcurrentPublisher, MessageLength, OfferError};
     use crate::guarded::HeapWords;
     use karyos_sys::log_buffer::{
         Conductor, DEFAULT_CLAIM_DEADLINE, LogBufferConfig, PublicationMode, Role,
     };
+    use karyos_sys::outcome_ring::Record as SysRecord;
     use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
     use karyos_sys::term::TermId;
 
@@ -1188,6 +1197,8 @@ mod tests {
     struct GuardedRig {
         conductor: Conductor<Arc<LogBuffer>>,
         binding: karyos_sys::outcome_ring::shared::SharedBinding,
+        /// The guard words; the handle's guard is word 1.
+        guard: Arc<HeapWords>,
         ring: Arc<HeapWords>,
         consumed: Arc<karyos_sys::sync::AtomicU64>,
     }
@@ -1240,6 +1251,7 @@ mod tests {
         let rig = GuardedRig {
             conductor,
             binding: shared_binding,
+            guard: guard_words,
             ring,
             consumed,
         };
@@ -1922,5 +1934,307 @@ mod tests {
         assert_eq!(records, [(1, record)]);
         assert_eq!(publication.guard().unwrap().rate_tokens(), Some(1));
         assert_eq!(publication.guard().unwrap().outstanding(), 0);
+    }
+
+    /// A message's final record on the rig's ring, for the block at `start`.
+    fn final_record(kind: karyos_sys::outcome_ring::Kind, start: u64) -> SysRecord {
+        SysRecord {
+            kind,
+            lane: 0,
+            receiver: 0,
+            incarnation: 1,
+            start,
+            end: start + 64,
+            epoch: 2,
+            reason: 0,
+            lost: 0,
+        }
+    }
+
+    /// ADR-0140: with a one token burst, the supported publisher gives the
+    /// token back for a claim that is never sent (an explicit abort, a drop,
+    /// a deadline abort its commit observes) and keeps it for an accepted
+    /// message and for a claim leaked with `mem::forget`, also once a later
+    /// call resolved that claim. `Aborted` names the claim's position.
+    #[test]
+    fn a_concurrent_publisher_returns_the_token_only_of_a_claim_never_sent() {
+        let (mut rig, handle) = guarded_concurrent_single_token();
+        let mut publisher = ConcurrentPublisher::new(handle);
+        let length = MessageLength::try_new(8).unwrap();
+
+        publisher.try_claim(length).unwrap().abort();
+        drop(publisher.try_claim(length).unwrap());
+        let claim = publisher.try_claim(length).unwrap();
+        let position = claim.position();
+        assert!(rig.conductor.service_deadlines(&mut || 0).unwrap().waiting);
+        let expired = rig
+            .conductor
+            .service_deadlines(&mut || DEFAULT_CLAIM_DEADLINE)
+            .unwrap();
+        assert_eq!(expired.aborted, 1);
+        assert_eq!(
+            claim.commit(),
+            Err(OfferError::Aborted {
+                lane: Lane::ZERO,
+                position,
+            })
+        );
+
+        // An accepted offer keeps the one token spent, a commit too.
+        let _ = publisher.offer(b"accepted").unwrap();
+        assert_eq!(publisher.offer(b"over"), Err(OfferError::RateLimited));
+        assert_eq!(
+            publisher.try_claim(length).err(),
+            Some(OfferError::RateLimited)
+        );
+        advance(1_000_000_000);
+        let _ = publisher.try_claim(length).unwrap().commit().unwrap();
+        assert_eq!(publisher.offer(b"over"), Err(OfferError::RateLimited));
+
+        // So does a forgotten claim, before and after it is resolved.
+        advance(1_000_000_000);
+        core::mem::forget(publisher.try_claim(length).unwrap());
+        assert_eq!(
+            publisher.offer_on(Lane::try_new(1).unwrap(), b"resolves"),
+            Err(OfferError::InvalidLane {
+                lane: Lane::try_new(1).unwrap()
+            })
+        );
+        assert_eq!(publisher.offer(b"over"), Err(OfferError::RateLimited));
+        advance(1_000_000_000);
+        let _ = publisher.offer(b"earned").unwrap();
+    }
+
+    /// ADR-0140: a callback that panics leaves its record unconsumed, and
+    /// the next poll of the supported publisher delivers it again: a
+    /// message's final record, the `Ended` record of the incarnation and
+    /// the handle's own `OutcomesLost`, after which offers and claims fail
+    /// with `ClientError::OutcomesLost`.
+    #[test]
+    fn a_concurrent_publisher_delivers_again_every_record_its_callback_panicked_on() {
+        use karyos_sys::outcome_ring::Kind;
+        use karyos_sys::outcome_ring::shared::SharedOutcomeWriter;
+        use karyos_sys::sync::Ordering;
+
+        struct CallbackPanic;
+
+        let (rig, handle) = guarded_concurrent_with_rate(None);
+        let mut publisher = ConcurrentPublisher::new(handle);
+        let mut writer = SharedOutcomeWriter::new(&rig.binding).unwrap();
+        assert_eq!(writer.attach(0), Ok(0));
+        let unused = karyos_sys::sync::AtomicU64::new(0);
+        let start = publisher.offer(b"message").unwrap().position();
+        let submitted = final_record(Kind::Submitted, start);
+        let ended = SysRecord {
+            start: start + 64,
+            ..final_record(Kind::Ended, start)
+        };
+        for record in [submitted, ended] {
+            let _ = writer
+                .produce(rig.ring.words(), &[&rig.consumed, &unused], record)
+                .unwrap();
+        }
+        writer.abandon(rig.ring.words()).unwrap();
+
+        for (sequence, kind) in [
+            (1, Kind::Submitted),
+            (2, Kind::Ended),
+            (3, Kind::OutcomesLost),
+        ] {
+            let mut panicked = None;
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                publisher.poll_outcomes_on(Lane::ZERO, 1, |sequence, record| {
+                    panicked = Some((sequence, record));
+                    std::panic::panic_any(CallbackPanic);
+                })
+            }));
+            assert!(caught.is_err_and(|payload| payload.is::<CallbackPanic>()));
+            assert_eq!(rig.consumed.load(Ordering::Acquire), sequence - 1);
+            // Its handle still admits: the end was not consumed either.
+            let _ = publisher.offer(b"still open").unwrap();
+
+            let mut again = None;
+            assert_eq!(
+                publisher.poll_outcomes_on(Lane::ZERO, 1, |sequence, record| {
+                    again = Some((sequence, record));
+                }),
+                Ok(1)
+            );
+            assert_eq!(again, panicked);
+            assert_eq!(
+                again.map(|(sequence, record)| (sequence, record.kind)),
+                Some((sequence, kind))
+            );
+            assert_eq!(rig.consumed.load(Ordering::Acquire), sequence);
+        }
+
+        assert_eq!(
+            publisher.poll_outcomes_on(Lane::ZERO, 8, |_, _| panic!("delivered after the end")),
+            Ok(0)
+        );
+        assert_eq!(
+            publisher.offer(b"late"),
+            Err(OfferError::Client(ClientError::OutcomesLost))
+        );
+        assert_eq!(
+            publisher
+                .try_claim(MessageLength::try_new(8).unwrap())
+                .err(),
+            Some(OfferError::Client(ClientError::OutcomesLost))
+        );
+    }
+
+    /// ADR-0140 decision 6: while admission is open an outcome poll does not
+    /// look for a seal; gated, back pressured or lost, it does, and before
+    /// it reads the ring: a corrupt record still leaves the handle released.
+    #[test]
+    fn a_concurrent_publishers_outcome_poll_looks_for_a_seal_unless_admission_is_open() {
+        use karyos_sys::log_buffer::SealReason;
+        use karyos_sys::outcome_ring::shared::SharedOutcomeWriter;
+        use karyos_sys::outcome_ring::{HEADER_WORDS, OutcomeError};
+        use karyos_sys::sync::Ordering;
+
+        for admission in [
+            Admission::Open,
+            Admission::Gated,
+            Admission::BackPressured,
+            Admission::Lost,
+        ] {
+            let (mut rig, handle) = guarded_concurrent_with_quota_and_rate(1, None);
+            let mut publisher = ConcurrentPublisher::new(handle);
+            match admission {
+                Admission::Open => {}
+                Admission::Gated => {
+                    let _ = karyos_sys::guard::close(&rig.guard.words()[1]).unwrap();
+                }
+                Admission::BackPressured => {
+                    let _ = publisher.offer(b"fills the quota").unwrap();
+                    assert_eq!(publisher.offer(b"over"), Err(OfferError::BackPressured));
+                }
+                Admission::Lost => {
+                    let mut writer = SharedOutcomeWriter::new(&rig.binding).unwrap();
+                    assert_eq!(writer.attach(0), Ok(0));
+                    writer.abandon(rig.ring.words()).unwrap();
+                    assert_eq!(publisher.poll_outcomes_on(Lane::ZERO, 1, |_, _| {}), Ok(1));
+                }
+            }
+            if admission != Admission::Lost {
+                // No record has sequence 1 here: this head is corrupt.
+                rig.ring.words()[HEADER_WORDS].store(99, Ordering::Release);
+            }
+            rig.conductor
+                .seal_with_reason(SealReason::GuardClosed)
+                .unwrap();
+            let polled = publisher.poll_outcomes_on(Lane::ZERO, 1, |_, _| {});
+            if admission == Admission::Lost {
+                assert_eq!(polled, Ok(0));
+            } else {
+                assert_eq!(
+                    polled,
+                    Err(OfferError::Client(ClientError::Outcomes(
+                        OutcomeError::Corrupt { sequence: 1 }
+                    ))),
+                    "{admission:?}"
+                );
+            }
+            let handle = publisher.into_inner();
+            assert_eq!(handle.guard().unwrap().admission(), admission);
+            assert_eq!(
+                handle.seal_reason(),
+                (admission != Admission::Open).then_some(SealReason::GuardClosed),
+                "{admission:?}"
+            );
+        }
+    }
+
+    /// ADR-0140, "Consequences": no operation of a guarded supported
+    /// publisher allocates or frees, on its refusals and on the polls that
+    /// deliver, skip or end too.
+    #[test]
+    fn a_guarded_concurrent_publishers_data_path_allocates_nothing() {
+        use karyos_sys::alloc_count::count;
+        use karyos_sys::outcome_ring::Kind;
+        use karyos_sys::outcome_ring::shared::SharedOutcomeWriter;
+        use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+        let (rig, handle) = guarded_concurrent_with_quota_and_rate(
+            6,
+            Some(RatePolicy {
+                messages: Rate {
+                    per_second: 1,
+                    burst: 3,
+                },
+                bytes: None,
+            }),
+        );
+        let mut publisher = ConcurrentPublisher::new(handle);
+        let mut writer = SharedOutcomeWriter::new(&rig.binding).unwrap();
+        assert_eq!(writer.attach(0), Ok(0));
+        let length = MessageLength::try_new(8).unwrap();
+        let other = Lane::try_new(1).unwrap();
+        let mut nothing =
+            |what: &str, call: &mut dyn FnMut(&mut ConcurrentPublisher<HeapTerms>)| {
+                let ((), operations) = count(|| call(&mut publisher));
+                assert_eq!(operations, 0, "{what} allocated or freed");
+            };
+
+        let mut first = 0;
+        nothing("an offer", &mut |publisher| {
+            first = publisher.offer(b"offered").unwrap().position();
+        });
+        nothing("a commit", &mut |publisher| {
+            let mut claim = publisher.try_claim(length).unwrap();
+            claim.payload().fill(1);
+            let _ = claim.commit().unwrap();
+        });
+        nothing("an abort", &mut |publisher| {
+            publisher.try_claim(length).unwrap().abort();
+        });
+        nothing("a dropped claim", &mut |publisher| {
+            drop(publisher.try_claim(length).unwrap());
+        });
+        nothing("a forgotten claim and its resolution", &mut |publisher| {
+            core::mem::forget(publisher.try_claim(length).unwrap());
+            assert_eq!(
+                publisher.poll_outcomes_on(other, 1, |_, _| {}),
+                Err(OfferError::InvalidLane { lane: other })
+            );
+        });
+        nothing("a rate limited offer", &mut |publisher| {
+            assert_eq!(publisher.offer(b"over"), Err(OfferError::RateLimited));
+        });
+
+        // A foreign record, then its own, then its end.
+        let unused = karyos_sys::sync::AtomicU64::new(0);
+        for start in [1 << 20, first] {
+            let _ = writer
+                .produce(
+                    rig.ring.words(),
+                    &[&rig.consumed, &unused],
+                    final_record(Kind::Submitted, start),
+                )
+                .unwrap();
+        }
+        writer.abandon(rig.ring.words()).unwrap();
+        for (what, delivered) in [
+            ("a skip", 0),
+            ("a delivery", 1),
+            ("an end", 1),
+            ("a poll", 0),
+        ] {
+            nothing(what, &mut |publisher| {
+                assert_eq!(
+                    publisher.poll_outcomes_on(Lane::ZERO, 1, |_, _| {}),
+                    Ok(delivered),
+                    "{what}"
+                );
+            });
+        }
+        nothing("a lost stream's offer", &mut |publisher| {
+            assert_eq!(
+                publisher.offer(b"late"),
+                Err(OfferError::Client(ClientError::OutcomesLost))
+            );
+        });
     }
 }

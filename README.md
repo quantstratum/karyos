@@ -70,8 +70,10 @@ the analysis surface of `karyos-trace`, and the C ABI under its own `0.y.z`
 rule; `karyos-cluster-sim` is the public simulation surface of the Cluster.
 The facade's `karyos::embedded` module is excepted: it gives the driver's
 in-process handles and is not part of the supported surface (owner
-decision D83 of 2026-12-05). Behind two features that are off by default,
-the facade also exports the Archive's client (`karyos::archive`, feature
+decision D83 of 2026-12-05). A concurrent IPC writer is supported at the
+facade's root, as `ConcurrentPublisher` and `ConcurrentPublisherClaim`
+(owner decision D133 of 2026-12-22, karyos#1480). Behind two features that
+are off by default, the facade also exports the Archive's client (`karyos::archive`, feature
 `archive`) and the Cluster's client (`karyos::cluster`, feature
 `cluster`), the APIs the C ABI's Archive and Cluster client calls wrap, for
 a product or a language binding on the facade alone (karyos#1427).
