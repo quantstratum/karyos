@@ -34,7 +34,7 @@ use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
 use karyos_sys::term::TermId;
 use karyos_sys::term_bytes::SharedTerms;
 use karyos_sys::trace_mirror::{
-    EntryRead, JournalEntry, JournalKind, JournalState, TimeNamespace, TraceMirrorReader,
+    EntryRead, JournalEntry, JournalKind, JournalState, TimeNamespace, TraceMirrorReader, WireIds,
 };
 
 const CHILD: &str = "KARYOS_TRACE_JOURNAL_CHILD";
@@ -49,7 +49,7 @@ const LAYOUT: JournalLayout = JournalLayout {
 const PROVENANCE: u64 = 7;
 
 const KEY: StreamKey = StreamKey {
-    stream_id: 5,
+    stream_id: -5,
     session_id: 1,
 };
 
@@ -265,6 +265,13 @@ fn a_remote_journal_is_drained_and_read_by_a_tool() {
     );
     assert_ne!(seen[0].registration, 0);
     assert_ne!(seen[0].stream, 0);
+    // The tool reads the publication's wire ids as the driver holds them,
+    // through its read-only mapping (ADR-0144).
+    let wire = WireIds {
+        stream_id: KEY.stream_id,
+        session_id: KEY.session_id,
+    };
+    assert_eq!(seen[0].wire, Some(wire));
 
     // The boundary, then the writer's drop: closed, then detached.
     let client = serve_while(&mut driver, move || {
@@ -289,8 +296,8 @@ fn a_remote_journal_is_drained_and_read_by_a_tool() {
     });
     let ended = entries(tool.trace_mirror());
     assert_eq!(
-        (ended[0].state, ended[0].boundary),
-        (JournalState::Closed, Some(1234))
+        (ended[0].state, ended[0].boundary, ended[0].wire),
+        (JournalState::Closed, Some(1234), Some(wire))
     );
     // Every export was detached: the client leaves.
     serve_while(&mut driver, move || drop(client));
@@ -319,6 +326,14 @@ fn an_exited_writer_leaves_its_journal_writer_lost() {
         (lost[0].mirrored, lost[0].boundary),
         (4, None),
         "every committed record was drained first"
+    );
+    // The ids outlive the process that published (ADR-0144).
+    assert_eq!(
+        lost[0].wire,
+        Some(WireIds {
+            stream_id: KEY.stream_id,
+            session_id: KEY.session_id,
+        })
     );
     // Another process in the driver's time namespace, checked through its
     // pidfd when the journal was created.

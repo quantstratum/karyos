@@ -1275,8 +1275,9 @@ mod sampling_evidence {
     /// driver-side mapping from full `(driver, aggregate_registration,
     /// incarnation)` to the exact signed wire `(stream_id, session_id)`.
     ///
-    /// Not available today: `trace-export` pages and shipping APIs do not
-    /// provide this mapping.
+    /// A model of a mapping held apart from the page, kept for its ambiguity
+    /// cases. The mapping of the export itself is the `wire` member of the
+    /// live entry (ADR-0144; [`attested_publish_sampling`]).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct HypotheticalExternalWireKey {
         driver: [u64; 2],
@@ -1285,7 +1286,7 @@ mod sampling_evidence {
     }
 
     /// Test-only hypothetical signed wire id pair `(stream_id, session_id)`
-    /// for [`HypotheticalExternalWireKey`]. Not available today.
+    /// for [`HypotheticalExternalWireKey`].
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct HypotheticalExternalWireIds {
         stream_id: i32,
@@ -1443,14 +1444,191 @@ mod sampling_evidence {
         (matches_journal && matches_record).then_some(sampling)
     }
 
+    /// The full attestation of ADR-0138 (decision 5) over one page: the page
+    /// binding of [`page_bound_publish_sampling`], and both signed ids of
+    /// word 4 equal to the wire ids that the same live entry states
+    /// (ADR-0144). An entry that states none corroborates nothing.
+    fn attested_publish_sampling(
+        page: &ExportPage,
+        record: &ExportRecord,
+    ) -> Option<PublishSampling> {
+        let sampling = page_bound_publish_sampling(page, record)?;
+        let (decoded, _, _) = decode_payload(record).ok()?;
+        // The page binding found exactly one entry, live.
+        let wire = page.journals.iter().find_map(|journal| match journal {
+            ExportJournal::Live(live) if live.journal == record.journal => live.wire,
+            _ => None,
+        })?;
+        (decoded.publication.stream_id == wire.stream_id
+            && decoded.publication.session_id == wire.session_id)
+            .then_some(sampling)
+    }
+
+    /// ADR-0144 through a real driver: the entry of an opted-in publisher's
+    /// journal states the stream's own wire ids, the exported JSON carries
+    /// them, and with them a declaration is attested. Records of the same
+    /// journal that claim another stream, another session or the two
+    /// exchanged stay page bound and are not attested. The mapping stands
+    /// once the journal ended, while the table holds it.
+    #[test]
+    fn the_driver_states_the_wire_ids_that_attest_a_declaration() {
+        let mut fixture = traced(DriverConfig::default());
+        let publication = fixture.publication;
+        let declared = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+        let (stream_id, session_id) = (5, -7);
+        for (index, claimed) in [
+            (stream_id, session_id),
+            (stream_id + 1, session_id),
+            (stream_id, session_id + 1),
+            (session_id, stream_id),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let position = 64 * index as u64;
+            let ids = TraceIds {
+                trace_id: [1, 2],
+                span_id: 3 + position,
+                parent_span_id: 0,
+                message_id: 1 + index as u64,
+            };
+            let (mut record, _) = sample_publish_record_for_driver_and_wire_ids(
+                publication.driver,
+                publication.registration,
+                claimed.0,
+                claimed.1,
+                publication.incarnation,
+                0,
+                position,
+                ids,
+                true,
+            );
+            record.observed.clock = 1;
+            let stamp = Stamp {
+                time: record.observed.time,
+                clock: 1,
+                epoch: 1,
+            };
+            let _ = fixture
+                .publisher
+                .record_publish_with_sampling(&record, declared, stamp)
+                .unwrap();
+        }
+        let _ = fixture.driver.do_work().unwrap();
+        let epoch = driver_epoch(&fixture.driver);
+        let check = |driver: &EmbeddedDriver, state: JournalState| {
+            let page = read_page(&driver.trace_mirror(), epoch, 0, 16, None).unwrap();
+            assert_eq!(page.records.len(), 4);
+            assert!(
+                matches!(&page.journals[..], [ExportJournal::Live(live)] if live.state == state),
+                "{:?}",
+                page.journals
+            );
+            let json = crate::json::trace_export(&page);
+            assert!(
+                json.contains(r#""wire":{"stream_id":5,"session_id":-7}"#),
+                "{json}"
+            );
+            for record in &page.records {
+                assert_eq!(page_bound_publish_sampling(&page, record), Some(declared));
+            }
+            let attested: Vec<_> = page
+                .records
+                .iter()
+                .map(|record| attested_publish_sampling(&page, record))
+                .collect();
+            assert_eq!(attested, [Some(declared), None, None, None]);
+        };
+        check(&fixture.driver, JournalState::Open);
+        fixture.publisher.close();
+        let _ = fixture.driver.do_work().unwrap();
+        check(&fixture.driver, JournalState::Closed);
+    }
+
+    /// The mapping counts only on the page and in the entry that bind the
+    /// record: an entry that states none, one whose aggregate registration
+    /// or incarnation is another's although its ids match, a second entry,
+    /// and a journal recycled, unknown or unreadable attest nothing.
+    #[test]
+    fn wire_ids_attest_only_with_the_page_binding_of_their_entry() {
+        let declared = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+        let ids = TraceIds {
+            trace_id: [1, 2],
+            span_id: 3,
+            parent_span_id: 0,
+            message_id: 1,
+        };
+        // Wire ids 1001 and 7, aggregate registration 41, incarnation 2.
+        let (record, stamp) = sample_publish_record(41, 2, 1, 0, ids, true);
+        let words = encode_publish_record_with_sampling(&record, declared, stamp).unwrap();
+        let wire = karyos_sys::trace_mirror::WireIds {
+            stream_id: 1001,
+            session_id: 7,
+        };
+        let mut bound = publisher_entry(10, 1, 9, 41, 2, 1);
+        bound.wire = Some(wire);
+        let mut mirror = trace_mirror(2, 1, 4).unwrap();
+        let _ = mirror.append(10, 0, &words).unwrap();
+        let mut attested = |entry: Option<JournalEntry>| {
+            assert!(mirror.write_entry(0, entry.as_ref()));
+            let page = read_page(&mirror.reader(), EPOCH, 0, 4, None).unwrap();
+            let found = attested_publish_sampling(&page, &page.records[0]);
+            (page, found)
+        };
+        let (page, found) = attested(Some(bound));
+        assert_eq!(found, Some(declared));
+        for other in [
+            JournalEntry {
+                wire: None,
+                ..bound
+            },
+            JournalEntry {
+                stream: 42,
+                ..bound
+            },
+            JournalEntry {
+                incarnation: 3,
+                ..bound
+            },
+            JournalEntry {
+                registration: 0,
+                ..bound
+            },
+            JournalEntry {
+                lane: Lane::ZERO,
+                ..bound
+            },
+            // The table entry reused by another journal of the same ids.
+            JournalEntry {
+                journal: 11,
+                ..bound
+            },
+        ] {
+            assert_eq!(attested(Some(other)).1, None, "{other:?}");
+        }
+        assert_eq!(attested(None).1, None, "unknown");
+        let journal = &page.journals[0];
+        for journals in [
+            vec![journal.clone(), journal.clone()],
+            vec![ExportJournal::Unreadable { journal: 10 }],
+            vec![journal.clone(), ExportJournal::Unknown { journal: 10 }],
+        ] {
+            let page = ExportPage {
+                journals,
+                ..page.clone()
+            };
+            assert_eq!(attested_publish_sampling(&page, &page.records[0]), None);
+        }
+    }
+
     /// Test-only hypothetical full-attestation predicate combining
     /// page-only evidence ([`page_bound_publish_sampling`]) with an
     /// independent external driver-side mapping indexed by full
     /// `(driver, aggregate_registration, incarnation)` to the exact signed
     /// `(stream_id, session_id)` pair.
     ///
-    /// Hypothetical only and not possible with a standalone export page
-    /// alone: no shipping `trace-export` field or API carries this mapping.
+    /// Hypothetical only: the export states the mapping in the page's own
+    /// entry instead ([`attested_publish_sampling`]).
     /// Requires exactly one external row matching the full key and fails
     /// closed on missing, duplicate or conflicting rows independent of row
     /// order, as well as any failed page binding or mismatched wire id.

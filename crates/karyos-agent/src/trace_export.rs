@@ -37,7 +37,10 @@
 //!   all go out without calibration. Otherwise the page ends before a
 //!   record whose journal was not read. The table is read, its busy
 //!   entries waited for, before the log, as the driver writes a log entry
-//!   before it reuses a table entry.
+//!   before it reuses a table entry. A live publisher entry also carries
+//!   the wire stream and session ids the driver holds for the publication
+//!   (ADR-0144), copied with the rest of the entry under one seqlock read,
+//!   so no page pairs one journal's binding with another's ids.
 //! - **Bounds.** At most [`crate::api::EXPORT_MAX`] records per page, read
 //!   in batches that stop where the page ends, and a pass over the table
 //!   and one over the log, the busy entries of each retried for

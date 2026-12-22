@@ -77,6 +77,7 @@ use karyos_sys::record_journal::{Drained, JournalDrain, JournalLayout};
 use karyos_sys::trace_mirror::{
     JournalEntry, JournalKind, JournalState, MAX_MIRROR_PAYLOAD, MAX_RECYCLE_PAIRS, MIRROR_RANGES,
     NetworkFacts, NotedPublisher, RecycledJournal, TimeNamespace, TraceMirror, TraceMirrorReader,
+    WireIds,
 };
 
 use crate::counters::{DriverCounters, Event};
@@ -109,6 +110,9 @@ pub(crate) struct Observed {
     pub(crate) incarnation: u64,
     /// A subscription's join position; `None` for a publisher journal.
     pub(crate) join: Option<u64>,
+    /// The publication's wire ids, from the driver's own stream, for a
+    /// publisher journal; `None` for every other kind (ADR-0144).
+    pub(crate) wire: Option<WireIds>,
     /// The client's time namespace against the driver's.
     pub(crate) time_namespace: TimeNamespace,
     /// The client's clock provenance word.
@@ -451,6 +455,7 @@ impl TraceJournals {
         entry.lane = observed.lane;
         entry.incarnation = observed.incarnation;
         entry.join = observed.join;
+        entry.wire = observed.wire;
         entry.time_namespace = observed.time_namespace;
         entry.provenance = observed.provenance;
         entry.network = observed.network;
