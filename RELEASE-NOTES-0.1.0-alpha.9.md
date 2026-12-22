@@ -82,7 +82,8 @@ of the other twelve crates depends on either.
 
 ## Supported API
 
-The supported API is that of 0.1.0-alpha.8, with the additions below:
+The supported API is that of 0.1.0-alpha.8, with additions. The main ones
+are below, and `CHANGELOG.md` has them all. It is:
 - the `karyos` facade;
 - `karyos-client`;
 - `karyos-archive`;
@@ -110,7 +111,15 @@ New since 0.1.0-alpha.8:
   trace context. `OfferOptions::with_trace` puts it in every fragment of an
   offer, and `Publication::try_claim_on_with` in a claim. The wire format
   is unchanged. The caller generates the ids and reuses one `MessageTrace`
-  for every retry of a message. Timed offers cannot carry it.
+  for every retry of a message. Timed offers cannot carry it. An invalid
+  context is `ClientError::InvalidTrace`. On a conflated stream a claim
+  with options refuses a key outside the table, as an offer does.
+- **What a poll says of an image or a lane.** `ImageStop::image_id` and
+  `ImageStop::fallen_back`, `Subscription::stream_session_id`,
+  `PollError::lane` and `ReplayRejoin::take_fallen_back` (karyos#1433,
+  karyos#1455).
+- **`karyos::archive::AttributeRead` (karyos#1407).** What was read of the
+  immutable attribute of a store that cannot be written.
 - **Trace records (karyos#1460, ADR-0138).** `decode_record` reads record
   layout version 5, and `decode_record_with_sampling` returns the
   publisher's sampling decision it holds. Writing version 5 is an opt-in,
@@ -160,16 +169,15 @@ admission version 8 ("Upgrade order").
   that reports an overrun, a skip or an abort, and the next poll starts at
   the image after it. Before, the report of a second image in one poll was
   lost.
-- **Claims with options.** On a conflated stream a claim refuses a key
-  outside the table, as an offer does (karyos#1463).
 - **`karyos_sys::fs::set_immutable` (karyos#1434).** A refused clear that
   leaves the attribute set is `SysError::Os`, no longer
   `Immutability::Unsupported`.
 - **`karyos-driver` (internal, karyos#1456).** `remove_aggregate`,
   `remove_stream` and `seal_deadline_missed` refuse a network image's
-  handle with `DriverError::ImageRemoval`. A concurrent `karyos:ipc`
-  publication whose URI names a lane count other than the stream's is
-  refused with `LaneMismatch` (karyos#1491).
+  handle with `DriverError::ImageRemoval`.
+- **Concurrent `karyos:ipc` publications (karyos#1491).** A URI that names
+  a lane count other than the stream's is refused with `LaneMismatch`, for
+  every client. Before, it was admitted.
 
 No check of source compatibility was run between the two releases.
 
