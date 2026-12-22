@@ -184,6 +184,44 @@ fn an_export_of_a_journal_that_lost_records_verifies_as_online() {
     }
 }
 
+/// ADR-0142 (karyos#1505): a journal with a record that does not decode is
+/// not exported, whether or not a signed head proves the loss: the export
+/// could not say what `verify` reports. The error names the journal and the
+/// record, and no file is written.
+#[test]
+fn a_journal_with_a_record_that_does_not_decode_is_not_exported() {
+    use karyos_archive::disk::StdDisk;
+    use karyos_archive::integrity::SEAL_RECORD_LENGTH;
+    use karyos_archive::integrity::journal::IntegrityJournal;
+    use karyos_archive::integrity::trust::HEADS_FILE;
+    for signed in [true, false] {
+        let archive = archive(&format!("export-malformed-{signed}"));
+        let dir = archive.dir();
+        let path = IntegrityJournal::<StdDisk>::path(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[3 * SEAL_RECORD_LENGTH..4 * SEAL_RECORD_LENGTH].fill(0xFF);
+        std::fs::write(&path, bytes).unwrap();
+        if !signed {
+            std::fs::remove_file(dir.join(HEADS_FILE)).unwrap();
+        }
+        let file = dir.with_extension("kxe");
+        let (status, out, err) = run(export, &export_args(&archive, &file));
+        assert_eq!(
+            (status, out.as_str()),
+            (crate::catalog::EXIT_ERROR, ""),
+            "{err}"
+        );
+        assert!(
+            err.starts_with(&format!(
+                "karyos-catalog: {}: seal record at index 3 is malformed: ",
+                path.display()
+            )),
+            "{err}"
+        );
+        assert!(!file.exists());
+    }
+}
+
 /// A damaged export is refused, the error status.
 #[test]
 fn a_damaged_export_is_refused() {

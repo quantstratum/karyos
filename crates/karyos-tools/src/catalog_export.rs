@@ -17,6 +17,9 @@
 //! as far as what proves it; the registry, heads and anchors over it;
 //! the exported recordings' bytes; the policy versions and bindings it
 //! seals; and, with `--time`, the time evidence entries' journal and store.
+//! A journal with a record that does not decode is not exported: the format
+//! carries decoded records only, and an export without that record would hide
+//! the break `verify` reports.
 //! `verify-export` checks an export offline with the external trust only.
 
 use std::collections::BTreeSet;
@@ -31,7 +34,7 @@ use karyos_archive::integrity::export::assemble::{
     ExportContents, JournalExport, RecordingExport, assemble,
 };
 use karyos_archive::integrity::export::offline::{OfflineTrust, Role, verify_export};
-use karyos_archive::integrity::journal::read_records;
+use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::ledger::read_entries;
 use karyos_archive::integrity::retention::{POLICIES_FILE, POLICY_ENTRY_LENGTH};
 use karyos_archive::integrity::time::{Requirement, Verdict};
@@ -40,7 +43,7 @@ use karyos_archive::integrity::trust::{
     HEADS_FILE, KEYS_FILE, REGISTRY_ENTRY_LENGTH, RegistryEntry, SIGNED_HEAD_LENGTH, SignedHead,
 };
 use karyos_archive::integrity::verify::Outcome;
-use karyos_archive::integrity::{ChainCheck, SealKind, SealRecord, digest};
+use karyos_archive::integrity::{ChainCheck, Inconsistency, SealKind, SealRecord, digest};
 use karyos_archive::segment::{SegmentStore, SyncPolicy, recorded_geometry};
 
 use crate::catalog::EXIT_ERROR;
@@ -67,6 +70,15 @@ pub enum ExportCommandError {
     /// The Archive's files do not hold what the export needs.
     #[error("{0}")]
     Archive(String),
+    /// A journal holds a record that does not decode, which an export cannot
+    /// carry.
+    #[error("{}: {source}: an export cannot carry this journal", path.display())]
+    Journal {
+        /// The journal's path.
+        path: PathBuf,
+        /// The record and why it does not decode.
+        source: Inconsistency,
+    },
     /// The offline verification refused the export.
     #[error(transparent)]
     Offline(#[from] karyos_archive::integrity::export::offline::OfflineError),
@@ -239,7 +251,13 @@ fn journal(
     // read, a loss that is none.
     let earlier: Vec<[u8; SIGNED_HEAD_LENGTH]> =
         read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
-    let (records, _) = read_records(&mut disk, dir).map_err(at)?;
+    let (records, fault) = read_records(&mut disk, dir).map_err(at)?;
+    if let Some(source) = fault {
+        return Err(ExportCommandError::Journal {
+            path: IntegrityJournal::<StdDisk>::path(dir),
+            source,
+        });
+    }
     let heads: Vec<SignedHead> = heads_over(&mut disk, dir, earlier, &records)
         .map_err(at)?
         .iter()
