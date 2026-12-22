@@ -36,6 +36,13 @@
 //! - and the types those signatures name: [`TraceError`], [`Verdict`],
 //!   [`AttributionConfig`], [`ClockProvenance`], [`Collected`],
 //!   [`ObserverId`] and the record types of [`record`] a source yields;
+//! - the two decoders of a journal record, [`decode_record`] and the
+//!   lossless [`decode_record_with_sampling`], which returns a layout
+//!   version 5 declaration, with the types that declaration names:
+//!   [`PublishSampling`], [`SamplingClass`] and [`Sampling`] (ADR-0138,
+//!   decision 8; karyos#1460). A declaration is the publisher's claim: a
+//!   consumer applies the consumer rule of that ADR before it reports a
+//!   policy;
 //! - the journal types those signatures carry, re-exported from
 //!   `karyos-protocol` so a crate that depends only on `karyos-trace` can
 //!   implement [`JournalSource`]: [`Stamp`] (the collection stamp of
@@ -63,7 +70,11 @@
 //! Everything else is internal and unstable in alpha, with no
 //! compatibility promise: the writers, collectors and journals
 //! ([`journal`]), the trace agents ([`agent`], [`network_agent`]),
-//! sampling ([`sampling`]), id sources ([`ids`]), trace clocks
+//! sampling ([`sampling`] beyond the [`Sampling`] policy), the version 5
+//! instrumentation ([`TraceAgent::new_with_sampling_evidence`], its counts,
+//! [`encode_publish_record_with_sampling`],
+//! [`TraceWriter::record_publish_with_sampling`] and
+//! [`SamplingTraceCollector`]), id sources ([`ids`]), trace clocks
 //! ([`trace_clock`]) and the attributor's own state ([`attribution`]
 //! beyond [`Verdict`] and [`AttributionConfig`]). The C ABI of
 //! `karyos-ffi` keeps its own `0.y.z` rule.
@@ -84,7 +95,9 @@ pub mod source;
 pub mod stream;
 pub mod trace_clock;
 
-pub use agent::{AgentCounter, AgentCounts, TraceAgent};
+pub use agent::{
+    AgentCounter, AgentCounts, SamplingEvidenceCounter, SamplingEvidenceCounts, TraceAgent,
+};
 pub use attribution::{AttributionConfig, Attributor, HeldRange, Observed, Verdict, combine};
 pub use clocks::{
     Calibration, CalibrationError, ClockKey, Latency, Observation, Unavailable, latency,
@@ -93,8 +106,8 @@ pub use error::TraceError;
 pub use histogram::{Histogram, HistogramCounts, HistogramError, Quantile, SideCounts};
 pub use ids::{BufferedIds, OsRandom, RandomSource};
 pub use journal::{
-    ApplicationContext, ApplicationPoint, Collected, ObserverId, TraceCollector, TraceWriter,
-    trace_journal, trace_writer,
+    ApplicationContext, ApplicationPoint, Collected, CollectedWithSampling, ObserverId,
+    SamplingTraceCollector, TraceCollector, TraceWriter, trace_journal, trace_writer,
 };
 pub use karyos_protocol::LayoutError;
 pub use karyos_protocol::frame::Lane;
@@ -103,8 +116,10 @@ pub use karyos_protocol::trace_hook::NetSide;
 pub use network_agent::{NetworkCounter, NetworkCounts, NetworkTraceAgent};
 pub use record::{
     MAX_LANE, MAX_METADATA, Metadata, NetworkPath, OBSERVATION_WORDS, ObservedTime, PacketId,
-    Point, PublicationId, RECORD_VERSION, RECORD_VERSION_1, RECORD_VERSION_2, RECORD_VERSION_4,
-    RECORD_WORDS, SubscriberId, TraceIds, TraceRecord, Value, decode_record, encode_record,
+    Point, PublicationId, PublishSampling, RECORD_VERSION, RECORD_VERSION_1, RECORD_VERSION_2,
+    RECORD_VERSION_4, RECORD_VERSION_5, RECORD_WORDS, SamplingClass, SubscriberId, TraceIds,
+    TraceRecord, Value, decode_record, decode_record_with_sampling,
+    encode_publish_record_with_sampling, encode_record,
 };
 pub use report::{
     HeldMessage, HistogramConfig, JournalClock, JournalId, PublicationKey, PublicationSummary,
@@ -113,3 +128,10 @@ pub use report::{
 pub use sampling::{Decision, IdSource, Sampler, Sampling};
 pub use source::{JournalSource, SourceLosses, SourceState};
 pub use trace_clock::{ClockProvenance, HostMonotonicClock, MonotonicClock, TraceClock};
+
+/// The counting allocator, so unit tests can prove a call allocates nothing
+/// (`karyos_sys::alloc_count`).
+#[cfg(test)]
+#[global_allocator]
+static ALLOCATOR: karyos_sys::alloc_count::CountingAllocator =
+    karyos_sys::alloc_count::CountingAllocator;

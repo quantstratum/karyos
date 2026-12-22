@@ -15,8 +15,9 @@ use karyos_sys::trace_mirror::{
 };
 use karyos_trace::{
     AttributionConfig, ClockProvenance, HostMonotonicClock, ObservedTime, Point, PublicationId,
-    RECORD_WORDS, SubscriberId, TraceAnswer, TraceIds, TraceRecord, TraceReport, Verdict,
-    decode_record, encode_record, trace_journal,
+    PublishSampling, RECORD_WORDS, Sampling, SamplingClass, SubscriberId, TraceAnswer, TraceIds,
+    TraceRecord, TraceReport, Verdict, decode_record, encode_publish_record_with_sampling,
+    encode_record, trace_journal,
 };
 
 use super::*;
@@ -1038,10 +1039,17 @@ fn only_a_root_flagged_publish_counts_as_the_root() {
     let mut v1 = words(&publish(0, 1, 10));
     v1[0] = v1[0] & !(0xFF | 1 << 56) | 1;
     assert!(!decode_record(&v1).unwrap().0.root);
+    // A version 5 `Publish` (karyos#1460) answers as its projection does.
+    let v5 = |record: &TraceRecord, class| {
+        let sampling = PublishSampling::new(Sampling::All, class).unwrap();
+        encode_publish_record_with_sampling(record, sampling, stamp(record)).unwrap()
+    };
     for (published, root) in [
         (words(&join), false),
         (v1, false),
         (words(&publish(0, 1, 10)), true),
+        (v5(&join, SamplingClass::ChildForced), false),
+        (v5(&publish(0, 1, 10), SamplingClass::RootSelected), true),
     ] {
         let mut driver = Driver::new(4, 2, 64);
         driver.open(0, 1, JournalKind::Publisher, PUBLICATION);

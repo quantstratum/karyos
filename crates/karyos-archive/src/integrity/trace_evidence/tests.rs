@@ -5,7 +5,10 @@
 
 use karyos_sys::frame::{Flags, HEADER_LENGTH, Lane};
 use karyos_trace::stream::{MAX_MESSAGE_BYTES, StreamRecord};
-use karyos_trace::{ObservedTime, Point, PublicationId, RECORD_WORDS, TraceIds, TraceRecord};
+use karyos_trace::{
+    ObservedTime, Point, PublicationId, PublishSampling, RECORD_WORDS, Sampling, SamplingClass,
+    TraceIds, TraceRecord, decode_record, encode_publish_record_with_sampling,
+};
 
 use super::*;
 
@@ -394,4 +397,40 @@ fn the_records_past_the_granularity_are_counted_apart() {
     let length = record(7, 1, 7000, 9000).encode(&mut out).unwrap();
     let _ = session.observe(Some(&out[..length]), &none);
     assert_eq!(session.past_granularity(), past);
+}
+
+/// karyos#1460 (ADR-0138, decision 10): a layout version 5 `Publish` is
+/// time evidence as its version 3 projection is, so a `karyosd` with this
+/// decoder keeps complete capture; a malformed one stays unreadable and the
+/// next frame is still read.
+#[test]
+fn a_version_5_publish_is_time_evidence_as_its_version_3_projection() {
+    let StreamMessage::Record(plain) = record(7, 1, 5000, 1000) else {
+        panic!("not a record");
+    };
+    let (observation, stamp) = decode_record(&plain.words).unwrap();
+    let sampling = PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap();
+    let declared = StreamRecord {
+        words: encode_publish_record_with_sampling(&observation, sampling, stamp).unwrap(),
+        ..plain
+    };
+    assert_eq!(declared.words[0] & 0xFF, 5);
+    let mut malformed = declared;
+    malformed.words[17] = 1;
+    let mut session = session_with(&[StreamMessage::DriverSelf(OWN), facts(7, 1, 1, HOST)]);
+    let timed = Observation::Timed {
+        time: 5000,
+        in_session: true,
+    };
+    for (message, expected) in [
+        (plain, timed),
+        (declared, timed),
+        (malformed, Observation::Unreadable),
+        (declared, timed),
+    ] {
+        assert_eq!(
+            observe(&mut session, &StreamMessage::Record(message)),
+            expected
+        );
+    }
 }
