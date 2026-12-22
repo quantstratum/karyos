@@ -52,14 +52,14 @@ fn test_log_buffer_message_sizes_8000_fits_8001_refused_writers_never_interleave
     assert_eq!(buffer.reserved_head().load(Ordering::Acquire), head);
 
     // Two writers, each publishing multi-fragment messages at once.
-    let per_writer: u32 = if cfg!(miri) { 2 } else { 200 };
+    let per_writer: u32 = if cfg!(miri) { 4 } else { 200 };
     let lengths = [8000usize, 2900, 5000];
     // Every participant stops when any of them ends early (a failed
     // assertion or an unexpected outcome) or when the deadline passes, so a
     // contract violation fails the test instead of hanging it.
     let stop = AtomicBool::new(false);
     let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(if cfg!(miri) { 300 } else { 60 });
+        + std::time::Duration::from_secs(if cfg!(miri) { 3600 } else { 60 });
     let running = || !stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline;
     std::thread::scope(|scope| {
         let stop = &stop;

@@ -248,10 +248,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - part: miri-sys-log-buffer-heap
-            timeout: 90
-          - part: miri-sys-log-buffer-shared
-            timeout: 90
+          - part: miri-sys-log-buffer
+            timeout: 360
           - part: miri-sys-rest
             timeout: 40
           - part: miri-ffi
