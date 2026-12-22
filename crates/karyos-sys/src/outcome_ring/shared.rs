@@ -31,7 +31,7 @@
 
 use super::{
     CAPACITY, EPOCH, GUARD_INDEX, HEADER_WORDS, Kind, LOST_UNKNOWN, MESSAGES, OutcomeError, RANGES,
-    Record, VERSION, check_layout, slot_base, write,
+    Record, VERSION, check_layout, slot_base, write_shared,
 };
 use crate::load_words::LoadWords;
 use crate::sync::{AtomicU64, Ordering};
@@ -334,7 +334,7 @@ impl SharedOutcomeWriter {
             // most `written`.
             if self.written - minimum < self.ordinary_bound {
                 let sequence = self.written.checked_add(1).ok_or(OutcomeError::Exhausted)?;
-                if !write(ring, self.capacity, sequence, fields) {
+                if !write_shared(ring, self.capacity, sequence, fields) {
                     return Err(OutcomeError::Layout);
                 }
                 self.written = sequence;
@@ -409,7 +409,7 @@ impl SharedOutcomeWriter {
             .and_then(lost_fields)
             .ok_or(OutcomeError::Layout)?;
         let sequence = self.written.checked_add(1).ok_or(OutcomeError::Exhausted)?;
-        if !write(ring, self.capacity, sequence, fields) {
+        if !write_shared(ring, self.capacity, sequence, fields) {
             return Err(OutcomeError::Layout);
         }
         self.written = sequence;
@@ -580,7 +580,18 @@ impl SharedOutcomeReader {
         ring: &(impl LoadWords + ?Sized),
         consumed: &AtomicU64,
         limit: usize,
+        handler: impl FnMut(u64, SharedRecord),
+    ) -> Result<usize, OutcomeError> {
+        self.poll_with_probe(ring, consumed, limit, handler, |_| {})
+    }
+
+    fn poll_with_probe(
+        &mut self,
+        ring: &(impl LoadWords + ?Sized),
+        consumed: &AtomicU64,
+        limit: usize,
         mut handler: impl FnMut(u64, SharedRecord),
+        mut on_probe: impl FnMut(usize),
     ) -> Result<usize, OutcomeError> {
         if limit == 0 || self.ended {
             return Ok(0);
@@ -593,16 +604,16 @@ impl SharedOutcomeReader {
             let sequence = self.next;
             let corrupt = OutcomeError::Corrupt { sequence };
             let base = slot_base(self.capacity, sequence).ok_or(corrupt)?;
-            let head = ring.load_acquire(base).ok_or(corrupt)?;
-            if head != sequence {
-                let pending = match sequence.checked_sub(self.capacity) {
-                    Some(previous) => head == previous,
-                    None => head == 0,
-                };
-                if pending {
+            let head1 = ring.load_acquire(base).ok_or(corrupt)?;
+            if head1 != sequence {
+                if head1 == 0
+                    || sequence
+                        .checked_sub(self.capacity)
+                        .is_some_and(|previous| head1 == previous)
+                {
                     break;
                 }
-                if head > sequence && (head - sequence).is_multiple_of(self.capacity) {
+                if head1 > sequence && (head1 - sequence).is_multiple_of(self.capacity) {
                     // Lapped: the writer never overwrites a record a live
                     // handle has not read (its room check counts every live
                     // handle), so this handle was faulted and left the
@@ -616,10 +627,25 @@ impl SharedOutcomeReader {
                 }
                 return Err(corrupt);
             }
+            on_probe(0);
             let mut fields = [0u64; 7];
             for (index, field) in (1..).zip(fields.iter_mut()) {
                 let word = base.checked_add(index).ok_or(corrupt)?;
                 *field = ring.load(word).ok_or(corrupt)?;
+                on_probe(index);
+            }
+            crate::sync::fence(Ordering::Acquire);
+            let head2 = ring.load_acquire(base).ok_or(corrupt)?;
+            if head2 != sequence {
+                if head2 == 0
+                    || (head2 > sequence && (head2 - sequence).is_multiple_of(self.capacity))
+                {
+                    handler(sequence, SharedRecord::Delivered(lapped_end()));
+                    self.ended = true;
+                    read += 1;
+                    break;
+                }
+                return Err(corrupt);
             }
             let (outcome, effect) = self.classify(fields).ok_or(corrupt)?;
             handler(sequence, outcome);

@@ -40,6 +40,29 @@ shipped graph and does not change the C5 comparison.
   off. `openraft-macros` `0.10.2` is pinned in `Cargo.lock` and resolves
   with no features enabled. `chrono` is absent from
   `eval/raft-candidates/Cargo.lock`.
+- **Dependency delta.** `quorum-set` moves from 0.2.3 to 0.6.2 with
+  OpenRaft, and `chrono` leaves `Cargo.lock` with the platform crates it
+  brought in.
+- **Adapter differences from `0.10.0-alpha.37`.**
+  - `RaftNetworkV2::append_entries` returns `AppendResult<C>`
+    (`Result<Option<LogId>, AppendError<C>>`) in place of
+    `AppendEntriesResponse`. The adapter's `AppendAnswer` keeps the four
+    wire tags and bytes of `0.10.0-alpha.37`, and each answer is checked
+    against the request it echoes: an acknowledgement that is not a
+    prefix of that request never counts as progress.
+  - `EntryPayload`, `StoredMembership`, `SnapshotMeta` and `Snapshot`
+    take the membership type in place of separate `NodeId` and `Node`
+    parameters, and `Config.backoff` is an `Option<String>`.
+  - `VoteRequest` replaces the `leadership_transfer` flag with
+    `leadership_transfer_from`, the vote of the leader that authorised the
+    transfer. The wire carries it: without it, a voter under a live lease
+    that has not received the transfer notice refuses the target.
+  - `openraft_rt::Instant` adds `checked_add` and `checked_sub`, and
+    `SimInstant` counts nanoseconds while the clock advances in whole
+    milliseconds, so the `Duration::from_nanos(1)` past the lease in
+    `ElectionDeadline` wakes on the next tick instead of stalling.
+  - `AsyncRuntime::spawn_blocking` runs inline: its default would start an
+    OS thread outside the executor.
 - **Historical versus current data.** All C5 findings, measurements, and
   methods below were recorded against the historical admitted
   `0.10.0-alpha.37` baseline and are retained verbatim as historical

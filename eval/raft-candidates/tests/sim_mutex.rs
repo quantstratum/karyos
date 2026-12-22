@@ -51,11 +51,19 @@ impl Drop for DropCounter {
     }
 }
 
+/// Holds through one impl for every type and through a second for a `Sync`
+/// one, so `NotSync<_>` resolves only when the type is not `Sync`.
+trait NotSync<Marker> {}
+struct IsSync;
+impl<T> NotSync<()> for T {}
+impl<T: Sync> NotSync<IsSync> for T {}
+
 #[test]
 fn sim_mutex_and_guards_satisfy_send_and_sync_bounds() {
     fn assert_send<T: Send>() {}
     fn assert_send_sync<T: Send + Sync>() {}
     fn assert_send_val<T: Send>(_: &T) {}
+    fn assert_not_sync<T: NotSync<Marker>, Marker>() {}
     fn assert_guard_send<M, T>()
     where
         M: Mutex<T>,
@@ -78,6 +86,12 @@ fn sim_mutex_and_guards_satisfy_send_and_sync_bounds() {
     assert_guard_send::<SimMutex<Cell<u64>>, Cell<u64>>();
     assert_send_sync::<OwnedGuard<SimMutex<u64>, u64>>();
     assert_send::<OwnedGuard<SimMutex<Cell<u64>>, Cell<u64>>>();
+
+    // A `Cell` guard is `Send` only: sharing it would share the `Cell`. If
+    // either guard became `Sync`, both impls of `NotSync` would apply, the
+    // inferred marker would be ambiguous and this would not compile.
+    assert_not_sync::<<SimMutex<Cell<u64>> as Mutex<Cell<u64>>>::Guard<'static>, _>();
+    assert_not_sync::<OwnedGuard<SimMutex<Cell<u64>>, Cell<u64>>, _>();
 
     let fut = Arc::new(SimMutex::new(0u64)).lock_owned();
     assert_send_val(&fut);
