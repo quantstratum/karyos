@@ -46,39 +46,50 @@
 //! # Evidence validity
 //!
 //! - Evidence is staged in a new same-directory `*.jsonl.partial` file while
-//!   the run executes. Publication with verified file identity and directory
-//!   sync is supported on Linux and macOS; unsupported targets fail closed
-//!   before creating any final link.
-//! - At commit time the writer writes and flushes the terminal
+//!   the run executes. Publication with verified parent directory identity,
+//!   file identity and directory sync is supported on Linux and macOS;
+//!   unsupported targets fail closed before creating any final link.
+//! - On Linux and macOS the writer binds the output directory identity by
+//!   device, inode and directory file type when the staging file is created.
+//!   At commit time the writer writes and flushes the terminal
 //!   `"type":"summary"` line, syncs file contents via `sync_data`, opens the
-//!   output directory explicitly, verifies `*.jsonl.partial` still matches the
-//!   open staged file by device and inode (never file length and never
-//!   following symlinks), links a non-overwriting `*.jsonl` name via
-//!   `hard_link`, verifies the linked `*.jsonl` path by device and inode,
-//!   syncs the output directory via `sync_all` while retaining
-//!   `*.jsonl.partial`, and only then verifies `*.jsonl.partial` by device and
-//!   inode before best-effort removal.
+//!   output directory explicitly, verifies both the opened directory handle
+//!   and directory path still match the created directory identity (never
+//!   following a leaf symlink while allowing stable ancestor symlinks such as
+//!   `/var` on macOS), verifies `*.jsonl.partial` still matches the open
+//!   staged file by device and inode (never file length and never following
+//!   symlinks), links a non-overwriting `*.jsonl` name via `hard_link`,
+//!   rechecks directory and linked `*.jsonl` identity, syncs the output
+//!   directory via `sync_all` while retaining `*.jsonl.partial`, rechecks
+//!   directory and linked `*.jsonl` identity after sync, and only then
+//!   verifies directory and `*.jsonl.partial` identity around best-effort
+//!   removal.
 //! - Publication success is separate from best-effort partial cleanup: if the
 //!   process crashes after `hard_link` and before `*.jsonl.partial` is
 //!   unlinked (before or after directory `sync_all`), or if partial removal
-//!   fails or is skipped because the staged path changed, both `*.jsonl` and
-//!   `*.jsonl.partial` may remain on disk. When publication succeeds, the
-//!   published `*.jsonl` is complete while `*.jsonl.partial` is an uncleaned
-//!   staging name. Conversely, a crash after `hard_link` and before directory
-//!   `sync_all` completes leaves survival of `*.jsonl` dependent on the
-//!   filesystem; on non-crash directory sync failure the writer rolls back
-//!   only its own newly created link (verified by device and inode, never
-//!   deleting a replacement or following symlinks) and keeps `*.jsonl.partial`
-//!   as incomplete diagnostic evidence.
+//!   fails or is skipped because the staged path changed while the directory
+//!   and published link remained valid, both `*.jsonl` and `*.jsonl.partial`
+//!   may remain on disk. When publication succeeds, the published `*.jsonl` is
+//!   complete while `*.jsonl.partial` is an uncleaned staging name. Conversely,
+//!   a crash after `hard_link` and before directory `sync_all` completes leaves
+//!   survival of `*.jsonl` dependent on the filesystem; on non-crash directory
+//!   sync failure the writer rolls back only its own newly created link in a
+//!   verified parent directory (verified by device and inode, never deleting a
+//!   replacement or unrelated entry and never following symlinks) and keeps
+//!   `*.jsonl.partial` as incomplete diagnostic evidence. If parent directory
+//!   or file identity cannot be established at any required point, publication
+//!   refuses success and preserves staging including any unresolved partial or
+//!   final link rather than unlinking from an unverified replacement.
 //! - `sync_data` and `sync_all` only request OS-level flushes and do not
 //!   guarantee crash durability across volatile write caches, power loss,
 //!   filesystem bugs or storage faults. Parent directories created externally
 //!   or via `create_dir_all` are not individually synced.
-//! - The writer does not promise immunity to concurrent adversarial
-//!   modification. It assumes a trusted, exclusively controlled run directory
-//!   except for cooperative filename collisions between sibling runs;
-//!   path-based device and inode checks narrow accidental deletion risk but
-//!   cannot eliminate filesystem TOCTOU windows.
+//! - Caller precondition: the run output directory and its ancestors must be a
+//!   stable, trusted, private directory controlled by the harness except for
+//!   cooperative filename collisions between sibling runs. Stably observable
+//!   parent directory and file identity changes are detected across the
+//!   verification points, but full adversarial concurrent races and ABA swaps
+//!   between checks cannot be prevented by standard library path operations.
 //! - A `*.jsonl.partial` file without a matching published `*.jsonl` (left
 //!   after an absolute CLI watchdog kill, host crash, or failed sync/commit)
 //!   is incomplete evidence and is never a valid pass.
