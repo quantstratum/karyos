@@ -10,9 +10,9 @@
   masked a potential livelock for up to one hour per test run. Reduce
   `per_writer` from 4 to 2; ordering coverage is preserved, not throughput.
 - In `common.rs`, lower `concurrent_publication_reuse_and_subscribers` from
-  `(total=70, len=7000)` to `(total=45, len=6000)` under `cfg(miri)`.
-  The invariant `total * (len + framing) > slots * term_length` is maintained,
-  so the test still exercises term rotation and slot reuse.
+  `(total=70, len=7000)` to `(total=60, len=6000)` under `cfg(miri)`. With `config(3,2)` the buffer
+  has 6 slots and each term holds about 10 messages (65536/(6000+32)), so
+  60 messages span all 6 terms and exercise slot reuse as required.
 - In `common.rs`, lower `concurrent_claims_race_the_deadline` from `total=150`
   to `total=20` under `cfg(miri)`.
 - In `sender_read.rs`, lower two concurrent sender-read tests from `total=40`

@@ -644,7 +644,7 @@ fn sized_message(sequence: u32, len: usize) -> Vec<u8> {
 /// and reuse orderings.
 #[test]
 fn concurrent_publication_reuse_and_subscribers() {
-    let (total, len): (u32, usize) = if cfg!(miri) { (45, 6000) } else { (3000, 3000) };
+    let (total, len): (u32, usize) = if cfg!(miri) { (60, 6000) } else { (3000, 3000) };
     let buffer = new_buffer(config(3, 2)).unwrap();
     let slots = u64::from(buffer.slots);
     let published = AtomicBool::new(false);
