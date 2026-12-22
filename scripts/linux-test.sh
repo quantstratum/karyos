@@ -80,9 +80,11 @@ fi
 # CAP_LINUX_IMMUTABLE, and unless its files carry ext4's EXTENTS_FL;
 # karyos#1434) pass through to the container, as do the release
 # evidence binary paths of scripts/evidence-release-guards.sh and its
-# control inversion KARYOS_EVIDENCE_NO_GUARDS (karyos#1464).
+# control inversion KARYOS_EVIDENCE_NO_GUARDS (karyos#1464), and
+# QEMU_GUEST_BASE, which QEMU's user emulator reads and nothing else does:
+# the hosted arm64 simulator job needs it (.github/workflows/ci.yml; karyos#11).
 env_args=()
-for name in KARYOS_SIM_SEED KARYOS_SIM_SEEDS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_IMMUTABLE_REQUIRED KARYOS_RELEASE_KARYOSD KARYOS_RELEASE_AGENT KARYOS_EVIDENCE_NO_GUARDS; do
+for name in KARYOS_SIM_SEED KARYOS_SIM_SEEDS KARYOS_URING_REQUIRED KARYOS_URING_EXPECT_DENIED KARYOS_XDP_REQUIRED KARYOS_XDP_EXPECT_DENIED KARYOS_ETF_REQUIRED KARYOS_IMMUTABLE_REQUIRED KARYOS_RELEASE_KARYOSD KARYOS_RELEASE_AGENT KARYOS_EVIDENCE_NO_GUARDS QEMU_GUEST_BASE; do
     if [ -n "${!name+set}" ]; then
         env_args+=(-e "$name=${!name}")
     fi
