@@ -8,3 +8,8 @@
   `Client::add_concurrent_publication` and
   `Client::remove_concurrent_publication` keep their signatures, and the C ABI
   does not change (karyos#1480).
+
+### Changed
+
+- The message of `OfferError::InvalidLane` now says that the lane is not served by
+  this publication (karyos#1480).

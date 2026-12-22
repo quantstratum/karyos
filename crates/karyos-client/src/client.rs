@@ -2375,12 +2375,15 @@ impl<C: Connection> Client<C> {
     /// while no subscriber is connected, unless the stream allows
     /// unconnected offers.
     ///
-    /// A guarded stream adds two refusals (ADR-0092). All the writers of
-    /// one guarded incarnation belong to the client that took the first:
-    /// another client gets `InvalidPublicationMode`, as does any client of
-    /// a driver in its own process. `GuardHandlesExhausted`, with the
-    /// stream's handle count as its detail, means the incarnation has
-    /// issued every handle slot; removing a publisher gives none back.
+    /// A guarded stream has refusals of its own (ADR-0092). While its guard
+    /// is open, all the writers of one incarnation belong to the client that
+    /// took the first: another client gets `InvalidPublicationMode`, as does
+    /// any client of a driver in its own process. `GuardHandlesExhausted`,
+    /// with the stream's handle count as its detail, means the incarnation
+    /// has issued every handle slot; removing a publisher gives none back.
+    /// Once the guard has closed, a registration is refused with
+    /// `ResourcesUnavailable`, with the stream id as its detail, whichever
+    /// client asks.
     ///
     /// # Errors
     ///
