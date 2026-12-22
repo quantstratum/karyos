@@ -212,11 +212,21 @@ jobs:
     name: Miri (${{ matrix.part }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    # Per part limits, about twice the slowest successful run over the last
+    # 60 CI runs (2026-12-22): sys-rest 19 min, ffi 112 min. The log buffer
+    # part peaked at 357 min, so it keeps the hosted runner cap of 360 until
+    # #1518 brings it down.
+    timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
-        part: [miri-sys-log-buffer, miri-sys-rest, miri-ffi]
+        include:
+          - part: miri-sys-log-buffer
+            timeout: 360
+          - part: miri-sys-rest
+            timeout: 40
+          - part: miri-ffi
+            timeout: 240
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install nightly-2026-10-11 --profile minimal --component miri,rust-src
