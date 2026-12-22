@@ -60,6 +60,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/quantstratum/karyos"
+homepage = "https://karyos.quantstratum.com"
 publish = false
 
 [workspace.dependencies]

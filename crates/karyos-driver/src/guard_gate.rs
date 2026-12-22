@@ -561,6 +561,9 @@ pub struct GuardGate {
     flushing: Option<usize>,
     /// The epoch last published to the cell.
     applied: u64,
+    /// Whether this gate has applied a guard close (a closed/changed epoch or
+    /// a corrupt guard word), even if a lane had already latched a fault.
+    guard_closed: bool,
     /// The in-flight count last published to the cell.
     published_in_flight: u64,
     /// The last position submitted per publication lane.
@@ -714,6 +717,7 @@ impl GuardGate {
             policy: None,
             flushing: None,
             applied: 0,
+            guard_closed: false,
             published_in_flight: 0,
             submitted: [0; Lane::COUNT as usize],
             published_positions: [0; Lane::COUNT as usize],
@@ -823,6 +827,13 @@ impl GuardGate {
     #[must_use]
     pub fn applied_epoch(&self) -> u64 {
         self.applied
+    }
+
+    /// Whether the gate has applied a guard close (including a corrupt guard
+    /// word or a close observed after a lane already latched a fault).
+    #[must_use]
+    pub(crate) fn guard_closed(&self) -> bool {
+        self.guard_closed
     }
 
     /// Why `lane`'s incarnation is aborting; `None` while it is not (or for
@@ -1201,6 +1212,7 @@ impl GuardGate {
     /// and an observed epoch above the applied one is published once, with
     /// the last positions submitted per lane.
     fn apply_close(&mut self, index: usize, observed: Option<GuardState>) {
+        self.guard_closed = true;
         self.abort(index, AbortCause::Guard);
         if let Some(observed) = observed
             && observed.epoch > self.applied

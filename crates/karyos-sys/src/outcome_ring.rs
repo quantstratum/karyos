@@ -632,6 +632,10 @@ pub struct OutcomeReader {
     next: u64,
     /// Set once the `OutcomesLost` record was read: nothing follows it.
     ended: bool,
+    /// Set once the final ordinal (`u64::MAX`) was consumed: no later
+    /// sequence exists. Independent of `ended`, which is reserved for the
+    /// terminal `OutcomesLost` record.
+    exhausted: bool,
     /// Loom only: the ordering of the consumed store (Release), weakened by
     /// the negative control.
     #[cfg(loom)]
@@ -664,6 +668,7 @@ impl OutcomeReader {
             lanes,
             next: 1,
             ended: false,
+            exhausted: false,
             #[cfg(loom)]
             consumed_store: CONSUMED_STORE,
             #[cfg(loom)]
@@ -693,12 +698,16 @@ impl OutcomeReader {
     /// as consumed, and the count published with Release, only after
     /// `handler` returns. Returns how many were delivered.
     ///
+    /// A zero `limit` does nothing and returns `Ok(0)`.
+    ///
     /// # Errors
     ///
     /// [`OutcomeError::Corrupt`] for a record that breaks the layout, or a
     /// slot holding anything but the expected sequence or, while pending,
     /// the record it replaces (`sequence - capacity`, or 0 on the first
-    /// round).
+    /// round); [`OutcomeError::Exhausted`] when a non-zero `limit` poll
+    /// runs after the final ordinal `u64::MAX` was already consumed without
+    /// ending at `OutcomesLost`.
     pub fn poll(
         &mut self,
         ring: &(impl LoadWords + ?Sized),
@@ -706,8 +715,14 @@ impl OutcomeReader {
         limit: usize,
         mut handler: impl FnMut(u64, Record),
     ) -> Result<usize, OutcomeError> {
+        if limit == 0 || self.ended {
+            return Ok(0);
+        }
+        if self.exhausted {
+            return Err(OutcomeError::Exhausted);
+        }
         let mut delivered = 0;
-        while delivered < limit && !self.ended {
+        while delivered < limit && !self.ended && !self.exhausted {
             let sequence = self.next;
             let corrupt = OutcomeError::Corrupt { sequence };
             let base = slot_base(self.capacity, sequence).ok_or(corrupt)?;
@@ -746,8 +761,11 @@ impl OutcomeReader {
             #[cfg(loom)]
             let order = self.consumed_store;
             consumed.store(sequence, order);
-            self.next = sequence.checked_add(1).ok_or(OutcomeError::Exhausted)?;
             self.ended = record.kind == Kind::OutcomesLost;
+            match sequence.checked_add(1) {
+                Some(next) => self.next = next,
+                None => self.exhausted = true,
+            }
             delivered += 1;
         }
         Ok(delivered)

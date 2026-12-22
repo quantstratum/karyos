@@ -445,6 +445,18 @@ pub enum SharedRecord {
     Skipped,
 }
 
+/// Reader-local state change staged by [`SharedOutcomeReader::classify`]
+/// and applied only after the caller's handler returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingEffect {
+    /// No reader-local change beyond advancing `next` and `consumed`.
+    None,
+    /// Release the reserved `(lane, start)` pair at this index.
+    ReleaseReserved(usize),
+    /// Mark this handle's outcome stream ended (`OutcomesLost`).
+    End,
+}
+
 /// One handle's reader of a shared ring.
 #[derive(Debug)]
 pub struct SharedOutcomeReader {
@@ -457,6 +469,10 @@ pub struct SharedOutcomeReader {
     quota: usize,
     next: u64,
     ended: bool,
+    /// Set once the final ordinal (`u64::MAX`) was consumed: no later
+    /// sequence exists. Independent of `ended`, which is reserved for this
+    /// handle's terminal `OutcomesLost` event.
+    exhausted: bool,
 }
 
 impl SharedOutcomeReader {
@@ -511,6 +527,7 @@ impl SharedOutcomeReader {
             quota,
             next: after.checked_add(1).ok_or(OutcomeError::Exhausted)?,
             ended: false,
+            exhausted: false,
         })
     }
 
@@ -538,14 +555,26 @@ impl SharedOutcomeReader {
     }
 
     /// Reads up to `limit` records in sequence order, handing each to
-    /// `handler` as delivered or skipped, and publishes the consumed count
-    /// (Release) after each. Returns how many were read.
+    /// `handler` as delivered or skipped. Reservation release, stream end
+    /// (including a lapped terminal `OutcomesLost`), the `consumed`
+    /// Release store and sequence advancement take effect only after
+    /// `handler` returns. If `handler` unwinds, the next poll retries the
+    /// same sequence under the normal overrun rules: it delivers the same
+    /// record while that slot has not been overwritten, or a synthetic
+    /// terminal `OutcomesLost` with an unknown lost count if this handle
+    /// was faulted and lapped before the retry (ADR-0092 decision 7).
+    /// Returns how many were read.
+    ///
+    /// A zero `limit` does nothing and returns `Ok(0)`.
     ///
     /// # Errors
     ///
     /// [`OutcomeError::Corrupt`] for a record that breaks the layout, an
     /// `OutcomesLost` record naming no slot of the ring, or a slot holding
-    /// anything but the expected sequence or the record it replaces.
+    /// anything but the expected sequence or the record it replaces;
+    /// [`OutcomeError::Exhausted`] when a non-zero `limit` poll runs after
+    /// the final ordinal `u64::MAX` was already consumed without ending at
+    /// this handle's `OutcomesLost`.
     pub fn poll(
         &mut self,
         ring: &(impl LoadWords + ?Sized),
@@ -553,8 +582,14 @@ impl SharedOutcomeReader {
         limit: usize,
         mut handler: impl FnMut(u64, SharedRecord),
     ) -> Result<usize, OutcomeError> {
+        if limit == 0 || self.ended {
+            return Ok(0);
+        }
+        if self.exhausted {
+            return Err(OutcomeError::Exhausted);
+        }
         let mut read = 0;
-        while read < limit && !self.ended {
+        while read < limit && !self.ended && !self.exhausted {
             let sequence = self.next;
             let corrupt = OutcomeError::Corrupt { sequence };
             let base = slot_base(self.capacity, sequence).ok_or(corrupt)?;
@@ -574,8 +609,8 @@ impl SharedOutcomeReader {
                     // minimum, and its `OutcomesLost` record was written
                     // over (ADR-0092 decision 7). Its stream ends here, as
                     // at that record, with the lost count unknown.
-                    self.ended = true;
                     handler(sequence, SharedRecord::Delivered(lapped_end()));
+                    self.ended = true;
                     read += 1;
                     break;
                 }
@@ -586,17 +621,37 @@ impl SharedOutcomeReader {
                 let word = base.checked_add(index).ok_or(corrupt)?;
                 *field = ring.load(word).ok_or(corrupt)?;
             }
-            let outcome = self.classify(fields).ok_or(corrupt)?;
+            let (outcome, effect) = self.classify(fields).ok_or(corrupt)?;
             handler(sequence, outcome);
+            self.apply_effect(effect);
             consumed.store(sequence, Ordering::Release);
-            self.next = sequence.checked_add(1).ok_or(OutcomeError::Exhausted)?;
+            match sequence.checked_add(1) {
+                Some(next) => self.next = next,
+                None => self.exhausted = true,
+            }
             read += 1;
         }
         Ok(read)
     }
 
-    /// Decodes `fields` and decides whether this handle delivers them.
-    fn classify(&mut self, fields: [u64; 7]) -> Option<SharedRecord> {
+    /// Applies the reader-local state change staged by [`Self::classify`].
+    fn apply_effect(&mut self, effect: PendingEffect) {
+        match effect {
+            PendingEffect::None => {}
+            PendingEffect::ReleaseReserved(index) => {
+                if index < self.reserved.len() {
+                    let _ = self.reserved.swap_remove(index);
+                }
+            }
+            PendingEffect::End => {
+                self.ended = true;
+            }
+        }
+    }
+
+    /// Decodes `fields` and decides whether this handle delivers them,
+    /// staging any reader-local state change without mutating `self`.
+    fn classify(&self, fields: [u64; 7]) -> Option<(SharedRecord, PendingEffect)> {
         let [word1, rest @ ..] = fields;
         let handle = (word1 & HANDLE_MASK) >> HANDLE_SHIFT;
         let [incarnation, start, end, epoch, reason, lost] = rest;
@@ -615,27 +670,26 @@ impl SharedOutcomeReader {
                 return None;
             }
             if handle == self.slot.checked_add(1)? {
-                self.ended = true;
-                return Some(SharedRecord::Delivered(record));
+                return Some((SharedRecord::Delivered(record), PendingEffect::End));
             }
-            return Some(SharedRecord::Skipped);
+            return Some((SharedRecord::Skipped, PendingEffect::None));
         }
         if handle != 0 {
             return None;
         }
         if record.kind.is_range() {
-            return Some(SharedRecord::Delivered(record));
+            return Some((SharedRecord::Delivered(record), PendingEffect::None));
         }
         match self
             .reserved
             .iter()
             .position(|&pair| pair == (record.lane, record.start))
         {
-            Some(index) => {
-                let _ = self.reserved.swap_remove(index);
-                Some(SharedRecord::Delivered(record))
-            }
-            None => Some(SharedRecord::Skipped),
+            Some(index) => Some((
+                SharedRecord::Delivered(record),
+                PendingEffect::ReleaseReserved(index),
+            )),
+            None => Some((SharedRecord::Skipped, PendingEffect::None)),
         }
     }
 }

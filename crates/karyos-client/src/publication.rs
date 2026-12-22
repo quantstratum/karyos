@@ -20,7 +20,7 @@ use crate::error::ClientError;
 use crate::generation::{
     End, GenerationLink, Next, Retired, RetiredHandle, Successor, representable,
 };
-use crate::guarded::{Admission, GuardBinding};
+use crate::guarded::{Admission, GuardBinding, RateRefund};
 use crate::link::{Export, Lease, Origin};
 use crate::trace::{PublishTrace, TraceDecision};
 
@@ -149,8 +149,8 @@ pub enum CommitOutcome {
 /// mutably borrows the publication; [`ClientClaim::commit`] publishes it,
 /// and [`ClientClaim::abort`] or dropping it uncommitted aborts it. A claim
 /// forgotten with `mem::forget` is aborted by the publication's next mutable
-/// operation (`offer`, `offer_with`, `try_claim`, `try_claim_with`), or when
-/// the publication is dropped.
+/// operation (`offer`, `offer_with`, `offer_at`, `try_claim`, `try_claim_with`,
+/// `poll_outcomes`), or when the publication is dropped.
 ///
 /// The payload cannot outlive the claim:
 ///
@@ -189,26 +189,6 @@ pub struct ClientClaim<'a, T: TermBytes = HeapTerms> {
     /// The rate copy's token the claim took, given back unless its commit
     /// is accepted.
     refund: RateRefund<'a>,
-}
-
-/// The rate copy's token of a claim: dropped armed, it is refunded, so an
-/// aborted, dropped or deadline-aborted claim keeps no token (G-e3).
-#[derive(Debug)]
-struct RateRefund<'a>(Option<&'a mut GuardBinding>);
-
-impl RateRefund<'_> {
-    /// The claim was accepted: its token stays spent.
-    fn keep(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RateRefund<'_> {
-    fn drop(&mut self) {
-        if let Some(binding) = self.0.take() {
-            binding.refund_rate();
-        }
-    }
 }
 
 impl<T: TermBytes> ClientClaim<'_, T> {
@@ -393,17 +373,23 @@ impl<T: TermBytes> ClientPublication<T> {
         self.guard.as_ref()
     }
 
+    /// Aborts any claim forgotten on this handle before another operation.
+    pub(crate) fn resolve_forgotten_claim(&mut self) {
+        self.inner.resolve_forgotten_claim();
+    }
+
     /// Reads up to `limit` outcome records of a guarded handle in sequence
     /// order (see [`GuardBinding::poll_outcomes`]); 0 for an unguarded one.
     ///
-    /// A guarded handle whose admission is not open (gated, lost or back
-    /// pressured) first releases if its buffer is sealed, as an offer
-    /// would (`quantstratum-docs: karyos/design/publication-seal.md`,
-    /// release points), resolving a forgotten claim before it: a handle
-    /// gated by the guard word before the close's seal landed, which then
-    /// only waits for its `Ended` record, releases here, so the seal
-    /// positions and the walker reaches it (karyos #526). An open handle
-    /// reads its records only.
+    /// Resolves any forgotten claim on this handle first, even when
+    /// unguarded or open with `limit == 0`. A guarded handle whose
+    /// admission is not open (gated, lost or back pressured) then releases
+    /// if its buffer is sealed, as an offer would
+    /// (`quantstratum-docs: karyos/design/publication-seal.md`, release
+    /// points): a handle gated by the guard word before the close's seal
+    /// landed, which then only waits for its `Ended` record, releases here,
+    /// so the seal positions and the walker reaches it (karyos #526). An
+    /// open handle reads its records only.
     ///
     /// # Errors
     ///
@@ -413,6 +399,7 @@ impl<T: TermBytes> ClientPublication<T> {
         limit: usize,
         handler: impl FnMut(u64, karyos_sys::outcome_ring::Record),
     ) -> Result<usize, ClientError> {
+        self.inner.resolve_forgotten_claim();
         let Some(binding) = &mut self.guard else {
             return Ok(0);
         };
@@ -872,7 +859,7 @@ impl<T: TermBytes> ClientPublication<T> {
                 lane,
                 base,
                 trace,
-                refund: RateRefund(guard.filter(|binding| binding.has_rate())),
+                refund: RateRefund::new(guard),
             }),
             SysClaimOutcome::BackPressured => ClaimOutcome::BackPressured,
             SysClaimOutcome::AdminAction => ClaimOutcome::AdminAction,

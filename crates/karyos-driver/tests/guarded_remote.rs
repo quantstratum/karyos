@@ -636,3 +636,175 @@ fn a_remote_concurrent_handle_after_a_reopen_binds_the_fresh_incarnation() {
     serve_until(&mut driver, |driver| driver.clients() == 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// karyos#1491: on a guarded two-lane concurrent `karyos:ipc` aggregate over
+/// the real Linux IPC admission socket, a remote facade client naming a
+/// mismatched `lanes` count is refused with `LaneMismatch` and the configured
+/// cardinality (2) before admission, without pinning the incarnation's owner
+/// or consuming a guarded `H` slot, grant or export. Another remote client
+/// then acquires both `H = 2` handles with matching and omitted `lanes` URIs
+/// and uses both slots end to end.
+#[test]
+fn remote_guarded_concurrent_facade_refuses_lane_mismatch_without_pinning_owner_or_slots() {
+    use karyos_client::ClientError;
+    use karyos_driver::AggregateConfig;
+
+    let dir = dir("facade-lanes");
+    let mut driver = driver(&dir);
+    let aggregate = driver
+        .add_aggregate(AggregateConfig {
+            stream: concurrent_config(2),
+            quanta: vec![u64::from(DEFAULT_MTU) * 4; 2],
+        })
+        .unwrap();
+    let lanes = [Lane::ZERO, Lane::try_new(1).unwrap()].map(|lane| aggregate.lane(lane).unwrap());
+    let guard = driver.add_guard("orders-facade-lanes").unwrap();
+    for lane in lanes {
+        driver.guard_stream(lane, guard, 2, None).unwrap();
+    }
+    assert_eq!(driver.reopen_guard(guard, 1, 1), Ok(2));
+
+    let connect = |path: &Path| {
+        Client::connect(
+            Context::builder()
+                .dir(path)
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let (mut first_client, mut owner_client) =
+        serve_while(&mut driver, || (connect(&dir), connect(&dir)));
+
+    // The first remote client sends explicit mismatched counts before any
+    // grant exists: refused with `LaneMismatch` and detail 2, with no owner
+    // pinned, no `H` slot consumed and no grant reserved or exported. A
+    // remote registration holds a grant, never an in-process lease, so the
+    // grant counters are what a leak would move.
+    let first_client = serve_while(&mut driver, move || {
+        for uri in ["karyos:ipc?lanes=1", "karyos:ipc?lanes=4"] {
+            assert_eq!(
+                first_client
+                    .add_concurrent_publication(uri, StreamId::new(2))
+                    .err(),
+                Some(ClientError::Refused {
+                    code: ErrorCode::LaneMismatch,
+                    detail: 2,
+                }),
+                "{uri}"
+            );
+            assert_eq!(first_client.publication_releases_failed(), 0, "{uri}");
+        }
+        first_client
+    });
+    assert_eq!(counter(&driver, "grants reserved"), 0);
+    assert_eq!(counter(&driver, "grants exported"), 0);
+
+    // A second remote client claims both `H = 2` slots via matching explicit
+    // and omitted `lanes` URIs, with an explicit mismatch in between, and
+    // offers on both handles to prove both slots are live and bound to
+    // epoch 2.
+    let (owner_client, first, second) = serve_while(&mut driver, move || {
+        let mut first = owner_client
+            .add_concurrent_publication("karyos:ipc?lanes=2", StreamId::new(2))
+            .unwrap();
+        assert_eq!(first.guard().unwrap().epoch(), 2);
+        assert_eq!(
+            owner_client
+                .add_concurrent_publication("karyos:ipc?lanes=1", StreamId::new(2))
+                .err(),
+            Some(ClientError::Refused {
+                code: ErrorCode::LaneMismatch,
+                detail: 2,
+            })
+        );
+        let mut second = owner_client
+            .add_concurrent_publication("karyos:ipc", StreamId::new(2))
+            .unwrap();
+        assert_eq!(second.guard().unwrap().epoch(), 2);
+        assert_eq!(
+            owner_client
+                .add_concurrent_publication("karyos:ipc", StreamId::new(2))
+                .err(),
+            Some(ClientError::Refused {
+                code: ErrorCode::PublicationTaken,
+                detail: 2,
+            })
+        );
+
+        let first_pos = match first.offer(b"slot-0").unwrap() {
+            ConcurrentOfferOutcome::Accepted { position, .. } => position,
+            other => panic!("first offer not accepted: {other:?}"),
+        };
+        let second_pos = match second.offer(b"slot-1").unwrap() {
+            ConcurrentOfferOutcome::Accepted { position, .. } => position,
+            other => panic!("second offer not accepted: {other:?}"),
+        };
+        let first_records = concurrent_outcomes(&mut first, 1);
+        assert_eq!(first_records[0].kind, Kind::Submitted);
+        assert_eq!(first_records[0].start, first_pos);
+        assert_eq!(first_records[0].epoch, 2);
+        assert_eq!(first.guard().unwrap().outstanding(), 0);
+
+        let second_records = concurrent_outcomes(&mut second, 1);
+        assert_eq!(second_records[0].kind, Kind::Submitted);
+        assert_eq!(second_records[0].start, second_pos);
+        assert_eq!(second_records[0].epoch, 2);
+        assert_eq!(second.guard().unwrap().outstanding(), 0);
+        (owner_client, first, second)
+    });
+    // Two grants for the two handles, each of four exports (its log buffer
+    // slot, the shared ring, its cell and the guard words); none for the
+    // refusals between them.
+    assert_eq!(counter(&driver, "grants reserved"), 2);
+    assert_eq!(counter(&driver, "grants exported"), 8);
+
+    // Releasing one handle frees its publisher slot while keeping `H = 2`
+    // exhausted on this incarnation and `owner_client` as the sole owner.
+    let (first_client, owner_client) = serve_while(&mut driver, move || {
+        let mut first_client = first_client;
+        let mut owner_client = owner_client;
+        owner_client.remove_concurrent_publication(second);
+        let start = Instant::now();
+        let owner_refused = loop {
+            assert!(start.elapsed() < Duration::from_secs(5), "slot never freed");
+            match owner_client.add_concurrent_publication("karyos:ipc?lanes=2", StreamId::new(2)) {
+                Err(ClientError::Refused {
+                    code: ErrorCode::PublicationTaken,
+                    ..
+                }) => std::thread::yield_now(),
+                other => break other.err(),
+            }
+        };
+        assert_eq!(
+            owner_refused,
+            Some(ClientError::Refused {
+                code: ErrorCode::GuardHandlesExhausted,
+                detail: 2,
+            })
+        );
+        assert_eq!(
+            first_client
+                .add_concurrent_publication("karyos:ipc?lanes=2", StreamId::new(2))
+                .err(),
+            Some(ClientError::Refused {
+                code: ErrorCode::InvalidPublicationMode,
+                detail: 2,
+            })
+        );
+        owner_client.remove_concurrent_publication(first);
+        assert_eq!(first_client.publication_releases_failed(), 0);
+        assert_eq!(owner_client.publication_releases_failed(), 0);
+        (first_client, owner_client)
+    });
+
+    drop(first_client);
+    drop(owner_client);
+    serve_until(&mut driver, |driver| driver.clients() == 0);
+    assert_eq!(counter(&driver, "grants reserved"), 2);
+    assert_eq!(counter(&driver, "grants exported"), 8);
+    assert_eq!(counter(&driver, "grants detached"), 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}

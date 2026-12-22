@@ -27,6 +27,14 @@
 //! inventory`), environment classification and decision eligibility
 //! ([`mod@env`]).
 //!
+//! Functional soak testing (`karyos-bench soak`, [`soak`]) exercises
+//! sustained publication, fragmented messages, term reuse, backpressure
+//! accounting, drain and byte-for-byte payload verification for both
+//! `embedded` (all platforms) and `ipc-process` (Linux only) modes. Soak
+//! records are kept separate from hardware performance qualification; a
+//! JSONL record without a final synced `"type":"summary"` line carrying
+//! `"verdict":"pass"` is never a pass.
+//!
 //! Internal to the Karyos workspace and unstable in alpha, with no
 //! compatibility promise. The supported API is the `karyos` facade,
 //! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
@@ -53,6 +61,7 @@ pub mod plan;
 pub mod preflight;
 pub mod report;
 pub mod samples;
+pub mod soak;
 pub mod stats;
 mod terms;
 pub mod timeouts;

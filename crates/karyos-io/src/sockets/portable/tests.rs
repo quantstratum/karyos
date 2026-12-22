@@ -37,7 +37,8 @@ fn open_ipv4() -> (PortableSocket, SocketAddr) {
 const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Receives one datagram, retrying `EAGAIN` until [`PATIENCE`] runs out:
-/// loopback delivery is synchronous, so the first call normally succeeds.
+/// the first call normally succeeds, but on a loaded macOS host a datagram
+/// already sent over loopback can become readable later (karyos#1468).
 /// Neither the clock nor the yield allocates, so the no allocation test
 /// uses it too.
 fn recv_one(socket: &mut PortableSocket, buffer: &mut [u8]) -> RecvResult {
@@ -413,32 +414,67 @@ fn data_calls_do_not_allocate() {
     assert_eq!(allocations, 0);
 }
 
-/// Receives a batch into `results`, retrying `EAGAIN` until [`PATIENCE`]
-/// runs out, like [`recv_one`]. Neither the clock nor the yield
-/// allocates, so the no allocation test uses it too.
-fn recv_batch_some(
-    socket: &mut PortableSocket,
+/// Validates one `recv_batch` call's `got` results against the `remaining`
+/// slice passed to it and returns how many leading datagrams arrived. A
+/// partial batch may end with a single trailing `EAGAIN`; zero results, an
+/// out-of-range count, any other error, or results past `EAGAIN` return
+/// `Err`.
+fn batch_datagrams(remaining: &[RecvResult], got: usize) -> Result<usize, &'static str> {
+    if got == 0 {
+        return Err("no result");
+    }
+    let Some(written) = remaining.get(..got) else {
+        return Err("batch count exceeded remaining capacity");
+    };
+    let datagrams = written
+        .iter()
+        .take_while(|result| matches!(result, RecvResult::Datagram { .. }))
+        .count();
+    let trailing = written.get(datagrams..);
+    if datagrams < got && trailing != Some(&[RecvResult::Error(Errno::AGAIN)][..]) {
+        return Err("unexpected non-EAGAIN or trailing result");
+    }
+    Ok(datagrams)
+}
+
+/// Receives exactly `want` datagrams into consecutive slots of `results`
+/// using `recv_batch`, across as many calls as loopback delivery needs: a
+/// batch that ends in `EAGAIN` before every datagram has arrived is retried
+/// within [`PATIENCE`], and the `EAGAIN` is not counted. Once all `want`
+/// datagrams have arrived, the call succeeds without rechecking the
+/// deadline; any other error, or exhausting [`PATIENCE`] while datagrams
+/// are still missing, fails the test. Allocates nothing unless it fails.
+fn recv_datagrams_with(
     slab: &mut [u8],
     stride: usize,
     results: &mut [RecvResult],
-) -> usize {
+    want: usize,
+    mut recv_batch: impl FnMut(&mut [u8], usize, &mut [RecvResult]) -> usize,
+) {
     let start = Instant::now();
-    loop {
-        let filled = socket.recv_batch(slab, stride, results);
-        match results.first() {
-            Some(RecvResult::Error(Errno::AGAIN)) if filled == 1 && start.elapsed() < PATIENCE => {
-                std::thread::yield_now();
-            }
-            _ => return filled,
+    let mut filled = 0;
+    while filled < want {
+        let remaining = &mut results[filled..want];
+        let got = recv_batch(&mut slab[filled * stride..], stride, remaining);
+        let datagrams = batch_datagrams(remaining, got);
+        assert!(
+            datagrams.is_ok(),
+            "unexpected batch result {datagrams:?} (got {got} of {} after {filled} datagrams)",
+            remaining.len()
+        );
+        filled += datagrams.unwrap_or(0);
+        if filled < want {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "only {filled} of {want} datagrams arrived"
+            );
+            std::thread::yield_now();
         }
     }
 }
 
-/// Receives exactly `want` datagrams into consecutive slots from slot
-/// `filled` on, across as many batches as loopback delivery needs: a batch
-/// that ends in `EAGAIN` before every datagram has arrived is retried,
-/// within `PATIENCE`, and the `EAGAIN` is not counted. Any other error
-/// fails the test.
+/// Receives exactly `want` datagrams from `socket` via
+/// [`recv_datagrams_with`].
 fn recv_datagrams(
     socket: &mut PortableSocket,
     slab: &mut [u8],
@@ -446,34 +482,9 @@ fn recv_datagrams(
     results: &mut [RecvResult],
     want: usize,
 ) {
-    let start = Instant::now();
-    let mut filled = 0;
-    while filled < want {
-        let got = socket.recv_batch(
-            &mut slab[filled * stride..],
-            stride,
-            &mut results[filled..want],
-        );
-        let datagrams = results[filled..filled + got]
-            .iter()
-            .take_while(|result| matches!(result, RecvResult::Datagram { .. }))
-            .count();
-        if let Some(stop) = results[filled + datagrams..filled + got].first() {
-            assert_eq!(
-                *stop,
-                RecvResult::Error(Errno::AGAIN),
-                "after {filled} datagrams"
-            );
-        }
-        filled += datagrams;
-        assert!(
-            start.elapsed() < PATIENCE,
-            "only {filled} of {want} datagrams arrived"
-        );
-        if filled < want {
-            std::thread::yield_now();
-        }
-    }
+    recv_datagrams_with(slab, stride, results, want, |slab, stride, results| {
+        socket.recv_batch(slab, stride, results)
+    });
 }
 
 /// Section 4.4 batched on macOS: the default batch of single receives
@@ -595,10 +606,7 @@ fn a_batched_receive_reports_an_ipv6_source() {
     ));
     let mut slab = [0_u8; 64];
     let mut results = [RecvResult::Error(Errno::INVAL); 1];
-    assert_eq!(
-        recv_batch_some(&mut receiver, &mut slab, 64, &mut results),
-        1
-    );
+    recv_datagrams(&mut receiver, &mut slab, 64, &mut results, 1);
     assert_eq!(
         results[0],
         RecvResult::Datagram {
@@ -610,82 +618,202 @@ fn a_batched_receive_reports_an_ipv6_source() {
     assert_eq!(&slab[..3], b"six");
 }
 
-/// Receives exactly `want` datagrams in batches of at most `batch`
-/// results, each checked to be a whole datagram of `payload` from `from`
-/// in its slot of `slab`. Any other result (an error, or `EAGAIN` after
-/// `PATIENCE`) fails the test instead of counting as progress. Allocates
-/// nothing unless it fails.
-fn recv_exactly(
-    socket: &mut PortableSocket,
+/// Receives `results.len()` datagrams via [`recv_datagrams_with`], checking
+/// that every slot holds `payload` from `from` in its `stride`-byte slice
+/// of `slab`. A batch that ends in `EAGAIN` before all requested datagrams
+/// have arrived is retried within [`PATIENCE`]; any other error, or
+/// exhausting [`PATIENCE`] while datagrams are still missing, fails the
+/// test instead of counting as progress. Allocates nothing unless it fails.
+fn recv_exactly_with(
     slab: &mut [u8],
     stride: usize,
     results: &mut [RecvResult],
-    (batch, want): (usize, usize),
     (payload, from): (&[u8], SocketAddr),
-) -> usize {
+    recv_batch: impl FnMut(&mut [u8], usize, &mut [RecvResult]) -> usize,
+) {
     let expected = RecvResult::Datagram {
         len: payload.len(),
         truncated: None,
         source: Some(from),
     };
-    let mut received = 0;
-    while received < want {
-        let ask = batch.min(want - received);
-        let filled = recv_batch_some(socket, slab, stride, &mut results[..ask]);
-        assert!(filled > 0, "no result after {received} datagrams");
-        for (index, result) in results[..filled].iter().enumerate() {
-            assert_eq!(*result, expected, "result {index} after {received}");
-            let slot = index * stride;
-            assert_eq!(&slab[slot..slot + payload.len()], payload);
-        }
-        received += filled;
+    let want = results.len();
+    recv_datagrams_with(slab, stride, results, want, recv_batch);
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(*result, expected, "result {index}");
+        let slot = index * stride;
+        assert_eq!(&slab[slot..slot + payload.len()], payload);
     }
-    received
 }
 
-/// Steady state: once a warm-up batch has run, repeated batched receives,
-/// full and then on an empty queue, allocate nothing.
+/// Receives `results.len()` datagrams from `socket` via
+/// [`recv_exactly_with`].
+fn recv_exactly(
+    socket: &mut PortableSocket,
+    slab: &mut [u8],
+    stride: usize,
+    results: &mut [RecvResult],
+    expected: (&[u8], SocketAddr),
+) {
+    recv_exactly_with(slab, stride, results, expected, |slab, stride, results| {
+        socket.recv_batch(slab, stride, results)
+    });
+}
+
+/// Regression test for karyos#1468: a partial batch where the default
+/// `SocketOps::recv_batch` loop returns a nonempty datagram prefix followed
+/// by a trailing `EAGAIN` is accepted and completed by [`recv_exactly_with`]
+/// (inside a zero-allocation window) and [`recv_datagrams_with`] (with
+/// distinct payloads in order) once the remaining datagrams arrive, while
+/// genuine errors or malformed counts are rejected.
 #[test]
-fn a_batched_receive_does_not_allocate_in_steady_state() {
+fn a_partial_batched_receive_ending_in_eagain_completes_on_the_remaining_datagrams() {
+    const BATCH_SIZE: usize = 8;
+    const PREFIX: usize = 3;
     let (mut sender, from) = open_ipv4();
     let (mut receiver, to) = open_ipv4();
     let route = RouteAddr::new(to);
-    for _ in 0..32 {
-        assert_eq!(
-            sender.send(&route, &[b"steady"]),
-            SendResult::Sent {
-                sent: 1,
-                error: None
-            }
-        );
+    let stride = 64;
+    let mut slab = vec![0_u8; stride * BATCH_SIZE];
+    let mut results = [RecvResult::Error(Errno::INVAL); BATCH_SIZE];
+
+    // Exercise `recv_exactly_with` (the exact helper used inside
+    // steady-state no-allocation windows) on a guaranteed partial batch
+    // ending in `EAGAIN` from a real `PortableSocket`, gating the remaining
+    // sends until a nonempty prefix + trailing `EAGAIN` is observed.
+    let steady_payload = b"steady";
+    for _ in 0..PREFIX {
+        assert_eq!(sender.send(&route, &[steady_payload]), SENT_ONE);
     }
-    let stride = 257;
-    let mut slab = vec![0_u8; stride * 8];
-    let mut results = [RecvResult::Error(Errno::INVAL); 8];
-    let datagram: (&[u8], SocketAddr) = (b"steady", from);
-    let warm = recv_exactly(
-        &mut receiver,
-        &mut slab,
-        stride,
-        &mut results,
-        (8, 8),
-        datagram,
-    );
-    assert_eq!(warm, 8);
-    let (filled, allocations) = karyos_sys::alloc_count::count(|| {
-        let filled = recv_exactly(
-            &mut receiver,
+    let mut saw_partial_eagain = false;
+    let ((), allocations) = karyos_sys::alloc_count::count(|| {
+        recv_exactly_with(
             &mut slab,
             stride,
             &mut results,
-            (8, 24),
-            datagram,
+            (steady_payload, from),
+            |buf, stride, out| {
+                let got = receiver.recv_batch(buf, stride, out);
+                if !saw_partial_eagain
+                    && got >= 2
+                    && out.get(got - 1) == Some(&RecvResult::Error(Errno::AGAIN))
+                {
+                    saw_partial_eagain = true;
+                    for _ in PREFIX..BATCH_SIZE {
+                        assert_eq!(sender.send(&route, &[steady_payload]), SENT_ONE);
+                    }
+                }
+                got
+            },
         );
-        for _ in 0..4 {
+    });
+    assert!(saw_partial_eagain);
+    assert_eq!(allocations, 0);
+    assert_eq!(receiver.recv_batch(&mut slab, stride, &mut results), 1);
+    assert_eq!(results[0], RecvResult::Error(Errno::AGAIN));
+
+    // Distinct datagram content and order across a guaranteed partial batch
+    // ending in `EAGAIN`.
+    let payloads: [&[u8]; BATCH_SIZE] = [b"d0", b"d1", b"d2", b"d3", b"d4", b"d5", b"d6", b"d7"];
+    for &payload in &payloads[..PREFIX] {
+        assert_eq!(sender.send(&route, &[payload]), SENT_ONE);
+    }
+    slab.fill(0);
+    results.fill(RecvResult::Error(Errno::INVAL));
+    let mut saw_distinct_partial = false;
+    recv_datagrams_with(
+        &mut slab,
+        stride,
+        &mut results,
+        BATCH_SIZE,
+        |buf, stride, out| {
+            let got = receiver.recv_batch(buf, stride, out);
+            if !saw_distinct_partial
+                && got >= 2
+                && out.get(got - 1) == Some(&RecvResult::Error(Errno::AGAIN))
+            {
+                saw_distinct_partial = true;
+                for &payload in &payloads[PREFIX..] {
+                    assert_eq!(sender.send(&route, &[payload]), SENT_ONE);
+                }
+            }
+            got
+        },
+    );
+    assert!(saw_distinct_partial);
+    for (index, &payload) in payloads.iter().enumerate() {
+        assert_eq!(
+            results[index],
+            RecvResult::Datagram {
+                len: payload.len(),
+                truncated: None,
+                source: Some(from),
+            }
+        );
+        let slot = index * stride;
+        assert_eq!(&slab[slot..slot + payload.len()], payload);
+    }
+    assert_eq!(receiver.recv_batch(&mut slab, stride, &mut results), 1);
+    assert_eq!(results[0], RecvResult::Error(Errno::AGAIN));
+
+    let datagram = RecvResult::Datagram {
+        len: 2,
+        truncated: None,
+        source: Some(from),
+    };
+    let partial = [
+        datagram,
+        datagram,
+        RecvResult::Error(Errno::AGAIN),
+        RecvResult::Error(Errno::INVAL),
+    ];
+    assert_eq!(batch_datagrams(&partial, 3), Ok(2));
+    assert_eq!(batch_datagrams(&[datagram, datagram], 2), Ok(2));
+    assert!(batch_datagrams(&partial, 0).is_err());
+    assert!(batch_datagrams(&partial, partial.len() + 1).is_err());
+    assert!(batch_datagrams(&[RecvResult::Error(Errno::BADF)], 1).is_err());
+    assert!(batch_datagrams(&[datagram, RecvResult::Error(Errno::BADF)], 2).is_err());
+    assert!(batch_datagrams(&[datagram, RecvResult::Error(Errno::AGAIN), datagram], 3).is_err());
+}
+
+/// Steady state: once a warm-up batch has run, repeated batched receives,
+/// full and then on an empty queue, allocate nothing. Each batch of eight
+/// is sent right before it is drained, keeping at most one batch in flight
+/// on loopback at a time while checking the same 32 datagrams (8 warm-up,
+/// 24 measured).
+#[test]
+fn a_batched_receive_does_not_allocate_in_steady_state() {
+    const BATCH_SIZE: usize = 8;
+    const STEADY_BATCHES: usize = 3;
+    let (mut sender, from) = open_ipv4();
+    let (mut receiver, to) = open_ipv4();
+    let route = RouteAddr::new(to);
+    let send_batch = |sender: &mut PortableSocket| {
+        for _ in 0..BATCH_SIZE {
+            assert_eq!(sender.send(&route, &[b"steady"]), SENT_ONE);
+        }
+    };
+    let stride = 257;
+    let mut slab = vec![0_u8; stride * BATCH_SIZE];
+    let mut results = [RecvResult::Error(Errno::INVAL); BATCH_SIZE];
+    let datagram: (&[u8], SocketAddr) = (b"steady", from);
+    send_batch(&mut sender);
+    recv_exactly(&mut receiver, &mut slab, stride, &mut results, datagram);
+    for _ in 0..STEADY_BATCHES {
+        slab.fill(0);
+        results.fill(RecvResult::Error(Errno::INVAL));
+        send_batch(&mut sender);
+        let ((), allocations) = karyos_sys::alloc_count::count(|| {
+            recv_exactly(&mut receiver, &mut slab, stride, &mut results, datagram);
+        });
+        assert_eq!(allocations, 0);
+    }
+    for _ in 0..4 {
+        slab.fill(0);
+        results.fill(RecvResult::Error(Errno::INVAL));
+        let ((), allocations) = karyos_sys::alloc_count::count(|| {
             assert_eq!(receiver.recv_batch(&mut slab, stride, &mut results), 1);
             assert_eq!(results[0], RecvResult::Error(Errno::AGAIN));
-        }
-        filled
-    });
-    assert_eq!((filled, allocations), (24, 0));
+        });
+        assert_eq!(allocations, 0);
+    }
 }

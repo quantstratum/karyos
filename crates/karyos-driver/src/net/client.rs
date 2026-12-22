@@ -269,8 +269,29 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 };
                 // A concurrent handle shares lane 0 with the stream's other
                 // publishers; an exclusive stream refuses it with
-                // `InvalidPublicationMode` (M11).
+                // `InvalidPublicationMode` (M11), as does a guarded stream
+                // for an in-process command-ring client (no remote ledger).
+                // A URI that names `lanes` names the stream's cardinality:
+                // checked before acquiring a slot, after confirming the
+                // stream is concurrent and the client is eligible so
+                // `InvalidPublicationMode` keeps precedence (karyos#1491).
                 if concurrent {
+                    if let Some(named) = channel.common.lanes
+                        && let Some(found) = self.streams.iter().find(|found| {
+                            // The local stream's lanes: an image of the
+                            // same key may live beside it (karyos#490).
+                            !found.retiring
+                                && found.source.is_none()
+                                && found.config.lane == Lane::ZERO
+                                && (found.stream_id, found.session_id)
+                                    == (stream.stream_id, stream.session_id)
+                        })
+                        && matches!(found.config.publication, PublicationMode::Concurrent { .. })
+                        && (found.guarded.is_none() || self.ledger(client).is_some())
+                        && found.aggregate.lanes != named
+                    {
+                        return refuse(ErrorCode::LaneMismatch, u64::from(found.aggregate.lanes));
+                    }
                     return self.execute(
                         client,
                         link,

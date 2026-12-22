@@ -13,9 +13,13 @@
 //!
 //! The export gathers, from an Archive's own files, each carried journal
 //! from its genesis to the later of the last record sealing exported bytes
-//! and its latest anchored head; the registry, heads and anchors over it;
+//! and its latest anchored head, or further when the journal lost records,
+//! as far as what proves it; the registry, heads and anchors over it;
 //! the exported recordings' bytes; the policy versions and bindings it
 //! seals; and, with `--time`, the time evidence entries' journal and store.
+//! A journal with a record that does not decode is not exported: the format
+//! carries decoded records only, and an export without that record would hide
+//! the break `verify` reports.
 //! `verify-export` checks an export offline with the external trust only.
 
 use std::collections::BTreeSet;
@@ -30,7 +34,7 @@ use karyos_archive::integrity::export::assemble::{
     ExportContents, JournalExport, RecordingExport, assemble,
 };
 use karyos_archive::integrity::export::offline::{OfflineTrust, Role, verify_export};
-use karyos_archive::integrity::journal::read_records;
+use karyos_archive::integrity::journal::{IntegrityJournal, read_records};
 use karyos_archive::integrity::ledger::read_entries;
 use karyos_archive::integrity::retention::{POLICIES_FILE, POLICY_ENTRY_LENGTH};
 use karyos_archive::integrity::time::{Requirement, Verdict};
@@ -39,11 +43,11 @@ use karyos_archive::integrity::trust::{
     HEADS_FILE, KEYS_FILE, REGISTRY_ENTRY_LENGTH, RegistryEntry, SIGNED_HEAD_LENGTH, SignedHead,
 };
 use karyos_archive::integrity::verify::Outcome;
-use karyos_archive::integrity::{SealKind, SealRecord, digest};
+use karyos_archive::integrity::{ChainCheck, Inconsistency, SealKind, SealRecord, digest};
 use karyos_archive::segment::{SegmentStore, SyncPolicy, recorded_geometry};
 
 use crate::catalog::EXIT_ERROR;
-use crate::catalog_verify::{hex32, parse_trust_journals};
+use crate::catalog_verify::{heads_over, hex32, parse_trust_journals};
 
 /// Why an export or its verification failed.
 #[derive(Debug, thiserror::Error)]
@@ -66,6 +70,15 @@ pub enum ExportCommandError {
     /// The Archive's files do not hold what the export needs.
     #[error("{0}")]
     Archive(String),
+    /// A journal holds a record that does not decode, which an export cannot
+    /// carry.
+    #[error("{}: {source}: an export cannot carry this journal", path.display())]
+    Journal {
+        /// The journal's path.
+        path: PathBuf,
+        /// The record and why it does not decode.
+        source: Inconsistency,
+    },
     /// The offline verification refused the export.
     #[error(transparent)]
     Offline(#[from] karyos_archive::integrity::export::offline::OfflineError),
@@ -193,6 +206,33 @@ fn stores(anchors: &[([u8; 32], PathBuf)]) -> Result<Vec<StoredAnchors>, ExportC
         .collect()
 }
 
+/// The last counter an export carries so that the offline verifier finds
+/// the loss of records the online one finds (ADR-0142): that of the latest
+/// of `heads` the journal does not hold, and that of the record where its
+/// chain breaks. `None` for a journal that holds every head and chains. The
+/// latest head and not the earliest: whether a head is trusted is the
+/// verifier's to say, so an earlier one may prove nothing.
+fn loss_through(records: &[SealRecord], heads: &[SignedHead]) -> Option<u64> {
+    let contradicted = heads
+        .iter()
+        .map(|signed| &signed.head)
+        .filter(|head| {
+            usize::try_from(head.counter)
+                .ok()
+                .and_then(|index| records.get(index))
+                .is_none_or(|record| record.digest() != head.digest)
+        })
+        .map(|head| head.counter)
+        .max();
+    let mut check = ChainCheck::new();
+    let broken = (0u64..)
+        .zip(records)
+        .find(|(_, record)| check.accept(record).is_err())
+        // Its own counter may be below its position: through both.
+        .map(|(position, record)| position.max(record.counter));
+    contradicted.max(broken)
+}
+
 /// One journal of `dir`, carried from its genesis through `last`: its
 /// records, the registry rows its key registry seals commit, and its heads
 /// and the stores' anchors for it, up to `last`.
@@ -208,13 +248,32 @@ fn journal(
         source,
     };
     let mut disk = ReadOnly(StdDisk);
-    let (records, _) = read_records(&mut disk, dir).map_err(at)?;
+    // The heads before the records, as `verify` reads them: a head signed
+    // by a running Archive between the two reads would name a record not
+    // read, a loss that is none.
+    let earlier: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+        read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
+    let (records, fault) = read_records(&mut disk, dir).map_err(at)?;
+    if let Some(source) = fault {
+        return Err(ExportCommandError::Journal {
+            path: IntegrityJournal::<StdDisk>::path(dir),
+            source,
+        });
+    }
+    let heads: Vec<SignedHead> = heads_over(&mut disk, dir, earlier, &records)
+        .map_err(at)?
+        .iter()
+        .filter_map(|bytes| SignedHead::decode(bytes).ok())
+        .filter(|head| head.head.journal_id == id)
+        .collect();
     let anchors: Vec<Anchor> = stores
         .iter()
         .flat_map(StoredAnchors::anchors)
         .filter(|anchor| anchor.signed.head.journal_id == id)
         .collect();
-    let last = last_needed(&records, &anchors).unwrap_or(0);
+    let last = last_needed(&records, &anchors)
+        .max(loss_through(&records, &heads))
+        .unwrap_or(0);
     let records: Vec<SealRecord> = records
         .into_iter()
         .take_while(|record| record.counter <= last)
@@ -238,12 +297,9 @@ fn journal(
             ExportCommandError::Archive(format!("journal {id}: a registry row does not decode"))
         })?);
     }
-    let heads: Vec<[u8; SIGNED_HEAD_LENGTH]> =
-        read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
     let heads = heads
-        .iter()
-        .filter_map(|bytes| SignedHead::decode(bytes).ok())
-        .filter(|head| head.head.journal_id == id && head.head.counter <= last)
+        .into_iter()
+        .filter(|head| head.head.counter <= last)
         .collect();
     let anchors = anchors
         .into_iter()

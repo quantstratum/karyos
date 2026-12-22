@@ -12,7 +12,34 @@ This crate is internal to Karyos and unstable in alpha, with no compatibility pr
 
 `karyos-cluster-sim` is the public simulation surface of the Cluster. The facade's `karyos::embedded` module is not supported surface either (owner decision D83).
 
-This crate is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API.
+This crate is published for consumers that run a driver in their own process from Rust, such as the Python binding (karyos#1447). Any release may change its API. Declare local streams on `EmbeddedDriver` with `EmbeddedDriver::declare_stream`, `LocalStreamConfig` and `LocalPublication` using only `karyos` and `karyos-driver`, without importing internal storage types (karyos#1476):
+
+```rust
+use karyos::{Client, Context, Lane, StreamId};
+use karyos_driver::{EmbeddedDriver, LocalPublication, LocalStreamConfig, LossPolicy};
+
+fn setup_local_stream() -> Result<(), Box<dyn std::error::Error>> {
+    let mut driver = EmbeddedDriver::new()?;
+    let handle = driver.declare_stream(LocalStreamConfig {
+        stream_id: StreamId::new(1001),
+        session_id: 0,
+        lane: Lane::ZERO,
+        term_length: 65_536,
+        spare_slots: 3,
+        max_subscribers: 4,
+        mtu: 1408,
+        max_reserved: 8_192,
+        claim_deadline: 1_000_000_000,
+        publication: LocalPublication::Exclusive,
+        allow_unconnected: false,
+        on_required_loss: LossPolicy::Hold,
+        conflation: None,
+    })?;
+    let _client = Client::with_conductor(driver.connect()?, Context::builder().build()?);
+    driver.remove_stream(handle)?;
+    Ok(())
+}
+```
 
 Some public items are hidden from the documentation because they exist for this workspace's tests. They are not for use, and they may change or go away in any release:
 

@@ -854,6 +854,12 @@ impl ControlRoutes {
         (self.entries.len(), self.entries.capacity())
     }
 
+    /// Whether any deferred control is queued in `waiting`.
+    #[must_use]
+    pub(crate) fn has_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// Test only: the controls waiting.
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
