@@ -469,6 +469,10 @@ pub struct SharedOutcomeReader {
     quota: usize,
     next: u64,
     ended: bool,
+    /// Set once the final ordinal (`u64::MAX`) was consumed: no later
+    /// sequence exists. Independent of `ended`, which is reserved for this
+    /// handle's terminal `OutcomesLost` event.
+    exhausted: bool,
 }
 
 impl SharedOutcomeReader {
@@ -523,6 +527,7 @@ impl SharedOutcomeReader {
             quota,
             next: after.checked_add(1).ok_or(OutcomeError::Exhausted)?,
             ended: false,
+            exhausted: false,
         })
     }
 
@@ -560,12 +565,16 @@ impl SharedOutcomeReader {
     /// was faulted and lapped before the retry (ADR-0092 decision 7).
     /// Returns how many were read.
     ///
+    /// A zero `limit` does nothing and returns `Ok(0)`.
+    ///
     /// # Errors
     ///
     /// [`OutcomeError::Corrupt`] for a record that breaks the layout, an
     /// `OutcomesLost` record naming no slot of the ring, or a slot holding
-    /// anything but the expected sequence or the record it replaces.
-    /// [`OutcomeError::Exhausted`] when a sequence would overflow.
+    /// anything but the expected sequence or the record it replaces;
+    /// [`OutcomeError::Exhausted`] when a non-zero `limit` poll runs after
+    /// the final ordinal `u64::MAX` was already consumed without ending at
+    /// this handle's `OutcomesLost`.
     pub fn poll(
         &mut self,
         ring: &(impl LoadWords + ?Sized),
@@ -573,8 +582,14 @@ impl SharedOutcomeReader {
         limit: usize,
         mut handler: impl FnMut(u64, SharedRecord),
     ) -> Result<usize, OutcomeError> {
+        if limit == 0 || self.ended {
+            return Ok(0);
+        }
+        if self.exhausted {
+            return Err(OutcomeError::Exhausted);
+        }
         let mut read = 0;
-        while read < limit && !self.ended {
+        while read < limit && !self.ended && !self.exhausted {
             let sequence = self.next;
             let corrupt = OutcomeError::Corrupt { sequence };
             let base = slot_base(self.capacity, sequence).ok_or(corrupt)?;
@@ -610,7 +625,10 @@ impl SharedOutcomeReader {
             handler(sequence, outcome);
             self.apply_effect(effect);
             consumed.store(sequence, Ordering::Release);
-            self.next = sequence.checked_add(1).ok_or(OutcomeError::Exhausted)?;
+            match sequence.checked_add(1) {
+                Some(next) => self.next = next,
+                None => self.exhausted = true,
+            }
             read += 1;
         }
         Ok(read)

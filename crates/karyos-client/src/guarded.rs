@@ -542,8 +542,9 @@ impl GuardBinding {
     /// # Errors
     ///
     /// [`ClientError::Outcomes`] for a corrupt record, which is never
-    /// skipped, for sequence overflow ([`OutcomeError::Exhausted`]), and
-    /// on an exclusive handle for a final message record with no
+    /// skipped, once the last sequence `u64::MAX` was consumed and
+    /// `limit` is not 0 ([`OutcomeError::Exhausted`]), and on an
+    /// exclusive handle for a final message record with no
     /// outstanding reservation (a driver that broke the reservation
     /// protocol), which is consumed but releases nothing.
     pub fn poll_outcomes(
@@ -903,5 +904,77 @@ mod tests {
         assert!(bound.outcomes_ended());
         assert_eq!(bound.admission(), Admission::Lost);
         assert_eq!(bound.poll_outcomes(4, |_, _| {}).unwrap(), 0);
+    }
+
+    /// The record at the last sequence releases its reservation once and is
+    /// never delivered again: later polls report the exhausted sequences.
+    #[test]
+    fn a_shared_handle_delivers_the_last_sequence_once() {
+        use karyos_sys::outcome_ring::{HEADER_WORDS, RECORD_WORDS};
+        use karyos_sys::sync::Ordering;
+
+        struct CallbackPanic;
+
+        let binding = SharedBinding {
+            messages: 1,
+            ranges: 1,
+            guard_index: 0,
+            epoch: 2,
+            handles: 1,
+        };
+        let capacity = binding.capacity().unwrap();
+        let ring = Arc::new(HeapWords::zeroed(
+            karyos_sys::outcome_ring::ring_words(usize::try_from(capacity).unwrap()).unwrap(),
+        ));
+        init(ring.words(), &binding).unwrap();
+        // The writer cannot be seeded from here, so the record is written
+        // as it writes it: `Submitted` on lane 0 at 64, fields first.
+        let slot = usize::try_from((u64::MAX - 1) % capacity).unwrap();
+        let base = HEADER_WORDS + slot * RECORD_WORDS;
+        let fields = [Kind::Submitted as u64, 3, 64, 128, 2, 0, 0];
+        for (offset, value) in (1..).zip(fields) {
+            ring.words()[base + offset].store(value, Ordering::Relaxed);
+        }
+        ring.words()[base].store(u64::MAX, Ordering::Release);
+
+        let consumed = Arc::new(AtomicU64::new(u64::MAX - 1));
+        let guard = HeapWords::zeroed(1);
+        guard.words()[0].store(5, Ordering::Relaxed);
+        let mut bound = GuardBinding::new_shared(
+            Arc::new(guard),
+            0,
+            2,
+            ring,
+            consumed.clone(),
+            1,
+            0,
+            u64::MAX - 1,
+        )
+        .unwrap();
+        bound.reserve_block(0, 64);
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            bound.poll_outcomes(4, |_, _| std::panic::panic_any(CallbackPanic))
+        }));
+        assert!(caught.is_err_and(|payload| payload.is::<CallbackPanic>()));
+        assert_eq!(consumed.load(Ordering::Acquire), u64::MAX - 1);
+        assert_eq!(bound.outstanding(), 1);
+
+        let mut seen = Vec::new();
+        let polled = bound.poll_outcomes(4, |sequence, record| seen.push((sequence, record.start)));
+        assert_eq!(polled, Ok(1));
+        assert_eq!(seen, [(u64::MAX, 64)]);
+        assert_eq!(consumed.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(bound.outstanding(), 0);
+
+        for _ in 0..2 {
+            assert_eq!(
+                bound.poll_outcomes(4, |_, _| panic!("delivered again")),
+                Err(ClientError::Outcomes(OutcomeError::Exhausted))
+            );
+            assert_eq!(bound.poll_outcomes(0, |_, _| {}), Ok(0));
+        }
+        assert_eq!(consumed.load(Ordering::Acquire), u64::MAX);
+        assert!(!bound.outcomes_ended());
     }
 }

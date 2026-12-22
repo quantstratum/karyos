@@ -444,3 +444,381 @@ fn the_header_names_the_binding() {
     ring[MESSAGES].store(u64::MAX, Ordering::Relaxed);
     assert_eq!(binding(&ring.as_slice(), 6), Err(OutcomeError::Layout));
 }
+
+fn range_record(start: u64) -> Record {
+    Record {
+        kind: Kind::Range,
+        receiver: 1,
+        ..message(Kind::Range, start)
+    }
+}
+
+/// Synthetic boundary fixture: starts a real ring, writer and reader,
+/// fast-forwards private cursors to `target - capacity`, then runs one full
+/// ring of real `produce` and `poll` calls so every slot head, writer cursor,
+/// reader cursor and consumed credit is consistent at `target`.
+fn exclusive_fixture_at(
+    target: u64,
+    capacity: u64,
+) -> (Vec<AtomicU64>, AtomicU64, OutcomeWriter, OutcomeReader) {
+    let ring = ring(capacity);
+    let seed = target.checked_sub(capacity).unwrap();
+    let consumed = AtomicU64::new(seed);
+    let mut writer = OutcomeWriter::new(capacity).unwrap();
+    writer.written = seed;
+    writer.consumed = seed;
+    let mut reader = OutcomeReader::attach(&ring.as_slice(), 2).unwrap();
+    reader.next = seed + 1;
+    for step in 0..capacity {
+        let expected = seed + 1 + step;
+        assert_eq!(
+            writer
+                .produce(&ring, &consumed, message(Kind::Submitted, step * 64))
+                .unwrap(),
+            Produced::Written(expected)
+        );
+        let mut seen = Vec::new();
+        assert_eq!(
+            reader
+                .poll(&ring.as_slice(), &consumed, 1, |seq, _| seen.push(seq))
+                .unwrap(),
+            1
+        );
+        assert_eq!(seen, [expected]);
+    }
+    assert_eq!(writer.written, target);
+    assert_eq!(consumed.load(Ordering::Relaxed), target);
+    assert_eq!(reader.next, target + 1);
+    assert!(!reader.ended());
+    assert_eq!(writer.faulted(), None);
+    // The next slot holds `target + 1 - capacity`, so polling before the next
+    // write is cleanly pending.
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |_, _| {}),
+        Ok(0)
+    );
+    (ring, consumed, writer, reader)
+}
+
+/// Synthetic control at `u64::MAX - 1`: one range record is delivered once,
+/// a follow-up poll is pending with no duplicate callback, and the writer can
+/// still append the final ordinal `u64::MAX`.
+#[test]
+fn final_ordinal_control_exclusive_range_at_max_minus_one_is_stable() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 2, 4);
+    let expected = range_record(1024);
+    assert_eq!(
+        writer.produce(&ring, &consumed, expected),
+        Ok(Produced::Written(u64::MAX - 1))
+    );
+
+    let mut first_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            first_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(first_seen, [(u64::MAX - 1, expected)]);
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX - 1);
+    assert_eq!(reader.next, u64::MAX);
+    assert!(!reader.ended());
+
+    let mut second_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            second_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(second_seen.is_empty());
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX - 1);
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(1088)),
+        Ok(Produced::Written(u64::MAX))
+    );
+}
+
+/// Synthetic reproduction at `u64::MAX`: once the final range record is
+/// handled, the poll returns `Ok(1)`, credit reaches `u64::MAX`, zero budget
+/// returns `Ok(0)`, subsequent positive polls return
+/// `OutcomeError::Exhausted` without invoking the callback again, the cursor
+/// never wraps, and the writer cannot append.
+#[test]
+fn final_ordinal_control_exclusive_range_at_max_is_not_redelivered() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 1, 4);
+    let expected = range_record(2048);
+    assert_eq!(
+        writer.produce(&ring, &consumed, expected),
+        Ok(Produced::Written(u64::MAX))
+    );
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(2112)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut first_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            first_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(first_seen, [(u64::MAX, expected)]);
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_ne!(reader.next, 0, "reader cursor must never wrap");
+    assert_eq!(reader.next, u64::MAX);
+
+    let mut zero_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 0, |seq, rec| {
+            zero_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(zero_seen.is_empty());
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+
+    let mut second_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            second_seen.push((seq, rec));
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert!(
+        second_seen.is_empty(),
+        "final range at u64::MAX must not be delivered again: {second_seen:?}"
+    );
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_ne!(reader.next, 0, "reader cursor must never wrap");
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(2176)),
+        Err(OutcomeError::Exhausted)
+    );
+}
+
+/// Synthetic reproduction at `u64::MAX`: a panicking handler on the final
+/// range record publishes no new credit and keeps the writer unable to append;
+/// retrying returns `Ok(1)` and delivers the range once, publishes `u64::MAX`
+/// credit, zero budget returns `Ok(0)`, and a later positive poll returns
+/// `OutcomeError::Exhausted` without redelivering.
+#[test]
+fn final_ordinal_control_exclusive_range_panic_then_retry_at_max() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 1, 4);
+    let expected = range_record(3072);
+    assert_eq!(
+        writer.produce(&ring, &consumed, expected),
+        Ok(Produced::Written(u64::MAX))
+    );
+
+    let mut panic_attempts = 0usize;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            panic_attempts += 1;
+            assert_eq!((seq, rec), (u64::MAX, expected));
+            panic!("final handler failure");
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(panic_attempts, 1);
+    assert_eq!(
+        consumed.load(Ordering::Relaxed),
+        u64::MAX - 1,
+        "no new credit after handler failure"
+    );
+    assert_eq!(reader.next, u64::MAX);
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(3136)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut retry_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            retry_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(retry_seen, [(u64::MAX, expected)]);
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_ne!(reader.next, 0, "reader cursor must never wrap");
+    assert_eq!(reader.next, u64::MAX);
+
+    let mut after_seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 0, |seq, rec| {
+            after_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(after_seen.is_empty());
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            after_seen.push((seq, rec));
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert!(
+        after_seen.is_empty(),
+        "final range at u64::MAX must not be delivered again after retry: {after_seen:?}"
+    );
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_ne!(reader.next, 0, "reader cursor must never wrap");
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(3200)),
+        Err(OutcomeError::Exhausted)
+    );
+}
+
+/// After an ordinary record at `u64::MAX` is consumed, `ended` stays false,
+/// zero budget does nothing, and repeated non-zero polls return
+/// `OutcomeError::Exhausted` without accessing the ring, invoking the
+/// callback, or publishing consumed credit again.
+#[test]
+fn final_ordinal_control_exclusive_exhausted_repeated_polls_and_zero_budget_do_not_access_ring() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 1, 4);
+    let expected = range_record(4096);
+    assert_eq!(
+        writer.produce(&ring, &consumed, expected),
+        Ok(Produced::Written(u64::MAX))
+    );
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(seen, [(u64::MAX, expected)]);
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_eq!(reader.next, u64::MAX);
+
+    let empty: &[AtomicU64] = &[];
+    consumed.store(42, Ordering::Relaxed);
+    assert_eq!(
+        reader.poll(&empty, &consumed, 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    assert_eq!(consumed.load(Ordering::Relaxed), 42);
+    assert!(!reader.ended());
+
+    for _ in 0..2 {
+        assert_eq!(
+            reader.poll(&empty, &consumed, 4, |_, _| {
+                panic!("exhausted reader must not invoke callback");
+            }),
+            Err(OutcomeError::Exhausted)
+        );
+        assert_eq!(consumed.load(Ordering::Relaxed), 42);
+        assert!(!reader.ended());
+    }
+}
+
+/// Terminal `OutcomesLost` at `u64::MAX` ends the stream (`ended() == true`),
+/// publishes `u64::MAX` credit once, and subsequent polls (zero or non-zero
+/// budget) return `Ok(0)` without touching the ring, callback, or credit.
+#[test]
+fn final_ordinal_control_exclusive_outcomes_lost_at_max_ends_stream() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 1, 4);
+    assert_eq!(writer.abandon(&ring, 7), Ok(()));
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, u64::MAX);
+    assert_eq!((seen[0].1.kind, seen[0].1.lost), (Kind::OutcomesLost, 7));
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(reader.ended());
+
+    let empty: &[AtomicU64] = &[];
+    consumed.store(42, Ordering::Relaxed);
+    assert_eq!(
+        reader.poll(&empty, &consumed, 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            reader.poll(&empty, &consumed, 4, |_, _| {
+                panic!("ended reader must not invoke callback");
+            }),
+            Ok(0)
+        );
+    }
+    assert_eq!(consumed.load(Ordering::Relaxed), 42);
+    assert!(reader.ended());
+}
+
+/// A real two-item batch reaching `u64::MAX - 1` then `u64::MAX` with a poll
+/// limit of at least 3 delivers both records in order, returns `Ok(2)`,
+/// publishes `u64::MAX` credit, never wraps, keeps zero-budget polls inert,
+/// and returns `OutcomeError::Exhausted` on subsequent positive polls with no
+/// further delivery.
+#[test]
+fn final_ordinal_control_exclusive_two_item_batch_reaches_max_without_wrap() {
+    let (ring, consumed, mut writer, mut reader) = exclusive_fixture_at(u64::MAX - 2, 4);
+    let first = message(Kind::Submitted, 5120);
+    let second = range_record(5184);
+    assert_eq!(
+        writer.produce(&ring, &consumed, first),
+        Ok(Produced::Written(u64::MAX - 1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &consumed, second),
+        Ok(Produced::Written(u64::MAX))
+    );
+    assert_eq!(
+        writer.produce(&ring, &consumed, range_record(5248)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |seq, rec| {
+            seen.push((seq, rec));
+        }),
+        Ok(2)
+    );
+    assert_eq!(seen, [(u64::MAX - 1, first), (u64::MAX, second)]);
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_eq!(reader.next, u64::MAX);
+
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &consumed, 4, |_, _| {
+            panic!("exhausted reader must not deliver again");
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert_eq!(consumed.load(Ordering::Relaxed), u64::MAX);
+    assert!(!reader.ended());
+    assert_eq!(reader.next, u64::MAX);
+}

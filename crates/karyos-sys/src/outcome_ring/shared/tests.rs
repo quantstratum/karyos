@@ -1283,3 +1283,642 @@ fn shared_panic_control_repeated_unwinds_keep_a_lapped_terminal_pending() {
     assert!(reader.ended());
     assert_eq!(cell.load(Ordering::Acquire), 0);
 }
+
+fn shared_range_record(start: u64) -> Record {
+    Record {
+        kind: Kind::Range,
+        receiver: 1,
+        ..message(start)
+    }
+}
+
+/// Synthetic boundary fixture: initializes a real O-1 shared ring, writer,
+/// cells and three readers, fast-forwards private writer and cell cursors to
+/// `target - capacity`, then runs one full ring of real `produce` and `poll`
+/// cycles so every slot head, cursor and consumed count is consistent at
+/// `target`.
+fn shared_fixture_at(
+    target: u64,
+) -> (
+    Vec<AtomicU64>,
+    SharedOutcomeWriter,
+    [AtomicU64; 3],
+    [SharedOutcomeReader; 3],
+) {
+    let capacity = O1.capacity().unwrap();
+    let seed = target.checked_sub(capacity).unwrap();
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    writer.written = seed;
+    for state in &mut writer.handles {
+        state.consumed = seed;
+    }
+    let cells = [
+        AtomicU64::new(seed),
+        AtomicU64::new(seed),
+        AtomicU64::new(seed),
+    ];
+    let mut readers = [
+        SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, seed).unwrap(),
+        SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, seed).unwrap(),
+        SharedOutcomeReader::attach(&ring.as_slice(), 1, 2, seed).unwrap(),
+    ];
+    for step in 0..capacity {
+        let expected = seed + 1 + step;
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        assert_eq!(
+            writer.produce(&ring, &refs, message(step * 64)),
+            Ok(SharedProduced::Written(expected))
+        );
+        for slot in 0..3 {
+            let mut seen = Vec::new();
+            assert_eq!(
+                readers[slot]
+                    .poll(&ring.as_slice(), &cells[slot], 1, |seq, rec| {
+                        seen.push((seq, rec));
+                    })
+                    .unwrap(),
+                1
+            );
+            assert_eq!(seen, [(expected, SharedRecord::Skipped)]);
+        }
+    }
+    assert_eq!(writer.written(), target);
+    for slot in 0..3 {
+        assert!(!writer.faulted(slot));
+        assert_eq!(cells[slot].load(Ordering::Relaxed), target);
+        assert_eq!(readers[slot].next, target + 1);
+        assert!(!readers[slot].ended());
+        assert_eq!(readers[slot].outstanding(), 0);
+        assert_eq!(
+            readers[slot].poll(&ring.as_slice(), &cells[slot], 4, |_, _| {}),
+            Ok(0)
+        );
+    }
+    (ring, writer, cells, readers)
+}
+
+/// Synthetic control at `u64::MAX - 1`: both a delivered range record and a
+/// foreign skipped record are observed once, a follow-up poll is pending with
+/// no duplicate callback, and the writer can still append `u64::MAX`.
+#[test]
+fn final_ordinal_control_shared_range_and_foreign_skip_at_max_minus_one_are_stable() {
+    // Control 1: range record at u64::MAX - 1.
+    {
+        let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 2);
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        let expected = shared_range_record(1024);
+        assert_eq!(
+            writer.produce(&ring, &refs, expected),
+            Ok(SharedProduced::Written(u64::MAX - 1))
+        );
+        let mut first_seen = Vec::new();
+        assert_eq!(
+            readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+                first_seen.push((seq, rec));
+            }),
+            Ok(1)
+        );
+        assert_eq!(
+            first_seen,
+            [(u64::MAX - 1, SharedRecord::Delivered(expected))]
+        );
+        assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX - 1);
+        assert_eq!(readers[0].next, u64::MAX);
+
+        let mut second_seen = Vec::new();
+        assert_eq!(
+            readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+                second_seen.push((seq, rec));
+            }),
+            Ok(0)
+        );
+        assert!(second_seen.is_empty());
+        assert_eq!(
+            writer.produce(&ring, &refs, shared_range_record(1088)),
+            Ok(SharedProduced::Written(u64::MAX))
+        );
+    }
+
+    // Control 2: foreign message skipped by slot 0 and delivered to slot 1 at u64::MAX - 1.
+    {
+        let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 2);
+        assert!(readers[1].reserve(0, 512));
+        let foreign = message(512);
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        assert_eq!(
+            writer.produce(&ring, &refs, foreign),
+            Ok(SharedProduced::Written(u64::MAX - 1))
+        );
+
+        let mut skipped_seen = Vec::new();
+        assert_eq!(
+            readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+                skipped_seen.push((seq, rec));
+            }),
+            Ok(1)
+        );
+        assert_eq!(skipped_seen, [(u64::MAX - 1, SharedRecord::Skipped)]);
+        assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX - 1);
+        assert_eq!(
+            readers[0].poll(&ring.as_slice(), &cells[0], 4, |_, _| {
+                panic!("unexpected duplicate callback at u64::MAX - 1");
+            }),
+            Ok(0)
+        );
+
+        let mut owner_seen = Vec::new();
+        assert_eq!(
+            readers[1].poll(&ring.as_slice(), &cells[1], 4, |seq, rec| {
+                owner_seen.push((seq, rec));
+            }),
+            Ok(1)
+        );
+        assert_eq!(
+            owner_seen,
+            [(u64::MAX - 1, SharedRecord::Delivered(foreign))]
+        );
+        assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX - 1);
+        assert_eq!(
+            writer.produce(&ring, &refs, message(576)),
+            Ok(SharedProduced::Written(u64::MAX))
+        );
+    }
+}
+
+/// Synthetic reproduction at `u64::MAX`: once a shared reader handles the
+/// final range record, the poll returns `Ok(1)`, its credit reaches
+/// `u64::MAX`, zero budget returns `Ok(0)`, subsequent positive polls return
+/// `OutcomeError::Exhausted` without invoking the callback again, the cursor
+/// never wraps, and the writer cannot append.
+#[test]
+fn final_ordinal_control_shared_range_at_max_is_not_redelivered() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 1);
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let expected = shared_range_record(2048);
+    assert_eq!(
+        writer.produce(&ring, &refs, expected),
+        Ok(SharedProduced::Written(u64::MAX))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, shared_range_record(2112)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut first_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            first_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(first_seen, [(u64::MAX, SharedRecord::Delivered(expected))]);
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(readers[0].next, u64::MAX);
+
+    let mut zero_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 0, |seq, rec| {
+            zero_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(zero_seen.is_empty());
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+
+    let mut second_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            second_seen.push((seq, rec));
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert!(
+        second_seen.is_empty(),
+        "final shared range at u64::MAX must not be delivered again: {second_seen:?}"
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(
+        writer.produce(&ring, &refs, shared_range_record(2176)),
+        Err(OutcomeError::Exhausted)
+    );
+}
+
+/// Synthetic reproduction at `u64::MAX`: a foreign message record skipped by
+/// slot 0 at the final ordinal returns `Ok(1)` and invokes the `Skipped`
+/// callback once, publishes `u64::MAX` credit, returns `Ok(0)` for zero
+/// budget, returns `OutcomeError::Exhausted` on subsequent positive polls,
+/// never wraps, and keeps the writer unable to append.
+#[test]
+fn final_ordinal_control_shared_foreign_skipped_at_max_is_not_redelivered() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 1);
+    assert!(readers[1].reserve(0, 1024));
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let foreign = message(1024);
+    assert_eq!(
+        writer.produce(&ring, &refs, foreign),
+        Ok(SharedProduced::Written(u64::MAX))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, message(1088)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut first_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            first_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(first_seen, [(u64::MAX, SharedRecord::Skipped)]);
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(readers[0].next, u64::MAX);
+
+    let mut zero_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 0, |seq, rec| {
+            zero_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(zero_seen.is_empty());
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+
+    let mut second_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            second_seen.push((seq, rec));
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert!(
+        second_seen.is_empty(),
+        "foreign skipped callback at u64::MAX must not fire again: {second_seen:?}"
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(
+        writer.produce(&ring, &refs, message(1152)),
+        Err(OutcomeError::Exhausted)
+    );
+}
+
+/// Synthetic reproduction at `u64::MAX`: a panicking handler on the final
+/// shared range record publishes no new credit and keeps the writer unable to
+/// append; retrying returns `Ok(1)` and delivers the range once, publishes
+/// `u64::MAX` credit, zero budget returns `Ok(0)`, and a later positive poll
+/// returns `OutcomeError::Exhausted` without redelivering.
+#[test]
+fn final_ordinal_control_shared_range_panic_then_retry_at_max() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 1);
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let expected = shared_range_record(3072);
+    assert_eq!(
+        writer.produce(&ring, &refs, expected),
+        Ok(SharedProduced::Written(u64::MAX))
+    );
+
+    let mut panic_attempts = 0usize;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            panic_attempts += 1;
+            assert_eq!((seq, rec), (u64::MAX, SharedRecord::Delivered(expected)));
+            panic!("final shared handler failure");
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(panic_attempts, 1);
+    assert_eq!(
+        cells[0].load(Ordering::Relaxed),
+        u64::MAX - 1,
+        "no new credit after handler failure"
+    );
+    assert_eq!(readers[0].next, u64::MAX);
+    assert_eq!(
+        writer.produce(&ring, &refs, shared_range_record(3136)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut retry_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            retry_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(retry_seen, [(u64::MAX, SharedRecord::Delivered(expected))]);
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(readers[0].next, u64::MAX);
+
+    let mut after_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 0, |seq, rec| {
+            after_seen.push((seq, rec));
+        }),
+        Ok(0)
+    );
+    assert!(after_seen.is_empty());
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            after_seen.push((seq, rec));
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert!(
+        after_seen.is_empty(),
+        "final shared range at u64::MAX must not be delivered again after retry: {after_seen:?}"
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_ne!(readers[0].next, 0, "reader cursor must never wrap");
+    assert_eq!(
+        writer.produce(&ring, &refs, shared_range_record(3200)),
+        Err(OutcomeError::Exhausted)
+    );
+}
+
+/// A delivered reserved message and a foreign skipped message at `u64::MAX`
+/// each earn one consumed credit, keep `ended` false, do nothing on zero
+/// budget, and return `OutcomeError::Exhausted` on repeated non-zero polls
+/// without accessing the ring, reclassifying, or publishing credit again.
+#[test]
+fn final_ordinal_control_shared_exhausted_delivered_reservation_and_zero_budget() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 1);
+    assert!(readers[1].reserve(0, 1024));
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let record = message(1024);
+    assert_eq!(
+        writer.produce(&ring, &refs, record),
+        Ok(SharedProduced::Written(u64::MAX))
+    );
+
+    let mut owner_seen = Vec::new();
+    assert_eq!(
+        readers[1].poll(&ring.as_slice(), &cells[1], 4, |seq, rec| {
+            owner_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(owner_seen, [(u64::MAX, SharedRecord::Delivered(record))]);
+    assert_eq!(readers[1].outstanding(), 0);
+    assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[1].ended());
+
+    let empty: &[AtomicU64] = &[];
+    cells[1].store(42, Ordering::Relaxed);
+    assert_eq!(
+        readers[1].poll(&empty, &cells[1], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    assert_eq!(cells[1].load(Ordering::Relaxed), 42);
+    for source in [&empty, &ring.as_slice()] {
+        assert_eq!(
+            readers[1].poll(source, &cells[1], 4, |_, _| {
+                panic!("exhausted reader must not reclassify or redeliver");
+            }),
+            Err(OutcomeError::Exhausted)
+        );
+        assert_eq!(cells[1].load(Ordering::Relaxed), 42);
+        assert!(!readers[1].ended());
+    }
+
+    let mut skipped_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            skipped_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(skipped_seen, [(u64::MAX, SharedRecord::Skipped)]);
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+
+    cells[0].store(42, Ordering::Relaxed);
+    assert_eq!(
+        readers[0].poll(&empty, &cells[0], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            readers[0].poll(&empty, &cells[0], 4, |_, _| {
+                panic!("exhausted skipped reader must not invoke callback");
+            }),
+            Err(OutcomeError::Exhausted)
+        );
+        assert_eq!(cells[0].load(Ordering::Relaxed), 42);
+        assert!(!readers[0].ended());
+    }
+}
+
+/// Terminal `OutcomesLost` at `u64::MAX` with live attached handles: abandoning
+/// at `u64::MAX - 1` writes slot 0's `OutcomesLost` at `u64::MAX`, marks slot 0
+/// faulted, and returns `OutcomeError::Exhausted` on slot 1 while leaving slot 1
+/// attached and live. Slot 0 ends its stream (`ended() == true`, subsequent
+/// polls `Ok(0)`), while the genuinely still attached slot 1 reader sees slot
+/// 0's `OutcomesLost` as `Skipped`, keeps `ended() == false`, and surfaces
+/// `OutcomeError::Exhausted` on subsequent non-zero polls without accessing the
+/// ring or publishing credit again.
+#[test]
+fn final_ordinal_control_shared_outcomes_lost_at_max_ends_own_and_exhausts_skipped() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 1);
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(writer.abandon(&ring), Err(OutcomeError::Exhausted));
+    assert_eq!(writer.written(), u64::MAX);
+    assert_eq!(
+        (writer.faulted(0), writer.faulted(1), writer.faulted(2)),
+        (true, false, false)
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, message(4096)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut own_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            own_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(own_seen.len(), 1);
+    assert_eq!(own_seen[0].0, u64::MAX);
+    let SharedRecord::Delivered(lost) = own_seen[0].1 else {
+        panic!("expected delivered OutcomesLost: {own_seen:?}");
+    };
+    assert_eq!((lost.kind, lost.lost), (Kind::OutcomesLost, LOST_UNKNOWN));
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(readers[0].ended());
+
+    let empty: &[AtomicU64] = &[];
+    cells[0].store(42, Ordering::Relaxed);
+    assert_eq!(
+        readers[0].poll(&empty, &cells[0], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            readers[0].poll(&empty, &cells[0], 4, |_, _| {
+                panic!("ended shared reader must not invoke callback");
+            }),
+            Ok(0)
+        );
+    }
+    assert_eq!(cells[0].load(Ordering::Relaxed), 42);
+    assert!(readers[0].ended());
+
+    let mut foreign_seen = Vec::new();
+    assert_eq!(
+        readers[1].poll(&ring.as_slice(), &cells[1], 4, |seq, rec| {
+            foreign_seen.push((seq, rec));
+        }),
+        Ok(1)
+    );
+    assert_eq!(foreign_seen, [(u64::MAX, SharedRecord::Skipped)]);
+    assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[1].ended());
+
+    cells[1].store(42, Ordering::Relaxed);
+    assert_eq!(
+        readers[1].poll(&empty, &cells[1], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            readers[1].poll(&empty, &cells[1], 4, |_, _| {
+                panic!("exhausted shared reader must not invoke callback");
+            }),
+            Err(OutcomeError::Exhausted)
+        );
+        assert_eq!(cells[1].load(Ordering::Relaxed), 42);
+        assert!(!readers[1].ended());
+    }
+}
+
+/// A real two-item batch reaching `u64::MAX - 1` then `u64::MAX` with a poll
+/// limit of at least 3 delivers both records in order to the owning reader and
+/// skips then delivers for a peer reader, returns `Ok(2)`, publishes `u64::MAX`
+/// credit, never wraps, keeps zero-budget polls inert, and returns
+/// `OutcomeError::Exhausted` on subsequent positive polls with no further
+/// delivery.
+#[test]
+fn final_ordinal_control_shared_two_item_batch_reaches_max_without_wrap() {
+    let (ring, mut writer, cells, mut readers) = shared_fixture_at(u64::MAX - 2);
+    assert!(readers[1].reserve(0, 5120));
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    let first = message(5120);
+    let second = shared_range_record(5184);
+    assert_eq!(
+        writer.produce(&ring, &refs, first),
+        Ok(SharedProduced::Written(u64::MAX - 1))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, second),
+        Ok(SharedProduced::Written(u64::MAX))
+    );
+    assert_eq!(
+        writer.produce(&ring, &refs, shared_range_record(5248)),
+        Err(OutcomeError::Exhausted)
+    );
+
+    let mut owner_seen = Vec::new();
+    assert_eq!(
+        readers[1].poll(&ring.as_slice(), &cells[1], 4, |seq, rec| {
+            owner_seen.push((seq, rec));
+        }),
+        Ok(2)
+    );
+    assert_eq!(
+        owner_seen,
+        [
+            (u64::MAX - 1, SharedRecord::Delivered(first)),
+            (u64::MAX, SharedRecord::Delivered(second)),
+        ]
+    );
+    assert_eq!(readers[1].outstanding(), 0);
+    assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[1].ended());
+    assert_eq!(readers[1].next, u64::MAX);
+
+    assert_eq!(
+        readers[1].poll(&ring.as_slice(), &cells[1], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[1].ended());
+
+    assert_eq!(
+        readers[1].poll(&ring.as_slice(), &cells[1], 4, |_, _| {
+            panic!("exhausted owner reader must not deliver again");
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert_eq!(cells[1].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[1].ended());
+    assert_eq!(readers[1].next, u64::MAX);
+
+    let mut peer_seen = Vec::new();
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |seq, rec| {
+            peer_seen.push((seq, rec));
+        }),
+        Ok(2)
+    );
+    assert_eq!(
+        peer_seen,
+        [
+            (u64::MAX - 1, SharedRecord::Skipped),
+            (u64::MAX, SharedRecord::Delivered(second)),
+        ]
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_eq!(readers[0].next, u64::MAX);
+
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 0, |_, _| {
+            panic!("zero budget must not invoke callback");
+        }),
+        Ok(0)
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+
+    assert_eq!(
+        readers[0].poll(&ring.as_slice(), &cells[0], 4, |_, _| {
+            panic!("exhausted peer reader must not deliver again");
+        }),
+        Err(OutcomeError::Exhausted)
+    );
+    assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
+    assert!(!readers[0].ended());
+    assert_eq!(readers[0].next, u64::MAX);
+}
