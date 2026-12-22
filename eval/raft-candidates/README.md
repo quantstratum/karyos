@@ -27,7 +27,7 @@ directory); `make raft-eval` runs `--locked` and fails otherwise
 | Item | Value |
 | --- | --- |
 | `raft` | `=0.7.0`, default features off, `protobuf-codec` (`raft-proto` 0.7.0, `protobuf` 2.28.0) |
-| `openraft` | `=0.10.0-alpha.37`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.0-alpha.37`; `openraft-macros` pinned to 0.10.0-alpha.37 in `Cargo.lock` |
+| `openraft` | `=0.10.2`, default features off (no `tokio-rt`), with `openraft-rt` `=0.10.2`; `openraft-macros` pinned to `0.10.2` in `Cargo.lock` (updated from the frozen `0.10.0-alpha.37` comparison in karyos#1472; `quorum-set` 0.6.2, `chrono` removed) |
 | Runtime | `executor::SimRuntime`: the bounded, manually pumped executor behind `openraft-rt`'s `AsyncRuntime`; no Tokio anywhere in the graph (`check.sh` fails if one appears) |
 | Variant | baseline for both: the crates.io releases, no local patch (`raft_rs::VARIANT`, `openraft_core::VARIANT`) |
 | Patch records | none |
@@ -265,7 +265,43 @@ every other check fails the run whatever the host did.
   change, 8 runs of each variant a side on one host, within each other's
   run-to-run range).
 
-## Amendment: RUSTSEC-2026-0543 (`chrono` unmaintained), karyos#690
+## Qualification of `openraft` 0.10.2 (karyos#1472)
+
+The C5 v3 comparison manifest froze at `16f57c50` (`0.10.0-alpha.37`,
+karyos#690 and karyos#691). After expiry of the historical `chrono`
+amendment (karyos#1471), karyos#1472 moved the isolated comparison
+reference to `openraft` `0.10.2`, `openraft-rt` `0.10.2`, and
+`openraft-macros` `0.10.2` with the same direct feature selection
+(`default-features = false`, no `tokio-rt`).
+
+- **Version and feature delta.** `openraft`, `openraft-rt`, and
+  `openraft-macros` moved from `0.10.0-alpha.37` to `0.10.2`;
+  `quorum-set` moved from `0.2.3` to `0.6.2`; `chrono` `0.4.45` and its
+  platform/time transitive crates were removed from `Cargo.lock`.
+- **Advisory, source, ban, and license review.** `eval/raft-candidates`
+  passes `cargo deny --manifest-path eval/raft-candidates/Cargo.lock`
+  checks (advisories, bans, licenses, sources) with no expired ignore
+  and no new policy exception; `make shipped-graph-check` confirms no
+  evaluation dependency enters any shipped graph.
+- **Adapter differences from `0.10.0-alpha.37`.**
+  - `RaftNetworkV2::append_entries` returns `AppendResult<C>`
+    (`Result<Option<LogId>, AppendError<C>>`), encoded on the wire as
+    `StreamAppendResult<C>` (`StreamAppendError::{Conflict, HigherVote}`).
+  - `EntryPayload`, `StoredMembership`, `SnapshotMeta`, and `Snapshot`
+    take `Membership<u64, EmptyNode>` instead of separate `NodeId`/`Node`
+    type parameters.
+  - `VoteRequest` drops `leadership_transfer`; `Config.backoff` is
+    `Option<String>`.
+  - `openraft_rt::Instant` adds `checked_add` and `checked_sub`;
+    `SimInstant` stores nanoseconds (1 tick = 1 ms) so `0.10.2`'s
+    `Duration::from_nanos(1)` lease boundary (`ElectionDeadline`)
+    advances past the current tick instead of stalling
+    `DeadlineNotifier`.
+- **Separation.** Historical `0.10.0-alpha.37` findings (`karyos#690`,
+  `karyos#679`) remain preserved for reproduction; this `0.10.2` adapter
+  is a separate differential reference; the production `Cluster`
+  continues to use the custom core (`ADR-0105`) with zero production
+  changes.
 
 Published after the admission record, which found no advisory in the
 `openraft` graph. Handled as an explicitly reviewed amendment of that

@@ -82,8 +82,9 @@ use openraft::error::{ClientWriteError, NetworkError, RPCError, StreamingError, 
 use openraft::impls::ProgressResponder;
 use openraft::network::RPCOption;
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, ClientWriteResult, SnapshotResponse,
-    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ClientWriteResult, SnapshotResponse,
+    StreamAppendError, StreamAppendResult, TransferLeaderRequest, TransferLeaderResponse,
+    VoteRequest, VoteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
@@ -162,10 +163,11 @@ type OEntry = <C as openraft::RaftTypeConfig>::Entry;
 type OVote = <C as openraft::RaftTypeConfig>::Vote;
 type Clid = <<C as openraft::RaftTypeConfig>::LeaderId as openraft::vote::RaftLeaderId>::Committed;
 type OLogId = openraft::LogId<Clid>;
+type OMembership = openraft::Membership<u64, EmptyNode>;
 // openraft's own aliases need its `type-alias` feature, not admitted.
-type SnapshotOf<SD> = openraft::storage::Snapshot<Clid, u64, EmptyNode, SD>;
-type SnapshotMetaOf = openraft::storage::SnapshotMeta<Clid, u64, EmptyNode>;
-type StoredMembershipOf = StoredMembership<Clid, u64, EmptyNode>;
+type SnapshotOf<SD> = openraft::storage::Snapshot<Clid, OMembership, SD>;
+type SnapshotMetaOf = openraft::storage::SnapshotMeta<Clid, OMembership>;
+type StoredMembershipOf = StoredMembership<Clid, OMembership>;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -295,7 +297,7 @@ pub enum Request {
 #[derive(Clone)]
 pub enum Response {
     /// To [`Request::Append`].
-    Append(Arc<AppendEntriesResponse<C>>),
+    Append(Arc<StreamAppendResult<C>>),
     /// To [`Request::Vote`] or [`Request::PreVote`].
     Vote(Arc<VoteResponse<C>>),
     /// To [`Request::TransferLeader`].
@@ -742,9 +744,9 @@ impl RaftNetworkV2<C> for Client {
         &mut self,
         rpc: AppendEntriesRequest<C>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<C>, RPCError<C>> {
+    ) -> Result<AppendResult<C>, RPCError<C>> {
         match self.call(Request::Append(Arc::new(rpc)), &option).await? {
-            Response::Append(response) => Ok((*response).clone()),
+            Response::Append(response) => Ok((*response).clone().map_err(Into::into)),
             _ => Err(unreachable("a wrong answer")),
         }
     }
@@ -942,13 +944,9 @@ pub fn append_ack(message: &Message) -> Option<(u64, u64)> {
         return None;
     };
     let matched = match &**response {
-        AppendEntriesResponse::Success => rpc
-            .entries
-            .last()
-            .map(|entry| entry.log_id)
-            .or(rpc.prev_log_id),
-        AppendEntriesResponse::PartialSuccess(Some(id)) => Some(*id),
-        _ => None,
+        Ok(Some(id)) => Some(*id),
+        Ok(None) => rpc.prev_log_id,
+        Err(_) => None,
     }?;
     Some((rpc.vote.leader_id.term, matched.index.checked_add(1)?))
 }
@@ -1235,7 +1233,7 @@ impl<const PRE_VOTE: bool, const BATCH: u64> OpenRaftCore<PRE_VOTE, BATCH> {
             election_timeout_max: ELECTION_MS.1,
             enable_pre_vote: Some(PRE_VOTE),
             snapshot_policy: SnapshotPolicy::Never,
-            backoff: BACKOFF.to_owned(),
+            backoff: Some(BACKOFF.to_owned()),
             // Under declared limits, at most the in-flight entries' count
             // in one append; OpenRaft's sequential append stream keeps one
             // append in flight per follower while it is answered. Not
@@ -1325,11 +1323,19 @@ impl<const PRE_VOTE: bool, const BATCH: u64> ConsensusCore for OpenRaftCore<PRE_
                     drop(self.executor.spawn(async move {
                         let echoed = request.clone();
                         let response = match request {
-                            Request::Append(rpc) => raft
-                                .append_entries((*rpc).clone())
-                                .await
-                                .ok()
-                                .map(|r| Response::Append(Arc::new(r))),
+                            Request::Append(rpc) => {
+                                raft.append_entries((*rpc).clone()).await.ok().map(|r| {
+                                    let stream_res = r.map_err(|err| match err {
+                                        AppendError::Conflict { log_id, .. } => {
+                                            StreamAppendError::Conflict(log_id)
+                                        }
+                                        AppendError::HigherVote(vote) => {
+                                            StreamAppendError::HigherVote(vote)
+                                        }
+                                    });
+                                    Response::Append(Arc::new(stream_res))
+                                })
+                            }
                             Request::Vote(rpc) => raft
                                 .vote((*rpc).clone())
                                 .await
@@ -1575,12 +1581,10 @@ impl<const PRE_VOTE: bool, const BATCH: u64> crate::process::Wire
                 response: Some(Response::Append(response)),
                 ..
             } => match &**response {
-                AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_) => {
-                    Kind::Accepted {
-                        index: append_ack(message).map_or(0, |(_, index)| index),
-                    }
-                }
-                _ => Kind::Rejected,
+                Ok(_) => Kind::Accepted {
+                    index: append_ack(message).map_or(0, |(_, index)| index),
+                },
+                Err(_) => Kind::Rejected,
             },
             _ => Kind::Other,
         }
@@ -1637,7 +1641,7 @@ mod tests {
         }))
     }
 
-    fn answer(request: Request, response: AppendEntriesResponse<C>) -> Message {
+    fn answer(request: Request, response: StreamAppendResult<C>) -> Message {
         Message::Response {
             id: 1,
             incarnation: 1,
@@ -1662,32 +1666,29 @@ mod tests {
             Some((3, vec![(6, 100), (7, 0), (8, 10)]))
         );
         assert_eq!(
-            append_ack(&answer(rpc.clone(), AppendEntriesResponse::Success)),
+            append_ack(&answer(rpc.clone(), Ok(Some(log_id(3, 7))))),
             Some((3, 8))
+        );
+        assert_eq!(
+            append_ack(&answer(rpc.clone(), Ok(Some(log_id(3, 5))))),
+            Some((3, 6))
         );
         assert_eq!(
             append_ack(&answer(
                 rpc.clone(),
-                AppendEntriesResponse::PartialSuccess(Some(log_id(3, 5)))
+                Err(StreamAppendError::Conflict(log_id(2, 4)))
             )),
-            Some((3, 6))
-        );
-        assert_eq!(
-            append_ack(&answer(rpc.clone(), AppendEntriesResponse::Conflict)),
             None
         );
         // An empty append acknowledges its previous entry, OpenRaft's 0
         // being the harness's 1; with none, nothing.
         let heartbeat = append_rpc(3, Some((1, 0)), &[]);
         assert_eq!(
-            append_ack(&answer(heartbeat, AppendEntriesResponse::Success)),
+            append_ack(&answer(heartbeat, Ok(Some(log_id(1, 0))))),
             Some((3, 1))
         );
         let empty = append_rpc(3, None, &[]);
-        assert_eq!(
-            append_ack(&answer(empty, AppendEntriesResponse::Success)),
-            None
-        );
+        assert_eq!(append_ack(&answer(empty, Ok(None))), None);
         assert_eq!(append_ack(&request), None);
     }
 
@@ -1728,23 +1729,23 @@ mod tests {
             }
         );
         assert_eq!(
-            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Success)),
+            OpenRaft::kind(&answer(rpc.clone(), Ok(Some(log_id(3, 6))))),
             Kind::Accepted { index: 7 }
         );
         assert_eq!(
-            OpenRaft::kind(&answer(
-                rpc.clone(),
-                AppendEntriesResponse::PartialSuccess(Some(log_id(3, 5)))
-            )),
+            OpenRaft::kind(&answer(rpc.clone(), Ok(Some(log_id(3, 5))))),
             Kind::Accepted { index: 6 }
         );
         // Accepted, with nothing matched to name.
         assert_eq!(
-            OpenRaft::kind(&answer(empty, AppendEntriesResponse::Success)),
+            OpenRaft::kind(&answer(empty, Ok(None))),
             Kind::Accepted { index: 0 }
         );
         assert_eq!(
-            OpenRaft::kind(&answer(rpc.clone(), AppendEntriesResponse::Conflict)),
+            OpenRaft::kind(&answer(
+                rpc.clone(),
+                Err(StreamAppendError::Conflict(log_id(2, 4)))
+            )),
             Kind::Rejected
         );
         assert_eq!(OpenRaft::kind(&sent(vote_request_of(3))), Kind::Other);
