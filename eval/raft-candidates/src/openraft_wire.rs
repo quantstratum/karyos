@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, TransferLeaderError, TransferLeaderRequest,
+    AppendEntriesRequest, StreamAppendError, TransferLeaderError, TransferLeaderRequest,
     VoteRequest, VoteResponse,
 };
 use openraft::{EntryPayload, Membership};
@@ -26,11 +26,9 @@ type OEntry = <C as openraft::RaftTypeConfig>::Entry;
 type OVote = <C as openraft::RaftTypeConfig>::Vote;
 type Clid = <<C as openraft::RaftTypeConfig>::LeaderId as openraft::vote::RaftLeaderId>::Committed;
 type OLogId = openraft::LogId<Clid>;
-type OPayload = EntryPayload<
-    <C as openraft::RaftTypeConfig>::D,
-    <C as openraft::RaftTypeConfig>::NodeId,
-    <C as openraft::RaftTypeConfig>::Node,
->;
+type OMembership =
+    Membership<<C as openraft::RaftTypeConfig>::NodeId, <C as openraft::RaftTypeConfig>::Node>;
+type OPayload = EntryPayload<<C as openraft::RaftTypeConfig>::D, OMembership>;
 
 /// Encodes `message`; `None` for what the adapter never sends (a joint
 /// membership).
@@ -228,7 +226,6 @@ fn request_to(out: &mut Vec<u8>, request: &Request) -> Option<()> {
             });
             vote_to(out, &rpc.vote);
             log_id_to(out, rpc.last_log_id.as_ref());
-            out.push(u8::from(rpc.leadership_transfer));
         }
         Request::TransferLeader(rpc) => {
             out.push(3);
@@ -245,13 +242,16 @@ fn response_to(out: &mut Vec<u8>, response: &Response) {
         Response::Append(answer) => {
             out.push(0);
             match answer.as_ref() {
-                AppendEntriesResponse::Success => out.push(0),
-                AppendEntriesResponse::PartialSuccess(matching) => {
+                Ok(None) => out.push(0),
+                Ok(Some(matching)) => {
                     out.push(1);
-                    log_id_to(out, matching.as_ref());
+                    log_id_to(out, Some(matching));
                 }
-                AppendEntriesResponse::Conflict => out.push(2),
-                AppendEntriesResponse::HigherVote(vote) => {
+                Err(StreamAppendError::Conflict(matching)) => {
+                    out.push(2);
+                    log_id_to(out, Some(matching));
+                }
+                Err(StreamAppendError::HigherVote(vote)) => {
                     out.push(3);
                     vote_to(out, vote);
                 }
@@ -432,9 +432,7 @@ impl Reader<'_> {
             tag @ (1 | 2) => {
                 let vote = self.vote()?;
                 let last_log_id = self.log_id()?;
-                let mut rpc = VoteRequest::new(vote, last_log_id);
-                rpc.leadership_transfer = self.bool()?;
-                let rpc = Arc::new(rpc);
+                let rpc = Arc::new(VoteRequest::new(vote, last_log_id));
                 if tag == 1 {
                     Request::Vote(rpc)
                 } else {
@@ -454,10 +452,10 @@ impl Reader<'_> {
     fn response(&mut self) -> Option<Response> {
         Some(match self.u8()? {
             0 => Response::Append(Arc::new(match self.u8()? {
-                0 => AppendEntriesResponse::Success,
-                1 => AppendEntriesResponse::PartialSuccess(self.log_id()?),
-                2 => AppendEntriesResponse::Conflict,
-                3 => AppendEntriesResponse::HigherVote(self.vote()?),
+                0 => Ok(None),
+                1 => Ok(self.log_id()?),
+                2 => Err(StreamAppendError::Conflict(self.log_id()??)),
+                3 => Err(StreamAppendError::HigherVote(self.vote()?)),
                 _ => return None,
             })),
             1 => {
@@ -615,10 +613,12 @@ mod tests {
             });
         }
         for response in [
-            Response::Append(Arc::new(AppendEntriesResponse::Success)),
-            Response::Append(Arc::new(AppendEntriesResponse::PartialSuccess(None))),
-            Response::Append(Arc::new(AppendEntriesResponse::Conflict)),
-            Response::Append(Arc::new(AppendEntriesResponse::HigherVote(vote(8)))),
+            Response::Append(Arc::new(Ok(None))),
+            Response::Append(Arc::new(Ok(Some(openraft::LogId::new(Clid::new(4), 9))))),
+            Response::Append(Arc::new(Err(StreamAppendError::Conflict(
+                openraft::LogId::new(Clid::new(4), 9),
+            )))),
+            Response::Append(Arc::new(Err(StreamAppendError::HigherVote(vote(8))))),
             Response::Vote(Arc::new(VoteResponse::new(vote(4), None, true))),
             Response::TransferLeader(Arc::new(Ok(()))),
             Response::TransferLeader(Arc::new(Err(TransferLeaderError::VoteChanged {
