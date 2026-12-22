@@ -179,6 +179,46 @@ The upload of `karyos-driver` waits until its crates.io owners list is
 `joaquinbejar` alone ("Publishing to crates.io", step 3). On 2026-12-08
 at 14:39Z it named only `Gusmtnz78`, with 0.1.0-alpha.4 not yanked.
 
+### 0.1.0-alpha.9 (prerelease)
+
+0.1.0-alpha.9 publishes fourteen crates: the twelve of 0.1.0-alpha.8 and,
+for the first time, `karyos-feed` and `karyos-sbe` (ADR-0137, owner
+decisions of 2026-12-19 and D136 of 2026-12-22; karyos#1461). Owner
+decision D140 of 2026-12-22 authorises the upload, the tag and the GitHub
+release for this version only and waives no condition. It is gated by
+every gate of "Release gates" below and by the joint
+`cargo publish --dry-run` of the fourteen published crates, run twice:
+with the default features and with the facade's features
+`karyos/archive,karyos/cluster`. Its release notes record each one as an
+Evidence row; no gate is excepted. The row "The immutable attribute's
+tests" is required from this release on: karyos#1424 and karyos#1444 have
+both merged. The functional soak stages of 24, 48 and 72 hours are not
+gates of this file and are not run for this release: the owner postponed
+them without a date and did not waive them (decision D139; karyos#1469
+stays open).
+
+Its release branch starts from main `2037a400` with nothing merged into
+it; main is frozen at that commit until the release pull request merges.
+Its versions tuple is not that of 0.1.0-alpha.8: the admission version is
+8, where 0.1.0-alpha.5 to 0.1.0-alpha.8 have 7, and the C ABI is 0.1.10,
+where they have 0.1.9. The wire compatibility matrix already has their
+column, `0.1.0-alpha.5`, which stands for the four releases, so the
+two-build gate runs as
+`scripts/compat-test.sh <worktree of v0.1.0-alpha.8> 0.1.0-alpha.5`, and
+the matrix needs no change. The outcomes it expects: admission over IPC
+refuses in both directions with `IncompatibleVersion` (ADR-0141), so a
+driver and its clients are upgraded together; the network frame
+interoperates in both directions; a C program built with the 0.1.9 header
+runs on the 0.1.10 library, and one built with the 0.1.10 header is
+refused by a 0.1.9 library.
+
+The released ABI manifest `crates/karyos-ffi/abi/released/0.1.10.txt` is
+added, a copy of `crates/karyos-ffi/abi/manifest.txt`. `cargo deny check`
+runs at the release head for `Cargo.lock`, for
+`eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock`.
+Its Linux artifact set is the first with `karyos-agent` (karyos#1464), and
+`scripts/evidence-release-guards.sh` runs on the signed set.
+
 ## Changelog
 
 The author of the release pull request assembles the changelog, in that
@@ -203,8 +243,8 @@ The gates the 0.1.0-alpha.2 Evidence table records, and `make loom-full`:
 | --- | --- | --- |
 | The local gate | `make pre-push` (fmt-check, changelog-check, lint-sync, deps-check, lint, lint-linux, doc, test, loom, build-release, timing-build-check); `lint-linux` is clippy with every feature for `aarch64-unknown-linux-gnu`, which needs that rustup target | macOS arm64 |
 | The Loom models marked `#[ignore]` | `make loom-full`. Required at every release head, because `make loom` leaves out the ignored models (`a_transferred_gauge_is_never_mixed`) and the per pull request rule of the `Makefile` covers only changes to the counters seqlock. Decided 2026-10-27 by QS-COORDINATOR under owner delegation (Joaquín, 2026-10-26), [karyos#758](https://github.com/quantstratum/karyos/pull/758) | macOS arm64 |
-| Miri, `karyos-sys` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-sys --lib --locked`, the first half of `make miri`; it may run in parallel shards of `--exact` test names, which the row then lists | macOS arm64 |
-| Miri, `karyos-ffi` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-ffi --locked`, the second half of `make miri`, per `crates/karyos-ffi/MIRI.md` | macOS arm64 |
+| Miri, `karyos-sys` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-sys --lib --locked`, the `miri-sys-log-buffer` and `miri-sys-rest` targets of `make miri` in one run; it may run in parallel shards of `--exact` test names, which the row then lists | macOS arm64 |
+| Miri, `karyos-ffi` | `cargo +<MIRI_TOOLCHAIN> miri test -p karyos-ffi --locked`, the `miri-ffi` target of `make miri`, per `crates/karyos-ffi/MIRI.md` | macOS arm64 |
 | The simulator sweep | `make sim` (seeds 1 to 2000) | macOS arm64 |
 | The Linux tests | `scripts/linux-gate.sh --clean` (`make linux-gate`, karyos#1401): `scripts/linux-test.sh --workspace --all-features --locked --no-fail-fast`, then the six steps that need a kernel profile or a capability, each required | Docker, Linux |
 | The immutable attribute's tests | `KARYOS_LINUX_CAPS=LINUX_IMMUTABLE KARYOS_IMMUTABLE_REQUIRED=1 scripts/linux-test.sh -p karyos-sys -p karyos-archive -p karyos-tiering --all-features --locked --lib -- --include-ignored --skip measure_the_sync_cost`, 0 failures: the library tests of the three crates in one run, in a container with `CAP_LINUX_IMMUTABLE`, which the Linux gate's workspace run goes without and its `immutable` step gives only to `karyos-archive`'s ignored tests named `immutable`, so every test that needs the capability runs here. `KARYOS_IMMUTABLE_REQUIRED=1` makes a test that cannot set the attribute fail instead of skipping, and `karyos-sys`'s flag test fail unless its files carry ext4's `EXTENTS_FL`, the flag the clear used to drop (karyos#1434), and `--skip measure_the_sync_cost` leaves out the one other ignored test of these crates, a measurement run by hand. Required from the first release after karyos#1424 and karyos#1444 have both merged | Docker with `CAP_LINUX_IMMUTABLE` on ext4 storage, Linux |
@@ -388,7 +428,7 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 
 | Point | Answer (2026-11-17) |
 | --- | --- |
-| Which crates, in which order | The facade and everything it depends on, in dependency order: `karyos-sys`, `karyos-protocol`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-archive`, `karyos-cluster`, `karyos`; and, from the alpha after 0.1.0-alpha.3, `karyos-trace` after `karyos-protocol` (its one Karyos dependency) for karyos-insights (ADR-0068, INS-Q4; karyos#997); and, from 0.1.0-alpha.4, `karyos-codec-derive` after `karyos-codec` and before `karyos-archive`, which depends on it since karyos#661 (owner decision 2026-11-23, karyos#1206; ADR-0108), required, with `karyos-codec`, at the exact workspace version (`=0.1.0-alpha.N` in the workspace `Cargo.toml`) so a registry build never mixes a derive of one alpha with the codec runtime of another; and, from 0.1.0-alpha.5, `karyos-cluster-sim` after `karyos-cluster` and before `karyos`: it depends on `karyos-cluster` and `karyos-archive`, and nothing published depends on it (owner decisions D66 and D67, karyos#748, karyos#1342); and, from 0.1.0-alpha.8, `karyos-driver` after `karyos-io` and before `karyos-archive`: it depends on `karyos-sys`, `karyos-protocol`, `karyos-client` and `karyos-io`, and nothing published depends on it. It is published for its first consumer outside the workspace, the Python binding, as an internal and unstable crate that is not supported surface (ADR-0135, owner decisions of 2026-12-08; karyos#1447). Every other crate keeps `publish = false`; and, from the alpha after 0.1.0-alpha.8, `karyos-feed` after `karyos-driver` (no Karyos dependency) and `karyos-sbe` after `karyos-feed` (its one Karyos dependency), for their first consumers outside the workspace, Market Data in MD1 and the Trading Kit in T2 (ADR-0137, owner decisions of 2026-12-19; karyos#1461). Both are internal and unstable, not supported surface. `karyos-sbe` requires `karyos-feed` at the exact workspace version (`=0.1.0-alpha.N`). The first upload waits for the accepted procedure of ADR-0137 decisions 8 to 10 |
+| Which crates, in which order | The facade and everything it depends on, in dependency order: `karyos-sys`, `karyos-protocol`, `karyos-codec`, `karyos-client`, `karyos-io`, `karyos-archive`, `karyos-cluster`, `karyos`; and, from the alpha after 0.1.0-alpha.3, `karyos-trace` after `karyos-protocol` (its one Karyos dependency) for karyos-insights (ADR-0068, INS-Q4; karyos#997); and, from 0.1.0-alpha.4, `karyos-codec-derive` after `karyos-codec` and before `karyos-archive`, which depends on it since karyos#661 (owner decision 2026-11-23, karyos#1206; ADR-0108), required, with `karyos-codec`, at the exact workspace version (`=0.1.0-alpha.N` in the workspace `Cargo.toml`) so a registry build never mixes a derive of one alpha with the codec runtime of another; and, from 0.1.0-alpha.5, `karyos-cluster-sim` after `karyos-cluster` and before `karyos`: it depends on `karyos-cluster` and `karyos-archive`, and nothing published depends on it (owner decisions D66 and D67, karyos#748, karyos#1342); and, from 0.1.0-alpha.8, `karyos-driver` after `karyos-io` and before `karyos-archive`: it depends on `karyos-sys`, `karyos-protocol`, `karyos-client` and `karyos-io`, and nothing published depends on it. It is published for its first consumer outside the workspace, the Python binding, as an internal and unstable crate that is not supported surface (ADR-0135, owner decisions of 2026-12-08; karyos#1447). Every other crate keeps `publish = false`; and, from the alpha after 0.1.0-alpha.8, `karyos-feed` after `karyos-driver` (no Karyos dependency) and `karyos-sbe` after `karyos-feed` (its one Karyos dependency), for their first consumers outside the workspace, Market Data in MD1 and the Trading Kit in T2 (ADR-0137, owner decisions of 2026-12-19; karyos#1461). Both are internal and unstable, not supported surface. `karyos-sbe` requires `karyos-feed` at the exact workspace version (`=0.1.0-alpha.N`). The owner accepted the procedure of the first upload, ADR-0137 decisions 8 to 10, on 2026-12-22 (D136), and authorised the upload for 0.1.0-alpha.9 only (D140) |
 | Version scheme | `0.1.0-alpha.N`, the workspace version, the same for every published crate |
 | Ownership | The owner's crates.io account |
 | Gate that authorised 0.1.0-alpha.3 | For alpha.3 only, a written exception: `CHANGELOG_RELEASE=1 make pre-push` run locally at the release head, plus `cargo publish --dry-run`, while hosted CI was off (karyos#623). Later releases run the full release gates of this file or record their own written exception |
@@ -467,9 +507,10 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
    index has it, never skip it.
 6. From a scratch project outside the workspace, `cargo new`, add
    `karyos = "=<version>"` and, from 0.1.0-alpha.8,
-   `karyos-driver = "=<version>"`, which no path from `karyos` reaches,
-   then run `cargo build`: the published graph resolves and builds from
-   the registry alone. Record the result as an Evidence row.
+   `karyos-driver = "=<version>"` and, from 0.1.0-alpha.9,
+   `karyos-sbe = "=<version>"`, which also pulls `karyos-feed`, none of
+   which a path from `karyos` reaches, then run `cargo build`: the
+   published graph resolves and builds from the registry alone. Record the result as an Evidence row.
 
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.
@@ -478,12 +519,19 @@ defect fix is a new `alpha.N`.
 
 Publication is enabled for both crates (`publish = true`, karyos#1461).
 They are internal and unstable throughout alpha, with no API or
-compatibility promise. The owner authorised the first upload for
-`v0.1.0-alpha.9` on 2026-12-22 (karyos#622; decision order: `karyos-feed`
-first, then `karyos-sbe`, then `karyos`, `karyos-client`, `karyos-archive`
-in dependency order; gate: `make pre-push` on the release head, citing the
-exact SHA). The release pull request bumps the workspace version to
-`0.1.0-alpha.9` and updates the `karyos-feed` version requirement in
+compatibility promise. The owner accepted the procedure of the first
+upload, ADR-0137 decisions 8 to 10, on 2026-12-22 (D136) and on the same
+day authorised the upload, the tag and the GitHub release of
+`v0.1.0-alpha.9` (D140). That authorisation is for 0.1.0-alpha.9 only and
+waives no condition: every gate of "Release gates" on the exact release
+head, both joint dry runs, the admission review recorded for that head,
+the independent review's approval of that head and the name checks below.
+The upload order is that of all fourteen crates: `karyos-sys`,
+`karyos-protocol`, `karyos-trace`, `karyos-codec`,
+`karyos-codec-derive`, `karyos-client`, `karyos-io`, `karyos-driver`,
+`karyos-feed`, `karyos-sbe`, `karyos-archive`, `karyos-cluster`,
+`karyos-cluster-sim`, `karyos`. The release pull request bumps the
+workspace version to `0.1.0-alpha.9` and the `karyos-feed` requirement in
 `crates/karyos-sbe/Cargo.toml` to `=0.1.0-alpha.9`.
 
 Before the release pull request, check both names on crates.io. Record the
@@ -504,8 +552,10 @@ check" table. Use these same four states on every check.
 A collision or uncertainty for either name stops both uploads. Follow
 steps 1 to 5 above with the following additions.
 
-- Add the workspace version requirement to the `karyos-feed` path
-  dependency in `crates/karyos-sbe/Cargo.toml` before packaging.
+- Check that the packaged `karyos-sbe` manifest requires `karyos-feed` as
+  `=<version>`. The path dependency in `crates/karyos-sbe/Cargo.toml`
+  names that version, and each release moves it with the workspace
+  version.
 - Verify that `THIRD-PARTY-NOTICES.md` with the IronSBE MIT notice is
   present inside the packaged `karyos-sbe` `.crate` archive.
 - Include both `-p karyos-feed` and `-p karyos-sbe` in both joint dry
@@ -556,8 +606,7 @@ steps 1 to 5 above with the following additions.
 | 2026-12-06 | release branch for `v0.1.0-alpha.6` (main `b23f4269`) | the 2026-12-04 row's packages, each at the same version. Since `v0.1.0-alpha.5` no `Cargo.toml` and no lockfile changed but for the workspace version, and the command of that row, `cargo tree --locked -e normal,build` over the eleven published packages, lists the same packages at `v0.1.0-alpha.5` and at this tree, the workspace version apart: 39 outside the workspace on the x86_64 Linux host, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin` | Admitted: no package outside the 2026-12-04 row; the published graph gains no family. `cargo deny check` (cargo-deny 0.20.2, advisory database `7720381` of 2026-12-05) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock` and for `eval/raft-candidates/Cargo.lock` |
 | 2026-12-07 | release branch for `v0.1.0-alpha.7` (main `cc28e11a` with karyos#1440's head `86f36a4f` merged into it, `312c3311`) | the 2026-12-06 row's packages, each at the same version. Since `v0.1.0-alpha.6` the lockfiles move only the workspace version and `serde_json`, 1.0.154 to 1.0.157 (karyos#1438), which is in no published crate's normal or build graph; the `karyos` facade's manifest now depends by default on `karyos-client` and `thiserror` alone and names `karyos-archive` and `karyos-cluster` as optional dependencies behind its features `archive` and `cluster` (karyos#1416, karyos#1432). The command of the 2026-12-04 row, `cargo tree --locked -e normal,build` over the eleven published packages, lists the same packages at `v0.1.0-alpha.6` and at this tree, the workspace version apart, with the default features and with `--features karyos/archive,karyos/cluster`: 39 outside the workspace on the x86_64 Linux host, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin`; none is `serde_json` | Admitted: no package outside the 2026-12-04 row; the published graph gains no family. `cargo deny check` (cargo-deny 0.20.2, advisory database `3fb8d8a3` of 2026-12-07) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock`, for `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock` |
 | 2026-12-08 | release branch for `v0.1.0-alpha.8` (main `976f2e93`), `karyos-driver` added (karyos#1447) | the 2026-12-07 row's packages, each at the same version. Since `v0.1.0-alpha.7` no lockfile changes a package outside the workspace. `karyos-driver`'s normal dependencies outside the workspace are `ed25519-dalek`, `sha2`, `zeroize` and `thiserror`, already in the published graph. The command of the 2026-12-04 row over the twelve published packages, `karyos-driver` included, at this tree lists the same packages outside the workspace as over the eleven at `v0.1.0-alpha.7`, with the default features and with `--features karyos/archive,karyos/cluster`: 39 on the x86_64 Linux target, 37 with `--target aarch64-unknown-linux-gnu` and 34 with `--target aarch64-apple-darwin` (`--target <triple>`, on studiom4) | Admitted: no package outside the 2026-12-04 row; the published graph gains no family (ADR-0135). `cargo deny check` (cargo-deny 0.20.2, advisory database `35cac1c5` of 2026-12-08) at the release tree: `advisories ok, bans ok, licenses ok, sources ok`, for `Cargo.lock`, for `eval/raft-candidates/Cargo.lock` and for `bpf/karyos-xdp/Cargo.lock` |
-
-| 2026-12-22 | release branch for `v0.1.0-alpha.9` (main `b24c5ec1`), `karyos-feed` and `karyos-sbe` added (karyos#1461) | the 2026-12-08 row's packages, each at the same version, plus: `karyos-feed v0.1.0-alpha.9` (no dependency outside the workspace); `karyos-sbe v0.1.0-alpha.9` reaches `karyos-feed` (above), `ironsbe-core v0.9.1` (normal), `crossbeam-queue v0.3.14` and `crossbeam-utils v0.8.23` (transitive of `ironsbe-core`), and the build dependencies `ironsbe-codegen v0.9.1`, `ironsbe-schema v0.9.1`, `quick-xml v0.42.0` and `memchr v2.8.3` (transitive of `ironsbe-schema`); `thiserror v2.0.21` and its proc macro graph are already in the row: `cargo tree --locked -e normal,build -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-feed -p karyos-sbe -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos` (aarch64 macOS, 2026-12-22) | Admitted: `ironsbe-core`, `ironsbe-codegen` and `ironsbe-schema` with `crossbeam-queue`, `crossbeam-utils`, `quick-xml` and `memchr` enter `karyos-sbe` under its IronSBE R8 record (`karyos/reviews/dependency-admission-ironsbe.md`, ADR-0137). All are MIT-licensed. `ironsbe-codegen` is a build-only dependency. `cargo deny check` pending at the release head |
+| 2026-12-22 | release branch for `v0.1.0-alpha.9` (main `2037a400`), `karyos-feed` and `karyos-sbe` added (karyos#1461) | the 2026-12-08 row's packages, each at the same version, plus seven, all from `karyos-sbe`: `ironsbe-core` 0.9.1 (normal and build) with `crossbeam-queue` 0.3.14 and, through it, `crossbeam-utils` 0.8.23; and on the build side alone `ironsbe-codegen` 0.9.1, `ironsbe-schema` 0.9.1, `quick-xml` 0.42.0 and, through it, `memchr` 2.8.3. `karyos-feed` has no dependency outside the workspace; `thiserror` and its proc macro graph, and the `proc-macro2` and `quote` that `ironsbe-codegen` uses, are already in the 2026-12-08 row. `cargo tree --locked -e normal,build -p karyos-sys -p karyos-protocol -p karyos-trace -p karyos-codec -p karyos-codec-derive -p karyos-client -p karyos-io -p karyos-driver -p karyos-feed -p karyos-sbe -p karyos-archive -p karyos-cluster -p karyos-cluster-sim -p karyos`, at this tree with `--target <triple>`, lists outside the workspace 46 packages on `x86_64-unknown-linux-gnu` (39 at `v0.1.0-alpha.8`), 44 on `aarch64-unknown-linux-gnu` (37) and 41 on `aarch64-apple-darwin` (34), the same with the default features and with `--features karyos/archive,karyos/cluster`; without the two new crates it lists the packages of `v0.1.0-alpha.8` over its twelve, version by version (aarch64 macOS host, 2026-12-22) | Admitted: the seven enter `karyos-sbe` alone, under its IronSBE record (`karyos/reviews/dependency-admission-ironsbe.md`, owner decision ACS 71206 of 2026-11-12; ADR-0137). Licences, each read from the crate's own manifest: MIT (`ironsbe-core`, `ironsbe-codegen`, `ironsbe-schema`, `quick-xml`), MIT OR Apache-2.0 (`crossbeam-queue`, `crossbeam-utils`), Unlicense OR MIT (`memchr`). Of the seven only `crossbeam-utils` has a build script; it reads the target configuration, sets cfg flags and compiles nothing. `cargo deny check` for `Cargo.lock`, `eval/raft-candidates/Cargo.lock` and `bpf/karyos-xdp/Cargo.lock`: not run yet at the release head; the Evidence table of `RELEASE-NOTES-0.1.0-alpha.9.md` holds the three rows |
 
 Main after `v0.1.0-alpha.3` adds the ADR-0086 wire authentication
 families (`ed25519-dalek`, `sha2` and their graph) to the published
@@ -586,8 +635,13 @@ for `v0.1.0-alpha.8`.
 Main after `v0.1.0-alpha.8` makes `karyos-feed` and `karyos-sbe`
 published (`publish = true`, karyos#1461) and adds the workspace
 version requirement to `karyos-feed` in `crates/karyos-sbe/Cargo.toml`;
-it changes no other manifest and no lockfile but for the workspace
-version; the 2026-12-22 row records that for `v0.1.0-alpha.9`.
+gives every crate the workspace `homepage`; moves `serde`, with
+`serde_core` and `serde_derive`, from the yanked 1.0.229 to 1.0.230 in
+`Cargo.lock` and `eval/raft-candidates/Cargo.lock` (karyos#1458) and in
+`bpf/karyos-xdp/Cargo.lock` (karyos#1459); and moves OpenRaft to 0.10.2
+in the isolated evaluation, `eval/raft-candidates` (karyos#1472). No
+published crate's normal or build graph has `serde` or OpenRaft; the
+2026-12-22 row records the graph for `v0.1.0-alpha.9`.
 
 ### Crate name check
 
