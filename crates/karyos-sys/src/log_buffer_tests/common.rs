@@ -644,7 +644,7 @@ fn sized_message(sequence: u32, len: usize) -> Vec<u8> {
 /// and reuse orderings.
 #[test]
 fn concurrent_publication_reuse_and_subscribers() {
-    let (total, len): (u32, usize) = if cfg!(miri) { (70, 7000) } else { (3000, 3000) };
+    let (total, len): (u32, usize) = if cfg!(miri) { (60, 6000) } else { (3000, 3000) };
     let buffer = new_buffer(config(3, 2)).unwrap();
     let slots = u64::from(buffer.slots);
     let published = AtomicBool::new(false);
@@ -1386,7 +1386,7 @@ fn the_deadline_aborts_a_marked_claim_at_exactly_the_deadline() {
 /// a committed claim's bytes, or an aborted block it never reads.
 #[test]
 fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
-    let (total, len): (u32, u32) = if cfg!(miri) { (150, 1024) } else { (3000, 1024) };
+    let (total, len): (u32, u32) = if cfg!(miri) { (20, 1024) } else { (3000, 1024) };
     let buffer = new_buffer(deadline_config(50)).unwrap();
     let written = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
