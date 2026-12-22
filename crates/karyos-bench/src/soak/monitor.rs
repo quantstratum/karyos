@@ -14,8 +14,14 @@ use karyos_sys::diag_ring::ScanStop;
 
 use super::resources::{ProcessResources, RequiredResourceMetrics, median_u64};
 
-/// Number of post-warmup samples in the first and last RSS comparison windows.
+/// Maximum number of post-warmup samples in the first and last RSS comparison
+/// windows. Shorter histories compare their first half with their last half so
+/// the two windows never share a sample.
 pub const RSS_WINDOW_SAMPLES: usize = 5;
+
+/// Minimum number of post-warmup readings of each required resource metric.
+/// One reading has nothing to be compared with, so it cannot show growth.
+pub const MIN_POST_WARMUP_READINGS: u64 = 2;
 
 /// Minimum number of periodic samples required for a valid soak verdict.
 pub const MIN_REQUIRED_SAMPLES: u64 = 2;
@@ -435,11 +441,7 @@ impl PidResourceTracker {
             self.sum_xx += elapsed_secs * elapsed_secs;
             self.sum_xy += elapsed_secs * y;
 
-            if self.points >= 2
-                && let (Some(first_med), Some(last_med)) = (
-                    median_u64(&self.first_window),
-                    median_u64(self.last_window.make_contiguous()),
-                )
+            if let Some((first_med, last_med)) = self.rss_window_medians()
                 && let Some(growth) = last_med.checked_sub(first_med)
                 && growth > rss_slack_bytes
             {
@@ -460,24 +462,45 @@ impl PidResourceTracker {
         Ok(())
     }
 
+    /// Medians of the first and last RSS windows, or `None` before the second
+    /// reading. The windows are disjoint: identical windows would hide any
+    /// growth in a run with few post-warmup samples.
+    fn rss_window_medians(&mut self) -> Option<(u64, u64)> {
+        let half = usize::try_from(self.points / 2).unwrap_or(usize::MAX);
+        let window = half.min(RSS_WINDOW_SAMPLES);
+        let first = self.first_window.get(..window)?;
+        let last = self.last_window.make_contiguous();
+        let last = last.get(last.len().checked_sub(window)?..)?;
+        Some((median_u64(first)?, median_u64(last)?))
+    }
+
     fn has_required_readings(
         &self,
         pid: u32,
         required: RequiredResourceMetrics,
     ) -> Result<(), Verdict> {
-        if required.rss_bytes && self.points == 0 {
+        if required.rss_bytes && self.points < MIN_POST_WARMUP_READINGS {
             return Err(Verdict::Invalid {
-                detail: format!("pid {pid} had no post-warmup rss_bytes reading"),
+                detail: format!(
+                    "pid {pid} had {} post-warmup rss_bytes readings; minimum required is {MIN_POST_WARMUP_READINGS}",
+                    self.points
+                ),
             });
         }
-        if required.fd_count && self.fd_samples == 0 {
+        if required.fd_count && self.fd_samples < MIN_POST_WARMUP_READINGS {
             return Err(Verdict::Invalid {
-                detail: format!("pid {pid} had no post-warmup fd_count reading"),
+                detail: format!(
+                    "pid {pid} had {} post-warmup fd_count readings; minimum required is {MIN_POST_WARMUP_READINGS}",
+                    self.fd_samples
+                ),
             });
         }
-        if required.threads && self.thread_samples == 0 {
+        if required.threads && self.thread_samples < MIN_POST_WARMUP_READINGS {
             return Err(Verdict::Invalid {
-                detail: format!("pid {pid} had no post-warmup threads reading"),
+                detail: format!(
+                    "pid {pid} had {} post-warmup threads readings; minimum required is {MIN_POST_WARMUP_READINGS}",
+                    self.thread_samples
+                ),
             });
         }
         Ok(())
@@ -849,8 +872,8 @@ impl MonitorState {
     /// # Errors
     ///
     /// Returns [`Verdict::Invalid`] when fewer than [`MIN_REQUIRED_SAMPLES`]
-    /// were observed or any expected process lacks a required post-warmup
-    /// resource reading.
+    /// were observed or any expected process has fewer than
+    /// [`MIN_POST_WARMUP_READINGS`] of a required resource metric.
     pub fn check_completeness(&self, expected_pids: &[u32]) -> Result<(), Verdict> {
         if self.samples_checked < MIN_REQUIRED_SAMPLES {
             return Err(Verdict::Invalid {

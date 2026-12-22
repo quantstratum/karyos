@@ -98,6 +98,9 @@
 //!   `"verdict":"pass"` in a published `*.jsonl` file's `"type":"summary"`
 //!   line paired with a passing run exit status is a passing result.
 //!   `"invalid"`, `"timeout"`, `"stall"` and `"fail:*"` are never passes.
+//! - A pass needs at least two samples and at least two post-warmup readings of
+//!   each required resource metric per process; anything shorter is
+//!   `"invalid"` because growth cannot be observed from one reading.
 //! - Inspect `"sample_semantics"`, `"totals"`, `"unavailable_metrics"`,
 //!   `"build_info"`, `"alloc_count_build"`, `"covers"` and `"does_not_cover"`
 //!   alongside the verdict; functional soak evidence is separate from hardware

@@ -706,6 +706,65 @@ fn monitor_controls_fail_for_each_intended_counter_resource_and_clock_violation(
 }
 
 #[test]
+fn monitor_detects_rss_growth_in_short_runs_and_refuses_a_single_reading() {
+    let cfg = MonitorConfig {
+        term_length: 64 * 1024,
+        sample_interval: Duration::from_secs(1),
+        warmup: Duration::from_secs(2),
+        rss_slack_bytes: 1024 * 1024,
+        required_metrics: all_required_metrics(),
+    };
+    let observe = |mon: &mut MonitorState, step: u64, rss: u64| {
+        let snap = synthetic_snapshot(
+            100 + step * 100,
+            100 + step * 100,
+            10,
+            step * 64,
+            1024 + step * 1024,
+            1024 + step * 1024,
+        );
+        let result = mon.observe(&SampleInput {
+            elapsed: Duration::from_secs(step),
+            mono_delta: Duration::from_secs(1),
+            wall_delta_ms: 1000,
+            counters: &snap,
+            resources: &[synthetic_res(1, rss, 10, 4)],
+        });
+        (snap, result)
+    };
+
+    // Steady growth of 10 MB per sample must fail at every history length for
+    // which both windows once held the same samples.
+    for readings in 2..=5u64 {
+        let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+        let mut mon = MonitorState::new(cfg, base).unwrap();
+        let failed = (2..2 + readings)
+            .find_map(|step| observe(&mut mon, step, step * 10_000_000).1.err())
+            .unwrap_or_else(|| panic!("growth over {readings} readings was not detected"));
+        assert_eq!(failed.code(), "fail:rss_growth");
+    }
+
+    // Growth within the slack still passes with the minimum of two readings.
+    let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+    let mut mon = MonitorState::new(cfg, base).unwrap();
+    observe(&mut mon, 2, 10_000_000).1.unwrap();
+    let (last, result) = observe(&mut mon, 3, 10_500_000);
+    result.unwrap();
+    assert_eq!(mon.check_end(&last, &[1]).unwrap(), 192);
+
+    // Two samples of which one follows warmup: nothing to compare, so invalid.
+    let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+    let mut mon = MonitorState::new(cfg, base).unwrap();
+    observe(&mut mon, 1, 10_000_000).1.unwrap();
+    let (last, result) = observe(&mut mon, 2, 90_000_000);
+    result.unwrap();
+    assert_eq!(mon.samples_checked(), 2);
+    let err = mon.check_end(&last, &[1]).unwrap_err();
+    assert_eq!(err.code(), "invalid");
+    assert!(err.detail().contains("post-warmup"), "{err}");
+}
+
+#[test]
 fn monitor_enforces_loan_bounds_drain_equality_and_completeness() {
     let cfg = MonitorConfig {
         term_length: 64 * 1024,
@@ -2044,7 +2103,7 @@ fn soak_cli_runs_embedded_mode_and_refuses_missing_duration() {
                 "--mode",
                 "embedded",
                 "--duration",
-                "3s",
+                "4s",
                 "--sample-interval",
                 "500ms",
                 "--record",
