@@ -474,16 +474,19 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.
 
-### Future checks for `karyos-feed` and `karyos-sbe`
+### Publication of `karyos-feed` and `karyos-sbe`
 
-Publication remains disabled for both crates (`publish = false`).
+Publication is enabled for both crates (`publish = true`, karyos#1461).
 They are internal and unstable throughout alpha, with no API or
-compatibility promise (karyos#1461). Preparation reserves no name.
-A separate change must enable publication. The additional procedure
-below is proposed. Do not enable either crate until the procedure has
-been accepted. Acceptance alone does not authorise an upload.
+compatibility promise. The owner authorised the first upload for
+`v0.1.0-alpha.9` on 2026-12-22 (karyos#622; decision order: `karyos-feed`
+first, then `karyos-sbe`, then `karyos`, `karyos-client`, `karyos-archive`
+in dependency order; gate: `make pre-push` on the release head, citing the
+exact SHA). The release pull request bumps the workspace version to
+`0.1.0-alpha.9` and updates the `karyos-feed` version requirement in
+`crates/karyos-sbe/Cargo.toml` to `=0.1.0-alpha.9`.
 
-Before enabling either crate, check both names on crates.io. Record the
+Before the release pull request, check both names on crates.io. Record the
 date, time and anonymous read only answer for each in the "Crate name
 check" table. Use these same four states on every check.
 

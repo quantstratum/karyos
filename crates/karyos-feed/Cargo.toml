@@ -11,6 +11,8 @@ repository.workspace = true
 homepage.workspace = true
 publish = true
 readme = "README.md"
+keywords = ["feed", "arbitration", "low-latency", "trading", "ipc"]
+categories = ["network-programming", "concurrency"]
 
 [dev-dependencies]
 # The counting allocator of the steady-cycle test (`alloc_count`).
