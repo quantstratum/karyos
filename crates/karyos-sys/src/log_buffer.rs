@@ -79,6 +79,8 @@ mod sender_read;
 mod skip_policy;
 #[cfg(test)]
 mod test_bytes;
+#[cfg(test)]
+mod test_threads;
 
 pub use frame_reader::{
     Detached, FrameEnd, FrameReader, FrameStep, MessageInfo, Peek, ReleasedReader,

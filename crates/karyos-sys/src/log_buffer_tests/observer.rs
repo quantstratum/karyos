@@ -434,24 +434,28 @@ fn test_observer_concurrent_publish_and_reclaim_no_data_race() {
     let mut conductor = buffer.conductor().unwrap();
     let mut observer = conductor.subscribe(Role::Observer).unwrap();
     let mut publication = buffer.publication().unwrap().unwrap();
+    let team = &Team::default();
     std::thread::scope(|scope| {
+        let _member = team.join();
         let duty = scope.spawn(|| {
+            let _member = team.join();
             while !finished.load(Ordering::Acquire) {
                 let report = conductor.duty_cycle().unwrap();
                 if observing.load(Ordering::Acquire) {
                     let _ = cleaned.fetch_add(report.cleaned, Ordering::Relaxed);
                 }
-                std::thread::yield_now();
+                team.wait();
             }
         });
         scope.spawn(|| {
+            let _member = team.join();
             for sequence in 0..total {
                 let data = sized_message(sequence, len);
                 while !matches!(
                     publication.append(&data, AppendOptions::default()).unwrap(),
                     AppendOutcome::Appended { .. }
                 ) {
-                    std::thread::yield_now();
+                    team.wait();
                 }
             }
             published.store(true, Ordering::Release);
@@ -484,7 +488,7 @@ fn test_observer_concurrent_publish_and_reclaim_no_data_race() {
                     {
                         break;
                     }
-                    std::thread::yield_now();
+                    team.wait();
                 }
                 other => panic!("unexpected {other:?}"),
             }
@@ -525,6 +529,8 @@ fn test_observer_copy_paused_while_its_slot_is_reclaimed() {
     let paused = Arc::new(AtomicBool::new(false));
     let met = Arc::new(AtomicBool::new(false));
     let (pausing, meeting) = (Arc::clone(&paused), Arc::clone(&met));
+    let team = Team::default();
+    let pausing_team = team.clone();
     let mut first = true;
     crate::log_buffer::copy_pause::set(Some(Box::new(move || {
         if !core::mem::take(&mut first) {
@@ -532,15 +538,17 @@ fn test_observer_copy_paused_while_its_slot_is_reclaimed() {
         }
         pausing.store(true, Ordering::Release);
         while !meeting.load(Ordering::Acquire) {
-            std::thread::yield_now();
+            pausing_team.wait();
         }
     })));
     let observer_cell = observer.cell();
     let mut out = vec![0u8; 8192];
     std::thread::scope(|scope| {
+        let _member = team.join();
         let reclaimer = scope.spawn(|| {
+            let _member = team.join();
             while !paused.load(Ordering::Acquire) {
-                std::thread::yield_now();
+                team.wait();
             }
             // Past the floor: the duty cycle reclaims the term the observer
             // is copying, and meets its loan.

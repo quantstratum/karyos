@@ -13,6 +13,7 @@ use crate::frame::{Flags, FrameType, Word0};
 use crate::log_buffer::IMAGE_OWNER_CELLS;
 use crate::log_buffer::Lookup;
 use crate::log_buffer::test_bytes::pattern;
+use crate::log_buffer::test_threads::Team;
 use crate::log_buffer::{DEFAULT_CLAIM_DEADLINE, LogBufferConfig, PollOutcome, Role, SkipReason};
 use crate::publication::observe_block;
 use crate::receive::{Item, ValidatedDatagram};
@@ -916,7 +917,10 @@ fn a_concurrent_reader_sees_only_complete_frames() {
     let mut subscription = conductor.subscribe(Role::Optional).unwrap();
     let mut owner = owner(&buffer);
     let frames: u32 = if cfg!(miri) { 6 } else { 200 };
+    let team = Team::default();
+    let member = team.join();
     let writer = std::thread::spawn(move || {
+        let _member = member;
         for i in 0..frames {
             let bytes = data(0, i * 160, 160, i as u8);
             assert_eq!(recv(&mut owner, &bytes), committed(u64::from(i * 160), 160));
@@ -930,7 +934,7 @@ fn a_concurrent_reader_sees_only_complete_frames() {
             assert_eq!(&out[..length as usize], &expected[32..]);
             seen += 1;
         } else {
-            std::thread::yield_now();
+            team.wait();
         }
     }
     writer.join().unwrap();
@@ -1193,7 +1197,10 @@ fn a_concurrent_reader_sees_only_complete_fragmented_messages() {
             .map(|f| fragment(0, m * 192 + f * 64, 32, f == 0, f == 2, (m * 3 + f) as u8))
             .collect()
     };
+    let team = Team::default();
+    let member = team.join();
     let writer = std::thread::spawn(move || {
+        let _member = member;
         for m in 0..messages {
             for part in parts(m) {
                 recv(&mut owner, &part).unwrap();
@@ -1209,7 +1216,7 @@ fn a_concurrent_reader_sees_only_complete_fragmented_messages() {
                 assert_eq!(&out[..length as usize], &expected[..]);
                 seen += 1;
             }
-            PollOutcome::Pending => std::thread::yield_now(),
+            PollOutcome::Pending => team.wait(),
             other => panic!("unexpected {other:?}"),
         }
     }
