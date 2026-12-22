@@ -371,7 +371,7 @@ See the `0.1.0-alpha.9` section of `CHANGELOG.md`.
 Functional evidence only. Docker and virtual machines say nothing about
 latency on physical hosts.
 
-The release branch starts from main `2037a400`, with nothing merged into
+The release branch starts from main `1702333d`, with nothing merged into
 it. Every row is a required gate of `RELEASING.md`, a step of its
 publication procedure, or marked additional. No gate is excepted. A row
 that says "not run yet" has no result, and the release is not tagged while one
