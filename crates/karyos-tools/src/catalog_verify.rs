@@ -32,10 +32,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use karyos_archive::catalog::{CatalogError, list};
-use karyos_archive::disk::{Disk as _, ReadOnly, StdDisk};
+use karyos_archive::disk::{Disk, ReadOnly, StdDisk};
 use karyos_archive::integrity::anchor::{ANCHOR_FILE, ANCHOR_LENGTH, Externality, StoredAnchors};
 use karyos_archive::integrity::copies::{
     COPIES_FILE, COPY_RECORD_LENGTH, CopyRecord, CopyState, Enforcement, replay_current,
@@ -46,7 +46,7 @@ use karyos_archive::integrity::time::{self, Requirement, Verdict};
 use karyos_archive::integrity::time_evidence;
 use karyos_archive::integrity::trust::{
     Custody, HEADS_FILE, KEYS_FILE, PUBLIC_KEY_LENGTH, REGISTRY_ENTRY_LENGTH, SIGNED_HEAD_LENGTH,
-    TrustRoot,
+    SignedHead, TrustRoot,
 };
 use karyos_archive::integrity::verify::{
     Evidence, OFFLOADED_COVERAGE, Outcome, RangeBytes, RangeReport, Residency, Verification, verify,
@@ -75,7 +75,10 @@ Usage: karyos-catalog verify <dir> [--trust FILE] [--anchors HEX=DIR]...
                  verified, beyond_anchor, unsealed, purged or
                  inconsistent, with its reasons. Only verified supports a
                  tamper-evidence statement; every other outcome is
-                 unverifiable (C-EXTRACT)
+                 unverifiable (C-EXTRACT). A range with no surviving
+                 seal is unsealed, or inconsistent when a trusted signed
+                 head, an anchor or a break in the chain proves that the
+                 journal lost records
   --trust FILE   the trust supplied outside the export: lines
                  `archive HEX`, `authority HEX`, `journal N`,
                  `time-journal N`, `local HEX`, `anchors HEX`; without
@@ -1453,7 +1456,7 @@ struct Checked {
 /// from the directory and none changing an outcome or the exit status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Annotations {
-    /// The unsealed ranges that hold a loss their recording recorded
+    /// The ranges with no seal that hold a loss their recording recorded
     /// (karyos#1380).
     pub losses: Vec<UnsealedLoss>,
     /// The counters of the segment seals made at recovery: those of a
@@ -1464,7 +1467,7 @@ pub struct Annotations {
     /// seal attests the bytes as that start found them. A recording
     /// whose stop record no chain record matches has none here.
     pub sealed_at_recovery: BTreeSet<u64>,
-    /// The ranges, each reported as an unsealed range of its own, between
+    /// The ranges, each reported as a range of its own with no seal, between
     /// what could be read of a stopped recording and the stop the catalog
     /// records of it (karyos#1404).
     pub unread: Vec<UnreadTail>,
@@ -1513,26 +1516,28 @@ fn sealed_at_recovery(
     found
 }
 
-/// An unsealed range that holds a loss its recording recorded: the
-/// reason it is unsealed, read from the recording's store and from
+/// A range with no seal that holds a loss its recording recorded: the
+/// reason it has none, read from the recording's store and from
 /// nothing else (karyos#1380). A seal's range is read whole from the
 /// store, which serves nothing across a recorded loss, so the Archive
-/// seals nothing of the recording from its last seal before the loss.
+/// seals nothing of the recording from its last seal before the loss. The
+/// range is `unsealed`, or `inconsistent` when the journal is proved to
+/// have lost records (ADR-0142).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnsealedLoss {
     /// The recording.
     pub recording: u64,
-    /// The unsealed range's start.
+    /// The range's start.
     pub start: u64,
     /// The first loss the range holds, `[from, to)`.
     pub loss: (u64, u64),
 }
 
 impl UnsealedLoss {
-    /// The loss `range` holds, if it is an unsealed range with one in
-    /// `losses`.
+    /// The loss `range` holds, if it is a range with no seal and with one
+    /// in `losses`.
     fn of(losses: &[Self], range: &RangeReport) -> Option<(u64, u64)> {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             return None;
         }
         losses
@@ -1541,7 +1546,7 @@ impl UnsealedLoss {
             .map(|loss| loss.loss)
     }
 
-    /// What the report states of an unsealed range that holds the loss
+    /// What the report states of a range with no seal that holds the loss
     /// `[from, to)`.
     fn statement((from, to): (u64, u64)) -> String {
         format!(
@@ -1559,8 +1564,9 @@ impl UnsealedLoss {
 /// that fails the checksum of its index, or to the end of its files, so a
 /// tail damaged, cut or removed after the stop is past what it reads. No
 /// seal covers these bytes, or they would be in a sealed range, reported
-/// as missing: they are reported as one more `unsealed` range with this
-/// reason, and like every unsealed range they change no exit status.
+/// as missing: they are reported as one more range with no seal and this
+/// reason, `unsealed`, which changes no exit status, or `inconsistent` when
+/// the journal is proved to have lost records (ADR-0142).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnreadTail {
     /// The recording.
@@ -1577,7 +1583,7 @@ impl UnreadTail {
     /// The tail `range` is, if it is the range reported for one of
     /// `tails`.
     fn of(tails: &[Self], range: &RangeReport) -> Option<Self> {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             return None;
         }
         tails
@@ -1634,6 +1640,31 @@ enum Chain {
     TimeEvidence,
 }
 
+/// The signed heads of `dir` to verify `records` with: the `earlier` ones,
+/// read before the records, so that one past them proves a loss of records
+/// (ADR-0142), and those appended since that name a record read, so that a
+/// record sealed and signed between the two reads has its head. One
+/// appended since that is past the records is left out: a running Archive
+/// may have sealed what it names after they were read.
+pub(crate) fn heads_over(
+    disk: &mut impl Disk,
+    dir: &Path,
+    earlier: Vec<[u8; SIGNED_HEAD_LENGTH]>,
+    records: &[SealRecord],
+) -> io::Result<Vec<[u8; SIGNED_HEAD_LENGTH]>> {
+    let past = |counter: u64| usize::try_from(counter).is_ok_and(|at| at >= records.len());
+    let since: Vec<[u8; SIGNED_HEAD_LENGTH]> = read_entries(disk, dir, HEADS_FILE)?;
+    let known = earlier.len();
+    let mut heads = earlier;
+    heads.extend(
+        since
+            .into_iter()
+            .skip(known)
+            .filter(|bytes| !SignedHead::decode(bytes).is_ok_and(|head| past(head.head.counter))),
+    );
+    Ok(heads)
+}
+
 /// [`run_checks`] of `args.dir` as the journal `chain`, keeping the
 /// journal snapshot it verified: its heads and anchors must name that
 /// journal's identity, so another chain's anchor is refused as
@@ -1645,10 +1676,10 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         source,
     };
     let mut disk = ReadOnly(StdDisk);
-    let (records, journal_fault) = read_records(&mut disk, dir).map_err(at)?;
-    let keys: Vec<[u8; REGISTRY_ENTRY_LENGTH]> =
-        read_entries(&mut disk, dir, KEYS_FILE).map_err(at)?;
-    let heads: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+    // The heads and the anchors before the records: one that a running
+    // Archive signs or publishes between the two reads would name a record
+    // not read, a loss that is none (ADR-0142).
+    let earlier: Vec<[u8; SIGNED_HEAD_LENGTH]> =
         read_entries(&mut disk, dir, HEADS_FILE).map_err(at)?;
     let (trust, externality, journal_id) = match &args.trust {
         Some(path) => {
@@ -1697,6 +1728,13 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         anchor_faults = anchor_faults.saturating_add(stored.malformed());
         anchor_stores.push(stored);
     }
+    let (records, journal_fault) = read_records(&mut disk, dir).map_err(at)?;
+    let heads = heads_over(&mut disk, dir, earlier, &records).map_err(at)?;
+    // The registry after the records: an entry is written before the record
+    // that commits it, so every entry the records name is read, and one
+    // they do not name yet is skipped.
+    let keys: Vec<[u8; REGISTRY_ENTRY_LENGTH]> =
+        read_entries(&mut disk, dir, KEYS_FILE).map_err(at)?;
 
     // Every recording the catalog or the chain names, with its written end.
     let mut recordings: BTreeSet<u64> = records
@@ -1749,11 +1787,11 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
     verification
         .ranges
         .retain(|range| !stores.unopened.contains(&range.recording));
-    // Why an unsealed range is unsealed, where the recording's store
-    // says: the first loss it recorded inside the range (karyos#1380).
+    // Why a range has no seal, where the recording's store says: the
+    // first loss it recorded inside the range (karyos#1380).
     let mut losses = Vec::new();
     for range in &verification.ranges {
-        if range.outcome != Outcome::Unsealed {
+        if range.counter.is_some() {
             continue;
         }
         if let Some(store) = stores.store(range.recording)?
@@ -1803,16 +1841,8 @@ fn checked(args: &VerifyArgs, chain: Chain) -> Result<Checked, VerifyError> {
         }
     }
     for tail in &unread {
-        verification.ranges.push(RangeReport {
-            recording: tail.recording,
-            start: tail.start,
-            end: tail.stop,
-            counter: None,
-            outcome: Outcome::Unsealed,
-            reasons: Vec::new(),
-            first_inconsistent: None,
-            residency: Residency::Local,
-        });
+        let report = verification.without_seal(tail.recording, tail.start, tail.stop);
+        verification.ranges.push(report);
     }
     match stores.error {
         Some(error) => Err(error),

@@ -5522,6 +5522,139 @@ fn a_signing_agent_records_trusted_heads_covering_the_chain() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// ADR-0142 (karyos#1505): the control path answers a recording that lost
+/// every seal `inconsistent`, with the reasons and the record named. The
+/// journal is cut while the Archive is stopped, back to the record that
+/// registers its signer's key; the signed heads the Archive keeps still
+/// name what it held. The agent gathers no anchors, so `corruption` and
+/// `missing_evidence` are the reasons. The next start chains its own
+/// records after the cut, so the record named is the first one a head
+/// contradicts, which the test reads from the same files.
+#[test]
+fn a_recording_that_lost_every_seal_is_answered_inconsistent() {
+    use crate::control::{IntegrityOutcome, REASON_NAMES};
+    use crate::integrity::SEAL_RECORD_LENGTH;
+    use crate::integrity::journal::{IntegrityJournal, JOURNAL_FILE, read_records};
+    use crate::integrity::ledger::{Ledger, read_entries};
+    use crate::integrity::signing::{BacklogPolicy, SigningConfig};
+    use crate::integrity::test_key::TestKey;
+    use crate::integrity::trust::{
+        Algorithm, Custody, HEADS_FILE, KEYS_FILE, KeyRegistry, REGISTRY_ENTRY_LENGTH,
+        RegistryAction, RegistryEntry, SIGNED_HEAD_LENGTH, SignedHead, TrustRoot, key_id,
+    };
+
+    let dir = temp_dir("lost-seals");
+    let archive = [7u8; 32];
+    let authority = TestKey::from_seed([1; 32]);
+    let archival = TestKey::from_seed([9; 32]);
+    let trust = TrustRoot {
+        archive_id: archive,
+        authorities: vec![authority.public()],
+    };
+    {
+        let mut journal = IntegrityJournal::open(StdDisk, &dir).unwrap().journal;
+        let mut keys = Ledger::<_, REGISTRY_ENTRY_LENGTH>::open(StdDisk, &dir, KEYS_FILE).unwrap();
+        let mut entry = RegistryEntry {
+            action: RegistryAction::Register,
+            algorithm: Algorithm::Ed25519,
+            custody: Custody::Declared,
+            sequence: 0,
+            key_id: key_id(&archival.public()),
+            public: archival.public(),
+            effective: 0,
+            evidence: [0; 32],
+            endorsement: [0; 64],
+        };
+        entry.endorsement = authority.sign_bytes(&entry.endorsement_bytes(&archive));
+        KeyRegistry::new(trust.clone())
+            .append(&entry, &mut journal, &mut keys)
+            .unwrap();
+    }
+    let signing = || ArchiveSigning {
+        trust: trust.clone(),
+        journal_id: 1,
+        time_evidence_journal_id: None,
+        config: SigningConfig::new(Some(60_000_000_000), BacklogPolicy::Coalesce).unwrap(),
+        signer: Box::new(TestKey::from_seed([9; 32])),
+    };
+    let agent = ArchiveHandle::spawn_signing(StdDisk, &dir, sealing(), signing()).unwrap();
+    let (id, all) = sealed_recording(&agent);
+    let heads = || -> Vec<SignedHead> {
+        let heads: Vec<[u8; SIGNED_HEAD_LENGTH]> =
+            read_entries(&mut StdDisk, &dir, HEADS_FILE).unwrap();
+        heads
+            .iter()
+            .map(|head| SignedHead::decode(head).unwrap())
+            .collect()
+    };
+    let sealed = || {
+        let (records, _) = read_records(&mut StdDisk, &dir).unwrap();
+        records
+            .iter()
+            .filter(|record| record.kind.is_range() && record.subject == id)
+            .map(|record| record.counter)
+            .max()
+    };
+    // A head that covers the recording's last seal, signed by a poll.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !sealed().is_some_and(|last| heads().iter().any(|head| head.head.counter >= last)) {
+        assert!(std::time::Instant::now() < deadline, "no head was signed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let intact = answer(agent.post_verify(id)).unwrap().unwrap();
+    agent.shutdown().unwrap();
+    assert!(
+        intact
+            .iter()
+            .all(|range| range.outcome == IntegrityOutcome::BeyondAnchor),
+        "{intact:?}"
+    );
+
+    let journal = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(JOURNAL_FILE))
+        .unwrap();
+    journal
+        .set_len(u64::try_from(SEAL_RECORD_LENGTH).unwrap())
+        .unwrap();
+    drop(journal);
+    let agent = ArchiveHandle::spawn_signing(StdDisk, &dir, sealing(), signing()).unwrap();
+    let answered = answer(agent.post_verify(id)).unwrap().unwrap();
+    assert_eq!(sealed(), None, "the start sealed the recording again");
+    let (records, _) = read_records(&mut StdDisk, &dir).unwrap();
+    let end = u64::try_from(records.len()).unwrap();
+    let first = heads()
+        .iter()
+        .map(|head| head.head)
+        .filter_map(
+            |head| match records.get(usize::try_from(head.counter).unwrap()) {
+                Some(record) if record.digest() == head.digest => None,
+                Some(_) => Some(head.counter),
+                None => Some(end),
+            },
+        )
+        .min()
+        .unwrap();
+    let [range] = answered.as_slice() else {
+        panic!("{answered:?}");
+    };
+    assert_eq!(
+        (range.recording_id, range.start, range.end),
+        (id, 0, u64::try_from(all.len()).unwrap())
+    );
+    assert_eq!(range.outcome, IntegrityOutcome::Inconsistent, "{range:?}");
+    let reasons: Vec<&str> = REASON_NAMES
+        .into_iter()
+        .enumerate()
+        .filter(|(bit, _)| range.reasons & (1 << bit) != 0)
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(reasons, ["missing_evidence", "corruption"]);
+    assert_eq!(range.first_inconsistent, first);
+    agent.shutdown().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Signing without sealing is refused at spawn.
 #[test]
 fn signing_without_a_seal_interval_is_refused() {
