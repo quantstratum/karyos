@@ -810,7 +810,10 @@ fn opt_in_agent_clears_pending_on_rewind_detected_at_on_publish_before_commit() 
     let rep1 = agent.on_publish(None, &context()).unwrap();
     let rep2 = agent.on_publish(None, &context()).unwrap();
     let rep3 = agent.on_publish(None, &context()).unwrap();
-    assert_eq!((rep1.message_id, rep2.message_id, rep3.message_id), (1, 2, 3));
+    assert_eq!(
+        (rep1.message_id, rep2.message_id, rep3.message_id),
+        (1, 2, 3)
+    );
 
     // Now commit the pre-rewind extensions.  The pending table was already
     // cleared by on_publish, so take() finds nothing and both records fall
