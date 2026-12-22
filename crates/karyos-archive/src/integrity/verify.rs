@@ -15,12 +15,21 @@
 //! - `beyond_anchor`: a valid, signed chain after the last external
 //!   anchor. Missing trust, an unknown key or algorithm, malformed or
 //!   missing evidence and conflicting anchors never yield it.
-//! - `unsealed`: written, with no seal yet.
+//! - `unsealed`: written, with no seal in the surviving journal, and
+//!   nothing that proves the journal lost records. It does not state that
+//!   the bytes were never sealed (ADR-0142).
 //! - `purged`: removed by a purge record that a trusted signed head
 //!   covers; it never proves that payload bytes are absent.
 //! - `inconsistent`: the first inconsistent record is named. Missing trust
 //!   is `inconsistent` with [`Reason::UntrustedEvidence`], which a reader
 //!   tells apart from [`Reason::Corruption`], proved corruption.
+//!
+//! A range with no surviving seal is `inconsistent`, never `unsealed`, once
+//! the journal is proved to have lost records ([`JournalLoss`]; ADR-0142):
+//! a trusted signed head or an anchor that counts names a record the
+//! journal does not hold, or the chain breaks. Which bytes a lost record
+//! sealed cannot be known, so this covers every recording of the journal. A
+//! truncation after the last head and the last anchor stays undetected.
 //!
 //! An index shortened by media damage below a seal reads back as missing
 //! bytes and is `inconsistent` with [`Reason::ShortenedIndex`].
@@ -59,7 +68,8 @@ pub enum Outcome {
     Verified,
     /// A valid, signed chain after the last external anchor.
     BeyondAnchor,
-    /// Written, not yet sealed.
+    /// Written, with no surviving seal and no proof that the journal lost
+    /// records.
     Unsealed,
     /// Removed by an authenticated purge record.
     Purged,
@@ -217,6 +227,19 @@ pub struct RangeReport {
     pub residency: Residency,
 }
 
+/// The proof that a journal lost records (ADR-0142): what every range with
+/// no surviving seal is reported with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalLoss {
+    /// Why: [`Reason::ConflictingAnchors`] for a contradicted anchor and
+    /// [`Reason::Corruption`] for a contradicted signed head, either with
+    /// [`Reason::MissingEvidence`]; [`Reason::Corruption`] alone for a
+    /// break in the chain.
+    pub reasons: Vec<Reason>,
+    /// The lowest counter proved lost or replaced.
+    pub first: u64,
+}
+
 /// Time evidence, which this verifier does not evaluate: its verdicts
 /// (`met`, `not_met`, `no_evidence`) belong to the time evidence path and
 /// never come from integrity.
@@ -230,7 +253,7 @@ pub enum TimeEvidence {
 /// What [`verify`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verification {
-    /// Each range, in chain order, then the unsealed tails.
+    /// Each range, in chain order, then the ranges with no seal.
     pub ranges: Vec<RangeReport>,
     /// The coverage of signatures and anchors.
     pub coverage: Coverage,
@@ -244,8 +267,58 @@ pub struct Verification {
     /// does not decode, whether or not a range reaches it: nothing from
     /// it on is verified.
     pub journal_break: Option<u64>,
+    /// The proof that the journal lost records, if there is one.
+    pub loss: Option<JournalLoss>,
     /// Time evidence, kept apart from integrity.
     pub time: TimeEvidence,
+}
+
+impl Verification {
+    /// The report of the bytes `[start, end)` of `recording`, which no
+    /// surviving seal covers: `unsealed`, or `inconsistent` when the
+    /// journal is proved to have lost records (ADR-0142).
+    #[must_use]
+    pub fn without_seal(&self, recording: u64, start: u64, end: u64) -> RangeReport {
+        without_seal(self.loss.as_ref(), recording, start, end)
+    }
+}
+
+/// As [`Verification::without_seal`], under `loss`.
+fn without_seal(loss: Option<&JournalLoss>, recording: u64, start: u64, end: u64) -> RangeReport {
+    RangeReport {
+        recording,
+        start,
+        end,
+        counter: None,
+        outcome: if loss.is_some() {
+            Outcome::Inconsistent
+        } else {
+            Outcome::Unsealed
+        },
+        reasons: loss.map_or_else(Vec::new, |loss| loss.reasons.clone()),
+        first_inconsistent: loss.map(|loss| loss.first),
+        residency: Residency::Local,
+    }
+}
+
+/// The parts `[from, to)` of `[start, end)` that no range of `reported`
+/// covers, in order. A range of a rejected record can be inverted: it
+/// covers nothing.
+fn uncovered(start: u64, end: u64, mut reported: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    reported.retain(|(from, to)| from < to);
+    reported.sort_unstable();
+    let mut parts = Vec::new();
+    let mut at = start;
+    for (from, to) in reported {
+        if from > at && at < end {
+            parts.push((at, from.min(end)));
+        }
+        at = at.max(to);
+    }
+    if at < end {
+        parts.push((at, end));
+    }
+    parts
 }
 
 /// The bytes of a sealed range, as the store returns them.
@@ -280,7 +353,7 @@ pub struct Evidence<'a> {
     pub stores: &'a dyn AnchorEvidence,
     /// What counts as external.
     pub externality: &'a Externality,
-    /// Each recording's written end, for the unsealed tails.
+    /// Each recording's written end, for the bytes with no seal.
     pub written: &'a [(u64, u64)],
 }
 
@@ -401,6 +474,18 @@ pub fn verify(
             }
         }
     }
+    // The lowest counter each kind of evidence proves lost or replaced: the
+    // journal ends before it, or holds another record there (ADR-0142).
+    let anchor_loss = anchors
+        .findings
+        .iter()
+        .filter_map(|finding| match finding {
+            AnchorFinding::Truncated { records, .. } => Some(*records),
+            AnchorFinding::Rollback { counter } => Some(*counter),
+            _ => None,
+        })
+        .min();
+    let mut head_loss: Option<u64> = None;
     let mut signed_through: Option<u64> = None;
     let mut custody: Option<Custody> = None;
     if let Some(registry) = &registry {
@@ -420,12 +505,15 @@ pub fn verify(
                     custody: head_custody,
                 } => {
                     let counter = signed.head.counter;
-                    let matches = in_prefix(counter)
-                        && usize::try_from(counter)
-                            .ok()
-                            .and_then(|index| records.get(index))
-                            .is_some_and(|record| record.digest() == signed.head.digest);
-                    if matches {
+                    let held = usize::try_from(counter)
+                        .ok()
+                        .and_then(|index| records.get(index));
+                    let matches = held.is_some_and(|record| record.digest() == signed.head.digest);
+                    if !matches {
+                        let lost = held.map_or(records_len, |_| counter);
+                        head_loss = Some(head_loss.map_or(lost, |first| first.min(lost)));
+                    }
+                    if matches && in_prefix(counter) {
                         if signed_through.is_none_or(|through| counter >= through) {
                             // Equal counters keep the weaker custody.
                             custody = Some(match (signed_through, custody) {
@@ -450,6 +538,24 @@ pub fn verify(
             }
         }
     }
+    let mut loss_reasons = Vec::new();
+    if anchor_loss.is_some() {
+        loss_reasons.push(Reason::ConflictingAnchors);
+    }
+    if head_loss.is_some() || chain_break.is_some() {
+        loss_reasons.push(Reason::Corruption);
+    }
+    if anchor_loss.is_some() || head_loss.is_some() {
+        loss_reasons.push(Reason::MissingEvidence);
+    }
+    let loss = [anchor_loss, head_loss, chain_break]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|first| JournalLoss {
+            reasons: loss_reasons,
+            first,
+        });
     let coverage = Coverage {
         records: records_len,
         signed_through,
@@ -463,6 +569,10 @@ pub fn verify(
     let offloads = Offloads::of(records, &in_prefix);
     let mut ranges = Vec::new();
     let mut sealed_ends: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    // The ranges reported from the break of the chain on: none of their
+    // bytes is reported again as having no seal.
+    let mut rejected: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
+        std::collections::BTreeMap::new();
     for (position, record) in records.iter().enumerate() {
         if !record.kind.is_range() {
             continue;
@@ -482,6 +592,10 @@ pub fn verify(
         if let Some(broken) = chain_break.filter(|broken| *broken <= position) {
             report.reasons.push(Reason::Corruption);
             report.first_inconsistent = Some(broken);
+            rejected
+                .entry(record.subject)
+                .or_default()
+                .push((record.start, record.end));
             ranges.push(report);
             continue;
         }
@@ -566,17 +680,9 @@ pub fn verify(
     }
     for &(recording, written) in evidence.written {
         let start = sealed_ends.get(&recording).copied().unwrap_or(0);
-        if written > start {
-            ranges.push(RangeReport {
-                recording,
-                start,
-                end: written,
-                counter: None,
-                outcome: Outcome::Unsealed,
-                reasons: Vec::new(),
-                first_inconsistent: None,
-                residency: Residency::Local,
-            });
+        let reported = rejected.get(&recording).cloned().unwrap_or_default();
+        for (from, to) in uncovered(start, written, reported) {
+            ranges.push(without_seal(loss.as_ref(), recording, from, to));
         }
     }
     let journal_break = chain_break;
@@ -586,6 +692,7 @@ pub fn verify(
         anchors,
         evidence: global,
         journal_break,
+        loss,
         time: TimeEvidence::NotEvaluated,
     }
 }

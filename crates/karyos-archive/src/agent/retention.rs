@@ -14,7 +14,9 @@
 //! - **Verify.** The evidence is the integrity journal's records, the
 //!   signed heads and the key registry with the trust root head signing
 //!   was given, and the recording's written end. No anchors are gathered:
-//!   the agent keeps none. Without an integrity journal there is nothing
+//!   the agent keeps none, so here only a contradicted signed head or a
+//!   break in the chain proves that the journal lost records (ADR-0142).
+//!   Without an integrity journal there is nothing
 //!   to verify and the answer is an error.
 
 use std::path::Path;
@@ -606,7 +608,7 @@ struct Verification<D: Disk> {
 impl<D: Disk + Clone> Verification<D> {
     /// Verifies, reading the recording's sealed ranges through a read-only
     /// view of its store: every range the verifier reports, sealed ranges
-    /// in chain order, then its unsealed tail. A recording that still
+    /// in chain order, then the bytes with no seal. A recording that still
     /// records is read below its seals only, which are durable, so the
     /// view never reads what its recorder is writing.
     fn run(self) -> Verified {
