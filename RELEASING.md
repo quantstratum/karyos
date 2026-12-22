@@ -474,6 +474,74 @@ answered by the owner on 2026-11-17, when 0.1.0-alpha.3 was published
 A published version is never yanked to correct documentation; a
 defect fix is a new `alpha.N`.
 
+### Future checks for `karyos-feed` and `karyos-sbe`
+
+Publication remains disabled for both crates (`publish = false`).
+They are internal and unstable throughout alpha, with no API or
+compatibility promise (karyos#1461). Preparation reserves no name.
+A separate change must enable publication. The additional procedure
+below is proposed. Do not enable either crate until the procedure has
+been accepted. Acceptance alone does not authorise an upload.
+
+Before enabling either crate, check both names on crates.io. Record the
+date, time and anonymous read only answer for each in the "Crate name
+check" table. Use these same four states on every check.
+
+- Absent. The registry reports no crate. Record it as absent. The
+  [first real upload registers the name](https://doc.rust-lang.org/stable/cargo/reference/publishing.html#before-publishing-a-new-crate).
+  A read cannot reserve it. Never upload a placeholder.
+- Owned. The only owner is `joaquinbejar`. Record the versions. Treat
+  any version unaccounted for by project releases as an incident.
+- Collision. The owners list includes another account, or the registry
+  rejects the upload because of the name. The owner decides how to
+  resolve a collision.
+- Uncertain. Any other result, including a timeout, unreadable owners
+  list or conflicting answers.
+
+A collision or uncertainty for either name stops both uploads. Follow
+steps 1 to 5 above with the following additions.
+
+- Add the workspace version requirement to the `karyos-feed` path
+  dependency in `crates/karyos-sbe/Cargo.toml` before packaging.
+- Verify that `THIRD-PARTY-NOTICES.md` with the IronSBE MIT notice is
+  present inside the packaged `karyos-sbe` `.crate` archive.
+- Include both `-p karyos-feed` and `-p karyos-sbe` in both joint dry
+  runs, the default feature run and the `karyos/archive,karyos/cluster`
+  facade check.
+- Upload only with the gates and the admission review of both crates at
+  the exact release head (steps 1 and 2), the independent review's
+  approval of that head (step 5) and the owner's explicit publication
+  approval for that release.
+- From the release tag, check both names again immediately before
+  uploading `karyos-feed`. Check `karyos-sbe` again immediately before
+  its own upload. A problem at that last check stops `karyos-sbe`.
+  Record the answers in the release evidence. Each check must be the
+  last step before its upload command. Repeat it if anything intervenes.
+- Record the SHA-256 of the actual `.crate` file submitted by each
+  command. Never repackage to compute it. Immediately after each upload,
+  record the date, time, owners list, version, index entry, yanked status
+  and registry checksum. Require `joaquinbejar` alone, the exact version
+  visible in the index and not yanked, and a matching checksum. A failed
+  or unreadable check stops the release. Only upload `karyos-sbe` once
+  `karyos-feed` passes every check.
+- Rerun step 5 only for a confirmed dependency indexing failure. Confirm
+  that the failed command uploaded nothing, the dependency is now indexed
+  and the recorded authorisation still applies to that upload of the same
+  version from the same head and tag. For `karyos-sbe`, first verify
+  `karyos-feed` again. Repeat the name checks immediately before rerunning
+  the command. Never repeat a published version.
+- Any other incident stops the release. Preserve partial evidence and
+  reconcile the registry state without uploading. An absent version or
+  name after a timeout does not establish that the upload failed. Once
+  the outcome is conclusive, require an explicit disposition under the
+  existing rules. Only the owner can authorise uploads. The earlier
+  authorisation alone cannot restart the release.
+- After upload, verify a clean scratch project outside the workspace that
+  builds from the registry with exact `karyos-sbe = "=<version>"` (which
+  also pulls `karyos-feed`).
+- Record only real, observed outputs from that release head. Never record
+  placeholder or assumed evidence.
+
 ### Admission review of the published graph
 
 | Date | Head | Resolved normal and build graph outside the workspace | Result |

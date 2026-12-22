@@ -9,6 +9,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
+readme = "README.md"
 
 # The SBE adapters plug into the feed's A/B arbitration (SPEC §7.2, §10.1):
 # `karyos-sbe` depends on `karyos-feed`, never the reverse, which

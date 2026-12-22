@@ -602,11 +602,12 @@ pub enum DriverError {
     /// [`EmbeddedDriver::remove_aggregate`]), or its seal for a missed
     /// deadline (`EmbeddedDriver::seal_deadline_missed`): an image is not
     /// the embedding program's to end. It ends when its subscription is
-    /// removed or its sender leaves, and the driver then tells the
-    /// clients attached to it (`ImageUnavailable`) before it seals the
-    /// lanes. A removal by handle sealed them untold, and a client still
-    /// attaching the image's lanes handed over the ones it had
-    /// (karyos#1456).
+    /// removed or its sender leaves: the driver seals the image's valid
+    /// lanes first, announces `ImageUnavailable` to the clients attached to
+    /// it before closing the lanes (`PublicationClosed`) and refusing
+    /// further attachments, and completes lane retirement in the same duty
+    /// step (karyos#1479). A removal by handle would seal lanes untold
+    /// while a client could still be attaching them (karyos#1456).
     ///
     /// [`EmbeddedDriver::remove_stream`]: crate::EmbeddedDriver::remove_stream
     /// [`EmbeddedDriver::remove_aggregate`]: crate::EmbeddedDriver::remove_aggregate

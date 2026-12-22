@@ -291,8 +291,10 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
     /// sequence order: the final records of the blocks it reserved, every
     /// range-side record, and its own `OutcomesLost`, which ends its
     /// stream; other handles' records are skipped. 0 for an unguarded one.
-    /// A handle whose admission is not open first releases if its buffer
-    /// is sealed, as an exclusive guarded handle does.
+    /// Resolves any forgotten claim on this handle first, even when
+    /// unguarded or open with `limit == 0`. A guarded handle whose
+    /// admission is not open first releases if its buffer is sealed, as an
+    /// exclusive guarded handle does.
     ///
     /// # Errors
     ///
@@ -302,6 +304,7 @@ impl<T: TermBytes> ClientConcurrentPublication<T> {
         limit: usize,
         handler: impl FnMut(u64, karyos_sys::outcome_ring::Record),
     ) -> Result<usize, ClientError> {
+        self.inner.resolve_forgotten_claim();
         let Some(binding) = &mut self.guard else {
             return Ok(0);
         };
