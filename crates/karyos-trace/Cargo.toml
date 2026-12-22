@@ -8,6 +8,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 # Published for its first consumer, karyos-insights (ADR-0068, INS-Q4;
 # karyos#997).
 publish = true
