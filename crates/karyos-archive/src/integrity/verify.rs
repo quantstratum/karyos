@@ -576,9 +576,9 @@ pub fn verify(
     let offloads = Offloads::of(records, &in_prefix);
     let mut ranges = Vec::new();
     let mut sealed_ends: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
-    // The ranges reported from the break of the chain on: none of their
-    // bytes is reported again as having no seal.
-    let mut rejected: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
+    // Every range already reported (from the accepted prefix or an earlier
+    // rejected record): no byte is reported under two outcomes.
+    let mut covered: std::collections::BTreeMap<u64, Vec<(u64, u64)>> =
         std::collections::BTreeMap::new();
     for (position, record) in records.iter().enumerate() {
         if !record.kind.is_range() {
@@ -597,16 +597,23 @@ pub fn verify(
             residency: Residency::Local,
         };
         if let Some(broken) = chain_break.filter(|broken| *broken <= position) {
-            report.reasons.push(Reason::Corruption);
-            report.first_inconsistent = Some(broken);
-            rejected
-                .entry(record.subject)
-                .or_default()
-                .push((record.start, record.end));
-            ranges.push(report);
+            let already = covered.get(&record.subject).cloned().unwrap_or_default();
+            for (from, to) in uncovered(record.start, record.end, already) {
+                let mut part = report.clone();
+                part.start = from;
+                part.end = to;
+                part.reasons.push(Reason::Corruption);
+                part.first_inconsistent = Some(broken);
+                covered.entry(record.subject).or_default().push((from, to));
+                ranges.push(part);
+            }
             continue;
         }
         sealed_ends.insert(record.subject, record.end);
+        covered
+            .entry(record.subject)
+            .or_default()
+            .push((record.start, record.end));
         // A later purge record covering this range.
         let purge = usize::try_from(position)
             .ok()
@@ -687,7 +694,7 @@ pub fn verify(
     }
     for &(recording, written) in evidence.written {
         let start = sealed_ends.get(&recording).copied().unwrap_or(0);
-        let reported = rejected.get(&recording).cloned().unwrap_or_default();
+        let reported = covered.get(&recording).cloned().unwrap_or_default();
         for (from, to) in uncovered(start, written, reported) {
             ranges.push(without_seal(loss.as_ref(), recording, from, to));
         }
