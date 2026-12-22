@@ -1693,6 +1693,9 @@ mod linux_ipc {
             let start = Instant::now();
             with_claim(&mut publisher, length, |claim| claim.abort());
             with_claim(&mut publisher, length, |claim| drop(claim));
+            // Wait for the dropped claim to leave the driver's waiting gauge
+            // before taking the claim whose deadline must expire (#1530).
+            let _ = wait_counter(&fixture.counters, "claims waiting", |v| v == 0);
             let aborted = counter(&fixture.counters, "claims aborted at deadline");
             with_claim(&mut publisher, length, |claim| {
                 let position = claim.position();
