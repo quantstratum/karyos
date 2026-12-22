@@ -239,7 +239,7 @@ fn write_record(ring: &[AtomicU64], sequence: u64, word1: u64, start: u64) {
         0,
         if word1 & 0xFF == 19 { LOST_UNKNOWN } else { 0 },
     ];
-    assert!(write(ring, 18, sequence, fields));
+    assert!(write_shared(ring, 18, sequence, fields));
 }
 
 fn delivered(reader: &mut SharedOutcomeReader, ring: &[AtomicU64]) -> Vec<u64> {
@@ -1921,4 +1921,303 @@ fn final_ordinal_control_shared_two_item_batch_reaches_max_without_wrap() {
     assert_eq!(cells[0].load(Ordering::Relaxed), u64::MAX);
     assert!(!readers[0].ended());
     assert_eq!(readers[0].next, u64::MAX);
+}
+
+fn advance_and_lap_slot_zero(
+    writer: &mut SharedOutcomeWriter,
+    ring: &[AtomicU64],
+    cells: &[AtomicU64; 3],
+    replacement: Record,
+) {
+    // Advance handles 0 and 2 until handle 1 is faulted and slot 0 is reused
+    // for sequence 19.
+    let mut seq = 2u64;
+    while writer.written() < 18 {
+        let refs = [&cells[0], &cells[1], &cells[2]];
+        let msg = message(seq * 100);
+        let _ = writer.produce(ring, &refs, msg).unwrap();
+        let written = writer.written();
+        cells[0].store(written, Ordering::Relaxed);
+        cells[2].store(written, Ordering::Relaxed);
+        seq += 1;
+    }
+    assert_eq!(writer.written(), 18);
+    assert!(writer.faulted(1));
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(ring, &refs, replacement).unwrap(),
+        SharedProduced::Written(19)
+    );
+    assert_eq!(writer.written(), 19);
+}
+
+#[test]
+fn real_writer_overlap_before_payload_copy_does_not_deliver_replacement_as_old_sequence() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    assert!(slow.reserve(0, 64));
+
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(&ring, &refs, message(64)).unwrap(),
+        SharedProduced::Written(1)
+    );
+    cells[0].store(1, Ordering::Relaxed);
+    cells[2].store(1, Ordering::Relaxed);
+
+    let mut seen = Vec::new();
+    let mut lapped_once = false;
+    let read = slow
+        .poll_with_probe(
+            &ring.as_slice(),
+            &cells[1],
+            4,
+            |seq, rec| seen.push((seq, rec)),
+            |stage| {
+                if stage == 0 && !lapped_once {
+                    lapped_once = true;
+                    advance_and_lap_slot_zero(
+                        &mut writer,
+                        &ring,
+                        &cells,
+                        Record {
+                            start: 19_000,
+                            end: 19_064,
+                            ..message(19_000)
+                        },
+                    );
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(read, 1);
+    assert!(slow.ended());
+    let [(_, SharedRecord::Delivered(end))] = seen.as_slice() else {
+        panic!("expected one lapped OutcomesLost record, got {seen:?}");
+    };
+    assert_eq!((end.kind, end.lost), (Kind::OutcomesLost, LOST_UNKNOWN));
+}
+
+#[test]
+fn real_writer_overlap_mid_payload_copy_does_not_deliver_torn_record() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    assert!(slow.reserve(0, 64));
+
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(&ring, &refs, message(64)).unwrap(),
+        SharedProduced::Written(1)
+    );
+    cells[0].store(1, Ordering::Relaxed);
+    cells[2].store(1, Ordering::Relaxed);
+
+    let mut seen = Vec::new();
+    let mut lapped_once = false;
+    let read = slow
+        .poll_with_probe(
+            &ring.as_slice(),
+            &cells[1],
+            4,
+            |seq, rec| seen.push((seq, rec)),
+            |stage| {
+                // Pause after copying the first 3 payload words (including start=64).
+                if stage == 3 && !lapped_once {
+                    lapped_once = true;
+                    advance_and_lap_slot_zero(&mut writer, &ring, &cells, message(19_000));
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(read, 1);
+    assert!(slow.ended());
+    let [(_, SharedRecord::Delivered(end))] = seen.as_slice() else {
+        panic!("expected one lapped OutcomesLost record, got {seen:?}");
+    };
+    assert_eq!((end.kind, end.lost), (Kind::OutcomesLost, LOST_UNKNOWN));
+}
+
+#[test]
+fn real_writer_overlap_during_in_flight_zero_head_interval() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    assert!(slow.reserve(0, 64));
+
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(&ring, &refs, message(64)).unwrap(),
+        SharedProduced::Written(1)
+    );
+
+    let mut seen = Vec::new();
+    let mut zeroed_once = false;
+    let read = slow
+        .poll_with_probe(
+            &ring.as_slice(),
+            &cells[1],
+            4,
+            |seq, rec| seen.push((seq, rec)),
+            |stage| {
+                if stage == 3 && !zeroed_once {
+                    zeroed_once = true;
+                    // Simulate the interval after write_shared clears head to 0
+                    // before publishing sequence 19.
+                    let base = slot_base(18, 19).unwrap();
+                    ring[base].store(0, Ordering::Release);
+                    ring[base + 4].store(19_064, Ordering::Release);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(read, 1);
+    assert!(slow.ended());
+    let [(_, SharedRecord::Delivered(end))] = seen.as_slice() else {
+        panic!("expected lapped OutcomesLost when head2 == 0, got {seen:?}");
+    };
+    assert_eq!((end.kind, end.lost), (Kind::OutcomesLost, LOST_UNKNOWN));
+
+    // When a later-round reader (next == 19) encounters head1 == 0 during an
+    // in-flight overwrite, it treats it as pending (Ok(0)) rather than Corrupt.
+    let ring = self::ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 0, 18).unwrap();
+    let cell = AtomicU64::new(18);
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &cell, 4, |_, _| {
+            panic!("in-flight zero head must not deliver");
+        }),
+        Ok(0)
+    );
+    assert!(!reader.ended());
+    write_record(&ring, 37, 1 << 32, 37_000);
+    let mut seen = Vec::new();
+    assert_eq!(
+        reader.poll(&ring.as_slice(), &cell, 4, |seq, rec| seen.push((seq, rec))),
+        Ok(1)
+    );
+    assert!(reader.ended());
+    assert_eq!(seen.len(), 1);
+}
+
+#[test]
+fn real_writer_overlap_with_terminal_outcomes_lost_write() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let mut slow = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    assert!(slow.reserve(0, 64));
+
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(&ring, &refs, message(64)).unwrap(),
+        SharedProduced::Written(1)
+    );
+    cells[0].store(1, Ordering::Relaxed);
+    cells[2].store(1, Ordering::Relaxed);
+
+    let mut seen = Vec::new();
+    let mut faulted_once = false;
+    let read = slow
+        .poll_with_probe(
+            &ring.as_slice(),
+            &cells[1],
+            4,
+            |seq, rec| seen.push((seq, rec)),
+            |stage| {
+                if stage == 3 && !faulted_once {
+                    faulted_once = true;
+                    let mut seq = 2u64;
+                    while writer.written() < 18 {
+                        let refs = [&cells[0], &cells[1], &cells[2]];
+                        let _ = writer.produce(&ring, &refs, message(seq * 100)).unwrap();
+                        let written = writer.written();
+                        cells[0].store(written, Ordering::Relaxed);
+                        cells[2].store(written, Ordering::Relaxed);
+                        seq += 1;
+                    }
+                    // Fault handle 0 at sequence 19 (slot 0) via terminal OutcomesLost write.
+                    cells[0].store(u64::MAX, Ordering::Relaxed);
+                    let refs = [&cells[0], &cells[1], &cells[2]];
+                    let _ = writer.produce(&ring, &refs, message(19_000)).unwrap();
+                    assert!(writer.faulted(0));
+                    assert_eq!(kind_and_handle(&ring, 19), (19, 1));
+                    assert_eq!(writer.written(), 20);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(read, 1);
+    assert!(slow.ended());
+    let [(_, SharedRecord::Delivered(end))] = seen.as_slice() else {
+        panic!("expected lapped OutcomesLost, got {seen:?}");
+    };
+    assert_eq!((end.kind, end.lost), (Kind::OutcomesLost, LOST_UNKNOWN));
+}
+
+/// Synthetic control: if a writer mutates payload words while leaving `head == 1`
+/// visible (bypassing `write_shared`'s two-phase `head = 0` clear), a second
+/// `head` load alone cannot detect that synthetic mutation.
+#[test]
+fn synthetic_partial_replacement_while_old_head_stays_visible_control() {
+    let ring = ring(&O1);
+    init(&ring, &O1).unwrap();
+    let mut writer = SharedOutcomeWriter::new(&O1).unwrap();
+    for slot in 0..3 {
+        assert_eq!(writer.attach(slot), Ok(0));
+    }
+    let cells = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    let mut reader = SharedOutcomeReader::attach(&ring.as_slice(), 1, 1, 0).unwrap();
+    assert!(reader.reserve(0, 64));
+
+    let refs = [&cells[0], &cells[1], &cells[2]];
+    assert_eq!(
+        writer.produce(&ring, &refs, message(64)).unwrap(),
+        SharedProduced::Written(1)
+    );
+
+    let mut seen = Vec::new();
+    let mut mutated_once = false;
+    let read = reader
+        .poll_with_probe(
+            &ring.as_slice(),
+            &cells[0],
+            4,
+            |seq, rec| seen.push((seq, rec)),
+            |stage| {
+                if stage == 3 && !mutated_once {
+                    mutated_once = true;
+                    // Synthetic violation: mutate word 4 (`end`) while leaving head == 1.
+                    let base = slot_base(18, 1).unwrap();
+                    ring[base + 4].store(19_064, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+    assert_eq!(read, 1);
+    let [(1, SharedRecord::Delivered(rec))] = seen.as_slice() else {
+        panic!("expected synthetic torn record when head stays 1, got {seen:?}");
+    };
+    assert_eq!((rec.start, rec.end), (64, 19_064));
 }
