@@ -67,7 +67,7 @@ stream cap: op.stream.cap
 # deduplicated retry, an unknown outcome never sent again on its own, and
 # leader and generation changes followed and reported, and a resend
 # polled late routed to the leader and cluster followed at the poll.
-cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader
+cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader op.cluster.double.close
 # Not a §13 row of its own: what a poll reports besides its messages
 # (karyos#1455; feature poll-report, ABI 0.1.10). An overrun of a
 # karyos:ipc reader of the provided driver, rejoined and closed by its

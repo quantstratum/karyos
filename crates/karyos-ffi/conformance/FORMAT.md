@@ -259,7 +259,7 @@ offers. The features are:
 | --- | --- |
 | `archive-replay` | An Archive the runner provides, and the replay ops: `archive.*`, `replay.subscribe` (Archive replays, below; Linux only) |
 | `claim-retry` | A claim held across calls: `publication.claim`, `claim.commit`, `claim.abort` (the C++ and Go object APIs) |
-| `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698): calls only, with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function |
+| `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698): calls and semantic ops, with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function |
 | `concurrent-publication` | `publication.add_concurrent` |
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |
@@ -396,6 +396,9 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `subscription.poll_to_end` | `subscription`, [`limit` (default 16)] | `delivered` (the count of every poll), `last` | |
 | `subscription.end` | `subscription` | `reason`: `"none"`, `"end_of_stream"`, `"image_retired"`, `"stream_removed"`, `"revoked"`, `"closed_by_overrun"` or `"other"`; `position`; `seal_code` | |
 | `subscription.await_image` | `subscription`, [`count` (default 1)] | none: `ok` once the subscription has reported `count` images since it was added; `events_lost` or `timeout` otherwise, in the order of `subscription.await_image` below | `image-wait` |
+| `cluster.open` | none: the options of `karyos_cluster_client_options_init` with their defaults | `cluster` | `cluster` |
+| `cluster.close` | `cluster` | none | `cluster` |
+| `cluster.generation` | `cluster` | `generation`: the current leader-change generation counter (`karyos_cluster_client_generation`); 0 before the first `cluster.registered` | `cluster` |
 | `archive.connect` | `client` | `archive` | `archive-replay` |
 | `archive.replay` | `archive`, `recording`, `target_stream_id`, [`position` (default 0), `length` (default to the recording's end), `rate`: `"full"` (default), `"as_recorded"` or `"scaled"`, `scale_ppm`] | `replay`, `session` | `archive-replay` |
 | `archive.stop_replay` | `archive`, `replay` | none | `archive-replay` |
