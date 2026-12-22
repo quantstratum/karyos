@@ -722,6 +722,7 @@ fn the_largest_record_and_journal_encode_within_their_bounds() {
     use karyos_sys::record_journal::DropRange;
     use karyos_sys::trace_mirror::{
         JournalEntry, JournalKind, JournalState, MAX_MIRROR_PAYLOAD, MIRROR_RANGES, TimeNamespace,
+        WireIds,
     };
 
     let record = ExportRecord {
@@ -779,6 +780,24 @@ fn the_largest_record_and_journal_encode_within_their_bounds() {
     entry.range_count = MIRROR_RANGES;
     let mut text = String::new();
     export_journal(&mut Out(&mut text), &ExportJournal::Live(Box::new(entry)));
+    assert!(
+        text.len() <= MAX_JOURNAL_REPLY,
+        "{} > {MAX_JOURNAL_REPLY}",
+        text.len()
+    );
+    // The same facts on a publisher journal, whose member of its own is the
+    // widest pair of wire ids (ADR-0144).
+    entry.kind = JournalKind::Publisher;
+    entry.wire = Some(WireIds {
+        stream_id: i32::MIN,
+        session_id: i32::MIN,
+    });
+    let mut text = String::new();
+    export_journal(&mut Out(&mut text), &ExportJournal::Live(Box::new(entry)));
+    assert!(
+        text.contains(r#""wire":{"stream_id":-2147483648,"#),
+        "{text}"
+    );
     assert!(
         text.len() <= MAX_JOURNAL_REPLY,
         "{} > {MAX_JOURNAL_REPLY}",
@@ -856,6 +875,53 @@ fn a_network_journal_exports_its_facts_with_unknown_as_null() {
     );
     assert!(!text.contains("network"), "{text}");
     assert!(text.contains(r#""join":null"#), "{text}");
+}
+
+/// ADR-0144: a live publisher journal states the signed wire ids of its
+/// publication, `null` when its driver states none, never a pair of zeros
+/// for an absent one; no other kind has the member.
+#[test]
+fn a_live_publisher_journal_exports_its_wire_ids() {
+    use crate::api::ExportJournal;
+    use karyos_sys::trace_mirror::{JournalEntry, JournalKind, NetworkFacts, WireIds};
+
+    let text = |entry: JournalEntry| {
+        let mut text = String::new();
+        export_journal(&mut Out(&mut text), &ExportJournal::Live(Box::new(entry)));
+        text
+    };
+    let mut publisher = JournalEntry::open(9, 5, JournalKind::Publisher, 25, 1);
+    for (wire, member) in [
+        (None, r#""boundary":null,"wire":null,"payload_words":25,"#),
+        (
+            Some((-1001, 7)),
+            r#""boundary":null,"wire":{"stream_id":-1001,"session_id":7},"payload_words":25,"#,
+        ),
+        (
+            Some((0, 0)),
+            r#""boundary":null,"wire":{"stream_id":0,"session_id":0},"payload_words":25,"#,
+        ),
+        (
+            Some((i32::MAX, i32::MIN)),
+            r#""boundary":null,"wire":{"stream_id":2147483647,"session_id":-2147483648},"payload_words":25,"#,
+        ),
+    ] {
+        publisher.wire = wire.map(|(stream_id, session_id)| WireIds {
+            stream_id,
+            session_id,
+        });
+        let text = text(publisher);
+        assert!(text.contains(member), "{text}");
+    }
+    let mut sender = JournalEntry::open(9, 0, JournalKind::NetworkSender, 25, 1);
+    sender.network = Some(NetworkFacts::default());
+    for entry in [
+        JournalEntry::open(9, 5, JournalKind::Subscriber, 25, 1),
+        sender,
+    ] {
+        let text = text(entry);
+        assert!(!text.contains("wire"), "{text}");
+    }
 }
 
 /// karyos#931: a page states the mirror's `network_journals_refused` at
@@ -1081,6 +1147,6 @@ fn a_live_journal_exports_its_final_delivery_boundary() {
     );
     assert_eq!(
         text,
-        r#"{"journal":7,"table":"live","client":9,"state":"closed","kind":"publisher","registration":5,"stream":4,"lane":0,"incarnation":3,"time_namespace":"same","provenance":11,"join":null,"boundary":4096,"payload_words":26,"sequence":2,"attempted":40,"stored":40,"mirrored":40,"lost_before":null,"unstable":0,"drops":[]}"#
+        r#"{"journal":7,"table":"live","client":9,"state":"closed","kind":"publisher","registration":5,"stream":4,"lane":0,"incarnation":3,"time_namespace":"same","provenance":11,"join":null,"boundary":4096,"wire":null,"payload_words":26,"sequence":2,"attempted":40,"stored":40,"mirrored":40,"lost_before":null,"unstable":0,"drops":[]}"#
     );
 }

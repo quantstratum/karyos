@@ -788,6 +788,51 @@ fn opt_in_agent_conservatively_invalidates_on_sampler_rewind_and_repeat() {
     );
 }
 
+/// The decision after a rewind clears the pending table itself: once later
+/// decisions carry the sequence back past the mark, the commit no longer
+/// sees a rewind, and a declaration left pending would attach to its
+/// message (karyos#1460).
+#[test]
+fn opt_in_agent_clears_pending_entries_at_the_decision_after_a_rewind() {
+    let (mut agent, mut consumer, _) = new_raw_agent(Sampling::All, 128, 16, true);
+    let pre1 = agent.on_publish(None, &context()).unwrap();
+    let pre2 = agent.on_publish(None, &context()).unwrap();
+    assert_eq!((pre1.message_id, pre2.message_id), (1, 2));
+
+    *agent.sampler_mut() = Sampler::resume(Sampling::All, 1);
+    let later: Vec<TraceExtension> = (0..3)
+        .map(|_| agent.on_publish(None, &context()).unwrap())
+        .collect();
+    let message_ids: Vec<u64> = later.iter().map(|ext| ext.message_id).collect();
+    assert_eq!(message_ids, [1, 2, 3]);
+    // The sequence is past the old mark of 3: no rewind shows at a commit.
+    assert_eq!(agent.sampler_mut().next_message_id(), 4);
+
+    commit_at(&mut agent, &pre1, 10);
+    commit_at(&mut agent, &pre2, 20);
+    // The control: id 3 was never issued before, so it declares.
+    commit_at(&mut agent, &later[2], 30);
+
+    let items = take_raw_records(&mut consumer);
+    let versions: Vec<u64> = items.iter().map(|item| item.0[0] & 0xFF).collect();
+    assert_eq!(
+        versions,
+        [RECORD_VERSION, RECORD_VERSION, RECORD_VERSION_5].map(u64::from)
+    );
+    assert_eq!((items[0].2, items[1].2), (None, None));
+    assert_eq!(
+        items[2].2,
+        Some(PublishSampling::new(Sampling::All, SamplingClass::RootSelected).unwrap())
+    );
+    assert_eq!(
+        agent.sampling_evidence_counts(),
+        Some(SamplingEvidenceCounts {
+            missing_or_ambiguous: 2,
+            ..SamplingEvidenceCounts::default()
+        })
+    );
+}
+
 #[test]
 fn sampling_evidence_counters_are_checked_on_overflow() {
     let mut counts = SamplingEvidenceCounts {
