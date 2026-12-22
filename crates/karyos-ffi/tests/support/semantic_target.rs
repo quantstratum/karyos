@@ -67,25 +67,39 @@ pub enum Contract {
     Unextended,
 }
 
-/// Reads the eligibility marker of a FORMAT.md.
+/// Reads the eligibility marker of a FORMAT.md: its third line, blank in an
+/// unextended text.
 ///
 /// # Errors
 ///
-/// A marker of another version, elsewhere than on the third line, or given
-/// twice: never read as an unextended text.
+/// Any other third line, or a comment line after it: a marker indented,
+/// misspelled, misplaced, given twice or of another version is never read as
+/// an unextended text.
 pub fn contract_of(format: &str) -> Result<Contract, String> {
-    let marked: Vec<(usize, &str)> = format
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| line.starts_with("<!--") && line.contains(MARKER_NAME))
-        .collect();
-    match marked.as_slice() {
-        [] => Ok(Contract::Unextended),
-        [(2, line)] if *line == MARKER => Ok(Contract::Held),
-        other => Err(format!(
-            "FORMAT.md's ledger marker is not `{MARKER}` on line 3: {other:?}"
-        )),
+    let third = format.lines().nth(2).unwrap_or_default();
+    let contract = match third {
+        MARKER => Contract::Held,
+        blank if blank.trim().is_empty() => Contract::Unextended,
+        other => {
+            return Err(format!(
+                "FORMAT.md:3: `{other}` is neither `{MARKER}` nor blank"
+            ));
+        }
+    };
+    let comment = |line: &str| line.trim_start().starts_with("<!--");
+    let mut later = format.lines().enumerate().skip(3);
+    if let Some((at, line)) = later.find(|(_, line)| comment(line)) {
+        return Err(format!("FORMAT.md:{}: `{line}` after line 3", at + 1));
     }
+    // The marker on line 1 or 2 is misplaced too.
+    if format
+        .lines()
+        .take(2)
+        .any(|line| line.contains(MARKER_NAME))
+    {
+        return Err(format!("`{MARKER}` is not on line 3 of FORMAT.md"));
+    }
+    Ok(contract)
 }
 
 /// The tagged source of a core release, as far as a semantic runner and the
@@ -1727,8 +1741,9 @@ pub fn gate(inputs: &GateInputs<'_>) -> Result<Verdict, TargetError> {
 ///
 /// # Errors
 ///
-/// `driver-matrix` for a driver with no run or two, or runs that differ in
-/// more than the driver; else the first error of [`gate`].
+/// `driver-matrix` for a driver with no run or two, one driver (revision and
+/// artifact) under two kinds, or runs that differ in more than the driver;
+/// else the first error of [`gate`].
 pub fn gate_drivers(required: &[&str], runs: &[GateInputs<'_>]) -> Result<Verdict, TargetError> {
     let matrix = |detail: String| fail("driver-matrix", detail);
     let kinds: Vec<&str> = runs
@@ -1758,15 +1773,23 @@ pub fn gate_drivers(required: &[&str], runs: &[GateInputs<'_>]) -> Result<Verdic
                 pin.core_release.clone(),
             ),
             (pin.protocol, pin.suite.clone(), pin.manifest.clone()),
+            pin.sources.clone(),
         )
     };
     let mut verdict = Err(matrix("no driver is required".to_owned()));
-    for run in runs {
+    for (at, run) in runs.iter().enumerate() {
         let driver = &run.claim.driver;
         let is_digest =
             driver.artifact.len() == 64 && driver.artifact.bytes().all(|b| b.is_ascii_hexdigit());
         if driver.revision.trim().is_empty() || !is_digest {
             return Err(matrix(format!("{driver:?} is not identified")));
+        }
+        // Not the digest alone: two revisions may build the same bytes.
+        if runs[..at].iter().any(|other| {
+            let other = &other.claim.driver;
+            (&other.revision, &other.artifact) == (&driver.revision, &driver.artifact)
+        }) {
+            return Err(matrix(format!("{driver:?} is another kind's driver too")));
         }
         if shared(run) != shared(&runs[0]) {
             return Err(matrix(
@@ -1866,6 +1889,9 @@ fn read_report(
     let lines = report.strip_prefix(&head(inputs)).ok_or_else(|| {
         bad("its first two lines are not the pinned identity and step".to_owned())
     })?;
+    if lines.contains('\r') || !(lines.is_empty() || lines.ends_with('\n')) {
+        return Err(bad("a line does not end with one line feed".to_owned()));
+    }
     let mut plan = Vec::new();
     let mut outcomes = BTreeMap::new();
     for line in lines.lines() {
@@ -1881,6 +1907,10 @@ fn read_report(
             [id, "failed", reason] => (id, SemanticOutcome::Failed(unquote(reason).map_err(bad)?)),
             _ => return Err(bad(format!("`{line}` is no outcome line"))),
         };
+        // One form only: what the runner writes, with no comment or spacing.
+        if line != format!("{id} {}", report_outcome(&outcome)) {
+            return Err(bad(format!("`{line}` is not written as an outcome line")));
+        }
         plan.push((*id).to_owned());
         outcomes.insert((*id).to_owned(), outcome);
     }

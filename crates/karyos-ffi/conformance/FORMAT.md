@@ -26,9 +26,12 @@ runs the ops as a minimal binding over the C ABI.
 - This file's third line, `<!-- semantic-target-ledger: 1 -->`, says that
   the suite holds the contract of Semantic target ledger, below, and its
   version. A suite whose own FORMAT.md has no such line is unextended:
-  nothing of that section applies to a run pinned to it. The marker
-  anywhere else, twice, or of a version the reader does not know is a
-  failure, never an unextended suite.
+  nothing of that section applies to a run pinned to it. Its third line
+  is then blank, as in every release before the marker. Any other third
+  line, and any line after it that starts, past its whitespace, with
+  `<!--`, is a failure and never an unextended suite: a marker indented,
+  misspelled, misplaced, given twice or of a version the reader does not
+  know.
 - `scenarios/*.kcs`: one scenario per file, UTF-8, read line by line. A
   file in `scenarios/` with another extension is a failure.
 - `index.txt`: the coverage map from the §13 contract rows to scenario
@@ -996,7 +999,7 @@ once and none empty; a list is one string of names separated by spaces.
 | `binding` | `name`, `spec` (the path of its SPEC), `revision` (the SPEC's) |
 | `target` | `suite` (its hash), `core`, `protocol`, `platform` |
 | `steps` | no field: the delivery steps it covers, ascending |
-| `feature` | `name`; `ships`, the step from which the binding ships its surface; `absent`, the clause that permits its absence before that step, or at every step without one. One of the two at least |
+| `feature` | `name`; `ships`, the step from which the binding ships its surface; `absent`, the clause that permits its absence before that step, or at every step without one. One of the two at least. A binding must name `ships` for every feature whose surface it ships (below) |
 | `row` | `name`; its index disposition, one of `scenarios` (the ids in the index's order), `pending` (the issue's number) and `outside` (the file under `crates/karyos-ffi/` and the test the index names); `behaviours`, or `none` with the reason it holds no obligation above the C ABI |
 | `behaviour` | `id`, `row`, `step` (the first at which it is owed), `clause` (of the SPEC), `features` (`none`, or those that must all be offered, with `absence`, the clause that permits their absence); `scenarios`, the semantic scenarios that prove it, or `uncovered` with the reason the suite holds none |
 | `scenario` | `id`; one of `covers` (the behaviours a semantic scenario proves), `tied` (the behaviours whose C ABI control an ABI layer scenario is) and `abi-only` (the reason it has no meaning above the C ABI) |
@@ -1007,6 +1010,12 @@ scenario names behaviours of its own row only, and a behaviour and the
 scenarios that cover it name each other. A clause is `section <n>`, the
 heading `## <n>.` of the SPEC, or the first cell of a row of one of its
 tables.
+
+**A shipped surface must name `ships`.** Without it the entry permits the
+absence at every step, and check 6 cannot tell that the binding ships the
+surface: its behaviours would read `feature-absent` and no error would
+show. Only the review of the manifest against the binding SPEC catches
+that, so the review checks each feature that has no `ships`.
 
 The `call` scenarios of the rows `reentrant poll` and `bounded poll stops on
 callback failure` are never `abi-only`: ADR-0067 makes their contract every
@@ -1087,11 +1096,25 @@ claim from the ledger alone. Besides the errors above it fails with:
 | Error | Fails when |
 | --- | --- |
 | `pin-source`, `diagnostic-only` | The suite is not eligible (above) |
-| `gate-input` | An input is missing, unreadable, over 1 MiB, or a ledger of an unknown version |
+| `gate-input` | An input is missing or unreadable, the report or the ledger is over 1 MiB, or the ledger is of an unknown version |
 | `evidence` | A clause the manifest names is not in the SPEC, or the test of an `outside` row is not in the release's source. No result is taken from that test |
-| `report` | The report is not of this run: its first lines, its scenarios, or an outcome the step, features and ABI version do not allow |
+| `report` | The report is not written as below, or is not of this run: its first lines, its scenarios, or an outcome the step, features and ABI version do not allow |
 | `ledger` | The ledger differs from the one derived |
-| `driver-matrix` | A driver the binding SPEC requires, such as the released and the nightly one, has no report and ledger of its own, or the runs differ in more than the driver |
+| `driver-matrix` | A driver the binding SPEC requires, such as the released and the nightly one, has no report and ledger of its own, two of them record the same revision and artifact digest, or the runs differ in more than the driver: in the binding build, platform, step, core release, suite, manifest or the digest of any validation source |
+
+The report the gate takes is the two lines of Reporting, then one line
+for each semantic scenario in the suite's order: its id, one space and
+its outcome, with nothing before or after and no comment. A failure is
+`failed "<reason>"`, one quoted string of one line, with the file and line
+of the step in the reason. Every line ends with one line feed.
+
+A driver is its revision and its artifact digest. One driver is never
+both the released and the nightly one, so while the main branch still is
+the released commit and builds the same artifact, the claim waits. The
+digest alone does not decide: two revisions that build the same bytes are
+two drivers, each with a run of its own. The gate cannot see that a run
+recorded under two revisions was one run; the provisioning that records
+the revision answers for it.
 
 A ledger marked `static-validation` fails every claim with `static-only`.
 No failure is reduced to a warning.
@@ -1110,8 +1133,7 @@ SPEC gives the clause and the step.
 | `cluster.resend.late.redirect` | cluster client | `cluster.delayed.redirects` | `op.cluster.delayed.redirects` |
 | `cluster.resend.late.standby` | cluster client | `cluster.delayed.standby` | `op.cluster.delayed.standby` |
 | `cluster.resend.late.no.leader` | cluster client | `cluster.delayed.no.leader` | `op.cluster.delayed.no.leader` |
-| `cluster.close.twice` | double close | `cluster.double.close` | `op.cluster.close.twice` |
-| `cluster.closed.refused` | cluster client | none in its row | `op.cluster.double.close` |
+| `cluster.close.twice` | double close | `cluster.double.close` | `op.cluster.double.close` |
 | `cluster.statuses.typed` | typed status codes | `cluster.typed.statuses` | `op.cluster.typed.statuses` |
 | `cluster.handler.reentrant` | reentrant poll | `cluster.poll.reentrant` | none yet |
 | `cluster.handler.failure` | bounded poll stops on callback failure | `cluster.poll.bounded` | none yet |

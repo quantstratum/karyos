@@ -14,7 +14,7 @@
 abi version: abi.version op.library.version
 typed status codes: abi.version.null status.text handle.wrong.kind publication.typed.statuses publication.timed.offer stream.schedule.refused subscription.options.typed.statuses offer.options.typed.statuses conflated.typed.statuses archive.typed.statuses publication.concurrent outcomes.typed.statuses conflated.client.view op.publication.concurrent op.outcomes publication.roles.typed.statuses subscription.as.typed.statuses publication.admission.typed.statuses cluster.typed.statuses op.cluster.typed.statuses
 use after close: handle.use.after.close publication.use.after.close claim.use.after.close op.use.after.close op.parent.close
-double close: handle.double.close claim.double.commit op.double.close op.conflated cluster.double.close op.cluster.close.twice
+double close: handle.double.close claim.double.commit op.double.close op.conflated cluster.double.close op.cluster.double.close
 older protocol version refused at admission: op.connect.refused op.connect.other.version
 reentrant poll: subscription.poll.reentrant cluster.poll.reentrant
 bounded poll stops on callback failure: subscription.poll.bounded cluster.poll.bounded
@@ -73,7 +73,7 @@ stream cap: op.stream.cap
 # polled late routed to the leader and cluster followed at the poll. Each
 # `call` scenario has a semantic counterpart, `op.cluster.*` (karyos#1475;
 # ADR-0139), which every binding with a Cluster client runs.
-cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader op.cluster.double.close op.cluster.retry.outcomes op.cluster.unknown.not.resubmitted op.cluster.leader.generation op.cluster.delayed.redirects op.cluster.delayed.standby op.cluster.delayed.no.leader
+cluster client: cluster.retry.outcomes cluster.unknown.not.resubmitted cluster.leader.generation cluster.delayed.redirects cluster.delayed.standby cluster.delayed.no.leader op.cluster.retry.outcomes op.cluster.unknown.not.resubmitted op.cluster.leader.generation op.cluster.delayed.redirects op.cluster.delayed.standby op.cluster.delayed.no.leader
 # Not a §13 row of its own: what a poll reports besides its messages
 # (karyos#1455; feature poll-report, ABI 0.1.10). An overrun of a
 # karyos:ipc reader of the provided driver, rejoined and closed by its

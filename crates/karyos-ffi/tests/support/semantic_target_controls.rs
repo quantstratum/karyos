@@ -63,6 +63,10 @@ struct Fixture {
     linked: Linked,
     claim: Claim,
     offered: Vec<&'static str>,
+    /// The provisioning of each offered feature, and the reason of each
+    /// absent one.
+    provisioning: &'static str,
+    reason: &'static str,
     /// The manifest's text with its placeholders.
     manifest: Option<String>,
     spec: BindingSpec,
@@ -111,6 +115,8 @@ impl Fixture {
             } else {
                 Vec::new()
             },
+            provisioning: "transport neutral",
+            reason: "the fixture lacks it",
             manifest: Some(include_str!("../fixtures/semantic-manifest.txt").to_owned()),
             spec: BindingSpec {
                 path: "fixtures/semantic-binding-spec.md".to_owned(),
@@ -247,12 +253,12 @@ impl Fixture {
             FEATURES
                 .iter()
                 .filter(|name| offered(name))
-                .map(|name| ((*name).to_owned(), "transport neutral".to_owned()))
+                .map(|name| ((*name).to_owned(), self.provisioning.to_owned()))
                 .collect(),
             FEATURES
                 .iter()
                 .filter(|name| !offered(name))
-                .map(|name| ((*name).to_owned(), "the fixture lacks it".to_owned()))
+                .map(|name| ((*name).to_owned(), self.reason.to_owned()))
                 .collect(),
         )
         .unwrap()
@@ -386,6 +392,15 @@ fn the_ledger_marker_is_read_from_the_third_line_only() {
         text(&[first, second, MARKER, MARKER]),
         text(&[first, second, &later]),
         text(&[first, second, &format!("{MARKER} ")]),
+        text(&[first, second, &format!("  {MARKER}")]),
+        text(&[first, second, "", &format!("\t{MARKER}")]),
+        text(&[first, second, "<!-- semantic-target-ledgr: 1 -->"]),
+        text(&[first, second, "<!-- semantic_target_ledger: 1 -->"]),
+        text(&[first, second, "<-- semantic-target-ledger: 1 -->"]),
+        text(&[first, second, "semantic-target-ledger: 1"]),
+        text(&[first, second, "", "<!-- semantic-target-ledgr: 1 -->"]),
+        text(&[first, MARKER, second]),
+        text(&[first, MARKER, "", "# T"]),
     ] {
         assert!(contract_of(&broken).is_err(), "{broken}");
     }
@@ -403,7 +418,7 @@ fn a_claim_is_covered_only_where_every_due_behaviour_passed() {
         assert_eq!(names(&evidence.errors), Vec::<&str>::new(), "{step}");
         assert_eq!(fixture.gate(&evidence), Ok(Verdict::Covered), "{step}");
         // One outcome line for each semantic scenario, none for a call.
-        assert_eq!(evidence.report.lines().count(), 2 + 41 + HANDLERS.len());
+        assert_eq!(evidence.report.lines().count(), 2 + 40 + HANDLERS.len());
         assert!(
             evidence
                 .ledger
@@ -439,7 +454,7 @@ fn the_suite_covers_every_cluster_behaviour_but_the_handlers() {
         execute_via_reference_adapter(entry, &statuses, &live)
     }));
     let clustered = executed.iter().filter(|id| id.starts_with("op.cluster."));
-    assert_eq!(clustered.count(), 9);
+    assert_eq!(clustered.count(), 8);
     assert_eq!(names(&evidence.errors), ["uncovered-obligation"]);
     let mut handlers = HANDLERS.map(|(behaviour, ..)| behaviour);
     let mut uncovered: Vec<&str> = evidence.errors[0].detail.split(' ').collect();
@@ -632,6 +647,64 @@ fn a_manifest_that_is_not_the_suites_ends_the_run() {
     assert_eq!(fixture.refused().name, "manifest-entry");
 }
 
+/// Control 3, what each entry repeats of the index, and its layer.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn a_row_and_a_scenario_are_repeated_as_the_suite_has_them() {
+    let refused = |from: &str, to: &str| Fixture::at("B1").with_manifest(from, to).refused();
+    // Another order, another issue, another test, another kind.
+    for (from, to) in [
+        (
+            "scenarios=\"abi.version op.library.version\"",
+            "scenarios=\"op.library.version abi.version\"",
+        ),
+        ("pending=1475", "pending=1474"),
+        (
+            "outside=\"src/abi/tests.rs a_sub",
+            "outside=\"src/abi/tests.rs another_sub",
+        ),
+        ("pending=1475", "outside=\"src/abi/tests.rs a_test\""),
+    ] {
+        let error = refused(from, to);
+        assert_eq!(error.name, "manifest-drift", "{to}: {error:?}");
+        assert!(error.detail.contains("in the index, not as"), "{error:?}");
+    }
+
+    // Entries that agree with each other and not with the layer.
+    let covers = Fixture::at("B1")
+        .with_manifest(
+            "scenarios=\"op.double.close\"",
+            "scenarios=\"op.double.close handle.double.close\"",
+        )
+        .with_manifest(
+            "scenario id=handle.double.close tied=",
+            "scenario id=handle.double.close covers=",
+        );
+    let put_aside = |entry: &str| {
+        Fixture::at("B1")
+            .with_manifest("scenarios=\"op.double.close\"", "uncovered=\"no scenario\"")
+            .with_manifest("scenario id=op.double.close covers=\"close.twice\"", entry)
+    };
+    for (fixture, detail) in [
+        (covers, "`handle.double.close` has no disposition"),
+        (
+            put_aside("scenario id=op.double.close tied=\"close.twice\""),
+            "`op.double.close` covers no behaviour",
+        ),
+        (
+            put_aside("scenario id=op.double.close abi-only=\"C\""),
+            "`op.double.close` covers no behaviour",
+        ),
+    ] {
+        let error = fixture.refused();
+        assert_eq!(error.name, "manifest-entry");
+        assert!(error.detail.contains(detail), "{error:?}");
+    }
+}
+
 /// Control 4: the double close row passes a semantic scenario, and the
 /// Cluster behaviour of the same row has none.
 #[test]
@@ -641,11 +714,11 @@ fn a_manifest_that_is_not_the_suites_ends_the_run() {
 )]
 fn a_passing_scenario_covers_no_other_behaviour_of_its_row() {
     let mut fixture = Fixture::covered_at("B4");
-    let id = "op.cluster.close.twice";
+    let id = "op.cluster.double.close";
     fixture
         .release
         .suite
-        .retain(|(path, _)| path != "scenarios/op-cluster-close-twice.kcs");
+        .retain(|(path, _)| path != "scenarios/op-cluster-double-close.kcs");
     fixture.edit_index(|index| swap(&index, &format!(" {id}"), ""));
     fixture.edit_manifest(|text| {
         let text = swap(&text, &format!(" {id}\""), "\"");
@@ -673,6 +746,79 @@ fn a_passing_scenario_covers_no_other_behaviour_of_its_row() {
         fixture.gate(&evidence).unwrap_err().name,
         "uncovered-obligation"
     );
+}
+
+/// Rule 7: a behaviour needs every scenario mapped to it to pass, and one
+/// that reports `later`, `skipped` or `unsupported` leaves it uncovered.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn a_due_behaviour_needs_every_scenario_of_its_own_to_pass() {
+    let uncovered = |fixture: &Fixture, behaviour: &str, outcome: &str| {
+        let evidence = complete(fixture.run());
+        assert!(
+            evidence.report.contains(&format!("\n{outcome}\n")),
+            "{outcome}"
+        );
+        assert_eq!(
+            names(&evidence.errors),
+            ["uncovered-obligation"],
+            "{outcome}"
+        );
+        assert_eq!(evidence.errors[0].detail, behaviour, "{outcome}");
+        assert!(
+            line(&evidence.ledger, &format!("behaviour {behaviour} "))
+                .contains(" state due uncovered")
+        );
+        assert_eq!(
+            fixture.gate(&evidence).unwrap_err().name,
+            "uncovered-obligation"
+        );
+    };
+    // Two scenarios: op.double.close passes and op.conflated does not run.
+    let two = Fixture::covered_at("B1")
+        .with_manifest(
+            "scenarios=\"op.double.close\"",
+            "scenarios=\"op.double.close op.conflated\"",
+        )
+        .with_manifest(
+            "scenario id=op.conflated covers=\"conflated.close.twice\"",
+            "scenario id=op.conflated covers=\"conflated.close.twice close.twice\"",
+        );
+    assert!(
+        complete(two.run())
+            .report
+            .contains("\nop.double.close passed\n")
+    );
+    uncovered(&two, "close.twice", "op.conflated unsupported conflation");
+
+    // Owed at B1, with one scenario, which is since B2.
+    let later = Fixture::covered_at("B1").with_manifest(
+        "behaviour id=clock.monotonic.held row=\"clocks\" step=B2",
+        "behaviour id=clock.monotonic.held row=\"clocks\" step=B1",
+    );
+    uncovered(&later, "clock.monotonic.held", "op.clock.monotonic later");
+
+    // Owed whatever the features, with one scenario, which needs one.
+    let unsupported = Fixture::covered_at("B1").with_manifest(
+        "features=\"embedded-driver conflation\" absence=\"section 5\" scenarios=\"op.conflated\"",
+        "features=none scenarios=\"op.conflated\"",
+    );
+    uncovered(
+        &unsupported,
+        "conflated.close.twice",
+        "op.conflated unsupported conflation",
+    );
+
+    // One scenario, for an ABI version the pinned release does not have.
+    let mut skipped = Fixture::covered_at("B1");
+    skipped.edit_file("scenarios/op-double-close.kcs", |text| {
+        swap(&text, "\nabi 0.1\n", "\nabi 0.2\n")
+    });
+    skipped.pin_all();
+    uncovered(&skipped, "close.twice", "op.double.close skipped");
 }
 
 /// Control 5.
@@ -1253,6 +1399,113 @@ fn a_callback_contract_is_never_put_aside() {
     assert_eq!(fixture.refused().name, "feature-provision");
 }
 
+/// Check 6: what a run says of its features.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn a_feature_is_provisioned_on_its_floor_or_absent_with_a_reason() {
+    let refused = |fixture: &Fixture, detail: &str| {
+        let error = fixture.refused();
+        assert_eq!(error.name, "feature-provision");
+        assert!(error.detail.contains(detail), "{error:?}");
+    };
+    let mut fixture = Fixture::covered_at("B4");
+    fixture.provisioning = " ";
+    refused(&fixture, "`cluster` is offered and not provisioned");
+
+    let mut fixture = Fixture::covered_at("B1");
+    fixture.reason = " ";
+    refused(&fixture, "is absent with no reason");
+
+    // poll-report needs ABI 0.1.10.
+    let mut fixture = Fixture::covered_at("B1");
+    fixture.offered = vec!["poll-report"];
+    assert!(matches!(fixture.run(), Run::Complete { .. }));
+    let declared = b"abi_version=0.1.9\n".to_vec();
+    fixture
+        .release
+        .sources
+        .insert(VERSION_SOURCE.to_owned(), declared);
+    fixture.linked.abi = [0, 1, 9];
+    fixture.pin_all();
+    refused(&fixture, "`poll-report` is offered below its ABI floor");
+}
+
+/// The bound of the manifest, the report and the ledger: 1 MiB, inclusive.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn evidence_over_its_bound_is_refused() {
+    const BOUND: usize = 1024 * 1024;
+    let padded = |text: &str, length: usize| {
+        let mut text = text.to_owned();
+        text.extend(std::iter::repeat_n('\n', length - text.len()));
+        text
+    };
+    let mut fixture = Fixture::covered_at("B1");
+    let evidence = complete(fixture.run());
+    for (length, report, ledger) in [
+        (BOUND, "report", "ledger"),
+        (BOUND + 1, "gate-input", "gate-input"),
+    ] {
+        let long = Evidence {
+            report: padded(&evidence.report, length),
+            ..evidence.clone()
+        };
+        assert_eq!(fixture.gate(&long).unwrap_err().name, report);
+        let long = Evidence {
+            ledger: padded(&evidence.ledger, length),
+            ..evidence.clone()
+        };
+        assert_eq!(fixture.gate(&long).unwrap_err().name, ledger);
+    }
+    let text = String::from_utf8(fixture.manifest_bytes().unwrap()).unwrap();
+    fixture.manifest = Some(padded(&text, BOUND));
+    fixture.pin_all();
+    assert!(matches!(fixture.run(), Run::Complete { .. }));
+    fixture.manifest = Some(padded(&text, BOUND + 1));
+    fixture.pin_all();
+    let error = fixture.refused();
+    assert_eq!(error.name, "manifest-entry");
+    assert!(error.detail.contains("over 1048576 bytes"), "{error:?}");
+}
+
+/// The report has one form, so two readers never disagree on a line.
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "reads the suite's files, which Miri's isolation forbids"
+)]
+fn a_report_line_is_written_one_way() {
+    let fixture = Fixture::covered_at("B1");
+    let evidence = complete(fixture.run());
+    let passed = "op.double.close passed\n";
+    let mut reports: Vec<String> = [
+        "op.double.close passed # by hand\n",
+        "op.double.close  passed\n",
+        " op.double.close passed\n",
+        "op.double.close passed \n",
+        "op.double.close\tpassed\n",
+        "op.double.close passed\r\n",
+        "op.double.close passed\n\n",
+    ]
+    .iter()
+    .map(|broken| swap(&evidence.report, passed, broken))
+    .collect();
+    reports.push(evidence.report.trim_end().to_owned());
+    for report in reports {
+        let altered = Evidence {
+            report,
+            ..evidence.clone()
+        };
+        assert_eq!(fixture.gate(&altered).unwrap_err().name, "report");
+    }
+}
+
 #[test]
 fn every_feature_is_offered_or_absent_once() {
     let all = |value: &str| -> BTreeMap<String, String> {
@@ -1374,6 +1627,36 @@ fn each_required_driver_needs_a_run_of_its_own() {
         assert_eq!(failed(&[one, inputs]), "driver-matrix");
     }
     assert_eq!(gate_drivers(&[], &[]).unwrap_err().name, "driver-matrix");
+
+    // One driver under both kinds, each with a ledger the gate accepts.
+    let mut same = released.clone();
+    same.claim.driver.kind = "nightly".to_owned();
+    let evidence = complete(same.run());
+    assert_eq!(same.gate(&evidence), Ok(Verdict::Covered));
+    let inputs = same.gate_inputs(&evidence, manifest.as_deref());
+    assert_eq!(failed(&[one, inputs]), "driver-matrix");
+    // Another revision that builds the same bytes is another driver.
+    same.claim.driver.revision = "nightly-revision".to_owned();
+    let evidence = complete(same.run());
+    let inputs = same.gate_inputs(&evidence, manifest.as_deref());
+    assert_eq!(
+        gate_drivers(&required, &[one, inputs]),
+        Ok(Verdict::Covered)
+    );
+
+    // Another validation source, which each run alone pins and passes.
+    let mut other_source = nightly.clone();
+    other_source
+        .release
+        .sources
+        .get_mut(HEADER_SOURCE)
+        .unwrap()
+        .push(b'\n');
+    other_source.pin_all();
+    let evidence = complete(other_source.run());
+    assert_eq!(other_source.gate(&evidence), Ok(Verdict::Covered));
+    let inputs = other_source.gate_inputs(&evidence, manifest.as_deref());
+    assert_eq!(failed(&[one, inputs]), "driver-matrix");
 }
 
 /// The Cluster counterparts over the Rust client's public API: a scenario
@@ -1391,7 +1674,7 @@ fn the_cluster_scenarios_hold_over_the_rust_client_and_catch_a_broken_one() {
         .into_iter()
         .filter(|scenario| scenario.id.starts_with("op.cluster."))
         .collect();
-    assert_eq!(semantic.len(), 9);
+    assert_eq!(semantic.len(), 8);
     for scenario in &semantic {
         assert_eq!(
             super::semantic_harness::derive_layer_from_steps(scenario),
@@ -1409,7 +1692,6 @@ fn the_cluster_scenarios_hold_over_the_rust_client_and_catch_a_broken_one() {
             .collect()
     };
     for (fault, by) in [
-        (Fault::CloseAnswersClosed, "close.twice"),
         (Fault::CloseAnswersClosed, "double.close"),
         (Fault::RefusalsLoseTheirName, "typed.statuses"),
         (Fault::OutcomesLoseTheirType, "retry.outcomes"),
