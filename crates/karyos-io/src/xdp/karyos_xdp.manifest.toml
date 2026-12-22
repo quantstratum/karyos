@@ -1,8 +1,8 @@
 # The provenance of karyos_xdp.bpf.o (ADR-0038), written by scripts/xdp-object.sh.
 [source]
-revision = "2c43318358b8af4180d2df6358b699c405cdb523"
+revision = "039c6efae3ad7966fd9588473b961af688f14885"
 crate = "bpf/karyos-xdp"
-lock_sha256 = "2ea439b5e4e1e35eefe814e6343f6d96ebee7bd426faff48b5d4947054ae2439"
+lock_sha256 = "01edd2ca5475bd925f611aec005e63af4b3143cb4b95a69c340238fb6906aa32"
 source_sha256 = "86f1957704b94adc5a1c3135a55ab0b82142fbb771a71c94d5ad4f7ea6f75c8c"
 
 [toolchain]
@@ -41,15 +41,15 @@ license = "Apache-2.0"
 program = "karyos_xdp"
 maps = "xsks: XSKMAP, 64 entries, key u32 queue index, value u32 socket; karyos_endpoints: HASH, 64 entries, key 20 bytes (family u8, pad u8, port [u8; 2] network order, addr [u8; 16]), value u8"
 
-# Two independent builds of the same revision, bit for bit equal. The two
-# of 2026-11-23 were of revision 95418636, whose manifest records them
-# (karyos#629; git history).
+# Two independent builds of the same revision, bit for bit equal. Earlier
+# reproductions are in git history: 2026-11-23 at revision 95418636
+# (karyos#629) and 2026-12-07 at revision 2c433183 (karyos#1438).
 [[reproduced]]
-machine = "xaskar (Docker, Linux 7.0.0-44-generic x86_64)"
-date = "2026-12-07"
+machine = "flumix (Docker, Linux 7.0.0-44-generic x86_64)"
+date = "2026-12-19"
 sha256 = "d77e87919e59752407f189ab1f246a3dface5acbc24d0a5b6b2ad61a60276a80"
 
 [[reproduced]]
-machine = "GitHub Actions ubuntu-24.04 (image 20261129.29.1, x86_64), the XDP object workflow, run 47826840122"
-date = "2026-12-07"
+machine = "GitHub Actions ubuntu-24.04 (image 20261129.29.1, x86_64), the XDP object workflow, run 50521622085"
+date = "2026-12-19"
 sha256 = "d77e87919e59752407f189ab1f246a3dface5acbc24d0a5b6b2ad61a60276a80"

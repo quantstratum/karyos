@@ -32,7 +32,9 @@ use karyos_client::{
     ClientConcurrentPublication, ClientPublication, ClientSubscription, ConflatedSubscription,
     GenerationLink, MessageLimit,
 };
-use karyos_protocol::cnc::{CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamKey};
+use karyos_protocol::cnc::{
+    CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamId, StreamKey,
+};
 use karyos_protocol::lanes::drr::{DrrConfig, MAX_LANES};
 use karyos_protocol::trace_hook::PublicationIdentity;
 use karyos_sys::broadcast::{BroadcastTransmitter, HEADER_LENGTH, broadcast};
@@ -43,8 +45,9 @@ use karyos_sys::counters::{Counter, CounterKeys, KIND_NONE};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{
     Conductor, DeadlineError, DeadlineReport, LogBuffer, LogBufferConfig, LossPolicy, Publication,
-    Role, SealReason, SealState,
+    PublicationMode, Role, SealReason, SealState,
 };
+use karyos_sys::sizing::TermLength;
 use karyos_sys::term::{Generation, TermId};
 #[cfg(target_os = "linux")]
 use karyos_sys::term_bytes::SharedTerms;
@@ -609,6 +612,105 @@ pub struct StreamConfig {
     pub conflation: Option<ConflationConfig>,
 }
 
+/// Publication mode of a local stream declared with
+/// [`EmbeddedDriver::declare_stream`] (karyos#1476).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalPublication {
+    /// One exclusive publication handle with a private cached tail.
+    Exclusive,
+    /// Up to `publishers` concurrent publication handles sharing the active
+    /// term's raw tail.
+    Concurrent {
+        /// Concurrent handles at once, at least 1.
+        publishers: u8,
+        /// Allow concurrent mode on `aarch64` without LSE, where `fetch_add`
+        /// is not a single instruction (SPEC.md §4, ADR-0012).
+        allow_non_lse: bool,
+    },
+}
+
+impl LocalPublication {
+    #[inline]
+    const fn into_publication_mode(self) -> PublicationMode {
+        match self {
+            Self::Exclusive => PublicationMode::Exclusive,
+            Self::Concurrent {
+                publishers,
+                allow_non_lse,
+            } => PublicationMode::Concurrent {
+                publishers,
+                allow_non_lse,
+            },
+        }
+    }
+}
+
+/// Configuration of one local stream for [`EmbeddedDriver::declare_stream`]
+/// (karyos#1476).
+///
+/// Every field type is reachable from `karyos` and `karyos-driver` without
+/// naming internal storage types. The driver draws `initial_term_id` at
+/// random and fixes `schedule_capacity` to `0`, because local streams refuse
+/// a schedule ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalStreamConfig {
+    /// Wire stream identifier written in every frame header.
+    pub stream_id: StreamId,
+    /// Session alias written in every frame header (`karyos:ipc` facade
+    /// requests resolve session `0`).
+    pub session_id: i32,
+    /// Lane of this stream's log buffer.
+    pub lane: Lane,
+    /// Length of every term in bytes: a power of two in `65_536..=1_073_741_824`.
+    pub term_length: u32,
+    /// Spare slots beyond the three rotation slots.
+    pub spare_slots: u8,
+    /// Subscriber registry capacity.
+    pub max_subscribers: u8,
+    /// Maximum frame bytes per fragment.
+    pub mtu: u32,
+    /// Maximum bytes one message may reserve (at most `term_length / 8`).
+    pub max_reserved: u32,
+    /// Commit deadline of claims in nanoseconds; at least `1`.
+    pub claim_deadline: u64,
+    /// Exclusive or concurrent publication mode.
+    pub publication: LocalPublication,
+    /// Allow offers while no subscriber is attached (SPEC.md §4).
+    pub allow_unconnected: bool,
+    /// What happens to a required subscriber whose client is lost
+    /// (SPEC.md §4 `on_required_loss`; quantstratum-docs:
+    /// `karyos/design/required-participant-loss.md`).
+    pub on_required_loss: LossPolicy,
+    /// Optional keyed conflation table, fed by a required subscriber.
+    pub conflation: Option<ConflationConfig>,
+}
+
+impl LocalStreamConfig {
+    fn try_into_stream_config(self) -> Result<StreamConfig, DriverError> {
+        let term_length =
+            TermLength::try_new(self.term_length).map_err(karyos_sys::error::SysError::from)?;
+        Ok(StreamConfig {
+            buffer: LogBufferConfig {
+                term_length,
+                spare_slots: self.spare_slots,
+                max_subscribers: self.max_subscribers,
+                mtu: self.mtu,
+                max_reserved: self.max_reserved,
+                initial_term_id: TermId::new(0),
+                lane: self.lane,
+                session_id: self.session_id,
+                stream_id: self.stream_id.get(),
+                publication: self.publication.into_publication_mode(),
+                claim_deadline: self.claim_deadline,
+                schedule_capacity: 0,
+            },
+            allow_unconnected: self.allow_unconnected,
+            on_required_loss: self.on_required_loss,
+            conflation: self.conflation,
+        })
+    }
+}
+
 /// Names a stream of one [`EmbeddedDriver`]. It is distinct from the wire
 /// `stream_id`: it carries the issuing driver's identity and a stream id
 /// that is never reused, so a handle from another driver, or to a removed
@@ -722,6 +824,18 @@ pub enum StreamState {
     Retiring,
     /// Freed: its buffer is gone.
     Freed,
+}
+
+/// Outcome of the seal half of retiring one lane stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneSeal {
+    /// Already marked retiring; nothing more to do.
+    AlreadyRetiring,
+    /// Sealed (or already sealed) and ready to finish retiring.
+    Sealed {
+        /// Whether this call transitioned the lane from `SealState::Active`.
+        was_active: bool,
+    },
 }
 
 /// A local stream (`add_stream`, `add_aggregate`) refuses a schedule ring:
@@ -1288,6 +1402,19 @@ impl<T: StreamTerms> Stream<T> {
     }
 }
 
+/// Test only (karyos#1479): debug-printable wrapper around a hook invoked
+/// right after `announce_image(..., false)` in `ImageEvent::Retiring`,
+/// after the image's lanes are sealed and before retirement completion.
+#[cfg(test)]
+struct RetireAnnounceProbe(Box<dyn FnMut() + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for RetireAnnounceProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RetireAnnounceProbe(..)")
+    }
+}
+
 /// Owns streams and clients and runs conductor duty on demand.
 #[derive(Debug)]
 pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
@@ -1405,6 +1532,11 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     /// fails, as a walker short of a spare slot does.
     #[cfg(test)]
     pub(crate) guard_lane_fault: Option<usize>,
+    /// Test only (karyos#1479): probe invoked right after
+    /// `announce_image(..., false)` in `ImageEvent::Retiring`, after the
+    /// image's lanes are sealed and before retirement completion.
+    #[cfg(test)]
+    after_retire_announce: Option<RetireAnnounceProbe>,
     /// The outcome ring or consumed cell of each binding grant not ended
     /// yet, by export: what its fetch grants. The walker's bound holds
     /// the same words until its last outcome record is written.
@@ -1896,6 +2028,8 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             guard_senders: crate::guard_ack::GuardSenders::new(config.max_guard_senders),
             #[cfg(test)]
             guard_lane_fault: None,
+            #[cfg(test)]
+            after_retire_announce: None,
             binding_exports: Vec::new(),
             // Validated above: the product fits.
             net_owned: Vec::with_capacity(config.network.map_or(0, |network| {
@@ -2211,20 +2345,36 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         )
     }
 
-    /// Seals one lane stream with `seal` and marks it retiring, once,
-    /// reporting `close` to clients.
-    pub(crate) fn retire_lane_with(
+    /// Seals one lane stream with `seal` if it is not already retiring,
+    /// without marking it retiring or emitting `PublicationClosed`.
+    fn seal_lane_for_retire(
         &mut self,
         stream: StreamHandle,
         seal: SealReason,
+    ) -> Result<LaneSeal, DriverError> {
+        let target = self.stream(stream)?;
+        if target.retiring {
+            return Ok(LaneSeal::AlreadyRetiring);
+        }
+        // A stream an earlier seal closed keeps that reason and was
+        // reported then.
+        let was_active = target.conductor.seal_state() == SealState::Active;
+        target.conductor.seal_with_reason(seal)?;
+        Ok(LaneSeal::Sealed { was_active })
+    }
+
+    /// Completes retirement of a lane stream sealed by
+    /// [`Self::seal_lane_for_retire`]: closes its feeder, abandons any
+    /// cutover, marks it retiring, counts it, and emits `PublicationClosed`
+    /// when `was_active`.
+    fn complete_lane_retire(
+        &mut self,
+        stream: StreamHandle,
+        was_active: bool,
         close: CloseReason,
     ) -> Result<(), DriverError> {
         let target = self.stream(stream)?;
         if !target.retiring {
-            // A stream an earlier seal closed keeps that reason and was
-            // reported then.
-            let was_active = target.conductor.seal_state() == SealState::Active;
-            target.conductor.seal_with_reason(seal)?;
             let key = target.key();
             let lane = target.config.lane;
             let image = target.image_registration();
@@ -2246,6 +2396,20 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     image,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Seals one lane stream with `seal` and marks it retiring, once,
+    /// reporting `close` to clients.
+    pub(crate) fn retire_lane_with(
+        &mut self,
+        stream: StreamHandle,
+        seal: SealReason,
+        close: CloseReason,
+    ) -> Result<(), DriverError> {
+        if let LaneSeal::Sealed { was_active } = self.seal_lane_for_retire(stream, seal)? {
+            self.complete_lane_retire(stream, was_active, close)?;
         }
         Ok(())
     }
@@ -3495,6 +3659,58 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// before anything else is validated; it is logged too.
     pub fn add_stream(&mut self, config: StreamConfig) -> Result<StreamHandle, DriverError> {
         self.add_local_stream(config, false)
+    }
+
+    /// Declares a local stream (control path: allocates its log buffer)
+    /// without naming internal storage types (karyos#1476).
+    ///
+    /// Its `initial_term_id` is drawn at random by the driver (SPEC §4,
+    /// initial state) and its `schedule_capacity` is fixed to `0`.
+    /// Validation, error precedence, error logging and lifecycle match
+    /// [`EmbeddedDriver::add_stream`].
+    ///
+    /// Consumers constructing [`LocalStreamConfig`] obtain `Lane` and
+    /// `StreamId` (and `ConflationConfig`, if used) from `karyos`, never
+    /// from `karyos-client` or internal storage crates.
+    ///
+    /// ```
+    /// use karyos_driver::{DriverError, EmbeddedDriver, LocalStreamConfig, StreamHandle};
+    ///
+    /// pub fn declare_local_stream(
+    ///     driver: &mut EmbeddedDriver,
+    ///     config: LocalStreamConfig,
+    /// ) -> Result<StreamHandle, DriverError> {
+    ///     driver.declare_stream(config)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriverError::Sys`] when `term_length` is not a power of two
+    /// in `65_536..=1_073_741_824` (logged before any random draw or state
+    /// change), and every configuration, duplicate, capacity or allocation
+    /// error of [`EmbeddedDriver::add_stream`]. No stream is added on error,
+    /// and the refusal is recorded in the error log.
+    pub fn declare_stream(
+        &mut self,
+        config: LocalStreamConfig,
+    ) -> Result<StreamHandle, DriverError> {
+        let key = [
+            u64::from(config.stream_id.get().cast_unsigned()),
+            u64::from(config.session_id.cast_unsigned()),
+        ];
+        match config.try_into_stream_config() {
+            Ok(stream_config) => self.add_local_stream(stream_config, false),
+            Err(error) => {
+                self.diagnostics.error(
+                    &mut self.counters,
+                    crate::diagnostics::ErrorCode::StreamConfigRejected,
+                    key,
+                    &error.to_string(),
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Tests: sets the next application trace point id the instance
@@ -6126,6 +6342,14 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         Ok(())
     }
 
+    /// Test only (karyos#1479): installs a probe invoked right after
+    /// `announce_image(..., false)` in `ImageEvent::Retiring`, after the
+    /// image's lanes are sealed and before retirement completion.
+    #[cfg(test)]
+    pub(crate) fn set_after_retire_announce(&mut self, probe: impl FnMut() + Send + 'static) {
+        self.after_retire_announce = Some(RetireAnnounceProbe(Box::new(probe)));
+    }
+
     /// Whether `handle`'s `lane` keeps a closed view's table for a
     /// recreation (tests).
     #[cfg(test)]
@@ -6393,6 +6617,23 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                     self.close_image_journals(slot);
                     let handle = self.net.as_ref().and_then(|net| net.image_aggregate(slot));
                     let endpoint = self.net.as_ref().and_then(|net| net.image_endpoint(slot));
+                    // Seal every valid, non-retiring lane before announcing
+                    // `ImageUnavailable`, so any client that polls the
+                    // broadcast and adopts the retirement immediately observes
+                    // the terminal seal and reason on every lane (karyos#1479).
+                    // Each lane is sealed at most once; retirement completion
+                    // and `PublicationClosed` follow `ImageUnavailable` in this
+                    // same duty step.
+                    let mut sealed: [Option<bool>; MAX_LANES] = [None; MAX_LANES];
+                    if let Some(handle) = handle {
+                        for (entry, stream) in sealed.iter_mut().zip(handle.streams()) {
+                            if let Ok(LaneSeal::Sealed { was_active }) =
+                                self.seal_lane_for_retire(stream, seal)
+                            {
+                                *entry = Some(was_active);
+                            }
+                        }
+                    }
                     if let (Some(handle), Some(endpoint)) = (handle, endpoint) {
                         // Announced while its streams still name the alias,
                         // and in the step that retires its lanes, in which
@@ -6405,9 +6646,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                         // `a_retired_images_unavailable_precedes_the_refusal_of_its_lanes`
                         // holds that, not the order within this arm.
                         self.announce_image(endpoint, &handle, false);
+                        #[cfg(test)]
+                        if let Some(probe) = self.after_retire_announce.as_mut() {
+                            (probe.0)();
+                        }
                     }
                     if let Some(handle) = handle {
-                        for stream in handle.streams() {
+                        for (entry, stream) in sealed.into_iter().zip(handle.streams()) {
                             // A conflated view of the image closes with a
                             // typed reason, marking no value stale (design
                             // (a)); the retire below closes the feeder.
@@ -6440,7 +6685,9 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                             if let Ok(lane) = self.stream(stream) {
                                 lane.closed_view = None;
                             }
-                            let _ = self.retire_lane_with(stream, seal, close);
+                            if let Some(was_active) = entry {
+                                let _ = self.complete_lane_retire(stream, was_active, close);
+                            }
                         }
                     }
                     if let Some(net) = &mut self.net {
@@ -7878,6 +8125,138 @@ mod tests {
         ));
         assert_eq!(counters.value(Event::CounterOverflows), 1);
     }
+
+    /// karyos#1479: the split lane retirement path seals active lanes
+    /// before retirement completion emits `PublicationClosed`, preserves a
+    /// presealed lane's first-writer reason without emitting
+    /// `PublicationClosed`, treats an already-retiring lane and an
+    /// idempotent second completion as no-ops without emitting or
+    /// recounting, and refuses a missing stream handle.
+    #[test]
+    fn split_lane_retirement_handles_active_presealed_retiring_and_missing_lanes() {
+        use karyos_protocol::cnc::{CloseReason, Event as DriverEvent};
+
+        let mut driver = EmbeddedDriver::new().unwrap();
+        let active = driver.add_stream(config(101)).unwrap();
+        let presealed = driver.add_stream(config(102)).unwrap();
+        let retiring = driver.add_stream(config(103)).unwrap();
+        let missing = StreamHandle {
+            driver: active.driver,
+            stream: u64::MAX,
+        };
+        let mut observer = driver.connect().unwrap();
+        observer.set_liveness(Duration::ZERO, Duration::from_secs(3600));
+        assert!(observed_work(&mut driver, &mut observer).is_empty());
+
+        // Pre-seal `presealed` with a distinct first-writer reason, and
+        // retire `retiring` ahead of time while holding a lease so
+        // `free_retired_streams` keeps it in `StreamState::Retiring`.
+        let _retiring_lease = driver.publication(retiring).unwrap();
+        driver
+            .stream(presealed)
+            .unwrap()
+            .conductor
+            .seal_with_reason(SealReason::ScheduleViolation)
+            .unwrap();
+        driver
+            .retire_lane_with(
+                retiring,
+                SealReason::StreamRemoved,
+                CloseReason::StreamRemoved,
+            )
+            .unwrap();
+        let _ = observed_work(&mut driver, &mut observer);
+        let removed_before = driver.counters.value(Event::StreamsRemoved);
+
+        // Phase 1: seal without completing retirement or emitting events.
+        assert_eq!(
+            driver
+                .seal_lane_for_retire(active, SealReason::EndOfStream)
+                .unwrap(),
+            LaneSeal::Sealed { was_active: true }
+        );
+        assert_eq!(
+            driver
+                .seal_lane_for_retire(presealed, SealReason::EndOfStream)
+                .unwrap(),
+            LaneSeal::Sealed { was_active: false }
+        );
+        assert_eq!(
+            driver
+                .seal_lane_for_retire(retiring, SealReason::EndOfStream)
+                .unwrap(),
+            LaneSeal::AlreadyRetiring
+        );
+        assert!(matches!(
+            driver.seal_lane_for_retire(missing, SealReason::EndOfStream),
+            Err(DriverError::UnknownStream { .. })
+        ));
+        assert_eq!(
+            driver.seal_reason(active).unwrap(),
+            Some(SealReason::EndOfStream)
+        );
+        assert_eq!(
+            driver.seal_reason(presealed).unwrap(),
+            Some(SealReason::ScheduleViolation)
+        );
+        assert_eq!(driver.stream_state(active), Ok(StreamState::Active));
+        assert_eq!(driver.stream_state(presealed), Ok(StreamState::Active));
+        assert_eq!(driver.counters.value(Event::StreamsRemoved), removed_before);
+        let _ = observer.poll(64, |_| {});
+        assert!(observer.take_events().next().is_none());
+
+        // Phase 2: complete retirement for the two newly sealed lanes.
+        driver
+            .complete_lane_retire(active, true, CloseReason::EndOfStream)
+            .unwrap();
+        driver
+            .complete_lane_retire(presealed, false, CloseReason::EndOfStream)
+            .unwrap();
+        assert!(matches!(
+            driver.complete_lane_retire(missing, true, CloseReason::EndOfStream),
+            Err(DriverError::UnknownStream { .. })
+        ));
+        assert_eq!(driver.stream_state(active), Ok(StreamState::Retiring));
+        assert_eq!(driver.stream_state(presealed), Ok(StreamState::Retiring));
+        assert_eq!(
+            driver.counters.value(Event::StreamsRemoved),
+            removed_before + 2
+        );
+        let _ = observer.poll(64, |_| {});
+        assert_eq!(
+            observer.take_events().collect::<Vec<_>>(),
+            [DriverEvent::PublicationClosed {
+                stream: StreamKey {
+                    stream_id: 101,
+                    session_id: 1,
+                },
+                lane: karyos_sys::frame::Lane::ZERO,
+                reason: CloseReason::EndOfStream,
+                image: 0,
+            }]
+        );
+
+        // Idempotent second completion on already-retiring lanes neither
+        // emits another `PublicationClosed` nor increments `StreamsRemoved`.
+        driver
+            .complete_lane_retire(active, true, CloseReason::EndOfStream)
+            .unwrap();
+        driver
+            .complete_lane_retire(presealed, true, CloseReason::EndOfStream)
+            .unwrap();
+        driver
+            .complete_lane_retire(retiring, true, CloseReason::EndOfStream)
+            .unwrap();
+        assert_eq!(driver.stream_state(active), Ok(StreamState::Retiring));
+        assert_eq!(driver.stream_state(presealed), Ok(StreamState::Retiring));
+        assert_eq!(driver.stream_state(retiring), Ok(StreamState::Retiring));
+        assert_eq!(
+            driver.counters.value(Event::StreamsRemoved),
+            removed_before + 2
+        );
+        let _ = observer.poll(64, |_| {});
+        assert!(observer.take_events().next().is_none());
+    }
 }
 
 #[cfg(test)]
@@ -7886,6 +8265,8 @@ mod aggregate_subscriber_tests;
 mod aggregate_tests;
 #[cfg(test)]
 mod initial_term_id_tests;
+#[cfg(test)]
+mod local_stream_config_tests;
 #[cfg(test)]
 mod shared_guard_tests;
 #[cfg(test)]

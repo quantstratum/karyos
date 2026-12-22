@@ -34,7 +34,7 @@ directory); `make raft-eval` runs `--locked` and fails otherwise
 | `protoc` (condition 5) | 3.9.0, the prebuilt binary bundled in `protobuf-build` 0.14.1 from crates.io (checksum pinned by `Cargo.lock`); `protoc-osx-x86_64` (SHA-256 `5baf2162793b6608f2361c083c53e276ea84c2ed2adcf400ec07bb524399f4dc`), on macOS aarch64 a native protoc 3.x is preferred (Homebrew's `protobuf@21`, libprotoc 3.21, then a 3.x `protoc` on `PATH`), then that x86_64 binary under Rosetta 2; with none of them `check.sh` fails and says how to get one, it never skips; `protoc-linux-x86_64` or `protoc-linux-aarch_64` on Linux. `PROTOC` overrides it (a path or a command on `PATH`, resolved to an absolute file). `check.sh` refuses anything but 3.1 or later in 3.x before building and prints the version, path and SHA-256 it used. A system `protoc` 4.x or later is refused by `raft-proto` |
 | Toolchain | the repository's `rust-toolchain.toml` (1.99.0) |
 | Advisories ignored here only (condition 4) | RUSTSEC-2024-0437 (`protobuf` 2.28.0), RUSTSEC-2025-0057 (`fxhash` 0.2.1) |
-| Advisory amended in (karyos#690) | RUSTSEC-2026-0543, see below |
+| Historical expired amendment (karyos#690, removed in karyos#1471) | RUSTSEC-2026-0543 (`chrono` 0.4.45). Expired no later than the C5 v3 comparison freeze and removed from `deny.toml`. Remains an open finding on the pinned graph. |
 
 ## Findings, `raft` 0.7.0 (karyos#678)
 
@@ -281,29 +281,49 @@ evaluation admission, never as a workspace waiver.
   `windows-link` (the last three only on wasm32 and Windows targets).
   Targets: every target; on the supported Linux and macOS ones it builds
   `chrono` and `iana-time-zone` (with `core-foundation-sys` on macOS).
-- **Why evaluation still needs it.** `openraft` and `openraft-macros` depend on `chrono` directly
-  and unconditionally, with no feature to turn it off. Removing it means
-  replacing or patching `openraft`, which would no longer be the admitted
-  baseline. The evaluation keeps the baseline and records the advisory as
-  a finding of the comparison and an input to the runtime admission (plan
-  issue 074).
-- **Isolation.** Only this workspace resolves it: no crate of the core
-  depends on `karyos-raft-eval`, and `make shipped-graph-check` refuses
-  `openraft`, `openraft-macros` and `openraft-rt` in every shipped graph.
-- **The exception.** `deny.toml` here ignores exactly RUSTSEC-2026-0543,
-  with this reason; the core's `deny.toml` is untouched.
-- **Provenance.** Codex agreed the route (process only) in ACS 77218;
-  the owner admitted the evaluation graph with `chrono`, evaluation scope
+- **Status (expired, karyos#1471).** This amendment is historical and
+  expired. Under karyos#959 (issuecomment-6976562162), the temporary
+  ignore ended at the first of three triggers. The C5 v3 comparison
+  manifest froze under quantstratum-docs#1070 at `16f57c50` on 2026-11-26,
+  and the comparison completed under karyos#691 on 2026-11-28. Expiry
+  therefore occurred no later than that independently known freeze,
+  without inferring that the freeze was necessarily the earliest trigger.
+- **Exception removed and open finding.** `eval/raft-candidates/deny.toml`
+  no longer ignores RUSTSEC-2026-0543, and no new exception is granted.
+  The CI `format` job runs `eval/raft-candidates/check-deny-policy.py`
+  against `eval/raft-candidates/deny.toml` and fails if RUSTSEC-2026-0543
+  returns, if the ignore list differs from the two condition 4 advisories,
+  or if `[advisories]` controls are weakened. Because
+  `eval/raft-candidates/Cargo.lock` still pins `openraft` and
+  `openraft-macros` at `0.10.0-alpha.37` with `chrono` 0.4.45,
+  RUSTSEC-2026-0543 remains an open finding on the evaluation graph.
+- **Why the evaluation baseline kept it.** `openraft` and
+  `openraft-macros` depend on `chrono` directly and unconditionally, with
+  no feature to turn it off. Removing it would require replacing or
+  patching `openraft`, which would no longer be the admitted baseline. The
+  evaluation kept that pinned baseline and recorded the advisory as a
+  finding of the comparison and an input to the runtime admission (plan
+  issue 074). Keeping this locked baseline serves historical reproduction
+  only and does not waive RUSTSEC-2026-0543 or grant permission to adopt
+  `openraft`.
+- **Isolation.** Only this unpublished evaluation workspace resolves
+  `chrono`, no crate of the core depends on `karyos-raft-eval`, and
+  `make shipped-graph-check` refuses `openraft`, `openraft-macros`,
+  `openraft-rt` and `karyos-raft-eval` in every shipped graph. The root
+  `deny.toml` has never ignored RUSTSEC-2026-0543.
+- **Provenance.** Codex agreed the route (process only) in ACS 77218. The
+  owner admitted the evaluation graph with `chrono`, evaluation scope
   only, in karyos#959 (issuecomment-6976562162).
 - **Upstream.** databendlabs/openraft#2387, "remove the chrono
-  dependency", merged to main on 2026-11-18 (closes #2384), is not yet
-  released: `openraft` 0.10.0 on crates.io still depends on `chrono`. This
-  stack keeps the admitted baseline, 0.10.0-alpha.37, and does not move to
-  0.10.0.
-- **Expiry.** The owner's admission, and with it the ignore, ends at the
-  first of: `openraft` dropping `chrono` (a release containing #2387,
-  expected 0.10.1, confirmed by an empty
-  `cargo tree -i chrono -e normal,build`); any change of the `openraft`
-  version, which re-reviews the advisory against the new graph rather
-  than carrying the ignore over; or the comparison's freeze (plan issue
-  062).
+  dependency", merged to main on 2026-11-18 (closes #2384), was not yet
+  released when the amendment was recorded, and `openraft` 0.10.0 on
+  crates.io still depended on `chrono`. This stack keeps the admitted
+  baseline, `0.10.0-alpha.37`, and does not move to `0.10.0`.
+- **Historical expiry terms.** The owner's admission, and with it the
+  ignore, ended at the first of `openraft` dropping `chrono` (a release
+  containing #2387, expected 0.10.1, confirmed by an empty
+  `cargo tree -i chrono -e normal,build`), any change of the `openraft`
+  version (re-reviewing the advisory against the new graph rather than
+  carrying the ignore over), or the comparison's freeze (plan issue 062).
+  Expiry occurred no later than the v3 manifest freeze at `16f57c50` on
+  2026-11-26.

@@ -29,10 +29,11 @@
 //! frame borrowed for the client to decode in place. Registering schemas
 //! in Archive manifests is not here: it follows with the Archive in M03.
 //!
-//! Internal to the Karyos workspace and unstable in alpha, with no
-//! compatibility promise. The supported API is the `karyos` facade,
-//! `karyos-client` and `karyos-archive`, and the C ABI of `karyos-ffi`
-//! under its own `0.y.z` rule.
+//! Internal to Karyos and unstable in alpha, with no compatibility or API
+//! promise. This crate is not part of the supported API, and any release
+//! may change or remove its API. See the
+//! [Karyos README](https://github.com/quantstratum/karyos#readme) for the
+//! supported API surface.
 
 #![forbid(unsafe_code)]
 
