@@ -244,9 +244,12 @@ mod tests {
     fn two_processes_read_one_scale() {
         if std::env::var_os("KARYOS_HOST_CLOCK_CHILD").is_some() {
             use std::io::Write as _;
-            let mut stdout = std::io::stdout();
-            writeln!(stdout, "child {}", host_monotonic_ns()).unwrap();
-            stdout.flush().unwrap();
+            // Write to stderr: libtest prefixes its test name on stdout only,
+            // so serial mode (RUST_TEST_THREADS=1) cannot corrupt this line
+            // (karyos#1495).
+            let mut stderr = std::io::stderr();
+            writeln!(stderr, "child:{}", host_monotonic_ns()).unwrap();
+            stderr.flush().unwrap();
             return;
         }
         let before = host_monotonic_ns();
@@ -261,12 +264,12 @@ mod tests {
             .unwrap();
         let after = host_monotonic_ns();
         assert!(output.status.success());
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let child: u64 = stdout
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let child: u64 = stderr
             .lines()
-            .find_map(|line| line.strip_prefix("child "))
+            .find_map(|line| line.strip_prefix("child:"))
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or_else(|| panic!("no child reading in {stdout}"));
+            .unwrap_or_else(|| panic!("no child reading in stderr: {stderr}"));
         assert!(
             before <= child && child <= after,
             "{before} {child} {after}"
