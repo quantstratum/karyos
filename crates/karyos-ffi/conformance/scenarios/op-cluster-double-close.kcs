@@ -1,0 +1,20 @@
+# A second op cluster.close after a successful one is ok (FORMAT.md,
+# Close; BIND-GO-CLOSE), and cluster.generation on a closed handle
+# answers closed.
+format 2
+id op.cluster.double.close
+abi 0.1
+covers "cluster client"
+since B0
+feature cluster
+
+op cluster.open
+expect ok cluster=$cluster
+op cluster.generation cluster=$cluster
+expect ok generation=0
+op cluster.close cluster=$cluster
+expect ok
+op cluster.close cluster=$cluster
+expect ok
+op cluster.generation cluster=$cluster
+expect status=closed

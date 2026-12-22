@@ -25,6 +25,8 @@ enum Kind {
     Claim,
     /// An Archive connection (`archive-replay`).
     Archive,
+    /// A Cluster client handle (`cluster`).
+    Cluster,
 }
 
 /// The Archive's control streams a runner's karyosd serves
@@ -235,6 +237,7 @@ impl Adapter {
                 Kind::Conflated => abi::conflated_close(handle),
                 Kind::Claim => abi::claim_abort(handle),
                 Kind::Archive => abi::archive_close(handle),
+                Kind::Cluster => abi::cluster_client_close(handle),
             };
             self.objects[index].closed = true;
         }
@@ -1198,6 +1201,37 @@ impl Adapter {
                 let index = args.object(name);
                 self.close(index, kind, op == "claim.abort", at)
             }
+            "cluster.open" => {
+                let options = abi::cluster_client_options();
+                let (status, cluster) = abi::cluster_client_open_sized(
+                    &options,
+                    u32::try_from(core::mem::size_of::<abi::ClusterClientOptions>()).unwrap(),
+                );
+                if status != 0 {
+                    return Answer::Status(self.name(status, at));
+                }
+                let handle = self.insert(Kind::Cluster, cluster, None);
+                Answer::Ok(results([("cluster", handle)]))
+            }
+            "cluster.close" => {
+                let index = args.object("cluster");
+                self.close(index, Kind::Cluster, false, at)
+            }
+            "cluster.generation" => {
+                let index = args.object("cluster");
+                if let Some(answer) = self.open(index, Kind::Cluster, at) {
+                    return answer;
+                }
+                let (status, generation) =
+                    abi::cluster_client_generation(self.objects[index].handle);
+                if status != 0 {
+                    return Answer::Status(self.name(status, at));
+                }
+                Answer::Ok(results([(
+                    "generation",
+                    Value::Integer(i128::from(generation)),
+                )]))
+            }
             other => panic!("{at}: this runner does not know op `{other}`"),
         }
     }
@@ -1243,6 +1277,7 @@ impl Adapter {
                 self.stop_replays_of(index);
                 abi::archive_close(handle)
             }
+            Kind::Cluster => abi::cluster_client_close(handle),
         };
         if status == 0 {
             self.objects[index].closed = true;
