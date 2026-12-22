@@ -6,13 +6,15 @@
 //!
 //! This module does not alter the ABI reference runner in `conformance.rs`,
 //! does not publish or adopt a cross-project manifest contract, and adds no
-//! `unsafe` code or dependencies.
+//! `unsafe` code or dependencies. Its manifest classes a whole index row,
+//! which ADR-0139 rule 6 does not allow a binding's: that contract is in
+//! `semantic_target.rs`, over the validation and selection here.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use crate::{
-    Expected, FEATURES, FORMATS, Layer, MAX_SCENARIOS, STEPS, Scenario, Value,
+    Expected, FEATURES, FORMATS, Layer, MAX_FILE_BYTES, MAX_SCENARIOS, STEPS, Scenario, Value,
     acquire_scenario_execution_guard, bind_step_arguments, check_index, check_step_results,
     feature_runs_on, parse_index, provision_local_semantic_variables, run_semantic_op_step, runs,
     suite_identity, suite_runs_on, try_parse_text,
@@ -816,11 +818,33 @@ fn parse_index_row_kinds(
 /// only a run can tell (a variable's value, a result) is not checked, nor is the
 /// width of an `op`'s integers or their type.
 pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
-    let mut sorted_files = source.files.clone();
-    sorted_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    validate_suite_staged(source).map_err(|(_, error)| error)
+}
 
+/// The check a suite fails, in the order FORMAT.md, Semantic target ledger
+/// runs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SuiteStage {
+    /// The file set, its bounds and the format marker.
+    File,
+    /// Every scenario, of both formats and layers, and the header's
+    /// status names.
+    Parse,
+    /// The ids and the index, both ways.
+    Index,
+}
+
+/// A suite's `FORMAT.md`, `index.txt` and scenario files.
+struct SuiteFiles<'a> {
+    index: &'a str,
+    scenarios: Vec<(&'a str, &'a [u8])>,
+}
+
+/// The file set, its bounds and the format marker, before any scenario is
+/// parsed.
+fn suite_files_of(files: &[(String, Vec<u8>)]) -> Result<SuiteFiles<'_>, String> {
     // Check for duplicate paths in the suite snapshot.
-    for pair in sorted_files.windows(2) {
+    for pair in files.windows(2) {
         if pair[0].0 == pair[1].0 {
             return Err(format!("duplicate suite file path `{}`", pair[0].0));
         }
@@ -831,12 +855,15 @@ pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
     let mut format_bytes: Option<&[u8]> = None;
     let mut index_bytes: Option<&[u8]> = None;
     let mut scenario_entries: Vec<(&str, &[u8])> = Vec::new();
-    for (path, bytes) in &sorted_files {
+    for (path, bytes) in files {
         match path.as_str() {
             "FORMAT.md" => format_bytes = Some(bytes.as_slice()),
             "index.txt" => index_bytes = Some(bytes.as_slice()),
             rel if rel.starts_with("scenarios/") => {
                 validate_scenario_path(rel)?;
+                if bytes.len() > MAX_FILE_BYTES {
+                    return Err(format!("{rel}: over {MAX_FILE_BYTES} bytes"));
+                }
                 scenario_entries.push((rel, bytes.as_slice()));
             }
             other => {
@@ -855,13 +882,6 @@ pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
     let index_bytes = index_bytes.ok_or_else(|| "suite is missing index.txt".to_owned())?;
     let index_text =
         std::str::from_utf8(index_bytes).map_err(|e| format!("index.txt is not UTF-8: {e}"))?;
-    let index = parse_index(index_text)?;
-    let index_row_kinds = parse_index_row_kinds(index_text, &index)?;
-
-    let statuses = parse_header_statuses(&source.header_text)?;
-    let header_sha256 = super::sha256::hex(source.header_text.as_bytes());
-    let suite_hash = suite_identity(&sorted_files);
-
     if scenario_entries.len() > MAX_SCENARIOS {
         return Err(format!(
             "suite has {} scenarios, over {MAX_SCENARIOS}",
@@ -872,8 +892,41 @@ pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
         return Err("suite has no scenarios".to_owned());
     }
 
-    let mut parsed_scenarios = Vec::with_capacity(scenario_entries.len());
-    for (rel_path, bytes) in &scenario_entries {
+    Ok(SuiteFiles {
+        index: index_text,
+        scenarios: scenario_entries,
+    })
+}
+
+/// The suite's hash, once its file set and bounds hold (FORMAT.md,
+/// Pinning): what a runner compares with its pin before it parses.
+pub fn suite_hash(source: &SuiteSource) -> Result<String, String> {
+    let mut sorted_files = source.files.clone();
+    sorted_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    suite_files_of(&sorted_files)?;
+    Ok(suite_identity(&sorted_files))
+}
+
+/// [`validate_suite`], with the check that failed.
+pub fn validate_suite_staged(source: &SuiteSource) -> Result<ValidatedSuite, (SuiteStage, String)> {
+    let mut sorted_files = source.files.clone();
+    sorted_files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let files = suite_files_of(&sorted_files).map_err(|error| (SuiteStage::File, error))?;
+    let (statuses, parsed_scenarios) =
+        parse_suite(source, &files).map_err(|error| (SuiteStage::Parse, error))?;
+    index_suite(source, &sorted_files, &files, statuses, parsed_scenarios)
+        .map_err(|error| (SuiteStage::Index, error))
+}
+
+/// The header's status names, and the suite's scenarios with their layers.
+type ParsedSuite = (BTreeMap<String, i32>, Vec<(Scenario, Layer)>);
+
+/// The header's status names, and every scenario parsed and checked
+/// statically.
+fn parse_suite(source: &SuiteSource, files: &SuiteFiles<'_>) -> Result<ParsedSuite, String> {
+    let statuses = parse_header_statuses(&source.header_text)?;
+    let mut parsed_scenarios = Vec::with_capacity(files.scenarios.len());
+    for (rel_path, bytes) in &files.scenarios {
         let text =
             std::str::from_utf8(bytes).map_err(|e| format!("{rel_path}: not valid UTF-8: {e}"))?;
         let scenario = try_parse_text(text, Path::new(rel_path), &statuses, |release, at| {
@@ -887,6 +940,22 @@ pub fn validate_suite(source: &SuiteSource) -> Result<ValidatedSuite, String> {
         validate_scenario_statically(&scenario, layer, &statuses)?;
         parsed_scenarios.push((scenario, layer));
     }
+
+    Ok((statuses, parsed_scenarios))
+}
+
+/// The index, checked both ways against the parsed scenarios.
+fn index_suite(
+    source: &SuiteSource,
+    sorted_files: &[(String, Vec<u8>)],
+    files: &SuiteFiles<'_>,
+    statuses: BTreeMap<String, i32>,
+    parsed_scenarios: Vec<(Scenario, Layer)>,
+) -> Result<ValidatedSuite, String> {
+    let index = parse_index(files.index)?;
+    let index_row_kinds = parse_index_row_kinds(files.index, &index)?;
+    let header_sha256 = super::sha256::hex(source.header_text.as_bytes());
+    let suite_hash = suite_identity(sorted_files);
 
     // Two-way index check over ALL scenarios (ABI + Semantic), preserving the
     // strict existing index mapping.

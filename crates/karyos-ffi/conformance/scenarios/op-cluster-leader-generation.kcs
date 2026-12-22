@@ -1,0 +1,46 @@
+# The semantic counterpart of cluster.leader.generation (karyos#1475;
+# ADR-0139): leader and generation changes are followed and reported. A
+# redirect resends the same request to the leader it names; a promoted
+# standby's announcement raises the generation, and an answer of the old
+# generation is then refused as stale.
+format 2
+id op.cluster.leader.generation
+abi 0.1
+covers "cluster client"
+since B4
+feature cluster
+
+op cluster.open leader=1 standby=34
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7
+expect ok
+op cluster.generation cluster=$cluster
+expect ok generation=1
+op cluster.submit cluster=$cluster
+expect ok to=1 sequence=0 attempt=0
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=0 reply="redirect" value=3
+expect ok
+op cluster.poll cluster=$cluster limit=2
+expect ok delivered=2 kinds="generation_changed,resend" sequence=0 attempt=1 to=3 identity=17
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="leader_changed" to=3
+op cluster.leader_changed cluster=$cluster leader=4 identity=34 generation=2
+expect ok
+op cluster.poll cluster=$cluster limit=2
+expect ok delivered=2 kinds="unknown,generation_changed" generation=2 value=1
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="leader_changed" to=4
+op cluster.generation cluster=$cluster
+expect ok generation=2
+op cluster.retry cluster=$cluster sequence=0
+expect ok to=4 sequence=0 attempt=2
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=2 reply="applied" generation=1
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="stale_generation" statuses="stale_generation" generation=1 value=2
+op cluster.replied cluster=$cluster epoch=7 sequence=0 attempt=2 reply="applied" identity=34 generation=2
+expect ok
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="completed" statuses="ok" reply="applied" sequence=0
+op cluster.close cluster=$cluster
+expect ok

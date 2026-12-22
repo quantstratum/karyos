@@ -1,5 +1,6 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- conformance-formats: 1 2 -->
+<!-- semantic-target-ledger: 1 -->
 
 # Conformance scenarios, formats 1 and 2
 
@@ -22,13 +23,25 @@ runs the ops as a minimal binding over the C ABI.
   `scripts/conformance-formats.sh` prints it, the libkaryos package
   records it in its MANIFEST, and `make lint-sync` fails when it differs
   from the reference runner's formats.
+- This file's third line, `<!-- semantic-target-ledger: 1 -->`, says that
+  the suite holds the contract of Semantic target ledger, below, and its
+  version. A suite whose own FORMAT.md has no such line is unextended:
+  nothing of that section applies to a run pinned to it. Its third line
+  is then blank, as in every release before the marker. Any other third
+  line, and any line after it that starts, past its whitespace, with
+  `<!--`, is a failure and never an unextended suite: a marker indented,
+  misspelled, misplaced, given twice or of a version the reader does not
+  know.
 - `scenarios/*.kcs`: one scenario per file, UTF-8, read line by line. A
   file in `scenarios/` with another extension is a failure.
 - `index.txt`: the coverage map from the §13 contract rows to scenario
   ids (Index, below).
 - The status names come from `../include/karyos.h` (`#define KARYOS_OK`,
-  `#define KARYOS_E_*`); a runner reads them from the header of the
-  library it tests, never from a copy.
+  `#define KARYOS_E_*`). A runner that drives the C ABI reads them from
+  the header of the library it tests, never from a copy. A semantic
+  runner (Pinning) tests no library: it reads them from the header in the
+  tagged source of its pinned core release, by its pinned digest
+  (Semantic target ledger, Validation sources).
 
 ## Lines and tokens
 
@@ -198,7 +211,8 @@ a failure.
   below. Its expectations are those of a binding, which need not equal
   the raw C answers: a second close is `ok` where the C ABI answers
   `KARYOS_E_CLOSED`. Every runner runs it, the reference runner through
-  its adapter.
+  its adapter. A semantic runner (Pinning) runs this layer alone, and
+  still validates the other (Semantic target ledger).
 
 ### Released headers
 
@@ -259,7 +273,7 @@ offers. The features are:
 | --- | --- |
 | `archive-replay` | An Archive the runner provides, and the replay ops: `archive.*`, `replay.subscribe` (Archive replays, below; Linux only) |
 | `claim-retry` | A claim held across calls: `publication.claim`, `claim.commit`, `claim.abort` (the C++ and Go object APIs) |
-| `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698): calls and semantic ops, with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function |
+| `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698), and the ops `cluster.*` (Cluster client, below; karyos#1475), with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function or runs a Cluster op |
 | `concurrent-publication` | `publication.add_concurrent` |
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |
@@ -326,7 +340,7 @@ An `op` is followed by an `expect` that starts with its outcome:
 A result checked as `name>=value` (format 2, either layer) holds an
 integer at least `value`; `value` is a literal or a bound variable.
 
-Objects (the arguments named `archive`, `driver`, `client`,
+Objects (the arguments named `archive`, `cluster`, `driver`, `client`,
 `publication`, `subscription`, `conflated` and `claim`) are opaque: an
 op's result binds one to a variable, and an op takes it only as a
 variable. A result an op does not have, or an argument it does not
@@ -396,17 +410,24 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `subscription.poll_to_end` | `subscription`, [`limit` (default 16)] | `delivered` (the count of every poll), `last` | |
 | `subscription.end` | `subscription` | `reason`: `"none"`, `"end_of_stream"`, `"image_retired"`, `"stream_removed"`, `"revoked"`, `"closed_by_overrun"` or `"other"`; `position`; `seal_code` | |
 | `subscription.await_image` | `subscription`, [`count` (default 1)] | none: `ok` once the subscription has reported `count` images since it was added; `events_lost` or `timeout` otherwise, in the order of `subscription.await_image` below | `image-wait` |
-| `cluster.open` | none: the options of `karyos_cluster_client_options_init` with their defaults | `cluster` | `cluster` |
-| `cluster.close` | `cluster` | none | `cluster` |
-| `cluster.generation` | `cluster` | `generation`: the current leader-change generation counter (`karyos_cluster_client_generation`); 0 before the first `cluster.registered` | `cluster` |
 | `archive.connect` | `client` | `archive` | `archive-replay` |
 | `archive.replay` | `archive`, `recording`, `target_stream_id`, [`position` (default 0), `length` (default to the recording's end), `rate`: `"full"` (default), `"as_recorded"` or `"scaled"`, `scale_ppm`] | `replay`, `session` | `archive-replay` |
 | `archive.stop_replay` | `archive`, `replay` | none | `archive-replay` |
 | `archive.close` | `archive` | none | `archive-replay` |
 | `replay.subscribe` | `client`, `stream_id`, `session` | `subscription` | `archive-replay` |
+| `cluster.open` | [`client_id` (default 9), `leader`, `primary` (default 17), `standby`]: a client that knows the leader and accepts the standby only when given | `cluster` | `cluster` |
+| `cluster.registered` | `cluster`, `epoch`, [`sessions` and `window` (default 4), `response_bytes` (default 64), `ttl_ns` (default 1000000), `identity`, `generation`]: a session of that epoch with those bounds | none | `cluster` |
+| `cluster.submit` | `cluster` | `to`, `epoch`, `sequence`, `attempt`, `lowest_unanswered`: the send | `cluster` |
+| `cluster.retry` | `cluster`, `sequence` | as `cluster.submit` | `cluster` |
+| `cluster.replied` | `cluster`, `epoch`, `sequence`, `attempt`, `reply`, [`value` (default 0), `identity`, `generation`]: an answer to that send | none | `cluster` |
+| `cluster.leader_changed` | `cluster`, [`leader` (left out: none is known), `identity`, `generation`] | none | `cluster` |
+| `cluster.timed_out` | `cluster`, `epoch`, `sequence`, `attempt`: the send's timer fired | none | `cluster` |
+| `cluster.poll` | `cluster`, [`limit` (default 16)] | `delivered`, `kinds`, `statuses`, and fields of the last event (Cluster client) | `cluster` |
+| `cluster.generation` | `cluster` | `generation`: the highest followed | `cluster` |
+| `cluster.close` | `cluster` | none | `cluster` |
 
-A text argument with a fixed set of values (`domain`, `idle_strategy`)
-is checked when the scenario is read, so a value outside its set fails
+A text argument with a fixed set of values (`domain`, `idle_strategy`,
+`reply`) is checked when the scenario is read, so a value outside its set fails
 even in a scenario reported `skipped`, `later` or `unsupported`; so
 does `clock.now` with `domain="tai"` in a scenario without `feature
 tai-clock`.
@@ -448,6 +469,51 @@ status with no claim left outstanding, so the next attempt starts
 afresh. An object API runs it as a claim, a commit and, on a retryable
 status, an abort; a fill-callback API as its one commit attempt. Every
 binding offers it, so it needs no feature.
+
+### Cluster client
+
+Feature `cluster` (karyos#1475; ADR-0139). The Cluster client is transport
+neutral: the application sends what the client gives it and feeds it what
+it receives. A scenario is that application, so the ops need no cluster
+and no hook: each is one call of the binding's public API. The scenarios
+`op.cluster.*` are the semantic counterparts of the `call` scenarios
+`cluster.*`, as Cluster behaviours, below, pairs them.
+
+- `primary`, `standby` and `identity` are cluster identities: 32 bytes,
+  each the value given. `identity` (default 17) and `generation` (default
+  1) are the stamp of what the client receives.
+- `reply` is `"applied"`, `"retained"`, `"duplicate"`,
+  `"reply_too_large"`, `"session_expired"`, `"window_full"`,
+  `"payload_mismatch"`, `"out_of_order"` (`value`: the expected sequence),
+  `"redirect"` (`value`: the leader), `"redirect_no_leader"` or
+  `"unknown"`.
+- `cluster.poll` hands over at most `limit` events, oldest first.
+  `kinds` lists the kind of each, separated by commas and with no space:
+  its `KARYOS_CLUSTER_EVENT_*` name in lower case without the prefix.
+  `statuses` lists its typed outcome the same way, `ok` or a status name.
+  Of the last event it gives the fields that the kind has and no other:
+
+  | Kind | Fields |
+  | --- | --- |
+  | `completed` | `sequence`, `reply`, and `value`, the advertised reply bytes, when `reply` is `"reply_too_large"` |
+  | `resend` | `sequence`, `attempt`, `to`, `identity` |
+  | `unknown`, `no_leader` | `sequence` |
+  | `expired` | `value`, the advertised time to live in ns |
+  | `stale_generation` | `generation`, the one refused, and `value`, the highest |
+  | `foreign_cluster` | `identity`, the one refused |
+  | `busy` | `sequence`, and `value`, the advertised window |
+  | `out_of_order` | `sequence`, and `value`, the expected sequence |
+  | `generation_changed` | `generation`, the new one, and `value`, the one before |
+  | `leader_changed` | `to`, when a leader is known |
+
+- A binding whose calls return or report their events, with no poll of its
+  own, keeps them in the runner until `cluster.poll`, in the order the call
+  gave them. After them it adds `generation_changed`, then
+  `leader_changed`, when the call moved what the client's public
+  properties say. A resend is routed when it is handed over, by the
+  binding's public call for it (`ClusterClient::resend_now` in Rust): to
+  the leader and cluster followed then, as `no_leader` when none is known,
+  and dropped and not counted once its attempt is no longer live.
 
 ### Archive replays
 
@@ -735,6 +801,9 @@ suite, then its semantic target in place of the header and core,
 `core <release> protocol <version>`, the core release and the protocol
 version it was built against. A runner that prints this line is a
 semantic runner, and checks versions as Versions, Semantic target says.
+This line fixes the layers a runner executes, and no flag, feature or
+step changes them: with `header` and an ABI `core`, both; with a semantic
+target, the semantic layer only.
 
 ## Failures
 
@@ -803,8 +872,10 @@ pins with `karyos::CORE_VERSION` and `karyos::PROTOCOL_VERSION` of the
 crates it links; a mismatch fails the run, as a library outside the
 range above does. In place of the library's ABI version, each
 scenario's `abi` is compared, by the rules above, with the ABI version
-that the pinned core release declares (the `karyos_abi_version` of that
-release, which the suite at that release's tag records).
+that the pinned core release declares: the `karyos_abi_version` of that
+release, which the one `abi_version=` line, the first, of
+`crates/karyos-ffi/abi/manifest.txt` in that release's tagged source
+records.
 
 `op.library.version` (`library.version`) reports, for a semantic runner,
 the core release and the protocol version of the crates it links, not
@@ -827,7 +898,10 @@ step <step> offers <feature ...|none> absent <feature ...|none>
 
 in which every feature of Format 2, Features appears once, offered or
 absent, then every scenario id with one outcome, and for a failure the
-file and line of the step that failed:
+file and line of the step that failed. A semantic runner prints an
+outcome for every scenario of the semantic layer and none for one of the
+ABI layer, which its ledger accounts for (Semantic target ledger). The
+outcomes:
 
 - `passed`;
 - `failed`;
@@ -843,7 +917,8 @@ file and line of the step that failed:
 
 A runner checks a scenario in that order, its `abi` (`skipped`), its
 `since` (`later`), then its features (`unsupported`), and reports the
-first that applies, so the reports of two runners compare line by line.
+first that applies, so the reports of two runners of the same layers
+compare line by line.
 
 A scenario is required when its `abi` runs, its `since` is the runner's
 step or earlier (for a semantic runner, with `op.library.version`'s
@@ -862,6 +937,213 @@ features against the binding SPEC from the run's output alone. The
 coverage map of a run is its rows with each scenario's outcome, so
 applicable, missing and unsupported features are told apart
 (ADR-0073, Coverage).
+
+## Semantic target ledger
+
+This section binds a semantic runner (Pinning) pinned to a suite that
+holds it, and the release gate that judges the runner's binding. It is
+the contract of ADR-0139. It changes nothing for a runner that drives the
+C ABI. `../tests/support/semantic_target.rs` is its reference
+implementation, and the controls beside it hold a failing case for each
+error.
+
+A run with no failure is not yet coverage: a semantic runner cannot
+execute the ABI layer, so a row can pass a semantic scenario while
+another of its obligations has only a `call`. The run therefore accounts
+for every scenario, row and obligation in a ledger, against a manifest
+reviewed before the run, and the gate derives the result again.
+
+### Eligible suites
+
+The suite of a core release tagged `v<release>` is eligible when its own
+FORMAT.md has the marker of Files. The runner reads it first and applies
+one contract to the whole run:
+
+| Suite | Runner | Gate, at B0 | Gate, from B1 |
+| --- | --- | --- | --- |
+| Eligible | This section | Static validation, no coverage | Judged as below |
+| Tagged, with no marker (`v0.1.0-alpha.8` and before) | Its released text alone: no check, ledger or manifest of this section | No rule and no credit | `diagnostic-only`, with or without a manifest or a ledger |
+| Not tagged: a branch head, a working tree | The same | No rule and no credit | `pin-source` |
+
+A manifest or a ledger written for a suite that is not eligible is never
+evidence.
+
+### Validation sources
+
+A semantic runner reads and checks every file of the suite, both formats
+and layers, as strictly as a runner that executes them. What a check needs
+from outside the suite comes from the tagged source of the pinned release:
+
+| Role | Path | What it gives |
+| --- | --- | --- |
+| `abi-version` | `crates/karyos-ffi/abi/manifest.txt` | The ABI version the release declares (Versions, Semantic target) |
+| `header` | `crates/karyos-ffi/include/karyos.h` | The status names |
+| `released-abi` | every file under `crates/karyos-ffi/abi/released/` | The struct sizes of Released headers |
+
+The runner pins the SHA-256 of each, as it pins the suite's, and checks it
+before it parses. A source that is absent, unpinned or of another digest
+fails the run; the check it serves is never left out.
+
+### Coverage manifest
+
+A manifest states, for one binding SPEC revision, suite, semantic target
+and platform, what the binding owes and where the suite proves it. It is
+reviewed and pinned by its SHA-256 before the run, and one manifest serves
+every step. It holds the lines, comments, tokens and strings of a scenario,
+within the same bounds for a line, and at most 1 MiB. Its first line is
+`manifest 1`. Every other line is a keyword and `name=value` fields, each
+once and none empty; a list is one string of names separated by spaces.
+
+| Line | Fields |
+| --- | --- |
+| `binding` | `name`, `spec` (the path of its SPEC), `revision` (the SPEC's) |
+| `target` | `suite` (its hash), `core`, `protocol`, `platform` |
+| `steps` | no field: the delivery steps it covers, ascending |
+| `feature` | `name`; `ships`, the step from which the binding ships its surface; `absent`, the clause that permits its absence before that step, or at every step without one. One of the two at least. A binding must name `ships` for every feature whose surface it ships (below) |
+| `row` | `name`; its index disposition, one of `scenarios` (the ids in the index's order), `pending` (the issue's number) and `outside` (the file under `crates/karyos-ffi/` and the test the index names); `behaviours`, or `none` with the reason it holds no obligation above the C ABI |
+| `behaviour` | `id`, `row`, `step` (the first at which it is owed), `clause` (of the SPEC), `features` (`none`, or those that must all be offered, with `absence`, the clause that permits their absence); `scenarios`, the semantic scenarios that prove it, or `uncovered` with the reason the suite holds none |
+| `scenario` | `id`; one of `covers` (the behaviours a semantic scenario proves), `tied` (the behaviours whose C ABI control an ABI layer scenario is) and `abi-only` (the reason it has no meaning above the C ABI) |
+
+Every feature of Features, every row of the index and every scenario of
+the suite has one entry, and every behaviour is listed by its row. A
+scenario names behaviours of its own row only, and a behaviour and the
+scenarios that cover it name each other. A clause is `section <n>`, the
+heading `## <n>.` of the SPEC, or the first cell of a row of one of its
+tables.
+
+**A shipped surface must name `ships`.** Without it the entry permits the
+absence at every step, and check 6 cannot tell that the binding ships the
+surface: its behaviours would read `feature-absent` and no error would
+show. Only the review of the manifest against the binding SPEC catches
+that, so the review checks each feature that has no `ships`.
+
+The `call` scenarios of the rows `reentrant poll` and `bounded poll stops on
+callback failure` are never `abi-only`: ADR-0067 makes their contract every
+binding's.
+
+At a step, a behaviour is `not-due` before its own step, then
+`feature-absent` when a feature it needs is absent, and `due` otherwise. A
+due behaviour is covered when it has a scenario and every one it has
+passed in this run. Nothing else covers it: not another scenario of its
+row, a `call`, a unit test, or a run of another step, driver or runner. An
+obligation marked `uncovered` still fails the step at which it is due.
+
+### Proof ledger
+
+Beside its report the runner writes a ledger: evidence, never an outcome.
+Its lines, in this order:
+
+```text
+ledger 1 step <step> mark <static-validation|none>
+suite <sha256> core <release> protocol <version> manifest <1 <sha256>|absent>
+release <tag> commit <commit>
+binding "<name>" revision "<revision>" platform "<platform>"
+driver "<kind>" revision "<revision>" artifact "<sha256>"
+spec "<path>" revision "<revision>"
+source <role> <path> tag <tag> commit <commit> sha256 <sha256> [declares <abi version>]
+feature <name> offered "<provisioning>"
+feature <name> absent "<reason>" clause <"<clause>"|none>
+scenario <id> format <n> layer semantic row "<row>" <reported <outcome>|unreported>
+scenario <id> format <n> layer abi row "<row>" outside-layer <disposition>
+row "<row>" <index disposition> behaviours <count> [none "<reason>"]
+behaviour <id> step <step> clause "<clause>" features <names|none> scenarios <ids|none> state <not-due|feature-absent|due covered|due uncovered> [expected-uncovered "<reason>"]
+totals scenarios <n> [format-<n>-<layer> <n> ...] reported <n> outside-layer <n> passed <n> failed <n> skipped <n> unsupported <n> later <n> rows <n> behaviours <n> not-due <n> feature-absent <n> due <n> covered <n> uncovered <n>
+error <name> "<detail>"
+```
+
+There is a `source` line for each validation source, a `feature` line for
+each feature in the order of Features, a `scenario` line for each file in
+the suite's order, and a `row` line for each row of the manifest in its
+order, followed by its behaviours. With no manifest there is no `spec`,
+`row` or `behaviour` line, and an ABI layer scenario's disposition is
+`disposition none`. `outside-layer` is an entry of the account. It is no
+outcome and counts toward nothing. There is an `error` line for each
+failure of checks 8 to 10.
+
+### Checks
+
+The runner checks in this order. A failure in 1 to 7 ends the run before
+anything executes, with its file and line where there is one. After
+execution 9 and 10 both run. The run's error is its first, and the ledger
+records the others.
+
+| | Error | Fails when |
+| --- | --- | --- |
+| 1 | `pin-mismatch` | The linked crates are not the pinned core release and protocol version, or the ABI version in use is not the one its source declares |
+| 2 | `suite-file`, `source-pin` | The suite's file set, bounds, marker or hash; then a validation source |
+| 3 | `parse` | Any scenario, of either format and layer |
+| 4 | `index` | An id twice, or the index in either direction |
+| 5 | `manifest-missing`, `manifest-pin`, `manifest-entry`, `manifest-drift` | No manifest, another digest, an entry that breaks Coverage manifest, or one that is not this suite's, target's, platform's or step's |
+| 6 | `feature-provision` | An offered feature is not provisioned or is below its ABI floor, or an absent one has no reason, no clause, or a surface the binding ships at this step |
+| 7 | `layer` | The outcome lines planned are not one for each semantic scenario and none for another |
+| 8 | `failed` | An executed scenario failed |
+| 9 | `static-only`, `empty-step`, `uncovered-obligation` | At B0: the run is presented as a pass, a behaviour is due, or a scenario needs execution. From B1: nothing was executed; a due behaviour is not covered |
+| 10 | `totals` | Reported and outside the layer do not add up to the scenarios, or the outcomes to those reported |
+
+At B0 a semantic run is static validation: it executes nothing, 6 and 8 do
+not run, and 5 runs only where a manifest is pinned. It passes no
+conformance and covers nothing.
+
+### Release gate
+
+From B1 a binding's claim to a step needs the gate. It reads the marker
+first (Eligible suites). For an eligible suite it takes the pinned suite,
+the validation sources, the manifest, the binding SPEC at the manifest's
+revision, the report and the ledger, runs checks 1 to 7 again, derives
+the ledger from the report and compares the two texts. It never settles a
+claim from the ledger alone. Besides the errors above it fails with:
+
+| Error | Fails when |
+| --- | --- |
+| `pin-source`, `diagnostic-only` | The suite is not eligible (above) |
+| `gate-input` | An input is missing or unreadable, the report or the ledger is over 1 MiB, or the ledger is of an unknown version |
+| `evidence` | A clause the manifest names is not in the SPEC, or the test of an `outside` row is not in the release's source. No result is taken from that test |
+| `report` | The report is not written as below, or is not of this run: its first lines, its scenarios, or an outcome the step, features and ABI version do not allow |
+| `ledger` | The ledger differs from the one derived |
+| `driver-matrix` | A driver the binding SPEC requires, such as the released and the nightly one, has no report and ledger of its own, two of them record the same revision and artifact digest, or the runs differ in more than the driver: in the binding build, platform, step, core release, suite, manifest or the digest of any validation source |
+
+The report the gate takes is the two lines of Reporting, then one line
+for each semantic scenario in the suite's order: its id, one space and
+its outcome, with nothing before or after and no comment. A failure is
+`failed "<reason>"`, one quoted string of one line, with the file and line
+of the step in the reason. Every line ends with one line feed.
+
+A driver is its revision and its artifact digest. One driver is never
+both the released and the nightly one, so while the main branch still is
+the released commit and builds the same artifact, the claim waits. The
+digest alone does not decide: two revisions that build the same bytes are
+two drivers, each with a run of its own. The gate cannot see that a run
+recorded under two revisions was one run; the provisioning that records
+the revision answers for it.
+
+A ledger marked `static-validation` fails every claim with `static-only`.
+No failure is reduced to a warning.
+
+### Cluster behaviours
+
+What the Cluster client owes above the C ABI, for the manifests of the
+bindings that ship one. The ids are the ones a manifest uses; its binding
+SPEC gives the clause and the step.
+
+| Behaviour | Row | C ABI control | Semantic scenario |
+| --- | --- | --- | --- |
+| `cluster.outcomes.typed` | cluster client | `cluster.retry.outcomes` | `op.cluster.retry.outcomes` |
+| `cluster.unknown.not.resent` | cluster client | `cluster.unknown.not.resubmitted` | `op.cluster.unknown.not.resubmitted` |
+| `cluster.changes.followed` | cluster client | `cluster.leader.generation` | `op.cluster.leader.generation` |
+| `cluster.resend.late.redirect` | cluster client | `cluster.delayed.redirects` | `op.cluster.delayed.redirects` |
+| `cluster.resend.late.standby` | cluster client | `cluster.delayed.standby` | `op.cluster.delayed.standby` |
+| `cluster.resend.late.no.leader` | cluster client | `cluster.delayed.no.leader` | `op.cluster.delayed.no.leader` |
+| `cluster.close.twice` | double close | `cluster.double.close` | `op.cluster.double.close` |
+| `cluster.statuses.typed` | typed status codes | `cluster.typed.statuses` | `op.cluster.typed.statuses` |
+| `cluster.handler.reentrant` | reentrant poll | `cluster.poll.reentrant` | none yet |
+| `cluster.handler.failure` | bounded poll stops on callback failure | `cluster.poll.bounded` | none yet |
+| `cluster.handler.thread` | poll handler on the calling thread | none | none yet |
+
+`struct.size.cluster` is `abi-only`. The last three are owed by a binding
+whose Cluster client takes a handler. They have no semantic scenario, nor
+have the same three of a subscription's handler, because no op takes a
+handler yet (karyos#1475). Until one does, a binding that ships a handler
+cannot claim the step that ships it: `uncovered-obligation`.
 
 ## Index
 

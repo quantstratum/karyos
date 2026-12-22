@@ -24,8 +24,12 @@ use karyos_ffi as _;
 mod support {
     #[allow(dead_code, reason = "each test binary calls a part of the ABI")]
     pub mod abi;
+    #[cfg(not(karyos_package))]
+    pub mod cluster_facade;
     pub mod semantic;
     pub mod semantic_harness;
+    pub mod semantic_target;
+    mod semantic_target_controls;
     pub mod sha256;
 }
 
@@ -231,8 +235,9 @@ const MAX_VARIABLES: usize = 256;
 const MAX_SCENARIOS: usize = 4096;
 
 /// The argument names that take an object of the semantic layer.
-const OBJECTS: [&str; 7] = [
+const OBJECTS: [&str; 8] = [
     "archive",
+    "cluster",
     "driver",
     "client",
     "publication",
@@ -269,6 +274,24 @@ const fn op(
 }
 
 const EMBEDDED: &[&str] = &["embedded-driver"];
+const CLUSTER: &[&str] = &["cluster"];
+const CLUSTER_SEND: &[&str] = &["to", "epoch", "sequence", "attempt", "lowest_unanswered"];
+/// The names `cluster.replied` takes as `reply`, in the order of the
+/// `KARYOS_CLUSTER_REPLY_*` codes, which start at 1 (FORMAT.md, Cluster
+/// client).
+const CLUSTER_REPLIES: [&str; 11] = [
+    "applied",
+    "retained",
+    "duplicate",
+    "reply_too_large",
+    "session_expired",
+    "window_full",
+    "payload_mismatch",
+    "out_of_order",
+    "redirect",
+    "redirect_no_leader",
+    "unknown",
+];
 const STREAM: &[&str] = &[
     "allow_unconnected",
     "publication_mode",
@@ -478,15 +501,6 @@ const OPS: &[Op] = &[
         &["conflation"],
     ),
     op("conflated.close", &["conflated"], &[], &[], &["conflation"]),
-    op("cluster.open", &[], &[], &["cluster"], &["cluster"]),
-    op("cluster.close", &["cluster"], &[], &[], &["cluster"]),
-    op(
-        "cluster.generation",
-        &["cluster"],
-        &[],
-        &["generation"],
-        &["cluster"],
-    ),
     op(
         "archive.connect",
         &["client"],
@@ -530,6 +544,84 @@ const OPS: &[Op] = &[
         &["reason", "position", "seal_code"],
         &[],
     ),
+    // The Cluster client, transport neutral: a scenario feeds it what a
+    // cluster would answer (karyos#1475; FORMAT.md, Cluster client).
+    op(
+        "cluster.open",
+        &[],
+        &["client_id", "leader", "primary", "standby"],
+        &["cluster"],
+        CLUSTER,
+    ),
+    op(
+        "cluster.registered",
+        &["cluster", "epoch"],
+        &[
+            "sessions",
+            "window",
+            "response_bytes",
+            "ttl_ns",
+            "identity",
+            "generation",
+        ],
+        &[],
+        CLUSTER,
+    ),
+    op("cluster.submit", &["cluster"], &[], CLUSTER_SEND, CLUSTER),
+    op(
+        "cluster.retry",
+        &["cluster", "sequence"],
+        &[],
+        CLUSTER_SEND,
+        CLUSTER,
+    ),
+    op(
+        "cluster.replied",
+        &["cluster", "epoch", "sequence", "attempt", "reply"],
+        &["value", "identity", "generation"],
+        &[],
+        CLUSTER,
+    ),
+    op(
+        "cluster.leader_changed",
+        &["cluster"],
+        &["leader", "identity", "generation"],
+        &[],
+        CLUSTER,
+    ),
+    op(
+        "cluster.timed_out",
+        &["cluster", "epoch", "sequence", "attempt"],
+        &[],
+        &[],
+        CLUSTER,
+    ),
+    op(
+        "cluster.poll",
+        &["cluster"],
+        &["limit"],
+        &[
+            "delivered",
+            "kinds",
+            "statuses",
+            "sequence",
+            "value",
+            "generation",
+            "to",
+            "attempt",
+            "reply",
+            "identity",
+        ],
+        CLUSTER,
+    ),
+    op(
+        "cluster.generation",
+        &["cluster"],
+        &[],
+        &["generation"],
+        CLUSTER,
+    ),
+    op("cluster.close", &["cluster"], &[], &[], CLUSTER),
 ];
 
 /// The ops whose refusal carries the Archive's response code, `code`
@@ -798,6 +890,7 @@ fn try_check_op(
             "idle_strategy",
             &["busy_spin", "yield", "sleep", "yield_then_sleep"][..],
         ),
+        ("reply", &CLUSTER_REPLIES[..]),
     ] {
         if let Some(value) = step.arguments.get(name)
             && !matches!(value, Value::Text(text) if allowed.contains(&text.as_str()))
@@ -2669,7 +2762,16 @@ pub(crate) fn run_semantic_op_step(
     bound: &Step,
     at: &str,
 ) -> BTreeMap<String, Value> {
-    match adapter.op(&step.function, &bound.arguments, at) {
+    check_answer(adapter.op(&step.function, &bound.arguments, at), step, at)
+}
+
+/// Checks an op's answer against `step.status`, returning its results.
+pub(crate) fn check_answer(
+    answer: semantic::Answer,
+    step: &Step,
+    at: &str,
+) -> BTreeMap<String, Value> {
+    match answer {
         semantic::Answer::Ok(results) => {
             assert_eq!(
                 step.status.as_deref(),
@@ -3096,10 +3198,9 @@ fn the_suite_passes_where_the_cluster_feature_is_absent() {
     runner.absent.insert("cluster");
     let mut clustered = 0;
     for scenario in scenarios() {
-        let calls_cluster = scenario
-            .steps
-            .iter()
-            .any(|step| step.function.starts_with("karyos_cluster_"));
+        let calls_cluster = scenario.steps.iter().any(|step| {
+            step.function.starts_with("karyos_cluster_") || step.function.starts_with("cluster.")
+        });
         if scenario.features.contains("cluster") {
             clustered += 1;
             assert_eq!(
@@ -3116,7 +3217,8 @@ fn the_suite_passes_where_the_cluster_feature_is_absent() {
             );
         }
     }
-    assert!(clustered >= 5, "the Cluster scenarios: {clustered}");
+    // Eleven `call` scenarios and their eight counterparts.
+    assert_eq!(clustered, 19, "the Cluster scenarios");
 }
 
 #[test]
@@ -4855,7 +4957,7 @@ fn await_image_answers_a_failing_image_change_status() {
 }
 
 /// Stage 1 local candidate tests for the reference semantic selection and
-/// accountancy harness (core #1475). These tests exercise the real 79-case
+/// accountancy harness (core #1475). These tests exercise the real 86-case
 /// suite, named local fixtures only, and never alter the ABI reference
 /// runner above.
 mod semantic_selection_harness_tests {
@@ -4877,7 +4979,7 @@ mod semantic_selection_harness_tests {
         suite_files, suite_identity,
     };
 
-    /// Exact list of all 46 ABI-layer (`call`) scenario ids in the 79-case
+    /// Exact list of all 46 ABI-layer (`call`) scenario ids in the 86-case
     /// suite (33 format 1 calls + 13 format 2 calls). Explicit fixture data:
     /// never derived permissively from a run's passing set.
     const EXPECTED_ABI_EXCLUDED_IDS: [&str; 46] = [
@@ -4972,14 +5074,14 @@ mod semantic_selection_harness_tests {
         (mutated, validated)
     }
 
-    /// Explicit exhaustive, disjoint partition of all 24 `index.txt` rows for
+    /// Explicit exhaustive, disjoint partition of all 25 `index.txt` rows for
     /// the minimal B1 semantic fixture (all 16 optional features declared
     /// absent):
     /// - 4 applicable rows (all mixed with ABI calls, each with >= 1 passing op)
     /// - 1 outside row
-    /// - 0 pending rows
-    /// - 6 ABI-only rows
-    /// - 13 ineligible semantic rows (1 mixed with ABI calls + 12 semantic-only)
+    /// - 1 pending row
+    /// - 5 ABI-only rows
+    /// - 14 ineligible semantic rows (2 mixed with ABI calls + 12 semantic-only)
     fn b1_minimal_row_partition() -> IndexRowPartition {
         let detail = |mixed_with_abi: bool, reasons: &[IneligibleReason]| IneligibleRowDetail {
             mixed_with_abi,
@@ -4993,7 +5095,7 @@ mod semantic_selection_harness_tests {
                 "use after close".to_owned(),
             ],
             outside_rows: vec!["kept fragment pointer never refers to a shared mapping".to_owned()],
-            pending_rows: Vec::new(),
+            pending_rows: vec!["poll handler on the calling thread".to_owned()],
             abi_only_rows: vec![
                 "bounded poll stops on callback failure".to_owned(),
                 "driver readiness".to_owned(),
@@ -5007,12 +5109,12 @@ mod semantic_selection_harness_tests {
                     detail(false, &[IneligibleReason::Later]),
                 ),
                 (
-                    "cluster client".to_owned(),
-                    detail(true, &[IneligibleReason::Unsupported("cluster".to_owned())]),
-                ),
-                (
                     "clocks".to_owned(),
                     detail(false, &[IneligibleReason::Later]),
+                ),
+                (
+                    "cluster client".to_owned(),
+                    detail(true, &[IneligibleReason::Later]),
                 ),
                 (
                     "embedded network".to_owned(),
@@ -5081,10 +5183,10 @@ mod semantic_selection_harness_tests {
     }
 
     /// Explicit named fixture manifest for a minimal B1 semantic run (all 16
-    /// optional features declared absent): 5 public-op scenarios pass, 10 B1
-    /// feature-gated scenarios are `unsupported`, 18 B2/B3 scenarios are
-    /// `later` (33 semantic total), and all 46 ABI-layer calls are excluded in
-    /// the separate ledger (79 scenarios total; 24 index rows partitioned).
+    /// optional features declared absent): 5 public-op scenarios pass, 9 B1
+    /// feature-gated scenarios are `unsupported`, 26 B2 to B4 scenarios are
+    /// `later` (40 semantic total), and all 46 ABI-layer calls are excluded in
+    /// the separate ledger (86 scenarios total; 25 index rows partitioned).
     fn b1_minimal_fixture_manifest(
         suite: &ValidatedSuite,
         target: &SemanticTarget,
@@ -5096,7 +5198,7 @@ mod semantic_selection_harness_tests {
             ("op.double.close".to_owned(), SemanticOutcome::Passed),
             ("op.parent.close".to_owned(), SemanticOutcome::Passed),
             ("op.use.after.close".to_owned(), SemanticOutcome::Passed),
-            // The 10 B1 semantic scenarios requiring an absent feature (first feature in sorted order).
+            // The 9 B1 semantic scenarios requiring an absent feature (first feature in sorted order).
             (
                 "op.claim.parent.close".to_owned(),
                 SemanticOutcome::Unsupported("claim-retry".to_owned()),
@@ -5133,11 +5235,36 @@ mod semantic_selection_harness_tests {
                 "op.stream.cap".to_owned(),
                 SemanticOutcome::Unsupported("embedded-driver".to_owned()),
             ),
+            // The 26 B2 to B4 semantic scenarios reported `later` at B1.
             (
-                "op.cluster.double.close".to_owned(),
-                SemanticOutcome::Unsupported("cluster".to_owned()),
+                "op.cluster.delayed.no.leader".to_owned(),
+                SemanticOutcome::Later,
             ),
-            // The 18 B2/B3 semantic scenarios reported `later` at B1.
+            (
+                "op.cluster.delayed.redirects".to_owned(),
+                SemanticOutcome::Later,
+            ),
+            (
+                "op.cluster.delayed.standby".to_owned(),
+                SemanticOutcome::Later,
+            ),
+            ("op.cluster.double.close".to_owned(), SemanticOutcome::Later),
+            (
+                "op.cluster.leader.generation".to_owned(),
+                SemanticOutcome::Later,
+            ),
+            (
+                "op.cluster.retry.outcomes".to_owned(),
+                SemanticOutcome::Later,
+            ),
+            (
+                "op.cluster.typed.statuses".to_owned(),
+                SemanticOutcome::Later,
+            ),
+            (
+                "op.cluster.unknown.not.resubmitted".to_owned(),
+                SemanticOutcome::Later,
+            ),
             ("op.clock.monotonic".to_owned(), SemanticOutcome::Later),
             ("op.clock.tai".to_owned(), SemanticOutcome::Later),
             ("op.embedded.network".to_owned(), SemanticOutcome::Later),
@@ -5157,7 +5284,7 @@ mod semantic_selection_harness_tests {
             ("op.replay.u64".to_owned(), SemanticOutcome::Later),
             ("publication.timed.offer".to_owned(), SemanticOutcome::Later),
         ]);
-        assert_eq!(required_semantic_outcomes.len(), 33);
+        assert_eq!(required_semantic_outcomes.len(), 40);
         let row_partition = b1_minimal_row_partition();
         assert_eq!(
             row_partition.applicable_rows.len()
@@ -5165,7 +5292,7 @@ mod semantic_selection_harness_tests {
                 + row_partition.pending_rows.len()
                 + row_partition.abi_only_rows.len()
                 + row_partition.ineligible_semantic_rows.len(),
-            24
+            25
         );
         RequiredManifest {
             fixture_name: "local-fixture-b1-minimal-semantic".to_owned(),
@@ -5175,7 +5302,7 @@ mod semantic_selection_harness_tests {
             platform: std::env::consts::OS.to_owned(),
             step: "B1".to_owned(),
             approved_absent_features: FEATURES.iter().map(|f| (*f).to_owned()).collect(),
-            expected_total_scenarios: 79,
+            expected_total_scenarios: 86,
             expected_abi_excluded_ids: EXPECTED_ABI_EXCLUDED_IDS
                 .iter()
                 .map(|id| (*id).to_owned())
@@ -5191,10 +5318,10 @@ mod semantic_selection_harness_tests {
         miri,
         ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
     )]
-    fn the_semantic_harness_validates_the_79_case_suite_and_runs_the_minimal_b1_subset() {
+    fn the_semantic_harness_validates_the_86_case_suite_and_runs_the_minimal_b1_subset() {
         let (source, suite) = load_real_suite();
-        assert_eq!(suite.scenarios().len(), 79);
-        assert_eq!(suite.index_rows().len(), 24);
+        assert_eq!(suite.scenarios().len(), 86);
+        assert_eq!(suite.index_rows().len(), 25);
 
         // Check exact hash equality against existing pinning helpers.
         let disk_files: Vec<(String, Vec<u8>)> = suite_files()
@@ -5226,7 +5353,7 @@ mod semantic_selection_harness_tests {
         }
         assert_eq!(format1_abi, 33);
         assert_eq!(format2_abi, 13);
-        assert_eq!(format2_semantic, 33);
+        assert_eq!(format2_semantic, 40);
 
         // `publication.timed.offer` has no `op.` prefix yet is Semantic by parsed steps.
         let timed = suite
@@ -5273,10 +5400,10 @@ mod semantic_selection_harness_tests {
         .map(str::to_owned)
         .collect();
         assert_eq!(report.executed_ids, expected_executed);
-        assert_eq!(report.semantic_report.len(), 33);
-        assert_eq!(report.ledger.total_suite_scenarios, 79);
+        assert_eq!(report.semantic_report.len(), 40);
+        assert_eq!(report.ledger.total_suite_scenarios, 86);
         assert_eq!(report.ledger.abi_excluded_count(), 46);
-        assert_eq!(report.ledger.semantic_count(), 33);
+        assert_eq!(report.ledger.semantic_count(), 40);
 
         // No ABI call appears in the semantic report, and every ABI call is
         // ExcludedAbiLayer in the separate ledger.
@@ -5319,11 +5446,13 @@ mod semantic_selection_harness_tests {
             Some(&SemanticOutcome::Later)
         );
         assert_eq!(report.ledger.abi_excluded_count(), 46);
-        assert_eq!(report.ledger.semantic_count(), 33);
-        assert!(report.semantic_report.values().all(|outcome| matches!(
-            outcome,
-            SemanticOutcome::Later | SemanticOutcome::Unsupported(_)
-        )));
+        assert_eq!(report.ledger.semantic_count(), 40);
+        assert!(
+            report
+                .semantic_report
+                .values()
+                .all(|outcome| *outcome == SemanticOutcome::Later)
+        );
 
         let mut b0_manifest = b0_fixture_manifest(&suite, &target);
 
@@ -5410,12 +5539,14 @@ mod semantic_selection_harness_tests {
         ignore = "reads the suite's files and runs the semantic adapter, which Miri forbids"
     )]
     fn a_b4_semantic_run_requires_cluster_feature_and_cluster_client_semantics() {
-        let (source, suite) = load_real_suite();
+        let (real_source, real_suite) = load_real_suite();
+        let (source, suite) = without_cluster_client_ops(&real_source);
         let target = live_semantic_target();
 
-        // Success A: `cluster` feature IS offered and the real 79-case suite
-        // has both ABI-layer cluster calls and one passing semantic-layer
-        // scenario for `cluster client` (`op.cluster.double.close`).
+        // Failure A (independent): `cluster` feature IS offered, but this
+        // suite, without the counterparts, has only ABI-layer calls and zero
+        // passing semantic-layer scenarios for `cluster client`, and a narrow
+        // fixture omits the row.
         let absent_non_cluster: Vec<&str> = FEATURES
             .iter()
             .copied()
@@ -5437,8 +5568,7 @@ mod semantic_selection_harness_tests {
         )
         .unwrap();
 
-        // All 11 ABI-layer cluster scenarios are still excluded; only the new
-        // semantic scenario op.cluster.double.close runs in the semantic layer.
+        // The 11 ABI-layer cluster scenarios are calls, so none entered semantic execution or appeared in semantic_report.
         for cluster_id in EXPECTED_ABI_EXCLUDED_IDS
             .iter()
             .filter(|id| id.starts_with("cluster.") || **id == "struct.size.cluster")
@@ -5454,24 +5584,20 @@ mod semantic_selection_harness_tests {
                 Disposition::ExcludedAbiLayer
             );
         }
-        // The new semantic scenario passes in the semantic run.
-        assert!(
-            b4_with_cluster_report
-                .executed_ids
-                .contains("op.cluster.double.close")
-        );
 
-        // Narrow B4 fixture with cluster offered: `cluster client` now has a
-        // passing semantic-layer scenario, so the fixture must pass.
-        let mut narrow_b4_with_cluster_ops = b4_fixture_manifest(&suite, &target);
-        narrow_b4_with_cluster_ops.fixture_name =
-            "local-fixture-b4-narrow-with-cluster-ops".to_owned();
-        narrow_b4_with_cluster_ops
-            .approved_absent_features
-            .remove("cluster");
-        offer_cluster_ops(&mut narrow_b4_with_cluster_ops);
-        verify_manifest(&b4_with_cluster_report, &narrow_b4_with_cluster_ops, &suite)
-            .expect("narrow B4 fixture with cluster offered and cluster client ops must pass");
+        // Narrow B4 fixture whose partition matches the real suite (so
+        // `cluster client` sits in `abi_only_rows`, omitted from `applicable_rows`).
+        let mut narrow_b4_missing_ops = b4_fixture_manifest(&suite, &target);
+        narrow_b4_missing_ops.fixture_name =
+            "local-fixture-b4-narrow-missing-cluster-ops".to_owned();
+        drop_cluster_client_ops(&mut narrow_b4_missing_ops);
+        offer_cluster(&mut narrow_b4_missing_ops);
+        let err =
+            verify_manifest(&b4_with_cluster_report, &narrow_b4_missing_ops, &suite).unwrap_err();
+        assert!(
+            err.contains("cluster client") && err.contains("no passing semantic-layer scenario"),
+            "narrow B4 fixture with cluster feature offered but no cluster client ops must fail: {err}"
+        );
 
         // Failure B (independent): a mutated SuiteSource adds a passing
         // semantic-layer `op` covering `cluster client` without requiring
@@ -5509,6 +5635,7 @@ mod semantic_selection_harness_tests {
         let mut narrow_b4_missing_feature = b4_fixture_manifest(&synthetic_suite, &target);
         narrow_b4_missing_feature.fixture_name =
             "local-fixture-b4-narrow-missing-cluster-feature".to_owned();
+        drop_cluster_client_ops(&mut narrow_b4_missing_feature);
         add_cluster_smoke(&mut narrow_b4_missing_feature);
         let err = verify_manifest(
             &b4_without_cluster_report,
@@ -5521,25 +5648,22 @@ mod semantic_selection_harness_tests {
             "narrow B4 fixture with cluster feature absent must fail even with passing cluster client ops: {err}"
         );
 
-        // Positive control: when BOTH `cluster` feature is offered AND a
-        // passing semantic-layer `cluster client` scenario exists, B4 verifies.
+        // Positive control: over the real suite, with the `cluster` feature
+        // offered, the six counterparts of the row pass and B4 verifies.
         let b4_both_report = run_semantic_harness(
-            &synthetic_suite,
+            &real_suite,
             &b4_with_cluster_cfg,
             &target,
             execute_via_reference_adapter,
         )
         .unwrap();
-        let mut b4_both_manifest = b4_fixture_manifest(&synthetic_suite, &target);
-        b4_both_manifest.fixture_name = "local-fixture-b4-synthetic-complete".to_owned();
-        b4_both_manifest.approved_absent_features.remove("cluster");
-        // cluster offered: real cluster scenario passes; smoke op also passes.
-        b4_both_manifest.required_semantic_outcomes.insert(
-            "op.cluster.double.close".to_owned(),
-            SemanticOutcome::Passed,
-        );
-        add_cluster_smoke(&mut b4_both_manifest);
-        verify_manifest(&b4_both_report, &b4_both_manifest, &synthetic_suite).unwrap();
+        for id in CLUSTER_CLIENT_OPS {
+            assert!(b4_both_report.executed_ids.contains(id), "{id}");
+        }
+        let mut b4_both_manifest = b4_fixture_manifest(&real_suite, &target);
+        b4_both_manifest.fixture_name = "local-fixture-b4-complete".to_owned();
+        offer_cluster(&mut b4_both_manifest);
+        verify_manifest(&b4_both_report, &b4_both_manifest, &real_suite).unwrap();
     }
 
     #[test]
@@ -5654,7 +5778,7 @@ mod semantic_selection_harness_tests {
         );
 
         let all = scenarios();
-        assert_eq!(all.len(), 79);
+        assert_eq!(all.len(), 86);
 
         // ABI runner still runs format 1 calls, format 2 released calls,
         // format 2 cluster calls, and format 2 ops, and at step B0 it runs
@@ -7611,39 +7735,30 @@ mod semantic_selection_harness_tests {
         for outcome in manifest.required_semantic_outcomes.values_mut() {
             *outcome = SemanticOutcome::Later;
         }
-        // cluster scenario is B0 but feature-gated; stays unsupported at B0.
-        manifest.required_semantic_outcomes.insert(
-            "op.cluster.double.close".to_owned(),
-            SemanticOutcome::Unsupported("cluster".to_owned()),
-        );
         manifest.row_partition.applicable_rows.clear();
         manifest.row_partition.ineligible_semantic_rows = [
-            ("abi version", true, false),
-            ("archive replays", false, false),
-            ("clocks", false, false),
-            ("cluster client", true, true),
-            ("double close", true, false),
-            ("embedded network", false, false),
-            ("guarded publications", false, false),
-            ("lanes", false, false),
-            ("network channels", false, false),
-            ("older protocol version refused at admission", false, false),
-            ("panic poisons the handle and does not unwind", false, false),
-            ("poll report", false, false),
-            ("remote driver", false, false),
-            ("scheduled publications", false, false),
-            ("staged claims", true, false),
-            ("stream cap", false, false),
-            ("typed status codes", true, false),
-            ("use after close", true, false),
+            ("abi version", true),
+            ("archive replays", false),
+            ("clocks", false),
+            ("cluster client", true),
+            ("double close", true),
+            ("embedded network", false),
+            ("guarded publications", false),
+            ("lanes", false),
+            ("network channels", false),
+            ("older protocol version refused at admission", false),
+            ("panic poisons the handle and does not unwind", false),
+            ("poll report", false),
+            ("remote driver", false),
+            ("scheduled publications", false),
+            ("staged claims", true),
+            ("stream cap", false),
+            ("typed status codes", true),
+            ("use after close", true),
         ]
         .into_iter()
-        .map(|(row, mixed_with_abi, unsupported_cluster)| {
-            let reasons = if unsupported_cluster {
-                BTreeSet::from([IneligibleReason::Unsupported("cluster".to_owned())])
-            } else {
-                BTreeSet::from([IneligibleReason::Later])
-            };
+        .map(|(row, mixed_with_abi)| {
+            let reasons = BTreeSet::from([IneligibleReason::Later]);
             let detail = IneligibleRowDetail {
                 mixed_with_abi,
                 reasons,
@@ -7657,8 +7772,7 @@ mod semantic_selection_harness_tests {
 
     /// The B4 fixture manifest with all 16 features absent: the B1 literals
     /// plus literal deltas, never derived from the run report or the partition
-    /// selector. No op of the suite needs `cluster`, so offering it changes
-    /// only the absent set.
+    /// selector.
     fn b4_fixture_manifest(suite: &ValidatedSuite, target: &SemanticTarget) -> RequiredManifest {
         let mut manifest = b1_minimal_fixture_manifest(suite, target);
         manifest.step = "B4".to_owned();
@@ -7685,10 +7799,19 @@ mod semantic_selection_harness_tests {
                 ("op.replay.stopped", unsupported("archive-replay")),
                 ("op.replay.u64", unsupported("archive-replay")),
                 ("publication.timed.offer", unsupported("image-wait")),
+                ("op.cluster.delayed.no.leader", unsupported("cluster")),
+                ("op.cluster.delayed.redirects", unsupported("cluster")),
+                ("op.cluster.delayed.standby", unsupported("cluster")),
+                ("op.cluster.double.close", unsupported("cluster")),
+                ("op.cluster.leader.generation", unsupported("cluster")),
+                ("op.cluster.retry.outcomes", unsupported("cluster")),
+                ("op.cluster.typed.statuses", unsupported("cluster")),
+                ("op.cluster.unknown.not.resubmitted", unsupported("cluster")),
             ],
             &["clocks"],
             &[
                 ("archive replays", false, &[lacks("archive-replay")]),
+                ("cluster client", true, &[lacks("cluster")]),
                 ("embedded network", false, &[lacks("embedded-driver")]),
                 (
                     "guarded publications",
@@ -7712,6 +7835,7 @@ mod semantic_selection_harness_tests {
                     "typed status codes",
                     true,
                     &[
+                        lacks("cluster"),
                         lacks("concurrent-publication"),
                         lacks("guarded-publication"),
                         lacks("image-wait"),
@@ -7722,8 +7846,70 @@ mod semantic_selection_harness_tests {
         manifest
     }
 
+    /// The scenarios of the `cluster client` row's semantic layer.
+    const CLUSTER_CLIENT_OPS: [&str; 6] = [
+        "op.cluster.retry.outcomes",
+        "op.cluster.unknown.not.resubmitted",
+        "op.cluster.leader.generation",
+        "op.cluster.delayed.redirects",
+        "op.cluster.delayed.standby",
+        "op.cluster.delayed.no.leader",
+    ];
+
+    /// The suite without them, as it was before karyos#1475:
+    /// the `cluster client` row holds calls only.
+    fn without_cluster_client_ops(source: &SuiteSource) -> (SuiteSource, ValidatedSuite) {
+        let mut stripped = source.clone();
+        let listed: String = CLUSTER_CLIENT_OPS
+            .iter()
+            .map(|id| format!(" {id}"))
+            .collect();
+        for id in CLUSTER_CLIENT_OPS {
+            stripped
+                .remove_file(&format!("scenarios/{}.kcs", id.replace('.', "-")))
+                .unwrap();
+        }
+        mutate_and_validate_file(&stripped, "index.txt", &listed, "")
+    }
+
+    /// Takes the same scenarios out of a B4 manifest: their row is ABI-only.
+    fn drop_cluster_client_ops(manifest: &mut RequiredManifest) {
+        for id in CLUSTER_CLIENT_OPS {
+            manifest.required_semantic_outcomes.remove(id).unwrap();
+        }
+        manifest.expected_total_scenarios -= CLUSTER_CLIENT_OPS.len();
+        let partition = &mut manifest.row_partition;
+        partition
+            .ineligible_semantic_rows
+            .retain(|(row, _)| row != "cluster client");
+        partition.abi_only_rows.push("cluster client".to_owned());
+        partition.abi_only_rows.sort();
+    }
+
+    /// Offers `cluster` in a B4 manifest: its scenarios pass, and the rows
+    /// they are under apply.
+    fn offer_cluster(manifest: &mut RequiredManifest) {
+        assert!(manifest.approved_absent_features.remove("cluster"));
+        for (id, outcome) in &mut manifest.required_semantic_outcomes {
+            if id.starts_with("op.cluster.") {
+                *outcome = SemanticOutcome::Passed;
+            }
+        }
+        let partition = &mut manifest.row_partition;
+        for row in ["cluster client", "typed status codes"] {
+            let before = partition.ineligible_semantic_rows.len();
+            partition
+                .ineligible_semantic_rows
+                .retain(|(name, _)| name != row);
+            if partition.ineligible_semantic_rows.len() < before {
+                partition.applicable_rows.push(row.to_owned());
+            }
+        }
+        partition.applicable_rows.sort();
+    }
+
     /// Adds the synthetic `op.cluster.smoke` scenario, which passes, to a B4
-    /// manifest: its row turns from ABI-only or ineligible to applicable.
+    /// manifest: its row turns from ABI-only to applicable.
     fn add_cluster_smoke(manifest: &mut RequiredManifest) {
         manifest.expected_total_scenarios += 1;
         manifest
@@ -7733,31 +7919,13 @@ mod semantic_selection_harness_tests {
         partition
             .abi_only_rows
             .retain(|row| row != "cluster client");
-        partition
-            .ineligible_semantic_rows
-            .retain(|(row, _)| row != "cluster client");
-        partition.applicable_rows.push("cluster client".to_owned());
-    }
-
-    /// Updates a B4 manifest from cluster-absent to cluster-offered: the real
-    /// `op.cluster.double.close` scenario passes and `cluster client` moves to
-    /// `applicable_rows`. Call after `approved_absent_features.remove("cluster")`.
-    fn offer_cluster_ops(manifest: &mut RequiredManifest) {
-        manifest.required_semantic_outcomes.insert(
-            "op.cluster.double.close".to_owned(),
-            SemanticOutcome::Passed,
-        );
-        let partition = &mut manifest.row_partition;
-        partition
-            .ineligible_semantic_rows
-            .retain(|(row, _)| row != "cluster client");
         partition.applicable_rows.push("cluster client".to_owned());
     }
 
     /// Independently frozen B2 fixture manifest for the local embedded-network
     /// profile (offers `embedded-driver`, `embedded-network`, `every-lane`,
     /// `image-wait`; the remaining 12 features declared absent). Derived from
-    /// the B1 baseline plus literal deltas from the 78 scenarios and FORMAT.md,
+    /// the B1 baseline plus literal deltas from the 86 scenarios and FORMAT.md,
     /// never from the run report or production partition selector.
     fn b2_embedded_network_fixture_manifest(
         suite: &ValidatedSuite,
@@ -7855,7 +8023,7 @@ mod semantic_selection_harness_tests {
             ],
         );
 
-        assert_eq!(manifest.required_semantic_outcomes.len(), 33);
+        assert_eq!(manifest.required_semantic_outcomes.len(), 40);
         assert_eq!(manifest.row_partition.applicable_rows.len(), 7);
         assert_eq!(manifest.row_partition.ineligible_semantic_rows.len(), 11);
         manifest
@@ -7863,7 +8031,7 @@ mod semantic_selection_harness_tests {
 
     /// Independently frozen B3 fixture manifest for the local embedded-network
     /// profile. Derived from the frozen B2 fixture plus literal B3 deltas from
-    /// the 78 scenarios and FORMAT.md, never from the run report or production
+    /// the 86 scenarios and FORMAT.md, never from the run report or production
     /// partition selector.
     fn b3_embedded_network_fixture_manifest(
         suite: &ValidatedSuite,
@@ -7927,6 +8095,7 @@ mod semantic_selection_harness_tests {
                     "typed status codes",
                     true,
                     &[
+                        IneligibleReason::Later,
                         IneligibleReason::Unsupported("concurrent-publication".to_owned()),
                         IneligibleReason::Unsupported("guarded-publication".to_owned()),
                         IneligibleReason::Unsupported("remote-driver".to_owned()),
@@ -7935,7 +8104,7 @@ mod semantic_selection_harness_tests {
             ],
         );
 
-        assert_eq!(manifest.required_semantic_outcomes.len(), 33);
+        assert_eq!(manifest.required_semantic_outcomes.len(), 40);
         assert_eq!(manifest.row_partition.applicable_rows.len(), 8);
         assert_eq!(manifest.row_partition.ineligible_semantic_rows.len(), 10);
         manifest

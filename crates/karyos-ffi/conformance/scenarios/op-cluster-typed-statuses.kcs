@@ -1,0 +1,42 @@
+# The semantic counterpart of cluster.typed.statuses (karyos#1475;
+# ADR-0139): each refusal of the Cluster client by the name the binding
+# maps it to. No session, the advertised window held to, a sequence never
+# sent, a stale generation, an older session and a foreign cluster refused
+# at registration, and no known leader. What only the C boundary refuses
+# (a reserved field, a zero bound, an unknown reply code, a handle of
+# another kind) stays with cluster.typed.statuses.
+format 2
+id op.cluster.typed.statuses
+abi 0.1
+covers "typed status codes"
+since B4
+feature cluster
+
+op cluster.open leader=1
+expect ok cluster=$cluster
+op cluster.submit cluster=$cluster
+expect status=not_registered
+op cluster.registered cluster=$cluster epoch=7 window=1 generation=2
+expect ok
+op cluster.submit cluster=$cluster
+expect ok to=1 epoch=7 sequence=0 attempt=0 lowest_unanswered=0
+op cluster.submit cluster=$cluster
+expect status=window_full
+op cluster.retry cluster=$cluster sequence=5
+expect status=not_outstanding
+op cluster.registered cluster=$cluster epoch=8 generation=1
+expect status=stale_generation
+op cluster.registered cluster=$cluster epoch=6 generation=2
+expect status=stale_session
+op cluster.registered cluster=$cluster epoch=9 identity=51 generation=9
+expect status=foreign_cluster
+op cluster.poll cluster=$cluster limit=2
+expect ok delivered=2 kinds="generation_changed,stale_generation" statuses="ok,stale_generation" generation=1 value=2
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="foreign_cluster" statuses="foreign_cluster" identity=51
+op cluster.leader_changed cluster=$cluster generation=2
+expect ok
+op cluster.retry cluster=$cluster sequence=0
+expect status=no_leader
+op cluster.close cluster=$cluster
+expect ok
