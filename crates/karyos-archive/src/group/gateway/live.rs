@@ -78,7 +78,8 @@ pub trait Port {
     ) -> ClaimCommit;
 
     /// Presents a guarded publication's next delivery outcomes, at most
-    /// `max`, to `each`; returns how many.
+    /// `max`, to `each`; returns how many. Each comes from a record the
+    /// client polled, through [`DeliveryOutcome::from_record`].
     fn poll_outcomes(
         &mut self,
         publication: PublicationId,
