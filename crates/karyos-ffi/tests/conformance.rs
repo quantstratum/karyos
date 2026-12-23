@@ -5041,6 +5041,90 @@ fn await_image_answers_a_failing_image_change_status() {
     adapter.close_all();
 }
 
+/// karyos#1551: an offer that meets the limit the embedded driver's last
+/// cycle left waits for the next cycle, as FORMAT.md says. It is the order
+/// that failed `op.poll.report.resumed` on a slow host: the last cycle runs
+/// 31 messages before the end of `publication.offer_repeated`, those 31 take
+/// all but 32 bytes of the half term it admits, and the next offer, of 64,
+/// comes before another cycle. The only reader is optional, so nothing else
+/// holds the publisher back. The driver's thread is stopped once the
+/// objects exist: from there the test runs its cycles.
+#[test]
+#[cfg_attr(miri, ignore = "driver integration; covered natively")]
+fn an_offer_waits_for_the_embedded_drivers_next_cycle() {
+    fn op(
+        adapter: &mut semantic::Adapter,
+        name: &str,
+        arguments: &[(&str, &Value)],
+    ) -> BTreeMap<String, Value> {
+        let arguments = arguments
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).clone()))
+            .collect();
+        match adapter.op(name, &arguments, "test") {
+            semantic::Answer::Ok(results) => results,
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    let statuses = statuses();
+    let _one_at_a_time = acquire_scenario_execution_guard(|| {});
+    let mut adapter = semantic::Adapter::new(&statuses);
+    let adapter = &mut adapter;
+    let (stream, optional, length) = (Value::Integer(13), Value::Integer(1), Value::Integer(1000));
+    let after = Value::Text("after".to_owned());
+
+    let driver = &adapter.provided_driver();
+    let client = &op(adapter, "client.connect", &[("driver", driver)])["client"];
+    let read = [
+        ("client", client),
+        ("stream_id", &stream),
+        ("role", &optional),
+    ];
+    op(adapter, "subscription.add", &read);
+    let written = [("client", client), ("stream_id", &stream)];
+    let publication = &op(adapter, "publication.add", &written)["publication"];
+
+    let handle = adapter.handle_of(driver).unwrap();
+    assert_eq!(abi::driver_stop(handle), 0);
+    let cycle = move || assert_eq!(abi::driver_do_work(handle).0, 0);
+    let first = Value::Text("first".to_owned());
+    let offered = [("publication", publication), ("payload", &first)];
+    op(adapter, "publication.offer", &offered);
+    // 300 messages of 1000 bytes, the last 31 with no cycle between them.
+    let one = Value::Integer(1);
+    let single = [
+        ("publication", publication),
+        ("count", &one),
+        ("length", &length),
+    ];
+    for _ in 0..269 {
+        op(adapter, "publication.offer_repeated", &single);
+        // One cycle moves the limit, the others clean and prepare terms.
+        (0..8).for_each(|_| cycle());
+    }
+    let rest = Value::Integer(31);
+    let last = [
+        ("publication", publication),
+        ("count", &rest),
+        ("length", &length),
+    ];
+    op(adapter, "publication.offer_repeated", &last);
+
+    let accepted_size = u32::try_from(size_of::<abi::Accepted>()).unwrap();
+    let raw = adapter.handle_of(publication).unwrap();
+    let (status, _) = abi::publication_offer_on(raw, 0, b"after", accepted_size);
+    assert_eq!(status, statuses["KARYOS_E_BACK_PRESSURED"]);
+    // The next cycle comes only once the offer below is waiting for it.
+    let late = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        cycle();
+    });
+    let offered = [("publication", publication), ("payload", &after)];
+    op(adapter, "publication.offer", &offered);
+    late.join().unwrap();
+    adapter.close_all();
+}
+
 /// Stage 1 local candidate tests for the reference semantic selection and
 /// accountancy harness (core #1475). These tests exercise the real 92-case
 /// suite, named local fixtures only, and never alter the ABI reference
