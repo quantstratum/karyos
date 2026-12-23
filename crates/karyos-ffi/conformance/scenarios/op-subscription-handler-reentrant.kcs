@@ -1,0 +1,27 @@
+# A subscription's handler that polls its own subscription is refused
+# (karyos#1475; SPEC.md §13): the inner poll answers reentrant and takes
+# nothing, the outer one delivers its message and succeeds, and the message
+# after it is the next poll's.
+format 2
+id op.subscription.handler.reentrant
+abi 0.1
+covers "reentrant poll"
+since B1
+feature poll-handler
+
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=3
+expect ok subscription=$subscription
+op publication.add client=$client stream_id=3
+expect ok publication=$publication
+op publication.offer publication=$publication payload="a"
+expect ok lane=0
+op publication.offer publication=$publication payload="b"
+expect ok lane=0
+op subscription.poll_handler subscription=$subscription handler="reenter"
+expect ok delivered=1 messages="a" reentered="reentrant"
+op subscription.poll subscription=$subscription limit=8
+expect ok delivered=1 last="b"
+op client.close client=$client
+expect ok

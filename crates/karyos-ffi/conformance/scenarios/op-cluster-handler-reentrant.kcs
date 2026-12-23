@@ -1,0 +1,24 @@
+# A Cluster client's event handler that polls its own client is refused
+# (karyos#1475; the semantic counterpart of cluster.poll.reentrant): the
+# inner poll answers reentrant and takes nothing, the outer one delivers its
+# event and succeeds, and the event after it is the next poll's.
+format 2
+id op.cluster.handler.reentrant
+abi 0.1
+covers "reentrant poll"
+since B4
+feature cluster
+feature cluster-poll-handler
+
+op cluster.open leader=1
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7
+expect ok
+op cluster.leader_changed cluster=$cluster leader=2
+expect ok
+op cluster.poll_handler cluster=$cluster handler="reenter" limit=1
+expect ok delivered=1 kinds="generation_changed" reentered="reentrant"
+op cluster.poll cluster=$cluster
+expect ok delivered=1 kinds="leader_changed" to=2
+op cluster.close cluster=$cluster
+expect ok

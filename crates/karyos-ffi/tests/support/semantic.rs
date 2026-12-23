@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 
-use super::abi;
+use super::{abi, handler};
 use crate::{CLUSTER_REPLIES, Value};
 
 /// What an object is, for the ops that take it.
@@ -141,6 +141,11 @@ pub struct Adapter {
     /// The replays the scenario started and did not see stop: its
     /// Archive connection's object, and the replay id.
     replays: Vec<(usize, u64)>,
+    /// What its polls with a handler break, in a negative control.
+    pub fault: Option<handler::Fault>,
+    /// The item [`handler::Fault::FailedItemIsRepeated`] hands over again.
+    repeated_message: Option<Vec<u8>>,
+    repeated_event: Option<abi::ClusterEvent>,
 }
 
 /// A scenario that fails, a negative control's on purpose, panics before
@@ -168,6 +173,9 @@ impl Adapter {
             objects: Vec::new(),
             names,
             replays: Vec::new(),
+            fault: None,
+            repeated_message: None,
+            repeated_event: None,
         }
     }
 
@@ -899,6 +907,36 @@ impl Adapter {
                 }
                 answer
             }
+            // One poll of a binding with the handler named (FORMAT.md, Poll
+            // handlers; karyos#1475).
+            "subscription.poll_handler" => {
+                let subscription = args.object("subscription");
+                if let Some(answer) = self.open(subscription, Kind::Subscription, at) {
+                    return answer;
+                }
+                let handle = self.objects[subscription].handle;
+                let polled = handler::poll(
+                    handler::Action::of(&args),
+                    args.narrow("limit", Some(1)),
+                    self.fault,
+                    &mut self.repeated_message,
+                    &mut |limit, hand| {
+                        let polled =
+                            abi::subscription_poll_handing(handle, limit, &mut |message| {
+                                hand(message.to_vec());
+                            });
+                        succeeded(polled)
+                    },
+                    &|| abi::subscription_poll(handle, 1, abi::OnMessage::Keep).0,
+                );
+                match polled {
+                    Err(status) => Answer::Status(self.name(status, at)),
+                    Ok(handled) => Answer::Ok(handler::message_results(&handled, at, |status| {
+                        self.name_or_ok(status, at)
+                            .unwrap_or_else(|| "ok".to_owned())
+                    })),
+                }
+            }
             // One `karyos_subscription_poll_with` (FORMAT.md, Ops;
             // karyos#1455; ABI 0.1.10): the poll's answer and its report.
             // The report is written whatever the status, so the poll that
@@ -1322,29 +1360,55 @@ impl Adapter {
                     events.len(),
                     "{at}: the count is the handler's calls"
                 );
-                let events: Vec<ClusterEvent> = events
-                    .iter()
-                    .map(|event| ClusterEvent {
-                        kind: crate::cluster_event_name(event.kind),
-                        status: self
-                            .name_or_ok(event.status, at)
-                            .unwrap_or_else(|| "ok".to_owned()),
-                        sequence: event.sequence,
-                        value: event.value,
-                        generation: event.generation,
-                        to: (event.has_to == 1).then_some(event.to),
-                        attempt: event.attempt,
-                        reply: usize::try_from(event.reply)
-                            .ok()
-                            .and_then(|code| code.checked_sub(1))
-                            .and_then(|at| CLUSTER_REPLIES.get(at).copied()),
-                        identity: event.cluster[0],
-                    })
-                    .collect();
-                Answer::Ok(cluster_events(&events))
+                Answer::Ok(cluster_events(&self.typed_events(&events, at)))
+            }
+            "cluster.poll_handler" => {
+                let polled = handler::poll(
+                    handler::Action::of(args),
+                    args.narrow("limit", Some(16)),
+                    self.fault,
+                    &mut self.repeated_event,
+                    &mut |limit, hand| {
+                        succeeded(abi::cluster_client_poll_handing(handle, limit, hand))
+                    },
+                    &|| abi::cluster_client_poll(handle, 1, abi::OnClusterEvent::Keep).0,
+                );
+                let handled = match polled {
+                    Err(status) => return Answer::Status(self.name(status, at)),
+                    Ok(handled) => handled,
+                };
+                let mut answer = cluster_events(&self.typed_events(&handled.items, at));
+                handled.describe(&mut answer, |status| {
+                    self.name_or_ok(status, at)
+                        .unwrap_or_else(|| "ok".to_owned())
+                });
+                Answer::Ok(answer)
             }
             other => panic!("{at}: this runner does not know op `{other}`"),
         }
+    }
+
+    /// Events of the C ABI, by the names a scenario checks.
+    fn typed_events(&self, events: &[abi::ClusterEvent], at: &str) -> Vec<ClusterEvent> {
+        events
+            .iter()
+            .map(|event| ClusterEvent {
+                kind: crate::cluster_event_name(event.kind),
+                status: self
+                    .name_or_ok(event.status, at)
+                    .unwrap_or_else(|| "ok".to_owned()),
+                sequence: event.sequence,
+                value: event.value,
+                generation: event.generation,
+                to: (event.has_to == 1).then_some(event.to),
+                attempt: event.attempt,
+                reply: usize::try_from(event.reply)
+                    .ok()
+                    .and_then(|code| code.checked_sub(1))
+                    .and_then(|at| CLUSTER_REPLIES.get(at).copied()),
+                identity: event.cluster[0],
+            })
+            .collect()
     }
 
     /// `None` when the object of `kind` is open; `closed` when it or a
@@ -1580,6 +1644,15 @@ fn report_results(report: &abi::PollReport) -> BTreeMap<String, Value> {
         answer.insert(name.to_owned(), Value::Integer(value));
     }
     answer
+}
+
+/// A C poll's count, or its status when that is a failure.
+fn succeeded((status, delivered): (i32, u32)) -> Result<u32, i32> {
+    if status == 0 {
+        Ok(delivered)
+    } else {
+        Err(status)
+    }
 }
 
 fn results<const N: usize>(pairs: [(&str, Value); N]) -> BTreeMap<String, Value> {

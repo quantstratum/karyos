@@ -81,6 +81,8 @@ fn the_replay_wrappers_pass_their_pointers() {
     assert_eq!(status, INVALID_HANDLE);
     assert!(change.is_none());
     assert_eq!(abi::subscription_image_changes_lost(0).0, INVALID_HANDLE);
+    let polled = abi::subscription_poll_handing(0, 1, &mut |_| panic!("no message"));
+    assert_eq!(polled, (INVALID_HANDLE, 0));
     let (status, kept) = abi::archive_recordings(0, 0, 4);
     assert_eq!(status, INVALID_HANDLE);
     assert!(kept.is_empty());
@@ -142,6 +144,15 @@ fn the_cluster_wrappers_pass_their_pointers() {
         abi::cluster_client_poll(cluster, 1, abi::OnClusterEvent::Reenter);
     assert_eq!((status, delivered, events.len()), (OK, 1, 1));
     assert_eq!(reentered, Some(108), "KARYOS_E_REENTRANT");
+    // The event handler that runs a function of the caller's, which polls
+    // its own client (karyos#1475).
+    let mut handed = Vec::new();
+    let polled = abi::cluster_client_poll_handing(cluster, 1, &mut |event| {
+        let (inner, ..) = abi::cluster_client_poll(cluster, 1, abi::OnClusterEvent::Keep);
+        handed.push((event.kind, inner));
+    });
+    assert_eq!((polled, handed.len()), ((OK, 1), 1));
+    assert_eq!(handed[0].1, 108, "KARYOS_E_REENTRANT");
     assert_eq!(abi::cluster_client_generation(cluster), (OK, 1));
     assert_eq!(abi::cluster_client_close(cluster), OK);
     assert_eq!(abi::cluster_client_close(cluster), 200, "KARYOS_E_CLOSED");

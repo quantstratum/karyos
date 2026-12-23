@@ -1,0 +1,23 @@
+# A subscription's handler runs on the thread that called the poll
+# (karyos#1475), for each message it is given.
+format 2
+id op.subscription.handler.thread
+abi 0.1
+covers "poll handler on the calling thread"
+since B1
+feature poll-handler
+
+op client.connect driver=$driver
+expect ok client=$client
+op subscription.add client=$client stream_id=5
+expect ok subscription=$subscription
+op publication.add client=$client stream_id=5
+expect ok publication=$publication
+op publication.offer publication=$publication payload="a"
+expect ok lane=0
+op publication.offer publication=$publication payload="b"
+expect ok lane=0
+op subscription.poll_handler subscription=$subscription handler="keep" limit=2
+expect ok delivered=2 messages="a,b" thread="caller"
+op client.close client=$client
+expect ok

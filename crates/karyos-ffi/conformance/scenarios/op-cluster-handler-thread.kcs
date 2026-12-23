@@ -1,0 +1,20 @@
+# A Cluster client's event handler runs on the thread that called the poll
+# (karyos#1475), for each event it is given.
+format 2
+id op.cluster.handler.thread
+abi 0.1
+covers "poll handler on the calling thread"
+since B4
+feature cluster
+feature cluster-poll-handler
+
+op cluster.open leader=1
+expect ok cluster=$cluster
+op cluster.registered cluster=$cluster epoch=7
+expect ok
+op cluster.leader_changed cluster=$cluster leader=2
+expect ok
+op cluster.poll_handler cluster=$cluster handler="keep"
+expect ok delivered=2 kinds="generation_changed,leader_changed" thread="caller"
+op cluster.close cluster=$cluster
+expect ok

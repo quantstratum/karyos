@@ -11,9 +11,10 @@
 
 use std::collections::BTreeMap;
 
+use super::handler::Fault;
 use super::semantic_harness::{
     SemanticOutcome, ValidatedScenario, ValidatedSuite, execute_via_reference_adapter,
-    live_binary_target,
+    execute_with_fault, live_binary_target,
 };
 use super::semantic_target::{
     BindingSpec, Claim, Contract, Driver, Features, GateInputs, HEADER_SOURCE, Linked, MARKER, Pin,
@@ -28,8 +29,8 @@ const RELEASE: &str = "0.0.0-fixture.1";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const OUTSIDE_TESTS: &str = "crates/karyos-ffi/src/abi/tests.rs";
 
-/// What stands in for the handler controls the suite does not hold yet:
-/// their behaviour, their row, the step and the feature.
+/// The behaviours of a poll's handler, with their row and the step they are
+/// due from. The scenario of each is `op.` and that id.
 const HANDLERS: [(&str, &str, &str); 6] = [
     ("subscription.handler.reentrant", "reentrant poll", "B1"),
     ("cluster.handler.reentrant", "reentrant poll", "B4"),
@@ -110,10 +111,10 @@ impl Fixture {
                 driver: driver("released"),
                 as_pass: false,
             },
-            offered: if step >= 4 {
-                vec!["cluster"]
-            } else {
-                Vec::new()
+            offered: match step {
+                0 => Vec::new(),
+                1..4 => vec!["poll-handler"],
+                _ => vec!["cluster", "cluster-poll-handler", "poll-handler"],
             },
             provisioning: "transport neutral",
             reason: "the fixture lacks it",
@@ -129,60 +130,44 @@ impl Fixture {
         fixture
     }
 
-    /// The same, with a stand in for each handler control, so that nothing
-    /// due is uncovered. The stand ins read the version and prove nothing of
-    /// a handler: they exist to reach the verdicts past check 9.
-    fn covered_at(step: &str) -> Self {
+    /// The same, over a suite that holds no scenario with a handler, as the
+    /// ones released before karyos#1475: the row that has nothing else is
+    /// pending, and the six behaviours are uncovered.
+    fn without_handlers_at(step: &str) -> Self {
         let mut fixture = Self::at(step);
-        for (behaviour, row, since) in HANDLERS {
-            let id = format!("op.stand.in.{behaviour}");
-            let feature = if since == "B4" {
-                "feature cluster\n"
-            } else {
-                ""
-            };
-            fixture.release.suite.push((
-                format!("scenarios/{}.kcs", id.replace('.', "-")),
-                format!(
-                    "format 2\nid {id}\nabi 0.1\ncovers \"{row}\"\nsince {since}\n{feature}op library.version\nexpect ok\n"
+        for (behaviour, row, _) in HANDLERS {
+            let id = format!("op.{behaviour}");
+            let path = format!("scenarios/{}.kcs", id.replace('.', "-"));
+            fixture.release.suite.retain(|(known, _)| *known != path);
+            fixture.edit_index(|index| swap(&index, &format!(" {id}"), ""));
+            fixture.edit_manifest(|text| {
+                let text = swap(
+                    &text,
+                    &format!("scenario id={id} covers=\"{behaviour}\"\n"),
+                    "",
+                );
+                let of_row = line(&text, &format!("row name=\"{row}\" ")).to_owned();
+                let without = swap(&of_row, &id, "")
+                    .replace(" \" behaviours", "\" behaviours")
+                    .replace("scenarios=\" ", "scenarios=\"")
+                    .replace("  ", " ")
+                    .replace("scenarios=\"\"", "pending=1475");
+                let text = swap(&text, &of_row, &without);
+                swap(
+                    &text,
+                    &format!("scenarios=\"{id}\""),
+                    "uncovered=\"no op takes a handler\"",
                 )
-                .into_bytes(),
-            ));
-            fixture.edit_index(|index| {
-                index
-                    .lines()
-                    .map(|line| match line.split_once(": ") {
-                        Some((name, listed)) if name == row => {
-                            if listed.starts_with("pending") {
-                                format!("{row}: {id}\n")
-                            } else {
-                                format!("{line} {id}\n")
-                            }
-                        }
-                        _ => format!("{line}\n"),
-                    })
-                    .collect()
-            });
-            fixture.edit_manifest(|manifest| {
-                let mut text = String::new();
-                for line in manifest.lines() {
-                    let of_row = line.starts_with(&format!("row name=\"{row}\" "));
-                    let line = if of_row && line.contains(" pending=1475 ") {
-                        line.replace("pending=1475", &format!("scenarios=\"{id}\""))
-                    } else if of_row {
-                        line.replacen("\" behaviours=", &format!(" {id}\" behaviours="), 1)
-                    } else if line.starts_with(&format!("behaviour id={behaviour} ")) {
-                        let at = line.find("uncovered=").unwrap();
-                        format!("{}scenarios=\"{id}\"", &line[..at])
-                    } else {
-                        line.to_owned()
-                    };
-                    text.push_str(&line);
-                    text.push('\n');
-                }
-                text + &format!("scenario id={id} covers=\"{behaviour}\"\n")
             });
         }
+        let row = "poll handler on the calling thread:";
+        fixture.edit_index(|index| {
+            swap(
+                &index,
+                &format!("{row}\n"),
+                &format!("{row} pending issue 1475 no op takes a handler\n"),
+            )
+        });
         fixture.pin_all();
         fixture
     }
@@ -413,12 +398,12 @@ fn the_ledger_marker_is_read_from_the_third_line_only() {
 )]
 fn a_claim_is_covered_only_where_every_due_behaviour_passed() {
     for step in ["B1", "B4"] {
-        let fixture = Fixture::covered_at(step);
+        let fixture = Fixture::at(step);
         let evidence = complete(fixture.run());
         assert_eq!(names(&evidence.errors), Vec::<&str>::new(), "{step}");
         assert_eq!(fixture.gate(&evidence), Ok(Verdict::Covered), "{step}");
         // One outcome line for each semantic scenario, none for a call.
-        assert_eq!(evidence.report.lines().count(), 2 + 40 + HANDLERS.len());
+        assert_eq!(evidence.report.lines().count(), 2 + 46);
         assert!(
             evidence
                 .ledger
@@ -442,10 +427,10 @@ fn a_claim_is_covered_only_where_every_due_behaviour_passed() {
 }
 
 /// The reference adapter over the real scenarios: the Cluster counterparts
-/// run at B4, and what the suite cannot prove yet is all that is left.
+/// and the handler scenarios run at B4, and nothing due is uncovered.
 #[test]
 #[cfg_attr(miri, ignore = "runs the semantic adapter, which Miri forbids")]
-fn the_suite_covers_every_cluster_behaviour_but_the_handlers() {
+fn the_suite_covers_every_cluster_and_every_handler_behaviour() {
     let fixture = Fixture::at("B4");
     let (statuses, live) = (statuses(), live_binary_target().unwrap());
     let mut executed = Vec::new();
@@ -454,17 +439,14 @@ fn the_suite_covers_every_cluster_behaviour_but_the_handlers() {
         execute_via_reference_adapter(entry, &statuses, &live)
     }));
     let clustered = executed.iter().filter(|id| id.starts_with("op.cluster."));
-    assert_eq!(clustered.count(), 8);
-    assert_eq!(names(&evidence.errors), ["uncovered-obligation"]);
-    let mut handlers = HANDLERS.map(|(behaviour, ..)| behaviour);
-    let mut uncovered: Vec<&str> = evidence.errors[0].detail.split(' ').collect();
-    handlers.sort_unstable();
-    uncovered.sort_unstable();
-    assert_eq!(uncovered, handlers);
-    assert_eq!(
-        fixture.gate(&evidence).unwrap_err().name,
-        "uncovered-obligation"
-    );
+    assert_eq!(clustered.count(), 11);
+    assert_eq!(names(&evidence.errors), Vec::<&str>::new());
+    for (behaviour, ..) in HANDLERS {
+        assert!(executed.contains(&format!("op.{behaviour}")), "{behaviour}");
+        let entry = line(&evidence.ledger, &format!("behaviour {behaviour} "));
+        assert!(entry.contains(" state due covered"), "{entry}");
+    }
+    assert_eq!(fixture.gate(&evidence), Ok(Verdict::Covered));
 }
 
 /// Control 1.
@@ -474,7 +456,7 @@ fn the_suite_covers_every_cluster_behaviour_but_the_handlers() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn an_outcome_line_for_a_call_scenario_fails_the_layer_check() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let refused = |plan| match fixture.run_with(plan, |_| panic!("executed")) {
         Run::Refused(error) => error.name,
         other => panic!("{other:?}"),
@@ -504,7 +486,7 @@ fn an_outcome_line_for_a_call_scenario_fails_the_layer_check() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn files_outside_the_layer_are_validated_all_the_same() {
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_file("scenarios/handle-double-close.kcs", |text| {
         swap(&text, "call karyos_driver_close", "call karyos_driver_shut")
     });
@@ -518,7 +500,7 @@ fn files_outside_the_layer_are_validated_all_the_same() {
         "{error:?}"
     );
 
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture
         .release
         .suite
@@ -526,7 +508,7 @@ fn files_outside_the_layer_are_validated_all_the_same() {
     fixture.pin_all();
     assert_eq!(fixture.refused().name, "suite-file");
 
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_index(|index| swap(&index, "abi version: abi.version ", "abi version: "));
     fixture.pin_all();
     assert_eq!(fixture.refused().name, "index");
@@ -539,16 +521,16 @@ fn files_outside_the_layer_are_validated_all_the_same() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_manifest_that_is_not_the_suites_ends_the_run() {
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_index(|index| index + "new row: pending issue 1475 no scenario yet\n");
     fixture.pin_all();
     assert_eq!(fixture.refused().name, "manifest-drift");
 
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_manifest(|text| swap(&text, "was reviewed for none", "was reviewed for nine"));
     assert_eq!(fixture.refused().name, "manifest-pin");
 
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.manifest = None;
     assert_eq!(fixture.refused().name, "manifest-missing");
     fixture.pin_all();
@@ -561,10 +543,10 @@ fn a_manifest_that_is_not_the_suites_ends_the_run() {
         ("protocol=@protocol@", "protocol=0"),
         ("platform=@platform@", "platform=plan9"),
     ] {
-        let fixture = Fixture::covered_at("B1").with_manifest(from, to);
+        let fixture = Fixture::at("B1").with_manifest(from, to);
         assert_eq!(fixture.refused().name, "manifest-drift", "{to}");
     }
-    assert_eq!(Fixture::covered_at("B5").refused().name, "manifest-drift");
+    assert_eq!(Fixture::at("B5").refused().name, "manifest-drift");
 
     let scenario = "scenario id=op.use.after.close covers=\"closed.refused\"\n";
     let call = "scenario id=handle.double.close tied=\"close.twice\"\n";
@@ -638,10 +620,10 @@ fn a_manifest_that_is_not_the_suites_ends_the_run() {
             "feature name=tai-clock\n".to_owned(),
         ),
     ] {
-        let fixture = Fixture::covered_at("B1").with_manifest(from, &to);
+        let fixture = Fixture::at("B1").with_manifest(from, &to);
         assert_eq!(fixture.refused().name, "manifest-entry", "{what}");
     }
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_manifest(|text| text.replace("manifest 1\n", "manifest 2\n"));
     fixture.pin_all();
     assert_eq!(fixture.refused().name, "manifest-entry");
@@ -654,7 +636,11 @@ fn a_manifest_that_is_not_the_suites_ends_the_run() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_row_and_a_scenario_are_repeated_as_the_suite_has_them() {
-    let refused = |from: &str, to: &str| Fixture::at("B1").with_manifest(from, to).refused();
+    let refused = |from: &str, to: &str| {
+        Fixture::without_handlers_at("B1")
+            .with_manifest(from, to)
+            .refused()
+    };
     // Another order, another issue, another test, another kind.
     for (from, to) in [
         (
@@ -713,7 +699,7 @@ fn a_row_and_a_scenario_are_repeated_as_the_suite_has_them() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_passing_scenario_covers_no_other_behaviour_of_its_row() {
-    let mut fixture = Fixture::covered_at("B4");
+    let mut fixture = Fixture::at("B4");
     let id = "op.cluster.double.close";
     fixture
         .release
@@ -778,7 +764,7 @@ fn a_due_behaviour_needs_every_scenario_of_its_own_to_pass() {
         );
     };
     // Two scenarios: op.double.close passes and op.conflated does not run.
-    let two = Fixture::covered_at("B1")
+    let two = Fixture::at("B1")
         .with_manifest(
             "scenarios=\"op.double.close\"",
             "scenarios=\"op.double.close op.conflated\"",
@@ -795,14 +781,14 @@ fn a_due_behaviour_needs_every_scenario_of_its_own_to_pass() {
     uncovered(&two, "close.twice", "op.conflated unsupported conflation");
 
     // Owed at B1, with one scenario, which is since B2.
-    let later = Fixture::covered_at("B1").with_manifest(
+    let later = Fixture::at("B1").with_manifest(
         "behaviour id=clock.monotonic.held row=\"clocks\" step=B2",
         "behaviour id=clock.monotonic.held row=\"clocks\" step=B1",
     );
     uncovered(&later, "clock.monotonic.held", "op.clock.monotonic later");
 
     // Owed whatever the features, with one scenario, which needs one.
-    let unsupported = Fixture::covered_at("B1").with_manifest(
+    let unsupported = Fixture::at("B1").with_manifest(
         "features=\"embedded-driver conflation\" absence=\"section 5\" scenarios=\"op.conflated\"",
         "features=none scenarios=\"op.conflated\"",
     );
@@ -813,7 +799,7 @@ fn a_due_behaviour_needs_every_scenario_of_its_own_to_pass() {
     );
 
     // One scenario, for an ABI version the pinned release does not have.
-    let mut skipped = Fixture::covered_at("B1");
+    let mut skipped = Fixture::at("B1");
     skipped.edit_file("scenarios/op-double-close.kcs", |text| {
         swap(&text, "\nabi 0.1\n", "\nabi 0.2\n")
     });
@@ -828,7 +814,7 @@ fn a_due_behaviour_needs_every_scenario_of_its_own_to_pass() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_dropped_entry_or_an_altered_total_fails_the_totals() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     let ledger = &evidence.ledger;
     check_totals(ledger).unwrap();
@@ -959,7 +945,7 @@ fn a_step_that_executes_nothing_or_fails_is_no_claim() {
     );
     assert_eq!(fixture.gate(&evidence).unwrap_err().name, "empty-step");
 
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run_with(semantic_plan, |entry| {
         if entry.scenario().id == "op.double.close" {
             SemanticOutcome::Failed("a \"quoted\" # reason\nof two lines".to_owned())
@@ -1060,15 +1046,20 @@ fn only_the_tagged_suite_of_a_release_is_a_pin_source() {
             fixture.release.tag = tag.clone();
         }
     };
-    let breaks: [Break; 4] = [
+    let breaks: [Break; 5] = [
         Box::new(tag(None)),
         Box::new(tag(Some("v9.9.9"))),
         Box::new(|fixture| fixture.release.tag = None),
         Box::new(|fixture| fixture.release.commit = COMMIT.replace('0', "f")),
+        // A commit has one spelling, in lower case.
+        Box::new(|fixture| {
+            fixture.pin.commit = COMMIT.to_uppercase();
+            fixture.release.commit = fixture.pin.commit.clone();
+        }),
     ];
     for break_it in breaks {
         for step in ["B0", "B1"] {
-            let mut fixture = Fixture::covered_at(step);
+            let mut fixture = Fixture::at(step);
             let evidence = complete(fixture.run());
             break_it(&mut fixture);
             assert!(matches!(fixture.run(), Run::ReleasedText));
@@ -1087,7 +1078,7 @@ fn only_the_tagged_suite_of_a_release_is_a_pin_source() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn the_gate_fails_without_any_one_of_its_inputs() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     let manifest = fixture.manifest_bytes();
     let given = fixture.gate_inputs(&evidence, manifest.as_deref());
@@ -1175,7 +1166,7 @@ fn the_gate_fails_without_any_one_of_its_inputs() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn the_gate_checks_named_evidence_at_its_source() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     let test = "a_subscription_delivers_each_message_from_its_private_copy";
     let edits: [fn(&mut Fixture); 5] = [
@@ -1224,7 +1215,7 @@ fn the_gate_checks_named_evidence_at_its_source() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn no_result_is_borrowed() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     let gated = |report: String, ledger: String| {
         let altered = Evidence {
@@ -1263,7 +1254,7 @@ fn no_result_is_borrowed() {
     assert_eq!(gated(failed, ledger.clone()), "ledger");
 
     // An uncovered obligation written down as covered.
-    let fixture = Fixture::at("B1");
+    let fixture = Fixture::without_handlers_at("B1");
     let evidence = complete(fixture.run());
     let uncovered = line(&evidence.ledger, "behaviour subscription.handler.failure ");
     let covered = swap(uncovered, "due uncovered", "due covered");
@@ -1324,7 +1315,7 @@ fn the_abi_runners_rules_for_the_cluster_scenarios_are_unchanged() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_changed_source_or_another_target_ends_the_run() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let sources: Vec<String> = fixture.pin.sources.keys().cloned().collect();
     assert!(sources.len() >= 4, "{sources:?}");
     for path in &sources {
@@ -1373,18 +1364,42 @@ fn a_callback_contract_is_never_put_aside() {
         ("cluster.poll.reentrant", "cluster.handler.reentrant"),
         ("cluster.poll.bounded", "cluster.handler.failure"),
     ] {
-        let fixture = Fixture::covered_at("B1").with_manifest(
+        let fixture = Fixture::at("B1").with_manifest(
             &format!("scenario id={id} tied=\"{behaviour}\""),
             &format!("scenario id={id} abi-only=\"no callback here\""),
         );
         assert_eq!(fixture.refused().name, "manifest-entry", "{id}");
     }
-    // The Cluster client ships at B4, with its callback surface.
-    let mut fixture = Fixture::covered_at("B4");
-    fixture.offered.clear();
-    assert_eq!(fixture.refused().name, "feature-provision");
+    // A subscription ships at B1 with its handler, and the Cluster client at
+    // B4 with its own: neither the client nor a handler is declared absent.
+    for (step, feature) in [
+        ("B1", "poll-handler"),
+        ("B4", "poll-handler"),
+        ("B4", "cluster-poll-handler"),
+        ("B4", "cluster"),
+    ] {
+        let mut fixture = Fixture::at(step);
+        fixture.offered.retain(|offered| *offered != feature);
+        let error = fixture.refused();
+        assert_eq!(error.name, "feature-provision", "{step} {feature}");
+        assert!(error.detail.contains(&format!("`{feature}`")), "{error:?}");
+    }
+    // The limit of that check: a manifest that names no `ships` for a
+    // handler says nothing of a binding that has one, and the gate covers
+    // the run. The review of the manifest answers for it (FORMAT.md, A
+    // shipped surface must name `ships`).
+    for (step, feature) in [("B1", "poll-handler"), ("B4", "cluster-poll-handler")] {
+        let mut fixture = Fixture::at(step).with_manifest(
+            &format!("feature name={feature} ships={step} "),
+            &format!("feature name={feature} "),
+        );
+        fixture.offered.retain(|offered| *offered != feature);
+        let evidence = complete(fixture.run());
+        assert_eq!(names(&evidence.errors), Vec::<&str>::new(), "{feature}");
+        assert_eq!(fixture.gate(&evidence), Ok(Verdict::Covered), "{feature}");
+    }
     // A feature whose absence no clause permits.
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.edit_manifest(|text| {
         swap(
             &text.replace(
@@ -1411,17 +1426,17 @@ fn a_feature_is_provisioned_on_its_floor_or_absent_with_a_reason() {
         assert_eq!(error.name, "feature-provision");
         assert!(error.detail.contains(detail), "{error:?}");
     };
-    let mut fixture = Fixture::covered_at("B4");
+    let mut fixture = Fixture::at("B4");
     fixture.provisioning = " ";
     refused(&fixture, "`cluster` is offered and not provisioned");
 
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     fixture.reason = " ";
     refused(&fixture, "is absent with no reason");
 
     // poll-report needs ABI 0.1.10.
-    let mut fixture = Fixture::covered_at("B1");
-    fixture.offered = vec!["poll-report"];
+    let mut fixture = Fixture::at("B1");
+    fixture.offered.push("poll-report");
     assert!(matches!(fixture.run(), Run::Complete { .. }));
     let declared = b"abi_version=0.1.9\n".to_vec();
     fixture
@@ -1446,7 +1461,7 @@ fn evidence_over_its_bound_is_refused() {
         text.extend(std::iter::repeat_n('\n', length - text.len()));
         text
     };
-    let mut fixture = Fixture::covered_at("B1");
+    let mut fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     for (length, report, ledger) in [
         (BOUND, "report", "ledger"),
@@ -1481,7 +1496,7 @@ fn evidence_over_its_bound_is_refused() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_report_line_is_written_one_way() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     let passed = "op.double.close passed\n";
     let mut reports: Vec<String> = [
@@ -1528,25 +1543,29 @@ fn every_feature_is_offered_or_absent_once() {
     }
 }
 
-/// Control 13: the suite as it stands holds no handler control, so no step
-/// from B1 on can be claimed.
+/// Control 13: over a suite that holds no handler scenario, no step from B1
+/// on can be claimed, whatever its `call` scenarios of a poll are.
 #[test]
 #[cfg_attr(
     miri,
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_due_callback_behaviour_without_a_control_is_uncovered() {
-    let fixture = Fixture::at("B1");
-    let evidence = complete(fixture.run());
-    assert_eq!(names(&evidence.errors), ["uncovered-obligation"]);
-    assert_eq!(
-        evidence.errors[0].detail,
-        "subscription.handler.reentrant subscription.handler.failure subscription.handler.thread"
-    );
-    assert_eq!(
-        fixture.gate(&evidence).unwrap_err().name,
-        "uncovered-obligation"
-    );
+    for step in ["B1", "B4"] {
+        let fixture = Fixture::without_handlers_at(step);
+        let evidence = complete(fixture.run());
+        assert_eq!(names(&evidence.errors), ["uncovered-obligation"]);
+        let due: Vec<&str> = HANDLERS
+            .iter()
+            .filter(|(_, _, since)| *since <= step)
+            .map(|(behaviour, ..)| *behaviour)
+            .collect();
+        assert_eq!(evidence.errors[0].detail, due.join(" "), "{step}");
+        assert_eq!(
+            fixture.gate(&evidence).unwrap_err().name,
+            "uncovered-obligation"
+        );
+    }
 }
 
 /// Control 14: before B4 the Cluster behaviours of the mixed rows raise
@@ -1557,7 +1576,7 @@ fn a_due_callback_behaviour_without_a_control_is_uncovered() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn a_behaviour_before_its_step_is_not_due_and_not_covered() {
-    let fixture = Fixture::covered_at("B1");
+    let fixture = Fixture::at("B1");
     let evidence = complete(fixture.run());
     assert_eq!(names(&evidence.errors), Vec::<&str>::new());
     for id in [
@@ -1598,7 +1617,7 @@ fn a_behaviour_before_its_step_is_not_due_and_not_covered() {
     ignore = "reads the suite's files, which Miri's isolation forbids"
 )]
 fn each_required_driver_needs_a_run_of_its_own() {
-    let released = Fixture::covered_at("B1");
+    let released = Fixture::at("B1");
     let mut nightly = released.clone();
     nightly.claim.driver = driver("nightly");
     let (first, second) = (complete(released.run()), complete(nightly.run()));
@@ -1635,6 +1654,28 @@ fn each_required_driver_needs_a_run_of_its_own() {
     assert_eq!(same.gate(&evidence), Ok(Verdict::Covered));
     let inputs = same.gate_inputs(&evidence, manifest.as_deref());
     assert_eq!(failed(&[one, inputs]), "driver-matrix");
+    // Nor is it two drivers under two spellings of its revision or digest.
+    let respelled: [fn(&mut Driver); 7] = [
+        |driver| driver.revision = driver.revision.to_uppercase(),
+        |driver| driver.revision.push(' '),
+        // Nothing shows: a zero width space, a byte order mark, a DEL.
+        |driver| driver.revision.push('\u{200b}'),
+        |driver| driver.revision.insert(0, '\u{feff}'),
+        |driver| driver.revision.push('\u{7f}'),
+        |driver| driver.artifact = driver.artifact.to_uppercase(),
+        |driver| {
+            driver.revision = "nightly-revision".to_owned();
+            driver.artifact = driver.artifact.to_uppercase();
+        },
+    ];
+    for respell in respelled {
+        let mut same = same.clone();
+        respell(&mut same.claim.driver);
+        assert_ne!(same.claim.driver, released.claim.driver);
+        let evidence = complete(same.run());
+        let inputs = same.gate_inputs(&evidence, manifest.as_deref());
+        assert_eq!(failed(&[one, inputs]), "driver-matrix");
+    }
     // Another revision that builds the same bytes is another driver.
     same.claim.driver.revision = "nightly-revision".to_owned();
     let evidence = complete(same.run());
@@ -1672,7 +1713,11 @@ fn the_cluster_scenarios_hold_over_the_rust_client_and_catch_a_broken_one() {
     use crate::Layer;
     let semantic: Vec<_> = crate::scenarios()
         .into_iter()
-        .filter(|scenario| scenario.id.starts_with("op.cluster."))
+        .filter(|scenario| {
+            // The Rust client has no poll, and so no handler of one.
+            scenario.id.starts_with("op.cluster.")
+                && !scenario.features.contains("cluster-poll-handler")
+        })
         .collect();
     assert_eq!(semantic.len(), 8);
     for scenario in &semantic {
@@ -1703,5 +1748,86 @@ fn the_cluster_scenarios_hold_over_the_rust_client_and_catch_a_broken_one() {
     ] {
         let caught = caught(fault);
         assert!(caught.contains(&by), "{fault:?}: {caught:?}");
+    }
+}
+
+/// The faults of a poll with a handler, each with the behaviour whose
+/// scenarios must catch it and the result a subscription's and the Cluster
+/// client's catch it by.
+const HANDLER_FAULTS: [(Fault, &str, [&str; 2]); 9] = [
+    (Fault::InnerPollIsDeferred, "reentrant", ["reentered"; 2]),
+    // The inner poll then answers `busy`: refused, under the wrong name.
+    (Fault::HandlerOnAnotherThread, "reentrant", ["reentered"; 2]),
+    (Fault::FailureIsSwallowed, "failure", ["failed"; 2]),
+    (Fault::LaterFailureIsSwallowed, "failure", ["failed"; 2]),
+    (Fault::FailureIsReplaced, "failure", ["failed"; 2]),
+    (Fault::ItemsAfterItAreLost, "failure", ["delivered"; 2]),
+    (
+        Fault::ItemsAfterALaterOneAreLost,
+        "failure",
+        ["delivered"; 2],
+    ),
+    (
+        Fault::FailedItemIsRepeated,
+        "failure",
+        ["messages", "kinds"],
+    ),
+    (Fault::HandlerOnAnotherThread, "thread", ["thread"; 2]),
+];
+
+/// Each handler scenario fails over a binding that breaks its behaviour,
+/// for a subscription's handler and for the Cluster client's. The test
+/// `the_suite_covers_every_cluster_and_every_handler_behaviour` passes them
+/// all without a fault.
+#[test]
+#[cfg_attr(miri, ignore = "runs the semantic adapter, which Miri forbids")]
+fn each_handler_scenario_catches_a_binding_that_breaks_it() {
+    let fixture = Fixture::at("B4");
+    let (statuses, live) = (statuses(), live_binary_target().unwrap());
+    for (fault, behaviour, results) in HANDLER_FAULTS {
+        let mut caught = BTreeMap::new();
+        let _ = fixture.run_with(semantic_plan, |entry| {
+            let id = &entry.scenario().id;
+            if id.contains(".handler.") {
+                let outcome = execute_with_fault(entry, &statuses, &live, Some(fault));
+                if let SemanticOutcome::Failed(why) = outcome {
+                    caught.insert(id.clone(), why);
+                }
+            }
+            SemanticOutcome::Passed
+        });
+        for (object, result) in ["subscription", "cluster"].iter().zip(results) {
+            let id = format!("op.{object}.handler.{behaviour}");
+            let why = caught
+                .get(&id)
+                .unwrap_or_else(|| panic!("{fault:?} passes {id}"));
+            assert!(why.contains(&format!(": `{result}`")), "{fault:?}: {why}");
+        }
+    }
+}
+
+/// The same over the Rust client's own poll, for what it lets a caller
+/// write: a handler that polls its subscription does not compile
+/// (`subscription_facade`).
+#[cfg(not(karyos_package))]
+#[test]
+#[cfg_attr(miri, ignore = "runs a driver, which Miri forbids")]
+fn the_subscription_handler_scenarios_hold_over_the_rust_client_and_catch_a_broken_one() {
+    use super::subscription_facade::run_scenario;
+    let scenarios = crate::scenarios();
+    let of = |behaviour: &str| {
+        let id = format!("op.subscription.handler.{behaviour}");
+        scenarios.iter().find(|scenario| scenario.id == id).unwrap()
+    };
+    for behaviour in ["failure", "thread"] {
+        run_scenario(of(behaviour), None);
+    }
+    for (fault, behaviour, [result, _]) in HANDLER_FAULTS {
+        if behaviour != "reentrant" {
+            let scenario = of(behaviour);
+            let ran = std::panic::catch_unwind(|| run_scenario(scenario, Some(fault)));
+            let why = *ran.unwrap_err().downcast::<String>().unwrap();
+            assert!(why.contains(&format!(": `{result}`")), "{fault:?}: {why}");
+        }
     }
 }

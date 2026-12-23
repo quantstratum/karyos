@@ -1692,6 +1692,50 @@ pub fn subscription_poll_lanes(
     )
 }
 
+/// Hands each message to the function [`subscription_poll_handing`] was
+/// given.
+unsafe extern "C" fn hand_message(
+    context: *mut core::ffi::c_void,
+    data: *const u8,
+    length: usize,
+    _info: *const core::ffi::c_void,
+) {
+    // SAFETY: the context is the live reference to a function of
+    // `subscription_poll_handing`, which nothing else uses during the call.
+    let hand = unsafe { &mut *context.cast::<&mut dyn FnMut(&[u8])>() };
+    let bytes: &[u8] = if length == 0 {
+        &[]
+    } else {
+        // SAFETY: `length` is nonzero, and the library hands that many
+        // readable bytes at `data`, its private copy, for the call.
+        unsafe { core::slice::from_raw_parts(data, length) }
+    };
+    hand(bytes);
+}
+
+/// `karyos_subscription_poll` of at most `limit` messages, each handed to
+/// `hand` from inside the library's handler: the status and the count it
+/// wrote. `hand` must not panic: it runs under a C frame.
+pub fn subscription_poll_handing(
+    subscription: u64,
+    limit: u32,
+    mut hand: &mut dyn FnMut(&[u8]),
+) -> (i32, u32) {
+    let mut delivered = 0;
+    // SAFETY: `hand_message` returns normally and reads the live `hand`;
+    // `delivered` is a live, aligned `u32`.
+    let status = unsafe {
+        karyos_subscription_poll(
+            subscription,
+            Some(hand_message),
+            (&raw mut hand).cast(),
+            limit,
+            &mut delivered,
+        )
+    };
+    (status, delivered)
+}
+
 /// A `karyos_poll_report` as a caller passes it: its size, and the
 /// sentinel in every field the library fills.
 fn unwritten_report() -> PollReport {
@@ -2146,6 +2190,44 @@ pub fn cluster_client_poll(
         )
     };
     (status, delivered, polled.events, polled.reentered)
+}
+
+/// Hands each event to the function [`cluster_client_poll_handing`] was
+/// given.
+unsafe extern "C" fn hand_cluster_event(
+    context: *mut core::ffi::c_void,
+    event: *const ClusterEvent,
+) {
+    // SAFETY: the library passes a live event, valid for the call.
+    let event = unsafe { *event };
+    // SAFETY: the context is the live reference to a function of
+    // `cluster_client_poll_handing`, which nothing else uses during the
+    // call.
+    let hand = unsafe { &mut *context.cast::<&mut dyn FnMut(ClusterEvent)>() };
+    hand(event);
+}
+
+/// `karyos_cluster_client_poll` of at most `limit` events, each handed to
+/// `hand` from inside the library's handler: the status and the count it
+/// wrote. `hand` must not panic: it runs under a C frame.
+pub fn cluster_client_poll_handing(
+    cluster: u64,
+    limit: u32,
+    mut hand: &mut dyn FnMut(ClusterEvent),
+) -> (i32, u32) {
+    let mut delivered = 0;
+    // SAFETY: `hand_cluster_event` returns normally and reads the live
+    // `hand`; `delivered` is a live, aligned `u32`.
+    let status = unsafe {
+        karyos_cluster_client_poll(
+            cluster,
+            Some(hand_cluster_event),
+            (&raw mut hand).cast(),
+            limit,
+            &mut delivered,
+        )
+    };
+    (status, delivered)
 }
 
 /// `karyos_cluster_client_generation`: the status and the generation.
