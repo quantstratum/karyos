@@ -122,9 +122,11 @@ fn test_log_buffer_aborted_fragmented_offer_with_two_writers_never_interleaves()
     let second_data = tagged_message(2, 0, 5000);
     let first_extent = reserved_of(&first_data);
     let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel(0);
-    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
 
     std::thread::scope(|scope| {
+        // resume_tx lives inside the scope so that a panic of the main thread
+        // drops it and unblocks the writer's resume_rx.recv() (karyos#1535).
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
         let writer = scope.spawn(move || {
             first
                 .offer_pausing(
@@ -187,9 +189,11 @@ fn test_log_buffer_aborted_fragmented_offer_mid_copy_with_two_writers_never_inte
     let second_data = tagged_message(2, 0, 5000);
     let first_extent = reserved_of(&first_data);
     let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel(0);
-    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
 
     std::thread::scope(|scope| {
+        // resume_tx lives inside the scope so that a panic of the main thread
+        // drops it and unblocks the writer's resume_rx.recv() (karyos#1535).
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
         let writer = scope.spawn(move || {
             first
                 .offer_pausing(
@@ -251,9 +255,11 @@ fn test_log_buffer_fragmented_offer_after_fragment_pause_commits_intact() {
     let data = tagged_message(1, 0, 8000);
     let expected = data.clone();
     let (paused_tx, paused_rx) = std::sync::mpsc::sync_channel(0);
-    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
 
     std::thread::scope(|scope| {
+        // resume_tx lives inside the scope so that a panic of the main thread
+        // drops it and unblocks the writer's resume_rx.recv() (karyos#1535).
+        let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(0);
         let writer = scope.spawn(move || {
             publication
                 .offer_pausing(

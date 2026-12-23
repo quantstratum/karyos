@@ -531,6 +531,11 @@ fn test_observer_copy_paused_while_its_slot_is_reclaimed() {
     let (pausing, meeting) = (Arc::clone(&paused), Arc::clone(&met));
     let team = Team::default();
     let pausing_team = team.clone();
+    // Set after observer.poll() returns: the reclaimer checks this so that
+    // it does not spin for ever when poll returns before the copy hook runs
+    // (karyos#1535).
+    let poll_done = Arc::new(AtomicBool::new(false));
+    let poll_done_reclaimer = Arc::clone(&poll_done);
     let mut first = true;
     crate::log_buffer::copy_pause::set(Some(Box::new(move || {
         if !core::mem::take(&mut first) {
@@ -548,6 +553,10 @@ fn test_observer_copy_paused_while_its_slot_is_reclaimed() {
         let reclaimer = scope.spawn(|| {
             let _member = team.join();
             while !paused.load(Ordering::Acquire) {
+                if poll_done_reclaimer.load(Ordering::Acquire) {
+                    // poll returned without reaching the copy hook; skip.
+                    return None;
+                }
                 team.wait();
             }
             // Past the floor: the duty cycle reclaims the term the observer
@@ -578,6 +587,7 @@ fn test_observer_copy_paused_while_its_slot_is_reclaimed() {
             quarantined
         });
         let outcome = observer.poll(&mut out).unwrap();
+        poll_done.store(true, Ordering::Release);
         let quarantined = reclaimer.join().unwrap();
         let (sequence, slots, loaned) =
             quarantined.expect("the duty cycle never met the observer's loan");
