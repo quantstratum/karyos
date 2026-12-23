@@ -12,7 +12,8 @@ permissions:
 # A new push to a pull request cancels that pull request's older run. Every
 # other run (pushes to main) gets its own group from its run id, so a later
 # merge neither cancels nor replaces a pending one and every merge keeps its
-# own result. Merges do not wait for CI either way (ADR-0046).
+# own result, except on macOS (the `test` job says why). Merges do not wait
+# for CI either way (ADR-0046).
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -66,6 +67,16 @@ jobs:
           - name: macos-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
+    # GitHub has few arm64 Mac runners, and it cancels a job that waits too
+    # long for one, which turned runs of main red with nothing failed
+    # (karyos#1543). So the Mac legs of all pushes to main share one group:
+    # one job holds it, waiting for its runner or running, and only the newest
+    # of the others stays pending; GitHub cancels the older pending ones. A
+    # merge in between may have no macOS result of its own (owner decision,
+    # 2026-12-23). Every other leg has a group to itself.
+    concurrency:
+      group: ${{ github.event_name == 'push' && matrix.name == 'macos-arm64' && 'ci-main-macos-arm64' || format('ci-test-{0}-{1}', github.run_id, matrix.name) }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # karyos is public, so the Mac job runs on a GitHub-hosted runner, not
