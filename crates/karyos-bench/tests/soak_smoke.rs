@@ -300,6 +300,67 @@ fn stalled_ipc_subscriber_fails_with_stall_verdict_and_reaps_child() {
     assert_ne!(outcome.subscriber_digest, INITIAL_DIGEST);
 }
 
+/// Returns the first count past `at_least` after which the next soak message
+/// does not fit in what is left of its term, so that its offer pads the term.
+fn count_before_padding(seed: u64, term_length: u32, at_least: u64) -> u64 {
+    use karyos_sys::frame::Flags;
+    use karyos_sys::sizing::{DEFAULT_MTU, FragmentPlan};
+
+    let plan = FragmentPlan::new(DEFAULT_MTU, Flags::NONE).unwrap();
+    let mut tail = 0;
+    for sequence in 0..at_least + 100_000 {
+        let length = karyos_bench::soak::oracle::payload_length(seed, sequence);
+        let reserved = plan.reserved(u32::try_from(length).unwrap()).unwrap();
+        if tail + reserved > term_length {
+            // A term filled to its last byte takes no padding.
+            if sequence > at_least && tail < term_length {
+                return sequence;
+            }
+            tail = 0;
+        }
+        tail += reserved;
+    }
+    panic!("no padded term found for seed {seed}");
+}
+
+/// Runs a soak that ends on the padding of a term, written after a poll of the
+/// drained subscriber found nothing and before it sees its drain target
+/// (karyos#1548).
+#[cfg(feature = "test-hooks")]
+fn assert_a_run_that_ends_on_padding_passes(mode: SoakMode) {
+    let _guard = hold_process_fds();
+    let mut cfg = SoakConfig::new(mode, Duration::from_millis(1200));
+    cfg.seed = 61;
+    cfg.sample_interval = Duration::from_millis(250);
+    cfg.warmup = Some(Duration::from_millis(250));
+    cfg.startup_timeout = Duration::from_secs(3);
+    cfg.stall_timeout = Duration::from_secs(5);
+    cfg.drain_timeout = Duration::from_secs(5);
+    cfg.shutdown_timeout = Duration::from_secs(5);
+    // The rate keeps the last message behind the end of the startup window, so
+    // that terms are still reclaimed after the baseline.
+    cfg.target_rate = Some(1000);
+    let messages = count_before_padding(cfg.seed, cfg.term_length, 5000);
+    cfg.pad_end_after = Some(messages);
+
+    let outcome = run(&cfg).unwrap();
+    assert_eq!(outcome.verdict, Verdict::Pass, "{}", outcome.verdict);
+    assert_eq!(outcome.accepted, messages);
+    assert_eq!(outcome.received, messages);
+}
+
+#[cfg(feature = "test-hooks")]
+#[test]
+fn an_embedded_run_that_ends_on_the_padding_of_a_term_passes() {
+    assert_a_run_that_ends_on_padding_passes(SoakMode::Embedded);
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks"))]
+#[test]
+fn an_ipc_run_that_ends_on_the_padding_of_a_term_passes() {
+    assert_a_run_that_ends_on_padding_passes(SoakMode::IpcProcess);
+}
+
 fn find_same_length_other_seed(seed: u64) -> u64 {
     let target_len = karyos_bench::soak::oracle::payload_length(seed, 0);
     for candidate in (seed + 1)..(seed + 100_000) {
@@ -2774,6 +2835,7 @@ fn ipc_child_exits_promptly_on_parent_stdin_eof_after_stop_without_release() {
         Duration::from_secs(30),
         Duration::from_secs(10),
         SoakIdle::YieldThenSleep,
+        None,
         None,
     )
     .unwrap();

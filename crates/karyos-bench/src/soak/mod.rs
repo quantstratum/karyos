@@ -357,6 +357,14 @@ pub struct SoakConfig {
     /// post-active phase boundary.
     #[cfg(feature = "test-hooks")]
     pub clock_fault: Option<ClockFault>,
+    /// Test-only hook that ends the run on the padding of a term (karyos#1548).
+    ///
+    /// The publisher accepts exactly this many messages. Once a poll of the
+    /// drained subscriber has found nothing, it offers one more, which must
+    /// not fit in the term. The subscriber looks for its drain target only
+    /// after that.
+    #[cfg(feature = "test-hooks")]
+    pub pad_end_after: Option<u64>,
 }
 
 impl SoakConfig {
@@ -392,6 +400,8 @@ impl SoakConfig {
             diagnostic_fault: None,
             #[cfg(feature = "test-hooks")]
             clock_fault: None,
+            #[cfg(feature = "test-hooks")]
+            pad_end_after: None,
         }
     }
 
@@ -416,6 +426,17 @@ impl SoakConfig {
         #[cfg(feature = "test-hooks")]
         {
             self.stall_subscriber_after
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            None
+        }
+    }
+
+    fn pad_end_after(&self) -> Option<u64> {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.pad_end_after
         }
         #[cfg(not(feature = "test-hooks"))]
         {
@@ -586,6 +607,9 @@ struct SubLive {
     bytes: AtomicU64,
     fragmented: AtomicU64,
     digest: AtomicU64,
+    /// Set while `SoakConfig::pad_end_after` holds the drained subscriber.
+    #[cfg(feature = "test-hooks")]
+    held: AtomicBool,
 }
 
 impl Default for SubLive {
@@ -595,6 +619,8 @@ impl Default for SubLive {
             bytes: AtomicU64::new(0),
             fragmented: AtomicU64::new(0),
             digest: AtomicU64::new(INITIAL_DIGEST),
+            #[cfg(feature = "test-hooks")]
+            held: AtomicBool::new(false),
         }
     }
 }
@@ -1068,6 +1094,52 @@ fn pace_open_loop(start: Instant, sent: u64, rate: u64, stop: &AtomicBool) {
     }
 }
 
+/// Whether a publisher is done: when told to stop or, with
+/// `SoakConfig::pad_end_after`, once it has accepted that many messages or
+/// must release its handles.
+fn publish_ended(
+    stop: &AtomicBool,
+    release: &AtomicBool,
+    accepted: u64,
+    pad_end_after: Option<u64>,
+) -> bool {
+    match pad_end_after {
+        Some(limit) => accepted >= limit || release.load(Ordering::Acquire),
+        None => stop.load(Ordering::Acquire),
+    }
+}
+
+/// Runs `offer` until it pads the term, once the run is stopping and the
+/// subscriber is `held` (`SoakConfig::pad_end_after`). `offer` returns whether
+/// the term was padded, or an error when the message had another outcome.
+#[cfg(feature = "test-hooks")]
+fn pad_term_while_held<F>(
+    stop: &AtomicBool,
+    held: &AtomicBool,
+    release: &AtomicBool,
+    mut offer: F,
+) -> Result<(), Verdict>
+where
+    F: FnMut() -> Result<bool, String>,
+{
+    while !release.load(Ordering::Acquire) {
+        if stop.load(Ordering::Acquire) && held.load(Ordering::Acquire) {
+            match offer() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(detail) => {
+                    return Err(Verdict::Fail {
+                        rule: "offer_error",
+                        detail,
+                    });
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
+}
+
 fn join_bounded<T: Send + 'static>(
     handle: thread::JoinHandle<T>,
     timeout: Duration,
@@ -1280,6 +1352,9 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let stop = Arc::clone(&pub_stop);
         let release = Arc::clone(&pub_release);
         let live = Arc::clone(&pub_live);
+        let pad_end_after = config.pad_end_after();
+        #[cfg(feature = "test-hooks")]
+        let subscriber = Arc::clone(&sub_live);
         let seed = config.seed;
         let target_rate = config.target_rate;
         let idle = config.idle;
@@ -1323,10 +1398,10 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
             let mut last_beat = Instant::now();
             let pace_start = Instant::now();
 
-            while !stop.load(Ordering::Acquire) {
+            while !publish_ended(&stop, &release, sequence, pad_end_after) {
                 if let Some(rate) = target_rate {
                     pace_open_loop(pace_start, sequence, rate, &stop);
-                    if stop.load(Ordering::Acquire) {
+                    if publish_ended(&stop, &release, sequence, pad_end_after) {
                         break;
                     }
                 }
@@ -1336,7 +1411,7 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                         let _ = client.poll();
                         last_beat = Instant::now();
                     }
-                    if stop.load(Ordering::Acquire) {
+                    if publish_ended(&stop, &release, sequence, pad_end_after) {
                         break;
                     }
                     match publication.offer(&buf) {
@@ -1390,6 +1465,23 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                 }
             }
 
+            #[cfg(feature = "test-hooks")]
+            if pad_end_after.is_some() {
+                let _ = fill_payload(seed, sequence, &mut buf);
+                let padded = pad_term_while_held(&stop, &subscriber.held, &release, || {
+                    match publication.offer(&buf) {
+                        Err(OfferError::AdminAction) => Ok(true),
+                        Err(OfferError::BackPressured) => Ok(false),
+                        other => Err(format!("expected a padded term got {other:?}")),
+                    }
+                });
+                if let Err(verdict) = padded {
+                    let _ = pub_done_tx.send(Err(verdict));
+                    return;
+                }
+                admin_action = admin_action.saturating_add(1);
+            }
+
             let _ = client.poll();
             let stats = ClientStats {
                 late_grants_released: client.late_grants_released(),
@@ -1432,6 +1524,8 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let shutdown_timeout = config.shutdown_timeout;
         #[cfg(feature = "test-hooks")]
         let stall_after = config.stall_after();
+        #[cfg(feature = "test-hooks")]
+        let pad_end_after = config.pad_end_after();
         thread::spawn(move || {
             let ctx = match Context::builder()
                 .idle_strategy(idle.into_client_idle())
@@ -1477,6 +1571,11 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
+
+                // Loaded before the poll: the target is set once the publisher has
+                // stopped, so an empty poll after it has read all the publisher
+                // wrote, padding included (karyos#1548).
+                let target = drain_target.load(Ordering::Acquire);
 
                 let mut verify_err = None;
                 let summary = match subscription.poll(
@@ -1526,7 +1625,19 @@ fn run_embedded(config: &SoakConfig) -> Result<SoakOutcome, String> {
                     apply_idle(idle, &mut idle_count);
                 }
 
-                let target = drain_target.load(Ordering::Acquire);
+                #[cfg(feature = "test-hooks")]
+                if summary.delivered == 0
+                    && pad_end_after.is_some_and(|limit| oracle.received() >= limit)
+                {
+                    live.held.store(true, Ordering::Release);
+                    while drain_target.load(Ordering::Acquire) == u64::MAX
+                        && !abort.load(Ordering::Acquire)
+                    {
+                        let _ = client.poll();
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                }
+
                 if target != u64::MAX {
                     // Poll until idle at or past target so any trailing
                     // duplicate is read and rejected by the oracle.
@@ -2349,6 +2460,7 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         config.shutdown_timeout,
         config.idle,
         config.stall_after(),
+        config.pad_end_after(),
     ) {
         Ok(c) => c,
         Err(cause) => {
@@ -2407,6 +2519,9 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
         let stop = Arc::clone(&pub_stop);
         let release = Arc::clone(&pub_release);
         let live = Arc::clone(&pub_live);
+        let pad_end_after = config.pad_end_after();
+        #[cfg(feature = "test-hooks")]
+        let subscriber = Arc::clone(child.progress());
         let seed = config.seed;
         let target_rate = config.target_rate;
         let idle = config.idle;
@@ -2423,16 +2538,16 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
             let mut idle_count = 0u32;
             let pace_start = Instant::now();
 
-            while !stop.load(Ordering::Acquire) {
+            while !publish_ended(&stop, &release, sequence, pad_end_after) {
                 if let Some(rate) = target_rate {
                     pace_open_loop(pace_start, sequence, rate, &stop);
-                    if stop.load(Ordering::Acquire) {
+                    if publish_ended(&stop, &release, sequence, pad_end_after) {
                         break;
                     }
                 }
                 let (len_u32, checksum) = fill_payload(seed, sequence, &mut buf);
                 loop {
-                    if stop.load(Ordering::Acquire) {
+                    if publish_ended(&stop, &release, sequence, pad_end_after) {
                         break;
                     }
                     match publication.offer(&buf) {
@@ -2490,6 +2605,23 @@ fn run_ipc_process(config: &SoakConfig) -> Result<SoakOutcome, String> {
                         }
                     }
                 }
+            }
+
+            #[cfg(feature = "test-hooks")]
+            if pad_end_after.is_some() {
+                let _ = fill_payload(seed, sequence, &mut buf);
+                let padded = pad_term_while_held(&stop, &subscriber.held, &release, || {
+                    match publication.offer(&buf) {
+                        Ok(OfferOutcome::AdminAction) => Ok(true),
+                        Ok(OfferOutcome::BackPressured) => Ok(false),
+                        other => Err(format!("expected a padded term got {other:?}")),
+                    }
+                });
+                if let Err(verdict) = padded {
+                    let _ = pub_done_tx.send(Err(verdict));
+                    return;
+                }
+                admin_action = admin_action.saturating_add(1);
             }
 
             let _ = pub_done_tx.send(Ok(PubFinal {
