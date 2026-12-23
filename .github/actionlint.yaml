@@ -1,0 +1,5 @@
+# The macOS job of ci.yml runs in a virtual machine on a Mac of the project
+# (karyos#1543).
+self-hosted-runner:
+  labels:
+    - karyos-macos-vm

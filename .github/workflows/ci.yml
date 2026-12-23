@@ -50,11 +50,15 @@ jobs:
       - run: cargo fetch --locked
       - run: make header-check
 
-  # Every job runs on GitHub-hosted runners. karyos is public, so the macOS
-  # arm64 job no longer uses the org's self-hosted Mac (which replaced the
-  # hosted macos-14 job by the owner decision of 2026-11-08 on karyos#623):
-  # the self-hosted group stopped allowing public repositories on
-  # 2026-11-23 (karyos-market-data#104).
+  # Every job runs on GitHub-hosted runners but the macOS one. GitHub has few
+  # arm64 Mac runners and cancels a job that waits too long for one, which
+  # turned runs of main red with nothing failed. So the macOS job runs in a
+  # virtual machine on a Mac of the project, made for one job and deleted after
+  # it, with no access to that Mac or its network (karyos#1543, owner decision
+  # of 2026-12-23). karyos is public. What keeps outside code off that Mac is
+  # the policy that every workflow run of an outside contributor waits for the
+  # approval of a member: do not relax it. The `if` below also skips jobs of
+  # forks, but a pull request can edit it.
   test:
     name: Clippy and test (${{ matrix.name }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -67,23 +71,24 @@ jobs:
           - name: ubuntu-24.04-arm
             runner: ubuntu-24.04-arm
           - name: macos-arm64
-            runner: macos-15
+            runner: karyos-macos-vm
     runs-on: ${{ matrix.runner }}
-    # GitHub has few arm64 Mac runners, and it cancels a job that waits too
-    # long for one, which turned runs of main red with nothing failed
-    # (karyos#1543). So the Mac legs of all pushes to main share one group:
-    # one job holds it, waiting for its runner or running, and only the newest
-    # of the others stays pending; GitHub cancels the older pending ones. A
-    # merge in between may have no macOS result of its own (owner decision,
-    # 2026-12-23). Every other leg has a group to itself.
+    # There is one Mac runner, for pull requests too, and while that Mac is off
+    # nothing replaces it: GitHub cancels a job that has waited 24 hours, and
+    # its run ends red. So the Mac legs of all pushes to main share one
+    # group: one job holds it, waiting for its runner or running, and only the
+    # newest of the others stays pending; GitHub cancels the older pending
+    # ones. A merge in between may have no macOS result of its own (owner
+    # decision, 2026-12-23). Every other leg has a group to itself. A job that
+    # hangs must not hold that runner for six hours, the default limit.
+    timeout-minutes: ${{ matrix.name == 'macos-arm64' && 90 || 360 }}
     concurrency:
       group: ${{ github.event_name == 'push' && matrix.name == 'macos-arm64' && 'ci-main-macos-arm64' || format('ci-test-{0}-{1}', github.run_id, matrix.name) }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # karyos is public, so the Mac job runs on a GitHub-hosted runner, not
-      # on a self-hosted machine. It builds with Homebrew llvm@23, as the
-      # local macOS setup does, and keeps the user rustup first on PATH.
+      # The Mac job builds with Homebrew llvm@23, as the local macOS setup
+      # does, and keeps the user rustup first on PATH.
       - if: runner.os == 'macOS'
         run: |
           brew list llvm@23 >/dev/null 2>&1 || brew install llvm@23
@@ -94,7 +99,7 @@ jobs:
       - run: rustup show active-toolchain
       - if: runner.os != 'macOS'
         run: make lint test miri-parts-check build-release
-      # The hosted Mac leg runs the same three steps, with six tests skipped:
+      # The Mac leg runs the same three steps, with six tests skipped:
       # the long model tests of karyos-cluster's
       # tests/guards_follower_model.rs, which are
       # the_design_keeps_every_invariant_in_order, _with_reordering,
