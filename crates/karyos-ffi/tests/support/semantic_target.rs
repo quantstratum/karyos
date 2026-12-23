@@ -227,6 +227,13 @@ impl Release {
     }
 }
 
+/// Whether `text` is `digits` hexadecimal digits in lower case: the one
+/// spelling of a digest or a commit, so that two are equal as text exactly
+/// when they are equal.
+fn is_hex(text: &str, digits: usize) -> bool {
+    text.len() == digits && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// What a semantic runner pins before a run.
 #[derive(Debug, Clone)]
 pub struct Pin {
@@ -245,12 +252,10 @@ impl Pin {
     /// A tag names the release it is of: any other identity is no pin
     /// source, whatever its files say.
     pub fn is_tagged(&self, release: &Release) -> bool {
-        let is_commit =
-            |commit: &str| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit());
         self.tag == release.tag
             && self.tag == Some(format!("v{}", self.core_release))
             && self.commit == release.commit
-            && is_commit(&self.commit)
+            && is_hex(&self.commit, 40)
     }
 }
 
@@ -1779,15 +1784,17 @@ pub fn gate_drivers(required: &[&str], runs: &[GateInputs<'_>]) -> Result<Verdic
     let mut verdict = Err(matrix("no driver is required".to_owned()));
     for (at, run) in runs.iter().enumerate() {
         let driver = &run.claim.driver;
-        let is_digest =
-            driver.artifact.len() == 64 && driver.artifact.bytes().all(|b| b.is_ascii_hexdigit());
-        if driver.revision.trim().is_empty() || !is_digest {
+        let revision = &driver.revision;
+        let is_revision = !revision.is_empty() && revision.bytes().all(|b| b.is_ascii_graphic());
+        if !is_revision || !is_hex(&driver.artifact, 64) {
             return Err(matrix(format!("{driver:?} is not identified")));
         }
-        // Not the digest alone: two revisions may build the same bytes.
+        // Not the digest alone: two revisions may build the same bytes. A
+        // revision has no one spelling to demand, so its case tells no two
+        // apart.
         if runs[..at].iter().any(|other| {
             let other = &other.claim.driver;
-            (&other.revision, &other.artifact) == (&driver.revision, &driver.artifact)
+            other.revision.eq_ignore_ascii_case(revision) && other.artifact == driver.artifact
         }) {
             return Err(matrix(format!("{driver:?} is another kind's driver too")));
         }

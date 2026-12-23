@@ -9,10 +9,12 @@ binding name="fixture binding" spec="fixtures/semantic-binding-spec.md" revision
 target suite=@suite@ core=@core@ protocol=@protocol@ platform=@platform@
 steps B0 B1 B2 B3 B4
 
-# The Cluster client ships at B4: its feature cannot be absent from there on.
+# Subscriptions ship at B1 with their handlers, and the Cluster client at B4
+# with its own: none of the three can be absent from there on.
 feature name=archive-replay absent="section 5"
 feature name=claim-retry absent="section 5"
 feature name=cluster ships=B4 absent="section 5"
+feature name=cluster-poll-handler ships=B4 absent="section 5"
 feature name=concurrent-publication absent="section 5"
 feature name=conflation absent="section 5"
 feature name=embedded-driver absent="section 5"
@@ -22,6 +24,7 @@ feature name=fault-hook absent="section 5"
 feature name=guarded-publication absent="section 5"
 feature name=image-wait absent="section 5"
 feature name=incompatible-driver absent="section 5"
+feature name=poll-handler ships=B1 absent="section 5"
 feature name=poll-report absent="section 5"
 feature name=remote-driver absent="section 5"
 feature name=stream-cap absent="section 5"
@@ -84,21 +87,27 @@ behaviour id=version.refused row="older protocol version refused at admission" s
 scenario id=op.connect.refused covers="version.refused"
 scenario id=op.connect.other.version covers="other.version.refused"
 
-row name="reentrant poll" scenarios="subscription.poll.reentrant cluster.poll.reentrant" behaviours="subscription.handler.reentrant cluster.handler.reentrant"
-behaviour id=subscription.handler.reentrant row="reentrant poll" step=B1 clause="C-FFI-EQUIV" features=none uncovered="no op takes a handler yet (karyos issue 1475)"
-behaviour id=cluster.handler.reentrant row="reentrant poll" step=B4 clause="C-FFI-EQUIV" features="cluster" absence="section 5" uncovered="no op takes a handler yet (karyos issue 1475)"
+row name="reentrant poll" scenarios="subscription.poll.reentrant cluster.poll.reentrant op.subscription.handler.reentrant op.cluster.handler.reentrant" behaviours="subscription.handler.reentrant cluster.handler.reentrant"
+behaviour id=subscription.handler.reentrant row="reentrant poll" step=B1 clause="C-FFI-EQUIV" features="poll-handler" absence="section 5" scenarios="op.subscription.handler.reentrant"
+behaviour id=cluster.handler.reentrant row="reentrant poll" step=B4 clause="C-FFI-EQUIV" features="cluster cluster-poll-handler" absence="section 5" scenarios="op.cluster.handler.reentrant"
 scenario id=subscription.poll.reentrant tied="subscription.handler.reentrant"
 scenario id=cluster.poll.reentrant tied="cluster.handler.reentrant"
+scenario id=op.subscription.handler.reentrant covers="subscription.handler.reentrant"
+scenario id=op.cluster.handler.reentrant covers="cluster.handler.reentrant"
 
-row name="bounded poll stops on callback failure" scenarios="subscription.poll.bounded cluster.poll.bounded" behaviours="subscription.handler.failure cluster.handler.failure"
-behaviour id=subscription.handler.failure row="bounded poll stops on callback failure" step=B1 clause="C-POLL-STOP" features=none uncovered="no op takes a handler yet (karyos issue 1475)"
-behaviour id=cluster.handler.failure row="bounded poll stops on callback failure" step=B4 clause="C-POLL-STOP" features="cluster" absence="section 5" uncovered="no op takes a handler yet (karyos issue 1475)"
+row name="bounded poll stops on callback failure" scenarios="subscription.poll.bounded cluster.poll.bounded op.subscription.handler.failure op.cluster.handler.failure" behaviours="subscription.handler.failure cluster.handler.failure"
+behaviour id=subscription.handler.failure row="bounded poll stops on callback failure" step=B1 clause="C-POLL-STOP" features="poll-handler" absence="section 5" scenarios="op.subscription.handler.failure"
+behaviour id=cluster.handler.failure row="bounded poll stops on callback failure" step=B4 clause="C-POLL-STOP" features="cluster cluster-poll-handler" absence="section 5" scenarios="op.cluster.handler.failure"
 scenario id=subscription.poll.bounded tied="subscription.handler.failure"
 scenario id=cluster.poll.bounded tied="cluster.handler.failure"
+scenario id=op.subscription.handler.failure covers="subscription.handler.failure"
+scenario id=op.cluster.handler.failure covers="cluster.handler.failure"
 
-row name="poll handler on the calling thread" pending=1475 behaviours="subscription.handler.thread cluster.handler.thread"
-behaviour id=subscription.handler.thread row="poll handler on the calling thread" step=B1 clause="C-HANDLER-THREAD" features=none uncovered="no op takes a handler yet (karyos issue 1475)"
-behaviour id=cluster.handler.thread row="poll handler on the calling thread" step=B4 clause="C-HANDLER-THREAD" features="cluster" absence="section 5" uncovered="no op takes a handler yet (karyos issue 1475)"
+row name="poll handler on the calling thread" scenarios="op.subscription.handler.thread op.cluster.handler.thread" behaviours="subscription.handler.thread cluster.handler.thread"
+behaviour id=subscription.handler.thread row="poll handler on the calling thread" step=B1 clause="C-HANDLER-THREAD" features="poll-handler" absence="section 5" scenarios="op.subscription.handler.thread"
+behaviour id=cluster.handler.thread row="poll handler on the calling thread" step=B4 clause="C-HANDLER-THREAD" features="cluster cluster-poll-handler" absence="section 5" scenarios="op.cluster.handler.thread"
+scenario id=op.subscription.handler.thread covers="subscription.handler.thread"
+scenario id=op.cluster.handler.thread covers="cluster.handler.thread"
 
 row name="kept fragment pointer never refers to a shared mapping" outside="src/abi/tests.rs a_subscription_delivers_each_message_from_its_private_copy" none="the fixture binding hands out no fragment pointer"
 

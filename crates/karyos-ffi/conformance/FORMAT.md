@@ -274,6 +274,7 @@ offers. The features are:
 | `archive-replay` | An Archive the runner provides, and the replay ops: `archive.*`, `replay.subscribe` (Archive replays, below; Linux only) |
 | `claim-retry` | A claim held across calls: `publication.claim`, `claim.commit`, `claim.abort` (the C++ and Go object APIs) |
 | `cluster` | The Cluster client, `karyos_cluster_client_*` (ABI 0.1.9, karyos#698), and the ops `cluster.*` (Cluster client, below; karyos#1475), with no cluster provided, since the client is transport neutral and a scenario feeds it what a cluster would answer. A binding without a Cluster client declares it absent; no other scenario calls a Cluster function or runs a Cluster op |
+| `cluster-poll-handler` | A Cluster client that polls its events into a handler of the caller's: `cluster.poll_handler`, with `cluster` (Poll handlers, below; karyos#1475). A binding whose calls return or report their events has no such poll and declares it absent; the manifest of one that ships the handler must name `ships` for it, which the manifest's review checks (Coverage manifest) |
 | `concurrent-publication` | `publication.add_concurrent` |
 | `conflation` | The conflated views: `driver.subscribe_conflated`, `conflated.*` |
 | `embedded-driver` | A driver the scenario creates: `driver.*` |
@@ -283,6 +284,7 @@ offers. The features are:
 | `guarded-publication` | The outcome stream: `publication.poll_outcomes` |
 | `image-wait` | `subscription.await_image`, a network subscription's wait for its images (Remote driver) |
 | `incompatible-driver` | Two admission directories the runner provides, `$refusing_dir` and `$other_version_dir`, whose drivers refuse the client's protocol version or admit it at another (Incompatible driver, below; Linux only) |
+| `poll-handler` | A subscription's poll that hands its messages to a handler of the caller's: `subscription.poll_handler` (Poll handlers, below; karyos#1475). The manifest of a binding that ships the handler must name `ships` for it, which the manifest's review checks (Coverage manifest) |
 | `poll-report` | A poll that takes the report of what it met besides its messages: `subscription.poll_report` (`karyos_subscription_poll_with` and `karyos_poll_report`, ABI 0.1.10, karyos#1455), and `publication.offer_repeated`, which its scenarios lap a reader with. A binding built on an older header, or one that does not expose the report, declares it absent |
 | `remote-driver` | A client of a driver in another process the runner provides, `$remote_client`, with its conflated, guarded, plain, timed network and four-lane streams, and a loopback endpoint `$loopback_uri` (Remote driver, below; Linux only) |
 | `stream-cap` | An embedded driver with a stream cap: `driver.create_capped` (`karyos_driver_options.max_stream_bytes`, ABI 0.1.5) |
@@ -402,6 +404,7 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `subscription.add` | `client`, `stream_id`, [`uri`, `role`, `rejoin`: the values of the header's subscription options] | `subscription` | |
 | `subscription.add_every_lane` | As `subscription.add`: the subscription reads every lane (`KARYOS_LANES_EVERY`), of each image of a `karyos:udp` channel or of the stream of a `karyos:ipc` one, where `subscription.add` reads lane 0 alone. On a `karyos:udp` channel `subscription.await_image` then answers for an image once all its lanes are attached, so what is offered on any lane after it is delivered (karyos#1433). The scenarios use it on a `karyos:udp` channel of an embedded driver (`op.network.lanes.every`) and on stream 29 of the remote driver, a `karyos:ipc` stream of four lanes (`op.remote.lanes.every`): the driver the C ABI embeds configures `karyos:ipc` streams of one lane | `subscription` | `every-lane` |
 | `subscription.poll` | `subscription`, [`limit` (default 1), `until` (Remote driver), `not_before`: a monotonic time; the runner reads `karyos_clock_now` when a poll that delivered returns, and fails if that reading is below it] | `delivered`, `last` (the last message as UTF-8 text, when there is one), `last_lane` and `last_length` (that message's lane, from its `karyos_message_info`, and its length in bytes, when there is one; karyos#1429). A subscription of `subscription.add` reads lane 0 of its image only, so it answers `last_lane=0`; one of `subscription.add_every_lane` answers the lane each message was offered on, which `op.network.lanes.every` checks for lanes 1 to 3 (karyos#1433), so a runner that always answers `last_lane=0` fails it | |
+| `subscription.poll_handler` | `subscription`, `handler`: `"keep"`, `"reenter"` or `"fail"`, [`fail_at` (default 1), `limit` (default 1)]: one poll of the binding with that handler (Poll handlers, below) | `delivered`, `messages` (every message the handler was given, as UTF-8 text, separated by commas and with no space), `reentered`, `failed`, `thread` | `poll-handler` |
 | `subscription.poll_report` | `subscription`, [`limit` (default 1)]: one poll that takes its report (`karyos_subscription_poll_with`) | `delivered`, `last`, `last_lane` and `last_length` as `subscription.poll`; `last_session`, the last message's session id, from its `karyos_message_info`, when there is one: a report's `session_id` is checked against it, so a runner that fills the report's session with anything else fails both scenarios; `kind`: `"none"`, `"overrun"`, `"skipped"`, `"aborted"`, or `"other"` for a kind the header does not define; and unless `kind` is `"none"`: `lane`, `session_id`, `image_id`, `from`, `to` and `resume` of its `karyos_poll_report`, and for an overrun or a skipped range `detail`, its `KARYOS_OVERRUN_*` or `KARYOS_SKIP_*` code in lower case without the prefix (`"resumed"`, `"closed"`, `"recovering"`; `"after_loss"`), `"other"` for a code the header does not define | `poll-report` |
 | `subscription.close` | `subscription` | none | |
 | `conflated.add` | `client`, `stream_id`, [`uri`] | `conflated` | `conflation` |
@@ -423,14 +426,15 @@ gives a message as in Calls. `->` lists the results of `ok`.
 | `cluster.leader_changed` | `cluster`, [`leader` (left out: none is known), `identity`, `generation`] | none | `cluster` |
 | `cluster.timed_out` | `cluster`, `epoch`, `sequence`, `attempt`: the send's timer fired | none | `cluster` |
 | `cluster.poll` | `cluster`, [`limit` (default 16)] | `delivered`, `kinds`, `statuses`, and fields of the last event (Cluster client) | `cluster` |
+| `cluster.poll_handler` | `cluster`, `handler`: `"keep"`, `"reenter"` or `"fail"`, [`fail_at` (default 1), `limit` (default 16)]: one poll of the binding with that handler (Poll handlers, below) | as `cluster.poll`, and `reentered`, `failed`, `thread` | `cluster`, `cluster-poll-handler` |
 | `cluster.generation` | `cluster` | `generation`: the highest followed | `cluster` |
 | `cluster.close` | `cluster` | none | `cluster` |
 
 A text argument with a fixed set of values (`domain`, `idle_strategy`,
-`reply`) is checked when the scenario is read, so a value outside its set fails
-even in a scenario reported `skipped`, `later` or `unsupported`; so
-does `clock.now` with `domain="tai"` in a scenario without `feature
-tai-clock`.
+`reply`, `handler`) is checked when the scenario is read, so a value outside
+its set fails even in a scenario reported `skipped`, `later` or
+`unsupported`; so does `clock.now` with `domain="tai"` in a scenario without
+`feature tai-clock`.
 
 `subscription.poll_to_end` polls the subscription, serving its client
 before each poll, until a poll answers `closed` or `closed_by_overrun`,
@@ -469,6 +473,63 @@ status with no claim left outstanding, so the next attempt starts
 afresh. An object API runs it as a claim, a commit and, on a retryable
 status, an abort; a fill-callback API as its one commit attempt. Every
 binding offers it, so it needs no feature.
+
+### Poll handlers
+
+Features `poll-handler` and `cluster-poll-handler` (karyos#1475; ADR-0139,
+ADR-0067). `subscription.poll_handler` and `cluster.poll_handler` are one
+call of the binding's own poll, with a handler written as its users write
+one. The runner supplies that handler and nothing of the poll: a runner
+that stops the poll, catches the failure or moves the handler itself tests
+itself.
+
+- `handler="keep"` keeps each item it is given. `"reenter"` keeps them too
+  and, given its first one, polls the same object once with a limit of 1.
+  `"fail"` keeps its items too and fails on the item `fail_at` of its poll,
+  counted from 1, once it kept it. It fails in the binding's own way: an
+  exception, a panic, an error it returns. `fail_at` with another handler,
+  or below 1, is a failure when the scenario is read.
+- `delivered` and the lists count every item the handler was given, the one
+  it failed on included.
+- `reentered`, with `"reenter"` and an item, is what the inner poll
+  answered: a status name in lower case, or `ok`. The poll of an object from
+  its own handler answers `reentrant` and takes nothing.
+- `failed`, when the handler failed, is 1 when the call that polled gave
+  its caller the handler's own failure, and 0 when it returned as if nothing
+  had failed or raised another failure in its place. A handler's failure is
+  no status, so the op answers `ok`.
+- `thread`, when there is an item, is `"caller"` when every one was handed
+  over on the thread that called the poll, and `"other"` otherwise.
+
+After a failure the poll hands over nothing more, whatever its limit. The
+failed item is not delivered again, and the ones after it are the next
+polls' (ADR-0067): a binding polls the core with a limit of 1 in a loop, and
+stops there. That holds for a failure on any item, so the failure scenarios
+fail a handler on the first item of a poll and on one after an item it
+handled.
+
+A binding that ships a handler offers its feature from the step that ships
+it, and its manifest must name that step in `ships`. A run that then has the
+feature absent at that step or a later one fails (`feature-provision`). The
+gate cannot see that a manifest leaves `ships` out: it would take the
+feature for one the binding lacks, and only the manifest's review against
+the binding SPEC catches that (Coverage manifest). The two features
+are apart because the two handlers are: a binding may take one for its
+subscriptions while its Cluster client returns its events.
+
+The reference runner tests no binding. It stands a minimal one's bounded
+poll over the C ABI, and over the Rust client for the failure and the thread
+of a subscription's handler. The reentrant poll cannot be written there:
+`Subscription::poll` borrows the subscription mutably while its handler
+runs, so a handler that polls it does not compile, and the runner gives no
+result for it. The Rust Cluster client has no poll and no handler of one, so
+over it the runner does not run the scenarios of `cluster-poll-handler`.
+
+These scenarios check the handlers of `subscription.poll_handler` and
+`cluster.poll_handler` and no other. The handler of a conflated view's poll,
+of `publication.poll_outcomes`, of an Archive's listing or of any other poll
+a binding has is not checked by them, and a run that passes them says
+nothing of it.
 
 ### Cluster client
 
@@ -965,6 +1026,9 @@ one contract to the whole run:
 | Tagged, with no marker (`v0.1.0-alpha.8` and before) | Its released text alone: no check, ledger or manifest of this section | No rule and no credit | `diagnostic-only`, with or without a manifest or a ledger |
 | Not tagged: a branch head, a working tree | The same | No rule and no credit | `pin-source` |
 
+A pin names the commit of its tag as 40 hexadecimal digits in lower case;
+in another spelling the suite is not tagged.
+
 A manifest or a ledger written for a suite that is not eligible is never
 evidence.
 
@@ -1100,7 +1164,7 @@ claim from the ledger alone. Besides the errors above it fails with:
 | `evidence` | A clause the manifest names is not in the SPEC, or the test of an `outside` row is not in the release's source. No result is taken from that test |
 | `report` | The report is not written as below, or is not of this run: its first lines, its scenarios, or an outcome the step, features and ABI version do not allow |
 | `ledger` | The ledger differs from the one derived |
-| `driver-matrix` | A driver the binding SPEC requires, such as the released and the nightly one, has no report and ledger of its own, two of them record the same revision and artifact digest, or the runs differ in more than the driver: in the binding build, platform, step, core release, suite, manifest or the digest of any validation source |
+| `driver-matrix` | A driver the binding SPEC requires, such as the released and the nightly one, has no report and ledger of its own, two of them record the same revision and artifact digest, one records either in a spelling the gate does not take (below), or the runs differ in more than the driver: in the binding build, platform, step, core release, suite, manifest or the digest of any validation source |
 
 The report the gate takes is the two lines of Reporting, then one line
 for each semantic scenario in the suite's order: its id, one space and
@@ -1108,13 +1172,18 @@ its outcome, with nothing before or after and no comment. A failure is
 `failed "<reason>"`, one quoted string of one line, with the file and line
 of the step in the reason. Every line ends with one line feed.
 
-A driver is its revision and its artifact digest. One driver is never
-both the released and the nightly one, so while the main branch still is
-the released commit and builds the same artifact, the claim waits. The
-digest alone does not decide: two revisions that build the same bytes are
-two drivers, each with a run of its own. The gate cannot see that a run
-recorded under two revisions was one run; the provisioning that records
-the revision answers for it.
+A driver is its revision and its artifact digest. The digest is 64
+hexadecimal digits in lower case, and the revision is printable ASCII with
+no space: a driver in another spelling is not identified. Two
+revisions that differ only in the case of their ASCII letters are one. The
+gate cannot tell that an abbreviated revision names the same commit as the
+whole one; the provisioning records the whole one. One driver is never both
+the released and the nightly one, so while the main branch still is the
+released commit and builds the same artifact, the claim waits. The digest
+alone does not decide: two revisions that build the same bytes are two
+drivers, each with a run of its own. The gate cannot see that a run recorded
+under two revisions was one run; the provisioning that records the revision
+answers for it.
 
 A ledger marked `static-validation` fails every claim with `static-only`.
 No failure is reduced to a warning.
@@ -1135,15 +1204,27 @@ SPEC gives the clause and the step.
 | `cluster.resend.late.no.leader` | cluster client | `cluster.delayed.no.leader` | `op.cluster.delayed.no.leader` |
 | `cluster.close.twice` | double close | `cluster.double.close` | `op.cluster.double.close` |
 | `cluster.statuses.typed` | typed status codes | `cluster.typed.statuses` | `op.cluster.typed.statuses` |
-| `cluster.handler.reentrant` | reentrant poll | `cluster.poll.reentrant` | none yet |
-| `cluster.handler.failure` | bounded poll stops on callback failure | `cluster.poll.bounded` | none yet |
-| `cluster.handler.thread` | poll handler on the calling thread | none | none yet |
+| `cluster.handler.reentrant` | reentrant poll | `cluster.poll.reentrant` | `op.cluster.handler.reentrant` |
+| `cluster.handler.failure` | bounded poll stops on callback failure | `cluster.poll.bounded` | `op.cluster.handler.failure` |
+| `cluster.handler.thread` | poll handler on the calling thread | none | `op.cluster.handler.thread` |
 
 `struct.size.cluster` is `abi-only`. The last three are owed by a binding
-whose Cluster client takes a handler. They have no semantic scenario, nor
-have the same three of a subscription's handler, because no op takes a
-handler yet (karyos#1475). Until one does, a binding that ships a handler
-cannot claim the step that ships it: `uncovered-obligation`.
+whose Cluster client takes a handler, which offers `cluster-poll-handler`.
+
+### Subscription handler behaviours
+
+What a subscription's poll owes above the C ABI in a binding that hands its
+messages to a handler, which offers `poll-handler`.
+
+| Behaviour | Row | C ABI control | Semantic scenario |
+| --- | --- | --- | --- |
+| `subscription.handler.reentrant` | reentrant poll | `subscription.poll.reentrant` | `op.subscription.handler.reentrant` |
+| `subscription.handler.failure` | bounded poll stops on callback failure | `subscription.poll.bounded` | `op.subscription.handler.failure` |
+| `subscription.handler.thread` | poll handler on the calling thread | none | `op.subscription.handler.thread` |
+
+A binding that ships either handler, pinned to a release whose suite has no
+scenario for these behaviours, cannot claim the step that ships it:
+`uncovered-obligation`.
 
 ## Index
 

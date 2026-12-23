@@ -20,7 +20,7 @@ use crate::{
     suite_identity, suite_runs_on, try_parse_text,
 };
 
-use super::semantic;
+use super::{handler::Fault, semantic};
 
 /// A C ABI call's closed static signature for validating ABI-layer (`call`)
 /// scenarios before any semantic filtering or execution (`FORMAT.md`, Calls).
@@ -1884,6 +1884,17 @@ pub fn execute_via_reference_adapter(
     statuses: &BTreeMap<String, i32>,
     live_target: &SemanticTarget,
 ) -> SemanticOutcome {
+    execute_with_fault(entry, statuses, live_target, None)
+}
+
+/// [`execute_via_reference_adapter`] over an adapter whose polls with a
+/// handler break `fault`, for the negative controls.
+pub fn execute_with_fault(
+    entry: &ValidatedScenario,
+    statuses: &BTreeMap<String, i32>,
+    live_target: &SemanticTarget,
+    fault: Option<Fault>,
+) -> SemanticOutcome {
     if entry.layer != Layer::Semantic {
         return SemanticOutcome::Failed(format!(
             "execution boundary refused ABI-layer scenario `{}`",
@@ -1923,6 +1934,7 @@ pub fn execute_via_reference_adapter(
     let _guard = acquire_scenario_execution_guard(|| {});
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut adapter = semantic::Adapter::new(statuses);
+        adapter.fault = fault;
         let mut variables: BTreeMap<String, Value> = BTreeMap::new();
         provision_local_semantic_variables(scenario, true, &mut adapter, &mut variables);
         for step in &scenario.steps {

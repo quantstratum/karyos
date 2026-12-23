@@ -16,12 +16,12 @@ typed status codes: abi.version.null status.text handle.wrong.kind publication.t
 use after close: handle.use.after.close publication.use.after.close claim.use.after.close op.use.after.close op.parent.close
 double close: handle.double.close claim.double.commit op.double.close op.conflated cluster.double.close op.cluster.double.close
 older protocol version refused at admission: op.connect.refused op.connect.other.version
-reentrant poll: subscription.poll.reentrant cluster.poll.reentrant
-bounded poll stops on callback failure: subscription.poll.bounded cluster.poll.bounded
+reentrant poll: subscription.poll.reentrant cluster.poll.reentrant op.subscription.handler.reentrant op.cluster.handler.reentrant
+bounded poll stops on callback failure: subscription.poll.bounded cluster.poll.bounded op.subscription.handler.failure op.cluster.handler.failure
 # The thread that runs a poll's handler is the caller's (karyos.h). No
-# scenario checks it yet: a semantic control needs a handler op, whose
-# shape karyos#1475 still has to settle (ADR-0139, Open points).
-poll handler on the calling thread: pending issue 1475 no scenario checks the thread that runs a handler
+# `call` scenario checks it: a result of the thread belongs to the ops with
+# a handler (karyos#1475).
+poll handler on the calling thread: op.subscription.handler.thread op.cluster.handler.thread
 kept fragment pointer never refers to a shared mapping: outside only a runner that sees the library's mappings can check it, and a portable one cannot; src/abi/tests.rs a_subscription_delivers_each_message_from_its_private_copy covers it
 panic poisons the handle and does not unwind: op.panic.poisons
 older minor ABI client against a newer library: abi.manifest.older.minor
