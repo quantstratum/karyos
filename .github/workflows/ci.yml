@@ -254,23 +254,22 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     # Per part limits, about twice the slowest successful run over the last
-    # 60 CI runs (2026-12-22): sys-rest 19 min, ffi 112 min. For the log
-    # buffer shards it is twice an estimate, 40 min for the longest shard on
-    # the slowest runner seen (karyos#1518); set it from the measured maximum
-    # after five runs.
+    # 60 CI runs (2026-12-22): sys-rest 19 min, ffi 112 min. The slowest log
+    # buffer shard took 28.3 min over five consecutive runs of main
+    # (2026-12-23, karyos#1518).
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - part: miri-sys-log-buffer-1
-            timeout: 80
+            timeout: 60
           - part: miri-sys-log-buffer-2
-            timeout: 80
+            timeout: 60
           - part: miri-sys-log-buffer-3
-            timeout: 80
+            timeout: 60
           - part: miri-sys-log-buffer-4
-            timeout: 80
+            timeout: 60
           - part: miri-sys-rest
             timeout: 40
           - part: miri-ffi
