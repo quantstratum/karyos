@@ -288,7 +288,17 @@ impl HeapWords {
         if count == 0 || isize::try_from(len).is_err() {
             return Err(SysError::InvalidRegion { address: 0, len });
         }
-        let boxed: Box<[AtomicU64]> = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let mut boxed = Box::<[AtomicU64]>::new_uninit_slice(count);
+        // One fill of the whole block instead of one store per word: a
+        // release build compiled the per word loop to this fill already, and
+        // Miri interprets it as a single step (karyos#1518). It writes every
+        // page, which `alloc_zeroed` would leave to the first access.
+        // SAFETY: the box owns `count` words, aligned for `AtomicU64` and
+        // not shared with anyone yet, so all of them may be written.
+        unsafe { boxed.as_mut_ptr().write_bytes(0, count) };
+        // SAFETY: every byte of the `count` words was just set to zero, and
+        // zero is a valid `AtomicU64`.
+        let boxed = unsafe { boxed.assume_init() };
         let raw = Box::into_raw(boxed);
         let base = NonNull::new(raw.cast::<AtomicU64>())
             .ok_or(SysError::InvalidRegion { address: 0, len })?;
@@ -389,6 +399,20 @@ mod tests {
         words.get(3).unwrap().store(42, Ordering::SeqCst);
         assert_eq!(heap.words().get(3).unwrap().load(Ordering::SeqCst), 42);
         assert!(words.get(4).is_none());
+    }
+
+    /// Every word of a fresh block is initialized and zero, the last one
+    /// too: under Miri a word that `zeroed` left unwritten is an error here.
+    #[test]
+    fn every_fresh_heap_word_reads_zero() {
+        for count in [1, 2, 17] {
+            let heap = HeapWords::zeroed(count).unwrap();
+            let words = heap.words();
+            assert_eq!(words.len(), count);
+            for word in words.as_slice() {
+                assert_eq!(word.load(Ordering::Relaxed), 0);
+            }
+        }
     }
 
     #[test]

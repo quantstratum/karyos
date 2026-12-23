@@ -5,6 +5,8 @@
 
 use crate::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH};
 use super::concurrent::WriterPause;
+use super::test_bytes::pattern;
+use super::test_threads::Team;
 
 const TERM: u64 = MIN_TERM_LENGTH as u64;
 
@@ -27,7 +29,7 @@ fn config(spare_slots: u8, max_subscribers: u8) -> LogBufferConfig {
 
 fn message(sequence: u32) -> Vec<u8> {
     let len = 24 + (sequence as usize * 53) % 3000;
-    let mut data: Vec<u8> = (0..len).map(|i| (i as u8) ^ (sequence as u8)).collect();
+    let mut data = pattern(len, |i| i ^ (sequence as u8));
     data[..4].copy_from_slice(&sequence.to_le_bytes());
     data
 }
@@ -438,19 +440,22 @@ fn owned_capabilities_outlive_the_creating_handle() {
     let mut publication = buffer.publication_owned().unwrap().unwrap();
     drop(buffer);
     let count: u32 = if cfg!(miri) { 20 } else { 200 };
+    let team = &Team::default();
     std::thread::scope(|scope| {
         scope.spawn(move || {
+            let _member = team.join();
             for sequence in 0..count {
                 let data = message(sequence);
                 loop {
                     match publication.append(&data, AppendOptions::default()).unwrap() {
                         AppendOutcome::Appended { .. } => break,
-                        _ => std::thread::yield_now(),
+                        _ => team.wait(),
                     }
                 }
             }
         });
         scope.spawn(move || {
+            let _member = team.join();
             let mut out = vec![0u8; 8192];
             let mut expected = 0;
             while expected < count {
@@ -461,7 +466,7 @@ fn owned_capabilities_outlive_the_creating_handle() {
                         subscription.acknowledge();
                         expected += 1;
                     }
-                    PollOutcome::Pending => std::thread::yield_now(),
+                    PollOutcome::Pending => team.wait(),
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -633,7 +638,7 @@ fn capabilities_are_issued_once() {
 }
 
 fn sized_message(sequence: u32, len: usize) -> Vec<u8> {
-    let mut data: Vec<u8> = (0..len).map(|i| (i as u8) ^ (sequence as u8)).collect();
+    let mut data = pattern(len, |i| i ^ (sequence as u8));
     data[..4].copy_from_slice(&sequence.to_le_bytes());
     data
 }
@@ -644,7 +649,7 @@ fn sized_message(sequence: u32, len: usize) -> Vec<u8> {
 /// and reuse orderings.
 #[test]
 fn concurrent_publication_reuse_and_subscribers() {
-    let (total, len): (u32, usize) = if cfg!(miri) { (60, 6000) } else { (3000, 3000) };
+    let (total, len): (u32, usize) = if cfg!(miri) { (70, 7000) } else { (3000, 3000) };
     let buffer = new_buffer(config(3, 2)).unwrap();
     let slots = u64::from(buffer.slots);
     let published = AtomicBool::new(false);
@@ -653,28 +658,33 @@ fn concurrent_publication_reuse_and_subscribers() {
     let mut required = conductor.subscribe(Role::Required).unwrap();
     let mut optional = conductor.subscribe(Role::Optional).unwrap();
     let mut publication = buffer.publication().unwrap().unwrap();
+    let team = &Team::default();
     std::thread::scope(|scope| {
+        let _member = team.join();
         let conductor_thread = scope.spawn(|| {
+            let _member = team.join();
             let mut cleaned = 0u32;
             while !finished.load(Ordering::Acquire) {
                 cleaned += conductor.duty_cycle().unwrap().cleaned;
-                std::thread::yield_now();
+                team.wait();
             }
             cleaned
         });
         scope.spawn(|| {
+            let _member = team.join();
             for sequence in 0..total {
                 let data = sized_message(sequence, len);
                 loop {
                     match publication.append(&data, AppendOptions::default()).unwrap() {
                         AppendOutcome::Appended { .. } => break,
-                        _ => std::thread::yield_now(),
+                        _ => team.wait(),
                     }
                 }
             }
             published.store(true, Ordering::Release);
         });
         let required_thread = scope.spawn(move || {
+            let _member = team.join();
             let mut out = vec![0u8; 8192];
             let mut expected = 0u32;
             while expected < total {
@@ -684,7 +694,7 @@ fn concurrent_publication_reuse_and_subscribers() {
                         required.acknowledge();
                         expected += 1;
                     }
-                    PollOutcome::Pending => std::thread::yield_now(),
+                    PollOutcome::Pending => team.wait(),
                     other => panic!("unexpected {other:?}"),
                 }
             }
@@ -693,6 +703,7 @@ fn concurrent_publication_reuse_and_subscribers() {
         let buffer = &buffer;
         let published = &published;
         let optional_thread = scope.spawn(move || {
+            let _member = team.join();
             let mut out = vec![0u8; 8192];
             let mut last = None::<u32>;
             let (mut seen, mut lost) = (0u32, 0u64);
@@ -706,6 +717,7 @@ fn concurrent_publication_reuse_and_subscribers() {
                         }
                         last = Some(sequence);
                         seen += 1;
+                        team.fall_behind();
                     }
                     PollOutcome::Overrun { from, resume, .. } => lost += resume - from,
                     PollOutcome::Aborted { .. } => panic!("nothing was aborted"),
@@ -722,7 +734,7 @@ fn concurrent_publication_reuse_and_subscribers() {
                         {
                             break (seen, lost);
                         }
-                        std::thread::yield_now();
+                        team.wait();
                     }
                 }
             }
@@ -764,7 +776,7 @@ fn every_short_length_and_the_maximum_round_trip() {
     cases.push((1, max as usize));
     let mut out = vec![0u8; maximum];
     for (round, len) in cases {
-        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31) ^ round).collect();
+        let data = pattern(len, |i| i.wrapping_mul(31) ^ round);
         let extension = [round.wrapping_add(len as u8); EXTENSION_LENGTH as usize];
         let options = AppendOptions {
             extension: (round == 1).then_some(extension),
@@ -1386,7 +1398,7 @@ fn the_deadline_aborts_a_marked_claim_at_exactly_the_deadline() {
 /// a committed claim's bytes, or an aborted block it never reads.
 #[test]
 fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
-    let (total, len): (u32, u32) = if cfg!(miri) { (20, 1024) } else { (3000, 1024) };
+    let (total, len): (u32, u32) = if cfg!(miri) { (150, 1024) } else { (3000, 1024) };
     let buffer = new_buffer(deadline_config(50)).unwrap();
     let written = AtomicBool::new(false);
     let finished = AtomicBool::new(false);
@@ -1396,8 +1408,11 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
     let mut conductor = buffer.conductor().unwrap();
     let mut subscription = conductor.subscribe(Role::Required).unwrap();
     let mut publication = buffer.publication().unwrap().unwrap();
+    let team = &Team::default();
     std::thread::scope(|scope| {
+        let _member = team.join();
         let duty = scope.spawn(|| {
+            let _member = team.join();
             let mut now = 0u64;
             let mut cleaned = 0;
             while !finished.load(Ordering::Acquire) {
@@ -1409,11 +1424,12 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                     last_abort.store(position + 1, Ordering::Release);
                 }
                 cleaned += conductor.duty_cycle().unwrap().cleaned;
-                std::thread::yield_now();
+                team.wait();
             }
             cleaned
         });
         let writer = scope.spawn(|| {
+            let _member = team.join();
             // Per block: its position, and the sequence it committed.
             let mut decided = Vec::new();
             let mut sequence = 0;
@@ -1423,9 +1439,9 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                         let position = claim.position();
                         let data = sized_message(sequence, len as usize);
                         let half = data.len() / 2;
-                        std::thread::yield_now();
+                        team.wait();
                         claim.payload()[..half].copy_from_slice(&data[..half]);
-                        std::thread::yield_now();
+                        team.wait();
                         claim.payload()[half..].copy_from_slice(&data[half..]);
                         if sequence % 7 == 6 {
                             // Forgotten: the next call aborts it.
@@ -1435,10 +1451,10 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                             if sequence % 11 == 10 {
                                 // The deadline aborts this claim first.
                                 while last_abort.load(Ordering::Acquire) != position + 1 {
-                                    std::thread::yield_now();
+                                    team.wait();
                                 }
                             }
-                            std::thread::yield_now();
+                            team.wait();
                             match claim.commit() {
                                 CommitOutcome::Committed { position: at } => {
                                     assert_ne!(sequence % 11, 10, "a commit after the abort won");
@@ -1455,7 +1471,7 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                     }
                     // Aborted before it was marked: nothing was written.
                     ClaimOutcome::Aborted { position } => decided.push((position, None)),
-                    _ => std::thread::yield_now(),
+                    _ => team.wait(),
                 }
             }
             publication.close();
@@ -1500,7 +1516,7 @@ fn concurrent_claims_race_the_deadline_the_reader_and_the_reclaimer() {
                     {
                         break;
                     }
-                    std::thread::yield_now();
+                    team.wait();
                 }
                 other => panic!("unexpected {other:?}"),
             }

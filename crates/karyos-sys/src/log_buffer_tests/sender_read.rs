@@ -975,7 +975,7 @@ fn sender_read_runs_beside_a_publisher_and_its_conductor() {
     let mut conductor = buffer.conductor().unwrap();
     let mut reader = sr_reader(&mut conductor);
     let mut publication = buffer.publication().unwrap().unwrap();
-    let total: u32 = if cfg!(miri) { 15 } else { 2000 };
+    let total: u32 = if cfg!(miri) { 40 } else { 2000 };
     let expected: Vec<Vec<u8>> = (0..total)
         .map(|i| sized_message(i, 24 + (i as usize * 523) % 3000))
         .collect();
@@ -1054,7 +1054,7 @@ fn sender_read_nak_runs_beside_a_publisher_and_its_conductor() {
     let mut conductor = buffer.conductor().unwrap();
     let mut reader = sr_nak_reader(&mut conductor, MIN_NAK_CHECKPOINT_STRIDE);
     let mut publication = buffer.publication().unwrap().unwrap();
-    let total: u32 = if cfg!(miri) { 15 } else { 2000 };
+    let total: u32 = if cfg!(miri) { 40 } else { 2000 };
     let expected: Vec<Vec<u8>> = (0..total)
         .map(|i| sized_message(i, 24 + (i as usize * 523) % 3000))
         .collect();

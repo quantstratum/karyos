@@ -12,6 +12,8 @@ use proptest::prelude::*;
 use crate::frame::{Flags, FrameType, Word0};
 use crate::log_buffer::IMAGE_OWNER_CELLS;
 use crate::log_buffer::Lookup;
+use crate::log_buffer::test_bytes::pattern;
+use crate::log_buffer::test_threads::Team;
 use crate::log_buffer::{DEFAULT_CLAIM_DEADLINE, LogBufferConfig, PollOutcome, Role, SkipReason};
 use crate::publication::observe_block;
 use crate::receive::{Item, ValidatedDatagram};
@@ -91,7 +93,7 @@ fn data_with(term: u32, offset: u32, extent: u32, fill: u8, flags: Flags, rv: i6
     let payload = extent as usize - 32 - 7;
     let word0 = Word0::new(32 + payload as i32, flags, FrameType::Data);
     let mut out = header(word0, term, offset, rv);
-    out.extend((0..payload).map(|i| fill.wrapping_add(i as u8)));
+    out.extend_from_slice(&pattern(payload, |i| fill.wrapping_add(i)));
     out
 }
 
@@ -859,8 +861,8 @@ fn check_image(buffer: &LogBuffer<Terms>, pieces: &[Piece], model: &Model) {
     }
 }
 
-/// Under Miri the full-term model, which reads the image after every
-/// arrival, runs two cases; elsewhere the shared settings apply.
+/// Under Miri the full-term model, which reads the image again and again as
+/// frames arrive, runs two cases; elsewhere the shared settings apply.
 fn model_config() -> ProptestConfig {
     let config = crate::receive::tests_config();
     if cfg!(miri) {
@@ -890,11 +892,20 @@ proptest! {
         }
         // Every piece arrives at least once, after the shuffled ones.
         arrivals.extend(pieces.iter().copied());
-        for piece in arrivals {
+        // Reading every committed byte back after every arrival is quadratic,
+        // and most of this test's time under Miri (karyos#1518). There the
+        // whole image is read after every sixteenth arrival and after the
+        // last one; every arrival still goes through the owner and is
+        // compared with the model.
+        let every = if cfg!(miri) { 16 } else { 1 };
+        let last = arrivals.len() - 1;
+        for (index, piece) in arrivals.into_iter().enumerate() {
             let expected = model.apply(piece);
             prop_assert_eq!(recv(&mut owner, &piece.bytes()), expected);
             prop_assert_eq!(owner.rebuild_position(Lane::ZERO), Some(model.prefix()));
-            check_image(&buffer, &pieces, &model);
+            if index % every == 0 || index == last {
+                check_image(&buffer, &pieces, &model);
+            }
         }
     }
 }
@@ -906,7 +917,10 @@ fn a_concurrent_reader_sees_only_complete_frames() {
     let mut subscription = conductor.subscribe(Role::Optional).unwrap();
     let mut owner = owner(&buffer);
     let frames: u32 = if cfg!(miri) { 6 } else { 200 };
+    let team = Team::default();
+    let member = team.join();
     let writer = std::thread::spawn(move || {
+        let _member = member;
         for i in 0..frames {
             let bytes = data(0, i * 160, 160, i as u8);
             assert_eq!(recv(&mut owner, &bytes), committed(u64::from(i * 160), 160));
@@ -920,7 +934,7 @@ fn a_concurrent_reader_sees_only_complete_frames() {
             assert_eq!(&out[..length as usize], &expected[32..]);
             seen += 1;
         } else {
-            std::thread::yield_now();
+            team.wait();
         }
     }
     writer.join().unwrap();
@@ -933,7 +947,7 @@ fn fragment(term: u32, offset: u32, payload: usize, begin: bool, end: bool, fill
     let flags = Flags::new(begin, end, false, false, Lane::ZERO);
     let word0 = Word0::new(32 + payload as i32, flags, FrameType::Data);
     let mut out = header(word0, term, offset, 0);
-    out.extend((0..payload).map(|i| fill.wrapping_add(i as u8)));
+    out.extend_from_slice(&pattern(payload, |i| fill.wrapping_add(i)));
     out
 }
 
@@ -1183,7 +1197,10 @@ fn a_concurrent_reader_sees_only_complete_fragmented_messages() {
             .map(|f| fragment(0, m * 192 + f * 64, 32, f == 0, f == 2, (m * 3 + f) as u8))
             .collect()
     };
+    let team = Team::default();
+    let member = team.join();
     let writer = std::thread::spawn(move || {
+        let _member = member;
         for m in 0..messages {
             for part in parts(m) {
                 recv(&mut owner, &part).unwrap();
@@ -1199,7 +1216,7 @@ fn a_concurrent_reader_sees_only_complete_fragmented_messages() {
                 assert_eq!(&out[..length as usize], &expected[..]);
                 seen += 1;
             }
-            PollOutcome::Pending => std::thread::yield_now(),
+            PollOutcome::Pending => team.wait(),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -1861,7 +1878,11 @@ fn overlaps_real_matches_a_bitwise_reference() {
         state ^= state << 17;
         state
     };
-    for round in 0..400 {
+    // Only safe code over vectors runs here, so Miri has no unsafe access to
+    // check: two dense and two sparse maps are enough under it, and the
+    // native run, which proves the logic, does all 400 (karyos#1518).
+    let rounds = if cfg!(miri) { 4 } else { 400 };
+    for round in 0..rounds {
         // Dense coverage with sparse starts, so runs cross words.
         let covered: Vec<u64> = (0..3).map(|_| next() | next() | next()).collect();
         let mut sparse = |value: u64| {

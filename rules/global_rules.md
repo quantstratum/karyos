@@ -466,7 +466,8 @@ All must pass; failing any means not ready:
 
 - `make pre-push`: `fmt-check`, `changelog-check`, `lint-sync`,
   `deps-check`, `abi-manifest-check`, `lint`, `lint-linux` (needs
-  `rustup target add aarch64-unknown-linux-gnu`), `doc`, `test`, `loom`,
+  `rustup target add aarch64-unknown-linux-gnu`), `doc`, `test`,
+  `miri-parts-check`, `loom`,
   `build-release` (`RUSTFLAGS="-D warnings"`), `timing-build-check`.
 - Linux tests in Docker from an empty target volume when the PR touches
   Linux code or karyos-sys, -driver, -client, -agent or -tools.

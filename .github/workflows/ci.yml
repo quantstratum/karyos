@@ -80,7 +80,7 @@ jobs:
       - run: rustup toolchain install
       - run: rustup show active-toolchain
       - if: runner.os != 'macOS'
-        run: make lint test build-release
+        run: make lint test miri-parts-check build-release
       # The hosted Mac leg runs the same three steps, with six tests skipped:
       # the long model tests of karyos-cluster's
       # tests/guards_follower_model.rs, which are
@@ -232,26 +232,32 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
-  # One job per part (karyos#161): `make miri` takes about 10 h on a shared
-  # Linux host, karyos-sys alone near the 6 h job limit, so karyos-sys runs
-  # as two shards: its log buffer tests and the rest.
+  # One job per part of `make miri` (karyos#161). karyos-sys's log buffer
+  # tests held a runner for up to 6 h; they cost less now and run in four
+  # shards (karyos#1518). `make miri-parts-check` fails if this matrix and
+  # the Makefile's MIRI_PARTS differ, or if a test is in no part.
   miri:
     name: Miri (${{ matrix.part }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     # Per part limits, about twice the slowest successful run over the last
-    # 60 CI runs (2026-12-22): sys-rest 19 min, ffi 112 min. The log buffer
-    # part peaked at 357 min, so it keeps the hosted runner cap of 360 until
-    # #1518 brings it down.
+    # 60 CI runs (2026-12-22): sys-rest 19 min, ffi 112 min. For the log
+    # buffer shards it is twice an estimate, 40 min for the longest shard on
+    # the slowest runner seen (karyos#1518); set it from the measured maximum
+    # after five runs.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - part: miri-sys-log-buffer-heap
-            timeout: 90
-          - part: miri-sys-log-buffer-shared
-            timeout: 90
+          - part: miri-sys-log-buffer-1
+            timeout: 80
+          - part: miri-sys-log-buffer-2
+            timeout: 80
+          - part: miri-sys-log-buffer-3
+            timeout: 80
+          - part: miri-sys-log-buffer-4
+            timeout: 80
           - part: miri-sys-rest
             timeout: 40
           - part: miri-ffi
