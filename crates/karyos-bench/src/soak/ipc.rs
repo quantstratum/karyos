@@ -27,6 +27,8 @@ pub const SOAK_CHILD_TEST: &str = "soak_ipc_child";
 const PROGRESS_PREFIX: &str = "karyos-bench-soak-progress ";
 const DONE_PREFIX: &str = "karyos-bench-soak-done ";
 const ERROR_PREFIX: &str = "karyos-bench-soak-error ";
+#[cfg(feature = "test-hooks")]
+const HELD_LINE: &str = "karyos-bench-soak-held";
 
 /// Final report received from the Linux IPC subscriber child.
 #[derive(Debug, Clone)]
@@ -68,6 +70,9 @@ pub struct ChildProgress {
     pub fragmented: AtomicU64,
     /// Latest rolling digest reported by the child.
     pub digest: AtomicU64,
+    /// Set while `SoakConfig::pad_end_after` holds the drained child.
+    #[cfg(feature = "test-hooks")]
+    pub held: AtomicBool,
 }
 
 impl Default for ChildProgress {
@@ -77,6 +82,8 @@ impl Default for ChildProgress {
             bytes: AtomicU64::new(0),
             fragmented: AtomicU64::new(0),
             digest: AtomicU64::new(INITIAL_DIGEST),
+            #[cfg(feature = "test-hooks")]
+            held: AtomicBool::new(false),
         }
     }
 }
@@ -104,18 +111,21 @@ impl ChildGuard {
         shutdown_timeout: Duration,
         idle: SoakIdle,
         stall_after: Option<u64>,
+        pad_end_after: Option<u64>,
     ) -> Result<Self, String> {
         #[cfg(not(feature = "test-hooks"))]
-        if stall_after.is_some() {
-            return Err("stall injection refused without test-hooks feature".to_string());
+        if stall_after.is_some() || pad_end_after.is_some() {
+            return Err("fault injection refused without test-hooks feature".to_string());
         }
         let exe = std::env::current_exe().map_err(|cause| format!("current_exe: {cause}"))?;
         #[cfg(feature = "test-hooks")]
         let stall_spec = stall_after.map_or_else(|| "none".to_string(), |v| v.to_string());
+        #[cfg(feature = "test-hooks")]
+        let pad_end_spec = pad_end_after.map_or_else(|| "none".to_string(), |v| v.to_string());
         #[cfg(not(feature = "test-hooks"))]
-        let stall_spec = "none";
+        let (stall_spec, pad_end_spec) = ("none", "none");
         let spec = format!(
-            "{seed}:{}:{}:{}:{stall_spec}:{}",
+            "{seed}:{}:{}:{}:{stall_spec}:{pad_end_spec}:{}",
             drain_timeout.as_millis(),
             shutdown_timeout.as_millis(),
             idle.name(),
@@ -148,6 +158,10 @@ impl ChildGuard {
         let (tx, events) = channel();
         let reader = thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                #[cfg(feature = "test-hooks")]
+                if line == HELD_LINE {
+                    progress_bg.held.store(true, Ordering::Release);
+                }
                 if let Some(at) = line.find(PROGRESS_PREFIX)
                     && let Some(start) = at.checked_add(PROGRESS_PREFIX.len())
                     && let Some(rest) = line.get(start..)
@@ -585,15 +599,17 @@ pub fn child() -> Option<Result<(), String>> {
 
 fn run_child(spec: &str) -> Result<(), String> {
     let mut stdout = std::io::stdout();
-    let mut parts = spec.splitn(6, ':');
+    let mut parts = spec.splitn(7, ':');
     let (
         Some(seed_s),
         Some(drain_ms_s),
         Some(shutdown_ms_s),
         Some(idle_s),
         Some(stall_s),
+        Some(pad_end_s),
         Some(dir_s),
     ) = (
+        parts.next(),
         parts.next(),
         parts.next(),
         parts.next(),
@@ -639,9 +655,20 @@ fn run_child(spec: &str) -> Result<(), String> {
             msg
         })?)
     };
+    #[cfg(feature = "test-hooks")]
+    let pad_end_after: Option<u64> = if pad_end_s == "none" {
+        None
+    } else {
+        Some(pad_end_s.parse().map_err(|cause| {
+            let msg = format!("bad pad end count {pad_end_s}: {cause}");
+            emit_error(&mut stdout, "child_setup", &msg);
+            msg
+        })?)
+    };
     #[cfg(not(feature = "test-hooks"))]
-    if stall_s != "none" {
-        let msg = format!("stall injection {stall_s} refused without test-hooks feature");
+    if stall_s != "none" || pad_end_s != "none" {
+        let msg =
+            format!("fault injection {stall_s} {pad_end_s} refused without test-hooks feature");
         emit_error(&mut stdout, "child_setup", &msg);
         return Err(msg);
     }
@@ -736,6 +763,11 @@ fn run_child(spec: &str) -> Result<(), String> {
             }
         }
 
+        // Loaded before the poll: the stop is sent once the publisher has
+        // stopped, so an empty poll after it has read all the publisher wrote,
+        // padding included (karyos#1548).
+        let draining = stop_requested.load(Ordering::Acquire);
+
         let mut verify_err = None;
         let summary = match sub.poll(
             |payload, _info| {
@@ -778,7 +810,17 @@ fn run_child(spec: &str) -> Result<(), String> {
             last_progress = Instant::now();
         }
 
-        if stop_requested.load(Ordering::Acquire) {
+        #[cfg(feature = "test-hooks")]
+        if summary.delivered == 0 && pad_end_after.is_some_and(|limit| oracle.received() >= limit) {
+            let _ = writeln!(stdout, "\n{HELD_LINE}");
+            let _ = stdout.flush();
+            while !stop_requested.load(Ordering::Acquire) && !parent_eof.load(Ordering::Acquire) {
+                let _ = client.poll();
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        if draining {
             let expected = target_accepted.load(Ordering::Acquire);
             // Poll until idle at or past target so any trailing duplicate is read
             // and rejected by the oracle rather than left unread.
