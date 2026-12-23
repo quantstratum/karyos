@@ -164,6 +164,42 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Sends `SIGSTOP` and waits until every thread has stopped: one inside
+    /// a system call ends the call first. From then on the daemon changes no
+    /// file until [`Daemon::resume`], and a kill leaves the files as they
+    /// are.
+    fn freeze(&mut self) {
+        self.signal_running("STOP");
+        let tasks = format!("/proc/{}/task", self.0.id());
+        // The state is the field after the name, which is in parentheses.
+        let stopped = || {
+            std::fs::read_dir(&tasks).unwrap().flatten().all(|task| {
+                std::fs::read_to_string(task.path().join("stat")).is_ok_and(|stat| {
+                    stat.rsplit_once(") ")
+                        .is_some_and(|(_, fields)| fields.starts_with('T'))
+                })
+            })
+        };
+        let start = Instant::now();
+        while !stopped() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "karyosd did not freeze"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Lets a frozen daemon run again.
+    fn resume(&mut self) {
+        self.signal_running("CONT");
+    }
+
+    fn signal_running(&mut self, name: &str) {
+        let exited = karyos_sys::test_signal::signal(&mut self.0, name).unwrap();
+        assert_eq!(exited, None, "karyosd exited before SIG{name}");
+    }
 }
 
 /// A client of the daemon in `dir`, once its socket answers.
@@ -1982,10 +2018,11 @@ fn the_trace_recording_gets_its_time_evidence_while_karyosd_runs() {
 
 /// karyos#1390, with the recovery seals of karyos#1391: what a kill
 /// leaves of the trace recording once it has seals, and what the next
-/// start makes of it. Three batches: the first has its later calibration
+/// start makes of it. Three batches, or more if the kill has to wait for
+/// an unsealed tail: the first has its later calibration
 /// and reference, so its entries are produced while the daemon runs; the
 /// second is sealed and waits for a calibration that never comes; the
-/// third is written just before `SIGKILL`.
+/// third is recorded and not yet sealed at `SIGKILL`.
 ///
 /// After the kill `karyos-catalog verify --time-requirement` reports the
 /// first batch by its entries and the second `uncovered no_evidence`:
@@ -2050,13 +2087,6 @@ fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
     // follow; then the third batch and the kill.
     std::thread::sleep(Duration::from_millis(1_000));
     let produced = bytes_under(&evidence);
-    traced.publish(20);
-    std::thread::sleep(Duration::from_millis(20));
-    daemon.0.kill().unwrap();
-    let _ = daemon.0.wait().unwrap();
-    drop(traced);
-    // No entry was produced for the second batch or the third.
-    assert_eq!(bytes_under(&evidence), produced);
 
     // `[start, end)` of each line of `shown` that begins with `prefix`
     // and holds `mark`.
@@ -2078,6 +2108,48 @@ fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
     let time = format!("time recording {recording} [");
     let integrity = format!("recording {recording} [");
 
+    // The kill must leave a tail of the trace recording unsealed, and when it
+    // does is up to the host (karyos#1552): the batch may not be recorded
+    // yet, or an interval may have sealed it already. So the daemon is killed
+    // frozen, once its files show such a tail; until then it goes on, with
+    // one more batch.
+    let start = Instant::now();
+    loop {
+        traced.publish(20);
+        std::thread::sleep(Duration::from_millis(20));
+        daemon.freeze();
+        let frozen = run.verify();
+        if !ranges(&frozen, &integrity, " unsealed").is_empty() {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "no unsealed tail to kill at:\n{frozen}"
+        );
+        // Sealed to its end, and not a report that failed or found damage.
+        assert!(
+            !ranges(&frozen, &integrity, " seal=").is_empty(),
+            "{frozen}"
+        );
+        // Without a trust file a sound sealed range is reported with exactly
+        // these two reasons; damage adds or replaces them.
+        assert_eq!(
+            ranges(
+                &frozen,
+                &integrity,
+                " reasons=untrusted_evidence,missing_evidence first_inconsistent="
+            ),
+            ranges(&frozen, &integrity, ""),
+            "{frozen}"
+        );
+        daemon.resume();
+    }
+    daemon.0.kill().unwrap();
+    let _ = daemon.0.wait().unwrap();
+    drop(traced);
+    // No entry was produced for the second batch or the third.
+    assert_eq!(bytes_under(&evidence), produced);
+
     let killed = run.verify();
     // The first batch: entries of the declared clock, from the
     // recording's first byte.
@@ -2095,6 +2167,10 @@ fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
         .max()
         .unwrap_or(0);
     assert_eq!(uncovered[0].1, sealed_end, "{killed}");
+    // The third: recorded past the last seal, and unsealed.
+    let unsealed = ranges(&killed, &integrity, " unsealed");
+    assert_eq!(unsealed.len(), 1, "{killed}");
+    assert_eq!(unsealed[0].0, sealed_end, "{killed}");
 
     // The next start, on a driver directory of its own.
     let second = dir("evidence-after-a-kill-second");
@@ -2128,7 +2204,7 @@ fn a_kill_keeps_the_trace_entries_produced_and_reports_the_rest_uncovered() {
         .map(|(_, end)| *end)
         .max()
         .unwrap_or(0);
-    assert!(end >= sealed_end, "{restarted}");
+    assert_eq!(end, unsealed[0].1, "{restarted}");
     assert_eq!(
         ranges(&restarted, &time, " uncovered no_evidence"),
         [(covered, end)],
