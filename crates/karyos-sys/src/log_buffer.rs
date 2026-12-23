@@ -6239,8 +6239,13 @@ mod region_tests {
             out.extend((0..25).map(|i| (m * 3 + f) as u8 ^ i));
             out
         };
+        // The writer and reader run in parallel. If the writer panics the
+        // reader would loop on Pending for ever; Team ends that wait by
+        // panicking the reader on the next team.wait() (karyos#1535).
+        let team = test_threads::Team::default();
         std::thread::scope(|scope| {
             scope.spawn(|| {
+                let _member = team.join();
                 for m in 0..messages {
                     for f in 0..3 {
                         let bytes = fragment(m, f);
@@ -6269,7 +6274,7 @@ mod region_tests {
                     }
                     PollOutcome::Pending => {
                         let _ = conductor.duty_cycle().unwrap();
-                        std::thread::yield_now();
+                        team.wait();
                     }
                     other => panic!("message {seen}: {other:?}"),
                 }
