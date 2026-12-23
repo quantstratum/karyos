@@ -415,16 +415,19 @@ impl Adapter {
     /// `back_pressured`, `admin_action` or `not_connected` answer is
     /// retried, serving the client, until the offer answers anything else
     /// or 10 s pass: such a publication connects asynchronously, so its
-    /// first offers may wait.
-    fn offer_remote<T>(
+    /// first offers may wait. On any other publication only
+    /// `back_pressured` is retried so: the embedded driver moves the limit
+    /// once a cycle, and on a busy host an offer may come before its next
+    /// one (karyos#1551).
+    fn offer_waiting<T>(
         &self,
         publication: usize,
         mut offer: impl FnMut() -> (i32, T),
         at: &str,
     ) -> (i32, T) {
-        // Its IPC publications answer at once.
-        let client = self
-            .connects_async(publication)
+        let connects = self.connects_async(publication).is_some();
+        let client = self.objects[publication]
+            .parent
             .map(|client| self.objects[client].handle);
         let start = std::time::Instant::now();
         loop {
@@ -433,10 +436,11 @@ impl Adapter {
                 return (status, value);
             };
             let waits = status != 0
-                && matches!(
-                    self.name(status, at).as_str(),
-                    "back_pressured" | "admin_action" | "not_connected"
-                );
+                && match self.name(status, at).as_str() {
+                    "back_pressured" => true,
+                    "admin_action" | "not_connected" => connects,
+                    _ => false,
+                };
             if !waits || start.elapsed() >= UNTIL_DEADLINE {
                 return (status, value);
             }
@@ -660,7 +664,7 @@ impl Adapter {
                         abi::publication_offer_on(handle, lane, &args.message(), accepted_size)
                     }
                 };
-                let (status, accepted) = self.offer_remote(publication, offer, at);
+                let (status, accepted) = self.offer_waiting(publication, offer, at);
                 self.accepted(status, &accepted, at)
             }
             "publication.offer_at" => {
@@ -692,7 +696,7 @@ impl Adapter {
                     sent_at = tx_time;
                     abi::publication_offer_at(handle, lane, &args.message(), tx_time, accepted_size)
                 };
-                let (status, accepted) = self.offer_remote(publication, offer, at);
+                let (status, accepted) = self.offer_waiting(publication, offer, at);
                 let mut answer = self.accepted(status, &accepted, at);
                 if let Answer::Ok(results) = &mut answer {
                     results.insert("tx_time".to_owned(), Value::Integer(i128::from(sent_at)));

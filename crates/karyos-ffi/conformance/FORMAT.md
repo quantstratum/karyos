@@ -783,6 +783,15 @@ answers any of the three, serving the client, and answers the first
 other status, or the last one at 10 s. A scenario does not retry offers
 itself.
 
+On any other publication, except the `karyos:udp` ones that
+`embedded-network` (Features) covers, the runner retries those two ops in
+the same way while they answer `back_pressured`, and answers every other
+status at once.
+The embedded driver moves a publication's limit once in each of its cycles,
+so on a busy host an offer that follows many others, as those of
+`publication.offer_repeated`, may come before the cycle that admits it,
+though no reader holds the publisher back (karyos#1551).
+
 ### Incompatible driver
 
 Feature `incompatible-driver`: SPEC.md §13's "older protocol version
