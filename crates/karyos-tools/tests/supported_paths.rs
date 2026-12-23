@@ -40,7 +40,7 @@ struct Rule {
     embedded: bool,
 }
 
-const RULES: [Rule; 7] = [
+const RULES: [Rule; 8] = [
     Rule {
         file: "../karyos/tests/facade_surface.rs",
         crates: &["karyos"],
@@ -48,6 +48,12 @@ const RULES: [Rule; 7] = [
     },
     Rule {
         file: "../karyos/tests/conflated_surface.rs",
+        crates: &["karyos", "karyos_archive"],
+        embedded: false,
+    },
+    // An external Port's delivery outcomes (karyos#1553).
+    Rule {
+        file: "../karyos/tests/delivery_surface.rs",
         crates: &["karyos", "karyos_archive"],
         embedded: false,
     },

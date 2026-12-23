@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use super::capture::Refusal;
 
+use karyos_client::{OutcomeKind, OutcomeRecord};
 use karyos_sys::frame::Lane;
 
 use super::record::{EXTENSION, Freshness, LifecycleKind, Loss, Outcome};
@@ -207,7 +208,9 @@ pub trait Effects {
     fn external(&mut self, kind: u32, read: &mut dyn FnMut(&mut [u8]) -> usize) -> &[u8];
 }
 
-/// A delivery outcome as the outcome ring presented it.
+/// A delivery outcome as the outcome ring presented it. A
+/// [`Port`](live::Port) makes it from the client's record with
+/// [`DeliveryOutcome::from_record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DeliveryOutcome {
@@ -229,6 +232,111 @@ pub struct DeliveryOutcome {
     pub epoch: u64,
     /// The reason, for the kinds that carry one.
     pub reason: u64,
+}
+
+impl DeliveryOutcome {
+    /// The delivery outcome of `record`, as a publication's
+    /// `poll_outcomes_on` hands it to its handler, or as a test writes
+    /// it. This is how a [`Port`](live::Port) outside this crate makes the
+    /// outcomes it presents.
+    ///
+    /// It takes the records the outcome ring takes, which are those a
+    /// recording holds: a record a client polled is never refused. The
+    /// positions, the epoch and the reason are kept as they are, for every
+    /// kind.
+    ///
+    /// ```
+    /// use karyos_archive::group::gateway::{DeliveryOutcome, DeliveryOutcomeError};
+    /// use karyos_client::{OutcomeKind, OutcomeRecord};
+    ///
+    /// let mut record = OutcomeRecord {
+    ///     kind: OutcomeKind::Submitted,
+    ///     lane: 0,
+    ///     receiver: 0,
+    ///     incarnation: 3,
+    ///     start: 64,
+    ///     end: 128,
+    ///     epoch: 1,
+    ///     reason: 0,
+    ///     lost: 0,
+    /// };
+    /// let outcome = DeliveryOutcome::from_record(&record)?;
+    /// assert_eq!((outcome.kind, outcome.start, outcome.end), (1, 64, 128));
+    ///
+    /// // Only the outcomes lost kind has a lost count.
+    /// record.lost = 5;
+    /// assert_eq!(
+    ///     DeliveryOutcome::from_record(&record),
+    ///     Err(DeliveryOutcomeError::Lost {
+    ///         kind: OutcomeKind::Submitted,
+    ///         lost: 5,
+    ///     })
+    /// );
+    /// # Ok::<(), DeliveryOutcomeError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// In this order: [`DeliveryOutcomeError::Lane`] for a lane no stream
+    /// has, [`DeliveryOutcomeError::Receiver`] for a receiver on a message
+    /// kind, and [`DeliveryOutcomeError::Lost`] for a lost count on a kind
+    /// other than outcomes lost.
+    pub const fn from_record(record: &OutcomeRecord) -> Result<Self, DeliveryOutcomeError> {
+        let Ok(lane) = Lane::try_new(record.lane) else {
+            return Err(DeliveryOutcomeError::Lane(record.lane));
+        };
+        if !record.kind.is_range() && record.receiver != 0 {
+            return Err(DeliveryOutcomeError::Receiver {
+                kind: record.kind,
+                receiver: record.receiver,
+            });
+        }
+        if !matches!(record.kind, OutcomeKind::OutcomesLost) && record.lost != 0 {
+            return Err(DeliveryOutcomeError::Lost {
+                kind: record.kind,
+                lost: record.lost,
+            });
+        }
+        Ok(Self {
+            kind: record.kind as u8,
+            incarnation: record.incarnation,
+            lost: record.lost,
+            lane,
+            receiver: record.receiver,
+            start: record.start,
+            end: record.end,
+            epoch: record.epoch,
+            reason: record.reason,
+        })
+    }
+}
+
+/// Why a record is not a delivery outcome
+/// ([`DeliveryOutcome::from_record`]): a combination the outcome ring
+/// refuses too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum DeliveryOutcomeError {
+    /// The lane is not below `Lane::COUNT`.
+    #[error("no stream has lane {0}")]
+    Lane(u8),
+    /// A receiver index on a message's kind: only the range kinds, ended
+    /// and outcomes lost included, name one.
+    #[error("a {kind:?} outcome names receiver {receiver}")]
+    Receiver {
+        /// The record's kind.
+        kind: OutcomeKind,
+        /// Its receiver index.
+        receiver: u16,
+    },
+    /// A lost count on a kind other than outcomes lost.
+    #[error("a {kind:?} outcome counts {lost} lost")]
+    Lost {
+        /// The record's kind.
+        kind: OutcomeKind,
+        /// Its lost count.
+        lost: u64,
+    },
 }
 
 /// The application's code for one event.
