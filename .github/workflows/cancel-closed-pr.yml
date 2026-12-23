@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Cancel CI of a closed pull request
+
+# Merges do not wait for CI (ADR-0046), so a merged pull request usually has
+# a run that still waits or runs. It would hold the runners that main needs,
+# and the push to main runs the same jobs on the merged tree (karyos#1546).
+# This run joins the concurrency group of that pull request's CI run, which
+# cancels it. Its only job is always skipped, so it needs no runner.
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+# The same group name as in ci.yml. The number is used because github.ref of
+# a merged pull request is its base branch.
+concurrency:
+  group: ci-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  cancelled-by-the-group:
+    name: Nothing to run
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: 'true'
