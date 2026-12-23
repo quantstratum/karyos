@@ -12,16 +12,25 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Serializes tests in this binary that sample or modify process-wide file descriptors.
+///
+/// A soak counts the descriptors of its whole process, so a file that another
+/// test opens meanwhile changes the count (karyos#1541).
 static PROCESS_FD_LOCK: Mutex<()> = Mutex::new(());
+
+/// Waits for [`PROCESS_FD_LOCK`], also after a test that failed holding it.
+fn hold_process_fds() -> MutexGuard<'static, ()> {
+    PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 use karyos_bench::soak::monitor::{
     BASELINE_COUNTERS, CounterCell, CounterSnapshot, DiagnosticMonitor, FinalTotals,
-    LOANS_OUTSTANDING, MonitorConfig, MonitorState, PhaseClock, SampleInput, StallCheckInput,
-    Verdict, ZERO_COUNTERS, validate_final_totals,
+    LOANS_OUTSTANDING, MAX_QUARANTINED_SLOTS, MonitorConfig, MonitorState, PhaseClock,
+    SLOTS_QUARANTINED, SampleInput, StallCheckInput, Verdict, ZERO_COUNTERS, validate_final_totals,
 };
 use karyos_bench::soak::oracle::{
     HEADER_BYTES, INITIAL_DIGEST, Oracle, OracleFailure, fill_payload,
@@ -30,7 +39,7 @@ use karyos_bench::soak::record::{RecordWriter, json_string};
 use karyos_bench::soak::resources::{ProcessResources, RequiredResourceMetrics, parse_proc_status};
 use karyos_bench::soak::{
     SoakConfig, SoakMode, next_coherent_positions_epoch, parse_duration, run,
-    wait_for_positions_flush_with,
+    wait_for_baseline_with, wait_for_positions_flush_with,
 };
 use karyos_driver::counters::{TYPE_EVENTS, TYPE_GAUGE, TYPE_POSITION, TYPE_TIMESTAMP};
 
@@ -42,7 +51,9 @@ static ALLOCATOR: karyos_sys::alloc_count::CountingAllocator =
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    /// Takes the guard of [`hold_process_fds`]: a test that opens files holds
+    /// the lock for as long as it has the directory.
+    fn new(_held: &MutexGuard<'static, ()>, name: &str) -> Self {
         let path =
             std::env::temp_dir().join(format!("karyos-soak-smoke-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -88,8 +99,8 @@ const SMOKE_MIN_TERM_ROTATIONS: u64 = 8;
 
 #[test]
 fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("embedded");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "embedded");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, SMOKE_DELIVERY_DURATION);
     cfg.seed = 42;
     cfg.sample_interval = Duration::from_millis(500);
@@ -177,8 +188,8 @@ fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
 
 #[test]
 fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("ipc");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "ipc");
     let mut cfg = SoakConfig::new(SoakMode::IpcProcess, SMOKE_DELIVERY_DURATION);
     cfg.seed = 7;
     cfg.sample_interval = Duration::from_millis(500);
@@ -216,8 +227,8 @@ fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
 
 #[test]
 fn stalled_embedded_subscriber_fails_with_stall_verdict_and_bounded_exit() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("stalled-embedded");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "stalled-embedded");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(15));
     cfg.seed = 9;
     cfg.startup_timeout = Duration::from_secs(3);
@@ -262,7 +273,7 @@ fn stalled_embedded_subscriber_fails_with_stall_verdict_and_bounded_exit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn stalled_ipc_subscriber_fails_with_stall_verdict_and_reaps_child() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(15));
     cfg.seed = 11;
     cfg.startup_timeout = Duration::from_secs(3);
@@ -301,7 +312,7 @@ fn find_same_length_other_seed(seed: u64) -> u64 {
 
 #[test]
 fn subscriber_seed_mismatch_fails_with_oracle_checksum_in_embedded_mode() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(10));
     cfg.seed = 100;
     cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
@@ -323,7 +334,7 @@ fn subscriber_seed_mismatch_fails_with_oracle_checksum_in_embedded_mode() {
 #[cfg(target_os = "linux")]
 #[test]
 fn subscriber_seed_mismatch_fails_with_oracle_checksum_in_ipc_mode() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(10));
     cfg.seed = 200;
     cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
@@ -509,6 +520,13 @@ fn synthetic_snapshot(
         CounterCell {
             type_id: TYPE_GAUGE,
             value: 1,
+        },
+    );
+    cells.insert(
+        SLOTS_QUARANTINED.to_string(),
+        CounterCell {
+            type_id: TYPE_GAUGE,
+            value: 0,
         },
     );
     cells.insert(
@@ -823,6 +841,59 @@ fn monitor_enforces_loan_bounds_drain_equality_and_completeness() {
         "fail:gauge_out_of_bounds"
     );
 
+    // The slot of the publication's standing loan may be quarantined, in
+    // flight and at the end; a second one fails both checks. At the end the
+    // head must be at a term end, or the loan does not explain the slot.
+    let base = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
+    let mut mon = MonitorState::new(cfg, base).unwrap();
+    let quarantined = |at: u64, position: u64, slots: u64| {
+        let mut snap = synthetic_snapshot(at, at, 10, 128, position, position);
+        snap.cells.get_mut(SLOTS_QUARANTINED).unwrap().value = slots;
+        snap
+    };
+    for step in 1..=2u64 {
+        mon.observe(&SampleInput {
+            elapsed: Duration::from_secs(1 + step),
+            mono_delta: Duration::from_secs(1),
+            wall_delta_ms: 1000,
+            counters: &quarantined(100 + step * 100, 1024 + step * 1024, MAX_QUARANTINED_SLOTS),
+            resources: &res,
+        })
+        .unwrap();
+    }
+    let term_end = u64::from(cfg.term_length);
+    assert_eq!(
+        mon.check_end(&quarantined(300, term_end, MAX_QUARANTINED_SLOTS), &[1])
+            .unwrap(),
+        128
+    );
+    let inside_a_term = quarantined(300, term_end + 1024, MAX_QUARANTINED_SLOTS);
+    assert_eq!(
+        mon.check_end(&inside_a_term, &[1]).unwrap_err().code(),
+        "fail:gauge_not_at_baseline"
+    );
+    let above = quarantined(400, 4096, MAX_QUARANTINED_SLOTS + 1);
+    assert_eq!(
+        mon.check_end(&above, &[1]).unwrap_err().code(),
+        "fail:gauge_out_of_bounds"
+    );
+    assert_eq!(
+        mon.observe(&SampleInput {
+            elapsed: Duration::from_secs(4),
+            mono_delta: Duration::from_secs(1),
+            wall_delta_ms: 1000,
+            counters: &above,
+            resources: &res,
+        })
+        .unwrap_err()
+        .code(),
+        "fail:gauge_out_of_bounds"
+    );
+    assert_eq!(
+        MonitorState::new(cfg, above).unwrap_err().code(),
+        "fail:gauge_out_of_bounds"
+    );
+
     // Missing required counter label fails missing_counter.
     let mut missing = synthetic_snapshot(100, 100, 10, 0, 1024, 1024);
     missing.cells.remove("terminal");
@@ -939,7 +1010,8 @@ fn validate_final_totals_rejects_zero_count_byte_and_digest_mismatches() {
 
 #[test]
 fn record_writer_stages_partial_commits_atomically_without_overwrite_and_handles_sync_failure() {
-    let dir = TempDir::new("collision");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "collision");
     let mut w1 = RecordWriter::create(&dir.0, "abc1234").unwrap();
     let mut w2 = RecordWriter::create(&dir.0, "abc1234").unwrap();
     assert_ne!(w1.partial_path(), w2.partial_path());
@@ -997,7 +1069,7 @@ fn record_writer_stages_partial_commits_atomically_without_overwrite_and_handles
     // Injected sync failure leaves `.jsonl.partial` and never publishes `.jsonl`.
     #[cfg(feature = "test-hooks")]
     {
-        let sync_dir = TempDir::new("sync-fail");
+        let sync_dir = TempDir::new(&guard, "sync-fail");
         let mut w_fail = RecordWriter::create(&sync_dir.0, "abc1234").unwrap();
         w_fail.write_line("{\"type\":\"header\"}").unwrap();
         let err = w_fail
@@ -1025,7 +1097,8 @@ fn record_writer_stages_partial_commits_atomically_without_overwrite_and_handles
 #[cfg(feature = "test-hooks")]
 #[test]
 fn record_writer_enforces_file_sync_dir_open_link_dir_sync_then_cleanup_order() {
-    let dir = TempDir::new("publish-order");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "publish-order");
     let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1085,7 +1158,8 @@ fn record_writer_enforces_file_sync_dir_open_link_dir_sync_then_cleanup_order() 
 #[cfg(feature = "test-hooks")]
 #[test]
 fn record_writer_directory_open_failure_prevents_publication_and_refuses_retry() {
-    let dir = TempDir::new("dir-open-fail");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "dir-open-fail");
     let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1131,7 +1205,8 @@ fn record_writer_directory_open_failure_prevents_publication_and_refuses_retry()
 #[cfg(feature = "test-hooks")]
 #[test]
 fn record_writer_directory_sync_failure_rolls_back_and_preserves_partial() {
-    let dir = TempDir::new("dir-sync-fail");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "dir-sync-fail");
     let mut writer = RecordWriter::create(&dir.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1188,8 +1263,9 @@ fn record_writer_directory_sync_failure_rolls_back_and_preserves_partial() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_replacement() {
+    let guard = hold_process_fds();
     // Case 1: primary directory sync fails AND rollback directory sync also fails.
-    let dir_both = TempDir::new("dir-sync-both-fail");
+    let dir_both = TempDir::new(&guard, "dir-sync-both-fail");
     let mut writer = RecordWriter::create(&dir_both.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1222,7 +1298,7 @@ fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_
 
     // Case 2: same-length replacement at final path before rollback is never
     // deleted (file length is not identity), and both errors surface.
-    let dir_replace = TempDir::new("dir-sync-replace-same-len");
+    let dir_replace = TempDir::new(&guard, "dir-sync-replace-same-len");
     let mut writer = RecordWriter::create(&dir_replace.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1261,7 +1337,7 @@ fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_
     );
 
     // Case 3: collision with preexisting .jsonl rolls back only this writer's link.
-    let dir_collision = TempDir::new("dir-sync-collision");
+    let dir_collision = TempDir::new(&guard, "dir-sync-collision");
     let mut writer = RecordWriter::create(&dir_collision.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1302,7 +1378,7 @@ fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_
     assert_eq!(entries, expected);
 
     // Case 4: file sync failure also locks out retry and further writes.
-    let dir_file_sync = TempDir::new("file-sync-retry");
+    let dir_file_sync = TempDir::new(&guard, "file-sync-retry");
     let mut writer = RecordWriter::create(&dir_file_sync.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1329,11 +1405,12 @@ fn record_writer_rollback_surfaces_both_errors_and_never_deletes_preexisting_or_
 #[test]
 fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_partial_replacements()
 {
+    let guard = hold_process_fds();
     use std::os::unix::fs::symlink;
 
     // Case 1: final path replaced by a symlink pointing to the staged partial
     // file itself (same target inode if followed) must NOT be deleted on rollback.
-    let dir_sym_self = TempDir::new("dir-sync-symlink-self");
+    let dir_sym_self = TempDir::new(&guard, "dir-sync-symlink-self");
     let mut writer = RecordWriter::create(&dir_sym_self.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1366,7 +1443,7 @@ fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_pa
     // Case 2: staged partial replaced by a same-length regular file before
     // hard_link fails closed before creating any final link and leaves the
     // replacement intact.
-    let dir_partial_pre = TempDir::new("staged-partial-replace-pre");
+    let dir_partial_pre = TempDir::new(&guard, "staged-partial-replace-pre");
     let mut writer = RecordWriter::create(&dir_partial_pre.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1407,7 +1484,7 @@ fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_pa
 
     // Case 3: staged partial replaced by a symlink before hard_link also fails
     // closed without creating any final link or touching the symlink/target.
-    let dir_partial_sym = TempDir::new("staged-partial-symlink-pre");
+    let dir_partial_sym = TempDir::new(&guard, "staged-partial-symlink-pre");
     let mut writer = RecordWriter::create(&dir_partial_sym.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1446,7 +1523,7 @@ fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_pa
     // Case 4: staged partial replaced by a same-length regular file during
     // successful directory sync; publication succeeds, best-effort cleanup
     // refuses to delete the replacement, and cleanup_diagnostic reports it.
-    let dir_partial_post = TempDir::new("staged-partial-replace-post");
+    let dir_partial_post = TempDir::new(&guard, "staged-partial-replace-post");
     let mut writer = RecordWriter::create(&dir_partial_post.0, "abc1234").unwrap();
     writer.write_line("{\"type\":\"header\"}").unwrap();
     let partial = writer.partial_path().to_path_buf();
@@ -1489,7 +1566,7 @@ fn record_writer_never_follows_final_symlinks_and_refuses_or_preserves_staged_pa
 #[cfg(feature = "test-hooks")]
 #[test]
 fn injected_record_dir_failures_prevent_pass_and_preserve_partial_in_embedded_soak() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
     for (tag, fail_open, expected_substr) in [
         (
             "e2e-dir-open-fail",
@@ -1502,7 +1579,7 @@ fn injected_record_dir_failures_prevent_pass_and_preserve_partial_in_embedded_so
             "injected record directory sync failure",
         ),
     ] {
-        let dir = TempDir::new(tag);
+        let dir = TempDir::new(&guard, tag);
         let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(2));
         cfg.seed = 19;
         cfg.sample_interval = Duration::from_millis(250);
@@ -1557,10 +1634,10 @@ fn injected_record_dir_failures_prevent_pass_and_preserve_partial_in_embedded_so
 #[cfg(feature = "test-hooks")]
 #[test]
 fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propagates_diagnostics() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
 
     // Site 1 (pre-shutdown early failure): oracle checksum failure + directory sync failure.
-    let dir_early = TempDir::new("e2e-dir-sync-causal-early");
+    let dir_early = TempDir::new(&guard, "e2e-dir-sync-causal-early");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(5));
     cfg.seed = 100;
     cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
@@ -1616,7 +1693,7 @@ fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propaga
     assert_eq!(files, vec![partial]);
 
     // Site 2 (post-shutdown failure): teardown error_log failure + directory sync failure.
-    let dir_late = TempDir::new("e2e-dir-sync-causal-late");
+    let dir_late = TempDir::new(&guard, "e2e-dir-sync-causal-late");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
     cfg.seed = 47;
     cfg.sample_interval = Duration::from_millis(250);
@@ -1684,7 +1761,7 @@ fn injected_record_dir_sync_failure_preserves_earlier_causal_failure_and_propaga
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 #[test]
 fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_paths() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
 
     // Post-shutdown pass path on IPC Linux: directory open failure and directory sync failure.
     for (tag, fail_open, expected_substr) in [
@@ -1699,7 +1776,7 @@ fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_path
             "injected record directory sync failure",
         ),
     ] {
-        let dir = TempDir::new(tag);
+        let dir = TempDir::new(&guard, tag);
         let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
         cfg.seed = 61;
         cfg.sample_interval = Duration::from_millis(250);
@@ -1750,7 +1827,7 @@ fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_path
     }
 
     // Site 3 (IPC pre-shutdown early failure): oracle checksum failure + directory sync failure.
-    let dir_early = TempDir::new("ipc-dir-sync-causal-early");
+    let dir_early = TempDir::new(&guard, "ipc-dir-sync-causal-early");
     let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_secs(5));
     cfg.seed = 200;
     cfg.subscriber_seed_override = Some(find_same_length_other_seed(cfg.seed));
@@ -1805,7 +1882,7 @@ fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_path
     assert_eq!(files, vec![partial]);
 
     // Site 4 (IPC post-shutdown failure): teardown error_log failure + directory sync failure.
-    let dir_late = TempDir::new("ipc-dir-sync-causal-late");
+    let dir_late = TempDir::new(&guard, "ipc-dir-sync-causal-late");
     let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
     cfg.seed = 67;
     cfg.sample_interval = Duration::from_millis(250);
@@ -1872,8 +1949,8 @@ fn injected_record_dir_failures_on_ipc_linux_cover_pass_and_earlier_failure_path
 #[cfg(feature = "test-hooks")]
 #[test]
 fn injected_record_sync_failure_prevents_pass_and_hides_incomplete_path_from_record_path() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("e2e-sync-fail");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "e2e-sync-fail");
     let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_secs(2));
     cfg.seed = 17;
     cfg.sample_interval = Duration::from_millis(250);
@@ -2025,9 +2102,135 @@ fn positions_flush_requires_even_coherent_epoch_and_invalidates_on_timeout() {
 }
 
 #[test]
+fn baseline_waits_for_a_full_sampling_pass_and_stops_on_abort_or_deadline() {
+    // At epoch 2 the capabilities are still counted as waiting: the clients
+    // took them after that pass (karyos#1541).
+    let snap = |epoch: u64, held: u64| {
+        let mut snap = synthetic_snapshot(200, 200, 10, 0, 1024, 1024);
+        snap.cells.get_mut("positions epoch").unwrap().value = epoch;
+        snap.cells.get_mut("hand-over entries held").unwrap().value = held;
+        snap
+    };
+    let soon = || Instant::now() + Duration::from_secs(1);
+    let running = AtomicBool::new(false);
+
+    let mut seq = [(2u64, 1u64), (2, 1), (3, 0), (4, 0)].into_iter();
+    let base = wait_for_baseline_with(
+        || {
+            let (epoch, held) = seq.next().unwrap_or((4, 0));
+            snap(epoch, held)
+        },
+        soon(),
+        &running,
+    )
+    .unwrap();
+    assert_eq!(base.value("positions epoch"), Some(4));
+    assert_eq!(base.value("hand-over entries held"), Some(0));
+
+    // Before the first pass (epoch 0), and with no subscriber position yet.
+    let mut seq = [0u64, 1, 2, 4].into_iter();
+    let base = wait_for_baseline_with(
+        || {
+            let epoch = seq.next().unwrap_or(4);
+            let mut snap = snap(epoch, 0);
+            if epoch < 4 {
+                snap.cells.remove("subscriber position generation 0 cell 0");
+            }
+            snap
+        },
+        soon(),
+        &running,
+    )
+    .unwrap();
+    assert_eq!(base.value("positions epoch"), Some(4));
+
+    let stuck = wait_for_baseline_with(
+        || snap(2, 0),
+        Instant::now() + Duration::from_millis(30),
+        &running,
+    )
+    .unwrap_err();
+    assert_eq!(stuck.code(), "timeout");
+    let aborted = wait_for_baseline_with(|| snap(2, 0), soon(), &AtomicBool::new(true));
+    assert_eq!(aborted.unwrap_err().code(), "fail:worker_aborted");
+}
+
+/// Why a healthy soak may show one quarantined slot: a message that ends
+/// exactly at the term end leaves the publication's standing loan on that
+/// term until its next append (karyos#1541).
+#[test]
+fn a_filled_term_is_quarantined_by_the_publication_until_its_next_append() {
+    use karyos_sys::frame::Lane;
+    use karyos_sys::log_buffer::{
+        AppendOptions, AppendOutcome, LogBuffer, LogBufferConfig, PollOutcome, PublicationMode,
+        Role,
+    };
+    use karyos_sys::sizing::{DEFAULT_MTU, MIN_TERM_LENGTH, TermLength};
+    use karyos_sys::term::TermId;
+
+    let buffer = LogBuffer::new(LogBufferConfig {
+        term_length: TermLength::try_new(MIN_TERM_LENGTH).unwrap(),
+        spare_slots: 2,
+        max_subscribers: 1,
+        mtu: DEFAULT_MTU,
+        max_reserved: MIN_TERM_LENGTH / 8,
+        initial_term_id: TermId::new(0),
+        lane: Lane::ZERO,
+        session_id: 1,
+        stream_id: 1,
+        claim_deadline: karyos_sys::log_buffer::DEFAULT_CLAIM_DEADLINE,
+        publication: PublicationMode::Exclusive,
+        schedule_capacity: 0,
+    })
+    .unwrap();
+    let mut conductor = buffer.conductor().unwrap();
+    let mut subscription = conductor.subscribe(Role::Required).unwrap();
+    let mut publication = buffer.publication().unwrap().unwrap();
+    let mut out = [0u8; 1024];
+
+    // Frames of 1024 bytes, header included, end exactly at the term end.
+    let payload = [7u8; 1024 - 32];
+    let mut polled = 0u32;
+    for _ in 0..MIN_TERM_LENGTH / 1024 {
+        while !matches!(
+            publication
+                .append(&payload, AppendOptions::default())
+                .unwrap(),
+            AppendOutcome::Appended { .. }
+        ) {
+            let _ = conductor.duty_cycle().unwrap();
+        }
+        while let PollOutcome::Message { .. } = subscription.poll(&mut out).unwrap() {
+            subscription.acknowledge();
+            polled += 1;
+        }
+        let _ = conductor.duty_cycle().unwrap();
+    }
+    assert_eq!(polled, MIN_TERM_LENGTH / 1024);
+
+    // Everything is read, and the term stays quarantined however many duty
+    // cycles run.
+    for _ in 0..8 {
+        let _ = conductor.duty_cycle().unwrap();
+    }
+    assert_eq!(conductor.quarantined_slots() as u64, MAX_QUARANTINED_SLOTS);
+
+    // The next append moves the loan, and the next cycle cleans the slot.
+    while !matches!(
+        publication
+            .append(&payload, AppendOptions::default())
+            .unwrap(),
+        AppendOutcome::Appended { .. }
+    ) {}
+    let report = conductor.duty_cycle().unwrap();
+    assert_eq!((report.quarantined, report.cleaned), (0, 1));
+    assert_eq!(conductor.quarantined_slots(), 0);
+}
+
+#[test]
 fn soak_cli_runs_embedded_mode_and_refuses_missing_duration() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("cli");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "cli");
     let bin = env!("CARGO_BIN_EXE_karyos-bench");
 
     let (missing_status, _, _) = run_command_bounded(
@@ -2112,8 +2315,8 @@ fn soak_cli_runs_embedded_mode_and_refuses_missing_duration() {
 #[cfg(feature = "test-hooks")]
 #[test]
 fn soak_cli_absolute_watchdog_fires_without_deadlock_when_run_hangs() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = TempDir::new("watchdog");
+    let guard = hold_process_fds();
+    let dir = TempDir::new(&guard, "watchdog");
     let bin = env!("CARGO_BIN_EXE_karyos-bench");
 
     // Hard deadline = 4 * 100ms = 400ms; watchdog fires at 400ms + 10s = 10.4s.
@@ -2295,7 +2498,7 @@ fn diagnostic_monitor_covers_startup_refuses_overwrites_and_retains_earlier_caus
 #[cfg(feature = "test-hooks")]
 #[test]
 fn embedded_soak_refuses_pre_baseline_error_outstanding_loss_and_overwritten_history() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let cases = [
         (
             karyos_bench::soak::DiagnosticFault::ErrorBeforeBaseline,
@@ -2343,7 +2546,7 @@ fn embedded_soak_refuses_pre_baseline_error_outstanding_loss_and_overwritten_his
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 #[test]
 fn ipc_soak_refuses_pre_baseline_error_and_outstanding_loss() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let cases = [
         (
             karyos_bench::soak::DiagnosticFault::ErrorBeforeBaseline,
@@ -2512,7 +2715,7 @@ fn ipc_child_exits_promptly_on_parent_stdin_eof_after_stop_without_release() {
     use karyos_sys::sizing::{DEFAULT_MTU, TermLength};
     use karyos_sys::term::TermId;
 
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = hold_process_fds();
     let private_dir = PrivateDir::create().unwrap();
     let ipc_cfg = IpcConfig {
         dir: private_dir.path().to_path_buf(),
@@ -2624,8 +2827,8 @@ fn ipc_child_exits_promptly_on_parent_stdin_eof_after_stop_without_release() {
 fn ipc_private_dir_watchdog_cleanup_removes_only_registered_dirs() {
     use karyos_bench::soak::ipc::{PrivateDir, cleanup_active_private_dirs};
 
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let unrelated = TempDir::new("unrelated-watchdog-sibling");
+    let guard = hold_process_fds();
+    let unrelated = TempDir::new(&guard, "unrelated-watchdog-sibling");
     let private_dir = PrivateDir::create().unwrap();
     let private_path = private_dir.path().to_path_buf();
 
@@ -2741,7 +2944,7 @@ fn phase_clock_allows_long_drain_with_bounded_ticks_and_rejects_gaps_and_wall_ju
 #[test]
 fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_without_masking_failures()
  {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
     let cases = [
         (
             "pub-end-gap",
@@ -2771,7 +2974,7 @@ fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_with
     ];
 
     for (tag, fault, expected_totals) in cases {
-        let dir = TempDir::new(&format!("clock-{tag}"));
+        let dir = TempDir::new(&guard, &format!("clock-{tag}"));
         let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
         cfg.seed = 43;
         cfg.sample_interval = Duration::from_millis(250);
@@ -2825,7 +3028,7 @@ fn embedded_soak_refuses_clock_faults_across_publish_end_drain_and_shutdown_with
 #[cfg(feature = "test-hooks")]
 #[test]
 fn embedded_soak_refuses_teardown_diagnostics_after_final_writer_stops() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
     let cases = [
         (
             "teardown-err",
@@ -2842,7 +3045,7 @@ fn embedded_soak_refuses_teardown_diagnostics_after_final_writer_stops() {
     ];
 
     for (tag, fault, expected_code, expected_substr) in cases {
-        let dir = TempDir::new(tag);
+        let dir = TempDir::new(&guard, tag);
         let mut cfg = SoakConfig::new(SoakMode::Embedded, Duration::from_millis(1200));
         cfg.seed = 47;
         cfg.sample_interval = Duration::from_millis(250);
@@ -2884,7 +3087,7 @@ fn embedded_soak_refuses_teardown_diagnostics_after_final_writer_stops() {
 #[cfg(all(target_os = "linux", feature = "test-hooks"))]
 #[test]
 fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failures() {
-    let _guard = PROCESS_FD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = hold_process_fds();
     let clock_cases = [
         (
             "ipc-pub-end-gap",
@@ -2909,7 +3112,7 @@ fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failur
     ];
 
     for (tag, fault, expected_totals) in clock_cases {
-        let dir = TempDir::new(tag);
+        let dir = TempDir::new(&guard, tag);
         let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
         cfg.seed = 53;
         cfg.sample_interval = Duration::from_millis(250);
@@ -2954,7 +3157,7 @@ fn ipc_soak_refuses_clock_faults_and_teardown_diagnostics_without_masking_failur
     ];
 
     for (tag, fault, expected_code, expected_substr) in diag_cases {
-        let dir = TempDir::new(tag);
+        let dir = TempDir::new(&guard, tag);
         let mut cfg = SoakConfig::new(SoakMode::IpcProcess, Duration::from_millis(1200));
         cfg.seed = 59;
         cfg.sample_interval = Duration::from_millis(250);

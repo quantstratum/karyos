@@ -940,6 +940,31 @@ fn wait_for_baseline(
     deadline: Instant,
     abort: &AtomicBool,
 ) -> Result<CounterSnapshot, Verdict> {
+    wait_for_baseline_with(|| CounterSnapshot::capture(counters), deadline, abort)
+}
+
+/// Waits until `capture` yields a snapshot with every position present at a
+/// coherent `positions epoch` at or past [`next_coherent_positions_epoch`] of
+/// the first snapshot.
+///
+/// The gauges of the first snapshot can predate the moment the clients took
+/// their capabilities. The end of the run is compared with this baseline, so
+/// it waits for a full pass, as the end does.
+///
+/// # Errors
+///
+/// Returns [`Verdict::Fail`] if `abort` is set, or [`Verdict::Timeout`] if no
+/// such snapshot is observed before `deadline`.
+pub fn wait_for_baseline_with<F>(
+    mut capture: F,
+    deadline: Instant,
+    abort: &AtomicBool,
+) -> Result<CounterSnapshot, Verdict>
+where
+    F: FnMut() -> CounterSnapshot,
+{
+    let start_epoch = capture().value("positions epoch").unwrap_or(0);
+    let target_epoch = next_coherent_positions_epoch(start_epoch);
     while Instant::now() < deadline {
         if abort.load(Ordering::Acquire) {
             return Err(Verdict::Fail {
@@ -947,10 +972,10 @@ fn wait_for_baseline(
                 detail: "worker aborted before baseline snapshot".to_string(),
             });
         }
-        let snap = CounterSnapshot::capture(counters);
+        let snap = capture();
         let epoch = snap.value("positions epoch").unwrap_or(0);
         let duty = snap.value("conductor duty at").unwrap_or(0);
-        if epoch >= 2
+        if epoch >= target_epoch
             && epoch & 1 == 0
             && duty > 0
             && snap.value("stream floor").is_some()
