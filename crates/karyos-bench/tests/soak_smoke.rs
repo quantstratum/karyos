@@ -73,19 +73,17 @@ const SMOKE_WALL_BUDGET: Duration = Duration::from_secs(10);
 
 /// Active delivery window inside [`SMOKE_WALL_BUDGET`].
 ///
-/// Smoke asserts at least 100k messages and 8 term rotations inside the
-/// unchanged 10 s wall-clock budget without imposing a throughput target on
-/// unoptimized debug builds. A 4 s delivery window implicitly assumed
-/// 25k msg/s and failed on contended Linux debug IPC at 84,542 messages with
-/// zero integrity errors. Giving delivery 7 s lowers the implicit floor to
-/// about 14.3k msg/s while retaining 3 s for setup, drain, position flush and
-/// shutdown inside the 10 s wall cap, with no retries.
+/// Smoke asserts no message count: how many messages fit in the window depends
+/// on the speed of the host, and #1470 applies no throughput threshold to
+/// functional smoke tests. A floor of 100k messages failed on a contended
+/// Linux host at 84,542 messages and on a hosted macOS runner at 52,333, both
+/// with every message delivered intact (karyos#1537). The 7 s leave 3 s for
+/// setup, drain, position flush and shutdown inside the 10 s wall cap.
 const SMOKE_DELIVERY_DURATION: Duration = Duration::from_secs(7);
 
-/// Minimum accepted messages required by each smoke leg.
-const SMOKE_MIN_MESSAGES: u64 = 100_000;
-
-/// Minimum estimated term rotations required by each smoke leg.
+/// Minimum estimated term rotations required by each smoke leg, so that terms
+/// are reused. With the 64 KiB terms of the smoke legs this is 512 KiB of
+/// messages in the whole window.
 const SMOKE_MIN_TERM_ROTATIONS: u64 = 8;
 
 #[test]
@@ -106,11 +104,6 @@ fn embedded_soak_smoke_verifies_delivery_drain_fragmentation_and_term_reuse() {
     assert!(
         elapsed <= SMOKE_WALL_BUDGET,
         "smoke leg took {elapsed:?} above 10s budget"
-    );
-    assert!(
-        outcome.accepted >= SMOKE_MIN_MESSAGES,
-        "expected at least 100k messages got {}",
-        outcome.accepted
     );
     assert!(
         outcome.term_rotations_estimate >= SMOKE_MIN_TERM_ROTATIONS,
@@ -207,11 +200,6 @@ fn ipc_process_soak_smoke_runs_on_linux_and_is_refused_elsewhere() {
     assert!(
         elapsed <= SMOKE_WALL_BUDGET,
         "ipc smoke leg took {elapsed:?} above 10s budget"
-    );
-    assert!(
-        outcome.accepted >= SMOKE_MIN_MESSAGES,
-        "expected at least 100k messages got {}",
-        outcome.accepted
     );
     assert!(
         outcome.term_rotations_estimate >= SMOKE_MIN_TERM_ROTATIONS,
