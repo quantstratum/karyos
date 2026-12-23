@@ -37,10 +37,20 @@ pub const MAX_QUIESCENT_LOANS: u64 = 1;
 /// Counter label tracking active term loans across streams.
 pub const LOANS_OUTSTANDING: &str = "loans outstanding";
 
+/// Counter label of the slots that wait for a loan to end before cleaning.
+pub const SLOTS_QUARANTINED: &str = "slots quarantined";
+
+/// Maximum `slots quarantined` at any time: the slot of the exclusive
+/// publication's standing loan. A message that ends exactly at the term end
+/// leaves the loan on that term until the next append, and the conductor may
+/// want to clean the slot before then. The subscriber adds none: it ends its
+/// loan before it publishes its position.
+pub const MAX_QUARANTINED_SLOTS: u64 = 1;
+
 /// Counter labels that must read zero at every sample.
 ///
 /// Verified against `karyos-driver/src/counters.rs::LABELS`.
-pub const ZERO_COUNTERS: [&str; 19] = [
+pub const ZERO_COUNTERS: [&str; 18] = [
     "terminal",
     "counter overflows",
     "counters unavailable",
@@ -51,7 +61,6 @@ pub const ZERO_COUNTERS: [&str; 19] = [
     "participants revoked",
     "required participants lost",
     "required bounds withdrawn",
-    "slots quarantined",
     "retirement pool exhausted",
     "error events dropped",
     "error records overwritten",
@@ -799,9 +808,11 @@ impl MonitorState {
     /// # Errors
     ///
     /// Returns a failing [`Verdict`] if any required counter label is missing
-    /// or any zero-set counter is already non-zero at baseline.
+    /// or any zero-set counter is already non-zero at baseline, or if more
+    /// slots are quarantined than [`MAX_QUARANTINED_SLOTS`].
     pub fn new(config: MonitorConfig, baseline: CounterSnapshot) -> Result<Self, Verdict> {
         check_zero_counters(&baseline)?;
+        check_quarantined(&baseline)?;
         check_required_labels(&baseline)?;
         Ok(Self {
             config,
@@ -914,6 +925,8 @@ impl MonitorState {
     ) -> Result<u64, Verdict> {
         self.check_completeness(expected_pids)?;
         check_zero_counters(final_snapshot)?;
+        check_quarantined(final_snapshot)?;
+        self.check_quarantine_explained(final_snapshot)?;
         self.check_event_monotonicity(final_snapshot)?;
         self.check_baseline_counters(final_snapshot)?;
 
@@ -1079,6 +1092,26 @@ impl MonitorState {
         Ok(())
     }
 
+    /// Fails a slot quarantined at the end that the publication's standing
+    /// loan does not explain, such as one that is never cleaned.
+    ///
+    /// The loan stays on a drained term only while the stream head is at that
+    /// term's end. Under traffic the gauge and the head are not read at the
+    /// same instant, so this is a check of the end alone.
+    fn check_quarantine_explained(&self, snapshot: &CounterSnapshot) -> Result<(), Verdict> {
+        let slots = require_value(snapshot, SLOTS_QUARANTINED)?;
+        let head = require_value(snapshot, "stream head")?;
+        if slots != 0 && !head.is_multiple_of(u64::from(self.config.term_length)) {
+            return Err(Verdict::Fail {
+                rule: "gauge_not_at_baseline",
+                detail: format!(
+                    "counter {SLOTS_QUARANTINED} ended at {slots} with stream head {head} inside a term"
+                ),
+            });
+        }
+        Ok(())
+    }
+
     fn check_event_monotonicity(&self, current: &CounterSnapshot) -> Result<(), Verdict> {
         for (label, prev_cell) in &self.previous.cells {
             if prev_cell.type_id == TYPE_EVENTS
@@ -1197,7 +1230,21 @@ fn check_required_labels(snapshot: &CounterSnapshot) -> Result<(), Verdict> {
     Ok(())
 }
 
+fn check_quarantined(snapshot: &CounterSnapshot) -> Result<(), Verdict> {
+    let slots = require_value(snapshot, SLOTS_QUARANTINED)?;
+    if slots > MAX_QUARANTINED_SLOTS {
+        return Err(Verdict::Fail {
+            rule: "gauge_out_of_bounds",
+            detail: format!(
+                "counter {SLOTS_QUARANTINED} was {slots} exceeding bound {MAX_QUARANTINED_SLOTS}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn check_in_flight_gauges(snapshot: &CounterSnapshot) -> Result<(), Verdict> {
+    check_quarantined(snapshot)?;
     let loans = require_value(snapshot, LOANS_OUTSTANDING)?;
     if loans > MAX_IN_FLIGHT_LOANS {
         return Err(Verdict::Fail {
