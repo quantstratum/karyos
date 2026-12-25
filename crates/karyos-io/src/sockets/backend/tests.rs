@@ -112,6 +112,11 @@ fn a_reset_over_the_seats_returns_every_item_and_a_reopen_starts_the_next_epoch(
     let seats = backend.reopen(&mut held, &request).unwrap();
     let next = BackendEpoch::FIRST.next().unwrap();
     assert_eq!(seats.capabilities.epoch, next);
+    // Halves of the epoch before, with the same instance, are refused.
+    let (_, old) = backend.open(&request, instance(4)).unwrap();
+    assert_eq!(old.capabilities.epoch, BackendEpoch::FIRST);
+    let refused = Err(OpenError::HalvesNotJoined);
+    assert_eq!(backend.join(&mut held, old.tx, old.rx), refused);
     assert_eq!(TxHalf::capabilities(&seats.tx), &seats.capabilities);
     assert_eq!(RxHalf::capabilities(&seats.rx), &seats.capabilities);
 
@@ -188,7 +193,7 @@ fn every_call_that_needs_the_halves_is_refused_while_one_is_out() {
 }
 
 #[test]
-fn a_reopen_whose_port_was_taken_is_tried_again_at_another() {
+fn a_reopen_whose_port_was_taken_is_tried_again_at_the_same_or_another() {
     let (mut backend, script) = backend();
     let request = EndpointRequest::new(address(7000));
     let (mut held, seats) = backend.open(&request, instance(1)).unwrap();
@@ -198,16 +203,24 @@ fn a_reopen_whose_port_was_taken_is_tried_again_at_another() {
         operation: "bind",
         errno: Errno::ADDRINUSE.raw(),
     };
-    let _ = script.push_open(Err(taken));
-    assert_eq!(backend.reopen(&mut held, &request).err(), Some(taken));
-    let moved = EndpointRequest::new(address(7002));
-    let seats = backend.reopen(&mut held, &moved).unwrap();
-    assert_eq!(seats.capabilities.local, address(7002));
-    // The failed try took no epoch.
-    assert_eq!(
-        seats.capabilities.epoch,
-        BackendEpoch::FIRST.next().unwrap()
-    );
+    let mut epoch = BackendEpoch::FIRST;
+    let mut report = TxReport::new();
+    for next in [request, EndpointRequest::new(address(7002))] {
+        for _try in 0..3 {
+            let _ = script.push_open(Err(taken));
+            assert_eq!(backend.reopen(&mut held, &request).err(), Some(taken));
+            // Joined and closed meanwhile: its reset is still done.
+            assert_eq!(script.live_descriptors(), 0);
+            assert_eq!(backend.reset(&mut held, &mut report), Ok(Progress::Done));
+        }
+        let seats = backend.reopen(&mut held, &next).unwrap();
+        assert_eq!(seats.capabilities.local, next.local);
+        // The failed tries took no epoch.
+        epoch = epoch.next().unwrap();
+        assert_eq!(seats.capabilities.epoch, epoch);
+        backend.join(&mut held, seats.tx, seats.rx).unwrap();
+        let _ = drain(|report| backend.reset(&mut held, report));
+    }
 }
 
 #[test]

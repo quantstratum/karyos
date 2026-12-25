@@ -49,8 +49,8 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// **Order.** [`open`](Self::open) gives two seats. Once both halves were
 /// closed, `join` takes what came back; then either `reset` until
 /// [`Progress::Done`] and `reopen`, which gives new seats, or `retire`
-/// until `Done`. A `reopen` that could not bind its address may be tried
-/// again with another request.
+/// until `Done`. A `reopen` that found its address in use may be tried
+/// again, with the same request or another one.
 ///
 /// **Failure.** After any other error of `join`, `reset`, `reopen` or
 /// `retire` the driver drops the endpoint. It joins nothing when a half did
@@ -112,6 +112,10 @@ pub trait Backend: 'static {
     ) -> Result<Progress, OpenError>;
 
     /// Opens an endpoint again after its reset, in the next epoch.
+    ///
+    /// A reopen that failed because the address is in use can be called
+    /// again, with the same request or another one. The endpoint stays
+    /// joined and closed meanwhile, and the failed call takes no epoch.
     ///
     /// # Errors
     ///

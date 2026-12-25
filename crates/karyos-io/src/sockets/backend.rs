@@ -25,6 +25,11 @@ use crate::backend::{BackendEpoch, InstanceId, OpenError, TxReport};
 /// Unstable until R-CORE-26. The sockets backend: `make` gives the socket
 /// of each new endpoint, unopened. The default is the operating system's
 /// socket.
+///
+/// An endpoint with a timed route ([`EndpointRequest::etf_route`]) sets
+/// `SO_REUSEPORT` before it binds. So [`Backend::open`] with such a route
+/// succeeds at an address that an older half with one still uses, where any
+/// other endpoint is refused.
 pub struct Sockets<O, F = fn() -> O>
 where
     F: FnMut() -> O,
