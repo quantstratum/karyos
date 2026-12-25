@@ -472,12 +472,16 @@ fn publisher(split: Split, rate: u64, invalid_percent: u64) -> String {
         }
         let timed = phases.lap(1, timed);
         let sender = &mut rig.agents.sender;
-        let (result, allocations) = count_allocations(|| sender.do_work(now));
+        let tx_halves = &mut rig.halves.sender;
+        let (result, allocations) = count_allocations(|| sender.do_work(tx_halves, now));
         result.unwrap();
         sender_allocs += allocations;
         let timed = phases.lap(2, timed);
         // A's receiver duty: the SMs and NAKs of the image arrive here.
-        rig.agents.receiver.do_work(now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, now)
+            .unwrap();
         rig.endpoints.poll(&rig.links, now, |_| {}, |_| {});
         let _ = phases.lap(3, timed);
     }
@@ -650,6 +654,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         let (done, intakes, busy, allocating) = (&done, &mut intakes, &mut busy, &mut allocating);
         let (receiver_allocs, iterations) = (&mut receiver_allocs, &mut iterations);
         let timeline = &mut timeline;
+        let rx_halves = &mut rig.halves.receiver;
         let receive = move || {
             while !done.load(Ordering::Acquire) {
                 let elapsed = u64::try_from(start.elapsed().as_nanos()).unwrap();
@@ -657,7 +662,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
                 let now = base + elapsed;
                 VIRTUAL_NOW.with(|cell| cell.set(now));
                 let timed = Instant::now();
-                let (work, allocations) = count_allocations(|| receiver.do_work(now));
+                let (work, allocations) = count_allocations(|| receiver.do_work(rx_halves, now));
                 let interval = u64::try_from(timed.elapsed().as_nanos()).unwrap();
                 *receiver_allocs += allocations;
                 if allocations > 0 && allocating.len() < allocating.capacity() {
@@ -695,7 +700,10 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
                 let now = rig.now;
                 VIRTUAL_NOW.with(|cell| cell.set(now));
                 let _ = image_conductor.duty_cycle().unwrap();
-                rig.agents.sender.do_work(now).unwrap();
+                rig.agents
+                    .sender
+                    .do_work(&mut rig.halves.sender, now)
+                    .unwrap();
                 rig.endpoints.poll(&rig.links, now, |_| {}, |_| {});
                 rig.images
                     .poll(&rig.links.sessions, &mut LaneSource::heap(), |_| {});

@@ -1026,6 +1026,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// reload and expiry tick run in [`Network::duty`], and each new view
     /// goes to both agents in the same duty.
     wire: Option<wire::WireKeys>,
+    /// Thread-local endpoint halves for [`Agents::Shared`] on the
+    /// conductor's thread (ADR-0145 rule 4).
+    shared_halves: crate::agents::NetworkHalves<OsSocket>,
 }
 
 impl<T: StreamTerms> Network<T> {
@@ -1068,6 +1071,7 @@ impl<T: StreamTerms> Network<T> {
             })?;
         // Each agent writes its own cells from its first cycle (M2).
         agents.attach_cells(cells.0, cells.1);
+        let shared_halves = crate::agents::NetworkHalves::for_agents(&agents);
         let agents = match config.threading {
             ThreadingMode::Shared => Agents::Shared(Box::new(agents)),
             mode => Agents::Threads(
@@ -1176,6 +1180,7 @@ impl<T: StreamTerms> Network<T> {
             #[cfg(test)]
             defer_view_attach: false,
             wire: None,
+            shared_halves,
         })
     }
 
@@ -3838,13 +3843,19 @@ impl<T: StreamTerms> Network<T> {
         self.wire_duty();
         let work = match &mut self.agents {
             // The receiver first, as on a shared runner thread.
-            Agents::Shared(agents) => guarded(AgentKind::Receiver, || agents.receiver.do_work(now))
-                .map_err(|_| AgentKind::Receiver)
-                .and_then(|received| {
-                    guarded(AgentKind::Sender, || agents.sender.do_work(now))
-                        .map_err(|_| AgentKind::Sender)
-                        .map(|sent| (received, sent))
-                }),
+            Agents::Shared(agents) => guarded(AgentKind::Receiver, || {
+                agents
+                    .receiver
+                    .do_work(&mut self.shared_halves.receiver, now)
+            })
+            .map_err(|_| AgentKind::Receiver)
+            .and_then(|received| {
+                guarded(AgentKind::Sender, || {
+                    agents.sender.do_work(&mut self.shared_halves.sender, now)
+                })
+                .map_err(|_| AgentKind::Sender)
+                .map(|sent| (received, sent))
+            }),
             Agents::Threads(runner) => match runner.failed().first() {
                 Some(agent) => Err(*agent),
                 None => Ok((0, 0)),
@@ -4047,6 +4058,7 @@ impl<T: StreamTerms> Network<T> {
     pub(crate) fn close(&mut self, lanes: &mut LaneSource<'_>) -> NetworkShutdown<T> {
         let now = (self.clock)();
         let mut shutdown = NetworkShutdown::default();
+        let mut stopped_halves = Vec::new();
         let agents = match core::mem::replace(&mut self.agents, Agents::Closed) {
             Agents::Shared(mut agents) => {
                 self.links.sender.request_stop();
@@ -4054,21 +4066,27 @@ impl<T: StreamTerms> Network<T> {
                 // The agents see their flags at the start of a cycle; a
                 // failed agent is not run again.
                 if self.failed.is_none() {
-                    for (kind, cycle) in [
-                        (AgentKind::Receiver, &mut agents.receiver as &mut dyn Stop),
-                        (AgentKind::Sender, &mut agents.sender as &mut dyn Stop),
-                    ] {
-                        if let Err(error) = guarded(kind, || cycle.cycle(now)) {
-                            shutdown.failures.push(error);
-                        }
+                    if let Err(error) = guarded(AgentKind::Receiver, || {
+                        (&mut agents.receiver as &mut dyn Stop)
+                            .cycle(&mut self.shared_halves.receiver, now)
+                    }) {
+                        shutdown.failures.push(error);
+                    }
+                    if let Err(error) = guarded(AgentKind::Sender, || {
+                        (&mut agents.sender as &mut dyn Stop)
+                            .cycle(&mut self.shared_halves.sender, now)
+                    }) {
+                        shutdown.failures.push(error);
                     }
                 }
+                stopped_halves = self.shared_halves.take_halves();
                 Some(*agents)
             }
             Agents::Threads(runner) => {
                 let mut stopped = runner.stop();
                 shutdown.failures.append(&mut stopped.failures);
                 shutdown.late.append(&mut stopped.late);
+                stopped_halves = core::mem::take(&mut stopped.halves);
                 stopped.into_agents()
             }
             Agents::Closed => None,
@@ -4076,7 +4094,9 @@ impl<T: StreamTerms> Network<T> {
         if let Some(mut agents) = agents {
             self.cells.extend(agents.take_cells());
             shutdown.agents_stopped = agents.is_stopped();
-            shutdown.endpoints_retired = self.endpoints.reclaim(&self.links, &mut agents, |_| {});
+            shutdown.endpoints_retired =
+                self.endpoints
+                    .reclaim(&self.links, &mut agents, stopped_halves, |_| {});
         }
         let _ = self.images.poll(&self.links.sessions, lanes, |_| {});
         // The agents are gone: every tracked guard sender is released for
@@ -4090,6 +4110,17 @@ impl<T: StreamTerms> Network<T> {
         self.release_guard_senders(!sender_late);
         self.end_reincarnations();
         shutdown
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_tx_commitment(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
+        crate::agents::SenderAgent::<OsSocket, T>::tx_commitment(
+            &self.shared_halves.sender,
+            endpoint,
+        )
     }
 
     /// Each endpoint's effective capabilities of its current epoch, and the
@@ -4960,18 +4991,30 @@ fn publication_answer<T: StreamTerms>(
 
 /// One duty cycle of either agent, for the final cycle of a close.
 trait Stop {
-    fn cycle(&mut self, now: u64) -> Result<u32, AgentError>;
+    fn cycle(
+        &mut self,
+        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        now: u64,
+    ) -> Result<u32, AgentError>;
 }
 
 impl<T: StreamTerms> Stop for crate::agents::SenderAgent<OsSocket, T> {
-    fn cycle(&mut self, now: u64) -> Result<u32, AgentError> {
-        self.do_work(now)
+    fn cycle(
+        &mut self,
+        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        now: u64,
+    ) -> Result<u32, AgentError> {
+        self.do_work(halves, now)
     }
 }
 
 impl<T: StreamTerms> Stop for crate::agents::ReceiverAgent<OsSocket, T> {
-    fn cycle(&mut self, now: u64) -> Result<u32, AgentError> {
-        self.do_work(now)
+    fn cycle(
+        &mut self,
+        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        now: u64,
+    ) -> Result<u32, AgentError> {
+        self.do_work(halves, now)
     }
 }
 
