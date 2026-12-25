@@ -30,7 +30,7 @@ use karyos_io::sockets::scripted::default_probes;
 use super::super::endpoints::{EndpointError, EndpointEvent, Endpoints};
 use super::halves::thread_of;
 use super::*;
-use crate::agents::test_backend::scripted;
+use crate::agents::test_backend::{OnDrop, scripted};
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1048,6 +1048,24 @@ fn a_join_that_fails_at_the_stop_is_counted() {
     };
     assert_eq!(rig.stop_events(|| 0), (0, vec![failed]));
     assert_eq!(rig.endpoints.counters().failed, 1);
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
+/// A panic in the drop of an agent does not keep the endpoints from retiring.
+#[test]
+fn a_panic_in_the_drop_of_an_agent_leaves_the_stop_whole() {
+    let mut rig = Rig::new(Local::new());
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&dropped);
+    let (agents, _) = rig.agents.as_mut().unwrap();
+    agents.receiver.core.on_drop = Some(OnDrop(Box::new(move || {
+        seen.store(true, Ordering::Release);
+        panic!("the drop of an agent");
+    })));
+    assert_eq!(rig.stop(), 1);
+    assert!(dropped.load(Ordering::Acquire));
     assert_eq!(observer.live_descriptors(), 0);
 }
 

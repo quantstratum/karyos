@@ -1600,6 +1600,9 @@ struct AgentCore<B: Backend, T: StreamTerms = HeapTerms> {
     /// Test only: records the halves of the tables made for the agent.
     #[cfg(test)]
     record: Option<HalfRecord>,
+    /// Test only: runs when the agent is dropped.
+    #[cfg(test)]
+    on_drop: Option<test_backend::OnDrop>,
 }
 
 impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
@@ -2856,6 +2859,8 @@ pub fn network_agents_over<B: Backend, T: StreamTerms>(
             calls: None,
             #[cfg(test)]
             record: None,
+            #[cfg(test)]
+            on_drop: None,
         };
         let link = AgentLink {
             kind,

@@ -5347,14 +5347,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // An agent failure is an error, not a counter overflow.
         let (network, failure) = self.serve_network();
         add_work(&self.counters, &mut work, &mut first_error, network);
-        match failure {
-            // Reported only once, and it ends the driver: it wins.
-            Some(DriverError::BackendEnded) => first_error = failure,
-            Some(error) => {
-                first_error.get_or_insert(error);
-            }
-            None => {}
-        }
+        add_failure(&mut first_error, failure);
         add_work(&self.counters, &mut work, &mut first_error, alive);
         let charged = self.charged_generations();
         let mut opened = Vec::new();
@@ -7410,6 +7403,19 @@ fn add_step(
     }
 }
 
+/// Adds the error of the network's step to a duty cycle: an earlier one is
+/// kept, except before [`DriverError::BackendEnded`], which is reported only
+/// once and ends the driver.
+fn add_failure(first_error: &mut Option<DriverError>, failure: Option<DriverError>) {
+    match failure {
+        Some(DriverError::BackendEnded) => *first_error = failure,
+        Some(error) => {
+            first_error.get_or_insert(error);
+        }
+        None => {}
+    }
+}
+
 /// Adds `delta` to a duty cycle's work count with a checked sum
 /// (ADR-0007). An overflow leaves the count unchanged, is recorded in
 /// `counter overflows` and becomes [`DriverError::WorkCountOverflow`]
@@ -8199,6 +8205,27 @@ mod tests {
             Some(DriverError::WorkCountOverflow { count: 5, .. })
         ));
         assert_eq!(counters.value(Event::CounterOverflows), 2);
+    }
+
+    /// The end of the backend replaces an earlier error of its cycle, which
+    /// any other failure leaves as it is. A later one leaves the end.
+    #[test]
+    fn the_end_of_the_backend_wins_over_an_earlier_error() {
+        let overflow = DriverError::WorkCountOverflow { count: 5, delta: 9 };
+        let agent = DriverError::NetworkAgent {
+            agent: crate::agents::AgentKind::Sender,
+        };
+        let mut error = None;
+        for (failure, expected) in [
+            (Some(overflow), overflow),
+            (Some(agent), overflow),
+            (None, overflow),
+            (Some(DriverError::BackendEnded), DriverError::BackendEnded),
+            (Some(agent), DriverError::BackendEnded),
+        ] {
+            add_failure(&mut error, failure);
+            assert_eq!(error, Some(expected));
+        }
     }
 
     #[test]
