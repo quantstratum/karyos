@@ -41,8 +41,9 @@ sha256() {
 }
 # An archive of artifact $1, version $2, for $triple, whose third-party notices
 # are those of artifact $3 for target $4, without line $6 if given, cut to $5
-# lines; none when $5 is 0.
+# lines; none when $5 is 0. Then $mangle, a command, changes its bytes.
 triple=x86_64
+mangle="cat"
 artifact() {
     local base="$1-$2-$triple" tree="$work/tree" head="Third-party notices of $3"$'\n'"target: $4"$'\n'"a text"
     rm -rf "$tree"
@@ -50,7 +51,7 @@ artifact() {
     echo "$1" >"$tree/$base/MANIFEST"
     [ "$5" = 0 ] || printf '%s\n' "$head" \
         "End of the third-party notices of $3 for $4; SHA-256 of the lines above: $(sha256 <<<"$head")" |
-        sed "${6:-9}d" | head -n "$5" >"$tree/$base/THIRD-PARTY-NOTICES.txt"
+        sed "${6:-9}d" | head -n "$5" | $mangle >"$tree/$base/THIRD-PARTY-NOTICES.txt"
     tar -czf "$work/rel/$base.tar.gz" -C "$tree" "$base"
 }
 sums() {
@@ -113,7 +114,10 @@ release
 # An archive without its third-party notices, or with others, is not signed
 # (karyos#1558).
 notices_case() { # <what> <message> <artifact's arguments...>
+    local change="$mangle"
+    mangle="cat"
     release
+    mangle="$change"
     artifact "${@:3}"
     sums
     expect fail "$1" "$2" sign "$a" "$work/a.pub.asc"
@@ -123,7 +127,15 @@ notices_case "an archive without notices" "karyosd-0.0.0-x86_64.tar.gz holds no 
 notices_case "the notices of another artifact" "of another artifact or target" karyosd 0.0.0 libkaryos x86_64 4
 notices_case "the notices of another target" "of another artifact or target" karyosd 0.0.0 karyosd aarch64 4
 notices_case "notices cut short" "is cut short" karyosd 0.0.0 karyosd x86_64 3
-notices_case "notices with nothing between the first lines and the last" "its SHA-256 differs" karyosd 0.0.0 karyosd x86_64 4 3
+notices_case "notices with nothing between the first lines and the last" "was cut or changed" karyosd 0.0.0 karyosd x86_64 4 3
+blank_line() { cat && echo; }
+nul_byte() { sed 's/a text/a @text/' | tr '@' '\000'; }
+no_line_end() { python3 -I -c 'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[:-1])'; }
+nul_at_the_end() { cat && printf '\000'; }
+for mangle in blank_line nul_byte no_line_end nul_at_the_end; do
+    notices_case "notices changed by $mangle" "was cut or changed" karyosd 0.0.0 karyosd x86_64 4
+done
+mangle="cat"
 triple=x86_64-unknown-linux-gnu
 release 0.1.0-alpha.9 0
 expect fail "a new signature on a release without notices" "holds no THIRD-PARTY-NOTICES.txt" sign "$a" "$work/a.pub.asc"
