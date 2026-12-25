@@ -10,4 +10,5 @@
   log. Sockets are done at once.
 - For callers of the agents: `Endpoints::reclaim` takes the agents by value and
   the driver clock. It drops the agents before the first retirement, so that no
-  receive shard still holds a socket then, also after an agent failed. (#1566)
+  receive shard still holds a socket then, also after an agent failed. An
+  endpoint that fails at the stop counts in `EndpointCounters::failed`. (#1566)

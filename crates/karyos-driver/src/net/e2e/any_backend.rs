@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::agents::tests::any_backend::{Call, Device, Local};
-use crate::agents::{AgentCommand, AgentKind, EndpointId};
+use crate::agents::{AgentCommand, AgentEvent, AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::diagnostics::ErrorCode;
 use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
@@ -416,6 +416,24 @@ fn records<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<(u32, [u64;
         found.push((record.code, record.key, record.message.to_string()));
     });
     found
+}
+
+/// In Shared mode no reset runs into a bound of zero: the conductor starts it
+/// for an agent in the same call of the table that looks at the bounds.
+#[test]
+fn a_reset_in_shared_mode_keeps_a_bound_of_zero() {
+    let zero = |backend: &mut Local| backend.detach_bound = Some(std::time::Duration::ZERO);
+    let (mut driver, endpoint) = over_device(zero);
+    let links = driver.net.as_ref().unwrap().links();
+    assert!(links.sender.post_event(AgentEvent::ResetRequested {
+        endpoint,
+        standing: None,
+    }));
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        assert_eq!(net.endpoints_failed(), 0);
+        net.reopened() == 1 && net.endpoints.is_active(endpoint)
+    });
 }
 
 /// A backend that has nothing left to serve ends the driver (ADR-0145 rule

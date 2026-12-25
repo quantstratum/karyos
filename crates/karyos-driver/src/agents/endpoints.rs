@@ -226,7 +226,7 @@ enum Fate {
 #[derive(Debug, Clone, Copy, Default)]
 struct Called {
     /// The clock at the last poll that found it out (driver clock, ns);
-    /// `None` before the first one.
+    /// `None` before the first one, which can be the one that called it back.
     last: Option<u64>,
     /// The time from the first of those polls to the last (ns): a clock that
     /// steps back adds nothing, and one that jumps ahead counts.
@@ -234,11 +234,14 @@ struct Called {
 }
 
 impl Called {
-    /// Whether a half that is still out at `now` is past `bound`.
+    /// Whether a half that is still out at `now` is past `bound`. Never at the
+    /// first poll, also with a bound of zero: its agent may not have run since
+    /// the call.
     fn expired(&mut self, now: u64, bound: Duration) -> bool {
-        let since = now.saturating_sub(self.last.unwrap_or(now));
-        self.waited = self.waited.saturating_add(since);
-        self.last = Some(now);
+        let Some(last) = self.last.replace(now) else {
+            return false;
+        };
+        self.waited = self.waited.saturating_add(now.saturating_sub(last));
         Duration::from_nanos(self.waited) >= bound
     }
 }
@@ -1398,6 +1401,8 @@ impl<B: Backend> Endpoints<B> {
                     let error = error.clone();
                     self.fail(index, id, error, on_event);
                 } else if !fates.contains(&Fate::Posted)
+                    // Nothing was called back while the ring is full.
+                    && !fates.contains(&Fate::Held)
                     && let Some(bound) = self.detach_bound
                     && called.expired(now, bound)
                 {
@@ -1686,7 +1691,8 @@ impl<B: Backend> Endpoints<B> {
     /// endpoint is then dropped and does not count as retired.
     ///
     /// The agents are dropped before the first retirement, so no handle of
-    /// [`karyos_io::backend::driver::RxHalf::share_recv`] lives on.
+    /// [`karyos_io::backend::driver::RxHalf::share_recv`] lives on. So is what
+    /// came back too late, for an endpoint that had failed before.
     ///
     /// While a backend answers [`Progress::NotYet`] this waits: it calls
     /// [`Backend::poll`] with `clock` (driver clock, ns) and asks every endpoint
@@ -1761,12 +1767,18 @@ impl<B: Backend> Endpoints<B> {
             };
             match self.backend.join(&mut endpoint, tx, rx) {
                 Ok(()) => open.push((id, endpoint, Purpose::Retire)),
-                Err(error) => on_event(EndpointEvent::Failed {
-                    endpoint: id,
-                    error: EndpointError::Join(error),
-                }),
+                Err(error) => {
+                    self.counters.bump(|c| &mut c.failed);
+                    on_event(EndpointEvent::Failed {
+                        endpoint: id,
+                        error: EndpointError::Join(error),
+                    });
+                }
             }
         }
+        // What is left belongs to no endpoint that goes on: it closes now, not
+        // after the last round.
+        drop((txs, rxs));
         // At most one per entry: no overflow.
         let mut retired = 0usize;
         while !open.is_empty() {
@@ -1784,6 +1796,7 @@ impl<B: Backend> Endpoints<B> {
                         !done
                     }
                     Err(error) => {
+                        self.counters.bump(|c| &mut c.failed);
                         on_event(EndpointEvent::Failed {
                             endpoint: *id,
                             error,

@@ -179,9 +179,10 @@ pub trait Backend: 'static {
     /// The driver adds up its clock from one duty cycle to the next, from the
     /// first one that finds the half out: a clock that steps back adds nothing,
     /// and one that jumps ahead counts. A half that arrived in time is served
-    /// first, however late the duty cycle is. With a bound of zero the endpoint
-    /// fails in the first duty cycle that does not find both halves back, so it
-    /// suits no driver whose agents run on threads of their own.
+    /// first, however late the duty cycle is. The endpoint fails at the earliest
+    /// in the duty cycle after that first one, also with a bound of zero. In
+    /// Shared mode the agents have run by then, so zero suits that mode alone. A
+    /// half whose agent has no room for the call yet has no bound until then.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
     /// use the half, and drops what [`Seat::close`] gives back later. So

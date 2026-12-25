@@ -276,7 +276,12 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         rx: Box<SocketsRx<O>>,
     ) -> Result<(), OpenError> {
         self.calls.note(Call::Join);
-        self.device.lock().unwrap().joins += 1;
+        let mut device = self.device.lock().unwrap();
+        device.joins += 1;
+        if let Some((Call::Join, answer)) = device.busy {
+            return answer;
+        }
+        drop(device);
         self.sockets.join(&mut endpoint.held, tx, rx)
     }
 
@@ -496,9 +501,13 @@ struct Rig {
 
 impl Rig {
     fn new(backend: Local) -> Self {
+        Self::with(backend, AgentConfig::default())
+    }
+
+    fn with(backend: Local, config: AgentConfig) -> Self {
         let config = AgentConfig {
             stop_timeout: Duration::from_secs(30),
-            ..AgentConfig::default()
+            ..config
         };
         let (agents, links) = network_agents(config).unwrap();
         let halves = NetworkHalves::for_agents(&agents);
@@ -819,9 +828,10 @@ fn a_late_poll_serves_the_halves_that_came_back() {
     }
 }
 
-/// A bound of zero gives a half until the next poll.
+/// A bound of zero gives a half until the poll after the first that finds it
+/// out.
 #[test]
-fn a_bound_of_zero_ends_at_the_first_poll() {
+fn a_bound_of_zero_ends_at_the_second_poll() {
     for back in [true, false] {
         let mut backend = Local::new();
         backend.detach_bound = Some(Duration::ZERO);
@@ -829,10 +839,84 @@ fn a_bound_of_zero_ends_at_the_first_poll() {
         let (id, _observer) = rig.open();
         assert_eq!(rig.next(), EndpointEvent::Opened(id));
         rig.ask(Call::Retire, id).unwrap();
+        assert_eq!(rig.poll(0), []);
         let events = if back { rig.turn(0) } else { rig.poll(0) };
         assert_eq!(events.len(), 1);
         assert_eq!(matches!(events[0], EndpointEvent::Retired { .. }), back);
     }
+}
+
+/// With agents that run between two polls a bound of zero never ends a wait
+/// that the table itself began in a poll: a reset that an agent asked for, and
+/// the other half of an endpoint whose seat did not open.
+#[test]
+fn a_bound_of_zero_gives_the_agents_their_turn() {
+    let mut backend = Local::new();
+    backend.detach_bound = Some(Duration::ZERO);
+    let mut rig = Rig::new(backend);
+    let (id, _observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    assert!(rig.links.sender.post_event(AgentEvent::ResetRequested {
+        endpoint: id,
+        standing: None,
+    }));
+    let reopened = EndpointEvent::Reopened {
+        endpoint: id,
+        returned: 0,
+    };
+    assert_eq!(rig.next(), reopened);
+    assert_eq!(rig.endpoints.counters().resets, 1);
+
+    for agent in [AgentKind::Sender, AgentKind::Receiver] {
+        let mut backend = Local::new();
+        backend.detach_bound = Some(Duration::ZERO);
+        backend.refuse = Some(agent);
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        let failed = EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Open(REFUSED),
+        };
+        assert_eq!(rig.next(), failed);
+        assert_eq!(observer.live_descriptors(), 0, "{agent:?}: closed before");
+    }
+}
+
+/// The other half of a failing endpoint has no bound while its agent's command
+/// ring is full: nothing called it back yet. The agent gets the call once there
+/// is room, and the bound begins.
+#[test]
+fn a_half_not_called_back_yet_has_no_bound() {
+    let mut backend = Local::new();
+    backend.detach_bound = Some(Duration::from_nanos(100));
+    backend.refuse = Some(AgentKind::Receiver);
+    let config = AgentConfig {
+        command_capacity: 2,
+        ..AgentConfig::default()
+    };
+    let mut rig = Rig::with(backend, config);
+    let (id, observer) = rig.open();
+    let (agents, halves) = rig.agents.as_mut().unwrap();
+    agents.do_work(halves, 0).unwrap();
+    for token in [1, 2] {
+        rig.links.sender.ping(token).unwrap();
+    }
+    for now in [0, 1000, 2000] {
+        assert_eq!(rig.poll(now), [], "{now}");
+        assert!(rig.endpoints.is_failing(id));
+    }
+    let (agents, halves) = rig.agents.as_mut().unwrap();
+    while agents.sender.do_work(&mut halves.sender, 2000).unwrap() > 0 {}
+    assert_ne!(observer.live_descriptors(), 0, "no call yet");
+    for now in [3000, 3099] {
+        assert_eq!(rig.poll(now), [], "{now}");
+    }
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::Open(REFUSED),
+    };
+    assert_eq!(rig.turn(3099), [failed]);
+    assert_eq!(observer.live_descriptors(), 0);
 }
 
 /// The bound holds for the other half of an endpoint whose seat did not open,
@@ -900,6 +984,8 @@ fn a_stop_waits_for_the_longest_bound_of_its_endpoints() {
             matches!(event, EndpointEvent::Failed { error: found, .. } if *found == error)
         });
         assert_eq!((failed.count(), events.len()), (2 - retired, 2 - retired));
+        let counted = rig.endpoints.counters().failed;
+        assert_eq!(counted, if expires { 2 } else { 0 });
         let device = device.lock().unwrap();
         assert_eq!((device.polls, device.now), (11, 110), "{expires}");
         assert_eq!(device.asked, 20, "each endpoint once per round");
@@ -907,6 +993,62 @@ fn a_stop_waits_for_the_longest_bound_of_its_endpoints() {
             assert_eq!(observer.live_descriptors(), 0, "{expires}");
         }
     }
+}
+
+/// What an endpoint past its bound gives back only at the stop closes before
+/// the first round, however long another one takes.
+#[test]
+fn a_late_half_closes_before_the_rounds_of_a_stop() {
+    for late in [AgentKind::Sender, AgentKind::Receiver] {
+        let mut backend = Local::new();
+        backend.detach_bound = Some(Duration::ZERO);
+        let device = Arc::clone(&backend.device);
+        let mut rig = Rig::new(backend);
+        let [(lost, observer), (_, other)] = [(); 2].map(|()| {
+            let (id, observer) = rig.open();
+            assert_eq!(rig.next(), EndpointEvent::Opened(id));
+            (id, observer)
+        });
+        rig.ask(Call::Retire, lost).unwrap();
+        // The other agent answers in time.
+        let (agents, halves) = rig.agents.as_mut().unwrap();
+        match late {
+            AgentKind::Sender => agents.receiver.do_work(&mut halves.receiver, 0),
+            AgentKind::Receiver => agents.sender.do_work(&mut halves.sender, 0),
+        }
+        .unwrap();
+        assert_eq!(rig.poll(0), []);
+        assert_eq!(rig.poll(0).len(), 1);
+        assert_ne!(observer.live_descriptors(), 0, "{late:?} still has it");
+        device.lock().unwrap().takes = Some(100);
+        let mut now = 0;
+        let retired = rig.stop_by(|| {
+            assert_eq!(observer.live_descriptors(), 0, "{late:?} {now}");
+            assert_ne!(other.live_descriptors(), 0, "{late:?} {now}");
+            now += 50;
+            now
+        });
+        assert_eq!((retired, now), (1, 150), "{late:?}");
+        assert_eq!(other.live_descriptors(), 0, "{late:?}");
+    }
+}
+
+/// An endpoint that cannot be joined at the stop fails, and is counted.
+#[test]
+fn a_join_that_fails_at_the_stop_is_counted() {
+    let backend = Local::new();
+    let device = Arc::clone(&backend.device);
+    let mut rig = Rig::new(backend);
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    device.lock().unwrap().busy = Some((Call::Join, Err(OpenError::HalvesNotJoined)));
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::Join(OpenError::HalvesNotJoined),
+    };
+    assert_eq!(rig.stop_events(|| 0), (0, vec![failed]));
+    assert_eq!(rig.endpoints.counters().failed, 1);
+    assert_eq!(observer.live_descriptors(), 0);
 }
 
 /// A stop during a reset finishes the reset and drops the endpoint, without a
