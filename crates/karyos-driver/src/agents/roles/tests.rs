@@ -50,20 +50,37 @@ fn identity() -> Identity {
 
 /// Two loopback endpoints, opened and attached: (agents, links, table, A,
 /// B).
-fn two_endpoints() -> (Agents, Links, Endpoints<OsSocket>, EndpointId, EndpointId) {
+fn two_endpoints() -> (
+    Agents,
+    crate::agents::NetworkHalves<OsSocket>,
+    Links,
+    Endpoints<OsSocket>,
+    EndpointId,
+    EndpointId,
+) {
     two_endpoints_with(AgentConfig::default())
 }
 
 fn two_endpoints_with(
     config: AgentConfig,
-) -> (Agents, Links, Endpoints<OsSocket>, EndpointId, EndpointId) {
+) -> (
+    Agents,
+    crate::agents::NetworkHalves<OsSocket>,
+    Links,
+    Endpoints<OsSocket>,
+    EndpointId,
+    EndpointId,
+) {
     let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+    let mut halves = crate::agents::NetworkHalves::for_agents(&agents);
     let mut endpoints = Endpoints::new(&config);
     // One at a time: a single event slot holds one answer.
-    let open = |agents: &mut Agents, endpoints: &mut Endpoints<OsSocket>| {
+    let open = |agents: &mut Agents,
+                halves: &mut crate::agents::NetworkHalves<OsSocket>,
+                endpoints: &mut Endpoints<OsSocket>| {
         let id = endpoints.open(&links, loopback(), OsSocket::new()).unwrap();
         for _ in 0..100 {
-            agents.do_work(0).unwrap();
+            agents.do_work(halves, 0).unwrap();
             let mut opened = false;
             endpoints.poll(
                 &links,
@@ -77,15 +94,16 @@ fn two_endpoints_with(
         }
         panic!("endpoint did not open");
     };
-    let a = open(&mut agents, &mut endpoints);
-    let b = open(&mut agents, &mut endpoints);
-    (agents, links, endpoints, a, b)
+    let a = open(&mut agents, &mut halves, &mut endpoints);
+    let b = open(&mut agents, &mut halves, &mut endpoints);
+    (agents, halves, links, endpoints, a, b)
 }
 
 /// Drives the agents until `found` returns a value, with the clock moving
 /// 1 ms per round.
 fn drive<T>(
     agents: &mut Agents,
+    halves: &mut crate::agents::NetworkHalves<OsSocket>,
     links: &Links,
     endpoints: &mut Endpoints<OsSocket>,
     mut found: impl FnMut(AgentEvent<OsSocket>) -> Option<T>,
@@ -93,7 +111,7 @@ fn drive<T>(
     let mut now = 0u64;
     for _ in 0..2000 {
         now += 1_000_000;
-        agents.do_work(now).unwrap();
+        agents.do_work(halves, now).unwrap();
         let mut hit = None;
         endpoints.poll(
             links,
@@ -117,13 +135,14 @@ fn drive<T>(
 /// ring: (endpoint, identity, joins).
 fn created(
     agents: &mut Agents,
+    halves: &mut crate::agents::NetworkHalves<OsSocket>,
     links: &Links,
     endpoints: &mut Endpoints<OsSocket>,
 ) -> (EndpointId, Identity, Lanes<u64>) {
     let mut now = 0u64;
     for _ in 0..2000 {
         now += 1_000_000;
-        agents.do_work(now).unwrap();
+        agents.do_work(halves, now).unwrap();
         endpoints.poll(links, 0, |_| {}, |_| {});
         if let Some(super::super::chain::SessionEvent::CreateImage {
             endpoint,
@@ -224,10 +243,10 @@ fn publication(endpoint: EndpointId) -> Publication {
 /// receiver accepts it and asks the conductor for the image.
 #[test]
 fn a_loopback_setup_reaches_create_image() {
-    let (mut agents, links, mut endpoints, a, b) = two_endpoints();
+    let (mut agents, mut halves, links, mut endpoints, a, b) = two_endpoints();
     let destination = endpoints.local_address(b).unwrap();
     let _log = add_publication(&links, a, b, destination);
-    let created = created(&mut agents, &links, &mut endpoints);
+    let created = created(&mut agents, &mut halves, &links, &mut endpoints);
     assert_eq!(created, (b, identity(), Lanes::new(&[0]).unwrap()));
     assert_eq!(agents.receiver.counters().create_image, 1);
     assert!(
@@ -241,13 +260,19 @@ fn a_loopback_setup_reaches_create_image() {
 /// counts the rest.
 #[test]
 fn a_solicit_flood_is_capped() {
-    let (mut agents, links, mut endpoints, a, b) = two_endpoints();
+    let (mut agents, mut halves, links, mut endpoints, a, b) = two_endpoints();
     let destination = endpoints.local_address(b).unwrap();
     let _log = add_publication(&links, a, b, destination);
-    drive(&mut agents, &links, &mut endpoints, |event| match event {
-        AgentEvent::PublicationAdded { .. } => Some(()),
-        _ => None,
-    });
+    drive(
+        &mut agents,
+        &mut halves,
+        &links,
+        &mut endpoints,
+        |event| match event {
+            AgentEvent::PublicationAdded { .. } => Some(()),
+            _ => None,
+        },
+    );
     let spoofer = UdpSocket::bind("127.0.0.1:0").unwrap();
     let target = endpoints.local_address(a).unwrap();
     let mut bytes = [0u8; MAX_CONTROL_LENGTH];
@@ -265,7 +290,7 @@ fn a_solicit_flood_is_capped() {
     // Long enough for every datagram to be read, short enough (the clock
     // moves 1 ms per round) to refill only a few tokens.
     for round in 1..=40u64 {
-        agents.do_work(round * 1_000).unwrap();
+        agents.do_work(&mut halves, round * 1_000).unwrap();
         endpoints.poll(&links, 0, |_| {}, |_| {});
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -436,7 +461,7 @@ fn the_control_path_emits_only_controls() {
 /// room, the next answer creates the image.
 #[test]
 fn an_answer_waits_for_its_chain_credit() {
-    let (mut agents, links, mut endpoints, a, b) = two_endpoints();
+    let (mut agents, mut halves, links, mut endpoints, a, b) = two_endpoints();
     let destination = endpoints.local_address(b).unwrap();
     let _log = add_publication(&links, a, b, destination);
     let held: Vec<_> = std::iter::from_fn(|| agents.receiver.sessions.events.reserve()).collect();
@@ -444,7 +469,7 @@ fn an_answer_waits_for_its_chain_credit() {
     let mut now = 0u64;
     for _ in 0..300 {
         now += 1_000_000;
-        agents.do_work(now).unwrap();
+        agents.do_work(&mut halves, now).unwrap();
         endpoints.poll(&links, 0, |_| {}, |_| {});
         std::thread::sleep(Duration::from_micros(200));
     }
@@ -453,7 +478,7 @@ fn an_answer_waits_for_its_chain_credit() {
     assert!(links.sessions.take_event().is_none());
     // Room again: the challenge, still pending, is answered again.
     drop(held);
-    let (endpoint, ..) = created(&mut agents, &links, &mut endpoints);
+    let (endpoint, ..) = created(&mut agents, &mut halves, &links, &mut endpoints);
     assert_eq!(endpoint, b);
 }
 
@@ -861,16 +886,16 @@ fn a_faulted_reply_does_not_leave_the_destinations_queue_faulted() {
 /// epoch's routes; none fails on a stale cached id.
 #[test]
 fn control_routes_survive_a_reset() {
-    let (mut agents, links, mut endpoints, a, b) = two_endpoints();
+    let (mut agents, mut halves, links, mut endpoints, a, b) = two_endpoints();
     let destination = endpoints.local_address(b).unwrap();
     let _log = add_publication(&links, a, b, destination);
-    created(&mut agents, &links, &mut endpoints);
+    created(&mut agents, &mut halves, &links, &mut endpoints);
     endpoints.reset(&links, a).unwrap();
     let mut now = 10_000_000_000u64;
     let mut reopened = false;
     for _ in 0..2000 {
         now += 1_000_000;
-        agents.do_work(now).unwrap();
+        agents.do_work(&mut halves, now).unwrap();
         endpoints.poll(
             &links,
             0,
@@ -889,7 +914,7 @@ fn control_routes_survive_a_reset() {
     // Announcements keep going every `setup_interval` (100 ms).
     for _ in 0..400 {
         now += 1_000_000;
-        agents.do_work(now).unwrap();
+        agents.do_work(&mut halves, now).unwrap();
         endpoints.poll(&links, 0, |_| {}, |_| {});
     }
     let after = agents.sender.counters();

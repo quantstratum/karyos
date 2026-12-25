@@ -8,6 +8,7 @@
 
 mod borrowed;
 mod etf;
+mod halves;
 mod lifecycle;
 mod loopback;
 mod model;

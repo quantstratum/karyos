@@ -16,6 +16,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod driver;
+
 // The handle table, the slot pool, the queue table and the ledger: the
 // building blocks of the sockets endpoint.
 pub(crate) mod handles;
@@ -191,10 +193,12 @@ pub struct SubmissionId {
 }
 
 impl SubmissionId {
-    /// Builds the identity of one claim of `slot`.
+    /// Unstable until R-CORE-26. Builds the identity of one claim of
+    /// `slot`, for the backend that owns the slot: it never gives two
+    /// claims the same four fields within the driver's life.
     #[inline]
     #[must_use]
-    pub(crate) const fn new(
+    pub const fn new(
         instance: InstanceId,
         epoch: BackendEpoch,
         slot: u32,
@@ -244,10 +248,11 @@ impl SubmissionId {
 pub struct TxTicket(SubmissionId);
 
 impl TxTicket {
-    /// The ticket of the pending item `id`.
+    /// Unstable until R-CORE-26. The ticket of the pending item `id`, for
+    /// the backend whose commit queued the item.
     #[inline]
     #[must_use]
-    pub(crate) const fn new(id: SubmissionId) -> Self {
+    pub const fn new(id: SubmissionId) -> Self {
         Self(id)
     }
 
@@ -665,10 +670,12 @@ impl TxReport {
         entry
     }
 
-    /// Starts filling the report: `None` when it still holds entries, which
-    /// the calling operation turns into its `ReportNotEmpty` result before
-    /// it calls a gate or the kernel and before it changes any state.
-    pub(crate) fn writer(&mut self) -> Option<ReportWriter<'_>> {
+    /// Unstable until R-CORE-26. Starts filling the report: `None` when it
+    /// still holds entries, which the calling operation turns into its
+    /// `ReportNotEmpty` result before it calls a gate or the kernel and
+    /// before it changes any state.
+    #[must_use]
+    pub fn writer(&mut self) -> Option<ReportWriter<'_>> {
         if self.is_empty() {
             self.head = 0;
             Some(ReportWriter { report: self })
@@ -684,9 +691,11 @@ impl Default for TxReport {
     }
 }
 
-/// Appends entries to a report that was empty when the call started.
+/// Unstable until R-CORE-26. Appends entries to a report that was empty
+/// when the call started ([`TxReport::writer`]); it takes
+/// [`TX_REPORT_CAPACITY`] entries.
 #[derive(Debug)]
-pub(crate) struct ReportWriter<'a> {
+pub struct ReportWriter<'a> {
     report: &'a mut TxReport,
 }
 
@@ -700,8 +709,13 @@ impl ReportWriter<'_> {
             .map_or(0, <[Option<TxEntry>]>::len)
     }
 
-    /// Appends `entry`, or gives it back when the report is full.
-    pub(crate) fn push(&mut self, entry: TxEntry) -> Result<(), TxEntry> {
+    /// Unstable until R-CORE-26. Appends `entry`.
+    ///
+    /// # Errors
+    ///
+    /// Gives `entry` back, with the report unchanged, when the report is
+    /// full.
+    pub fn push(&mut self, entry: TxEntry) -> Result<(), TxEntry> {
         // A writer exists only from an empty report, so `head` is 0 while
         // it fills and the next free entry is at `len`.
         let (Some(at), Some(len)) = (
@@ -1392,6 +1406,17 @@ pub enum OpenError {
     /// `reopen` of a retired endpoint: retirement is final.
     #[error("endpoint is retired")]
     Retired,
+    /// Unstable until R-CORE-26. A reset or a retirement did not end within
+    /// the bound that the backend holds for it
+    /// ([`driver::Progress::NotYet`]).
+    #[error("reset or retirement not finished within its bound")]
+    BoundExpired,
+    /// Unstable until R-CORE-26. The call needs both halves of the endpoint
+    /// back ([`driver::Backend::join`]), and one is still out or is not of
+    /// this endpoint and epoch. The driver made its calls in a wrong order:
+    /// one that sees this has a fault of its own.
+    #[error("the endpoint's halves are not joined")]
+    HalvesNotJoined,
 }
 
 // ---------------------------------------------------------------------------
@@ -1408,9 +1433,8 @@ pub trait RxHandler {
     fn dropped(&mut self, drop: RxDrop);
 }
 
-/// One received datagram, lent for one callback. It has accessors only and
-/// no constructor outside `karyos-io`; frame, session and protection
-/// validation stays with the driver.
+/// One received datagram, lent for one callback. Only a backend builds one;
+/// frame, session and protection validation stays with the driver.
 #[derive(Debug, Clone, Copy)]
 pub struct RxDatagram<'a> {
     bytes: &'a [u8],
@@ -1421,8 +1445,11 @@ pub struct RxDatagram<'a> {
 }
 
 impl<'a> RxDatagram<'a> {
-    /// Lends `bytes`, received from `source` on `path` in `epoch`.
-    pub(crate) const fn new(
+    /// Unstable until R-CORE-26. Lends `bytes`, the complete UDP payload
+    /// received from `source` on `path` in `epoch`, for the backend that
+    /// received it.
+    #[must_use]
+    pub const fn new(
         bytes: &'a [u8],
         source: SocketAddr,
         path: PathId,

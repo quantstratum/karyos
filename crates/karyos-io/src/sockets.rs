@@ -6,12 +6,14 @@
 //! Implemented so far: the [`ops::SocketOps`] seam of section 3.9, the only
 //! place that performs socket system calls, its scripted test double
 //! (feature `test-hooks`), the endpoint state machine over the seam
-//! ([`endpoint`]) and the platform implementations of the seam,
+//! ([`endpoint`]), the driver's view of it ([`backend`]) and the platform
+//! implementations of the seam,
 //! [`OsSocket`]: `rustix` on Linux (`linux`) and `std::net` on macOS
 //! (`portable`), decisions O-1 and O-2.
 
 #![forbid(unsafe_code)]
 
+pub mod backend;
 pub mod endpoint;
 pub mod errqueue;
 #[cfg(target_os = "linux")]

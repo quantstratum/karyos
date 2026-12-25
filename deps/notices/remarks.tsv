@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-# Source files of linked crates with a comment that says that their code came
-# from others, without a notice and without a row in adapted.tsv, and why there
-# is none. scripts/release-notices.py refuses such a file that neither table
-# names, and a row here for a file without such a comment.
-# Format: crate<TAB>version<TAB>file, or directory with a "/" at its end<TAB>why it has no row in adapted.tsv
-libc	0.2.190	src/primitives.rs	The definitions that the comment speaks of are now re-exports of core::ffi. The aliases that are left are of the crate.
-libc	0.2.190	src/unix/linux_like/linux/uclibc/arm/mod.rs	Not compiled: uclibc is not a target of a release. The origin is another file of the crate.
-rustix	1.1.6	src/maybe_polyfill/no_std/io/	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
-rustix	1.1.6	src/maybe_polyfill/no_std/os/	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
-tracing-core	0.1.36	src/lib.rs	Not compiled: the copy of spin is for builds without the feature std, and karyosd has it. src/spin/LICENSE is copied all the same.
-tracing-subscriber	0.3.23	src/registry/sharded.rs	One fence, as in the Drop of std::sync::Arc: an ordering, not a copied text.
+# Comments of linked crates that say that code came from others, without a
+# notice in the same comment and without a row in adapted.tsv, and why there is
+# none. scripts/release-notices.py refuses such a comment that no row of the
+# two tables quotes, and a row here that quotes none.
+# Format: crate<TAB>version<TAB>file, or directory with a "/" at its end<TAB>words of the comment<TAB>why it has no row in adapted.tsv
+cmov	0.5.4	src/slice.rs	Vendored `core` functions	The heading of the four functions after it, which have a row.
+cpubits	0.1.1	src/lib.rs	can use the vendored `cfg_if`	Speaks of the macro cfg_if of the same file, whose comment has the notice and is copied.
+curve25519-dalek	5.1.0	src/backend/serial/fiat_u32/field.rs	This code was originally derived from Adam Langley	ACKNOWLEDGEMENTS.md of the crate has the notice of the Go implementation, and is copied.
+curve25519-dalek	5.1.0	src/backend/serial/u32/field.rs	This code was originally derived from Adam Langley	ACKNOWLEDGEMENTS.md of the crate has the notice of the Go implementation, and is copied.
+errno	0.3.14	src/unix.rs	Adapted from `src/libstd/sys/unix/os.rs`	The notice is in the next comment of the file, which is copied.
+errno	0.3.14	src/windows.rs	Adapted from `src/libstd/sys/windows/os.rs`	The notice is in the next comment of the file, which is copied.
+libc	0.2.190	src/primitives.rs	library/core/src/ffi/primitives.rs	The definitions that the comment speaks of are now re-exports of core::ffi. The aliases that are left are of the crate.
+libc	0.2.190	src/unix/linux_like/linux/uclibc/arm/mod.rs	src/unix/notbsd/linux/musl/b32/arm.rs	Not compiled: uclibc is not a target of a release. The origin is another file of the crate.
+once_cell	1.21.4	src/imp_std.rs	it is copied from	The row for std::sync::Once is for the whole file.
+rustix	1.1.6	src/maybe_polyfill/no_std/io/	The following is derived from Rust's	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
+rustix	1.1.6	src/maybe_polyfill/no_std/os/	The following is derived from Rust's	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
+tracing-core	0.1.36	src/lib.rs	vendored version of spin 0.5.2	Not compiled: the copy of spin is for builds without the feature std, and karyosd has it. src/spin/LICENSE is copied all the same.
+tracing-subscriber	0.3.23	src/registry/sharded.rs	(stolen	One fence, as in the Drop of std::sync::Arc: an ordering, not a copied text.
