@@ -1107,6 +1107,7 @@ impl<T: StreamTerms> Network<T> {
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            #[allow(clippy::manual_saturating_arithmetic)] // checked_mul per global_rules.md
             failed_halves: Vec::with_capacity(
                 config
                     .agents
