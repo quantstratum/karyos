@@ -13,17 +13,19 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use karyos_io_conformance::cable::{Cable, Defect, End, Handle};
-use karyos_io_conformance::{Fault, Harness, Outcome, Report, Suite, UnknownCase};
+use karyos_io_conformance::{Fault, Harness, Need, Outcome, Report, Suite, UnknownCase};
 
 /// Long enough for an agent to fail meanwhile, on a loaded host too.
 const BOUND: Duration = Duration::from_millis(500);
 
-/// One end of a cable. The other end is not used yet.
+/// One end of a cable, and the other one as the peer.
 struct Bench {
     defect: Option<Defect>,
     lacks: Option<Fault>,
     limit: Duration,
     handle: Option<Handle>,
+    other: Option<Cable>,
+    alone: bool,
 }
 
 impl Bench {
@@ -33,6 +35,8 @@ impl Bench {
             lacks: None,
             limit: Duration::from_secs(30),
             handle: None,
+            other: None,
+            alone: false,
         }
     }
 
@@ -48,14 +52,31 @@ impl Bench {
 
 impl Harness for Bench {
     type Backend = Cable;
+    type Peer = Cable;
 
     fn backend(&mut self) -> Result<Cable, String> {
-        let (cable, _) = Cable::pair(BOUND);
+        let (cable, other) = Cable::pair(BOUND);
+        self.other = Some(other);
         self.handle = Some(cable.handle());
         Ok(match self.defect {
             Some(defect) => cable.with(defect),
             None => cable,
         })
+    }
+
+    fn peer(&mut self) -> Result<Cable, String> {
+        self.other.take().ok_or_else(|| "no other end".to_owned())
+    }
+
+    fn reaches_peer(&self) -> Result<(), String> {
+        if self.alone {
+            return Err("nobody at the other end".to_owned());
+        }
+        Ok(())
+    }
+
+    fn peer_address(&self) -> IpAddr {
+        Cable::address()
     }
 
     fn address(&self) -> IpAddr {
@@ -92,8 +113,28 @@ fn every_case_passes_over_the_cable() {
     assert_eq!(report.passed(), report.results.len(), "{report}");
 }
 
-/// Each defect, and the case that it breaks in every threading mode.
-const DEFECTS: [(Defect, &str); 8] = [
+/// Each defect, and the case that it breaks, in every threading mode.
+const DEFECTS: [(Defect, &str); 19] = [
+    (
+        Defect::SharedAddress,
+        "halves_have_the_identity_and_the_address",
+    ),
+    (Defect::SlotLost, "halves_refuse_bad_claims_and_commits"),
+    (Defect::LostInReport, "halves_return_what_they_did_not_send"),
+    (Defect::LastFirst, "halves_carry_in_order"),
+    (Defect::BrokenGate, "halves_expose_what_the_gate_permits"),
+    (Defect::PollsOn, "halves_stay_within_their_budgets"),
+    (Defect::ForgetsUnsent, "halves_open_again_after_a_reset"),
+    (Defect::AsksWithoutLink, "halves_wait_for_the_link"),
+    (Defect::Tires, "driver_exchanges_in_both_directions"),
+    (
+        Defect::EndlessWait,
+        "driver_goes_on_after_a_reset_that_waits",
+    ),
+    (
+        Defect::FailsWithLink,
+        "driver_waits_for_the_link_without_a_reset",
+    ),
     (Defect::SilentEnd(End::Unused), "end_without_an_endpoint"),
     (Defect::SilentEnd(End::Used), "end_while_receiving"),
     (Defect::SilentEnd(End::Open), "end_with_a_failed_open"),
@@ -132,7 +173,7 @@ fn each_defect_fails_its_case_and_no_other() {
     });
     for (defect, broken, report) in reports {
         for result in &report.results {
-            let (case, _) = result.name.split_once('/').unwrap();
+            let case = result.name.split('/').next().unwrap();
             let failed = matches!(result.outcome, Outcome::Failed(_));
             assert_eq!(failed, case == broken, "{defect:?}\n{report}");
         }
@@ -144,15 +185,15 @@ fn each_defect_fails_its_case_and_no_other() {
 fn every_case_can_fail() {
     let suite = Suite::new(Bench::new);
     for name in suite.names() {
-        let (case, _) = name.split_once('/').unwrap();
+        let case = name.split('/').next().unwrap();
         assert!(DEFECTS.iter().any(|(_, broken)| *broken == case), "{name}");
     }
 }
 
-/// A case whose fault the harness cannot cause is not run, and says why; a
+/// A case that needs what the harness does not have is not run, and says why. A
 /// run in which nothing passed is not good.
 #[test]
-fn a_case_that_is_not_run_says_what_it_lacks() {
+fn a_result_says_what_was_missing() {
     let without = |fault| {
         move || Bench {
             lacks: Some(fault),
@@ -161,9 +202,17 @@ fn a_case_that_is_not_run_says_what_it_lacks() {
     };
     let mut suite = Suite::new(without(Fault::PortEnds));
     let result = suite.run_one("end_while_receiving/shared").unwrap();
-    let lacks = Fault::PortEnds;
+    let lacks = Need::Fault(Fault::PortEnds);
     let reason = "not on this bench".to_owned();
     assert_eq!(result.outcome, Outcome::NotRun { lacks, reason });
+
+    let mut suite = Suite::new(|| Bench {
+        alone: true,
+        ..Bench::new()
+    });
+    let alone = suite.run_one("halves_carry_in_order").unwrap();
+    let (lacks, reason) = (Need::Peer, "nobody at the other end".to_owned());
+    assert_eq!(alone.outcome, Outcome::NotRun { lacks, reason });
 
     let report = Report {
         results: vec![result],
@@ -175,6 +224,17 @@ fn a_case_that_is_not_run_says_what_it_lacks() {
          1 cases: 0 passed, 0 failed, 1 not run; NOTHING PASSED"
     );
     assert!(!Report::default().is_good());
+
+    // A stop that does not come back is a failure that names its step.
+    let mut suite = Suite::new(|| Bench::with(Defect::ClockOfTheHalves));
+    let name = "stop_over_a_backend_that_never_finishes/shared";
+    let Outcome::Failed(error) = suite.run_one(name).unwrap().outcome else {
+        panic!("the defect is not seen");
+    };
+    assert!(
+        error.ends_with("the last step: the stop of the driver"),
+        "{error}"
+    );
 
     let unknown = suite.run_one("no_such_case").unwrap_err();
     assert_eq!(unknown, UnknownCase("no_such_case".to_owned()));

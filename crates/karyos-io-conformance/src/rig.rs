@@ -2,7 +2,7 @@
 
 //! A driver over the backend under test, for the cases that need one.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,10 +11,12 @@ use karyos_driver::agents::{AgentKind, ThreadingMode};
 use karyos_driver::diagnostics::ErrorCode;
 use karyos_driver::net::{NetworkConfig, NetworkShutdown, NetworkSubscription};
 use karyos_driver::{DriverConfig, DriverError, EmbeddedDriver, SystemClock};
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
 
-use crate::harness::{Fault, Harness};
-use crate::suite::{Body, Case};
+use crate::harness::{Fault, Harness, Need};
+use crate::step::step;
+use crate::suite::{Body, Case, InMode};
 use crate::watched::{Seen, Watched};
 
 const MODES: [(ThreadingMode, &str); 3] = [
@@ -28,32 +30,51 @@ pub(crate) const STREAM: i32 = 10;
 /// The case `name` in each threading mode.
 pub(crate) fn each_mode<H>(
     name: &str,
-    faults: &[Fault],
-    run: Body<H>,
+    needs: &[Need],
+    run: InMode<H>,
 ) -> impl Iterator<Item = Case<H>> {
     MODES
         .map(|(mode, called)| Case {
             name: format!("{name}/{called}"),
-            mode,
-            faults: faults.to_vec(),
-            run,
+            needs: needs.to_vec(),
+            run: Body::Driver(mode, run),
         })
         .into_iter()
 }
 
-type Driver<H> = EmbeddedDriver<HeapTerms, Watched<<H as Harness>::Backend>>;
-type Shutdown<H> = NetworkShutdown<HeapTerms, Watched<<H as Harness>::Backend>>;
+pub(crate) type Driver<B> = EmbeddedDriver<HeapTerms, Watched<B>>;
+type Shutdown<B> = NetworkShutdown<HeapTerms, Watched<B>>;
 
-/// A driver over the backend of a harness.
-pub(crate) struct Rig<'a, H: Harness> {
-    harness: &'a mut H,
-    driver: Driver<H>,
-    seen: Arc<Seen>,
+/// Causes `fault`, or says that the harness did not.
+pub(crate) fn cause<H: Harness>(harness: &mut H, fault: Fault) -> Result<(), String> {
+    harness
+        .cause(fault)
+        .map_err(|error| format!("the harness did not cause \"{fault}\": {error}"))
 }
 
-impl<'a, H: Harness> Rig<'a, H> {
+/// A wait that failed. The drop of a driver can wait too, before anybody gets
+/// the error, so it is the last step.
+pub(crate) fn failed(error: String) -> Result<(), String> {
+    step(&error);
+    Err(error)
+}
+
+/// A driver over one of the two backends of a harness.
+pub(crate) struct Rig<B: Backend> {
+    pub(crate) driver: Driver<B>,
+    pub(crate) seen: Arc<Seen>,
+    address: IpAddr,
+    limit: Duration,
+}
+
+impl<B: Backend> Rig<B> {
     /// A driver without an endpoint, which has polled its backend.
-    pub(crate) fn new(harness: &'a mut H, threading: ThreadingMode) -> Result<Self, String> {
+    pub(crate) fn new(
+        backend: B,
+        address: IpAddr,
+        limit: Duration,
+        threading: ThreadingMode,
+    ) -> Result<Self, String> {
         let config = DriverConfig {
             network: Some(NetworkConfig {
                 threading,
@@ -61,31 +82,19 @@ impl<'a, H: Harness> Rig<'a, H> {
             }),
             ..DriverConfig::default()
         };
-        let (backend, seen) = Watched::new(harness.backend()?);
+        let (backend, seen) = Watched::new(backend);
         let driver = EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend)
             .map_err(|error| format!("the driver does not start: {error}"))?;
         let mut rig = Self {
-            harness,
             driver,
             seen,
+            address,
+            limit,
         };
         rig.until("the driver polls its backend", |rig, _| {
             rig.seen.polls() > 1
         })?;
         Ok(rig)
-    }
-
-    /// A driver that only receives, with both halves of its endpoint open.
-    pub(crate) fn receiver(
-        harness: &'a mut H,
-        threading: ThreadingMode,
-    ) -> Result<(Self, NetworkSubscription), String> {
-        let mut rig = Self::new(harness, threading)?;
-        let subscription = rig
-            .subscribe(STREAM, 0)
-            .map_err(|error| format!("no endpoint: {error}"))?;
-        rig.halves(2)?;
-        Ok((rig, subscription))
     }
 
     /// A subscription at `port` of the harness's address; 0 is any port.
@@ -94,23 +103,9 @@ impl<'a, H: Harness> Rig<'a, H> {
         stream: i32,
         port: u16,
     ) -> Result<NetworkSubscription, DriverError> {
-        let address = self.harness.address();
-        self.driver.add_network_subscription(
-            stream,
-            &UdpConfig {
-                retransmit_window: None,
-                nak_control: Vec::new(),
-                linger: None,
-                path_skew: None,
-                destination: Destination::Unicast(SocketAddr::new(address, port)),
-                interface: Some(Interface::Address(address)),
-                paths: Vec::new(),
-                reliable: true,
-                flow_control: None,
-                security: Security::Trusted,
-                etf: None,
-            },
-        )
+        let address = self.address;
+        self.driver
+            .add_network_subscription(stream, &channel(address, SocketAddr::new(address, port)))
     }
 
     pub(crate) fn unsubscribe(&mut self, subscription: NetworkSubscription) -> Result<(), String> {
@@ -121,7 +116,7 @@ impl<'a, H: Harness> Rig<'a, H> {
         }
     }
 
-    /// An endpoint beside the one of [`receiver`](Self::receiver):
+    /// An endpoint beside the one of [`receiver`]:
     /// subscriptions that leave the port open share one, so this names the
     /// ports above it until one is free.
     pub(crate) fn second_endpoint(&mut self) -> Result<(), String> {
@@ -139,23 +134,25 @@ impl<'a, H: Harness> Rig<'a, H> {
         Err(format!("no second endpoint: {refused}"))
     }
 
+    pub(crate) const fn address(&self) -> IpAddr {
+        self.address
+    }
+
+    pub(crate) const fn limit(&self) -> Duration {
+        self.limit
+    }
+
     /// Waits until the agents have opened `count` halves.
-    fn halves(&mut self, count: u64) -> Result<(), String> {
+    pub(crate) fn halves(&mut self, count: u64) -> Result<(), String> {
         self.until("the agents open their halves", |rig, _| {
             rig.seen.halves() >= count
         })
     }
 
-    pub(crate) fn cause(&mut self, fault: Fault) -> Result<(), String> {
-        self.harness
-            .cause(fault)
-            .map_err(|error| format!("the harness did not cause \"{fault}\": {error}"))
-    }
-
     /// Fails the TX half of an endpoint, and waits until the driver has seen
     /// it and asks the backend to reset the endpoint.
-    pub(crate) fn fail_a_half(&mut self) -> Result<(), String> {
-        self.cause(Fault::HalfFails(AgentKind::Sender))?;
+    pub(crate) fn fail_a_half<H: Harness>(&mut self, harness: &mut H) -> Result<(), String> {
+        cause(harness, Fault::HalfFails(AgentKind::Sender))?;
         self.until(
             "the driver resets an endpoint whose half failed",
             |rig, _| rig.records(ErrorCode::EndpointHalfFailed) > 0 && rig.seen.resets() > 0,
@@ -163,8 +160,8 @@ impl<'a, H: Harness> Rig<'a, H> {
     }
 
     /// Makes the receiver agent fail, and waits until the driver says so.
-    pub(crate) fn fail_the_receiver(&mut self) -> Result<(), String> {
-        self.cause(Fault::AgentFails(AgentKind::Receiver))?;
+    pub(crate) fn fail_the_receiver<H: Harness>(&mut self, harness: &mut H) -> Result<(), String> {
+        cause(harness, Fault::AgentFails(AgentKind::Receiver))?;
         self.until("the driver sees the agent that failed", |_, result| {
             matches!(result, Err(DriverError::NetworkAgent { .. }))
         })
@@ -188,7 +185,8 @@ impl<'a, H: Harness> Rig<'a, H> {
         what: &str,
         mut done: impl FnMut(&Self, &Result<u32, DriverError>) -> bool,
     ) -> Result<(), String> {
-        let (began, limit) = (Instant::now(), self.harness.limit());
+        let (began, limit) = (Instant::now(), self.limit);
+        step(what);
         loop {
             let result = self.driver.do_work();
             if done(self, &result) {
@@ -196,10 +194,10 @@ impl<'a, H: Harness> Rig<'a, H> {
             }
             match result {
                 Ok(_) | Err(DriverError::NetworkAgent { .. }) => {}
-                Err(error) => return Err(format!("\"{error}\" came before this: {what}")),
+                Err(error) => return failed(format!("\"{error}\" came before this: {what}")),
             }
             if began.elapsed() >= limit {
-                return Err(format!("it did not come to this within {limit:?}: {what}"));
+                return failed(format!("it did not come to this within {limit:?}: {what}"));
             }
             std::thread::sleep(Duration::from_micros(100));
         }
@@ -225,11 +223,61 @@ impl<'a, H: Harness> Rig<'a, H> {
         }
     }
 
-    pub(crate) fn close(mut self) -> Result<(Shutdown<H>, Arc<Seen>), String> {
+    pub(crate) fn close(mut self) -> Result<(Shutdown<B>, Arc<Seen>), String> {
+        step("the stop of the driver");
         let shutdown = self
             .driver
             .close_network()
             .ok_or("the driver had no network to close")?;
         Ok((shutdown, self.seen))
     }
+}
+
+/// A reliable unicast channel to `to` over the interface with the address
+/// `local`.
+pub(crate) fn channel(local: IpAddr, to: SocketAddr) -> UdpConfig {
+    UdpConfig {
+        retransmit_window: None,
+        nak_control: Vec::new(),
+        linger: None,
+        path_skew: None,
+        destination: Destination::Unicast(to),
+        interface: Some(Interface::Address(local)),
+        paths: Vec::new(),
+        reliable: true,
+        flow_control: None,
+        security: Security::Trusted,
+        etf: None,
+    }
+}
+
+/// A driver over the backend under test.
+pub(crate) fn rig<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<Rig<H::Backend>, String> {
+    let backend = harness.backend()?;
+    Rig::new(backend, harness.address(), harness.limit(), mode)
+}
+
+/// A driver over the peer.
+pub(crate) fn peer<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<Rig<H::Peer>, String> {
+    let backend = harness.peer()?;
+    Rig::new(backend, harness.peer_address(), harness.limit(), mode)
+}
+
+/// [`rig`] with a subscription, and both halves of its endpoint open.
+pub(crate) fn receiver<H: Harness>(
+    harness: &mut H,
+    mode: ThreadingMode,
+) -> Result<(Rig<H::Backend>, NetworkSubscription), String> {
+    let mut rig = rig(harness, mode)?;
+    let subscription = rig
+        .subscribe(STREAM, 0)
+        .map_err(|error| format!("no endpoint: {error}"))?;
+    rig.halves(2)?;
+    Ok((rig, subscription))
 }

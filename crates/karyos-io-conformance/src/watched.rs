@@ -17,6 +17,7 @@ pub(crate) struct Seen {
     polls: AtomicU64,
     halves: AtomicU64,
     resets: AtomicU64,
+    reopens: AtomicU64,
     retirements: AtomicU64,
 }
 
@@ -34,6 +35,11 @@ impl Seen {
     /// Calls of [`Backend::reset`].
     pub(crate) fn resets(&self) -> u64 {
         self.resets.load(Ordering::SeqCst)
+    }
+
+    /// Calls of [`Backend::reopen`] that opened the endpoint again.
+    pub(crate) fn reopens(&self) -> u64 {
+        self.reopens.load(Ordering::SeqCst)
     }
 
     /// Calls of [`Backend::retire`].
@@ -138,6 +144,7 @@ impl<B: Backend> Backend for Watched<B> {
         request: &EndpointRequest,
     ) -> Result<Seats<Self>, OpenError> {
         let seats = self.backend.reopen(endpoint, request)?;
+        count(&self.seen.reopens);
         Ok(self.seats(seats))
     }
 

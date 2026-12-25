@@ -10,8 +10,8 @@
 //! wait. [`Suite::run`] runs every case; [`Suite::names`] and
 //! [`Suite::run_one`] let each case have a process of its own, for a backend
 //! that starts only once in a process. A case never panics: it gives an
-//! [`Outcome`]. One that needs a fault which the harness cannot cause is
-//! [`Outcome::NotRun`], with the fault and the reason, and never passes.
+//! [`Outcome`]. One that needs a fault or a peer which the harness does not have
+//! is [`Outcome::NotRun`], with the [`Need`] and the reason, and never passes.
 //!
 //! [`cable::Cable`] is a backend in memory without any socket, over which
 //! the suite tests itself.
@@ -20,11 +20,14 @@
 //! published.
 
 pub mod cable;
+mod carry;
 mod ends;
+mod halves;
 mod harness;
 mod rig;
+mod step;
 mod suite;
 mod watched;
 
-pub use harness::{Fault, Harness};
+pub use harness::{Fault, Harness, Need};
 pub use suite::{CaseResult, Outcome, Report, Suite, UnknownCase};

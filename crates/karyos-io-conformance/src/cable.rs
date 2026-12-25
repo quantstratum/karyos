@@ -53,6 +53,28 @@ pub enum Defect {
     /// The end after this cause is kept secret: `poll` goes on to say that
     /// there is something to serve.
     SilentEnd(End),
+    /// An address in use opens again.
+    SharedAddress,
+    /// A claimed slot that is dropped never comes back.
+    SlotLost,
+    /// Items that a full report has no room for are lost.
+    LostInReport,
+    /// The items of one flush leave in the reverse order.
+    LastFirst,
+    /// A permit above the offer sends all that was offered.
+    BrokenGate,
+    /// A poll takes no notice of its budget of operations.
+    PollsOn,
+    /// A closed TX half does not say what it did not send.
+    ForgetsUnsent,
+    /// A flush without a link asks the gate.
+    AsksWithoutLink,
+    /// The TX half sends nothing more after a thousand datagrams.
+    Tires,
+    /// A reset that had to wait once never ends, also with its memory back.
+    EndlessWait,
+    /// The TX half fails when the link comes back.
+    FailsWithLink,
     /// The clock of the device stands still once every half was closed, as in
     /// a stop, so a bound that counts on it never passes there. After an agent
     /// failed the clock goes on.
@@ -97,7 +119,7 @@ struct Inbox {
 struct Wire(Mutex<BTreeMap<SocketAddr, Weak<Inbox>>>);
 
 impl Wire {
-    fn bind(&self, local: SocketAddr) -> Result<Arc<Inbox>, OpenError> {
+    fn bind(&self, local: SocketAddr, shared: bool) -> Result<Arc<Inbox>, OpenError> {
         let mut bound = lock(&self.0);
         bound.retain(|_, inbox| inbox.strong_count() > 0);
         let ports = match local.port() {
@@ -106,7 +128,7 @@ impl Wire {
         };
         let free = ports
             .map(|port| SocketAddr::new(local.ip(), port))
-            .find(|address| !bound.contains_key(address))
+            .find(|address| shared || !bound.contains_key(address))
             .ok_or_else(|| OpenError::Os {
                 operation: "bind",
                 errno: Errno::ADDRINUSE.raw(),
@@ -141,6 +163,7 @@ struct Device {
     now: u64,
     /// No memory comes back.
     held: bool,
+    link_down: bool,
     open_fails: bool,
     failing: Option<AgentKind>,
     trap: Option<(AgentKind, Trap)>,
@@ -193,6 +216,17 @@ impl Handle {
             }
             Fault::OpenFails => device.open_fails = true,
             Fault::MemoryHeld => device.held = true,
+            Fault::MemoryBack => {
+                device.held = false;
+                device.waits = None;
+            }
+            Fault::LinkDown => device.link_down = true,
+            Fault::LinkUp => {
+                device.link_down = false;
+                if device.defect == Some(Defect::FailsWithLink) {
+                    device.failing = Some(AgentKind::Sender);
+                }
+            }
             Fault::HalfFails(agent) => device.failing = Some(agent),
             other => return Err(format!("the handle cannot do this: {other}")),
         }
@@ -203,6 +237,14 @@ impl Handle {
     /// its halves. One that panics makes the agent fail.
     pub fn trap(&self, agent: AgentKind, trap: impl FnOnce() + Send + 'static) {
         lock(&self.0).trap = Some((agent, Box::new(trap)));
+    }
+
+    fn has(&self, defect: Defect) -> bool {
+        lock(&self.0).defect == Some(defect)
+    }
+
+    fn link_down(&self) -> bool {
+        lock(&self.0).link_down
     }
 
     fn spring(&self, agent: AgentKind) {
@@ -262,6 +304,10 @@ impl Cable {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     }
 
+    fn has(&self, defect: Defect) -> bool {
+        self.device.has(defect)
+    }
+
     fn seats(&self, endpoint: &Endpoint) -> Seats<Self> {
         let capabilities = snapshot(endpoint);
         let place = || Place {
@@ -298,7 +344,9 @@ impl Cable {
             }
         }
         let mut device = lock(&self.device.0);
-        if !device.held {
+        let waits =
+            device.held || (endpoint.began.is_some() && device.defect == Some(Defect::EndlessWait));
+        if !waits {
             return Ok(Progress::Done);
         }
         let now = device.now;
@@ -400,7 +448,8 @@ impl Backend for Cable {
                 });
             }
         }
-        let inbox = self.wire.bind(request.local)?;
+        let shared = request.local.port() != 0 && self.has(Defect::SharedAddress);
+        let inbox = self.wire.bind(request.local, shared)?;
         {
             let mut device = lock(&self.device.0);
             device.endpoints = device.endpoints.saturating_add(1);
@@ -454,7 +503,7 @@ impl Backend for Cable {
         }
         // The old halves are gone, so only the endpoint uses its address.
         if request.local != endpoint.inbox.local {
-            endpoint.inbox = self.wire.bind(request.local)?;
+            endpoint.inbox = self.wire.bind(request.local, false)?;
         }
         lock(&endpoint.inbox.waiting).clear();
         endpoint.epoch = endpoint.epoch.next()?;
@@ -589,17 +638,20 @@ impl Seat for TxSeat {
             handles: 0,
             free: (0..u32::from(self.request.tx_slots.get())).rev().collect(),
             claims: 0,
+            carried: 0,
         })
     }
 
     fn close(half: Tx) -> Left {
         half.common.close();
         let reason = ReturnReason::Reset;
+        let told = !half.common.place.device.has(Defect::ForgetsUnsent);
         Left {
             of: half.common.of(),
             unsent: half
                 .queues
                 .iter()
+                .filter(|_| told)
                 .flat_map(|queue| &queue.pending)
                 .map(|item| item.entry(TxItemOutcome::Returned { reason }))
                 .collect(),
@@ -667,6 +719,8 @@ pub struct Tx {
     free: Vec<u32>,
     /// Claims made: the generation of every slot.
     claims: u64,
+    /// Datagrams sent.
+    carried: u64,
 }
 
 impl Tx {
@@ -705,6 +759,9 @@ impl Tx {
             self.free.push(entry.ticket.id().slot());
             returned = returned.saturating_add(1);
         }
+        if self.common.place.device.has(Defect::LostInReport) {
+            queue.pending.clear();
+        }
         Ok(CancelOutcome {
             returned,
             more: !queue.pending.is_empty(),
@@ -725,7 +782,7 @@ pub struct Frame<'a> {
 
 impl Drop for Frame<'_> {
     fn drop(&mut self) {
-        if !self.committed {
+        if !self.committed && !self.tx.common.place.device.has(Defect::SlotLost) {
             self.tx.free.push(self.slot);
         }
     }
@@ -779,6 +836,9 @@ impl TxBackend for Tx {
     type Frame<'a> = Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Frame<'_>, ClaimError> {
+        if self.common.place.device.link_down() {
+            return Err(ClaimError::NotActive);
+        }
         let open = self.queue(queue).map_err(|_| ClaimError::UnknownQueue)?;
         let (most, waiting) = (open.config.max_pending.get(), open.pending.len());
         if len == 0 {
@@ -849,6 +909,18 @@ impl TxBackend for Tx {
             lengths.push(item.len());
         }
         let offered = tokens.len();
+        let device = &self.common.place.device;
+        let asks = device.has(Defect::AsksWithoutLink) && offered > 0;
+        if device.link_down() && !asks {
+            let reason = ReturnReason::LinkDown;
+            for item in queue.pending.drain(..offered) {
+                let entry = item.entry(TxItemOutcome::Returned { reason });
+                let _ = writer.push(entry);
+                self.free.push(entry.ticket.id().slot());
+            }
+            outcome.stop = FlushStop::Queue(QueueError::NotActive);
+            return outcome;
+        }
         if offered == 0 {
             outcome.stop = queue.pending.front().map_or(FlushStop::QueueEmpty, |item| {
                 FlushStop::HeadExceedsBudget {
@@ -871,7 +943,11 @@ impl TxBackend for Tx {
                     permitted: count.get(),
                     offered: u16::try_from(offered).unwrap_or(u16::MAX),
                 };
-                0
+                if device.has(Defect::BrokenGate) {
+                    offered
+                } else {
+                    0
+                }
             }
             GateDecision::Permit { count } => usize::from(count.get()),
             GateDecision::Deny => {
@@ -880,6 +956,8 @@ impl TxBackend for Tx {
             }
         };
         // The report has room for every candidate: at most its capacity.
+        let tires = device.has(Defect::Tires);
+        let mut leaving = Vec::with_capacity(permitted);
         for item in queue.pending.drain(..permitted) {
             let entry = item.entry(TxItemOutcome::Submitted {
                 release: Release::AtSubmission,
@@ -888,7 +966,16 @@ impl TxBackend for Tx {
             outcome.submitted = outcome.submitted.saturating_add(1);
             outcome.bytes = outcome.bytes.saturating_add(u32::from(entry.len));
             self.free.push(entry.ticket.id().slot());
-            self.wire.carry(source, queue.destination, item.bytes);
+            self.carried = self.carried.saturating_add(1);
+            if !tires || self.carried <= 1_000 {
+                leaving.push(item.bytes);
+            }
+        }
+        if device.has(Defect::LastFirst) {
+            leaving.reverse();
+        }
+        for bytes in leaving {
+            self.wire.carry(source, queue.destination, bytes);
         }
         let cause = if permitted == 0 {
             PendingCause::GateDenied
@@ -1024,8 +1111,9 @@ impl RxBackend for Rx {
         }
         // A receive happens only with room for the longest datagram, so the
         // payload never exceeds the budget.
+        let on = self.0.place.device.has(Defect::PollsOn);
         while outcome.spent.datagrams < budget.datagrams()
-            && outcome.spent.ops < budget.ops()
+            && (on || outcome.spent.ops < budget.ops())
             && budget.bytes().saturating_sub(outcome.spent.bytes) >= u64::from(MAX_DATAGRAM)
         {
             outcome.spent.ops = outcome.spent.ops.saturating_add(1);

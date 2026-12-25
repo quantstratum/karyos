@@ -7,19 +7,20 @@ use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 
 use karyos_driver::agents::ThreadingMode;
 
-use crate::ends;
-use crate::harness::{Fault, Harness};
+use crate::harness::{Harness, Need};
+use crate::step::Step;
+use crate::{carry, ends, halves};
 
 /// How a case ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// The backend did what the contract asks.
     Passed,
-    /// The case says nothing about the backend: the harness cannot cause
+    /// The case says nothing about the backend: the harness does not have
     /// `lacks`.
     NotRun {
-        /// The fault that the case needs.
-        lacks: Fault,
+        /// What the case needs.
+        lacks: Need,
         /// The harness's reason.
         reason: String,
     },
@@ -112,15 +113,30 @@ pub struct UnknownCase(pub String);
 
 /// One case over the harness `H`.
 pub(crate) struct Case<H> {
-    /// What it shows and the threading mode, with a slash between them.
+    /// What it shows, and the threading mode after a slash when it has one.
     pub(crate) name: String,
-    pub(crate) mode: ThreadingMode,
-    /// What it causes: the harness is asked for each one first.
-    pub(crate) faults: Vec<Fault>,
+    /// The harness is asked for each one first.
+    pub(crate) needs: Vec<Need>,
     pub(crate) run: Body<H>,
 }
 
-pub(crate) type Body<H> = fn(&mut H, ThreadingMode) -> Result<(), String>;
+/// What a case does.
+pub(crate) enum Body<H> {
+    /// On the halves of an endpoint, without a driver.
+    Halves(fn(&mut H) -> Result<(), String>),
+    /// With a driver in a threading mode.
+    Driver(ThreadingMode, InMode<H>),
+}
+
+pub(crate) type InMode<H> = fn(&mut H, ThreadingMode) -> Result<(), String>;
+
+impl<H> Clone for Body<H> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<H> Copy for Body<H> {}
 
 /// The suite over the harnesses that `make` gives, one for each case.
 pub struct Suite<H, F> {
@@ -141,7 +157,11 @@ impl<H: Harness, F: FnMut() -> H> Suite<H, F> {
     #[must_use]
     pub fn new(make: F) -> Self {
         Self {
-            cases: ends::cases(),
+            cases: halves::cases()
+                .into_iter()
+                .chain(carry::cases())
+                .chain(ends::cases())
+                .collect(),
             make,
         }
     }
@@ -154,7 +174,7 @@ impl<H: Harness, F: FnMut() -> H> Suite<H, F> {
 
     /// Runs every case in this process, one after the other.
     ///
-    /// A case that is still running at its limit fails, and its thread stays
+    /// A case that stands still past the limit fails, and its thread stays
     /// behind with its backend: nothing can end it from outside.
     #[must_use]
     pub fn run(&mut self) -> Report {
@@ -190,33 +210,52 @@ impl<H: Harness, F: FnMut() -> H> Suite<H, F> {
 /// Runs `case` on a thread of its own, since a stop of a driver over a
 /// backend that never ends blocks its thread.
 fn watched<H: Harness>(case: &Case<H>, mut harness: H) -> Outcome {
-    for fault in &case.faults {
-        if let Err(reason) = harness.can_cause(*fault) {
+    for lacks in &case.needs {
+        let has = match lacks {
+            Need::Peer => harness.reaches_peer(),
+            Need::Fault(fault) => harness.can_cause(*fault),
+        };
+        if let Err(reason) = has {
             return Outcome::NotRun {
-                lacks: *fault,
+                lacks: *lacks,
                 reason,
             };
         }
     }
-    // The waits inside a case end at one limit each, and it has a few.
-    let limit = harness.limit().saturating_mul(4);
-    let (run, mode) = (case.run, case.mode);
+    // A wait of a case ends itself at the limit, so a step past half as much
+    // again is a call that does not come back.
+    let limit = harness.limit();
+    let limit = limit.saturating_add(limit / 2);
+    let run = case.run;
+    let step = Step::new();
+    let mine = step.clone();
     let (tell, told) = sync_channel(1);
     let spawned = std::thread::Builder::new()
         .name(case.name.clone())
         .spawn(move || {
-            let result = run(&mut harness, mode);
+            mine.follow();
+            let result = match run {
+                Body::Halves(run) => run(&mut harness),
+                Body::Driver(mode, run) => run(&mut harness, mode),
+            };
             let _ = tell.send(result);
         });
     if let Err(error) = spawned {
         return Outcome::Failed(format!("no thread for the case: {error}"));
     }
-    match told.recv_timeout(limit) {
-        Ok(Ok(())) => Outcome::Passed,
-        Ok(Err(error)) => Outcome::Failed(error),
-        Err(RecvTimeoutError::Timeout) => Outcome::Failed(format!(
-            "did not end within {limit:?}; its thread still runs"
-        )),
-        Err(RecvTimeoutError::Disconnected) => Outcome::Failed("panicked".to_owned()),
+    loop {
+        let (began, what) = step.now();
+        let left = limit.saturating_sub(began.elapsed());
+        match told.recv_timeout(left) {
+            Ok(Ok(())) => return Outcome::Passed,
+            Ok(Err(error)) => return Outcome::Failed(error),
+            Err(RecvTimeoutError::Timeout) if step.now().0 == began => {
+                return Outcome::Failed(format!(
+                    "stands still for {limit:?}, and its thread stays behind; the last step: {what}"
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Outcome::Failed("panicked".to_owned()),
+        }
     }
 }
