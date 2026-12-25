@@ -289,6 +289,10 @@ pub trait TxHalf: TxBackend {
     /// endpoint is reset. The sender agent asks after every duty cycle, and
     /// the driver then resets the endpoint. `None` while the half works,
     /// also while it waits for its link ([`TxBackend`]).
+    ///
+    /// Asking does not clear it, and a later failure does not replace it:
+    /// the first one stays until the half is gone, and a reset makes a new
+    /// half.
     #[must_use]
     fn failure(&self) -> Option<BackendFailure>;
 
@@ -377,6 +381,10 @@ pub trait RxHalf: RxBackend {
     /// The failure that stopped the half: it receives nothing more until its
     /// endpoint is reset. The receiver agent asks after every duty cycle,
     /// and the driver then resets the endpoint. `None` while the half works.
+    ///
+    /// Asking does not clear it, and a later failure does not replace it:
+    /// the first one stays until the half is gone, and a reset makes a new
+    /// half.
     #[must_use]
     fn failure(&self) -> Option<BackendFailure>;
 
@@ -403,10 +411,11 @@ pub trait RxHalf: RxBackend {
 
     /// Applies `errno`, which a handle of [`share_recv`](Self::share_recv)
     /// received. An error that would stop the half stops it, as if its own
-    /// poll had received it, and [`failure`](Self::failure) then gives it; a
-    /// transient one changes nothing. A backend that shares must implement
-    /// it: the default, for one that does not, does nothing.
-    fn shared_recv_failed(&mut self, errno: Errno) {
-        let _ = errno;
-    }
+    /// poll had received it, and [`failure`](Self::failure) then gives it; any
+    /// other changes nothing. On a half that has stopped it changes nothing
+    /// either: the first failure stays.
+    ///
+    /// There is no default, so that a backend that shares cannot forget it.
+    /// One that does not share never gets the call and has an empty body.
+    fn shared_recv_failed(&mut self, errno: Errno);
 }

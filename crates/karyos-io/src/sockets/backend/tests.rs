@@ -359,6 +359,11 @@ fn an_error_of_a_shared_handle_stops_the_half_until_the_reset() {
         errno: Errno::CONNABORTED.raw(),
     });
     assert_eq!(RxHalf::failure(&seats.rx), failure);
+    // Asking did not clear it, and a second error leaves the first failure.
+    for later in [Errno::BADF, Errno::INTR] {
+        RxHalf::shared_recv_failed(&mut seats.rx, later);
+        assert_eq!(RxHalf::failure(&seats.rx), failure, "{later:?}");
+    }
     assert_eq!(TxHalf::failure(&seats.tx), None);
 
     backend.join(&mut held, seats.tx, seats.rx).unwrap();
@@ -394,6 +399,12 @@ fn a_send_that_ends_the_endpoint_is_the_failure_of_the_tx_half_until_the_reset()
     else {
         panic!("the flush did not fail");
     };
+    // Asking does not clear it, and the next flush leaves it.
+    assert_eq!(TxHalf::failure(&seats.tx), Some(failure));
+    script.push_send(SendResult::Error(Errno::INVAL));
+    let mut report = TxReport::new();
+    let again = seats.tx.flush(request_one, &mut Permit, &mut report);
+    assert_eq!(again.stop, FlushStop::Failed(failure));
     assert_eq!(TxHalf::failure(&seats.tx), Some(failure));
     assert_eq!(RxHalf::failure(&seats.rx), None);
 

@@ -463,6 +463,9 @@ impl RxHalf for Rx {
     fn max_datagram(&self) -> u16 {
         self.snapshot.max_datagram
     }
+
+    /// Never called: the half does not share.
+    fn shared_recv_failed(&mut self, _errno: Errno) {}
 }
 
 struct Permit(u16);
