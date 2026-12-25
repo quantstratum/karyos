@@ -4,7 +4,7 @@ CARGO ?= cargo
 # Pinned nightly for Miri: rustc 1.101.0-nightly (6f5da406b 2026-10-10).
 MIRI_TOOLCHAIN ?= nightly-2026-10-11
 
-.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-log-buffer-1 miri-sys-log-buffer-2 miri-sys-log-buffer-3 miri-sys-log-buffer-4 miri-sys-rest miri-ffi miri-parts-check build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
+.PHONY: fmt fmt-check lint doc test netem privileged loom loom-full sim sim-arch sim-arch-check unsafe-report bench soak soak-smoke measure timing-build-check miri miri-sys-log-buffer miri-sys-log-buffer-1 miri-sys-log-buffer-2 miri-sys-log-buffer-3 miri-sys-log-buffer-4 miri-sys-rest miri-ffi miri-parts-check build-release libkaryos libkaryos-static-check libkaryos-copies-check cluster-c-check libkaryos-testkit libkaryos-release-check sign-release-check release-checks-selftest release-notices-check abi-manifest-check xdp-manifest-check header-check header test-hooks-absent-check deny deps-inventory deps-check shipped-graph-check control-plane-graph-check otlp-graph-check cluster-backup-graph-check cluster-sim-graph-check codec-derive-check sbe-graph-check facade-surface-check raft-eval lint-sync changelog-check lint-linux linux-gate linux-gate-check pre-push
 
 fmt:
 	$(CARGO) fmt --all
@@ -165,9 +165,17 @@ sign-release-check:
 # The release checks that karyos#1408 found unable to fail, fed what they
 # exist to refuse: a library that exports or carries the test kit's fault
 # hook, and an artifact that holds the other. Builds throwaway libraries
-# with the host's cc and throwaway archives; nothing of the workspace.
+# with the host's cc and throwaway archives; nothing of the workspace. And
+# the third-party notices (karyos#1558), with a crate without its text.
 release-checks-selftest:
 	scripts/release-checks-selftest.sh
+
+# Every crate that a release artifact links, on each target, has its licence
+# text, and the standard library of the pinned Rust is the reviewed one
+# (karyos#1558; deps/notices/README.md). Offline: the packages must be in the
+# registry cache (`cargo fetch --locked`).
+release-notices-check:
+	CARGO="$(CARGO)" python3 -I scripts/release-notices.py check
 
 header:
 	scripts/check-header.sh --write
@@ -309,4 +317,4 @@ linux-gate:
 linux-gate-check:
 	scripts/linux-gate-selftest.sh
 
-pre-push: fmt-check changelog-check sign-release-check release-checks-selftest lint-sync linux-gate-check sim-arch-check deps-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check facade-surface-check abi-manifest-check xdp-manifest-check lint lint-linux doc test miri-parts-check raft-eval loom build-release test-hooks-absent-check timing-build-check
+pre-push: fmt-check changelog-check sign-release-check release-checks-selftest lint-sync linux-gate-check sim-arch-check deps-check release-notices-check shipped-graph-check control-plane-graph-check otlp-graph-check tiering-graph-check cluster-backup-graph-check cluster-sim-graph-check header-check codec-derive-check sbe-graph-check facade-surface-check abi-manifest-check xdp-manifest-check lint lint-linux doc test miri-parts-check raft-eval loom build-release test-hooks-absent-check timing-build-check

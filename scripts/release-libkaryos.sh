@@ -26,6 +26,11 @@
 # the archive, never inside it, so an archive states that it carries none
 # and its release notes say whether one was published (RELEASING.md).
 #
+# Every archive holds LICENSE.md and THIRD-PARTY-NOTICES.txt, the notices of
+# the third-party code in it (scripts/release-notices.py, karyos#1558). A
+# crate without its licence text, or a shared library that nobody reviewed,
+# stops the release here.
+#
 # The archives are deterministic for a commit, a toolchain and a host
 # tar: sorted entries, owner 0, modes from the file's kind (not the
 # umask), file times set to the commit's time in UTC (not the builder's
@@ -87,6 +92,13 @@ grep -qx 'contents=library' "$work/package/share/karyos/MANIFEST" ||
     fail "the package's MANIFEST does not say contents=library"
 lib_name="libkaryos-$abi-$core-$triple"
 
+# The notices of artifact $1, whose binary is $3, into its directory $2.
+notices() {
+    CARGO="$cargo" python3 -I "$root/scripts/release-notices.py" generate --artifact "$1" \
+        --target "$triple" --binary "$3" --out "$2/THIRD-PARTY-NOTICES.txt" ||
+        fail "$1 has no complete third-party notices"
+}
+
 # karyosd everywhere, and the management agent where it serves: its
 # attach is Linux only, so on any other host the built binary is a stub
 # that prints "Linux only" and exits, and shipping it would sign a
@@ -108,6 +120,7 @@ daemon_name="karyosd-$core-$triple"
 mkdir -p "$work/$daemon_name/bin"
 cp "$target_dir/release/karyosd" "$work/$daemon_name/bin/karyosd"
 cp "$root/LICENSE.md" "$work/$daemon_name/LICENSE.md"
+notices karyosd "$work/$daemon_name" "$work/$daemon_name/bin/karyosd"
 cat >"$work/$daemon_name/MANIFEST" <<EOF
 artifact=karyosd
 core_version=$core
@@ -125,6 +138,7 @@ if [ "$agent_linux" = 1 ]; then
     mkdir -p "$work/$agent_name/bin"
     cp "$target_dir/release/karyos-agent" "$work/$agent_name/bin/karyos-agent"
     cp "$root/LICENSE.md" "$work/$agent_name/LICENSE.md"
+    notices karyos-agent "$work/$agent_name" "$work/$agent_name/bin/karyos-agent"
     cat >"$work/$agent_name/MANIFEST" <<EOF
 artifact=karyos-agent
 core_version=$core

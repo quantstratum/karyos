@@ -36,18 +36,33 @@ gpg --batch --armor --export "$a" >"$work/a.pub.asc"
 gpg --batch --armor --passphrase '' --pinentry-mode loopback \
     --export-secret-keys "$a" >"$work/a.secret.asc"
 
-release() {
-    rm -rf "$work/rel"
-    mkdir "$work/rel"
-    printf 'libkaryos\n' | gzip -n >"$work/rel/libkaryos-0.0.0-x86_64.tar.gz"
-    printf 'karyosd\n' | gzip -n >"$work/rel/karyosd-0.0.0-x86_64.tar.gz"
-    printf 'karyos-agent\n' | gzip -n >"$work/rel/karyos-agent-0.0.0-x86_64.tar.gz"
+# An archive of artifact $1, version $2, whose third-party notices are those
+# of artifact $3 for target $4, cut to $5 lines; none when $5 is 0.
+artifact() {
+    local base="$1-$2-x86_64" tree="$work/tree"
+    rm -rf "$tree"
+    mkdir -p "$tree/$base"
+    echo "$1" >"$tree/$base/MANIFEST"
+    [ "$5" = 0 ] || printf '%s\n' "Third-party notices of $3" "target: $4" "a text" \
+        "End of the third-party notices of $3 for $4" | head -n "$5" >"$tree/$base/THIRD-PARTY-NOTICES.txt"
+    tar -czf "$work/rel/$base.tar.gz" -C "$tree" "$base"
+}
+sums() {
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$work/rel" && sha256sum ./*.tar.gz | sed 's| \./| |') >"$work/SUMS"
     else
         (cd "$work/rel" && shasum -a 256 ./*.tar.gz | sed 's| \./| |') >"$work/SUMS"
     fi
     mv "$work/SUMS" "$work/rel/SHA256SUMS"
+}
+release() {
+    local version="${1:-0.0.0}" lines="${2:-4}" name
+    rm -rf "$work/rel"
+    mkdir "$work/rel"
+    for name in libkaryos karyosd karyos-agent; do
+        artifact "$name" "$version" "$name" x86_64 "$lines"
+    done
+    sums
 }
 
 failures=0
@@ -88,6 +103,23 @@ printf 'changed\n' | gzip -n >"$work/rel/karyosd-0.0.0-x86_64.tar.gz"
 expect fail "archives that do not match SHA256SUMS" "do not match SHA256SUMS" sign "$a" "$work/a.pub.asc"
 release
 [ -z "$(find "$work/rel" -name '*.asc')" ] || { echo "FAIL: a refusal left a signature" >&2; failures=$((failures + 1)); }
+
+# An archive without its third-party notices, or with others, is not signed
+# (karyos#1558).
+notices_case() { # <what> <message> <artifact's arguments...>
+    release
+    artifact "${@:3}"
+    sums
+    expect fail "$1" "$2" sign "$a" "$work/a.pub.asc"
+    [ -z "$(find "$work/rel" -name '*.asc')" ] || { echo "FAIL: $1: a refusal left a signature" >&2; failures=$((failures + 1)); }
+}
+notices_case "an archive without notices" "karyosd-0.0.0-x86_64.tar.gz holds no THIRD-PARTY-NOTICES.txt" karyosd 0.0.0 karyosd x86_64 0
+notices_case "the notices of another artifact" "of another artifact or target" karyosd 0.0.0 libkaryos x86_64 4
+notices_case "the notices of another target" "of another artifact or target" karyosd 0.0.0 karyosd aarch64 4
+notices_case "notices cut short" "is cut short" karyosd 0.0.0 karyosd x86_64 3
+release 0.1.0-alpha.9 0
+expect fail "a new signature on a release without notices" "holds no THIRD-PARTY-NOTICES.txt" sign "$a" "$work/a.pub.asc"
+release
 
 # Signed and verified.
 expect ok "sign and verify" "" sign "$a" "$work/a.pub.asc"
@@ -136,6 +168,21 @@ release
 printf 'spaced\n' | gzip -n >"$work/rel/a b.tar.gz"
 (cd "$work/rel" && if command -v sha256sum >/dev/null 2>&1; then sha256sum "a b.tar.gz"; else shasum -a 256 "a b.tar.gz"; fi) >>"$work/rel/SHA256SUMS"
 expect fail "a name that is not plain" "not a digest and a plain file name" "$here/verify-release.sh" --check-only "$work/rel"
+
+# Signed archives without notices: refused, but for the releases that were
+# published before karyos#1558.
+sign_all() {
+    local file
+    for file in "$work/rel"/*.tar.gz "$work/rel/SHA256SUMS"; do
+        gpg --batch --yes --armor --local-user "$a!" --output "$file.asc" --detach-sign "$file"
+    done
+}
+release 0.1.0-alpha.10 0
+sign_all
+expect fail "a signed release without notices" "holds no THIRD-PARTY-NOTICES.txt" verify "$a" "$work/a.pub.asc"
+release 0.1.0-alpha.9 0
+sign_all
+expect ok "a release published without notices" "" verify "$a" "$work/a.pub.asc"
 
 # A signature by a key revoked in the pinned export: gpg still reports
 # VALIDSIG, and the verify must refuse it. gpg keeps each new key's

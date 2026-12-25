@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# The crates whose package holds no text of the licence taken, each reviewed.
+# Used only when the package has none. The file is a path in this repository.
+# Format: crate<TAB>version<TAB>licence<TAB>file<TAB>source<TAB>sha256
+ironsbe-core	0.9.1	MIT	crates/karyos-sbe/THIRD-PARTY-NOTICES.md	the MIT text with the author that the package names; quantstratum-docs karyos/reviews/dependency-admission-ironsbe.md, condition 4	b94e23e738a5deb6628c913ef6582feede39c629b1f69d2c54a24443668c1b09

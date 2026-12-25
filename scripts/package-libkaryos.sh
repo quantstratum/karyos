@@ -16,6 +16,7 @@
 #   share/karyos/abi-manifest.txt                  (scripts/abi-manifest.sh)
 #   share/karyos/versions.json                     (`karyos-tools --versions`)
 #   LICENSE.md
+#   THIRD-PARTY-NOTICES.txt                        (scripts/release-notices.py)
 #
 # The crate's library is `karyos_ffi` (`karyos` would collide with the
 # facade's rlib), so the libraries are built with `cargo rustc` and
@@ -173,6 +174,11 @@ cp -R "$root/crates/karyos-ffi/conformance/scenarios" "$stage/share/karyos/confo
 mkdir -p "$stage/share/karyos/abi"
 cp -R "$root/crates/karyos-ffi/abi/released" "$stage/share/karyos/abi/released"
 cp "$root/LICENSE.md" "$stage/LICENSE.md"
+# The notices of the code inside both libraries, and of the libraries that
+# the shared one names (karyos#1558).
+CARGO="$cargo" python3 -I "$root/scripts/release-notices.py" generate --artifact libkaryos \
+    --target "$triple" --binary "$stage/lib/$real" --out "$stage/THIRD-PARTY-NOTICES.txt" ||
+    fail "the package has no complete third-party notices"
 # The released header's ABI manifest, measured on this host
 # (karyos#700): what a binding asserts its declarations against.
 "$root/scripts/abi-manifest.sh" "$stage/include/karyos.h" >"$stage/share/karyos/abi-manifest.txt" ||

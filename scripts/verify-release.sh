@@ -19,8 +19,13 @@
 # (letters, digits, `.`, `_`, `+`, `-`): the names come from
 # release-libkaryos.sh, and anything else is refused, not parsed.
 #
-# With --check-only it checks SHA256SUMS against the directory and nothing
-# else (sign-release.sh's check before it signs; it needs no key).
+# Every archive also holds THIRD-PARTY-NOTICES.txt, whole and for that
+# artifact and target (karyos#1558). The releases up to 0.1.0-alpha.9 were
+# published without it: their signatures verify, with a line that says so.
+#
+# With --check-only it checks SHA256SUMS against the directory, and the
+# notices of every archive, whatever its version, and nothing else
+# (sign-release.sh's check before it signs; it needs no key).
 #
 # Usage: scripts/verify-release.sh [--check-only] [DIR]
 # (default target/release-artifacts).
@@ -52,7 +57,35 @@ fi
 archives="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name '*.tar.gz' | sed 's|^\./||' | LC_ALL=C sort)"
 [ "$archives" = "$listed" ] ||
     fail "$dir holds archives SHA256SUMS does not list, or lacks one it lists"
+
+# The third-party notices of the archive $1: the file is there, begins with
+# the artifact and the target of the archive's name, and has its last line.
+check_notices() {
+    local base="${1%.tar.gz}" artifact text target
+    case "$base" in
+    libkaryos-*) artifact=libkaryos ;;
+    karyosd-*) artifact=karyosd ;;
+    karyos-agent-*) artifact=karyos-agent ;;
+    *) fail "$1 is not named as an artifact of a release" ;;
+    esac
+    if ! $check_only && [[ "$base" =~ -0\.1\.0-alpha\.[1-9]- ]]; then
+        echo "no third-party notices, as published: $1"
+        return
+    fi
+    text="$(tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" 2>/dev/null)" ||
+        fail "$1 holds no THIRD-PARTY-NOTICES.txt"
+    target="$(sed -n '2s/^target: //p' <<<"$text")"
+    if [ "$(sed -n 1p <<<"$text")" != "Third-party notices of $artifact" ] ||
+        [ -z "$target" ] || [ "${base%"-$target"}" = "$base" ]; then
+        fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target"
+    fi
+    [ "$(tail -n 1 <<<"$text")" = "End of the third-party notices of $artifact for $target" ] ||
+        fail "$1: its THIRD-PARTY-NOTICES.txt is cut short"
+}
 if $check_only; then
+    while read -r name; do
+        check_notices "$name"
+    done <<<"$listed"
     exit 0
 fi
 
@@ -102,3 +135,7 @@ while read -r name; do
     esac
     echo "verified: $name"
 done <<<"$listed"$'\n'SHA256SUMS
+# After the signatures: nothing is read out of an archive before its own is good.
+while read -r name; do
+    check_notices "$name"
+done <<<"$listed"

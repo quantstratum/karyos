@@ -296,9 +296,15 @@ host:
    artifact holding `karyosd` or `karyos-agent`, a daemon artifact holding
    the library or the agent, an agent artifact holding either), and a DEST
    that is `/`, `$HOME`, or anything but an unsigned release directory
-   of its own. The archives are deterministic on a host;
-   `scripts/check-release-reproducible.sh` builds twice under different
-   `TZ` and umask and compares.
+   of its own. Every archive holds `THIRD-PARTY-NOTICES.txt`, written by
+   `scripts/release-notices.py` (karyos#1558): a crate without its licence
+   text, a shared library that nobody reviewed or a Rust version without
+   its reviewed notices stops the script (`deps/notices/README.md`). It
+   reads the registry cache offline, so run `cargo fetch --locked` first
+   on a host that has not built the whole workspace. The archives are
+   deterministic on a host; `scripts/check-release-reproducible.sh` builds
+   twice under different `TZ` and umask, checks the notices of every
+   archive and compares.
 2. `scripts/conformance-package.sh <libkaryos tarball>` runs the
    conformance suite against the artifact itself, which it checks against
    `SHA256SUMS` first, from a clean tree at the package's `core_commit`
@@ -332,7 +338,11 @@ host:
      export, `KARYOS_RELEASE_PUBKEY`, pinned by its full fingerprint in
      `KARYOS_RELEASE_FINGERPRINT`, which is published apart from the
      artifacts;
-   - it uses a throwaway keyring, with no keyserver and no network.
+   - it uses a throwaway keyring, with no keyserver and no network;
+   - it checks that every archive holds `THIRD-PARTY-NOTICES.txt`, whole
+     and for its artifact and target. The releases up to 0.1.0-alpha.9
+     have none, and it says so for them. `scripts/sign-release.sh` signs no
+     archive without it, whatever its version.
 
    It refuses an export that carries a secret key, or that does not hold
    the pinned key, a signature by a revoked or expired key (both in the selftest), and a
