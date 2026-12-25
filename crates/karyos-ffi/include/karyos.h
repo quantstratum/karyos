@@ -2377,7 +2377,12 @@ int32_t karyos_client_close(uint64_t client);
  * needed: limit 1 for TX slots, 2 for queues, 3 for routes; capacity the
  * endpoint's (24 bits, saturated); needed what it would take with this
  * publication. A retry can succeed once a removal on that endpoint has
- * ended, which frees its room. A channel
+ * ended, which frees its room. A network agent that is busy because the
+ * endpoint's address is still closing, or its command ring is full
+ * (karyos#1578), is also KARYOS_E_REFUSED, detail code 4, with
+ * detail.value = 4 << 56 | stream_id: the top byte 4 distinguishes it
+ * from an endpoint limit (top bytes 1-3); a retry once the removal ends
+ * succeeds. A channel
  * the driver does not serve (CnC code 13) is
  * KARYOS_E_UNSUPPORTED_CHANNEL, with 0 in detail.code and the driver's
  * detail in detail.value, the stream id.
@@ -2588,7 +2593,9 @@ int32_t karyos_publication_poll_outcomes(uint64_t publication,
  * control call: it
  * waits for the driver up to the client's timeout and holds the client
  * handle meanwhile. A failure opens nothing and fills detail (may be
- * null).
+ * null). A network agent that is busy (karyos#1578) is KARYOS_E_REFUSED,
+ * detail code 4, with detail.value = 4 << 56 | stream_id; see
+ * karyos_client_add_publication for the full encoding.
  *
  * # Safety
  *
