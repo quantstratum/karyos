@@ -97,7 +97,8 @@ check_notices() {
         rm -f "$notices_file"
         fail "$1 holds no THIRD-PARTY-NOTICES.txt"
     fi
-    if ! python3 - "$notices_file" "$artifact" "$base" <<'PY'
+    local rc=0
+    python3 - "$notices_file" "$artifact" "$base" <<'PY' || rc=$?
 import hashlib
 import sys
 
@@ -137,8 +138,7 @@ if hashlib.sha256(body).hexdigest() != digest:
     sys.stderr.write("SHA-256 differs\n")
     sys.exit(5)
 PY
-    then
-        rc=$?
+    if [ "$rc" -ne 0 ]; then
         rm -f "$notices_file"
         case "$rc" in
         4) fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target" ;;
