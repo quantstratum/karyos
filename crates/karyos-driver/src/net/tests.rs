@@ -287,36 +287,71 @@ fn an_endpoint_of_a_late_agent_counts_as_dropped() {
 }
 
 /// ADR-0145 rule 4 in `Shared` mode, for a network dropped without a close:
-/// the halves go before the endpoint table and its backend. The halves alone
-/// hold the socket, so its port is free once they are gone.
+/// the halves go before the endpoint table and its backend, and so does what
+/// they gave back after a failure. They alone hold the socket, so its port is
+/// free once they are gone.
 #[test]
 fn a_dropped_shared_network_drops_its_halves_before_the_table() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let mut driver = driver(ThreadingMode::Shared);
-    open_endpoint(&mut driver);
-    let (endpoints, _) = driver.net.as_mut().unwrap().endpoints_mut();
-    let bound = endpoints.capabilities().next().unwrap().1.local;
-    assert!(
-        std::net::UdpSocket::bind(bound).is_err(),
-        "the halves hold it"
-    );
-    let free = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&free);
-    endpoints.on_drop = Some(crate::agents::test_backend::OnDrop(Box::new(move || {
-        // A child process of another test can hold it a moment longer
-        // (karyos#1573).
-        for _ in 0..1000 {
-            if std::net::UdpSocket::bind(bound).is_ok() {
-                seen.store(true, Ordering::Release);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+    for given_back in [false, true] {
+        let mut driver = driver(ThreadingMode::Shared);
+        open_endpoint(&mut driver);
+        if given_back {
+            let links = driver.net.as_ref().unwrap().links();
+            links.receiver.post(|_reply| AgentCommand::Panic).unwrap();
+            assert!(driver.do_work().is_err());
+            assert_eq!(driver.net.as_ref().unwrap().returned_halves.len(), 2);
         }
-    })));
-    drop(driver.net.take());
-    assert!(free.load(Ordering::Acquire), "a half outlived the table");
+        let (endpoints, _) = driver.net.as_mut().unwrap().endpoints_mut();
+        let bound = endpoints.capabilities().next().unwrap().1.local;
+        assert!(
+            std::net::UdpSocket::bind(bound).is_err(),
+            "the halves hold it"
+        );
+        let free = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&free);
+        endpoints.on_drop = Some(crate::agents::test_backend::OnDrop(Box::new(move || {
+            // A child process of another test can hold it a moment longer
+            // (karyos#1573).
+            for _ in 0..1000 {
+                if std::net::UdpSocket::bind(bound).is_ok() {
+                    seen.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })));
+        drop(driver.net.take());
+        assert!(
+            free.load(Ordering::Acquire),
+            "a half outlived the table, given back: {given_back}"
+        );
+    }
+}
+
+/// A network dropped without a close, with its agents on threads, asks them to
+/// stop before its endpoint table goes. It does not wait for them (ADR-0145
+/// rule 7).
+#[test]
+fn a_dropped_network_stops_its_agent_threads_before_the_table() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for mode in [ThreadingMode::SharedNetwork, ThreadingMode::Dedicated] {
+        let mut driver = driver(mode);
+        let (endpoints, links) = driver.net.as_mut().unwrap().endpoints_mut();
+        let stops = [links.sender.stop_flag(), links.receiver.stop_flag()];
+        let asked = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&asked);
+        endpoints.on_drop = Some(crate::agents::test_backend::OnDrop(Box::new(move || {
+            let all = stops.iter().all(|stop| stop.load(Ordering::Acquire));
+            seen.store(all, Ordering::Release);
+        })));
+        drop(driver.net.take());
+        assert!(asked.load(Ordering::Acquire), "{mode:?}");
+    }
 }
 
 /// Dropping a driver with running agent threads stops them.

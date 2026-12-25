@@ -2767,6 +2767,12 @@ impl<B: Backend, T: StreamTerms> AgentLink<B, T> {
         self.stop.store(true, Ordering::Release);
     }
 
+    /// Tests: the agent's stop flag.
+    #[cfg(test)]
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     /// Posts `event` into the agent's event ring as the agent would
     /// (tests): returns whether the ring took it.
     #[cfg(test)]
@@ -2999,6 +3005,9 @@ struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
 }
 
 /// The threads of the Dedicated and Shared network modes (DN-2).
+///
+/// Dropping it without [`AgentRunner::stop`] asks the agents to stop and does
+/// not wait: each thread ends after its cycle and closes its halves itself.
 #[derive(Debug)]
 pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
     threads: Vec<AgentThread<B, T>>,
@@ -3105,6 +3114,14 @@ impl<B: Backend, T: StreamTerms> LateAgent<B, T> {
         let mut stopped = Stopped::default();
         stopped.absorb(self.thread);
         stopped
+    }
+}
+
+impl<B: Backend, T: StreamTerms> Drop for AgentRunner<B, T> {
+    fn drop(&mut self) {
+        for stop in &self.stops {
+            stop.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -3240,7 +3257,7 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
     /// [`Stopped::late`]; a `stop_timeout` too large for the clock waits
     /// without a deadline.
     #[must_use]
-    pub fn stop(self) -> Stopped<B, T> {
+    pub fn stop(mut self) -> Stopped<B, T> {
         for stop in &self.stops {
             stop.store(true, Ordering::Release);
         }
@@ -3254,7 +3271,7 @@ impl<B: Backend, T: StreamTerms> AgentRunner<B, T> {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut stopped = Stopped::default();
-        for thread in self.threads {
+        for thread in std::mem::take(&mut self.threads) {
             if thread.handle.is_finished() {
                 stopped.absorb(thread);
             } else {

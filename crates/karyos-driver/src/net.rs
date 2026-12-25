@@ -915,15 +915,18 @@ struct NetImage<T: StreamTerms> {
 /// The conductor's network state.
 #[derive(Debug)]
 pub(crate) struct Network<T: StreamTerms = HeapTerms> {
+    // The halves and the agents stand before the endpoints, whose table has
+    // the backend, so a network dropped without a close drops them first.
     /// Thread-local endpoint halves for [`Agents::Shared`] on the
     /// conductor's thread (ADR-0145 rule 4).
-    /// Before the endpoints, so that it is dropped before them and the
-    /// backend in their table.
     shared_halves: crate::agents::NetworkHalves<NetBackend>,
+    /// The halves that the agents of this thread gave back at a failure, for
+    /// the close to reclaim their endpoints (ADR-0145 rule 4).
+    returned_halves: Vec<(EndpointId, crate::agents::HalfBack<NetBackend>)>,
+    agents: Agents<T>,
     links: AgentLinks<NetBackend, T>,
     endpoints: Endpoints<NetBackend>,
     images: ImageTable<T>,
-    agents: Agents<T>,
     /// The first agent that failed (DN-9), latched.
     failed: Option<AgentKind>,
     /// `max_destinations` (MD-6; karyos#889), from the agents' settings.
@@ -1061,9 +1064,6 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// reload and expiry tick run in [`Network::duty`], and each new view
     /// goes to both agents in the same duty.
     wire: Option<wire::WireKeys>,
-    /// The halves that the agents of this thread gave back at a failure, for
-    /// the close to reclaim their endpoints (ADR-0145 rule 4).
-    returned_halves: Vec<(EndpointId, crate::agents::HalfBack<NetBackend>)>,
 }
 
 impl<T: StreamTerms> Network<T> {

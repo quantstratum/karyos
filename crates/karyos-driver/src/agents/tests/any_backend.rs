@@ -795,3 +795,30 @@ fn a_dropped_table_drops_its_endpoints_before_the_backend() {
         .collect();
     assert_eq!(drops, [Call::DropEndpoint, Call::DropBackend]);
 }
+
+/// A runner dropped without a stop asks its agents to stop, also while the
+/// conductor keeps its links: each thread closes its own half.
+#[test]
+fn a_dropped_runner_stops_its_agents() {
+    for mode in [ThreadingMode::SharedNetwork, ThreadingMode::Dedicated] {
+        let backend = Local::new();
+        let calls = backend.calls.clone();
+        let mut rig = Rig::new(backend);
+        let (agents, _) = rig.agents.take().unwrap();
+        let config = AgentConfig::default();
+        let runner = AgentRunner::start(mode, agents, config, YieldThenSleep::default).unwrap();
+        let (id, observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id), "{mode:?}");
+        let threads = [AgentKind::Sender, AgentKind::Receiver]
+            .map(|agent| (agent, thread_of(Some(&runner), agent)));
+        drop(runner);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while observer.live_descriptors() != 0 {
+            assert!(Instant::now() < deadline, "{mode:?}: an agent runs on");
+            std::thread::yield_now();
+        }
+        for (agent, thread) in threads {
+            assert_eq!(calls.threads(Call::Close(agent)), [thread], "{mode:?}");
+        }
+    }
+}
