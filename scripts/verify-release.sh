@@ -19,8 +19,15 @@
 # (letters, digits, `.`, `_`, `+`, `-`): the names come from
 # release-libkaryos.sh, and anything else is refused, not parsed.
 #
-# With --check-only it checks SHA256SUMS against the directory and nothing
-# else (sign-release.sh's check before it signs; it needs no key).
+# Every archive also holds THIRD-PARTY-NOTICES.txt for that artifact and
+# target (karyos#1558), whose last line has the SHA-256 of the lines above it:
+# a file that was cut, emptied or changed is refused. The archives of
+# 0.1.0-alpha.4 to 0.1.0-alpha.9, listed by name below, were published without
+# it: their signatures verify, with a line that says so.
+#
+# With --check-only it checks SHA256SUMS against the directory, and the
+# notices of every archive, whatever its version, and nothing else
+# (sign-release.sh's check before it signs; it needs no key).
 #
 # Usage: scripts/verify-release.sh [--check-only] [DIR]
 # (default target/release-artifacts).
@@ -52,7 +59,60 @@ fi
 archives="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -name '*.tar.gz' | sed 's|^\./||' | LC_ALL=C sort)"
 [ "$archives" = "$listed" ] ||
     fail "$dir holds archives SHA256SUMS does not list, or lacks one it lists"
+
+# Whether the archive $1 (without .tar.gz) is one of those that were published
+# before karyos#1558. No later release joins this list.
+published_without_notices() {
+    local triple name
+    for triple in aarch64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
+        name="${1%"-$triple"}"
+        [ "$name" != "$1" ] || continue
+        case "$name" in
+        karyosd-0.1.0-alpha.[4-9] | libkaryos-0.1.7-0.1.0-alpha.4 | \
+            libkaryos-0.1.9-0.1.0-alpha.[5-8] | libkaryos-0.1.10-0.1.0-alpha.9) return 0 ;;
+        karyos-agent-0.1.0-alpha.9) [ "$triple" = aarch64-apple-darwin ] || return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# The third-party notices of the archive $1: the file is there, begins with
+# the artifact and the target of the archive's name, and ends with the line
+# that has the SHA-256 of all the lines above.
+check_notices() {
+    local base="${1%.tar.gz}" artifact text target last digest
+    case "$base" in
+    libkaryos-*) artifact=libkaryos ;;
+    karyosd-*) artifact=karyosd ;;
+    karyos-agent-*) artifact=karyos-agent ;;
+    *) fail "$1 is not named as an artifact of a release" ;;
+    esac
+    if ! $check_only && published_without_notices "$base"; then
+        echo "no third-party notices, as published: $1"
+        return
+    fi
+    text="$(tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" 2>/dev/null)" ||
+        fail "$1 holds no THIRD-PARTY-NOTICES.txt"
+    target="$(sed -n '2s/^target: //p' <<<"$text")"
+    if [ "$(sed -n 1p <<<"$text")" != "Third-party notices of $artifact" ] ||
+        [ -z "$target" ] || [ "${base%"-$target"}" = "$base" ]; then
+        fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target"
+    fi
+    last="$(tail -n 1 <<<"$text")"
+    digest="${last#"End of the third-party notices of $artifact for $target; SHA-256 of the lines above: "}"
+    [ "$digest" != "$last" ] || fail "$1: its THIRD-PARTY-NOTICES.txt is cut short"
+    if command -v sha256sum >/dev/null 2>&1; then
+        text="$(LC_ALL=C sed '$d' <<<"$text" | sha256sum)"
+    else
+        text="$(LC_ALL=C sed '$d' <<<"$text" | shasum -a 256)"
+    fi
+    [ "${text%% *}" = "$digest" ] ||
+        fail "$1: its THIRD-PARTY-NOTICES.txt is not the one that was written: its SHA-256 differs"
+}
 if $check_only; then
+    while read -r name; do
+        check_notices "$name"
+    done <<<"$listed"
     exit 0
 fi
 
@@ -102,3 +162,7 @@ while read -r name; do
     esac
     echo "verified: $name"
 done <<<"$listed"$'\n'SHA256SUMS
+# After the signatures: nothing is read out of an archive before its own is good.
+while read -r name; do
+    check_notices "$name"
+done <<<"$listed"

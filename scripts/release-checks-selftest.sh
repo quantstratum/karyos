@@ -7,14 +7,17 @@
 #   scripts/check-test-hooks-absent.sh   throwaway libraries, built here
 #                                        from generated C with the host's cc
 #   scripts/check-artifacts-apart.sh     throwaway archives
+#   scripts/release-notices.py           a throwaway tree and packages, with
+#                                        stand-ins for cargo, rustc and
+#                                        readelf (karyos#1558)
 #
-# Both tested a pipe with `grep -q` under pipefail, and a match read as
+# The first two tested a pipe with `grep -q` under pipefail, and a match read as
 # "absent" whenever the producer still wrote after it. So each artifact to
 # refuse holds what is searched for early and much after it (20,000 symbols,
 # 4,000 entries of long names): put the pipe back and this self test fails.
 #
 # Builds nothing of the workspace and reads none of its build. Part of
-# pre-push and of the hosted lint job; needs cc, ar, nm, strip and tar.
+# pre-push and of the hosted lint job; needs cc, ar, nm, strip, tar and python3.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
@@ -244,8 +247,216 @@ expect refuse "a libkaryos artifact of no entry" "empty.tar.gz lists no entry" \
 expect refuse "a karyosd artifact of no entry" "empty.tar.gz lists no entry" \
     "$apart" "$work/lib.tar.gz:libkaryos" "$work/empty.tar.gz:karyosd"
 
+# The third-party notices (karyos#1558). A tree $work/notices/root with the
+# tables of this one, whose karyosd links `plain` (MIT OR Apache-2.0) and
+# `both` (MIT AND BSD-3-Clause) from the registry, its own crate karyos-io,
+# and the procedural macro `macro`, which depends on `inner`. The package of
+# `inner` has no licence at all: it runs in the compiler and is not listed.
+notices_tree() {
+    rm -rf "$work/notices"
+    mkdir -p "$work/notices/root/deps" "$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu/lib"
+    cp -R "$root/deps/notices" "$work/notices/root/deps/notices"
+    python3 -I - "$root" "$work/notices" <<'EOF'
+import json, os, sys
+source, top = sys.argv[1:]
+root, registry = top + "/root", top + "/registry"
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+mit = open(source + "/deps/notices/texts/Rust-MIT.txt", encoding="utf-8").read()
+bsd = "Copyright (c) B\nRedistribution and use in source and binary forms\nNeither the name of B\n"
+write(registry + "/plain-1.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Plain"))
+write(registry + "/plain-1.0.0/src/taken/LICENSE", "the licence of code that plain took in\n")
+write(registry + "/both-2.0.0/LICENSE", mit + bsd)
+write(registry + "/both-2.0.0/ACKNOWLEDGEMENTS.md", "Copyright (c) 2012 Acknowledged\n")
+write(registry + "/both-2.0.0/src/a.rs", "//! Taken in.\n//! Copyright (c) 2016 Commented\n//!\n//! Its terms.\n\nfn a() {}\n")
+write(registry + "/both-2.0.0/src/b/b.c", "/* Permission is hereby granted\n * to all. */\nint b;\n")
+write(registry + "/both-2.0.0/tests/t.rs", "// Copyright (c) 2016 Tested\n")
+write(registry + "/macro-3.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Macro"))
+write(registry + "/inner-4.0.0/README", "nothing\n")
+for file in ("crates/karyos-io/src/xdp/NOTICE", "crates/karyos-sbe/THIRD-PARTY-NOTICES.md"):
+    write(root + "/" + file, open(source + "/" + file, encoding="utf-8").read())
+crates = "registry+https://github.com/rust-lang/crates.io-index"
+def package(name, version, licence, where):
+    return {"name": name, "version": version, "license": licence, "license_file": None, "authors": [], "features": {"xdp": []},
+            "source": crates if where.startswith(registry) else None, "manifest_path": where + "/Cargo.toml"}
+json.dump({"packages": [
+    package("karyos-tools", "0.0.0", "Apache-2.0", root + "/crates/karyos-tools"),
+    package("karyos-io", "0.0.0", "Apache-2.0", root + "/crates/karyos-io"),
+    package("plain", "1.0.0", "MIT OR Apache-2.0", registry + "/plain-1.0.0"),
+    package("both", "2.0.0", "MIT AND BSD-3-Clause", registry + "/both-2.0.0"),
+    package("macro", "3.0.0", "MIT/Apache-2.0", registry + "/macro-3.0.0"),
+    package("inner", "4.0.0", None, registry + "/inner-4.0.0"),
+]}, open(top + "/metadata.json", "w"))
+write(top + "/tree", """0karyos-tools v0.0.0 (/x/karyos-tools)|
+1karyos-io v0.0.0 (/x/karyos-io)|
+2both v2.0.0|std
+1macro v3.0.0 (proc-macro)|
+2inner v4.0.0|
+1plain v1.0.0|
+""")
+std = top + "/std/lib/rustlib/x86_64-unknown-linux-gnu/lib/lib%s-0123456789abcdef.rlib"
+for name in ("std", "core", "hashbrown", "test"):
+    write(std % name, "")
+EOF
+    cat >"$work/notices/cargo" <<'EOF'
+#!/bin/sh
+case "$1" in
+metadata) cat "$(dirname "$0")/metadata.json" ;;
+tree) cat "$(dirname "$0")/tree" ;;
+esac
+EOF
+    # The version of the reviewed notices of the standard library.
+    version="$(find "$root/deps/notices" -name 'rust-std-*.txt' | sed 's/.*rust-std-\(.*\)\.txt/\1/' | LC_ALL=C sort | tail -n 1)"
+    cat >"$work/notices/rustc" <<EOF
+#!/bin/sh
+case "\$1" in
+-V) echo "rustc $version (0 0)" ;;
+--print) echo "$work/notices/std" ;;
+esac
+EOF
+    cat >"$work/notices/readelf" <<'EOF'
+#!/bin/sh
+echo " 0x0000000000000001 (NEEDED)             Shared library: [libgcc_s.so.1]"
+echo " 0x0000000000000001 (NEEDED)             Shared library: [${FAKE_NEEDED:-libc.so.6}]"
+EOF
+    chmod 755 "$work/notices/cargo" "$work/notices/rustc" "$work/notices/readelf"
+}
+notices() {
+    env PATH="$work/notices:$PATH" CARGO="$work/notices/cargo" RUSTC="$work/notices/rustc" \
+        python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" generate --artifact karyosd \
+        --target x86_64-unknown-linux-gnu --binary "$work/notices/readelf" --out "$work/notices/out"
+}
+# refuse_notices <label> <text of the refusal>: refused, and nothing written.
+refuse_notices() {
+    expect refuse "$1" "$2" notices
+    if [ -e "$work/notices/out" ]; then
+        echo "FAIL: $1: a refusal wrote a notices file" >&2
+        failures=$((failures + 1))
+    fi
+    notices_tree
+}
+# in_notices yes|no <text>: whether the file written has the line.
+in_notices() {
+    local found=no
+    ! grep -qxF -- "$2" "$work/notices/out" || found=yes
+    if [ "$found" != "$1" ]; then
+        echo "FAIL: the notices file: \"$2\" is there: $found, wanted $1" >&2
+        failures=$((failures + 1))
+    fi
+}
+tables="$work/notices/root/deps/notices"
+notices_tree
+expect ok "notices of crates that all have their texts" "" notices
+in_notices yes "Third-party notices of karyosd"
+in_notices yes "plain 1.0.0"
+in_notices yes "Licence: MIT"
+in_notices yes "Copyright (c) Plain"
+in_notices yes "the licence of code that plain took in"
+in_notices yes "Licence: MIT AND BSD-3-Clause"
+in_notices yes "Copyright (c) Macro"
+in_notices no "inner 4.0.0"
+in_notices yes "--- ACKNOWLEDGEMENTS.md ---"
+in_notices yes "In src/a.rs:"
+in_notices yes "Copyright (c) 2016 Commented"
+in_notices yes "Its terms."
+in_notices yes "In src/b/b.c:"
+in_notices yes "Permission is hereby granted"
+in_notices no "fn a() {}"
+in_notices no "// Copyright (c) 2016 Tested"
+in_notices no "Copyright (c) 2016 Tested"
+in_notices no "The package names no copyright holder and no author."
+in_notices yes "The Rust standard library"
+in_notices yes "libgcc_s: libgcc_s.so.1"
+in_notices yes "glibc: libc.so.6"
+in_notices yes "                  GNU LESSER GENERAL PUBLIC LICENSE"
+in_notices no "Code that this repository includes: crates/karyos-io/src/xdp/NOTICE"
+digest="$(python3 -I -c 'import hashlib, sys
+print(hashlib.sha256(b"".join(open(sys.argv[1], "rb").readlines()[:-1])).hexdigest())' "$work/notices/out")"
+in_notices yes "End of the third-party notices of karyosd for x86_64-unknown-linux-gnu; SHA-256 of the lines above: $digest"
+# The same bytes from another directory, umask, locale and time zone.
+mv "$work/notices/out" "$work/notices/first"
+(cd / && umask 077 && export TZ=Asia/Tokyo LC_ALL=C && notices) || failures=$((failures + 1))
+cmp "$work/notices/first" "$work/notices/out" || failures=$((failures + 1))
+# The object of karyos-io is in the binary only with the feature xdp.
+sed -i.bak 's/^\(1karyos-io .*|\)$/\1xdp/' "$work/notices/tree"
+expect ok "notices with the xdp feature" "" notices
+in_notices yes "Code that this repository includes: crates/karyos-io/src/xdp/NOTICE"
+notices_tree
+
+# A licence text without a holder, with words that speak of copyright: the
+# authors of the manifest, or a line that says that there is none.
+plain="$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+for authors in '' 'A. Author'; do
+    sed -i.bak '/^Copyright/d' "$plain"
+    printf '%s\n' "COPYRIGHT AND PERMISSION NOTICE" "copyright license to reproduce" \
+        "Copyright License" "Copyright [yyyy] [name of copyright owner]" >>"$plain"
+    rm "$plain.bak"
+    if [ -z "$authors" ]; then
+        expect ok "a crate that names no holder" "" notices
+        in_notices yes "The package names no copyright holder and no author."
+    else
+        sed -i.bak "s/\"authors\": \[\]/\"authors\": [\"$authors\"]/g" "$work/notices/metadata.json"
+        expect ok "a crate whose manifest names its authors" "" notices
+        in_notices yes "Its licence text names no copyright holder. Authors, as its manifest names them: $authors"
+    fi
+    notices_tree
+done
+
+echo 'const C: &str = "Copyright (c) 2016 Printed";' >"$work/notices/registry/both-2.0.0/src/c.rs"
+refuse_notices "a notice in a source file outside a comment" "both-2.0.0/src/c.rs:1 has a copyright notice that is not in a comment"
+cp "$tables/texts/Unicode-3.0.txt" "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+refuse_notices "the Unicode licence as the text of MIT" "plain 1.0.0 has no text of its licence"
+sed -i.bak 's/	xdp	/	xpd	/' "$tables/repository.tsv"
+refuse_notices "a feature that the manifest does not declare" "karyos-io has no feature xpd"
+sed -i.bak 's/^\(libc\.so\.6	linux	glibc	\)[^	]*/\1-/' "$tables/libraries.tsv"
+refuse_notices "a library of Linux without a licence" "libc.so.6 has no licence"
+sed -i.bak '/^LGPL-2\.1\.txt/d' "$tables/texts.tsv"
+refuse_notices "a shared library whose licence text is missing" "LGPL-2.1.txt has no row in deps/notices/texts.tsv"
+rm "$tables/texts/LGPL-2.1.txt"
+refuse_notices "a shared library whose licence text has no file" "cannot read"
+rm -r "$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu"
+refuse_notices "a target without its standard library" "the toolchain has no standard library for x86_64-unknown-linux-gnu"
+rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+refuse_notices "a crate without its licence text" "plain 1.0.0 has no text of its licence"
+echo "MIT" >"$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+refuse_notices "a licence file that names the licence and has no text" "plain 1.0.0 has no text of its licence"
+cp "$work/notices/registry/plain-1.0.0/LICENSE-MIT" "$work/notices/registry/both-2.0.0/LICENSE"
+refuse_notices "a crate with one text of the two it needs" "both 2.0.0 has no text of its licence"
+sed -i.bak 's/MIT AND BSD-3-Clause/GPL-3.0-only/' "$work/notices/metadata.json"
+refuse_notices "a licence that is not known" "no licence of 'GPL-3.0-only'"
+sed -i.bak 's|"registry+https://github.com/rust-lang/crates.io-index"|"git+https://example.invalid/x"|' "$work/notices/metadata.json"
+refuse_notices "a crate that is not from crates.io" "not from crates.io"
+echo x >"$work/notices/root/crates/karyos-io/NOTICE"
+refuse_notices "a notice of this repository without a row" "crates/karyos-io/NOTICE has no row"
+export FAKE_NEEDED=libssl.so.3
+refuse_notices "a shared library without a row" "the shared library libssl.so.3 has 0 rows"
+unset FAKE_NEEDED
+echo x >>"$tables/texts/LGPL-2.1.txt"
+refuse_notices "a licence text that changed" "is not the text whose SHA-256"
+echo x >>"$tables/rust-std-$version.txt"
+refuse_notices "notices of the standard library that were extended" "is not the text whose SHA-256"
+: >"$tables/rust-std-$version.txt"
+refuse_notices "notices of the standard library that were emptied" "is not the text whose SHA-256"
+sed -i.bak '/^rust-std-/d' "$tables/texts.tsv"
+refuse_notices "a Rust version whose standard library nobody reviewed" "no reviewed notices of the standard library"
+: >"$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu/lib/libnewcrate-0123456789abcdef.rlib"
+refuse_notices "a standard library with a crate that nobody reviewed" "holds crates that nobody reviewed: newcrate"
+
+# A crate without a text, with its row in crates.tsv; and the same row with
+# the SHA-256 of another text.
+rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+printf 'plain\t1.0.0\tMIT\tdeps/notices/texts/Rust-MIT.txt\treviewed here\t%s\n' \
+    "$(sed -n 's/^Rust-MIT\.txt	\([0-9a-f]*\)	.*/\1/p' "$tables/texts.tsv")" >>"$tables/crates.tsv"
+expect ok "a crate without a text that has a row" "" notices
+in_notices yes "--- deps/notices/texts/Rust-MIT.txt (reviewed here) ---"
+rm "$work/notices/out"
+echo x >>"$tables/texts/Rust-MIT.txt"
+refuse_notices "a row whose text changed" "is not the text whose SHA-256"
+
 if [ "$failures" -ne 0 ]; then
     echo "release-checks-selftest: $failures failures" >&2
     exit 1
 fi
-echo "release-checks-selftest: the hook check and the artifacts check refuse what they exist for"
+echo "release-checks-selftest: the hook check, the artifacts check and the notices refuse what they exist for"

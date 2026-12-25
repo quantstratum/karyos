@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# The shared libraries that a release artifact may name. One without a row
+# stops the release.
+# Format: shared object<TAB>system<TAB>component<TAB>licence<TAB>copyright<TAB>texts
+# A licence of "-" is a part of macOS that asks for no notice; no other system
+# can have it.
+ld-linux-aarch64.so.1	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+ld-linux-x86-64.so.2	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libc.so.6	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libdl.so.2	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libm.so.6	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libpthread.so.0	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+librt.so.1	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libutil.so.1	linux	glibc	LGPL-2.1-or-later	Copyright (C) Free Software Foundation, Inc. and other contributors to the GNU C Library	LGPL-2.1.txt
+libgcc_s.so.1	linux	libgcc_s	GPL-3.0-or-later WITH GCC-exception-3.1	Copyright (C) Free Software Foundation, Inc.	GPL-3.0.txt, GCC-exception-3.1.txt
+/usr/lib/libSystem.B.dylib	macos	libSystem (macOS)	-	-	-
+/usr/lib/libiconv.2.dylib	macos	libiconv (macOS)	-	-	-

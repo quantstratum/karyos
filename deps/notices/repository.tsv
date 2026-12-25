@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The notices that this repository holds for code its own crates include. An
+# archive takes one when it links the crate with the feature ("-": always),
+# which the manifest of the crate must declare.
+# Format: crate<TAB>feature<TAB>file
+karyos-io	xdp	crates/karyos-io/src/xdp/NOTICE
+karyos-sbe	-	crates/karyos-sbe/THIRD-PARTY-NOTICES.md

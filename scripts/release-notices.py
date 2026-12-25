@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Write the third-party notices of a release archive (karyos#1558).
+
+Usage:
+  release-notices.py generate --artifact NAME --target TRIPLE --out FILE
+                              (--binary FILE | --libraries NAME[,NAME...])
+  release-notices.py check
+  release-notices.py rust-std
+
+"generate" writes THIRD-PARTY-NOTICES.txt for one artifact. It reads what the
+artifact links from Cargo, offline, and copies the texts from the packages in
+the registry. deps/notices/README.md says what is listed, which licence of a
+choice is taken and what the tables there hold. It refuses, and writes
+nothing, when a crate has no text of its licence or a notice in its sources
+that cannot be copied, a dynamic library of --binary has no row, or the Rust
+standard library is not the reviewed one. The last line of the file has the
+SHA-256 of the lines above it, which scripts/verify-release.sh compares.
+
+"check" does the same for every artifact and target, with every library of
+the tables, and writes nothing: a dependency without a text fails on the
+change that brings it in, not at the release.
+
+"rust-std" prints deps/notices/rust-std-VERSION.txt for the toolchain in use,
+from its rust-src component. Run it, and review the result, when
+rust-toolchain.toml changes.
+
+The output depends on the tree, the registry packages that Cargo.lock pins,
+the target and the names of the dynamic libraries, and on nothing else of the
+host: no path, time or host name is in it.
+"""
+
+import argparse
+import functools
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+ARTIFACTS = {"libkaryos": "karyos-ffi", "karyosd": "karyos-tools", "karyos-agent": "karyos-agent"}
+LINUX = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+MACOS = ["aarch64-apple-darwin"]
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+
+# The licences that can be taken, in the order of preference, each with
+# phrases that its text holds. MIT first, as crates/karyos-io/src/xdp/NOTICE
+# does: its text carries the copyright notice that it asks for.
+LICENCES = {
+    # The whole phrase: the Unicode licence begins with the same words.
+    "MIT": ["permission is hereby granted, free of charge, to any person obtaining a copy of this software and "
+            "associated documentation files"],
+    "BSD-3-Clause": ["redistribution and use in source and binary forms", "neither the name"],
+    "BSD-2-Clause": ["redistribution and use in source and binary forms"],
+    "ISC": ["permission to use, copy, modify, and/or distribute this software"],
+    "Zlib": ["this software is provided 'as-is', without any express or implied warranty"],
+    "Unicode-3.0": ["unicode license v3"],
+    "Apache-2.0": ["apache license", "version 2.0, january 2004"],
+    "Apache-2.0 WITH LLVM-exception": ["apache license", "llvm exception"],
+}
+LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|unlicense)", re.I)
+NOTICE_FILE = re.compile(r"^(copyright|notice|third[-_]party|acknowledg)", re.I)
+# A line that names a copyright holder, not one that speaks of copyright, as
+# "copyright license to reproduce" or "COPYRIGHT AND PERMISSION NOTICE" do.
+HOLDER = re.compile(r"\b(?:[Cc]opyright|COPYRIGHT):?[ \t]*(?:\([cC]\)|©|\d{4})|(?:\([cC]\)|©)[ \t]*\d{4}"
+                    r"|\bCopyright[ \t]+(?!(?:And|Holders?|Law|Licen[cs]e|Notices?|Owners?)\b)[A-Z]"
+                    r"|SPDX-FileCopyrightText:")
+PERMISSION = re.compile(r"permission is hereby granted|permission to use, copy, modify|redistribution and use in source",
+                        re.I)
+SOURCE_FILE = re.compile(r"\.(rs|c|cc|cpp|h|hpp|inc|in|s|asm)$", re.I)
+COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", re.S | re.M)
+RULE = "=" * 78
+
+# The crates of the Rust standard library that a program links on the
+# targets above, and those of the sysroot that it does not.
+STD_IN_TREE = ["alloc", "compiler_builtins", "core", "panic_abort", "panic_unwind", "rustc_std_workspace_alloc",
+               "rustc_std_workspace_core", "rustc_std_workspace_std", "std", "std_detect", "unwind"]
+STD_VENDORED = ["addr2line", "adler2", "cfg_if", "gimli", "hashbrown", "libc", "memchr", "miniz_oxide", "object",
+                "rustc_demangle"]
+STD_NOT_LINKED = ["getopts", "proc_macro", "profiler_builtins", "rustc_literal_escaper", "sysroot", "test"]
+
+
+class Refusal(Exception):
+    """Something without its notice or text: no file is written."""
+
+
+def run(command: list, directory: str = None) -> str:
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        result = subprocess.run(command, capture_output=True, encoding="utf-8", env=env, cwd=directory)
+    except OSError as e:
+        raise Refusal("cannot run %s: %s" % (command[0], e))
+    if result.returncode != 0:
+        hint = " (a package that is not in the registry cache: cargo fetch --locked)" if "--offline" in command else ""
+        raise Refusal("%s failed%s: %s" % (" ".join(command[:2]), hint, result.stderr.strip()))
+    return result.stdout
+
+
+def read(path: str) -> str:
+    """A text with its line ends as LF, and nothing else changed."""
+    try:
+        with open(path, "rb") as f:
+            text = f.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Refusal("cannot read %s: %s" % (path, e))
+    return text.replace("\r\n", "\n").strip("\n") + "\n"
+
+
+def table(root: str, name: str, columns: int) -> list:
+    rows = []
+    path = os.path.join(root, "deps/notices", name)
+    for number, line in enumerate(read(path).splitlines(), 1):
+        if line and not line.startswith("#"):
+            row = line.split("\t")
+            if len(row) != columns or not all(row):
+                raise Refusal("%s:%d: needs %d columns, none empty" % (name, number, columns))
+            rows.append(row)
+    return rows
+
+
+def recorded(root: str, file: str, sha256: str) -> str:
+    """A text of this repository, refused when it is not the reviewed one."""
+    path = os.path.join(root, file)
+    text = read(path)
+    with open(path, "rb") as f:
+        if hashlib.sha256(f.read()).hexdigest() != sha256:
+            raise Refusal("%s is not the text whose SHA-256 deps/notices records" % file)
+    return text
+
+
+# Licence expressions.
+
+
+def options(expression: str) -> list:
+    """The sets of licences, each of which satisfies an SPDX expression."""
+    tokens = re.findall(r"\(|\)|[^\s()/]+|/", expression or "")
+    tokens = ["OR" if t == "/" else t for t in tokens]
+
+    def alternatives() -> list:
+        out = both()
+        while tokens and tokens[0] == "OR":
+            tokens.pop(0)
+            out = out + both()
+        return out
+
+    def both() -> list:
+        out = one()
+        while tokens and tokens[0] == "AND":
+            tokens.pop(0)
+            right = one()
+            out = [a | b for a in out for b in right]
+        return out
+
+    def one() -> list:
+        token = tokens.pop(0) if tokens else ")"
+        if token == "(":
+            out = alternatives()
+            if not tokens or tokens.pop(0) != ")":
+                raise Refusal("cannot read the licence expression %r" % expression)
+            return out
+        if token in (")", "OR", "AND", "WITH"):
+            raise Refusal("cannot read the licence expression %r" % expression)
+        if tokens[:1] == ["WITH"]:
+            tokens.pop(0)
+            token += " WITH " + (tokens.pop(0) if tokens else "")
+        return [frozenset([token])]
+
+    out = alternatives()
+    if tokens:
+        raise Refusal("cannot read the licence expression %r" % expression)
+    return out
+
+
+def preferred(expression: str) -> list:
+    """The options that can be taken, the preferred one first."""
+    order = list(LICENCES)
+    known = [sorted(order.index(l) for l in o) for o in options(expression) if all(l in LICENCES for l in o)]
+    if not known:
+        raise Refusal("no licence of %r is one that release-notices.py knows" % expression)
+    return [[order[i] for i in o] for o in sorted(known, key=lambda o: (o[-1], o))]
+
+
+def is_text_of(licence: str, text: str) -> bool:
+    flat = " ".join(text.lower().split())
+    return all(phrase in flat for phrase in LICENCES[licence])
+
+
+# What an artifact links.
+
+
+def linked(root: str, cargo: str, package: str, target: str) -> tuple:
+    """The packages that an artifact links on a target, as (name, version),
+    each with its features and whether it is a procedural macro.
+
+    "cargo tree" resolves the features of the one package that is built;
+    "cargo metadata" merges those of the whole workspace and its tests, so
+    it only says where each package is and what its manifest declares."""
+    manifest = os.path.join(root, "Cargo.toml")
+    common = ["--locked", "--offline", "--color", "never", "--manifest-path", manifest]
+    meta = json.loads(run([cargo, "metadata", "--format-version", "1", "--filter-platform", target] + common, root))
+    packages = {}
+    for p in meta["packages"]:
+        packages.setdefault((p["name"], p["version"]), []).append(p)
+    tree = run([cargo, "tree", "--package", package, "--target", target, "--edges", "normal", "--no-dedupe",
+                "--prefix", "depth", "--format", "{p}|{f}"] + common, root)
+    found = {}
+    inside = None
+    for line in filter(None, tree.splitlines()):
+        m = re.match(r"^(\d+)(\S+) v(\S+)([^|]*)\|(.*)$", line)
+        if not m:
+            raise Refusal("cannot read this line of cargo tree: %r" % line)
+        depth, name, version = int(m.group(1)), m.group(2), m.group(3)
+        # What a procedural macro depends on runs in the compiler and is
+        # not in the artifact.
+        if inside is not None and depth > inside:
+            continue
+        macro = "(proc-macro)" in m.group(4)
+        inside = depth if macro else None
+        candidates = packages.get((name, version), [])
+        if len(candidates) != 1:
+            raise Refusal("%s %s is %d packages in cargo metadata, not one" % (name, version, len(candidates)))
+        found[(name, version)] = (candidates[0], set(filter(None, m.group(5).split(","))), macro)
+    if not found:
+        raise Refusal("cargo tree lists nothing for %s on %s" % (package, target))
+    return found
+
+
+@functools.lru_cache(maxsize=None)
+def source_notices(top: str, parts: tuple) -> tuple:
+    """The comments of the source files under the directories "parts" of
+    "top" that name a copyright holder or hold a permission text, whole, each
+    once, with the files that have it. Tests, benchmarks and examples at the
+    top of a package are not linked and are not read."""
+    notices = {}
+    for part in parts:
+        for directory, directories, files in os.walk(os.path.join(top, part)):
+            if part == ".":
+                here = os.path.relpath(directory, top)
+                directories[:] = [d for d in directories if here != "." or d not in ("benches", "examples", "tests")]
+            directories.sort()
+            for file in sorted(files):
+                if not SOURCE_FILE.search(file):
+                    continue
+                path = os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/")
+                source = read(os.path.join(directory, file))
+                left = [m for pattern in (HOLDER, PERMISSION) for m in pattern.finditer(source)]
+                if not left:
+                    continue
+                for comment in COMMENT.finditer(source):
+                    outside = [m for m in left if not comment.start() <= m.start() < comment.end()]
+                    if len(outside) == len(left):
+                        continue
+                    left = outside
+                    lines = [re.sub(r"^\s*(/\*+|\*+/|\*|//+!?)?\s?", "", l).replace("*/", "").rstrip()
+                             for l in comment.group().splitlines()]
+                    text = "\n".join(lines).strip("\n")
+                    paths = notices.setdefault(" ".join(text.split()), (text, []))[1]
+                    if path not in paths:
+                        paths.append(path)
+                if left:
+                    raise Refusal("%s:%d has a copyright notice that is not in a comment release-notices.py can read"
+                                  % (os.path.join(os.path.basename(top), path),
+                                     source.count("\n", 0, min(m.start() for m in left)) + 1))
+    return tuple((text, tuple(paths)) for text, paths in sorted(notices.values(), key=lambda n: (n[1][0], n[0])))
+
+
+def source_sections(found: tuple, prefix: str = "") -> list:
+    out = []
+    for text, paths in found:
+        out += ["In %s%s%s:" % (prefix, paths[0], " and %d more" % (len(paths) - 1) if len(paths) > 1 else ""),
+                "", text, ""]
+    return out
+
+
+def crate_texts(root: str, package: dict, rows: list) -> tuple:
+    """The licences taken of a registry package, the texts of these by file,
+    and its other notice files."""
+    name, version = package["name"], package["version"]
+    top = os.path.dirname(package["manifest_path"])
+    choices = preferred(package.get("license"))
+    licence_files, others = [], []
+    for directory, directories, files in os.walk(top):
+        directories.sort()
+        for file in sorted(files):
+            relative = os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/")
+            in_licences = os.path.dirname(relative).lower() in ("licenses", "licences")
+            if LICENCE_FILE.match(file) or in_licences or relative == package.get("license_file"):
+                # A licence file below the top is that of code the crate
+                # took in, whichever licence it is.
+                if "/" in relative and not in_licences and relative != package.get("license_file"):
+                    others.append(relative)
+                else:
+                    licence_files.append(relative)
+            elif NOTICE_FILE.match(file) and not file.endswith(".rs"):
+                others.append(relative)
+    held = {file: read(os.path.join(top, file)) for file in licence_files}
+
+    def in_package(licence: str) -> dict:
+        return {file: text for file, text in held.items() if is_text_of(licence, text)}
+
+    def in_table(licence: str) -> dict:
+        return {"%s (%s)" % (r[3], r[4]): recorded(root, r[3], r[5])
+                for r in rows if r[:3] == [name, version, licence]}
+
+    # The first option whose texts the package has, then the first that the
+    # table completes.
+    for find in (in_package, lambda licence: in_package(licence) or in_table(licence)):
+        licences = next((c for c in choices if all(find(licence) for licence in c)), None)
+        if licences:
+            break
+    else:
+        raise Refusal("%s %s has no text of its licence (%s), and deps/notices/crates.tsv has no row for it"
+                      % (name, version, package["license"]))
+    texts = {}
+    for licence in licences:
+        texts.update(find(licence))
+    return licences, texts, {file: read(os.path.join(top, file)) for file in others}
+
+
+def repository_notices(root: str, found: dict) -> dict:
+    """The notices that this repository holds for code its crates include."""
+    out = {}
+    rows = table(root, "repository.tsv", 3)
+    for (name, _), (package, features, _) in sorted(found.items()):
+        if package["source"] is not None:
+            continue
+        top = os.path.dirname(package["manifest_path"])
+        for crate, feature, _ in rows:
+            if crate == name and feature != "-" and feature not in package["features"]:
+                raise Refusal("deps/notices/repository.tsv: %s has no feature %s" % (name, feature))
+        listed = {file: feature for crate, feature, file in rows if crate == name}
+        for directory, directories, files in os.walk(top):
+            directories[:] = sorted(d for d in directories if d != "target")
+            for file in sorted(files):
+                path = os.path.relpath(os.path.join(directory, file), root).replace(os.sep, "/")
+                if NOTICE_FILE.match(file) and not file.endswith(".rs") and path not in listed:
+                    raise Refusal("%s has no row in deps/notices/repository.tsv" % path)
+        for file, feature in sorted(listed.items()):
+            if feature == "-" or feature in features:
+                out[file] = read(os.path.join(root, file))
+    return out
+
+
+# The dynamic libraries.
+
+
+def libraries_of(binary: str, target: str) -> list:
+    """The shared libraries that a program or library names."""
+    if target in LINUX:
+        dynamic = run(["readelf", "-d", "--wide", binary])
+        names = re.findall(r"\(NEEDED\).*\[(.*)\]", dynamic)
+    else:
+        own = run(["otool", "-D", binary]).splitlines()[1:]
+        names = [line.split(" (")[0].strip() for line in run(["otool", "-L", binary]).splitlines()[1:]]
+        names = [name for name in names if name not in own]
+    if not names:
+        raise Refusal("%s names no shared library: that is not how it is built" % binary)
+    return names
+
+
+def library_sections(root: str, target: str, names: list) -> list:
+    system = "linux" if target in LINUX else "macos"
+    rows = table(root, "libraries.tsv", 6)
+    for row in rows:
+        if row[3] == "-" and row[1] != "macos":
+            raise Refusal("%s has no licence in deps/notices/libraries.tsv: only a library of macOS can" % row[0])
+    rows = [r for r in rows if r[1] == system]
+    texts = {row[0]: row[1:] for row in table(root, "texts.tsv", 3)}
+    components, files = {}, []
+    for name in sorted(set(names)):
+        row = [r for r in rows if r[0] == name]
+        if len(row) != 1:
+            raise Refusal("the shared library %s has %d rows in deps/notices/libraries.tsv, not one" % (name, len(row)))
+        components.setdefault(tuple(row[0][2:]), []).append(name)
+    out = [RULE, "Libraries linked dynamically", "",
+           "This archive does not contain them: the system that runs it provides them.", ""]
+    for (component, licence, copyright_line, needed), objects in sorted(components.items()):
+        out += ["%s: %s" % (component, ", ".join(objects))]
+        if licence == "-":
+            out += ["  A part of the operating system. No notice is asked for.", ""]
+            continue
+        out += ["  Licence: %s" % licence, "  %s" % copyright_line]
+        if licence.startswith("LGPL-"):
+            out += ["  This archive's program or library uses %s. The GNU Lesser General" % component,
+                    "  Public License covers %s and its use." % component]
+        elif licence.endswith(" WITH GCC-exception-3.1"):
+            out += ["  The GNU General Public License covers it, with the GCC Runtime Library",
+                    "  Exception, which lets what links it keep its own terms."]
+        else:
+            raise Refusal("release-notices.py does not know what to say of a library under %s" % licence)
+        out += ["  Texts below: %s" % needed, ""]
+        files += [f for f in needed.split(", ") if f not in files]
+    for file in sorted(files):
+        if file not in texts:
+            raise Refusal("%s has no row in deps/notices/texts.tsv" % file)
+        out += ["--- %s ---" % file, "", recorded(root, "deps/notices/texts/%s" % file, texts[file][0])]
+    return out
+
+
+# The Rust standard library.
+
+
+def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str:
+    version = run([rustc, "-V"], root).split()[1]
+    file = "rust-std-%s.txt" % version
+    sha256 = next((row[1] for row in table(root, "texts.tsv", 3) if row[0] == file), None)
+    if sha256 is None:
+        raise Refusal("%s has no row in deps/notices/texts.tsv: no reviewed notices of the standard library of Rust %s "
+                      "(release-notices.py rust-std)" % (file, version))
+    library = os.path.join(run([rustc, "--print", "sysroot"], root).strip(), "lib/rustlib", target, "lib")
+    if os.path.isdir(library):
+        known = set(STD_IN_TREE + STD_VENDORED + STD_NOT_LINKED)
+        present = {re.sub(r"^lib(.*)-[0-9a-f]+\.rlib$", r"\1", f) for f in os.listdir(library) if f.endswith(".rlib")}
+        if not present or present - known:
+            raise Refusal("the standard library for %s holds crates that nobody reviewed: %s"
+                          % (target, ", ".join(sorted(present - known)) or "none found at all"))
+    elif must_be_installed:
+        raise Refusal("the toolchain has no standard library for %s" % target)
+    return recorded(root, "deps/notices/" + file, sha256)
+
+
+def print_rust_std(root: str, rustc: str) -> str:
+    version = run([rustc, "-V"], root).split()[1]
+    sysroot = run([rustc, "--print", "sysroot"], root).strip()
+    source = os.path.join(sysroot, "lib/rustlib/src/rust/library")
+    if not os.path.isdir(source):
+        raise Refusal("the toolchain has no rust-src component: rustup component add rust-src")
+    texts = {row[0]: row[1:] for row in table(root, "texts.tsv", 3)}
+    out = ["The standard library of Rust %s is linked statically." % version,
+           "Written by scripts/release-notices.py rust-std from the rust-src component of",
+           "that toolchain, and reviewed. MIT is taken where there is a choice.", ""]
+    for name in ("Rust-MIT.txt", "Unicode-3.0.txt"):
+        what = {"Rust-MIT.txt": "The library itself", "Unicode-3.0.txt": "The Unicode tables of core"}[name]
+        out += ["--- %s: %s ---" % (what, name), "", recorded(root, "deps/notices/texts/%s" % name, texts[name][0])]
+    for file in ("backtrace/LICENSE-MIT", "portable-simd/LICENSE-MIT", "stdarch/LICENSE-MIT",
+                 "compiler-builtins/LICENSE.txt", "compiler-builtins/libm/LICENSE.txt"):
+        out += ["--- library/%s ---" % file, "", read(os.path.join(source, file))]
+    parts = ["alloc/src", "backtrace/src", "compiler-builtins/compiler-builtins/src", "compiler-builtins/libm/src",
+             "core/src", "panic_unwind/src", "portable-simd/crates/core_simd/src", "std/src",
+             "std_detect/src", "stdarch/crates/core_arch/src", "unwind/src"]
+    with os.scandir(os.path.join(source, "vendor")) as entries:
+        vendored = sorted(e.name for e in entries)
+    for name in STD_VENDORED:
+        directories = [d for d in vendored if re.sub(r"-\d[^-]*(-.*)?$", "", d).replace("-", "_") == name]
+        if len(directories) != 1:
+            raise Refusal("rust-src vendors %s %d times, not once" % (name, len(directories)))
+        top = os.path.join(source, "vendor", directories[0])
+        files = [f for f in sorted(os.listdir(top)) if LICENCE_FILE.match(f) and is_text_of("MIT", read(os.path.join(top, f)))]
+        if not files:
+            raise Refusal("%s has no text of MIT in rust-src" % directories[0])
+        # A crate can hold the same licence twice: the file named for it.
+        file = next((f for f in files if "MIT" in f), files[0])
+        out += ["--- %s: %s ---" % (directories[0], file), "", read(os.path.join(top, file))]
+        parts.append("vendor/%s/src" % directories[0])
+    out += ["--- Notices in the source files of the library ---", ""]
+    for part in parts:
+        if not os.path.isdir(os.path.join(source, part)):
+            raise Refusal("rust-src has no library/%s" % part)
+    out += source_sections(source_notices(source, tuple(parts)), "library/")
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def notices(root: str, artifact: str, target: str, libraries: list, host: bool) -> str:
+    cargo, rustc = os.environ.get("CARGO", "cargo"), os.environ.get("RUSTC", "rustc")
+    found = linked(root, cargo, ARTIFACTS[artifact], target)
+    rows = table(root, "crates.tsv", 6)
+    out = ["Third-party notices of %s" % artifact, "target: %s" % target, "",
+           "%s is under the Apache License 2.0 (LICENSE.md). It contains the code named" % artifact,
+           "here, under the licences given. Where a licence is a choice, one is taken.", ""]
+    crates, refusals = [], []
+    for (name, version), (package, _, macro) in sorted(found.items()):
+        if package["source"] is None:
+            continue
+        if package["source"] != REGISTRY:
+            refusals.append("%s %s comes from %s, not from crates.io" % (name, version, package["source"]))
+            continue
+        try:
+            licences, texts, others = crate_texts(root, package, rows)
+            comments = source_notices(os.path.dirname(package["manifest_path"]), (".",))
+        except Refusal as e:
+            refusals.append(str(e))
+            continue
+        crates += [RULE, "%s %s" % (name, version), "",
+                   "Licence: %s" % " AND ".join(licences), "Declared: %s" % package["license"],
+                   "Source: https://crates.io/crates/%s/%s" % (name, version)]
+        if macro:
+            crates += ["A procedural macro: the code that it writes is compiled in."]
+        # A holder named in another file can be that of code the crate took in.
+        if not any(HOLDER.search(t) for t in texts.values()):
+            if package.get("authors"):
+                crates += ["Its licence text names no copyright holder. Authors, as its manifest names them: %s"
+                           % ", ".join(package["authors"])]
+            elif not any(HOLDER.search(t) for t in [*others.values(), *(c[0] for c in comments)]):
+                crates += ["The package names no copyright holder and no author."]
+            else:
+                crates += ["Its licence text names no copyright holder, and its manifest no author."]
+        crates += [""]
+        for file, text in sorted({**texts, **others}.items()):
+            crates += ["--- %s ---" % file, "", text]
+        if comments:
+            crates += ["--- Notices in its source files ---", ""] + source_sections(comments)
+    if refusals:
+        raise Refusal("\n".join(refusals))
+    out += crates
+    for file, text in repository_notices(root, found).items():
+        out += [RULE, "Code that this repository includes: %s" % file, "", text]
+    out += [RULE, "The Rust standard library", "", rust_std(root, rustc, target, host)]
+    out += library_sections(root, target, libraries)
+    text = "\n".join(out + [RULE]) + "\n"
+    return text + "End of the third-party notices of %s for %s; SHA-256 of the lines above: %s\n" % (
+        artifact, target, hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    # Another tree than this script's: the self test's.
+    parser.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    commands = parser.add_subparsers(dest="command", required=True)
+    generate = commands.add_parser("generate")
+    generate.add_argument("--artifact", choices=sorted(ARTIFACTS), required=True)
+    generate.add_argument("--target", choices=LINUX + MACOS, required=True)
+    generate.add_argument("--out", required=True)
+    which = generate.add_mutually_exclusive_group(required=True)
+    which.add_argument("--binary")
+    which.add_argument("--libraries")
+    commands.add_parser("check")
+    commands.add_parser("rust-std")
+    args = parser.parse_args()
+    try:
+        if args.command == "generate":
+            names = args.libraries.split(",") if args.libraries else libraries_of(args.binary, args.target)
+            text = notices(args.root, args.artifact, args.target, names, True)
+            with open(args.out, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+        elif args.command == "check":
+            for target in LINUX + MACOS:
+                system = "linux" if target in LINUX else "macos"
+                names = [r[0] for r in table(args.root, "libraries.tsv", 6) if r[1] == system]
+                for artifact in sorted(ARTIFACTS):
+                    if artifact == "karyos-agent" and target in MACOS:
+                        continue
+                    count = notices(args.root, artifact, target, names, False).count("\nDeclared: ")
+                    print("release-notices: %s for %s: %d crates, each with its text" % (artifact, target, count))
+        else:
+            sys.stdout.write(print_rust_std(args.root, os.environ.get("RUSTC", "rustc")))
+    except Refusal as e:
+        for line in str(e).splitlines():
+            sys.stderr.write("release-notices: %s\n" % line)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
