@@ -306,6 +306,10 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     ) -> Result<Seats<Self>, OpenError> {
         self.calls.note(Call::Reopen);
         endpoint.began = None;
+        let busy = self.device.lock().unwrap().busy;
+        if let Some((Call::Reopen, Err(error))) = busy {
+            return Err(error);
+        }
         let seats = self.sockets.reopen(&mut endpoint.held, request)?;
         Ok(self.seats(seats))
     }
@@ -524,6 +528,12 @@ impl Rig {
         let observer = socket.observer();
         let opened = self.endpoints.open_over(&self.links, request(), socket);
         (opened.unwrap(), observer)
+    }
+
+    /// Opens an endpoint once `agent` has made room: nothing is owed to it.
+    fn open_after(&mut self, agent: AgentKind) {
+        self.work(agent);
+        self.open();
     }
 
     /// Drives everything until the next event of the table that is not a
@@ -746,6 +756,62 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
     }
 }
 
+/// A reset reports what was never sent and what may have been sent, and the
+/// event at its end counts both. A frame whose release the backend saw is in no
+/// report and in no count.
+#[test]
+fn a_reset_counts_the_items_that_it_reports() {
+    let unknown = TxEntry {
+        outcome: TxItemOutcome::Unknown,
+        ..unsent(2)
+    };
+    for owed in [vec![], vec![unknown], vec![unsent(1), unknown]] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let mut rig = Rig::new(backend);
+        let (id, _observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id));
+        device.lock().unwrap().owed.clone_from(&owed);
+        rig.ask(Call::Reset, id).unwrap();
+        let mut events = rig.turn(0);
+        events.push(rig.next());
+        let mut expected: Vec<_> = owed
+            .iter()
+            .map(|&entry| EndpointEvent::Returned {
+                endpoint: id,
+                entry,
+            })
+            .collect();
+        expected.push(EndpointEvent::Reopened {
+            endpoint: id,
+            returned: u32::try_from(owed.len()).unwrap(),
+        });
+        assert_eq!(events, expected);
+    }
+}
+
+/// A reopen that finds no free queue is not tried again, as one that finds its
+/// address in use is: the endpoint fails at once.
+#[test]
+fn a_reopen_without_a_free_queue_fails_the_endpoint() {
+    let backend = Local::new();
+    let (device, calls) = (Arc::clone(&backend.device), backend.calls.clone());
+    let mut rig = Rig::new(backend);
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    device.lock().unwrap().busy = Some((Call::Reopen, Err(OpenError::NoCapacity)));
+    rig.ask(Call::Reset, id).unwrap();
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::Open(OpenError::NoCapacity),
+    };
+    assert_eq!(rig.next(), failed);
+    assert_eq!(calls.threads(Call::Reopen).len(), 1);
+    assert_eq!(rig.endpoints.counters().reopens_waited, 0);
+    assert!(rig.endpoints.is_empty());
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
 /// The bound of a wait is the backend's: its error fails the endpoint for good,
 /// also some cycles after the first `NotYet`.
 #[test]
@@ -891,82 +957,292 @@ fn a_bound_of_zero_gives_the_agents_their_turn() {
     }
 }
 
-/// The other half of a failing endpoint has no bound while its agent's command
-/// ring is full: nothing called it back yet. The agent gets the call once there
-/// is room, and the bound begins.
-#[test]
-fn a_half_not_called_back_yet_has_no_bound() {
-    let mut backend = Local::new();
-    backend.detach_bound = Some(Duration::from_nanos(100));
-    backend.refuse = Some(AgentKind::Receiver);
-    let config = AgentConfig {
+/// Rings with room for two commands, of which `fill` leaves none.
+fn small() -> AgentConfig {
+    AgentConfig {
         command_capacity: 2,
         ..AgentConfig::default()
-    };
-    let mut rig = Rig::with(backend, config);
-    let (id, observer) = rig.open();
-    let (agents, halves) = rig.agents.as_mut().unwrap();
-    agents.do_work(halves, 0).unwrap();
-    for token in [1, 2] {
-        rig.links.sender.ping(token).unwrap();
     }
-    for now in [0, 1000, 2000] {
-        assert_eq!(rig.poll(now), [], "{now}");
-        assert!(rig.endpoints.is_failing(id));
-    }
-    let (agents, halves) = rig.agents.as_mut().unwrap();
-    while agents.sender.do_work(&mut halves.sender, 2000).unwrap() > 0 {}
-    assert_ne!(observer.live_descriptors(), 0, "no call yet");
-    for now in [3000, 3099] {
-        assert_eq!(rig.poll(now), [], "{now}");
-    }
-    let failed = EndpointEvent::Failed {
-        endpoint: id,
-        error: EndpointError::Open(REFUSED),
-    };
-    assert_eq!(rig.turn(3099), [failed]);
-    assert_eq!(observer.live_descriptors(), 0);
 }
 
-/// The bound holds for the other half of an endpoint whose seat did not open.
-/// The endpoint reports the late half once, and why it failed first. The bound
-/// does not hold for a seat that an agent has not answered.
+fn fill(rig: &Rig, agent: AgentKind) {
+    let link = match agent {
+        AgentKind::Sender => &rig.links.sender,
+        AgentKind::Receiver => &rig.links.receiver,
+    };
+    for token in [1, 2] {
+        link.ping(token).unwrap();
+    }
+}
+
+const BOUND: Duration = Duration::from_nanos(100);
+
+const AGENTS: [(AgentKind, AgentKind); 2] = [
+    (AgentKind::Sender, AgentKind::Receiver),
+    (AgentKind::Receiver, AgentKind::Sender),
+];
+
+/// The other half of a failing endpoint has the bound also while its agent's
+/// command ring is full. The agent gets the call once there is room, also when
+/// the endpoint is gone by then; until then no other endpoint opens.
 #[test]
-fn the_other_half_of_a_failing_endpoint_has_the_bound() {
-    let bound = Duration::from_nanos(100);
-    for refuses in [AgentKind::Sender, AgentKind::Receiver] {
+fn a_full_ring_does_not_stop_the_bound_of_a_failing_endpoint() {
+    for (refuses, late) in AGENTS {
         let mut backend = Local::new();
-        backend.detach_bound = Some(bound);
+        backend.detach_bound = Some(BOUND);
         backend.refuse = Some(refuses);
-        let mut rig = Rig::new(backend);
+        let mut rig = Rig::with(backend, small());
         let (id, observer) = rig.open();
-        let other = match refuses {
-            AgentKind::Sender => AgentKind::Receiver,
-            AgentKind::Receiver => AgentKind::Sender,
-        };
         rig.work(refuses);
-        for now in [0, 1000, 2000] {
-            assert_eq!(rig.poll(now), [], "the {other:?} has not answered");
-        }
-        rig.work(other);
-        for now in [3000, 3099] {
-            assert_eq!(rig.poll(now), []);
+        rig.work(late);
+        fill(&rig, late);
+        for now in [0, 99] {
+            assert_eq!(rig.poll(now), [], "{now}");
             assert!(rig.endpoints.is_failing(id));
         }
         let overdue = EndpointEvent::HalfOverdue {
             endpoint: id,
-            agent: other,
-            bound,
+            agent: late,
+            bound: BOUND,
         };
         let failed = EndpointEvent::Failed {
             endpoint: id,
             error: EndpointError::Open(REFUSED),
         };
-        assert_eq!(rig.poll(3100), [overdue, failed]);
+        assert_eq!(rig.poll(100), [overdue, failed], "{late:?}");
         assert!(rig.endpoints.is_empty());
-        assert_eq!(rig.turn(3100), []);
+        let opened = rig
+            .endpoints
+            .open_over(&rig.links, request(), S::new())
+            .unwrap_err();
+        assert_eq!(opened, EndpointError::Agent(AgentError::Busy(late)));
+        rig.work(late);
+        assert_ne!(observer.live_descriptors(), 0, "no call yet");
+        assert_eq!(rig.poll(100), []);
+        rig.work(late);
+        assert_eq!(rig.poll(100), []);
+        assert_eq!(observer.live_descriptors(), 0, "{late:?}: called back");
+        rig.open();
+    }
+}
+
+/// Room in the ring shows that the agent works, so from the call on it has the
+/// whole bound, also one of zero.
+#[test]
+fn a_call_that_waited_for_room_has_the_whole_bound() {
+    for (bound, before) in [(BOUND, 99), (Duration::ZERO, 0)] {
+        let mut backend = Local::new();
+        backend.detach_bound = Some(bound);
+        backend.refuse = Some(AgentKind::Receiver);
+        let mut rig = Rig::with(backend, small());
+        let (id, observer) = rig.open();
+        rig.work(AgentKind::Receiver);
+        rig.work(AgentKind::Sender);
+        fill(&rig, AgentKind::Sender);
+        assert_eq!(rig.poll(0), []);
+        rig.work(AgentKind::Sender);
+        assert_eq!(rig.poll(before), [], "the call goes out");
+        let failed = EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Open(REFUSED),
+        };
+        assert_eq!(rig.turn(before + 99), [failed]);
         assert_eq!(observer.live_descriptors(), 0);
     }
+}
+
+/// The bound holds for the other half of an endpoint whose seat did not open,
+/// also while its agent has not answered the seat. The endpoint reports the
+/// late half once, and why it failed first. A seat that opens later is closed
+/// at once.
+#[test]
+fn the_other_half_of_a_failing_endpoint_has_the_bound() {
+    for (refuses, late) in AGENTS {
+        for answers in [true, false] {
+            let mut backend = Local::new();
+            backend.detach_bound = Some(BOUND);
+            backend.refuse = Some(refuses);
+            let calls = backend.calls.clone();
+            let mut rig = Rig::new(backend);
+            let (id, observer) = rig.open();
+            let at = rig.endpoints.local_address(id).unwrap();
+            if answers {
+                rig.work(late);
+            }
+            rig.work(refuses);
+            for now in [3000, 3099] {
+                assert_eq!(rig.poll(now), []);
+                assert!(rig.endpoints.is_failing(id));
+                assert!(rig.endpoints.reserved(at, None));
+            }
+            let overdue = EndpointEvent::HalfOverdue {
+                endpoint: id,
+                agent: late,
+                bound: BOUND,
+            };
+            let failed = EndpointEvent::Failed {
+                endpoint: id,
+                error: EndpointError::Open(REFUSED),
+            };
+            assert_eq!(rig.poll(3100), [overdue, failed]);
+            assert!(rig.endpoints.is_empty());
+            assert!(!rig.endpoints.reserved(at, None));
+            assert!(rig.endpoints.vacated(at, 3100), "a new add may try again");
+            assert_eq!(
+                calls.threads(Call::OpenSeat(late)).len(),
+                usize::from(answers)
+            );
+            assert_eq!(rig.turn(3100), []);
+            assert_eq!(calls.threads(Call::Close(late)).len(), 1);
+            assert_eq!(observer.live_descriptors(), 0);
+        }
+    }
+}
+
+/// Asks for `id` back as the driver does: a retirement again in every cycle, a
+/// reset once.
+fn want(rig: &mut Rig, call: Call, id: EndpointId, first: bool) {
+    if call == Call::Retire {
+        rig.ask(call, id).unwrap_err();
+    } else if first {
+        assert!(rig.links.sender.post_event(AgentEvent::ResetRequested {
+            endpoint: id,
+            standing: Some(BackendEpoch::FIRST),
+        }));
+    }
+}
+
+/// A reset or a retirement that cannot start has the bound too, while the ring
+/// of an agent is full or its `Attach` has no answer. Both halves are then
+/// called back.
+#[test]
+fn an_endpoint_that_cannot_be_called_back_fails_at_the_bound() {
+    for call in [Call::Reset, Call::Retire] {
+        for (late, other) in AGENTS {
+            for answers in [true, false] {
+                let what = format!("{call:?} {late:?} {answers}");
+                let mut backend = Local::new();
+                backend.detach_bound = Some(BOUND);
+                let mut rig = Rig::with(backend, small());
+                let (id, observer) = rig.open();
+                rig.work(other);
+                if answers {
+                    rig.work(late);
+                    assert_eq!(rig.poll(0), [EndpointEvent::Opened(id)], "{what}");
+                    fill(&rig, late);
+                }
+                want(&mut rig, call, id, true);
+                for now in [1000, 1099] {
+                    assert_eq!(rig.poll(now), [], "{what} {now}");
+                    want(&mut rig, call, id, false);
+                }
+                let failed = EndpointEvent::Failed {
+                    endpoint: id,
+                    error: EndpointError::DetachBound {
+                        agent: late,
+                        bound: BOUND,
+                    },
+                };
+                assert_eq!(rig.poll(1100), [failed], "{what}");
+                assert!(rig.endpoints.is_empty(), "{what}");
+                rig.work(other);
+                assert_ne!(observer.live_descriptors(), 0, "{what}: late");
+                assert_eq!(rig.turn(1100), [], "{what}");
+                assert_eq!(rig.turn(1100), [], "{what}");
+                assert_eq!(observer.live_descriptors(), 0, "{what}");
+            }
+        }
+    }
+}
+
+/// An endpoint that nobody wants back has no bound, however long an agent takes
+/// for its `Attach` or its ring is full. A wish that ends takes its count with
+/// it.
+#[test]
+fn an_endpoint_that_stays_has_no_bound() {
+    let mut backend = Local::new();
+    backend.detach_bound = Some(BOUND);
+    let mut rig = Rig::with(backend, small());
+    let (id, _observer) = rig.open();
+    for now in [0, 1000, 2000] {
+        assert_eq!(rig.poll(now), []);
+    }
+    assert_eq!(rig.turn(2000), [EndpointEvent::Opened(id)]);
+    fill(&rig, AgentKind::Sender);
+    for now in [3000, 4000] {
+        assert_eq!(rig.poll(now), []);
+    }
+    for now in [5000, 5099] {
+        rig.ask(Call::Retire, id).unwrap_err();
+        assert_eq!(rig.poll(now), []);
+    }
+    // Another publication holds it again.
+    assert_eq!(rig.poll(6000), []);
+    for now in [7000, 7099] {
+        rig.ask(Call::Retire, id).unwrap_err();
+        assert_eq!(rig.poll(now), []);
+    }
+}
+
+/// A reset that waits for its interval waits for the clock and not for an
+/// agent: its bound begins when the interval is over.
+#[test]
+fn the_interval_of_a_reset_is_not_part_of_the_bound() {
+    use crate::agents::endpoints::RESET_BACKOFF_MIN;
+    let mut backend = Local::new();
+    backend.detach_bound = Some(BOUND);
+    let mut rig = Rig::with(backend, small());
+    let (id, _observer) = rig.open();
+    assert_eq!(rig.turn(0), [EndpointEvent::Opened(id)]);
+    want(&mut rig, Call::Reset, id, true);
+    assert_eq!(rig.poll(0), []);
+    // Reset at 0, and attached again but for the answers.
+    assert_eq!(rig.turn(0), []);
+    assert!(rig.links.sender.post_event(AgentEvent::ResetRequested {
+        endpoint: id,
+        standing: Some(BackendEpoch::FIRST.next().unwrap()),
+    }));
+    for now in [1, 1000, RESET_BACKOFF_MIN, RESET_BACKOFF_MIN + 99] {
+        assert_eq!(rig.poll(now), [], "{now}");
+    }
+    let events = rig.poll(RESET_BACKOFF_MIN + 100);
+    assert!(
+        matches!(events[..], [EndpointEvent::Failed { .. }]),
+        "{events:?}"
+    );
+}
+
+/// The seats of a reopened endpoint wait for room in the rings. A retirement
+/// meanwhile has the bound, and the seats go with the endpoint.
+#[test]
+fn a_reopened_endpoint_without_room_fails_at_the_bound() {
+    let mut backend = Local::new();
+    backend.detach_bound = Some(BOUND);
+    let mut rig = Rig::with(backend, small());
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    rig.ask(Call::Reset, id).unwrap();
+    rig.work(AgentKind::Sender);
+    rig.work(AgentKind::Receiver);
+    fill(&rig, AgentKind::Sender);
+    for now in [0, 1000, 2000] {
+        assert_eq!(rig.poll(now), [], "nobody wants it back");
+    }
+    for now in [3000, 3099] {
+        rig.ask(Call::Retire, id).unwrap_err();
+        assert_eq!(rig.poll(now), []);
+    }
+    rig.ask(Call::Retire, id).unwrap_err();
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::DetachBound {
+            agent: AgentKind::Sender,
+            bound: BOUND,
+        },
+    };
+    assert_eq!(rig.poll(3100), [failed]);
+    assert_eq!(observer.live_descriptors(), 0);
+    rig.open_after(AgentKind::Sender);
 }
 
 /// A stop goes round the endpoints that are not done, all at once (ADR-0145

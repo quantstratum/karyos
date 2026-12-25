@@ -125,6 +125,9 @@ pub enum CopyMode {
 pub enum QueueAssignment {
     /// Sockets do not choose NIC queues.
     KernelSelected,
+    /// Unstable until R-CORE-26. The backend gives each endpoint its queues
+    /// itself, for example those of a port that it drives.
+    BackendAssigned,
 }
 
 /// The observation points an endpoint supports.
@@ -194,7 +197,8 @@ pub struct CapabilitySnapshot {
     pub local: SocketAddr,
     /// Index of the interface owning `local`; `None` for a wildcard.
     pub interface: Option<u32>,
-    /// Sockets do not choose NIC queues: `KernelSelected`.
+    /// Sockets do not choose NIC queues: `KernelSelected`. A backend with
+    /// queues of its own: `BackendAssigned`.
     pub queue_assignment: QueueAssignment,
     /// The datagram limit in bytes.
     pub max_datagram: u16,

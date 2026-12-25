@@ -84,6 +84,8 @@ pub trait Backend: 'static {
     /// [`OpenError::Os`] with `EADDRINUSE`
     /// ([`OpenError::address_in_use`]), and nothing else is: only for that
     /// error does the driver try a reopen again or call an add retryable.
+    /// Without a free queue or port the error is [`OpenError::NoCapacity`],
+    /// also while another endpoint is about to give one back.
     fn open(
         &mut self,
         request: &EndpointRequest,
@@ -106,6 +108,15 @@ pub trait Backend: 'static {
     /// Resets a joined endpoint, one step at a time: pending items come back
     /// in `report` with `ReturnReason::Reset`. The driver gives an empty
     /// report and empties it after every call.
+    ///
+    /// An item that a flush reported `Submitted`, and whose release the backend
+    /// has seen by now, also after [`Seat::close`], was sent: no report has it
+    /// again. One without that evidence comes back as
+    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown) when the
+    /// device under it ends with the reset. When the device goes on, for example
+    /// because other endpoints use the same port, the report may leave such an
+    /// item out instead: it can still leave, as from the send buffer of a
+    /// socket. The driver waits for no entry of a submitted item.
     ///
     /// # Errors
     ///
@@ -171,7 +182,7 @@ pub trait Backend: 'static {
         true
     }
 
-    /// How long the driver waits for a half that it called back, for a reset,
+    /// How long the driver waits for a half that it wants back, for a reset,
     /// a retirement or because the other half failed; then the endpoint fails
     /// for good. `None`, the default, waits without a bound. The driver asks
     /// once, when it starts.
@@ -181,13 +192,18 @@ pub trait Backend: 'static {
     /// and one that jumps ahead counts. A half that arrived in time is served
     /// first, however late the duty cycle is. The endpoint fails at the earliest
     /// in the duty cycle after that first one, also with a bound of zero. In
-    /// Shared mode the agents have run by then, so zero suits that mode alone. A
-    /// half whose agent has no room for the call yet has no bound until then.
+    /// Shared mode the agents have run by then, so zero suits that mode alone.
+    ///
+    /// The time also counts while the agent has no room for the call, or has not
+    /// opened its seat yet. Once there is room and the call is out, the count
+    /// starts again, so the wait can be twice the bound. An agent that is only
+    /// slow to open a seat, of an endpoint that nobody wants back, has no bound.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
-    /// use the half, and drops what [`Seat::close`] gives back later. So
-    /// [`open`](Self::open) refuses what the old half still uses. A seat that
-    /// its agent never opens has no bound.
+    /// use the half or open the seat. It calls the half back as soon as it can,
+    /// and drops what [`Seat::close`] gives back then. So
+    /// [`open`](Self::open) refuses what the old half still uses, and what an
+    /// old seat still needs unless that seat no longer opens.
     #[must_use]
     fn detach_bound(&self) -> Option<Duration> {
         None
@@ -241,9 +257,12 @@ pub trait Seat: Send + 'static {
     /// dropped without this call closes too and gives nothing back.
     ///
     /// After this call nobody asks a TX half for completions
-    /// ([`TxBackend::poll_completions`]) any more. What was still in flight
-    /// comes back in the report of [`Backend::reset`] or [`Backend::retire`],
-    /// and [`Progress::NotYet`] gives the device the time for it.
+    /// ([`TxBackend::poll_completions`]) any more. The backend looks for the
+    /// release of what was still in flight itself, in [`Backend::reset`] or
+    /// [`Backend::retire`], and [`Progress::NotYet`] gives the device the time
+    /// for it. A frame whose release is seen by then is not reported. Only one
+    /// without that evidence is, as
+    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
     ///
     /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
     /// live, and other threads can be receiving on them. The driver does not
