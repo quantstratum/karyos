@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Code that linked crates adapted from others without a copyright line (karyos#1559).
+# Format: crate<TAB>version<TAB>file<TAB>origin<TAB>terms<TAB>note
+aes	0.9.4	src/backends/fixslice/mod.rs	Alexandre Adomnicai (https://eprint.iacr.org/2020/1123.pdf)	MIT (relicensed as Apache-2.0 OR MIT with permission)	Comment names original C author and licence without the word copyright
+sha2	0.11.1	src/sha256/aarch64_sha2.rs, src/sha512/aarch64_sha3.rs	Mbed TLS (TrustedFirmware-A / ARM Limited)	Apache-2.0 (sha2 is MIT OR Apache-2.0)	aarch64 only; comment says adapted from mbedtls without a copyright line
+tracing-subscriber	0.3.23	src/registry/extensions.rs	hyperium/http (src/extensions.rs)	MIT OR Apache-2.0 (tracing-subscriber is MIT)	karyosd only; comment cites hyperium/http without a copyright line
+rustix	1.1.6	src/types.rs, src/path/arg.rs	rust-lang/libc and Rust standard library	MIT OR Apache-2.0	src/types.rs copied from rust-lang/libc; src/path/arg.rs adapted from Rust std
+libc	0.2.190	src/unix/linux_like/mod.rs:1727	torvalds/linux (rust/kernel/ioctl.rs)	MIT OR Apache-2.0 (mechanical translation of Linux UAPI ioctl bitfield macros)	Comment cites Linux kernel ioctl.rs; _IOC constants/macros derive from Linux UAPI ABI

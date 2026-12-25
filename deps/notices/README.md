@@ -44,16 +44,17 @@ that the manifest names, if any.
 ## Notices in source files
 
 A crate can hold code of others whose notice is only in a comment of a source
-file. Every comment that names a copyright holder or holds a permission text is
-copied, whole and once, from the crates and from the standard library. The
-sources read are those of the whole package but its `tests`, `benches` and
-`examples`: some are not compiled for the target, and their notices are listed
-all the same. The comments are collected, not kept in a reviewed table, because
-a table repeats what the package of that version already says, is out of date
-at each new version, and holds only what a reviewer noticed. A notice that is
+file. Every comment that names a copyright holder, holds a permission text, or
+names an author and a licence without the word copyright is copied, whole and
+once, from the crates and from the standard library, keeping conditions that
+blank lines split across adjacent comments. All source files of the package
+(including `tests`, `benches`, and `examples`) are read. The comments are
+collected, not kept in a reviewed table, because a table repeats what the
+package of that version already says, is out of date at each new version, and
+holds only what a reviewer noticed. Code adapted without a copyright line or
+licence phrase is recorded in `adapted.tsv` (karyos#1559). A notice that is
 not in a comment the script can read stops the release, so none is left out in
-silence. Code taken from others with no copyright line and no permission text
-cannot be found this way.
+silence.
 
 ## What stops a release
 
