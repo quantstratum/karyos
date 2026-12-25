@@ -277,7 +277,9 @@ fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
     let genuine = signed_abort(10, 11, GUARD_CLOSED);
     let inject = |rig: &mut Rig| -> (u64, u64, [u64; 3]) {
         rig.now += 300 * MS;
-        for _ in 0..3 {
+        // 20 rounds: enough for a SETUP+challenge handshake to finish before
+        // the allocation measurement, even when it starts at the first round.
+        for _ in 0..20 {
             let _ = counted_round(rig);
         }
         let opens = crate::wire_auth::crypto_opens();
