@@ -1626,7 +1626,7 @@ pub(crate) const SENDER_CELLS: [&str; 35] = [
 /// M2b), keyed by its stream's registration: datagrams and their bytes
 /// staged for sending (PAD and ABORTED records included), repair
 /// datagrams submitted, and NAKs received.
-pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
+pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network frames sent",
     "network bytes sent",
     "network retransmits",
@@ -1639,6 +1639,9 @@ pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
     // reached while the driver validates first, so a non-zero value is a
     // broken invariant, visible to the agent.
     "network rate policies refused",
+    // Status messages of a required receiver refused for another boot id
+    // (karyos#1605).
+    "network required boot changed",
     // Its sender gate's rate limiters (R-CORE-40, karyos#741), in
     // `GuardGate::rate_cells` order, all 0 without a gate: a gauge of
     // which buckets exist (bits `guard_gate::RATE_LIMITERS_*`), a gauge of
@@ -1661,7 +1664,7 @@ pub(crate) const PUBLICATION_CELLS: [&str; 18] = [
 
 /// The first of [`PUBLICATION_CELLS`]' rate cells, `GuardGate::rate_cells`'
 /// first word.
-pub(crate) const PUBLICATION_RATE_CELLS: usize = 6;
+pub(crate) const PUBLICATION_RATE_CELLS: usize = 7;
 
 /// The [`PUBLICATION_CELLS`] that are gauges of a rate policy, not counts
 /// (karyos#741): which buckets exist, the version applied, and each

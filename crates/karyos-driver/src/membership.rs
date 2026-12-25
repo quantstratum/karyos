@@ -528,6 +528,9 @@ pub struct Membership {
     required_sources_joined: Vec<bool>,
     /// Whether each one's missing join was counted (parallel).
     required_sources_reported: Vec<bool>,
+    /// The receiver that joined at each required destination, kept after
+    /// its binding or entry is gone (karyos#1605).
+    required_sources_receiver: Vec<Option<Receiver>>,
     tags: Vec<(u64, u64)>,
     sent_high: [u64; MAX_LANES],
     created: u64,
@@ -607,6 +610,7 @@ impl Membership {
             required_sources: Vec::new(),
             required_sources_joined: Vec::new(),
             required_sources_reported: Vec::new(),
+            required_sources_receiver: Vec::new(),
             tags: roles.tags.to_vec(),
             sent_high: [0; MAX_LANES],
             created: now,
@@ -635,6 +639,7 @@ impl Membership {
         self.required_sources = sources.to_vec();
         self.required_sources_joined = vec![false; sources.len()];
         self.required_sources_reported = vec![false; sources.len()];
+        self.required_sources_receiver = vec![None; sources.len()];
     }
 
     /// Whether an active member bound to `source` is live at `now`: a
@@ -809,7 +814,7 @@ impl Membership {
                 }
             }
         }
-        if required && self.other_boot(receiver).is_some() {
+        if self.boot_changed(receiver, key.source) {
             return Err(self.reject(StatusRejected::BootChanged));
         }
         let pending = self
@@ -920,7 +925,7 @@ impl Membership {
                 _ => found = None,
             }
         }
-        if found.is_none() && required && self.other_boot(sm.receiver).is_some() {
+        if found.is_none() && self.boot_changed(sm.receiver, key.source) {
             return Err(StatusRejected::BootChanged);
         }
         let joining =
@@ -1110,7 +1115,7 @@ impl Membership {
                 _ => found = None,
             }
         }
-        if found.is_none() && required && self.other_boot(sm.receiver).is_some() {
+        if found.is_none() && self.boot_changed(sm.receiver, source) {
             return Err(StatusRejected::BootChanged);
         }
         let joining =
@@ -1214,10 +1219,15 @@ impl Membership {
             {
                 *joined = true;
             }
-            if let Some(at) = self.required_sources.iter().position(|r| *r == source)
-                && let Some(joined) = self.required_sources_joined.get_mut(at)
-            {
-                *joined = true;
+            if let Some(at) = self.required_sources.iter().position(|r| *r == source) {
+                if let Some(joined) = self.required_sources_joined.get_mut(at) {
+                    *joined = true;
+                }
+                if let Some(known) = self.required_sources_receiver.get_mut(at)
+                    && known.is_none()
+                {
+                    *known = Some(sm.receiver);
+                }
             }
             self.event(MemberEvent::Joined {
                 member,
@@ -1671,6 +1681,21 @@ impl Membership {
         self.entries
             .iter()
             .position(|e| e.state != State::Free && e.receiver == receiver)
+    }
+
+    /// Whether `receiver` from `source` has another boot id than a
+    /// required receiver already known: by `receiver_id` across the table,
+    /// or by `source` against the receiver that joined at that endpoint
+    /// (karyos#1605).
+    fn boot_changed(&self, receiver: Receiver, source: SocketAddr) -> bool {
+        if self.is_required(receiver.receiver_id) && self.other_boot(receiver).is_some() {
+            return true;
+        }
+        self.required_sources
+            .iter()
+            .position(|r| *r == source)
+            .and_then(|at| self.required_sources_receiver.get(at).copied().flatten())
+            .is_some_and(|joined| joined.receiver_boot_id != receiver.receiver_boot_id)
     }
 
     /// An entry of `receiver`'s id with another boot id.

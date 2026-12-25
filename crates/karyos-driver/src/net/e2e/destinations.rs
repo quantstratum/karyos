@@ -1488,3 +1488,282 @@ fn test_multi_destination_isolation_tagged_stopped_optional_is_removed() {
     assert_eq!(removed[0].destination, addresses[0]);
     assert_eq!(removed[0].reason, RemovalReason::Slow);
 }
+
+fn boot_changed_cell(driver: &EmbeddedDriver, stream: u64) -> Vec<u64> {
+    super::cells(driver, "network required boot changed")
+        .into_iter()
+        .filter(|(_, keys)| keys.stream == stream)
+        .map(|(value, _)| value)
+        .collect()
+}
+
+/// #1605: with default receiver ids and with the same configured
+/// `ReceiverIdentity`, a publication whose required destination joins last
+/// or whose destinations are all required sends to all without waiting for
+/// a timeout, under no fc, min, max and tagged, with zero boot-changed
+/// refusals.
+#[test]
+fn required_destinations_sharing_id_send_without_timeout() {
+    use crate::membership::ReceiverIdentity;
+
+    let cases = [
+        (None, Strategy::Min, 0u64),
+        (Some(FlowControl::Min), Strategy::Min, 0),
+        (Some(FlowControl::Max), Strategy::Max, 0),
+        (Some(FlowControl::Tagged(9)), Strategy::Tagged(9), 9),
+    ];
+    for (fc, strategy, tag) in cases {
+        for shared_id in [None, Some(77u64)] {
+            if tag != 0 && shared_id.is_none() {
+                continue;
+            }
+            for all_required in [false, true] {
+                let mut a = driver(ThreadingMode::Shared);
+                let mut r0_drv = driver(ThreadingMode::Shared);
+                let mut r1_drv = driver(ThreadingMode::Shared);
+                for drv in [&mut r0_drv, &mut r1_drv] {
+                    let sub_ch = channel(ANY_PORT, false);
+                    match shared_id {
+                        Some(id) => {
+                            let identity = ReceiverIdentity {
+                                receiver_id: std::num::NonZeroU64::new(id).unwrap(),
+                                group_tag: tag,
+                            };
+                            let _ = drv
+                                .add_network_subscription_as(10, &sub_ch, identity)
+                                .unwrap();
+                        }
+                        None => {
+                            let _ = drv.add_network_subscription(10, &sub_ch).unwrap();
+                        }
+                    }
+                }
+                let addresses = [bound(&r0_drv, 10), bound(&r1_drv, 10)];
+                let mut receivers = [r0_drv, r1_drv];
+                let mut ch = destinations(&addresses, false);
+                ch.flow_control = fc;
+                let roles = (tag != 0 || shared_id.is_some()).then(|| PublicationRoles {
+                    strategy,
+                    required: Vec::new(),
+                    tags: if tag != 0 {
+                        vec![(shared_id.unwrap_or(1), tag)]
+                    } else {
+                        Vec::new()
+                    },
+                });
+                let required = if all_required {
+                    &addresses[..]
+                } else {
+                    &addresses[1..]
+                };
+                let publication = a
+                    .add_network_publication_with_destinations(
+                        aggregate(10, 3, 1),
+                        &ch,
+                        roles,
+                        required,
+                    )
+                    .unwrap();
+                let mut images = [None; 2];
+                // Pump only receiver 0 first so it joins before the required
+                // destination at [1].
+                pump(&mut [&mut a, &mut receivers[0]], |drivers| {
+                    images[0] = drivers[1].network_image(10, 3);
+                    images[0].is_some()
+                });
+                let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+                    .chain(receivers.iter_mut())
+                    .collect();
+                pump(&mut all, |drivers| {
+                    images[1] = drivers[2].network_image(10, 3);
+                    images[1].is_some()
+                });
+                let mut r0 = receivers[0]
+                    .subscribe_aggregate(images[0].as_ref().unwrap(), Role::Required)
+                    .unwrap();
+                let mut r1 = receivers[1]
+                    .subscribe_aggregate(images[1].as_ref().unwrap(), Role::Required)
+                    .unwrap();
+                let mut lane = a
+                    .publication(publication.lane(Lane::ZERO).unwrap())
+                    .unwrap();
+                let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+                    .chain(receivers.iter_mut())
+                    .collect();
+                let mut sent = 0u32;
+                let mut seen = [0u32; 2];
+                pump(&mut all, |_| {
+                    while sent < 16 {
+                        if matches!(
+                            lane.offer(&sent.to_le_bytes()).unwrap(),
+                            OfferOutcome::Accepted { .. }
+                        ) {
+                            sent += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for (reader, count) in [&mut r0, &mut r1].into_iter().zip(&mut seen) {
+                        let _ = reader.poll(
+                            |bytes, _, _| {
+                                let value = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                                assert_eq!(value, *count);
+                                *count += 1;
+                            },
+                            BUDGET,
+                        );
+                    }
+                    seen == [16, 16]
+                });
+                assert_eq!(
+                    boot_changed_cell(&a, publication.registration()),
+                    [0],
+                    "fc={fc:?} shared_id={shared_id:?} all_required={all_required}"
+                );
+            }
+        }
+    }
+}
+
+/// #1605: a required receiver that restarts with a new boot id at its
+/// endpoint is still refused, with a default id and with a configured id,
+/// also after its old binding expired, and the CnC counter grows; a
+/// receiver required by its id is also refused from another endpoint.
+#[test]
+fn required_restart_is_refused_and_counted_in_cnc() {
+    use crate::membership::ReceiverIdentity;
+    use karyos_protocol::cnc::NetworkAdmission;
+
+    for shared_id in [None, Some(77u64)] {
+        let mut a = super::fast_driver(ThreadingMode::Shared);
+        let mut r0 = super::fast_driver(ThreadingMode::Shared);
+        let mut r1 = super::fast_driver(ThreadingMode::Shared);
+        for receiver in [&mut r0, &mut r1] {
+            let sub_ch = channel(ANY_PORT, false);
+            match shared_id {
+                Some(id) => {
+                    let identity = ReceiverIdentity {
+                        receiver_id: std::num::NonZeroU64::new(id).unwrap(),
+                        group_tag: 0,
+                    };
+                    let _ = receiver
+                        .add_network_subscription_as(10, &sub_ch, identity)
+                        .unwrap();
+                }
+                None => {
+                    let _ = receiver.add_network_subscription(10, &sub_ch).unwrap();
+                }
+            }
+        }
+        let addresses = [bound(&r0, 10), bound(&r1, 10)];
+        let mut receivers = vec![r0, r1];
+        let roles = shared_id.map(|_| PublicationRoles {
+            strategy: Strategy::Min,
+            required: Vec::new(),
+            tags: Vec::new(),
+        });
+        let publication = a
+            .add_network_publication_with_destinations(
+                aggregate(10, 3, 1),
+                &destinations(&addresses, false),
+                roles,
+                &addresses[..1],
+            )
+            .unwrap();
+        let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .collect();
+        pump(&mut all, |drivers| {
+            drivers[0].network_publication_admission(&publication) == Some(NetworkAdmission::Open)
+        });
+        assert_eq!(boot_changed_cell(all[0], publication.registration()), [0]);
+
+        // Drop the required receiver and wait for its old binding to expire.
+        let old = receivers.remove(0);
+        drop(old);
+        let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .collect();
+        pump(&mut all, |drivers| {
+            drivers[0].network_publication_admission(&publication)
+                == Some(NetworkAdmission::LostRequired)
+        });
+
+        // Restart a receiver at the required endpoint: refused and counted.
+        let mut restarted = super::fast_driver(ThreadingMode::Shared);
+        let sub_ch = channel(addresses[0], false);
+        match shared_id {
+            Some(id) => {
+                let identity = ReceiverIdentity {
+                    receiver_id: std::num::NonZeroU64::new(id).unwrap(),
+                    group_tag: 0,
+                };
+                let _ = restarted
+                    .add_network_subscription_as(10, &sub_ch, identity)
+                    .unwrap();
+            }
+            None => {
+                let _ = restarted.add_network_subscription(10, &sub_ch).unwrap();
+            }
+        }
+        receivers.insert(0, restarted);
+        let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .collect();
+        pump(&mut all, |drivers| {
+            boot_changed_cell(drivers[0], publication.registration())[0] > 0
+        });
+        assert_eq!(
+            all[0].network_publication_admission(&publication),
+            Some(NetworkAdmission::LostRequired)
+        );
+    }
+
+    // A receiver required by its id is still refused after a restart from
+    // another endpoint.
+    let mut a = super::fast_driver(ThreadingMode::Shared);
+    let mut r0 = super::fast_driver(ThreadingMode::Shared);
+    let reserved = Reserved::new(1);
+    let id_88 = ReceiverIdentity {
+        receiver_id: std::num::NonZeroU64::new(88).unwrap(),
+        group_tag: 0,
+    };
+    let _ = r0
+        .add_network_subscription_as(10, &channel(ANY_PORT, false), id_88)
+        .unwrap();
+    let addresses = [bound(&r0, 10), reserved.at(0)];
+    let mut receivers = vec![r0];
+    let roles = PublicationRoles {
+        strategy: Strategy::Min,
+        required: vec![88],
+        tags: Vec::new(),
+    };
+    let publication = a
+        .add_network_publication_with_destinations(
+            aggregate(10, 3, 1),
+            &destinations(&addresses, false),
+            Some(roles),
+            &[],
+        )
+        .unwrap();
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        drivers[0].network_publication_admission(&publication) == Some(NetworkAdmission::Open)
+    });
+    let old = receivers.remove(0);
+    drop(old);
+    drop(reserved);
+    let mut restarted = super::fast_driver(ThreadingMode::Shared);
+    let _ = restarted
+        .add_network_subscription_as(10, &channel(addresses[1], false), id_88)
+        .unwrap();
+    receivers.push(restarted);
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        boot_changed_cell(drivers[0], publication.registration())[0] > 0
+    });
+}

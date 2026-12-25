@@ -67,8 +67,10 @@ impl PublicationRoles {
 /// A subscription's receiver identity (MC-1, MC-2): the configured
 /// `receiver_id` its images name in every RB block, stable across
 /// restarts, and the `group_tag` their SMs declare (0 for none). Without
-/// one an image names a `receiver_id` derived from its slot
-/// (`EmbeddedDriver::add_network_subscription_as`; owner item 7).
+/// one an image names a `receiver_id` derived from its slot and
+/// generation, which is only unique within one driver and not between
+/// drivers or hosts (`EmbeddedDriver::add_network_subscription_as`;
+/// owner item 7, karyos#1605).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReceiverIdentity {
     /// The configured receiver id.

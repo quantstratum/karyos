@@ -1403,3 +1403,91 @@ fn would_accept_decides_as_status_does() {
         }
     }
 }
+
+/// #1605: a destination required by its endpoint compares the boot id only
+/// with the receiver that joined at that endpoint, keeps that receiver
+/// known after its binding is gone, and leaves id-required receivers on
+/// the cross-endpoint rule.
+#[test]
+fn required_source_tracks_its_own_boot_across_binding_loss() {
+    let source_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+    let source_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+    let source_c: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+    let key_at = |r: Receiver, source: SocketAddr| SmKey {
+        receiver: r,
+        identity: identity(1),
+        alias: alias(),
+        endpoint: crate::agents::EndpointId(1),
+        source,
+    };
+
+    let mut table = table(
+        config(1),
+        &Roles {
+            required: &[42],
+            tags: &[],
+        },
+    );
+    table.set_required_sources(&[source_b]);
+
+    // Optional receiver (id 1, boot 1) joins at source_a; required receiver
+    // (id 1, boot 2) at source_b shares the same receiver_id and still joins.
+    let opt = receiver(1, 1);
+    let req_b = receiver(1, 2);
+    assert!(matches!(
+        table.status(&key_at(opt, source_a), &sm_from(opt, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert!(matches!(
+        table.status(&key_at(req_b, source_b), &sm_from(req_b, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert_eq!(table.counters().boot_changed, 0);
+
+    // Another boot at source_b is refused (even with a different default id),
+    // also after req_b's binding is gone and its entry expired.
+    let restart_b = receiver(9, 3);
+    assert_eq!(
+        table.expect(&key_at(restart_b, source_b), &[0], 1),
+        Err(StatusRejected::BootChanged)
+    );
+    assert_eq!(
+        table.would_accept(
+            &key_at(restart_b, source_b),
+            &sm_from(restart_b, 0, &[(0, 100)]),
+            1
+        ),
+        Err(StatusRejected::BootChanged)
+    );
+    assert_eq!(table.binding_gone(&key_at(req_b, source_b), 2), Gone::Lost);
+    assert_eq!(
+        table.status(
+            &key_at(restart_b, source_b),
+            &sm_from(restart_b, 0, &[(0, 100)]),
+            3
+        ),
+        StatusOutcome::Rejected(StatusRejected::BootChanged)
+    );
+    assert_eq!(table.counters().boot_changed, 2);
+
+    // A receiver required by its id (42) keeps the cross-endpoint rule.
+    let req_id = receiver(42, 10);
+    let req_id_other_boot = receiver(42, 11);
+    assert!(matches!(
+        table.status(
+            &key_at(req_id, source_a),
+            &sm_from(req_id, 0, &[(0, 100)]),
+            4
+        ),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert_eq!(
+        table.status(
+            &key_at(req_id_other_boot, source_c),
+            &sm_from(req_id_other_boot, 0, &[(0, 100)]),
+            5
+        ),
+        StatusOutcome::Rejected(StatusRejected::BootChanged)
+    );
+    assert_eq!(table.counters().boot_changed, 3);
+}

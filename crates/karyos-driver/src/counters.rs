@@ -111,8 +111,8 @@
 //! keyed by its stream's registration (key0; lane, kind and participant
 //! 0) and written the same way by its agent. Publication: `network frames
 //! sent`, `network bytes sent`, `network retransmits`, `network naks
-//! received`, `network admission` (a gauge) and `network rate policies
-//! refused`, then its sender gate's rate limiters (R-CORE-40, karyos#741;
+//! received`, `network admission` (a gauge), `network rate policies
+//! refused` and `network required boot changed`, then its sender gate's rate limiters (R-CORE-40, karyos#741;
 //! all 0 without a guard's gate): `network rate limiters`, a gauge of
 //! which buckets exist (bit 1 the publication's, 2 its byte limit, 4 the
 //! control reserve's, 8 its byte limit), `network rate policy version`, a
@@ -131,7 +131,7 @@
 //! runs without cells, never retried. They are freed when the publication
 //! is removed, the image retires or the network closes; cells still in
 //! flight to the receiver at the close are left pending release, which
-//! the allocator reuses. Size the region for 18 cells per network
+//! the allocator reuses. Size the region for 19 cells per network
 //! publication and 3 per image on top of the rest.
 //!
 //! Position cells (`quantstratum-docs: karyos/design/observability-and-tools.md`,
