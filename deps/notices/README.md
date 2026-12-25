@@ -67,21 +67,30 @@ version of a crate: another version needs its own review.
 
 The script looks for comments that say so, "taken from" and the like with an
 address, a file or a known name, in the crates and not in the standard library.
-It refuses a file with such a comment, without a copyright notice, that has no
-row in `adapted.tsv` and none in `remarks.tsv`, which says why a file needs
-none. So a row that is dropped is noticed, except one of two rows for the same
-file. A remark in other words is not found: the review of a new version still
-reads the sources.
+It refuses such a comment, when it has no copyright notice itself, unless a row
+of `adapted.tsv` for its file quotes words of it, or one of `remarks.tsv`, which
+says why it needs none. So a row that is dropped is noticed, and so is a second
+remark in a file that has a row. One comment with two remarks counts once, and a
+remark in other words is not found: the review of a new version still reads the
+sources. A `//` remark after code on the same line is not seen either.
 
 What is known and open:
 
+- The row of `libc` names a file of the Linux kernel, from which libc says that
+  it adapted the code of five functions. The first line of that file is
+  "SPDX-License-Identifier: GPL-2.0". The row says so and states no licence for
+  the five functions. What follows from it is not decided here.
 - `sha2` says of two files, compiled for aarch64 only, that they are adapted
-  from mbedtls. Their rows say that and no more: the version and the terms of
-  the original have not been read yet.
-- The row of `libc` names a file of the Linux kernel. The terms of that file
-  have not been read, and the row says only what the comment and the code are.
-- The row of `once_cell` for `sptr` gives no licence: that of `sptr` has not
-  been read.
+  from mbedtls, and names no version. They were compared with mbedtls 3.2.1: the
+  rounds are the same steps in the same order. The rows take the licence of that
+  version, Apache-2.0. Other versions of mbedtls have not been read.
+- The rows of `curve25519-dalek` give no licence. The authors of Ed25519 say
+  that their software is in the public domain, on a page that does not name
+  `ref10`. The page with the points of low order says so of its library, and
+  not of itself.
+- The row of `once_cell` for `sptr` has the licence that the `Cargo.toml` of
+  `sptr` 0.3.2 names. Its repository has no licence text, so there is none to
+  copy, and no copyright holder to name.
 
 ## What stops a release
 
@@ -90,9 +99,9 @@ What is known and open:
   with a licence outside the list above, or from another source than crates.io.
 - A crate with rows in `adapted.tsv` for other versions only, or a row there
   whose words are not in the file it names.
-- A source file that says that its code came from others, without a notice and
-  without a row in `adapted.tsv` or `remarks.tsv`, or a row of `remarks.tsv`
-  for a file that does not say so.
+- A comment that says that code came from others, without a notice in it and
+  without a row in `adapted.tsv` or `remarks.tsv` that quotes it, or a row of
+  `remarks.tsv` that quotes no such comment.
 - A shared library without a row in `libraries.tsv`, or a row without a licence
   for a system other than macOS.
 - A Rust version without its `rust-std` file, or a crate in its standard
@@ -105,7 +114,10 @@ What is known and open:
 `make release-notices-check`, a part of `make pre-push`, checks the crates of
 every artifact and target, so that a dependency without a text fails in the
 pull request that adds it. It also refuses a row of `adapted.tsv` or
-`remarks.tsv` for a crate that no artifact links.
+`remarks.tsv` for a crate that no artifact links, and a `rust-std` file that is
+not what the script writes now. That comparison needs the `rust-src` component:
+without it the check says that it was not made, which is not a pass, and with
+`REQUIRE_RUST_SRC=1` it refuses. CI installs the component and sets that.
 
 ## Changing it
 

@@ -81,9 +81,10 @@ struct Control {
 }
 
 impl Control {
-    /// The receiver's side: accepts the publisher's connection at `at`.
-    fn accept(at: SocketAddr) -> Self {
-        let listener = TcpListener::bind(at).unwrap();
+    /// The receiver's side: accepts the publisher's connection on
+    /// `listener`.
+    fn accept(listener: &TcpListener) -> Self {
+        let at = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + WAIT;
         loop {
@@ -583,7 +584,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         (verify.verifiers > 0).then_some(usize::from(verify.verifiers)),
         "the pool runs"
     );
-    let mut control = Control::accept(split.control);
+    let mut control = Control::accept(&TcpListener::bind(split.control).unwrap());
     let deadline = Instant::now() + WAIT;
     while rig.events.is_empty() {
         assert!(Instant::now() < deadline, "no image installed");
@@ -1011,9 +1012,8 @@ fn cpu_lists_name_their_cpus() {
 fn control_lines_carry_the_counts_of_both_sides() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
-    drop(listener);
     let receiving = std::thread::spawn(move || {
-        let mut control = Control::accept(at);
+        let mut control = Control::accept(&listener);
         let line = control.wait("end", std::thread::yield_now);
         control.send("done delivered=7 forged_received=3 samples=11");
         line
