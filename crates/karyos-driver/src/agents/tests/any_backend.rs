@@ -306,6 +306,10 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     ) -> Result<Seats<Self>, OpenError> {
         self.calls.note(Call::Reopen);
         endpoint.began = None;
+        let busy = self.device.lock().unwrap().busy;
+        if let Some((Call::Reopen, Err(error))) = busy {
+            return Err(error);
+        }
         let seats = self.sockets.reopen(&mut endpoint.held, request)?;
         Ok(self.seats(seats))
     }
@@ -744,6 +748,28 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
         assert_eq!(rig.stop(), usize::from(call == Call::Reset), "{call:?}");
         assert_eq!(observer.live_descriptors(), 0, "{call:?}");
     }
+}
+
+/// A reopen that finds no free queue is not tried again, as one that finds its
+/// address in use is: the endpoint fails at once.
+#[test]
+fn a_reopen_without_a_free_queue_fails_the_endpoint() {
+    let backend = Local::new();
+    let (device, calls) = (Arc::clone(&backend.device), backend.calls.clone());
+    let mut rig = Rig::new(backend);
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    device.lock().unwrap().busy = Some((Call::Reopen, Err(OpenError::NoCapacity)));
+    rig.ask(Call::Reset, id).unwrap();
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::Open(OpenError::NoCapacity),
+    };
+    assert_eq!(rig.next(), failed);
+    assert_eq!(calls.threads(Call::Reopen).len(), 1);
+    assert_eq!(rig.endpoints.counters().reopens_waited, 0);
+    assert!(rig.endpoints.is_empty());
+    assert_eq!(observer.live_descriptors(), 0);
 }
 
 /// The bound of a wait is the backend's: its error fails the endpoint for good,

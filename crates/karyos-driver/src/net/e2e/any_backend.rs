@@ -281,6 +281,32 @@ fn an_add_waits_for_a_failing_endpoint_to_go() {
     assert_ne!(next.endpoint(), first.endpoint());
 }
 
+/// An add that finds no free queue in the backend fails for good, also at an
+/// address that closed a moment ago, where an address in use is retryable.
+#[test]
+fn an_add_without_a_free_queue_is_final() {
+    let mut device = Arc::default();
+    let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+    let there = SocketAddr::new(LOOPBACK, 4001);
+    let net = driver.net.as_mut().unwrap();
+    net.release_send_endpoint(endpoint);
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    let in_use = OpenError::Os {
+        operation: "bind",
+        errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
+    };
+    for (error, answer) in [
+        (OpenError::NoCapacity, DriverError::NetworkEndpoint),
+        (in_use, DriverError::NetworkBusy),
+    ] {
+        device.lock().unwrap().busy = Some((Call::Open, Err(error)));
+        let refused = driver.add_network_subscription(11, &channel(there, true));
+        assert_eq!(refused.unwrap_err(), answer, "{error:?}");
+    }
+}
+
 /// A half that stays out past the bound, of an endpoint that had failed before,
 /// has one record of its own beside the one with the first error.
 #[test]

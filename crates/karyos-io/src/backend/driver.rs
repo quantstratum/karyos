@@ -84,6 +84,8 @@ pub trait Backend: 'static {
     /// [`OpenError::Os`] with `EADDRINUSE`
     /// ([`OpenError::address_in_use`]), and nothing else is: only for that
     /// error does the driver try a reopen again or call an add retryable.
+    /// Without a free queue or port the error is [`OpenError::NoCapacity`],
+    /// also while another endpoint is about to give one back.
     fn open(
         &mut self,
         request: &EndpointRequest,
