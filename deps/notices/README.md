@@ -72,7 +72,7 @@ of `adapted.tsv` for its file quotes words of it, or one of `remarks.tsv`, which
 says why it needs none. So a row that is dropped is noticed, and so is a second
 remark in a file that has a row. One comment with two remarks counts once, and a
 remark in other words is not found: the review of a new version still reads the
-sources.
+sources. A `//` remark after code on the same line is not seen either.
 
 What is known and open:
 
@@ -111,7 +111,8 @@ every artifact and target, so that a dependency without a text fails in the
 pull request that adds it. It also refuses a row of `adapted.tsv` or
 `remarks.tsv` for a crate that no artifact links, and a `rust-std` file that is
 not what the script writes now. That comparison needs the `rust-src` component:
-without it the check says that it was not made. CI installs it.
+without it the check says that it was not made, which is not a pass, and with
+`REQUIRE_RUST_SRC=1` it refuses. CI installs the component and sets that.
 
 ## Changing it
 

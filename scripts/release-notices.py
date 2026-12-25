@@ -5,7 +5,7 @@
 Usage:
   release-notices.py generate --artifact NAME --target TRIPLE --out FILE
                               (--binary FILE | --libraries NAME[,NAME...])
-  release-notices.py check
+  release-notices.py check [--require-rust-src]
   release-notices.py rust-std
 
 "generate" writes THIRD-PARTY-NOTICES.txt for one artifact. It reads what the
@@ -20,7 +20,8 @@ SHA-256 of the lines above it, which scripts/verify-release.sh compares.
 "check" does the same for every artifact and target, with every library of
 the tables, and writes nothing: a dependency without a text fails on the
 change that brings it in, not at the release. With the rust-src component it
-also compares the notices of the standard library with what "rust-std" prints.
+also compares the notices of the standard library with what "rust-std" prints;
+without it, it says that it did not, or refuses with --require-rust-src.
 
 "rust-std" prints deps/notices/rust-std-VERSION.txt for the toolchain in use,
 from its rust-src component. Run it, and review the result, when
@@ -532,13 +533,16 @@ def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str
     return recorded(root, "deps/notices/" + file, sha256)
 
 
-def check_rust_std(root: str, rustc: str) -> str:
+def check_rust_std(root: str, rustc: str, required: bool) -> str:
     """Refuse a rust-std file that is not what print_rust_std writes now: its
     SHA-256 does not say whether the patterns above have changed since."""
     version = run([rustc, "-V"], root).split()[1]
     sysroot = run([rustc, "--print", "sysroot"], root).strip()
     if not os.path.isdir(os.path.join(sysroot, "lib/rustlib/src/rust/library")):
-        return "rust-std-%s.txt NOT compared: no rust-src component (rustup component add rust-src)" % version
+        text = "rust-std-%s.txt NOT compared, not a pass: no rust-src component (rustup component add rust-src)" % version
+        if required:
+            raise Refusal(text)
+        return text
     if read(os.path.join(root, "deps/notices/rust-std-%s.txt" % version)) != print_rust_std(root, rustc):
         raise Refusal("deps/notices/rust-std-%s.txt is not the output of release-notices.py rust-std: write and review it again"
                       % version)
@@ -652,7 +656,9 @@ def main() -> int:
     which = generate.add_mutually_exclusive_group(required=True)
     which.add_argument("--binary")
     which.add_argument("--libraries")
-    commands.add_parser("check")
+    check = commands.add_parser("check")
+    # CI sets it: there a comparison that was not made is a failure.
+    check.add_argument("--require-rust-src", action="store_true")
     commands.add_parser("rust-std")
     args = parser.parse_args()
     try:
@@ -676,7 +682,7 @@ def main() -> int:
             for name, columns in (("adapted.tsv", 9), ("remarks.tsv", 5)):
                 for crate, version in sorted({(r[0], r[1]) for r in table(args.root, name, columns)} - linked_somewhere):
                     raise Refusal("deps/notices/%s: no artifact links %s %s" % (name, crate, version))
-            print("release-notices: %s" % check_rust_std(args.root, os.environ.get("RUSTC", "rustc")))
+            print("release-notices: %s" % check_rust_std(args.root, os.environ.get("RUSTC", "rustc"), args.require_rust_src))
         else:
             sys.stdout.write(print_rust_std(args.root, os.environ.get("RUSTC", "rustc")))
     except Refusal as e:

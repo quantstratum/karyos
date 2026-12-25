@@ -513,16 +513,20 @@ notices_tree
 sysroot="$(cd "$root" && rustc --print sysroot)"
 check_std() {
     sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv" "$tables/remarks.tsv"
-    env CARGO="$work/notices/cargo" RUSTC="$1" python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" check
+    env CARGO="$work/notices/cargo" RUSTC="$1" python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" check \
+        "${@:2}"
 }
 out="$(check_std "$work/notices/rustc" 2>&1)" || failures=$((failures + 1))
-if ! grep -q 'NOT compared: no rust-src component' <<<"$out"; then
+if ! grep -q 'NOT compared, not a pass: no rust-src component' <<<"$out"; then
     echo "FAIL: a check without rust-src does not say so: $out" >&2
     failures=$((failures + 1))
 fi
 notices_tree
+expect refuse "a check without the rust-src component that it requires" "NOT compared, not a pass: no rust-src component" \
+    check_std "$work/notices/rustc" --require-rust-src
+notices_tree
 if [ -d "$sysroot/lib/rustlib/src/rust/library" ]; then
-    expect ok "notices of the standard library as its sources give them" "" check_std "$sysroot/bin/rustc"
+    expect ok "notices of the standard library as its sources give them" "" check_std "$sysroot/bin/rustc" --require-rust-src
     notices_tree
     std_file="$tables/rust-std-$version.txt"
     old="$(shasum -a 256 "$std_file")"
