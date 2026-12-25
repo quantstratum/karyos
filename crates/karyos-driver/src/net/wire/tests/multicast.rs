@@ -274,14 +274,11 @@ fn loopback_multicast() -> Result<(), String> {
     }
 }
 
-/// A free UDP port for a test group.
+/// A free UDP port for a test group, outside the ephemeral range
+/// (karyos#520, [`crate::test_ports`]).
 #[cfg(target_os = "linux")]
 fn free_port() -> u16 {
-    std::net::UdpSocket::bind(SocketAddr::new(LOOPBACK, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    crate::test_ports::test_port()
 }
 
 /// The multicast channel of `channel` on `group`, default interface.

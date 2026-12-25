@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Unstable until R-CORE-26. What the driver asks of a backend beyond the
+//! data calls of [`TxBackend`] and [`RxBackend`] (`quantstratum-docs:
+//! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
+//! karyos#1566).
+//!
+//! The traits stand in this crate so that a backend in another crate does
+//! not depend on the driver. A [`Backend`] opens endpoints on the
+//! conductor's thread and gives a [`Seat`] for each half. A seat travels to
+//! the agent that will hold the half and opens it there, so a half need not
+//! be `Send`: [`TxHalf`] and [`RxHalf`] are the halves as the agents use
+//! them. The driver does not use the traits yet: it still names the sockets
+//! types.
+//!
+//! R-CORE-26 gives the backend contract a version. Until then a release may
+//! change every item here, so an implementation pins the exact version of
+//! this crate.
+
+mod capabilities;
+
+use std::net::SocketAddr;
+use std::num::NonZeroU16;
+use std::time::Duration;
+
+pub use capabilities::{
+    BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, Membership,
+    ObservationPoints, Platform, QueueAssignment,
+};
+
+use super::{
+    CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, TxBackend,
+    TxQueueConfig, TxQueueId, TxReport,
+};
+use crate::sockets::endpoint::{
+    DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_TX_SLOTS, EtfDrainError, MulticastConfig,
+};
+use crate::sockets::errqueue::ErrEntry;
+use crate::sockets::ops::{Errno, SharedRecv};
+
+/// Unstable until R-CORE-26. A backend as the driver's conductor uses it:
+/// one value for each driver, which opens, resets and retires endpoints.
+///
+/// **Thread.** Every method runs on the conductor's thread, and so does the
+/// drop of an endpoint. None waits: [`reset`](Self::reset) and
+/// [`retire`](Self::retire) answer [`Progress::NotYet`] instead. The value
+/// itself is made before the driver, where it may wait.
+///
+/// **Order.** [`open`](Self::open) gives two seats. Once both halves were
+/// closed, `join` takes what came back; then either `reset` until
+/// [`Progress::Done`] and `reopen`, which gives new seats, or `retire`
+/// until `Done`. A `reopen` that found its address in use may be tried
+/// again, with the same request or another one.
+///
+/// **Failure.** After any other error of `join`, `reset`, `reopen` or
+/// `retire` the driver drops the endpoint. It joins nothing when a half did
+/// not come back.
+///
+/// **Dropping is always safe.** The driver may drop an endpoint in any
+/// state, also while a half is out, and the backend while an agent still
+/// runs. It may drop a seat that was not opened, or what a seat gave back,
+/// on any thread. A backend keeps, and never reuses, what it cannot prove to
+/// be free.
+pub trait Backend: 'static {
+    /// What the conductor keeps of one endpoint.
+    type Endpoint: 'static;
+    /// The seat of the TX half.
+    type TxSeat: Seat<Half: TxHalf>;
+    /// The seat of the RX half.
+    type RxSeat: Seat<Half: RxHalf>;
+
+    /// Opens an endpoint for `request`, with the identity `instance`, which
+    /// the driver never gives again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OpenError`]; nothing stays open then. An address that an
+    /// older half may still use is refused.
+    fn open(
+        &mut self,
+        request: &EndpointRequest,
+        instance: InstanceId,
+    ) -> Result<(Self::Endpoint, Seats<Self>), OpenError>;
+
+    /// Takes back what the two halves of the endpoint's current epoch left.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::HalvesNotJoined`] for halves of another endpoint
+    /// or epoch; both are dropped.
+    fn join(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        tx: TxBack<Self>,
+        rx: RxBack<Self>,
+    ) -> Result<(), OpenError>;
+
+    /// Resets a joined endpoint, one step at a time: pending items come back
+    /// in `report` with `ReturnReason::Reset`. The driver gives an empty
+    /// report and empties it after every call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::HalvesNotJoined`] before the join,
+    /// [`OpenError::BoundExpired`] past the backend's own bound, or another
+    /// error of the backend. The backend never answers `Done` for what is
+    /// not done.
+    fn reset(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError>;
+
+    /// Opens an endpoint again after its reset, in the next epoch.
+    ///
+    /// A reopen that failed because the address is in use can be called
+    /// again, with the same request or another one. The endpoint stays
+    /// joined and closed meanwhile, and the failed call takes no epoch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenError::Retired`] when an endpoint of this backend never
+    /// opens again, [`OpenError::ResetIncomplete`] before the reset is done,
+    /// or the errors of [`open`](Self::open).
+    fn reopen(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        request: &EndpointRequest,
+    ) -> Result<Seats<Self>, OpenError>;
+
+    /// Retires a joined endpoint for good, one step at a time, as
+    /// [`reset`](Self::reset) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`reset`](Self::reset), and [`OpenError::ResetIncomplete`] while a
+    /// reset of the endpoint runs.
+    fn retire(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError>;
+
+    /// The backend's own control work, a bounded part per call: once in each
+    /// duty cycle, and once in each round of a stop. `now` is the driver
+    /// clock in nanoseconds; it can step back. `false` says that nothing is
+    /// left to serve, which ends the driver. The default has no such work.
+    #[must_use]
+    fn poll(&mut self, now: u64) -> bool {
+        let _ = now;
+        true
+    }
+
+    /// How long the driver waits for a half that it called back before the
+    /// endpoint fails; `None`, the default, waits without a bound.
+    #[must_use]
+    fn detach_bound(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Whether a datagram that arrives on the interface of one redundant
+    /// path never reaches the endpoint of another. With `false`, the
+    /// default, the driver refuses channels with redundant paths.
+    #[must_use]
+    fn isolates_paths(&self) -> bool {
+        false
+    }
+}
+
+/// Unstable until R-CORE-26. The place of one half: it travels to the
+/// thread of the agent that will hold the half, which the half itself never
+/// leaves.
+pub trait Seat: Send + 'static {
+    /// The half.
+    type Half: 'static;
+    /// What goes back to the conductor for [`Backend::join`].
+    type Back: Send + 'static;
+
+    /// Opens the half on the calling thread, without waiting. Other
+    /// endpoints of the agent wait meanwhile, so what the half needs comes
+    /// with the seat where that is possible.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`OpenError`]; the endpoint then fails for good.
+    fn open(self) -> Result<Self::Half, OpenError>;
+
+    /// Closes `half` on the thread that opened it, without waiting. A half
+    /// dropped without this call closes too and gives nothing back.
+    fn close(half: Self::Half) -> Self::Back;
+}
+
+/// Unstable until R-CORE-26. What the TX half of a backend gives back.
+pub type TxBack<B> = <<B as Backend>::TxSeat as Seat>::Back;
+
+/// Unstable until R-CORE-26. What the RX half of a backend gives back.
+pub type RxBack<B> = <<B as Backend>::RxSeat as Seat>::Back;
+
+/// Unstable until R-CORE-26. The seats of one epoch of an endpoint, and its
+/// capabilities, which the conductor needs before a half exists.
+#[derive(Debug)]
+pub struct Seats<B: Backend + ?Sized> {
+    /// The seat for the sender agent.
+    pub tx: B::TxSeat,
+    /// The seat for the receiver agent.
+    pub rx: B::RxSeat,
+    /// The capability snapshot of the epoch.
+    pub capabilities: CapabilitySnapshot,
+}
+
+/// Unstable until R-CORE-26. How far one call of [`Backend::reset`] or
+/// [`Backend::retire`] came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Progress {
+    /// The report is full: empty it and call again.
+    More,
+    /// Nothing more to do now: call again in the next duty cycle. The
+    /// backend bounds how long it answers this.
+    NotYet,
+    /// Finished.
+    Done,
+}
+
+/// Unstable until R-CORE-26. What the driver chooses for one endpoint;
+/// everything else is configuration of the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EndpointRequest {
+    /// The local address; port 0 lets the backend choose. A reopen names the
+    /// address that the endpoint had.
+    pub local: SocketAddr,
+    /// The multicast group, if any.
+    pub multicast: Option<MulticastConfig>,
+    /// The endpoint carries timed queues (ADR-0109). Unicast only.
+    pub etf_route: bool,
+    /// TX slots. The table sizes stay the same over a reopen.
+    pub tx_slots: NonZeroU16,
+    /// TX queues.
+    pub max_queues: NonZeroU16,
+    /// Routes.
+    pub max_routes: NonZeroU16,
+    /// Capabilities whose absence fails the open, the reopen or, for the
+    /// path MTU, the route.
+    pub require: CapabilitySet,
+}
+
+impl EndpointRequest {
+    /// Unstable until R-CORE-26. A unicast endpoint at `local` with the
+    /// default table sizes and no required capability.
+    #[must_use]
+    pub const fn new(local: SocketAddr) -> Self {
+        Self {
+            local,
+            multicast: None,
+            etf_route: false,
+            tx_slots: DEFAULT_TX_SLOTS,
+            max_queues: DEFAULT_MAX_QUEUES,
+            max_routes: DEFAULT_MAX_ROUTES,
+            require: CapabilitySet::EMPTY,
+        }
+    }
+}
+
+/// Unstable until R-CORE-26. The TX half of an endpoint as the sender agent
+/// uses it: the data calls of [`TxBackend`] and the routes and queues they
+/// need.
+///
+/// Every call runs on the thread of the agent that holds the half, and none
+/// waits.
+pub trait TxHalf: TxBackend {
+    /// The capability snapshot of the half's epoch.
+    #[must_use]
+    fn capabilities(&self) -> &CapabilitySnapshot;
+
+    /// Adds a route to `destination`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`RouteError`]; no route is added then.
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError>;
+
+    /// Removes `route`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotActive`, `Unknown` for a removed or stale handle, or
+    /// `InUse` while an open queue names it.
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError>;
+
+    /// Opens a bounded FIFO queue of one authority and one route.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`QueueError`]; no queue is opened then. A backend without
+    /// the timed route refuses a configuration with an
+    /// [`EtfQueue`](super::EtfQueue).
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError>;
+
+    /// Returns the pending items of `queue` with `QueueClosed`, up to the
+    /// report capacity, then closes it; call again while `more` is true.
+    /// Until then the queue takes no claim, commit or flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ReportNotEmpty` before any change, then `NotActive` or
+    /// `UnknownQueue`.
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError>;
+
+    /// Clears a send fault; the head is attempted again at the next flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotActive`, `UnknownQueue`, or `NeedsReset` for a fault
+    /// that only a reset clears.
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError>;
+
+    /// Drains up to `out.len()` reports of timed datagrams that were
+    /// dropped, without blocking (ADR-0109 points 6 and 7); returns how many
+    /// it wrote. The default refuses: only a backend with the timed route
+    /// has them.
+    ///
+    /// # Errors
+    ///
+    /// [`EtfDrainError::Queue`] with `NotActive`, `UnknownQueue`, or
+    /// `EtfRefused` for a queue that is not timed; the receive's errno
+    /// otherwise.
+    fn drain_etf(
+        &mut self,
+        queue: TxQueueId,
+        out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        let _ = (queue, out);
+        Err(EtfDrainError::Queue(QueueError::EtfRefused))
+    }
+
+    /// `CLOCK_TAI` now, in nanoseconds, as the flushes of a timed queue
+    /// read it (ADR-0109 point 3). The default has no such clock: `None`.
+    fn tai_now_ns(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// Unstable until R-CORE-26. The RX half of an endpoint as the receiver
+/// agent uses it.
+///
+/// Every call runs on the thread of the agent that holds the half, and none
+/// waits.
+pub trait RxHalf: RxBackend {
+    /// The capability snapshot of the half's epoch.
+    #[must_use]
+    fn capabilities(&self) -> &CapabilitySnapshot;
+
+    /// The datagram limit in bytes: a longer datagram is dropped as
+    /// oversize.
+    #[must_use]
+    fn max_datagram(&self) -> u16;
+
+    /// A receive handle of its own for a receive shard (ADR-0127 decision
+    /// 1). While shards receive, the half's owner does not poll it, so each
+    /// datagram is received once.
+    ///
+    /// A handle can outlive its half: a backend that shares keeps what the
+    /// handles use until each is dropped. The default does not share, and
+    /// the receiver then polls the half itself.
+    ///
+    /// # Errors
+    ///
+    /// The OS error of the duplication, or `ENOSYS` for a backend that
+    /// does not share.
+    fn share_recv(&self) -> Result<Box<dyn SharedRecv>, Errno> {
+        Err(Errno::NOSYS)
+    }
+}

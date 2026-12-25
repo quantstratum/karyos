@@ -173,9 +173,10 @@ release-checks-selftest:
 # Every crate that a release artifact links, on each target, has its licence
 # text, and the standard library of the pinned Rust is the reviewed one
 # (karyos#1558; deps/notices/README.md). Offline: the packages must be in the
-# registry cache (`cargo fetch --locked`).
+# registry cache (`cargo fetch --locked`). REQUIRE_RUST_SRC=1, as in CI, refuses
+# a toolchain without the component rust-src.
 release-notices-check:
-	CARGO="$(CARGO)" python3 -I scripts/release-notices.py check
+	CARGO="$(CARGO)" python3 -I scripts/release-notices.py check$(if $(filter 1,$(REQUIRE_RUST_SRC)), --require-rust-src)
 
 header:
 	scripts/check-header.sh --write

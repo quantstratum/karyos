@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Endpoint configuration, its provisional defaults and the capability
-//! snapshot (`quantstratum-docs: karyos/design/sockets-backend.md` 3.8,
-//! 5.1 and 8.1).
+//! Endpoint configuration, its provisional defaults and how the capability
+//! snapshot of an epoch is built (`quantstratum-docs:
+//! karyos/design/sockets-backend.md` 3.8, 5.1 and 8.1).
 //!
 //! The defaults are the section 5.1 values, the RX budget of 64 datagrams
 //! and the multicast TTL of 1; decision O-4 made them provisional and
 //! configurable, so every one is a field of [`SocketsConfig`].
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
 
+use crate::backend::driver::{
+    CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, ObservationPoints,
+    Platform, QueueAssignment,
+};
 use crate::backend::{
-    BackendEpoch, Budget, Capability, CapabilityState, ClockDomain, ClockEpoch, InstanceId,
-    OpenError, PathId, Reason,
+    BackendEpoch, Budget, CapabilityState, ClockDomain, ClockEpoch, InstanceId, OpenError, PathId,
+    Reason,
 };
 
 /// `NonZeroU16` from a literal of these constants; never zero.
@@ -97,15 +101,6 @@ pub enum Protection {
     Authenticated,
 }
 
-/// The interface of a multicast membership.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterfaceSel {
-    /// An IPv4 interface address.
-    Address(Ipv4Addr),
-    /// An interface index (IPv4 or IPv6).
-    Index(u32),
-}
-
 /// One multicast group of the endpoint (one per endpoint, 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MulticastConfig {
@@ -130,73 +125,6 @@ impl MulticastConfig {
             ttl: DEFAULT_MULTICAST_TTL,
             loopback: false,
         }
-    }
-}
-
-/// A set of [`Capability`] values: the capabilities a configuration
-/// requires.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-pub struct CapabilitySet(u16);
-
-/// Every capability, in declaration order; its position is its bit.
-const ALL_CAPABILITIES: [Capability; 14] = [
-    Capability::DontFragment,
-    Capability::TxBatch,
-    Capability::RxBatch,
-    Capability::Gso,
-    Capability::Gro,
-    Capability::KernelStamps,
-    Capability::HardwareStamps,
-    Capability::BusyPoll,
-    Capability::UserObservations,
-    Capability::SendBuffer,
-    Capability::RecvBuffer,
-    Capability::PathMtu,
-    Capability::UringRing,
-    Capability::XdpSocket,
-];
-
-const fn bit(capability: Capability) -> u16 {
-    let shift = match capability {
-        Capability::DontFragment => 0,
-        Capability::TxBatch => 1,
-        Capability::RxBatch => 2,
-        Capability::Gso => 3,
-        Capability::Gro => 4,
-        Capability::KernelStamps => 5,
-        Capability::HardwareStamps => 6,
-        Capability::BusyPoll => 7,
-        Capability::UserObservations => 8,
-        Capability::SendBuffer => 9,
-        Capability::RecvBuffer => 10,
-        Capability::PathMtu => 11,
-        Capability::UringRing => 12,
-        Capability::XdpSocket => 13,
-    };
-    1 << shift
-}
-
-impl CapabilitySet {
-    /// No capability.
-    pub const EMPTY: Self = Self(0);
-
-    /// This set plus `capability`.
-    #[must_use]
-    pub const fn with(self, capability: Capability) -> Self {
-        Self(self.0 | bit(capability))
-    }
-
-    /// Whether the set holds `capability`.
-    #[must_use]
-    pub const fn contains(self, capability: Capability) -> bool {
-        self.0 & bit(capability) != 0
-    }
-
-    /// The capabilities of the set, in declaration order.
-    pub fn iter(self) -> impl Iterator<Item = Capability> {
-        ALL_CAPABILITIES
-            .into_iter()
-            .filter(move |capability| self.contains(*capability))
     }
 }
 
@@ -236,7 +164,7 @@ pub struct SocketsConfig {
     /// Datagrams of the RX budget [`SocketsConfig::rx_budget`] builds.
     pub rx_budget_datagrams: u32,
     /// Capabilities whose absence fails `open`, `reopen` or, for
-    /// [`Capability::PathMtu`], `add_route`.
+    /// [`Capability::PathMtu`](crate::backend::Capability::PathMtu), `add_route`.
     pub require: CapabilitySet,
     /// The protection profile; [`Protection::Trusted`] only (5.2).
     pub protection: Protection,
@@ -366,146 +294,6 @@ impl SocketsConfig {
     }
 }
 
-/// The platform of the endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Platform {
-    /// Linux, through `rustix`.
-    Linux,
-    /// macOS, through `std::net`.
-    MacOs,
-}
-
-impl Platform {
-    /// The platform of this build.
-    #[must_use]
-    pub const fn current() -> Self {
-        if cfg!(target_os = "linux") {
-            Self::Linux
-        } else {
-            Self::MacOs
-        }
-    }
-}
-
-/// The copy mode of the backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CopyMode {
-    /// Copied staging: C1 to C5 of SPEC.md §16.7.
-    Staged,
-}
-
-/// How NIC queues are assigned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QueueAssignment {
-    /// Sockets do not choose NIC queues.
-    KernelSelected,
-}
-
-/// The observation points an endpoint supports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObservationPoints {
-    /// Userspace, after a send call returned. `false` for sockets: no TX
-    /// path produces a `SendReturn` observation yet.
-    pub send_return: bool,
-    /// Userspace, after a receive call returned.
-    pub recv_return: bool,
-}
-
-/// The clock of the endpoint's observations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClockInfo {
-    /// The clock domain.
-    pub domain: ClockDomain,
-    /// The clock epoch the driver recorded.
-    pub epoch: ClockEpoch,
-    /// The reading granularity in ns, at least 1; the `uncertainty_ns` of
-    /// every observation. A placeholder of 1 until S3 probes the clock.
-    pub granularity_ns: u64,
-}
-
-/// A kernel buffer size request and its read back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BufferSize {
-    /// The requested size, if any.
-    pub requested: Option<NonZeroU32>,
-    /// The effective size read back, when the platform reports it.
-    pub effective: Option<u32>,
-    /// `Active` when the effective size meets the request.
-    pub state: CapabilityState,
-}
-
-impl BufferSize {
-    /// No request: `NotRequested`, size unknown.
-    pub const NOT_REQUESTED: Self = Self {
-        requested: None,
-        effective: None,
-        state: CapabilityState::NotRequested,
-    };
-}
-
-/// The joined multicast group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Membership {
-    /// The group.
-    pub group: IpAddr,
-    /// The interface that joined.
-    pub interface: InterfaceSel,
-}
-
-/// The effective capabilities of one epoch (8.1), built at `open` and
-/// `reopen` and immutable for the epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CapabilitySnapshot {
-    /// The endpoint instance.
-    pub instance: InstanceId,
-    /// The backend epoch, which is also the capability epoch (A-6).
-    pub epoch: BackendEpoch,
-    /// Linux or macOS.
-    pub platform: Platform,
-    /// Staged: C1 to C5.
-    pub copy_mode: CopyMode,
-    /// The bound local address.
-    pub local: SocketAddr,
-    /// Index of the interface owning `local`; `None` for a wildcard.
-    pub interface: Option<u32>,
-    /// Sockets do not choose NIC queues: `KernelSelected`.
-    pub queue_assignment: QueueAssignment,
-    /// The datagram limit in bytes.
-    pub max_datagram: u16,
-    /// The points the endpoint observes: `RecvReturn` only in the
-    /// baseline (see [`ObservationPoints`]).
-    pub observation_points: ObservationPoints,
-    /// Domain, epoch and reading granularity of the observation clock.
-    pub clock: ClockInfo,
-    /// Don't fragment.
-    pub dont_fragment: CapabilityState,
-    /// TX batching.
-    pub tx_batch: CapabilityState,
-    /// RX batching.
-    pub rx_batch: CapabilityState,
-    /// UDP segmentation offload.
-    pub gso: CapabilityState,
-    /// UDP receive coalescing.
-    pub gro: CapabilityState,
-    /// Kernel stamps.
-    pub kernel_stamps: CapabilityState,
-    /// Hardware stamps.
-    pub hardware_stamps: CapabilityState,
-    /// Busy polling.
-    pub busy_poll: CapabilityState,
-    /// Userspace observations.
-    pub user_observations: CapabilityState,
-    /// The send buffer.
-    pub send_buffer: BufferSize,
-    /// The receive buffer.
-    pub recv_buffer: BufferSize,
-    /// The joined group.
-    pub multicast: Option<Membership>,
-    /// `false`: `IP_RECVERR` is not set, so local `ENOBUFS` drops are not
-    /// reported (S-9).
-    pub enobufs_reported: bool,
-}
-
 /// The `LibraryApi` capabilities of the baseline (4.6, decision O-3).
 const LIBRARY_API: CapabilityState = CapabilityState::Unavailable(Reason::LibraryApi);
 
@@ -555,48 +343,5 @@ impl CapabilitySnapshot {
             multicast: probes.multicast,
             enobufs_reported: false,
         }
-    }
-
-    /// The state of `capability`. [`Capability::PathMtu`] is per route
-    /// ([`super::RouteInfo`]); here it is `NotRequested`.
-    #[must_use]
-    pub const fn state(&self, capability: Capability) -> CapabilityState {
-        match capability {
-            Capability::DontFragment => self.dont_fragment,
-            Capability::TxBatch => self.tx_batch,
-            Capability::RxBatch => self.rx_batch,
-            Capability::Gso => self.gso,
-            Capability::Gro => self.gro,
-            Capability::KernelStamps => self.kernel_stamps,
-            Capability::HardwareStamps => self.hardware_stamps,
-            Capability::BusyPoll => self.busy_poll,
-            Capability::UserObservations => self.user_observations,
-            Capability::SendBuffer => self.send_buffer.state,
-            Capability::RecvBuffer => self.recv_buffer.state,
-            Capability::PathMtu => CapabilityState::NotRequested,
-            // The sockets backend has no ring.
-            Capability::UringRing => CapabilityState::NotRequested,
-            Capability::XdpSocket => CapabilityState::NotRequested,
-        }
-    }
-
-    /// Checks that every capability `require` names, except the per route
-    /// path MTU, is `Active` (8.3).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`OpenError::RequiredCapability`] for the first required
-    /// capability, in declaration order, that is not `Active`.
-    pub fn check_required(&self, require: CapabilitySet) -> Result<(), OpenError> {
-        for capability in require.iter() {
-            if capability == Capability::PathMtu {
-                continue;
-            }
-            let state = self.state(capability);
-            if state != CapabilityState::Active {
-                return Err(OpenError::RequiredCapability { capability, state });
-            }
-        }
-        Ok(())
     }
 }
