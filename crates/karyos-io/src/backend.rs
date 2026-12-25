@@ -846,6 +846,11 @@ pub enum ReturnReason {
     /// backend's neighbour table to start resolving the next hop
     /// (R-CORE-44).
     NeighbourTableFull,
+    /// The link was down at the flush, and the backend keeps the endpoint
+    /// open and waits for the link ([`TxBackend`], "While the link is
+    /// down"). No reset happened: the endpoint is still open, in the same
+    /// epoch. The sockets backend never returns it.
+    LinkDown,
 }
 
 /// The result of one flush.
@@ -913,6 +918,26 @@ pub enum FlushStop {
 
 /// The TX half of a backend endpoint. Every method takes `&mut self`; one
 /// owning agent at a time.
+///
+/// **While the link is down** a backend may keep its endpoint open and wait
+/// for the link to return. Meanwhile it refuses a claim and a flush, and
+/// only these two:
+///
+/// - A claim answers [`ClaimError::NotActive`]. A borrowed submission is a
+///   claim too, also in a backend that keeps the lease: it is refused with
+///   [`BorrowError::Claim`] of that error, and the lease comes back.
+/// - A flush exposes nothing and does not ask the gate. It returns its
+///   candidates, and no other item, with [`ReturnReason::LinkDown`], so
+///   that none leaves late. It stops with [`FlushStop::Queue`] and
+///   [`QueueError::NotActive`], also when the queue holds nothing.
+/// - Every other call goes on as with a link: committing a frame that was
+///   claimed before the link went down, opening, closing, cancelling and
+///   retrying a queue, the routes, receiving, and polling for completions.
+///   The next flush returns what such a commit queued.
+///
+/// The epoch stays the same, and the caller tries again later. The backend
+/// answers no [`FlushStop::Failed`] for the wait, and refuses no other call
+/// for it: the driver may ask for a reset after either.
 pub trait TxBackend {
     /// The claimed frame type; it borrows the backend.
     type Frame<'a>: TxFrame
@@ -1161,7 +1186,8 @@ pub enum ClaimError {
     /// The queue is closed or the handle is stale.
     #[error("unknown tx queue")]
     UnknownQueue,
-    /// The endpoint is resetting or retired.
+    /// The endpoint is resetting or retired, or its backend waits for the
+    /// link to return ([`TxBackend`], "While the link is down").
     #[error("endpoint is not active")]
     NotActive,
     /// No slot is free, slots were retired for generation overflow and
@@ -1300,7 +1326,9 @@ pub enum QueueError {
     /// Queue generations are exhausted for the instance. Terminal.
     #[error("tx queue identities exhausted")]
     IdentityExhausted,
-    /// The endpoint is resetting or retired.
+    /// The endpoint is resetting or retired. A flush alone answers this also
+    /// while its backend waits for the link to return ([`TxBackend`],
+    /// "While the link is down").
     #[error("endpoint is not active")]
     NotActive,
     /// The queue was faulted by an invariant violation; only a reset
@@ -1516,6 +1544,10 @@ pub struct RxDrop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxDropReason {
     /// More than the datagram limit; `received` when the kernel says.
+    ///
+    /// Best effort: only a datagram that reaches the backend is reported.
+    /// One that the interface or the kernel dropped before is not, so this
+    /// alone cannot show that a peer has a larger limit.
     Oversize {
         /// The datagram limit in bytes.
         limit: u16,

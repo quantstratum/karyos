@@ -28,8 +28,9 @@ use crate::backend::{BackendEpoch, InstanceId, OpenError, TxReport};
 ///
 /// An endpoint with a timed route ([`EndpointRequest::etf_route`]) sets
 /// `SO_REUSEPORT` before it binds. So [`Backend::open`] with such a route
-/// succeeds at an address that an older half with one still uses, where any
-/// other endpoint is refused.
+/// succeeds at an address that an older half with one still uses. On Linux the
+/// same holds for two multicast endpoints ([`EndpointRequest::multicast`]),
+/// which set `SO_REUSEADDR`. Any other endpoint is refused there.
 pub struct Sockets<O, F = fn() -> O>
 where
     F: FnMut() -> O,
