@@ -349,8 +349,12 @@ pub enum NetworkPublicationState {
     Reincarnating,
     /// The endpoint of every path it has failed for good (karyos#1567): it
     /// sends nothing more, and its offers answer `BackPressured` once its
-    /// window is full. It does not recover: remove it and add it again,
-    /// which opens a new endpoint.
+    /// window is full. It stays so until it is removed and added again,
+    /// which opens a new endpoint; a guarded one also gets a new endpoint
+    /// when its guard closes and opens again. A publication that lost only
+    /// some of its paths still reads [`Active`](Self::Active): the driver's
+    /// error log names each lost endpoint
+    /// ([`EndpointFailed`](crate::diagnostics::ErrorCode::EndpointFailed)).
     EndpointFailed,
 }
 

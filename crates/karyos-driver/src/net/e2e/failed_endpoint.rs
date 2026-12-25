@@ -6,6 +6,7 @@
 //! because another socket took it.
 
 use karyos_client::ClientPublication;
+use karyos_protocol::channel::{ChannelConfig, Media};
 
 use super::*;
 use crate::agents::EndpointId;
@@ -38,10 +39,21 @@ fn delivers(
     publication: &AggregateHandle,
     image: &AggregateHandle,
 ) -> ClientPublication<HeapTerms> {
-    let mut reader = b.subscribe_aggregate(image, Role::Required).unwrap();
     let mut lane = a
         .publication(publication.lane(Lane::ZERO).unwrap())
         .unwrap();
+    delivers_on(a, b, &mut lane, image);
+    lane
+}
+
+/// [`delivers`] on a lane already taken, to a new reader.
+fn delivers_on(
+    a: &mut EmbeddedDriver,
+    b: &mut EmbeddedDriver,
+    lane: &mut ClientPublication<HeapTerms>,
+    image: &AggregateHandle,
+) {
+    let mut reader = b.subscribe_aggregate(image, Role::Required).unwrap();
     let (mut sent, mut seen) = (0u32, 0u32);
     pump(&mut [a, b], |_| {
         while sent < 16 {
@@ -59,7 +71,6 @@ fn delivers(
         );
         seen >= 16
     });
-    lane
 }
 
 /// The endpoint `publication` sends on.
@@ -251,5 +262,143 @@ fn a_failed_endpoint_back_pressures_its_publication_and_ends_its_images() {
         pump(&mut [&mut a, &mut b], |drivers| {
             drivers[1].network_image(20, 3).is_none()
         });
+    }
+}
+
+/// Every user of a failed endpoint loses it at once, not only a single one:
+/// three handles of two streams share it. While the port is still taken the
+/// next subscription is refused and leaves nothing; once it is free, the
+/// next one binds it, and removing the old handles leaves that one alone.
+#[test]
+fn an_endpoint_that_several_subscriptions_share_fails_for_all_of_them() {
+    for mode in MODES {
+        let mut b = driver(mode);
+        let address = SocketAddr::new(LOOPBACK, free_port());
+        let shared = [20, 21, 21].map(|stream| {
+            b.add_network_subscription(stream, &channel(address, true))
+                .unwrap()
+        });
+        let failed = shared[0].endpoint();
+        assert!(shared.iter().all(|handle| handle.endpoint() == failed));
+        pump(&mut [&mut b], |drivers| {
+            let (endpoints, _) = drivers[0].net.as_mut().unwrap().endpoints_mut();
+            endpoints.is_active(failed)
+        });
+        b.net.as_mut().unwrap().occupy_ports_on_reset();
+        reset(&mut b, &shared[0]);
+        pump(&mut [&mut b], |drivers| {
+            drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+        });
+        let records = failures(&b);
+        assert_eq!(records.len(), 1, "{mode:?}: {records:?}");
+        assert!(records[0].1.contains("users 3"), "{mode:?}: {records:?}");
+        assert_eq!(b.net.as_ref().unwrap().send_endpoints(), 0, "{mode:?}");
+
+        let refused = b.add_network_subscription(22, &channel(address, true));
+        assert!(refused.is_err(), "{mode:?}: the port is still taken");
+        assert_eq!(b.net.as_ref().unwrap().send_endpoints(), 0, "{mode:?}");
+        assert_eq!(b.net.as_mut().unwrap().take_occupied().len(), 1);
+
+        let next = b
+            .add_network_subscription(21, &channel(address, true))
+            .unwrap();
+        assert_ne!(next.endpoint(), failed, "{mode:?}");
+        assert!(UdpSocket::bind(address).is_err(), "a socket is bound");
+        for old in shared {
+            assert!(b.remove_network_subscription(old).unwrap());
+        }
+        pump(&mut [&mut b], |drivers| {
+            let net = drivers[0].net.as_mut().unwrap();
+            net.pending_unsubscribes() == 0 && net.endpoints_mut().0.is_active(next.endpoint())
+        });
+        let net = b.net.as_ref().unwrap();
+        assert_eq!((net.send_endpoints(), net.send_endpoint_users()), (1, 1));
+        assert_eq!(b.network_subscription_address(21), Some(address));
+    }
+}
+
+/// The address of this host that leads out, for a path beside [`LOOPBACK`];
+/// `None` on a host without one. Connecting a UDP socket sends nothing.
+fn second_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    (!address.is_loopback() && !address.is_unspecified()).then_some(address)
+}
+
+/// A publication that lost one of its two paths still reads `Active` and
+/// delivers on the other one, whichever failed; the error log names the
+/// lost one. The next publication shares the path that is left and opens a
+/// new endpoint for the other.
+#[test]
+fn a_publication_that_lost_one_of_two_paths_goes_on_with_the_other() {
+    let Some(second) = second_address() else {
+        crate::test_ports::skipped("host", "no address beside the loopback for a second path");
+        return;
+    };
+    for (mode, lost) in MODES.into_iter().flat_map(|mode| [(mode, 0), (mode, 1)]) {
+        let (mut a, mut b) = (driver(mode), driver(mode));
+        for side in [&mut a, &mut b] {
+            side.net.as_mut().unwrap().assume_isolated_paths();
+        }
+        let uri = format!(
+            "karyos:udp?paths={LOOPBACK}@{LOOPBACK}:{};{second}@{second}:{}|reliable=true",
+            free_port(),
+            free_port()
+        );
+        let Ok(ChannelConfig {
+            media: Media::Udp(paired),
+            ..
+        }) = ChannelConfig::parse(&uri)
+        else {
+            panic!("{uri} does not parse");
+        };
+        let _ = b.add_network_subscription(10, &paired).unwrap();
+        let first = a
+            .add_network_publication(aggregate(10, 3, 1), &paired)
+            .unwrap();
+        let mut image = None;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            image = drivers[1].network_image(10, 3);
+            image.is_some()
+        });
+        let image = image.unwrap();
+        let mut lane = delivers(&mut a, &mut b, &first, &image);
+
+        let net = a.net.as_mut().unwrap();
+        let paths = net.publication_paths(first.registration());
+        assert_eq!(paths.len(), 2, "{mode:?}");
+        // Neither moves to another port, as a fixed port one does not.
+        for path in &paths {
+            net.pin_endpoint(*path);
+        }
+        net.occupy_ports_on_reset();
+        let (endpoints, links) = net.endpoints_mut();
+        endpoints.reset(links, paths[lost]).unwrap();
+        wait_failed(&mut [&mut a, &mut b]);
+        assert_eq!(
+            a.network_publication_state(&first),
+            Some(NetworkPublicationState::Active),
+            "{mode:?}, path {lost}"
+        );
+        let records = failures(&a);
+        assert_eq!(records.len(), 1, "{mode:?}: {records:?}");
+        assert_eq!(records[0].0, [u64::from(paths[lost].0), 0]);
+        assert_eq!(a.net.as_ref().unwrap().send_endpoints(), 1, "{mode:?}");
+        delivers_on(&mut a, &mut b, &mut lane, &image);
+
+        let next = a
+            .add_network_publication(aggregate(11, 3, 1), &paired)
+            .unwrap();
+        let net = a.net.as_ref().unwrap();
+        let new = net.publication_paths(next.registration());
+        assert_ne!(new[lost], paths[lost], "{mode:?}");
+        assert_eq!(new[1 - lost], paths[1 - lost], "{mode:?}");
+        a.remove_aggregate(&first).unwrap();
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[0].network_publication_state(&first).is_none()
+        });
+        let net = a.net.as_ref().unwrap();
+        assert_eq!((net.send_endpoints(), net.send_endpoint_users()), (2, 2));
     }
 }
