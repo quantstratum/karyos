@@ -1210,7 +1210,7 @@ fn a_half_that_fails_in_every_epoch_is_reset_at_growing_intervals() {
             agents.do_work(&mut halves, now).unwrap();
             endpoints.poll(&links, now, |_| {}, |_| {});
         }
-        if endpoints.counters().resets > resets.len() as u64 {
+        if endpoints.counters().resets > u64::try_from(resets.len()).unwrap_or_else(|_| unreachable!()) {
             resets.push(now / SEC);
         }
     }

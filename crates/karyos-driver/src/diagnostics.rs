@@ -70,6 +70,12 @@ pub enum ErrorCode {
     EndpointHalfFailed = 14,
 }
 
+impl From<ErrorCode> for u32 {
+    fn from(code: ErrorCode) -> Self {
+        code as u32
+    }
+}
+
 /// The agent that reported an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]

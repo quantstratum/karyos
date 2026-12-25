@@ -1107,7 +1107,13 @@ impl<T: StreamTerms> Network<T> {
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
-            failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
+            failed_halves: Vec::with_capacity(
+                config
+                    .agents
+                    .max_endpoints
+                    .checked_mul(2)
+                    .unwrap_or(usize::MAX),
+            ),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),

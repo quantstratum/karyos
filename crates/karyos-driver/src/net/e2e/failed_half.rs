@@ -65,7 +65,7 @@ fn delivers(
 fn records(driver: &EmbeddedDriver) -> Vec<([u64; 2], String)> {
     let mut found = Vec::new();
     let _ = driver.error_log().scan(&mut 0, |record| {
-        if record.code == crate::diagnostics::ErrorCode::EndpointHalfFailed as u32 {
+        if record.code == u32::from(crate::diagnostics::ErrorCode::EndpointHalfFailed) {
             found.push((record.key, record.message.to_string()));
         }
     });
