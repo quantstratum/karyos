@@ -139,6 +139,9 @@ impl Device {
             let began = *began.get_or_insert(self.now);
             if self.now.saturating_sub(began) < takes {
                 self.asked += 1;
+                if self.asked >= 10_000 {
+                    return Some(Err(OpenError::BoundExpired));
+                }
                 return Some(Ok(Progress::NotYet));
             }
             if self.expires {
@@ -693,7 +696,7 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
         assert_eq!(rig.turn(0), [returned(1), returned(2)], "{call:?}");
         for asked in 1..4 {
             assert_eq!(Device::asked(&device), asked, "{call:?}");
-            assert!(rig.endpoints.reserved(at), "{call:?}");
+            assert!(rig.endpoints.reserved(at, None), "{call:?}");
             for other in [Call::Reset, Call::Retire] {
                 assert_eq!(rig.ask(other, id), Err(EndpointError::Busy(id)));
             }
@@ -719,7 +722,7 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
             },
         };
         assert_eq!(events, [returned(3), last], "{call:?}");
-        assert!(!rig.endpoints.reserved(at), "{call:?}");
+        assert!(!rig.endpoints.reserved(at, None), "{call:?}");
         assert_eq!(rig.stop(), usize::from(call == Call::Reset), "{call:?}");
         assert_eq!(observer.live_descriptors(), 0, "{call:?}");
     }
@@ -775,7 +778,7 @@ fn a_half_that_stays_out_fails_the_endpoint_at_the_bound() {
             }
             for now in [1000, 900, 950, 999] {
                 assert_eq!(rig.poll(now), [], "{call:?} {agent:?} {now}");
-                assert!(rig.endpoints.reserved(at));
+                assert!(rig.endpoints.reserved(at, None));
             }
             let failed = EndpointEvent::Failed {
                 endpoint: id,
@@ -783,7 +786,7 @@ fn a_half_that_stays_out_fails_the_endpoint_at_the_bound() {
             };
             assert_eq!(rig.poll(1000), [failed], "{call:?} {agent:?}");
             assert!(rig.endpoints.is_empty());
-            assert!(!rig.endpoints.reserved(at));
+            assert!(!rig.endpoints.reserved(at, None));
             assert!(rig.endpoints.vacated(at, 1000), "a new add may try again");
             assert_ne!(observer.live_descriptors(), 0, "a half is still open");
             assert_eq!(rig.turn(1000), [], "late");
@@ -1159,17 +1162,17 @@ fn a_failing_endpoint_reserves_its_address() {
             .endpoints
             .open(&rig.links, EndpointRequest::new(at))
             .unwrap();
-        assert!(!rig.endpoints.reserved(at) && !rig.endpoints.is_failing(id));
+        assert!(!rig.endpoints.reserved(at, None) && !rig.endpoints.is_failing(id));
         let (agents, halves) = rig.agents.as_mut().unwrap();
         agents.do_work(halves, 0).unwrap();
         rig.endpoints
             .poll(&rig.links, 0, |event| panic!("{event:?}"), |_| {});
-        assert!(rig.endpoints.reserved(at) && rig.endpoints.is_failing(id));
+        assert!(rig.endpoints.reserved(at, None) && rig.endpoints.is_failing(id));
         assert!(matches!(
             rig.next(),
             EndpointEvent::Failed { endpoint, .. } if endpoint == id
         ));
-        assert!(!rig.endpoints.reserved(at) && !rig.endpoints.is_failing(id));
+        assert!(!rig.endpoints.reserved(at, None) && !rig.endpoints.is_failing(id));
     }
 }
 

@@ -830,10 +830,10 @@ fn a_retirement_drops_an_endpoint_that_waits_to_reopen() {
 
     let (mut agents, mut halves, links, mut endpoints, id, observer) = waiting_to_reopen(1, SEC);
     let bound = endpoints.local_address(id).unwrap();
-    assert!(endpoints.reserved(bound));
+    assert!(endpoints.reserved(bound, None));
     endpoints.retire(&links, id).unwrap();
     assert!(endpoints.is_empty());
-    assert!(!endpoints.reserved(bound));
+    assert!(!endpoints.reserved(bound, None));
     assert!(endpoints.vacated(bound, SEC));
     assert!(poll_at(&mut endpoints, &mut agents, &mut halves, &links, 2 * SEC).is_empty());
     assert_eq!(observer.open_calls(), 2, "never tried again");

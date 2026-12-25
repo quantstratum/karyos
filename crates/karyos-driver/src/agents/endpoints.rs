@@ -59,9 +59,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
-    Backend, CapabilitySnapshot, EndpointRequest, Progress, RxBack, Seats, TxBack,
+    Backend, CapabilitySnapshot, EndpointRequest, InterfaceSel, Progress, RxBack, Seats, TxBack,
 };
 use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
+use karyos_io::sockets::endpoint::MulticastConfig;
 use karyos_sys::host_clock::age_ns;
 
 use super::{
@@ -634,14 +635,19 @@ impl<B: Backend> Endpoints<B> {
     /// waits to reopen it has no socket, so a new endpoint would take its port
     /// (karyos#1573). A port 0 bind never conflicts.
     ///
+    /// `multicast` is the group that the new endpoint joins, if any. Endpoints
+    /// of groups on two interfaces share a port, so one of them does not make
+    /// an add on the other interface wait.
+    ///
     /// The wait for a half ends at [`Backend::detach_bound`]. Without that
     /// bound, as over sockets, one that never comes back keeps the address
     /// reserved until the driver closes.
     #[must_use]
-    pub fn reserved(&self, bind: std::net::SocketAddr) -> bool {
+    pub fn reserved(&self, bind: std::net::SocketAddr, multicast: Option<MulticastConfig>) -> bool {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
                 entry.local == bind
+                    && !on_two_interfaces(entry.request.multicast, multicast)
                     && matches!(
                         entry.state,
                         State::Detaching { .. }
@@ -1837,6 +1843,21 @@ fn drain(
         }
     }
     Err(EndpointError::Endless)
+}
+
+/// Whether both are multicast, on interfaces that are named and differ. The
+/// unspecified address and index 0 leave the choice to the system, and an
+/// address and an index can name one interface: neither is told apart.
+fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig>) -> bool {
+    match (one.map(|c| c.interface), other.map(|c| c.interface)) {
+        (Some(InterfaceSel::Address(one)), Some(InterfaceSel::Address(other))) => {
+            one != other && !one.is_unspecified() && !other.is_unspecified()
+        }
+        (Some(InterfaceSel::Index(one)), Some(InterfaceSel::Index(other))) => {
+            one != other && one != 0 && other != 0
+        }
+        _ => false,
+    }
 }
 
 /// Takes what the half of `endpoint` gave back out of `backs`.

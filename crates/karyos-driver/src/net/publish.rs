@@ -173,7 +173,13 @@ fn paired_sources_owned(channel: &UdpConfig) -> Result<(), DriverError> {
 
 /// Whether no interface of this host has `address`, as a bind there says.
 pub(super) fn unassigned(address: IpAddr) -> bool {
-    std::net::UdpSocket::bind(SocketAddr::new(address, 0))
+    unassigned_with(address, std::net::UdpSocket::bind)
+}
+
+/// [`unassigned`] with the bind given (tests). Any other error, such as a
+/// process out of descriptors, says nothing about the address.
+fn unassigned_with<T>(address: IpAddr, bind: impl Fn(SocketAddr) -> std::io::Result<T>) -> bool {
+    bind(SocketAddr::new(address, 0))
         .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrNotAvailable)
 }
 

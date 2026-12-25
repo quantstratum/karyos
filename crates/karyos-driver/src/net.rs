@@ -1609,6 +1609,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// [`DriverError::TimedNetworkUnsupported`] with `EtfPriorityShared`
     /// when another etf publication of this driver declares its priority on
     /// the same interface (by index, whatever address it binds there);
+    /// [`DriverError::NetworkBusy`] while the endpoint of that one fails for
+    /// good or is about to retire;
     /// [`DriverError::NetworkEndpoint`] when it cannot open.
     pub(crate) fn hold_etf_endpoint(
         &mut self,
@@ -1619,11 +1621,15 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             interface: etf.interface,
             priority: etf.priority,
         };
-        if self
+        if let Some(entry) = self
             .send_endpoints
             .iter()
-            .any(|entry| entry.purpose == purpose)
+            .find(|entry| entry.purpose == purpose)
         {
+            // Its row goes with it, and nobody advances its leaf any more.
+            if entry.users == 0 || self.endpoints.is_failing(entry.endpoint) {
+                return Err(DriverError::NetworkBusy);
+            }
             return Err(DriverError::TimedNetworkUnsupported {
                 reason: crate::error::TimedNetworkUnsupported::EtfPriorityShared,
             });
@@ -1680,8 +1686,9 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         }
         // An endpoint retiring or failing at this fixed address still holds
         // it, and one being reset there needs it again: the add is refused as
-        // retryable (karyos#994, karyos#1573).
-        if self.endpoints.reserved(bind) {
+        // retryable (karyos#994, karyos#1573). A group on another interface
+        // is no conflict.
+        if self.endpoints.reserved(bind, multicast) {
             return Err((DriverError::NetworkBusy, None));
         }
         // The entry stays keyed by `bind`, so it is shared as before.

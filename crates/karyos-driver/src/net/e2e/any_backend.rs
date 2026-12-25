@@ -281,6 +281,88 @@ fn an_add_waits_for_a_failing_endpoint_to_go() {
     assert_ne!(next.endpoint(), first.endpoint());
 }
 
+/// A multicast endpoint that fails, or is being reset, makes an add of its
+/// group wait on its own interface only (scripted interfaces). One that names
+/// no interface can mean either, so it waits too.
+#[test]
+fn an_add_on_another_interface_does_not_wait() {
+    let group = SocketAddr::from(([239, 255, 0, 1], 4001));
+    let on = |interface: [u8; 4], port| UdpConfig {
+        destination: Destination::Multicast {
+            group: SocketAddr::new(group.ip(), port),
+            ttl: None,
+        },
+        interface: Some(Interface::Address(IpAddr::from(interface))),
+        ..channel(group, true)
+    };
+    let (one, other) = ([10, 77, 0, 1], [10, 78, 0, 1]);
+    for resets in [false, true] {
+        let mut backend = Local::new();
+        backend.refuse = (!resets).then_some(AgentKind::Sender);
+        let mut driver = EmbeddedDriver::with_backend(
+            config(ThreadingMode::Shared),
+            Box::new(SystemClock::new()),
+            backend,
+        )
+        .unwrap();
+        let first = driver.add_network_subscription(10, &on(one, 4001)).unwrap();
+        let _ = driver.do_work().unwrap();
+        let net = driver.net.as_mut().unwrap();
+        if resets {
+            net.endpoints.reset(&net.links, first.endpoint()).unwrap();
+        } else {
+            assert!(net.endpoints.is_failing(first.endpoint()));
+            let same = driver.add_network_subscription(11, &on(one, 4001));
+            assert_eq!(same.unwrap_err(), DriverError::NetworkBusy);
+        }
+        let any = driver.add_network_subscription(11, &on([0; 4], 4001));
+        assert_eq!(any.unwrap_err(), DriverError::NetworkBusy, "{resets}");
+        let second = driver.add_network_subscription(11, &on(other, 4001));
+        assert_ne!(second.unwrap().endpoint(), first.endpoint(), "{resets}");
+    }
+}
+
+/// An etf add whose priority is held only by an endpoint that fails for good,
+/// or that nobody uses any more, is retryable. One in use still refuses it.
+#[test]
+fn an_etf_add_waits_for_a_failing_endpoint_to_go() {
+    let etf = karyos_io::backend::EtfQueue {
+        interface: 7,
+        priority: 3,
+        delta_ns: 100_000,
+    };
+    let shared = DriverError::TimedNetworkUnsupported {
+        reason: crate::error::TimedNetworkUnsupported::EtfPriorityShared,
+    };
+    let bind = SocketAddr::new(LOOPBACK, 0);
+    for fails in [false, true] {
+        let mut backend = Local::new();
+        backend.refuse = fails.then_some(AgentKind::Sender);
+        let mut driver = EmbeddedDriver::with_backend(
+            config(ThreadingMode::Shared),
+            Box::new(SystemClock::new()),
+            backend,
+        )
+        .unwrap();
+        let net = driver.net.as_mut().unwrap();
+        let first = net.hold_etf_endpoint(bind, etf).unwrap();
+        assert_eq!(net.hold_etf_endpoint(bind, etf), Err(shared), "in use");
+        if fails {
+            let _ = driver.do_work().unwrap();
+        } else {
+            net.release_send_endpoint(first);
+        }
+        let net = driver.net.as_mut().unwrap();
+        let busy = Err(DriverError::NetworkBusy);
+        assert_eq!(net.hold_etf_endpoint(bind, etf), busy, "{fails}");
+        pump(&mut [&mut driver], |drivers| {
+            drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+        });
+        let net = driver.net.as_mut().unwrap();
+        assert_ne!(net.hold_etf_endpoint(bind, etf).unwrap(), first);
+    }
+}
+
 /// A driver over scripted sockets, so nothing binds a port, with a
 /// subscription, whose endpoint is attached.
 fn over_device(device: impl FnOnce(&mut Local)) -> (EmbeddedDriver<HeapTerms, Local>, EndpointId) {
