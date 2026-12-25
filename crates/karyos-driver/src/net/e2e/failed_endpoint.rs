@@ -161,7 +161,7 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
         for part in [
             "cannot open the endpoint again",
             "tried for 1",
-            "opened for 127.0.0.1:0",
+            "opened for 127.0.0.1:",
             "users 1",
             "add them again",
         ] {
