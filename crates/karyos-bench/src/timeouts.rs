@@ -532,9 +532,9 @@ mod refused {
     /// lost, never an error that ends the run.
     #[test]
     fn a_refused_datagram_is_lost_not_an_error() {
-        let free = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let address = free.local_addr().unwrap();
-        drop(free);
+        // Port 9 (discard) is below every ephemeral range: no other test's
+        // bind of port 0 gets it, and the datagrams with it (karyos#1574).
+        let address = SocketAddr::from(([127, 0, 0, 1], 9));
         let report = rtt_within(
             address,
             3,

@@ -1621,9 +1621,18 @@ fn counted_round(rig: &mut Rig) -> [u64; 3] {
         }
     }
     let now = rig.now;
-    let (_, sender) = karyos_sys::alloc_count::count(|| rig.agents.sender.do_work(now).unwrap());
-    let (_, receiver) =
-        karyos_sys::alloc_count::count(|| rig.agents.receiver.do_work(now).unwrap());
+    let (_, sender) = karyos_sys::alloc_count::count(|| {
+        rig.agents
+            .sender
+            .do_work(&mut rig.halves.sender, now)
+            .unwrap()
+    });
+    let (_, receiver) = karyos_sys::alloc_count::count(|| {
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, now)
+            .unwrap()
+    });
     let ((), io) =
         karyos_sys::alloc_count::count(|| rig.endpoints.poll(&rig.links, now, |_| {}, |_| {}));
     let events = &mut rig.events;
