@@ -923,14 +923,17 @@ pub enum FlushStop {
 /// for the link to return. Meanwhile it refuses a claim and a flush, and
 /// only these two:
 ///
-/// - A claim answers [`ClaimError::NotActive`].
+/// - A claim answers [`ClaimError::NotActive`]. A borrowed submission is a
+///   claim too, also in a backend that keeps the lease: it is refused with
+///   [`BorrowError::Claim`] of that error, and the lease comes back.
 /// - A flush exposes nothing and does not ask the gate. It returns its
 ///   candidates, and no other item, with [`ReturnReason::LinkDown`], so
 ///   that none leaves late. It stops with [`FlushStop::Queue`] and
 ///   [`QueueError::NotActive`], also when the queue holds nothing.
-/// - Every other call goes on as with a link: opening, closing, cancelling
-///   and retrying a queue, the routes, receiving, and polling for
-///   completions.
+/// - Every other call goes on as with a link: committing a frame that was
+///   claimed before the link went down, opening, closing, cancelling and
+///   retrying a queue, the routes, receiving, and polling for completions.
+///   The next flush returns what such a commit queued.
 ///
 /// The epoch stays the same, and the caller tries again later. The backend
 /// answers no [`FlushStop::Failed`] for the wait, and refuses no other call
