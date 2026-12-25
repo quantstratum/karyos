@@ -202,6 +202,7 @@ struct Rig {
     /// A second publisher's log, with [`Rig::second_publisher`].
     second: Option<super::super::data::testing::TestLog>,
     agents: Agents,
+    halves: crate::agents::NetworkHalves<OsSocket>,
     links: Links,
     endpoints: Endpoints<OsSocket>,
     images: ImageTable,
@@ -241,6 +242,7 @@ impl Rig {
         if let Some(delay) = setup.nak_delay {
             agents.receiver.role.fix_nak_delay(delay);
         }
+        let halves = crate::agents::NetworkHalves::for_agents(&agents);
         let mut rig = Self {
             publisher: EndpointId(u32::MAX),
             control: None,
@@ -248,6 +250,7 @@ impl Rig {
             log: None,
             second: None,
             agents,
+            halves,
             links,
             endpoints: Endpoints::new(&config),
             images: ImageTable::new(config.sessions.max_images, setup.template),
@@ -295,7 +298,7 @@ impl Rig {
             + usize::from(solicit.is_some());
         let mut opened = 0;
         for _ in 0..100 {
-            rig.agents.do_work(0).unwrap();
+            rig.agents.do_work(&mut rig.halves, 0).unwrap();
             rig.endpoints.poll(
                 &rig.links,
                 rig.now,
@@ -429,6 +432,7 @@ impl Rig {
         if !setup.repairs {
             agents.sender.role.ignore_naks();
         }
+        let halves = crate::agents::NetworkHalves::for_agents(&agents);
         let mut rig = Self {
             publisher: EndpointId(u32::MAX),
             control: None,
@@ -436,6 +440,7 @@ impl Rig {
             log: None,
             second: None,
             agents,
+            halves,
             links,
             endpoints: Endpoints::new(&config),
             images: ImageTable::new(config.sessions.max_images, setup.template),
@@ -454,7 +459,7 @@ impl Rig {
         let (a, a2, b, b2) = (open(), open(), open(), open());
         let mut opened = 0;
         for _ in 0..100 {
-            rig.agents.do_work(0).unwrap();
+            rig.agents.do_work(&mut rig.halves, 0).unwrap();
             rig.endpoints.poll(
                 &rig.links,
                 rig.now,
@@ -549,9 +554,12 @@ impl Rig {
             while self.links.sender.post_event(filler()) {}
         }
         if self.sender_stopped {
-            self.agents.receiver.do_work(self.now).unwrap();
+            self.agents
+                .receiver
+                .do_work(&mut self.halves.receiver, self.now)
+                .unwrap();
         } else {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
         }
         if self.events_full {
             std::thread::sleep(Duration::from_micros(200));
@@ -608,7 +616,7 @@ impl Rig {
             .unwrap();
         let mut opened = false;
         for _ in 0..100 {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
             self.endpoints.poll(
                 &self.links,
                 self.now,
@@ -670,7 +678,7 @@ impl Rig {
             .unwrap();
         let mut opened = false;
         for _ in 0..100 {
-            self.agents.do_work(self.now).unwrap();
+            self.agents.do_work(&mut self.halves, self.now).unwrap();
             self.endpoints.poll(
                 &self.links,
                 self.now,
@@ -691,7 +699,7 @@ impl Rig {
                 .unwrap();
             let mut opened = false;
             for _ in 0..100 {
-                self.agents.do_work(self.now).unwrap();
+                self.agents.do_work(&mut self.halves, self.now).unwrap();
                 self.endpoints.poll(
                     &self.links,
                     self.now,
@@ -1210,15 +1218,27 @@ fn a_busy_sm_slot_skips_the_period() {
     let skipped = rig.agents.receiver.counters().sm_skipped;
     for _ in 0..100 {
         rig.now += MS;
-        rig.agents.receiver.do_work(rig.now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, rig.now)
+            .unwrap();
     }
     assert!(rig.agents.receiver.counters().sm_skipped >= skipped + 5);
     // One sender cycle sends the one waiting SM; the receiver reads it on
     // its next cycle and the sender accepts it on the one after.
-    rig.agents.sender.do_work(rig.now).unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
     std::thread::sleep(Duration::from_millis(5));
-    rig.agents.receiver.do_work(rig.now).unwrap();
-    rig.agents.sender.do_work(rig.now).unwrap();
+    rig.agents
+        .receiver
+        .do_work(&mut rig.halves.receiver, rig.now)
+        .unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
     assert_eq!(rig.agents.sender.role.counters().sm_accepted, accepted + 1);
 }
 
@@ -1435,7 +1455,10 @@ fn a_stopped_receiver_back_pressures_a_reliable_publisher() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.sender.do_work(rig.now).unwrap();
+        rig.agents
+            .sender
+            .do_work(&mut rig.halves.sender, rig.now)
+            .unwrap();
     }
     assert!(pressed, "never back pressured");
     // The receiver runs again: its SMs move the sender's position.
@@ -1537,7 +1560,10 @@ fn a_stalled_network_sender_holds_its_log_and_loses_nothing() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.receiver.do_work(rig.now).unwrap();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, rig.now)
+            .unwrap();
         let conductor = &rig.log.as_ref().unwrap().conductors[0];
         assert_eq!(sender_position(rig), stalled_at, "a stalled sender moved");
         assert_eq!(conductor.limit(), limit, "the limit moved during the stall");
@@ -1660,7 +1686,10 @@ fn a_reliable_position_holds_when_its_receiver_goes() {
             let _ = conductor.duty_cycle().unwrap();
         }
         rig.now += MS;
-        rig.agents.sender.do_work(rig.now).unwrap();
+        rig.agents
+            .sender
+            .do_work(&mut rig.halves.sender, rig.now)
+            .unwrap();
     }
     assert!(rig.agents.sender.role.counters().bindings_expired >= 1);
     assert_eq!(
@@ -9205,7 +9234,7 @@ fn encrypted_rig_half(
         );
     }
     if side == Some(HostSide::Receiver) {
-        rig.agents.do_work(rig.now).unwrap();
+        rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
         return (rig, b);
     }
     rig.agents.receiver.role.encrypt_published(a, alias());
@@ -9222,7 +9251,7 @@ fn encrypted_rig_half(
     );
     // The publication arrives with the first duty; it is made encrypted
     // before any DATA is staged.
-    rig.agents.do_work(rig.now).unwrap();
+    rig.agents.do_work(&mut rig.halves, rig.now).unwrap();
     rig.agents
         .sender
         .role

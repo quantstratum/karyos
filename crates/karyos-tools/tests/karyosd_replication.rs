@@ -13,7 +13,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::io::Read;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -42,12 +42,74 @@ fn dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A free loopback UDP port, released for the replica to bind.
-fn free_port() -> SocketAddr {
-    UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// How many endpoints [`start_replica`] tries.
+const ENDPOINT_TRIES: u32 = 5;
+
+/// A loopback UDP endpoint no socket holds now, on a port below every
+/// ephemeral range (Linux 32768 to 60999), so no bind to port 0 can take it
+/// (karyos#520), also while the replica is down and the source still sends
+/// to it (karyos#1576). As karyos-driver's `test_ports`: a process starts at
+/// its own offset and walks the range, skipping ports it cannot bind.
+fn free_endpoint() -> SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const FIRST: u32 = 20_000;
+    const COUNT: u32 = 12_000;
+    let start = std::process::id().wrapping_mul(2_654_435_761) % COUNT;
+    loop {
+        let taken = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(taken < COUNT, "no free test port left in the range");
+        let port = u16::try_from(FIRST + (start + taken) % COUNT).unwrap();
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        if UdpSocket::bind(endpoint).is_ok() {
+            return endpoint;
+        }
+    }
+}
+
+/// The arguments of a replica that binds `endpoint`.
+fn replica_args(endpoint: SocketAddr) -> [String; 4] {
+    [
+        "--replica".to_owned(),
+        format!("{RECORDING},127.0.0.1,{endpoint},{FORWARD}"),
+        "--archive-copy-location".to_owned(),
+        LOCATION.to_owned(),
+    ]
+}
+
+/// A started replica and the endpoint it bound. When another socket took
+/// the endpoint before the replica bound it, starts one on another,
+/// [`ENDPOINT_TRIES`] in all; any other failed start fails at once
+/// (karyos#1576).
+fn start_replica(dir: &Path, archive: &Path, path: &Path) -> (Daemon, SocketAddr) {
+    for _ in 0..ENDPOINT_TRIES {
+        let endpoint = free_endpoint();
+        let mut replica = Daemon::start(dir, archive, &replica_args(endpoint), path);
+        let start = Instant::now();
+        let status = loop {
+            if log(path).contains("karyosd started") {
+                return (replica, endpoint);
+            }
+            if let Some(status) = replica.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the replica did not start:\n{}",
+                log(path)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // The refusal does not say why the bind failed: whether a socket
+        // holds the endpoint does.
+        let text = log(path);
+        let taken = UdpSocket::bind(endpoint)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse);
+        assert!(
+            taken && text.contains("replica subscription refused: network endpoint unavailable"),
+            "the replica on {endpoint} exited, {status}:\n{text}"
+        );
+    }
+    panic!("{ENDPOINT_TRIES} endpoints were taken before the replica bound them");
 }
 
 /// A `karyosd` process, killed when the test ends however it ends.
@@ -208,14 +270,7 @@ fn a_recording_replicates_between_two_daemons_and_counts_only_after_verifying() 
         source_dir.with_extension("log"),
         replica_dir.with_extension("log"),
     );
-    let endpoint = free_port();
-    let replica_args = vec![
-        "--replica".to_owned(),
-        format!("{RECORDING},127.0.0.1,{endpoint},{FORWARD}"),
-        "--archive-copy-location".to_owned(),
-        LOCATION.to_owned(),
-    ];
-    let mut replica = Daemon::start(&replica_dir, &replica_archive, &replica_args, &replica_log);
+    let (mut replica, endpoint) = start_replica(&replica_dir, &replica_archive, &replica_log);
     let mut source = Daemon::start(
         &source_dir,
         &source_archive,
@@ -307,7 +362,12 @@ fn a_recording_replicates_between_two_daemons_and_counts_only_after_verifying() 
     // A restarted replica receives the recording again from the source's
     // start: identical bytes and verified seals change nothing.
     let second_log = replica_dir.with_extension("second.log");
-    let mut replica = Daemon::start(&replica_dir, &replica_archive, &replica_args, &second_log);
+    let mut replica = Daemon::start(
+        &replica_dir,
+        &replica_archive,
+        &replica_args(endpoint),
+        &second_log,
+    );
     wait_for(
         &second_log,
         "replica follows the source's newest incarnation",

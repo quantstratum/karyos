@@ -440,13 +440,18 @@ fn a_reset_waits_for_the_shards_that_still_hold_the_port() {
     let address = rig.endpoints.local_address(b);
 
     rig.endpoints.reset(&rig.links, b).unwrap();
-    rig.agents.sender.do_work(rig.now).unwrap();
+    rig.agents
+        .sender
+        .do_work(&mut rig.halves.sender, rig.now)
+        .unwrap();
     // The first part of the receiver's duty: the half goes back.
     let receiver = &mut rig.agents.receiver;
     let role = &mut receiver.role;
     receiver
         .core
-        .serve_commands(&mut |command| role.command(command))
+        .serve_commands(&mut rig.halves.receiver, &mut |command| {
+            role.command(command)
+        })
         .unwrap();
     assert!(role.enc_shard_stats(b).is_some(), "the shards still run");
     rig.endpoints.poll(&rig.links, rig.now, |_| {}, |_| {});

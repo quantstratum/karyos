@@ -259,8 +259,8 @@ fn inv_r6_marks_only_rise_and_an_unknown_format_fails_closed() {
 /// (H8 review 6, R5-08). No intake
 /// step allocates, nor do the agents' duties after the hit and the
 /// expiry; the receiver duties right after the first application, which
-/// close and retire the aborted image, are outside the cache and not
-/// asserted here.
+/// close and retire the aborted image, and the handshake that the jump to
+/// the expiry starts are outside the cache and not asserted here.
 #[test]
 fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
     use crate::signed_control::CACHE_RETENTION_NS;
@@ -275,10 +275,28 @@ fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
     rig.agents.receiver.role.reserve_test_logs();
     let source = rig.endpoints.local_address(rig.publisher).unwrap();
     let genuine = signed_abort(10, 11, GUARD_CLOSED);
-    let inject = |rig: &mut Rig| -> (u64, u64, [u64; 3]) {
+    let inject = |rig: &mut Rig, handshake: bool| -> (u64, u64, [u64; 3]) {
         rig.now += 300 * MS;
+        let refused = rig.agents.sender.counters().auth_rejected;
         for _ in 0..3 {
             let _ = counted_round(rig);
+        }
+        // The publisher lost its receiver and announces again; the receiver
+        // answers with a challenge, which allocates. It ends when the
+        // publisher refuses that challenge: a new nonce for a boot id it
+        // has bound (karyos#1582). The clock stands still meanwhile, so the
+        // next announcement is not due while the duties are counted.
+        if handshake {
+            let now = rig.now;
+            let ended = (0..2000).any(|_| {
+                let ended = rig.agents.sender.counters().auth_rejected > refused;
+                if !ended {
+                    rig.now = now - MS;
+                    let _ = counted_round(rig);
+                }
+                ended
+            });
+            assert!(ended, "the publisher took no challenge");
         }
         let opens = crate::wire_auth::crypto_opens();
         let now = rig.now;
@@ -298,14 +316,14 @@ fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
         (allocations, opens, around)
     };
     // Insertion, with the abort applied.
-    let (allocations, opens, _closing) = inject(&mut rig);
+    let (allocations, opens, _closing) = inject(&mut rig, false);
     let receiver = rig.agents.receiver.counters();
     assert_eq!(receiver.images_closed_aborted, 1, "{receiver:?}");
     assert_eq!(rig.agents.receiver.role.signed_cached(), 1);
     assert_eq!((allocations, opens), (0, 1), "insertion");
     // A hit: the ACK again, nothing verified.
     let resent = receiver.abort_acks_resent;
-    let (allocations, opens, around) = inject(&mut rig);
+    let (allocations, opens, around) = inject(&mut rig, false);
     assert_eq!(around, [0; 3], "the duties after a hit allocated");
     assert_eq!(
         rig.agents.receiver.counters().abort_acks_resent,
@@ -315,7 +333,7 @@ fn inv_r6_the_digest_cache_inserts_hits_and_replaces_without_allocating() {
     assert_eq!((allocations, opens), (0, 0), "hit");
     // Expiry: verified again; the abort applies nothing more.
     rig.now += CACHE_RETENTION_NS;
-    let (allocations, opens, around) = inject(&mut rig);
+    let (allocations, opens, around) = inject(&mut rig, true);
     assert_eq!(around, [0; 3], "the duties after an expiry allocated");
     assert_eq!((allocations, opens), (0, 1), "expiry");
     assert!(rig.agents.receiver.role.signed_cached() <= 1);

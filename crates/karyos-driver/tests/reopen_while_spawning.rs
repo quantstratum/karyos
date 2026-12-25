@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use karyos_driver::agents::endpoints::{EndpointEvent, Endpoints};
-use karyos_driver::agents::{AgentConfig, AgentLinks, NetworkAgents, network_agents};
+use karyos_driver::agents::{
+    AgentConfig, AgentLinks, NetworkAgents, NetworkHalves, network_agents,
+};
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::endpoint::SocketsConfig;
 
@@ -28,6 +30,7 @@ const RESETS: usize = 200;
 /// Drives the agents and the table until one event arrives.
 fn next_event(
     agents: &mut NetworkAgents<OsSocket>,
+    halves: &mut NetworkHalves<OsSocket>,
     links: &AgentLinks<OsSocket>,
     endpoints: &mut Endpoints<OsSocket>,
     start: Instant,
@@ -35,7 +38,7 @@ fn next_event(
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         let now = u64::try_from(start.elapsed().as_nanos()).unwrap();
-        agents.do_work(now).unwrap();
+        agents.do_work(halves, now).unwrap();
         let mut event = None;
         endpoints.poll(links, now, |next| event = Some(next), |_| {});
         if let Some(event) = event {
@@ -50,12 +53,13 @@ fn next_event(
 fn no_endpoint_is_lost_while_the_process_starts_others() {
     let config = AgentConfig::default();
     let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+    let mut halves = NetworkHalves::for_agents(&agents);
     let mut endpoints = Endpoints::new(&config);
     let start = Instant::now();
     let any = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
     let id = endpoints.open(&links, any, OsSocket::new()).unwrap();
     assert_eq!(
-        next_event(&mut agents, &links, &mut endpoints, start),
+        next_event(&mut agents, &mut halves, &links, &mut endpoints, start),
         EndpointEvent::Opened(id)
     );
     let bound = endpoints.local_address(id);
@@ -73,7 +77,13 @@ fn no_endpoint_is_lost_while_the_process_starts_others() {
             if endpoints.reset(&links, id).is_err() {
                 break;
             }
-            outcomes.push(next_event(&mut agents, &links, &mut endpoints, start));
+            outcomes.push(next_event(
+                &mut agents,
+                &mut halves,
+                &links,
+                &mut endpoints,
+                start,
+            ));
         }
         // Before the assertions: a failed one would leave the threads.
         stop.store(true, Ordering::Relaxed);
