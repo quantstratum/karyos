@@ -141,6 +141,7 @@ pub trait Backend: 'static {
     /// duty cycle, and once in each round of a stop. `now` is the driver
     /// clock in nanoseconds; it can step back. `false` says that nothing is
     /// left to serve, which ends the driver. The default has no such work.
+    #[must_use]
     fn poll(&mut self, now: u64) -> bool {
         let _ = now;
         true
@@ -148,6 +149,7 @@ pub trait Backend: 'static {
 
     /// How long the driver waits for a half that it called back before the
     /// endpoint fails; `None`, the default, waits without a bound.
+    #[must_use]
     fn detach_bound(&self) -> Option<Duration> {
         None
     }
@@ -155,6 +157,7 @@ pub trait Backend: 'static {
     /// Whether a datagram that arrives on the interface of one redundant
     /// path never reaches the endpoint of another. With `false`, the
     /// default, the driver refuses channels with redundant paths.
+    #[must_use]
     fn isolates_paths(&self) -> bool {
         false
     }

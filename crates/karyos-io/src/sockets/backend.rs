@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The sockets backend as the driver's [`Backend`] (`quantstratum-docs:
+//! Unstable until R-CORE-26. The sockets backend as the driver's [`Backend`]
+//! (`quantstratum-docs:
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
 //! karyos#1566), over the endpoint of [`endpoint`](super::endpoint).
 //!

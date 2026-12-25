@@ -484,6 +484,11 @@ impl SocketOps for ScriptedSocket {
         }
     }
 
+    /// Unlike the default, so that a caller that drops the answer shows.
+    fn isolates_paths() -> bool {
+        true
+    }
+
     fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, Errno> {
         Ok(Box::new(self.try_clone()?))
     }

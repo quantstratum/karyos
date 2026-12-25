@@ -309,10 +309,8 @@ fn sockets_always_have_something_to_serve_and_wait_for_halves_without_a_bound() 
     assert!(backend.poll(0));
     assert!(backend.poll(u64::MAX));
     assert_eq!(backend.detach_bound(), None);
-    assert_eq!(
-        backend.isolates_paths(),
-        <ScriptedSocket as SocketOps>::isolates_paths()
-    );
+    // The socket's answer, not the default of the trait.
+    assert!(backend.isolates_paths());
 }
 
 /// The driver over sockets stays `Send`.
