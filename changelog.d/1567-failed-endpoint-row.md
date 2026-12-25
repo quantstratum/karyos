@@ -7,4 +7,6 @@
   endpoint. A publication whose endpoints have all failed reads the new
   `NetworkPublicationState::EndpointFailed`, and the driver's error log records
   each failed endpoint with its reason (`EndpointFailed`, code 13). Publications
-  and subscriptions that used it must be removed and added again. (#1567)
+  and subscriptions that used it must be removed and added again.
+  `NetworkPublicationState` is now `#[non_exhaustive]`, so a `match` on it in
+  another crate needs a wildcard arm. (#1567)

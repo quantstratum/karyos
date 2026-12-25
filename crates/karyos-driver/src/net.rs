@@ -327,6 +327,7 @@ impl<T: StreamTerms> Default for NetworkShutdown<T> {
 
 /// Where a network publication stands with the sender agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NetworkPublicationState {
     /// Posted, not answered yet.
     Adding,
