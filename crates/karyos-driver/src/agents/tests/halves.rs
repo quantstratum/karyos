@@ -311,3 +311,42 @@ fn the_end_of_an_agent_shows_before_its_half_closes() {
         assert_eq!(endpoints.reclaim(&links, &mut agents, halves, |_| {}), 1);
     }
 }
+
+/// An agent that runs on after its halves were taken reports the failure of
+/// a later half of the same endpoint too.
+#[test]
+fn a_failure_is_reported_again_for_a_half_that_came_after_the_halves_were_taken() {
+    use karyos_io::backend::InstanceId;
+    use karyos_io::sockets::endpoint::SocketsEndpoint;
+    use karyos_io::sockets::ops::Errno;
+
+    let (mut agents, links) = new_agents(patient());
+    let mut table = NetworkHalves::for_agents(&agents);
+    let endpoint = EndpointId(7);
+    for round in 0..2 {
+        let opened = SocketsEndpoint::open(&config(), InstanceId::FIRST, S::new()).unwrap();
+        let (_tx, rx) = opened.split().unwrap();
+        let commands = &links.receiver;
+        commands
+            .post(|reply| AgentCommand::Attach {
+                reply,
+                endpoint,
+                half: Half::Rx(Box::new(rx)),
+            })
+            .unwrap();
+        commands
+            .post(|_reply| AgentCommand::FailReceive {
+                endpoint,
+                errno: Errno::CONNABORTED,
+            })
+            .unwrap();
+        for _ in 0..2 {
+            agents.receiver.do_work(&mut table.receiver, 0).unwrap();
+        }
+        let failed = std::iter::from_fn(|| links.receiver.take_event())
+            .filter(|event| matches!(event, AgentEvent::HalfFailed { .. }))
+            .count();
+        assert_eq!(failed, 1, "round {round}");
+        assert_eq!(table.take_halves().len(), 1);
+    }
+}

@@ -466,3 +466,46 @@ fn a_reset_waits_for_the_shards_that_still_hold_the_port() {
         messages(8)
     );
 }
+
+/// karyos#1566: a receiver that panics gives its half back while its shards
+/// still run, each with a handle on the same socket. The endpoint retires, and
+/// the port is free once the agent is dropped, which joins the shards.
+#[test]
+fn a_receiver_that_panicked_leaves_no_descriptor_of_its_shards() {
+    use crate::agents::{AgentCommand, AgentError, AgentKind, guarded};
+
+    let (mut rig, b) = with_enc_shards(SHARDS, VERIFY, encrypted_rig);
+    established(&mut rig);
+    let address = rig.endpoints.local_address(b).unwrap();
+    let open = rig.endpoints.len();
+
+    rig.links.receiver.post(|_| AgentCommand::Panic).unwrap();
+    let now = rig.now;
+    let (receiver, table) = (&mut rig.agents.receiver, &mut rig.halves.receiver);
+    assert_eq!(
+        guarded(AgentKind::Receiver, || receiver.do_work(table, now)),
+        Err(AgentError::Panicked(AgentKind::Receiver))
+    );
+    let halves = rig.halves.take_halves();
+    assert!(
+        rig.agents.receiver.role.enc_shard_stats(b).is_some(),
+        "the shards still run"
+    );
+    let retired = rig
+        .endpoints
+        .reclaim(&rig.links, &mut rig.agents, halves, |_| {});
+    assert_eq!(retired, open);
+    let bind = || std::net::UdpSocket::bind(address).map(drop);
+    assert_eq!(
+        bind().unwrap_err().kind(),
+        std::io::ErrorKind::AddrInUse,
+        "a shard's handle holds the port"
+    );
+    drop(rig);
+    // Another test's child process can hold a copy for a moment (karyos#1573).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(error) = bind() {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        std::thread::yield_now();
+    }
+}

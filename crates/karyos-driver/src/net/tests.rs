@@ -137,11 +137,12 @@ fn a_shared_agent_panic_is_a_driver_error() {
     drop(driver);
 }
 
-/// karyos#1566: when a Shared agent fails, both agents close their halves at
-/// once, on the conductor's thread, as a failed agent thread does. The endpoint
-/// still retires at the close.
+/// karyos#1566: when a Shared agent fails, both agents give their halves back
+/// at once, on the conductor's thread, as a failed agent thread does. For the
+/// sockets the halves leave the tables at the failure; their descriptors close
+/// with the network, where the endpoint still retires.
 #[test]
-fn a_shared_agent_failure_closes_the_halves_at_once() {
+fn a_shared_agent_failure_takes_the_halves_at_once() {
     fn halves_held(driver: &EmbeddedDriver) -> usize {
         let halves = &driver.net.as_ref().unwrap().shared_halves;
         halves.sender.len() + halves.receiver.len()
