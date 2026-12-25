@@ -1366,7 +1366,14 @@ impl<O: SocketOps> NetworkHalves<O> {
 
     /// Hands back every half held for both agents.
     pub fn take_halves(&mut self) -> Vec<(EndpointId, Half<O>)> {
-        let mut out = Vec::with_capacity(self.sender.len().saturating_add(self.receiver.len()));
+        #[allow(clippy::manual_saturating_arithmetic)]
+        // Checked arithmetic rule: avoid saturating_add.
+        let cap = self
+            .sender
+            .len()
+            .checked_add(self.receiver.len())
+            .unwrap_or(usize::MAX);
+        let mut out = Vec::with_capacity(cap);
         out.extend(self.sender.take_halves());
         out.extend(self.receiver.take_halves());
         out
