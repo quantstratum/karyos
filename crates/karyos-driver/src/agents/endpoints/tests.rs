@@ -673,7 +673,11 @@ fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
     assert!(poll_at_once(&mut endpoints, &mut agents, &mut halves, &links, 0).is_empty());
     let calls = || -> Vec<u64> { observers.iter().map(S::open_calls).collect() };
     let mut before = calls();
-    assert_eq!(before, [2; usize::try_from(COUNT).unwrap_or_else(|_| unreachable!("COUNT fits usize"))], "the first try is the reset's");
+    assert_eq!(
+        before,
+        [2; usize::try_from(COUNT).unwrap_or_else(|_| unreachable!("COUNT fits usize"))],
+        "the first try is the reset's"
+    );
     let mut failed = 0;
     // Polled only every 5 ms: at most two endpoints could keep the full pace.
     for round in 1..=208 {
@@ -1681,7 +1685,9 @@ fn a_half_that_fails_in_every_epoch_is_reset_at_growing_intervals() {
             agents.do_work(&mut halves, now).unwrap();
             endpoints.poll(&links, now, |_| {}, |_| {});
         }
-        if endpoints.counters().resets > u64::try_from(resets.len()).unwrap_or_else(|_| unreachable!("resets len fits u64")) {
+        if endpoints.counters().resets
+            > u64::try_from(resets.len()).unwrap_or_else(|_| unreachable!("resets len fits u64"))
+        {
             resets.push(now / SEC);
         }
     }
