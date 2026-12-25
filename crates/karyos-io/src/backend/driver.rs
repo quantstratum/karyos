@@ -197,6 +197,11 @@ pub trait Backend: 'static {
     /// path never reaches the endpoint of another. With `false`, the
     /// default, the driver refuses channels with redundant paths.
     ///
+    /// `true` also says that endpoints of one multicast group and port on two
+    /// interfaces can be open at the same time, as redundant paths are. So while
+    /// one of them is reset, retires or fails, an add on the other interface
+    /// does not wait for it. With `false` it waits.
+    ///
     /// The driver asks once, when it starts: the answer does not change
     /// during the life of the value.
     ///

@@ -12,4 +12,6 @@
   report the backends that a given `IoSchema` registers, for a binary with
   others than `karyosd`.
 - The sizing report says that the memory of a network backend that is not the
-  default one is not counted. (#1566)
+  default one is not counted.
+- The daemon logs a duty cycle error also while its Archive stops, so the log
+  says why it ends when the backend ends then. (#1566)

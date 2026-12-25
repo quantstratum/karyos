@@ -253,7 +253,8 @@ pub trait SocketOps: Sized {
     /// interface: a datagram arriving on one path's interface is never
     /// received by another path's socket (`quantstratum-docs:
     /// karyos/design/redundant-paths.md`). Without it every datagram would
-    /// count on every path, so the driver refuses a channel with `paths`.
+    /// count on every path, so the driver refuses a channel with `paths`. It
+    /// also says that such sockets can share the port of their group.
     /// `false` unless a backend guarantees it: the Linux backend does, with
     /// `IP_MULTICAST_ALL` off per joined socket (owner item 12); macOS stays
     /// refused until an equivalent isolation test passes there.

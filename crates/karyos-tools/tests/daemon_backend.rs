@@ -187,14 +187,17 @@ fn off_linux_a_start_drops_the_backend() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::io::Write;
     use std::net::UdpSocket;
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use karyos_client::ipc::RemoteClient;
     use karyos_client::{Client, Context, MessageLimit, OfferError, StreamId};
     use karyos_driver::DriverError;
     use karyos_tools::daemon::{EXIT_CLEAN, EXIT_TERMINAL};
+    use tracing_subscriber::util::SubscriberInitExt as _;
 
     use super::*;
 
@@ -235,22 +238,64 @@ mod linux {
         }
     }
 
+    /// What a daemon logs, line by line.
+    #[derive(Clone)]
+    struct Log {
+        lines: Arc<Mutex<Vec<String>>>,
+        /// The backend that ends as soon as the stop is logged.
+        ends: Option<Arc<Seen>>,
+    }
+
+    impl Write for Log {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(line).into_owned();
+            if let Some(seen) = &self.ends
+                && text.contains("shutdown requested")
+            {
+                seen.end.store(true, Ordering::SeqCst);
+            }
+            self.lines.lock().unwrap().push(text);
+            Ok(line.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     /// A daemon over [`Own`] on a thread of its own, which also builds the
     /// backend.
     struct Running {
         thread: std::thread::JoinHandle<u8>,
         seen: Arc<Seen>,
         stop: Arc<AtomicBool>,
+        lines: Arc<Mutex<Vec<String>>>,
     }
 
     impl Running {
         fn start(options: Options) -> Self {
+            Self::start_and_end(options, false)
+        }
+
+        /// With `at_stop` the backend ends once the daemon has begun to stop.
+        fn start_and_end(options: Options, at_stop: bool) -> Self {
             let stop = Arc::<AtomicBool>::default();
             let stopped = Arc::clone(&stop);
+            let lines = Arc::<Mutex<Vec<String>>>::default();
+            let logged = Arc::clone(&lines);
             let (sent, seen) = std::sync::mpsc::channel();
             let thread = std::thread::spawn(move || {
                 let (own, seen) = Own::new();
-                sent.send(seen).unwrap();
+                sent.send(Arc::clone(&seen)).unwrap();
+                let log = Log {
+                    lines: logged,
+                    ends: at_stop.then_some(seen),
+                };
+                let _log = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(move || log.clone())
+                    .finish()
+                    .set_default();
                 Daemon::start_with(&options, own)
                     .unwrap()
                     .run(&stopped)
@@ -260,6 +305,7 @@ mod linux {
                 thread,
                 seen: seen.recv_timeout(LIMIT).unwrap(),
                 stop,
+                lines,
             }
         }
 
@@ -354,6 +400,32 @@ mod linux {
             running.seen.end.store(true, Ordering::SeqCst);
             assert_eq!(running.code(), EXIT_TERMINAL, "{archive}");
         }
+    }
+
+    /// A backend that ends while the Archive stops its recordings still makes
+    /// the exit code, and the log says why.
+    #[test]
+    fn a_backend_that_ends_during_a_stop_is_in_the_log() {
+        let dir = Dir::new("ends-in-stop");
+        let options = dir.options(true, &["--record", "2:1"]);
+        let running = Running::start_and_end(options, true);
+        let mut client = connect(&dir.0.join("ipc"));
+        exchange(&mut client);
+        drop(client);
+        let lines = Arc::clone(&running.lines);
+        running.stop.store(true, Ordering::Release);
+        assert_eq!(running.code(), EXIT_TERMINAL);
+        let lines = lines.lock().unwrap();
+        let at = |text: &str| {
+            let found: Vec<_> = (0..lines.len())
+                .filter(|&line| lines[line].contains(text))
+                .collect();
+            assert_eq!(found.len(), 1, "{text}: {lines:?}");
+            found[0]
+        };
+        let ended = at(&DriverError::BackendEnded.to_string());
+        assert!(at("shutdown requested") < ended, "{lines:?}");
+        assert!(ended < at("archive stopped"), "{lines:?}");
     }
 
     /// A refused start drops the backend, and its endpoints before it, before
