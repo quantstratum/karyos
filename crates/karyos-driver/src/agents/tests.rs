@@ -17,6 +17,8 @@ use karyos_io::sockets::scripted::ScriptedSocket;
 
 use super::*;
 
+mod halves;
+
 type S = ScriptedSocket;
 
 /// A ping reply as a comparable pair.

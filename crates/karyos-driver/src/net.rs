@@ -1029,6 +1029,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// Thread-local endpoint halves for [`Agents::Shared`] on the
     /// conductor's thread (ADR-0145 rule 4).
     shared_halves: crate::agents::NetworkHalves<OsSocket>,
+    /// The halves that the agents of this thread gave back at a failure, for
+    /// the close to reclaim their endpoints (ADR-0145 rule 4).
+    returned_halves: Vec<(EndpointId, crate::agents::Half<OsSocket>)>,
 }
 
 impl<T: StreamTerms> Network<T> {
@@ -1181,6 +1184,7 @@ impl<T: StreamTerms> Network<T> {
             defer_view_attach: false,
             wire: None,
             shared_halves,
+            returned_halves: Vec::new(),
         })
     }
 
@@ -3873,7 +3877,13 @@ impl<T: StreamTerms> Network<T> {
                 // reads FAILED with Acquire, after its gate's last store.
                 let gates_stopped = match &self.agents {
                     Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(_) | Agents::Closed => true,
+                    Agents::Shared(_) => {
+                        // Both give their halves back now, as on a shared
+                        // runner thread (ADR-0145 rule 4).
+                        self.returned_halves = self.shared_halves.take_halves();
+                        true
+                    }
+                    Agents::Closed => true,
                 };
                 self.failed = Some(agent);
                 self.release_guard_senders(gates_stopped);
@@ -4079,7 +4089,8 @@ impl<T: StreamTerms> Network<T> {
                         shutdown.failures.push(error);
                     }
                 }
-                stopped_halves = self.shared_halves.take_halves();
+                stopped_halves = core::mem::take(&mut self.returned_halves);
+                stopped_halves.extend(self.shared_halves.take_halves());
                 Some(*agents)
             }
             Agents::Threads(runner) => {

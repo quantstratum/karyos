@@ -137,6 +137,27 @@ fn a_shared_agent_panic_is_a_driver_error() {
     drop(driver);
 }
 
+/// karyos#1566: when a Shared agent fails, both agents close their halves at
+/// once, on the conductor's thread, as a failed agent thread does. The endpoint
+/// still retires at the close.
+#[test]
+fn a_shared_agent_failure_closes_the_halves_at_once() {
+    fn halves_held(driver: &EmbeddedDriver) -> usize {
+        let halves = &driver.net.as_ref().unwrap().shared_halves;
+        halves.sender.len() + halves.receiver.len()
+    }
+
+    let mut driver = driver(ThreadingMode::Shared);
+    open_endpoint(&mut driver);
+    assert_eq!(halves_held(&driver), 2);
+    let links = driver.net.as_ref().unwrap().links();
+    links.receiver.post(|_reply| AgentCommand::Panic).unwrap();
+    assert!(driver.do_work().is_err());
+    assert_eq!(halves_held(&driver), 0);
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.endpoints_retired, 1);
+}
+
 /// Dropping a driver whose agent thread does not stop in time joins it
 /// instead of detaching it (wiring note W-g).
 #[test]
