@@ -174,6 +174,28 @@ fn suite_runs_on(library: [u32; 3]) -> bool {
 /// A loopback UDP port no socket holds now, picked below every ephemeral
 /// range (Linux 32768 to 60999, macOS 49152 to 65535), so no bind to port
 /// 0 can take it before the driver binds it (karyos#520). As karyos-driver's
+/// How many ports [`free_port_for_loopback`] tries (karyos#1595).
+const PORT_TRIES: u32 = 5;
+
+/// Whether a socket holds `port` now (karyos#1595).
+fn port_taken(port: u16) -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+/// A free loopback port: picks up to [`PORT_TRIES`] ports and returns the
+/// first one still free right before returning (karyos#1595). The window
+/// between this return and the caller's bind is narrow but not zero.
+fn free_port_for_loopback() -> u16 {
+    for _ in 0..PORT_TRIES {
+        let p = test_port();
+        if !port_taken(p) {
+            return p;
+        }
+    }
+    test_port()
+}
+
 /// `test_ports`: a process starts at its own offset and walks the range,
 /// skipping ports it cannot bind.
 fn test_port() -> u16 {
@@ -2768,7 +2790,10 @@ pub(crate) fn provision_local_semantic_variables(
     }
     if scenario.features.contains("embedded-network") {
         // A free loopback port for the scenario's own network channel.
-        let port = test_port();
+        // A child process may hold a copy of the socket from test_port's bind
+        // until its exec on macOS (karyos#1595); free_port_for_loopback picks
+        // a port verified free right before inserting, narrowing the window.
+        let port = free_port_for_loopback();
         variables.insert(
             "network_uri".to_owned(),
             Value::Text(format!("karyos:udp?endpoint=127.0.0.1:{port}")),
@@ -4489,7 +4514,8 @@ mod archive_host {
     pub(crate) fn provide_with(name: &str, liveness: Option<&str>) -> Option<Provided> {
         let karyosd = linux::Karyosd::start_with(name, liveness);
         let (client, recording, end) = karyosd.seed();
-        let port = super::test_port();
+        // Pick a port verified free right before inserting (karyos#1595).
+        let port = super::free_port_for_loopback();
         Some(Provided {
             client,
             recording,

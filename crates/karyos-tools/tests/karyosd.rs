@@ -547,7 +547,8 @@ fn karyosd_exits_when_its_start_ends_past_its_startup_timeout() {
 fn karyosd_with_the_network_carries_a_udp_pair() {
     use karyos_client::{Client, Context, MessageLimit, OfferError, StreamId};
 
-    let port = test_port();
+    use karyos_client::ClientError;
+    use karyos_protocol::cnc::ErrorCode;
     let context = |dir: &Path| {
         Context::builder()
             .dir(dir)
@@ -562,12 +563,24 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
     drop(attach_when_ready(&sending));
     let mut subscriber = Client::connect(context(&receiving)).unwrap();
     let mut publisher = Client::connect(context(&sending)).unwrap();
-    let mut reading = subscriber
-        .add_subscription(
-            &format!("karyos:udp?endpoint=127.0.0.1:{port}"),
-            StreamId::new(7),
-        )
-        .unwrap();
+    // Retry with a new port if the daemon finds the address in use: a child
+    // process may hold a socket copy until its exec (karyos#1595).
+    let (mut reading, port) = (0..PORT_TRIES)
+        .find_map(|_| {
+            let p = test_port();
+            match subscriber.add_subscription(
+                &format!("karyos:udp?endpoint=127.0.0.1:{p}"),
+                StreamId::new(7),
+            ) {
+                Ok(sub) => Some((sub, p)),
+                Err(ClientError::Refused {
+                    code: ErrorCode::ResourcesUnavailable,
+                    ..
+                }) if port_taken(p) => None,
+                Err(e) => panic!("subscription refused: {e}"),
+            }
+        })
+        .expect("PORT_TRIES ports were all taken");
     let mut publication = publisher
         .add_exclusive_publication(
             &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1"),
@@ -635,7 +648,8 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
 fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
     use karyos_client::{Client, Context, StreamId};
 
-    let port = test_port();
+    use karyos_client::ClientError;
+    use karyos_protocol::cnc::ErrorCode;
     let dir = dir("capabilities");
     let log = std::env::temp_dir().join(format!("karyosd-{}-capabilities.log", std::process::id()));
     let file = std::fs::File::create(&log).unwrap();
@@ -652,12 +666,23 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
         .build()
         .unwrap();
     let mut client = Client::connect(context).unwrap();
-    let reading = client
-        .add_subscription(
-            &format!("karyos:udp?endpoint=127.0.0.1:{port}"),
-            StreamId::new(7),
-        )
-        .unwrap();
+    // Retry with a new port if the daemon finds the address in use (karyos#1595).
+    let (reading, _port) = (0..PORT_TRIES)
+        .find_map(|_| {
+            let p = test_port();
+            match client.add_subscription(
+                &format!("karyos:udp?endpoint=127.0.0.1:{p}"),
+                StreamId::new(7),
+            ) {
+                Ok(sub) => Some((sub, p)),
+                Err(ClientError::Refused {
+                    code: ErrorCode::ResourcesUnavailable,
+                    ..
+                }) if port_taken(p) => None,
+                Err(e) => panic!("subscription refused: {e}"),
+            }
+        })
+        .expect("PORT_TRIES ports were all taken");
     let began = Instant::now();
     let line = loop {
         assert!(
@@ -716,6 +741,16 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
 /// A loopback UDP port no socket holds now, picked below every ephemeral
 /// range (Linux 32768 to 60999, macOS 49152 to 65535), so no bind to port
 /// 0 can take it before the driver binds it (karyos#520). As karyos-driver's
+/// How many ports [`subscription_on_free_port`] tries (karyos#1595).
+const PORT_TRIES: u32 = 5;
+
+/// Whether a socket holds `port` now. The driver's refusal does not say
+/// why its bind failed (karyos#1595).
+fn port_taken(port: u16) -> bool {
+    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
 /// `test_ports`: a process starts at its own offset and walks the range,
 /// skipping ports it cannot bind. Owner item 26 (an `endpoint=host:0`
 /// subscription that reports its port) would remove the race.
