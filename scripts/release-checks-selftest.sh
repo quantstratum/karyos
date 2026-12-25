@@ -458,9 +458,23 @@ refuse_notices "a row for an architecture without a target" "no target of a rele
 # A file that says that its code came from others needs a row in one table.
 remark="$work/notices/registry/both-2.0.0/src/taken.rs"
 for words in "taken from https://example.invalid/x" "Copied from \`std::x\`." "derived from Rust's library/std/x.rs" \
-    "adapted from the C implementation" "derived from \`x\` in Rust's x.rs" "Vendored functions" "A fork: it is a fork of x"; do
+    "adapted from the C implementation" "derived from \`x\` in Rust's x.rs" "Vendored functions" "A fork: it is a fork of x" \
+    "originally derived from X's code"; do
     printf '// %s\n' "$words" >"$remark"
-    refuse_notices "a remark without a row: $words" "both 2.0.0: src/taken.rs says that its code came from others"
+    refuse_notices "a remark without a row: $words" "both 2.0.0: src/taken.rs:1 says that its code came from others"
+done
+# A notice in another comment of the file, and a second remark next to one that
+# has a row, do not make up for it.
+printf '// Copyright (c) 2016 X\n\nfn a() {}\n// taken from https://example.invalid/x\n' >"$remark"
+refuse_notices "a remark with a notice elsewhere in the file" "src/taken.rs:4 says that its code came from others"
+for row in adapted remarks; do
+    printf '// taken from https://example.invalid/x\nfn a() {}\n// taken from https://example.invalid/y\n' >"$remark"
+    if [ "$row" = adapted ]; then
+        adapted 2.0.0 "https://example.invalid/x" http-MIT.txt
+    else
+        printf 'both\t2.0.0\tsrc/taken.rs\tinvalid/x\tWhy.\n' >>"$tables/remarks.tsv"
+    fi
+    refuse_notices "a second remark in a file with a row of $row.tsv" "src/taken.rs:3 says that its code came from others"
 done
 for words in "data taken from the queue" "derived from the key" "Copyright (c) 2016 X\n// taken from https://example.invalid/x"; do
     printf '// %b\n' "$words" >"$remark"
@@ -473,15 +487,15 @@ expect ok "a remark with a row in adapted.tsv" "" notices
 notices_tree
 for file in src/taken.rs src/; do
     echo "// taken from https://example.invalid/x" >"$remark"
-    printf 'both\t2.0.0\t%s\tWhy.\n' "$file" >>"$tables/remarks.tsv"
+    printf 'both\t2.0.0\t%s\ttaken from\tWhy.\n' "$file" >>"$tables/remarks.tsv"
     expect ok "a remark with the row $file in remarks.tsv" "" notices
     notices_tree
 done
 echo "// taken from https://example.invalid/x" >"$remark"
-printf 'both\t2.0.1\tsrc/taken.rs\tWhy.\n' >>"$tables/remarks.tsv"
-refuse_notices "a remark with a row of another version" "src/taken.rs says that its code came from others"
-printf 'both\t2.0.0\tsrc/taken.rs\tWhy.\n' >>"$tables/remarks.tsv"
-refuse_notices "a row for a file without a remark" "remarks.tsv names src/taken.rs, which has no such remark"
+printf 'both\t2.0.1\tsrc/taken.rs\ttaken from\tWhy.\n' >>"$tables/remarks.tsv"
+refuse_notices "a remark with a row of another version" "src/taken.rs:1 says that its code came from others"
+printf 'both\t2.0.0\tsrc/taken.rs\tsee\tWhy.\n' >>"$tables/remarks.tsv"
+refuse_notices "a row for a file without a remark" "remarks.tsv has a row for src/taken.rs, which has no such remark"
 
 sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv"
 printf 'absent\t1.0.0\tsrc/a.rs\twords\tan origin\tWhat is known.\t-\t-\t-\n' >>"$tables/adapted.tsv"
@@ -489,11 +503,38 @@ expect refuse "a row of a crate that nothing links" "no artifact links absent 1.
     RUSTC="$work/notices/rustc" python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" check
 notices_tree
 sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv" "$tables/remarks.tsv"
-printf 'absent\t1.0.0\tsrc/a.rs\tWhy.\n' >>"$tables/remarks.tsv"
+printf 'absent\t1.0.0\tsrc/a.rs\twords\tWhy.\n' >>"$tables/remarks.tsv"
 expect refuse "a row of remarks.tsv that nothing links" "remarks.tsv: no artifact links absent 1.0.0" env \
     CARGO="$work/notices/cargo" RUSTC="$work/notices/rustc" python3 -I "$root/scripts/release-notices.py" \
     --root "$work/notices/root" check
 notices_tree
+# The reviewed notices of the standard library against its sources, with the
+# pinned toolchain when it has them.
+sysroot="$(cd "$root" && rustc --print sysroot)"
+check_std() {
+    sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv" "$tables/remarks.tsv"
+    env CARGO="$work/notices/cargo" RUSTC="$1" python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" check
+}
+out="$(check_std "$work/notices/rustc" 2>&1)" || failures=$((failures + 1))
+if ! grep -q 'NOT compared: no rust-src component' <<<"$out"; then
+    echo "FAIL: a check without rust-src does not say so: $out" >&2
+    failures=$((failures + 1))
+fi
+notices_tree
+if [ -d "$sysroot/lib/rustlib/src/rust/library" ]; then
+    expect ok "notices of the standard library as its sources give them" "" check_std "$sysroot/bin/rustc"
+    notices_tree
+    std_file="$tables/rust-std-$version.txt"
+    old="$(shasum -a 256 "$std_file")"
+    sed -i.bak 's/ and \([0-9]*\) more:$/ and 1\1 more:/' "$std_file"
+    new="$(shasum -a 256 "$std_file")"
+    sed -i.bak "s/${old%% *}/${new%% *}/" "$tables/texts.tsv"
+    expect refuse "reviewed notices of the standard library that its sources do not give" \
+        "rust-std-$version.txt is not the output of release-notices.py rust-std" check_std "$sysroot/bin/rustc"
+    notices_tree
+else
+    echo "release-checks-selftest: no rust-src component: the notices of the standard library are not compared"
+fi
 
 echo 'const C: &str = "Copyright (c) 2016 Printed";' >"$work/notices/registry/both-2.0.0/src/c.rs"
 refuse_notices "a notice in a source file outside a comment" "both-2.0.0/src/c.rs:1 has a copyright notice that is not in a comment"
