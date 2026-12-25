@@ -793,6 +793,20 @@ pub(crate) struct FailedEndpoint {
     pub(crate) held: Option<(SocketAddr, usize)>,
 }
 
+/// A half of an endpoint that stopped on a failure, for the conductor's error
+/// log (karyos#1572). The endpoint table resets the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailedHalf {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The agent that held the half.
+    pub(crate) agent: AgentKind,
+    /// The address the endpoint was bound to.
+    pub(crate) local: SocketAddr,
+    /// Why it stopped.
+    pub(crate) failure: karyos_io::backend::BackendFailure,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -905,6 +919,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// The endpoints that failed for good in the last cycle, for the
     /// conductor's error log: at most the table's size, reserved at start.
     failed_endpoints: Vec<FailedEndpoint>,
+    /// The halves that stopped on a failure in the last cycle, for the
+    /// conductor's error log: at most two per endpoint, reserved at start.
+    failed_halves: Vec<FailedHalf>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -998,7 +1015,7 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// Tests: the last endpoint that could not open, its address and why
     /// ([`Self::last_open_failure`]), so a test's failure names the bind.
     #[cfg(test)]
-    last_open_failure: Option<(SocketAddr, String)>,
+    last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// Whether the backend isolates redundant path sockets.
     paths_isolated: bool,
     /// Channels with `paths` refused because they cannot be isolated.
@@ -1093,6 +1110,7 @@ impl<T: StreamTerms> Network<T> {
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -1591,10 +1609,10 @@ impl<T: StreamTerms> Network<T> {
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
-        // An endpoint retiring at this fixed address still holds it: the
-        // add is refused as retryable, and taken once it has retired
-        // (karyos#994).
-        if self.endpoints.retiring_at(bind) {
+        // An endpoint retiring at this fixed address still holds it, and one
+        // that waits to reopen there needs it again: the add is refused as
+        // retryable (karyos#994, karyos#1573).
+        if self.endpoints.reserved(bind) {
             return Err((DriverError::NetworkBusy, None));
         }
         // The entry stays keyed by `bind`, so it is shared as before.
@@ -1617,15 +1635,25 @@ impl<T: StreamTerms> Network<T> {
         let opened = self.endpoints.open(&self.links, config, OsSocket::new());
         #[cfg(test)]
         if let Err(error) = &opened {
-            self.last_open_failure = Some((local, format!("{error:?}")));
+            self.last_open_failure = Some((local, error.clone()));
         }
         let endpoint = opened.map_err(|error| {
-            let errno = match error {
-                crate::agents::endpoints::EndpointError::Open(
-                    karyos_io::backend::OpenError::Os { errno, .. },
-                ) => Some(errno),
-                _ => None,
+            let (errno, in_use) = match error {
+                crate::agents::endpoints::EndpointError::Open(open) => (
+                    match open {
+                        karyos_io::backend::OpenError::Os { errno, .. } => Some(errno),
+                        _ => None,
+                    },
+                    open.address_in_use(),
+                ),
+                _ => (None, false),
             };
+            // An endpoint retired here a moment ago: a copy of its socket
+            // can still hold the address, so the add is refused as
+            // retryable, as while it retires (karyos#1573).
+            if in_use && self.endpoints.vacated(bind, (self.clock)()) {
+                return (DriverError::NetworkBusy, errno);
+            }
             (DriverError::NetworkEndpoint, errno)
         })?;
         self.send_endpoints.push(SendEndpoint {
@@ -2402,8 +2430,19 @@ impl<T: StreamTerms> Network<T> {
     /// Tests: the last endpoint that could not open, the address it tried
     /// and its error (an OS error with its errno), if any did.
     #[cfg(test)]
-    pub(crate) fn last_open_failure(&self) -> Option<&(SocketAddr, String)> {
+    pub(crate) fn last_open_failure(
+        &self,
+    ) -> Option<&(SocketAddr, crate::agents::endpoints::EndpointError)> {
         self.last_open_failure.as_ref()
+    }
+
+    /// Tests: [`Self::last_open_failure`], forgotten once read, so the next
+    /// one belongs to a later add.
+    #[cfg(test)]
+    pub(crate) fn take_open_failure(
+        &mut self,
+    ) -> Option<(SocketAddr, crate::agents::endpoints::EndpointError)> {
+        self.last_open_failure.take()
     }
 
     /// Tests: every later IPv4 loopback data endpoint on port 0 binds a
@@ -2428,6 +2467,12 @@ impl<T: StreamTerms> Network<T> {
     #[cfg(test)]
     pub(crate) fn ports_moved(&self) -> u64 {
         self.endpoints.counters().ports_moved
+    }
+
+    /// Resets that waited for the endpoint's own address
+    /// (`endpoint reopens waited`).
+    pub(crate) fn reopens_waited(&self) -> u64 {
+        self.endpoints.counters().reopens_waited
     }
 
     /// Endpoints that failed, for tests.
@@ -3363,6 +3408,12 @@ impl<T: StreamTerms> Network<T> {
         self.failed_endpoints.pop()
     }
 
+    /// The next half that stopped on a failure, for the conductor's error
+    /// log (karyos#1572).
+    pub(crate) fn pop_failed_half(&mut self) -> Option<FailedHalf> {
+        self.failed_halves.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -3926,6 +3977,7 @@ impl<T: StreamTerms> Network<T> {
         let mut refusals = self.subscription_refusals;
         let violations = &mut self.schedule_violations;
         let failed_endpoints = &mut self.failed_endpoints;
+        let failed_halves = &mut self.failed_halves;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -3951,6 +4003,20 @@ impl<T: StreamTerms> Network<T> {
                     crate::agents::endpoints::EndpointEvent::Reopened { .. }
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
+                }
+                if let crate::agents::endpoints::EndpointEvent::HalfFailed {
+                    endpoint,
+                    agent,
+                    local,
+                    failure,
+                } = event
+                {
+                    failed_halves.push(FailedHalf {
+                        endpoint,
+                        agent,
+                        local,
+                        failure,
+                    });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed_endpoints.push(FailedEndpoint {
@@ -4056,7 +4122,8 @@ impl<T: StreamTerms> Network<T> {
             count: received,
             delta: sent,
         };
-        [sent, events.ok_or(overflow)?, images]
+        let retried = u32::from(self.endpoints.retried());
+        [sent, events.ok_or(overflow)?, retried, images]
             .into_iter()
             .try_fold(received, u32::checked_add)
             .ok_or(overflow)

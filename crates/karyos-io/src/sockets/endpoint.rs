@@ -50,10 +50,10 @@ use super::errqueue::ErrEntry;
 use super::ops::{SocketOps, SocketProbes};
 use crate::backend::driver::{RxHalf, TxHalf};
 use crate::backend::{
-    BackendEpoch, Budget, CancelOutcome, CapabilityState, ClaimError, CompletionHandler,
-    CompletionOutcome, FlushOutcome, FlushRequest, InstanceId, OpenError, QueueError, RouteError,
-    RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, TxBackend, TxQueueConfig, TxQueueId,
-    TxReport, TxTicket,
+    BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
+    CompletionHandler, CompletionOutcome, FlushOutcome, FlushRequest, InstanceId, OpenError,
+    QueueError, RouteError, RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, TxBackend,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 
 /// Pending items discarded by a TX half dropped outside unwinding
@@ -519,6 +519,13 @@ impl<O: SocketOps> SocketsTx<O> {
         self.core.commitment()
     }
 
+    /// The failure that stopped the half (3.10): it sends nothing more
+    /// until the endpoint is reset.
+    #[must_use]
+    pub fn failure(&self) -> Option<BackendFailure> {
+        self.core.failure()
+    }
+
     /// A duplicate of its socket (tests): what is sent from it leaves
     /// from the endpoint's own address and port.
     ///
@@ -794,6 +801,21 @@ impl<O: SocketOps> SocketsRx<O> {
     /// cannot share its socket.
     pub fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, super::ops::Errno> {
         self.ops.share_recv()
+    }
+
+    /// The failure that stopped the half (3.10): it receives nothing more
+    /// until the endpoint is reset.
+    #[must_use]
+    pub fn failure(&self) -> Option<BackendFailure> {
+        self.core.failure()
+    }
+
+    /// Applies `errno`, which a handle of [`SocketsRx::share_recv`]
+    /// received: the kernel gives a socket's error to one caller only. An
+    /// error that would stop the half stops it, as if its own poll had
+    /// received it; a transient one changes nothing.
+    pub fn shared_recv_failed(&mut self, errno: super::ops::Errno) {
+        self.core.shared_failed(errno);
     }
 
     /// `max_datagram`: a longer datagram is dropped as oversize.

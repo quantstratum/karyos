@@ -55,6 +55,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use karyos_io::backend::BackendFailure;
 use karyos_io::sockets::endpoint::{SocketsRx, SocketsTx};
 use karyos_io::sockets::ops::SocketOps;
 use ring::{PostError, Reservation, RingReceiver, RingSender};
@@ -644,6 +645,16 @@ impl<O: SocketOps> Half<O> {
             Half::Rx(_) => AgentKind::Receiver,
         }
     }
+
+    /// The failure that stopped this half and the epoch it is in: only a
+    /// reset of the endpoint ends it.
+    fn failure(&self) -> Option<(karyos_io::backend::BackendEpoch, BackendFailure)> {
+        let (capabilities, failure) = match self {
+            Half::Tx(tx) => (tx.capabilities(), tx.failure()),
+            Half::Rx(rx) => (rx.capabilities(), rx.failure()),
+        };
+        failure.map(|failure| (capabilities.epoch, failure))
+    }
 }
 
 /// The gate of [`AgentCommand::Block`]: armed by the test (karyos#1067).
@@ -970,6 +981,15 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
     /// [`BLOCK_RELEASED`] (karyos#1067).
     #[cfg(test)]
     Block(Arc<AtomicU8>),
+    /// Test only, receiver: stop its half of `endpoint` with `errno`, as
+    /// that answer of a receive call does (karyos#1572).
+    #[cfg(test)]
+    FailReceive {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The error.
+        errno: karyos_io::sockets::ops::Errno,
+    },
     /// Test only, sender: mark the publication `alias` on `endpoint` as
     /// needing an endpoint reset, as a send fault would (W4 E2).
     #[cfg(test)]
@@ -1280,6 +1300,20 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// The limit that refused it, or `None` once it opened.
         limit: Option<crate::error::EndpointLimit>,
     },
+    /// The half of `endpoint` that the agent holds stopped on a failure in
+    /// `epoch`, for example an error of its socket (karyos#1572). Posted
+    /// unsolicited into a free slot, once per epoch. The endpoint table
+    /// takes it as a standing reset request.
+    HalfFailed {
+        /// The agent.
+        agent: AgentKind,
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The epoch it failed in.
+        epoch: karyos_io::backend::BackendEpoch,
+        /// Why.
+        failure: BackendFailure,
+    },
     /// An agent asks for an endpoint reset: on the sender, a publication on
     /// `endpoint` needs one before it can send again
     /// (`Outbound::needs_reset`), or a route or queue it refused for its
@@ -1326,6 +1360,9 @@ type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::Th
 #[derive(Debug)]
 pub struct AgentHalves<O: SocketOps> {
     halves: Vec<(EndpointId, Half<O>)>,
+    /// The held halves whose failure was reported, each until it is handed
+    /// back; at most `max_endpoints` (allocated at creation).
+    failures_reported: Vec<EndpointId>,
     max_endpoints: usize,
     /// Test only: records the halves that come and go, as those of an agent.
     #[cfg(test)]
@@ -1338,6 +1375,7 @@ impl<O: SocketOps> AgentHalves<O> {
     pub fn new(max_endpoints: usize) -> Self {
         Self {
             halves: Vec::with_capacity(max_endpoints),
+            failures_reported: Vec::with_capacity(max_endpoints),
             max_endpoints,
             #[cfg(test)]
             record: None,
@@ -1356,6 +1394,7 @@ impl<O: SocketOps> AgentHalves<O> {
 
     /// Hands back every half held on this thread.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, Half<O>)> + '_ {
+        self.failures_reported.clear();
         #[cfg(test)]
         for _ in &self.halves {
             self.note(HalfStep::Closed);
@@ -1373,6 +1412,33 @@ impl<O: SocketOps> AgentHalves<O> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.halves.len()
+    }
+
+    /// Reports each held half that stopped on a failure, once: whatever call
+    /// met it, the half does nothing more until its endpoint is reset
+    /// (karyos#1572). A full ring leaves it for the next cycle.
+    fn report_failures<T: StreamTerms>(
+        &mut self,
+        agent: AgentKind,
+        events: &RingSender<AgentEvent<O, T>>,
+    ) {
+        for (endpoint, half) in &self.halves {
+            let Some((epoch, failure)) = half.failure() else {
+                continue;
+            };
+            if self.failures_reported.contains(endpoint) {
+                continue;
+            }
+            let event = AgentEvent::HalfFailed {
+                agent,
+                endpoint: *endpoint,
+                epoch,
+                failure,
+            };
+            if events.try_post(event).is_ok() {
+                self.failures_reported.push(*endpoint);
+            }
+        }
     }
 }
 
@@ -1519,6 +1585,7 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                     }
                 }
                 AgentCommand::Detach { reply, endpoint } => {
+                    halves.failures_reported.retain(|held| *held != endpoint);
                     let half = halves
                         .halves
                         .iter()
@@ -1577,6 +1644,16 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                     );
                     while gate.load(Ordering::Acquire) != BLOCK_RELEASED {
                         std::thread::yield_now();
+                    }
+                }
+                #[cfg(test)]
+                AgentCommand::FailReceive { endpoint, errno } => {
+                    for (held, half) in &mut halves.halves {
+                        if *held == endpoint
+                            && let Half::Rx(rx) = half
+                        {
+                            rx.shared_recv_failed(errno);
+                        }
                     }
                 }
                 #[cfg(test)]
@@ -2248,6 +2325,7 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
             return Ok(served);
         }
         let work = role.duty(&mut halves.halves, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A full ring drops the request; the next cycle asks again.
         let events = &core.events;
         role.request_resets(|endpoint, standing| {
@@ -2395,6 +2473,7 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
             return Ok(served);
         }
         let work = role.duty(&mut halves.halves, sessions, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A route fault asks for the endpoint's reset (RC-6); a full ring
         // drops the request and a later cycle asks again.
         let events = &core.events;

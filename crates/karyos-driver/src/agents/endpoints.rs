@@ -17,7 +17,11 @@
 //!   The sender asks for a reset when a publication needs one
 //!   ([`AgentEvent::ResetRequested`]); a request within the endpoint's
 //!   interval is deferred, and the interval doubles while the fault
-//!   recurs (1 s to 60 s).
+//!   recurs (1 s to 60 s). A half that stopped on a failure, for example
+//!   an error of its socket, asks for one too ([`AgentEvent::HalfFailed`],
+//!   karyos#1572), under the same interval. A port that is still taken is
+//!   tried again in later polls, for at most [`REOPEN_BOUND`]
+//!   (karyos#1573).
 //! - **Retire.** The same hand back and join, then `retire` until complete:
 //!   the socket closes and the entry leaves the table.
 //! - **Failure.** When an agent refuses a half, or a command to one agent
@@ -36,7 +40,7 @@
 //! counting endpoints per stream and their lookup by local bind and family
 //! (design §4.2) belong to phase 4, where streams use them.
 
-use karyos_io::backend::{InstanceId, OpenError, TxEntry, TxReport};
+use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
 use karyos_io::sockets::endpoint::{
     CapabilitySnapshot, Retired, SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx, SplitFailure,
 };
@@ -65,6 +69,15 @@ pub enum EndpointError {
     /// Opening or reopening the socket failed.
     #[error("cannot open the endpoint: {0}")]
     Open(OpenError),
+    /// A reset could not bind the endpoint's own address again: it stayed in
+    /// use for [`REOPEN_BOUND`] (karyos#1573).
+    #[error("cannot open the endpoint again: {error}, tried for {} ms", waited_ns / 1_000_000)]
+    StillInUse {
+        /// The error of the last try.
+        error: OpenError,
+        /// The time since the first try (ns).
+        waited_ns: u64,
+    },
     /// Splitting the endpoint failed.
     #[error("cannot split the endpoint: {0}")]
     Split(SplitFailure),
@@ -126,6 +139,18 @@ pub enum EndpointEvent {
         /// The item's report entry.
         entry: TxEntry,
     },
+    /// A half of the endpoint stopped on a failure (karyos#1572). The table
+    /// resets the endpoint, at once or when its interval ends.
+    HalfFailed {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The agent that holds the half.
+        agent: AgentKind,
+        /// The address the endpoint is bound to.
+        local: std::net::SocketAddr,
+        /// Why.
+        failure: BackendFailure,
+    },
     /// The endpoint failed: both halves are closed and the entry is gone.
     Failed {
         /// The endpoint.
@@ -162,6 +187,53 @@ enum Fate {
     Done,
 }
 
+/// How long a reopen has waited for its address.
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    /// When it was last tried (driver clock, ns).
+    tried: u64,
+    /// The time from the first try to the last one (ns): a clock that
+    /// steps back adds nothing.
+    waited: u64,
+    /// The least time from the last try to the next one (ns).
+    pause: u64,
+}
+
+impl Wait {
+    /// The wait after the first try, at `now`.
+    fn first(now: u64) -> Self {
+        Self {
+            tried: now,
+            waited: 0,
+            pause: REOPEN_PAUSE_MIN,
+        }
+    }
+
+    /// The wait after one more try, at `now`.
+    fn again(self, now: u64) -> Self {
+        let waited = self.waited.saturating_add(now.saturating_sub(self.tried));
+        Self {
+            tried: now,
+            waited,
+            // The last try is due at the bound.
+            pause: self
+                .pause
+                .saturating_mul(2)
+                .min(REOPEN_PAUSE_MAX)
+                .min(REOPEN_BOUND.saturating_sub(waited)),
+        }
+    }
+
+    /// Where a wait whose pause is over stands in line at `now`; the least
+    /// one is next. A clock that stepped back behind the last try says
+    /// nothing about how long it has been due, so such a wait goes first,
+    /// in the order of the last tries. Its next try is by the new clock, so
+    /// it goes first once. Then the one that has been due longest.
+    fn rank(&self, now: u64) -> (bool, u64) {
+        (self.tried <= now, self.tried.saturating_add(self.pause))
+    }
+}
+
 /// An entry's state.
 enum State<O: SocketOps> {
     /// Both halves were posted; waiting for both answers. `reopen` holds
@@ -180,6 +252,13 @@ enum State<O: SocketOps> {
         rx: Option<SocketsRx<O>>,
         sender: bool,
         receiver: bool,
+    },
+    /// Reset, its socket closed, but its own address is still in use:
+    /// waiting to try the reopen again (karyos#1573).
+    Reopening {
+        endpoint: SocketsEndpoint<O>,
+        returned: u32,
+        wait: Wait,
     },
     /// Reopened and split, waiting for ring room to attach the halves.
     Split {
@@ -233,12 +312,37 @@ pub const RESET_BACKOFF_MIN: u64 = 1_000_000_000;
 /// The longest interval between two requested resets of an endpoint (ns).
 pub const RESET_BACKOFF_MAX: u64 = 60_000_000_000;
 
+/// How long a reset tries to bind the endpoint's own address again while it
+/// is in use, and how long after a retirement its address counts as still
+/// closing ([`Endpoints::vacated`]) (ns).
+///
+/// A closed socket can hold its port a little longer: a child process that
+/// the driver's process just started has a copy of it until its `exec`, and
+/// a receive shard has a handle until the receiver joins it. Both take
+/// microseconds, or some milliseconds on a busy host, so one second is far
+/// above them. It is not longer because nothing is sent or received
+/// meanwhile, and a port that another program holds must end in a failure
+/// that the user sees. It is also the least interval between two requested
+/// resets ([`RESET_BACKOFF_MIN`]).
+pub const REOPEN_BOUND: u64 = 1_000_000_000;
+/// The pause after the first try of a reopen (ns). It doubles with each try
+/// up to [`REOPEN_PAUSE_MAX`]: a child or a shard is gone soon, and a port
+/// that another program holds is not worth a try every millisecond.
+///
+/// Each try is a few system calls on the conductor's thread, which in
+/// [`super::ThreadingMode::Shared`] also moves the data. So one poll tries
+/// at most one waiting endpoint, whatever their number.
+const REOPEN_PAUSE_MIN: u64 = 1_000_000;
+/// The longest pause between two tries of a reopen (ns), as for a lock that
+/// a child process can hold (`karyos_sys::spawn_window`).
+const REOPEN_PAUSE_MAX: u64 = 10_000_000;
+
 /// The endpoint table's counters; checked, sticky on overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EndpointCounters {
     /// Endpoints that failed ([`EndpointEvent::Failed`]).
     pub failed: u64,
-    /// Reset requests received from the sender.
+    /// Reset requests received from the agents, a stopped half's included.
     pub reset_requests: u64,
     /// Resets started for a request.
     pub resets: u64,
@@ -263,6 +367,9 @@ pub struct EndpointCounters {
     /// took while it was closed: the endpoint reopened on a new ephemeral
     /// port ([`Endpoints::allow_move`]).
     pub ports_moved: u64,
+    /// Resets that found the endpoint's own address in use and waited for it
+    /// (karyos#1573), each counted once, whether it was free in time or not.
+    pub reopens_waited: u64,
     /// An increment did not apply.
     pub overflowed: bool,
 }
@@ -289,6 +396,14 @@ pub struct Endpoints<O: SocketOps> {
     /// Opens and reopens refused for a required capability
     /// (`capability missing`, SPEC §16.8); checked, never wraps.
     missing: u64,
+    /// The bound addresses of retired endpoints and when they closed (driver
+    /// clock, ns), the oldest first; at most `max`, so it never grows
+    /// ([`Endpoints::vacated`]).
+    vacated: std::collections::VecDeque<(std::net::SocketAddr, u64)>,
+    /// The clock at the last poll (ns).
+    polled: u64,
+    /// The last poll tried a waiting reopen again ([`Endpoints::retried`]).
+    retried: bool,
     /// Tests: each reset binds a socket to the endpoint's address between
     /// its close and its rebind, as another process taking the port would
     /// ([`Endpoints::occupy_on_reset`]).
@@ -337,6 +452,9 @@ impl<O: SocketOps> Endpoints<O> {
             report: TxReport::new(),
             counters: EndpointCounters::default(),
             missing: 0,
+            vacated: std::collections::VecDeque::with_capacity(max),
+            polled: 0,
+            retried: false,
             #[cfg(test)]
             occupy_on_reset: false,
             #[cfg(test)]
@@ -434,12 +552,14 @@ impl<O: SocketOps> Endpoints<O> {
             .map(|entry| entry.local)
     }
 
-    /// Whether an endpoint bound to `bind`, a fixed port, is retiring: its
-    /// socket keeps the address until both halves come back, so a new
-    /// endpoint cannot bind it yet (karyos#994). A port 0 bind never
+    /// Whether `bind`, a fixed port, belongs for a moment to an endpoint
+    /// that is retiring or waits to reopen, so that a new one there must
+    /// wait. A retiring one keeps the address until both halves come back
+    /// (karyos#994). One that waits to reopen has no socket, and a new
+    /// endpoint would take its port (karyos#1573). A port 0 bind never
     /// conflicts.
     #[must_use]
-    pub fn retiring_at(&self, bind: std::net::SocketAddr) -> bool {
+    pub fn reserved(&self, bind: std::net::SocketAddr) -> bool {
         bind.port() != 0
             && self.entries.iter().any(|entry| {
                 entry.local == bind
@@ -448,9 +568,34 @@ impl<O: SocketOps> Endpoints<O> {
                         State::Detaching {
                             purpose: Purpose::Retire,
                             ..
-                        }
+                        } | State::Reopening { .. }
                     )
             })
+    }
+
+    /// Whether an endpoint bound to `bind` retired less than
+    /// [`REOPEN_BOUND`] before `now` (driver clock, ns): its socket is
+    /// closed, but a copy of it can still hold the port, so a new endpoint
+    /// that finds the address in use may succeed a little later
+    /// (karyos#1573). A clock behind the retirement (stepped back) counts
+    /// as past it: the caller then gets the error of the open. The next
+    /// poll forgets the address, so it does not count again once the clock
+    /// has caught up.
+    #[must_use]
+    pub fn vacated(&self, bind: std::net::SocketAddr, now: u64) -> bool {
+        self.vacated
+            .iter()
+            .any(|(local, at)| *local == bind && !elapsed(*at, now, REOPEN_BOUND))
+    }
+
+    /// Notes that the endpoint at `local` closed for good at `now`.
+    fn vacate(&mut self, local: std::net::SocketAddr, now: u64) {
+        self.vacated
+            .retain(|(held, at)| *held != local && !elapsed(*at, now, REOPEN_BOUND));
+        if self.vacated.len() >= self.max {
+            self.vacated.pop_front();
+        }
+        self.vacated.push_back((local, now));
     }
 
     fn index(&self, endpoint: EndpointId) -> Result<usize, EndpointError> {
@@ -488,6 +633,8 @@ impl<O: SocketOps> Endpoints<O> {
         })?;
         let capabilities = *endpoint.capabilities();
         let local = capabilities.local;
+        // Whoever finds the address in use from here on finds this one.
+        self.vacated.retain(|(held, _)| *held != local);
         // The counter only moves forward: a later failure wastes the id.
         self.next = instance.next().ok();
         // A refused split drops the endpoint, which closes its socket.
@@ -559,11 +706,13 @@ impl<O: SocketOps> Endpoints<O> {
     /// reopened at its next epoch and attached again
     /// ([`EndpointEvent::Reopened`]). The reopen binds the address the
     /// endpoint had bound (a port-0 endpoint keeps its port), so receivers'
-    /// bindings keyed by it stay valid. When another socket took that port
-    /// while it was closed (`EADDRINUSE`), a publisher's port 0 endpoint
+    /// bindings keyed by it stay valid. When that port is in use
+    /// (`EADDRINUSE`), a publisher's port 0 endpoint
     /// ([`Endpoints::allow_move`]) binds a new ephemeral port instead,
     /// counted in [`EndpointCounters::ports_moved`]; its sender announces
-    /// again so its receivers bind the new source. Any other reopen that
+    /// again so its receivers bind the new source. Any other endpoint waits
+    /// for its port, at most [`REOPEN_BOUND`] over later polls
+    /// ([`EndpointError::StillInUse`] then). Any other reopen that
     /// fails, or that comes back at another address
     /// ([`EndpointError::AddressChanged`]), fails the endpoint:
     /// [`EndpointEvent::Failed`] follows and the entry leaves the table. The sender requests resets itself through
@@ -590,7 +739,9 @@ impl<O: SocketOps> Endpoints<O> {
     }
 
     /// Retires an active endpoint: its halves come back and its socket
-    /// closes ([`EndpointEvent::Retired`]).
+    /// closes ([`EndpointEvent::Retired`]). One that waits to reopen has no
+    /// socket, no halves and nothing to report: it is gone when this
+    /// returns, without an event (karyos#1573).
     ///
     /// # Errors
     ///
@@ -600,6 +751,21 @@ impl<O: SocketOps> Endpoints<O> {
         links: &AgentLinks<O, T>,
         endpoint: EndpointId,
     ) -> Result<(), EndpointError> {
+        let index = self.index(endpoint)?;
+        if let Some(Entry {
+            local,
+            state: State::Reopening { wait, .. },
+            ..
+        }) = self.entries.get(index)
+        {
+            let (local, tried) = (*local, wait.tried);
+            self.entries.swap_remove(index);
+            // The last try found the address in use, so it can be a copy of
+            // the endpoint's own socket that holds it. A clock that stepped
+            // back since then does not date the note ahead of itself.
+            self.vacate(local, tried.min(self.polled));
+            return Ok(());
+        }
         self.detach(links, endpoint, Purpose::Retire)
     }
 
@@ -643,8 +809,8 @@ impl<O: SocketOps> Endpoints<O> {
         Ok(())
     }
 
-    /// Serves the agents' endpoint answers and the sender's reset requests
-    /// at `now` (driver clock, ns), and advances every entry, reporting
+    /// Serves the agents' endpoint answers and their reset requests at
+    /// `now` (driver clock, ns), and advances every entry, reporting
     /// endpoint events to `on_event` (failures are counted); other agent
     /// events go to `other`.
     pub fn poll<T: StreamTerms>(
@@ -654,10 +820,41 @@ impl<O: SocketOps> Endpoints<O> {
         mut on_event: impl FnMut(EndpointEvent),
         mut other: impl FnMut(AgentEvent<O, T>),
     ) {
+        // The clock stepped back: how old the notes are is not known.
+        if now < self.polled {
+            self.vacated.clear();
+        }
+        self.polled = now;
         for link in [&links.sender, &links.receiver] {
             while let Some(event) = link.take_event() {
                 if let AgentEvent::ResetRequested { endpoint, standing } = event {
                     self.requested(links, endpoint, standing, now);
+                    continue;
+                }
+                if let AgentEvent::HalfFailed {
+                    agent,
+                    endpoint,
+                    epoch,
+                    failure,
+                } = event
+                {
+                    // Only a half its agent still works with: one of an
+                    // endpoint being reset or retired is on its way back.
+                    let local = self.entries.iter().find_map(|entry| {
+                        (entry.id == endpoint
+                            && entry.capabilities.epoch == epoch
+                            && matches!(entry.state, State::Active | State::Attaching { .. }))
+                        .then_some(entry.local)
+                    });
+                    if let Some(local) = local {
+                        on_event(EndpointEvent::HalfFailed {
+                            endpoint,
+                            agent,
+                            local,
+                            failure,
+                        });
+                        self.requested(links, endpoint, Some(epoch), now);
+                    }
                     continue;
                 }
                 if let Some(event) = self.answer(event) {
@@ -698,11 +895,14 @@ impl<O: SocketOps> Endpoints<O> {
                 self.serve_request(links, endpoint, standing, now);
             }
         }
-        // Backwards, so a removed entry never makes the loop skip another.
+        let turn = self.next_reopen(now);
+        self.retried = turn.is_some();
+        // Backwards, so a removed entry never makes the loop skip another,
+        // and `turn` still names its entry when the loop reaches it.
         // Each entry fails at most once, so at most `max` failures.
         let (mut failed, mut overflowed) = (0usize, false);
         for index in (0..self.entries.len()).rev() {
-            self.advance(links, index, &mut |event: EndpointEvent| {
+            self.advance(links, index, now, turn, &mut |event: EndpointEvent| {
                 if matches!(event, EndpointEvent::Failed { .. }) {
                     match failed.checked_add(1) {
                         Some(next) => failed = next,
@@ -716,6 +916,13 @@ impl<O: SocketOps> Endpoints<O> {
             self.counters.bump(|c| &mut c.failed);
         }
         self.counters.overflowed |= overflowed;
+    }
+
+    /// Whether the last poll tried a waiting reopen again. That is work: a
+    /// driver that went idle after it would make the other endpoints that
+    /// are due wait one idle sleep each. A wait without a try is none.
+    pub(crate) fn retried(&self) -> bool {
+        self.retried
     }
 
     /// The table's counters.
@@ -883,6 +1090,7 @@ impl<O: SocketOps> Endpoints<O> {
             | AgentEvent::NetworkJournalRefused { .. }
             | AgentEvent::NetworkJournalClosed { .. }
             | AgentEvent::Unsupported { .. }
+            | AgentEvent::HalfFailed { .. }
             | AgentEvent::ResetRequested { .. } => return Some(event),
         };
         let Ok(index) = self.index(endpoint) else {
@@ -969,13 +1177,33 @@ impl<O: SocketOps> Endpoints<O> {
         None
     }
 
+    /// The entry whose reopen this poll tries again: of those whose pause is
+    /// over at `now` the one that has been due longest ([`Wait::rank`]).
+    /// Each other one gets at most one try before it, also one that starts
+    /// to wait later.
+    fn next_reopen(&self, now: u64) -> Option<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.state {
+                State::Reopening { wait, .. } if elapsed(wait.tried, now, wait.pause) => {
+                    Some((wait.rank(now), index))
+                }
+                _ => None,
+            })
+            .min()
+            .map(|(_, index)| index)
+    }
+
     /// Advances one entry whose answers are in: reports an attachment,
-    /// finishes a hand back, attaches a split endpoint or settles a
-    /// failure.
+    /// finishes a hand back, tries a reopen again if it is its `turn`,
+    /// attaches a split endpoint or settles a failure.
     fn advance<T: StreamTerms>(
         &mut self,
         links: &AgentLinks<O, T>,
         index: usize,
+        now: u64,
+        turn: Option<usize>,
         on_event: &mut impl FnMut(EndpointEvent),
     ) {
         let Some(entry) = self.entries.get_mut(index) else {
@@ -1002,7 +1230,17 @@ impl<O: SocketOps> Endpoints<O> {
                 sender: true,
                 receiver: true,
                 ..
-            } => self.finish(index, on_event),
+            } => self.finish(index, now, on_event),
+            State::Reopening { .. } if turn == Some(index) => {
+                if let State::Reopening {
+                    endpoint,
+                    returned,
+                    wait,
+                } = std::mem::replace(&mut entry.state, State::Active)
+                {
+                    self.reopen(index, endpoint, returned, Some(wait), now, on_event);
+                }
+            }
             State::Split { .. } => self.attach_split(links, index, on_event),
             State::Failing {
                 error,
@@ -1039,13 +1277,16 @@ impl<O: SocketOps> Endpoints<O> {
                     });
                 }
             }
-            State::Attaching { .. } | State::Active | State::Detaching { .. } => {}
+            State::Attaching { .. }
+            | State::Active
+            | State::Detaching { .. }
+            | State::Reopening { .. } => {}
         }
     }
 
     /// Both halves are back: join, then reset, reopen and split, or
     /// retire.
-    fn finish(&mut self, index: usize, on_event: &mut impl FnMut(EndpointEvent)) {
+    fn finish(&mut self, index: usize, now: u64, on_event: &mut impl FnMut(EndpointEvent)) {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
@@ -1053,6 +1294,62 @@ impl<O: SocketOps> Endpoints<O> {
             purpose, tx, rx, ..
         } = std::mem::replace(&mut entry.state, State::Active)
         else {
+            return;
+        };
+        let (id, bound) = (entry.id, entry.local);
+        let joined = match (tx, rx) {
+            (Some(tx), Some(rx)) => SocketsEndpoint::join(tx, rx).ok(),
+            // A missing half: what came back is dropped, closing it.
+            _ => None,
+        };
+        let Some(mut endpoint) = joined else {
+            self.fail(index, id, EndpointError::Join, on_event);
+            return;
+        };
+        match purpose {
+            Purpose::Reset => {
+                match Self::drain_reset(&mut endpoint, &mut self.report, id, on_event) {
+                    Ok(returned) => {
+                        #[cfg(test)]
+                        self.occupy(bound);
+                        self.reopen(index, endpoint, returned, None, now, on_event);
+                    }
+                    Err(error) => self.fail(index, id, error, on_event),
+                }
+            }
+            Purpose::Retire => {
+                let retired = Self::drain_retire(&mut endpoint, &mut self.report, id, on_event);
+                self.entries.swap_remove(index);
+                // Its socket closes here, whatever the drain answered.
+                drop(endpoint);
+                self.vacate(bound, now);
+                on_event(match retired {
+                    Ok(returned) => EndpointEvent::Retired {
+                        endpoint: id,
+                        returned,
+                    },
+                    Err(error) => EndpointEvent::Failed {
+                        endpoint: id,
+                        error,
+                    },
+                });
+            }
+        }
+    }
+
+    /// Reopens the reset `endpoint` of the entry at `index` and splits it.
+    /// While its own address is in use the entry waits, unless it may move;
+    /// `waited` is the wait so far. Any other error is final.
+    fn reopen(
+        &mut self,
+        index: usize,
+        mut endpoint: SocketsEndpoint<O>,
+        returned: u32,
+        waited: Option<Wait>,
+        now: u64,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
         let id = entry.id;
@@ -1066,97 +1363,109 @@ impl<O: SocketOps> Endpoints<O> {
             ..entry.config
         };
         let movable = entry.movable && !entry.pinned;
-        let joined = match (tx, rx) {
-            (Some(tx), Some(rx)) => SocketsEndpoint::join(tx, rx).ok(),
-            // A missing half: what came back is dropped, closing it.
-            _ => None,
+        let mut moved = false;
+        let reopened = match endpoint.reopen(&config).copied() {
+            // Another socket took the port while it was closed: a port 0
+            // publisher binds a new one.
+            Err(error) if movable && error.address_in_use() => {
+                moved = true;
+                let fresh = SocketsConfig {
+                    local: std::net::SocketAddr::new(bound.ip(), 0),
+                    ..config
+                };
+                endpoint.reopen(&fresh).copied()
+            }
+            Err(error) if error.address_in_use() => {
+                let wait = if let Some(before) = waited {
+                    before.again(now)
+                } else {
+                    self.counters.bump(|c| &mut c.reopens_waited);
+                    Wait::first(now)
+                };
+                // Only a try that failed at the bound or after it ends the
+                // wait, however long the driver was not polled before.
+                if wait.waited >= REOPEN_BOUND {
+                    let error = EndpointError::StillInUse {
+                        error,
+                        waited_ns: wait.waited,
+                    };
+                    self.fail(index, id, error, on_event);
+                } else {
+                    entry.state = State::Reopening {
+                        endpoint,
+                        returned,
+                        wait,
+                    };
+                }
+                return;
+            }
+            reopened => reopened,
         };
-        let Some(mut endpoint) = joined else {
-            self.entries.swap_remove(index);
-            on_event(EndpointEvent::Failed {
-                endpoint: id,
-                error: EndpointError::Join,
-            });
-            return;
-        };
-        match purpose {
-            Purpose::Reset => {
-                #[cfg(test)]
-                let (occupy, occupied) = (self.occupy_on_reset, &mut self.occupied);
-                let mut moved = false;
-                let outcome = Self::drain_reset(&mut endpoint, &mut self.report, id, on_event)
-                    .and_then(|returned| {
-                        #[cfg(test)]
-                        if occupy && let Ok(socket) = std::net::UdpSocket::bind(bound) {
-                            occupied.push(socket);
-                        }
-                        let reopened = match endpoint.reopen(&config).copied() {
-                            // Another socket took the port while it was
-                            // closed: a port 0 publisher binds a new one.
-                            Err(OpenError::Os { errno, .. }) if movable && in_use(errno) => {
-                                moved = true;
-                                let fresh = SocketsConfig {
-                                    local: std::net::SocketAddr::new(bound.ip(), 0),
-                                    ..config
-                                };
-                                endpoint.reopen(&fresh).copied()
-                            }
-                            reopened => reopened,
-                        };
-                        reopened.map_err(EndpointError::Open).and_then(|snapshot| {
-                            if snapshot.local == bound || moved {
-                                Ok((returned, snapshot))
-                            } else {
-                                Err(EndpointError::AddressChanged {
-                                    expected: bound,
-                                    found: snapshot.local,
-                                })
-                            }
-                        })
+        let outcome = reopened
+            .map_err(EndpointError::Open)
+            .and_then(|snapshot| {
+                if snapshot.local == bound || moved {
+                    Ok(snapshot)
+                } else {
+                    Err(EndpointError::AddressChanged {
+                        expected: bound,
+                        found: snapshot.local,
                     })
-                    .and_then(|(returned, snapshot)| {
-                        endpoint
-                            .split()
-                            .map(|halves| (halves, returned, snapshot))
-                            .map_err(|error| EndpointError::Split(error.error))
-                    });
-                match outcome {
-                    Ok(((tx, rx), returned, snapshot)) => {
-                        if moved {
-                            self.counters.bump(|c| &mut c.ports_moved);
-                        }
-                        if let Some(entry) = self.entries.get_mut(index) {
-                            entry.local = snapshot.local;
-                            entry.capabilities = snapshot;
-                            entry.state = State::Split { tx, rx, returned };
-                        }
-                    }
-                    Err(error) => {
-                        if let EndpointError::Open(open) = &error {
-                            self.count_missing(open);
-                        }
-                        self.entries.swap_remove(index);
-                        on_event(EndpointEvent::Failed {
-                            endpoint: id,
-                            error,
-                        });
-                    }
+                }
+            })
+            .and_then(|snapshot| {
+                endpoint
+                    .split()
+                    .map(|halves| (halves, snapshot))
+                    .map_err(|error| EndpointError::Split(error.error))
+            });
+        match outcome {
+            Ok(((tx, rx), snapshot)) => {
+                entry.local = snapshot.local;
+                entry.capabilities = snapshot;
+                entry.state = State::Split { tx, rx, returned };
+                if moved {
+                    self.counters.bump(|c| &mut c.ports_moved);
                 }
             }
-            Purpose::Retire => {
-                let retired = Self::drain_retire(&mut endpoint, &mut self.report, id, on_event);
-                self.entries.swap_remove(index);
-                on_event(match retired {
-                    Ok(returned) => EndpointEvent::Retired {
-                        endpoint: id,
-                        returned,
-                    },
-                    Err(error) => EndpointEvent::Failed {
-                        endpoint: id,
-                        error,
-                    },
-                });
+            Err(error) => {
+                if let EndpointError::Open(open) = &error {
+                    self.count_missing(open);
+                }
+                self.fail(index, id, error, on_event);
             }
+        }
+    }
+
+    /// Removes the entry at `index`, whose halves are back, as failed.
+    fn fail(
+        &mut self,
+        index: usize,
+        id: EndpointId,
+        error: EndpointError,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        self.entries.swap_remove(index);
+        on_event(EndpointEvent::Failed {
+            endpoint: id,
+            error,
+        });
+    }
+
+    /// Tests: takes the address `bound` of an endpoint just closed, with
+    /// [`Endpoints::occupy_on_reset`]. A child process that another test
+    /// starts can hold it a moment longer (karyos#1573).
+    #[cfg(test)]
+    fn occupy(&mut self, bound: std::net::SocketAddr) {
+        if !self.occupy_on_reset {
+            return;
+        }
+        for _ in 0..1000 {
+            if let Ok(socket) = std::net::UdpSocket::bind(bound) {
+                self.occupied.push(socket);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -1324,7 +1633,11 @@ impl<O: SocketOps> Endpoints<O> {
                     txs.push((entry.id, tx));
                     rxs.push((entry.id, rx));
                 }
-                State::Attaching { .. } | State::Active | State::Failing { .. } => {}
+                // One waiting to reopen has no socket and nothing pending.
+                State::Attaching { .. }
+                | State::Active
+                | State::Failing { .. }
+                | State::Reopening { .. } => {}
             }
         }
         // At most one per collected TX half: no overflow.
@@ -1346,11 +1659,6 @@ impl<O: SocketOps> Endpoints<O> {
 
 #[cfg(test)]
 mod tests;
-
-/// Whether `errno` says the address is in use (`EADDRINUSE`).
-fn in_use(errno: i32) -> bool {
-    std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::AddrInUse
-}
 
 /// Whether `backoff` has elapsed since `at` by `now`. A clock behind `at`
 /// (stepped back) counts as elapsed: waiting for it to catch up would break

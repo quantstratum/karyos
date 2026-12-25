@@ -167,6 +167,22 @@ impl RxCore {
         outcome
     }
 
+    /// The failure that stopped the half, until its `reopen`.
+    pub(super) fn failure(&self) -> Option<BackendFailure> {
+        self.failed
+    }
+
+    /// Applies a receive error of a shared handle: one that would stop the
+    /// half stops it.
+    pub(super) fn shared_failed(&mut self, errno: Errno) {
+        if self.state == State::Active
+            && self.failed.is_none()
+            && let Some(RxStop::Failed(failure)) = self.classify(errno)
+        {
+            self.failed = Some(failure);
+        }
+    }
+
     /// Receives within `budget`, lending each datagram to `handler`.
     ///
     /// Every count is checked. The op and datagram counts of a call are

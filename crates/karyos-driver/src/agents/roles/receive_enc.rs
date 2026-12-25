@@ -2732,6 +2732,32 @@ impl<T: StreamTerms> ReceiverRole<T> {
         }
     }
 
+    /// The error of its socket that a shard of `endpoint` received and that
+    /// only a reset ends.
+    pub(in crate::agents) fn enc_shards_failure(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::ops::Errno> {
+        let held = self.enc.shards.iter();
+        held.filter(|held| held.endpoint == endpoint)
+            .find_map(|held| held.set.failure())
+    }
+
+    /// One receive call of a shard of `endpoint` that answers `errno`
+    /// (tests).
+    #[cfg(test)]
+    pub(in crate::agents) fn enc_shard_receive_error(
+        &self,
+        endpoint: EndpointId,
+        errno: karyos_io::sockets::ops::Errno,
+    ) {
+        for held in &self.enc.shards {
+            if held.endpoint == endpoint {
+                held.set.receive_error(errno);
+            }
+        }
+    }
+
     /// ADR-0127 decision 7: stops the shards of every endpoint whose RX
     /// half is gone or reopened, or that has no encrypted subscription
     /// left. Their snapshots are taken back, their threads joined (and

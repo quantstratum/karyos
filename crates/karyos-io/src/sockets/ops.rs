@@ -89,6 +89,9 @@ impl Errno {
     pub const NETDOWN: Self = Self(codes::ENETDOWN);
     /// `ENETUNREACH`.
     pub const NETUNREACH: Self = Self(codes::ENETUNREACH);
+    /// `ECONNABORTED`: on Linux, the socket was destroyed from outside
+    /// (`SOCK_DESTROY`).
+    pub const CONNABORTED: Self = Self(codes::ECONNABORTED);
     /// `ENOBUFS`.
     pub const NOBUFS: Self = Self(codes::ENOBUFS);
     /// `ECONNREFUSED`.
@@ -150,6 +153,7 @@ mod codes {
     pub(super) const EADDRNOTAVAIL: i32 = 99;
     pub(super) const ENETDOWN: i32 = 100;
     pub(super) const ENETUNREACH: i32 = 101;
+    pub(super) const ECONNABORTED: i32 = 103;
     pub(super) const ENOBUFS: i32 = 105;
     pub(super) const ECONNREFUSED: i32 = 111;
     pub(super) const EHOSTUNREACH: i32 = 113;
@@ -172,6 +176,7 @@ mod codes {
     pub(super) const EADDRNOTAVAIL: i32 = 49;
     pub(super) const ENETDOWN: i32 = 50;
     pub(super) const ENETUNREACH: i32 = 51;
+    pub(super) const ECONNABORTED: i32 = 53;
     pub(super) const ENOBUFS: i32 = 55;
     pub(super) const ECONNREFUSED: i32 = 61;
     pub(super) const EHOSTUNREACH: i32 = 65;
@@ -472,6 +477,7 @@ mod tests {
         assert_eq!(kind(Errno::NETUNREACH), ErrorKind::NetworkUnreachable);
         assert_eq!(kind(Errno::HOSTUNREACH), ErrorKind::HostUnreachable);
         assert_eq!(kind(Errno::CONNREFUSED), ErrorKind::ConnectionRefused);
+        assert_eq!(kind(Errno::CONNABORTED), ErrorKind::ConnectionAborted);
         // Codes without a stable `ErrorKind`: the raw number round trips
         // through `std::io::Error` and equals the header value.
         #[cfg(target_os = "linux")]

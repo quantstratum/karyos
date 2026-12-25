@@ -74,6 +74,7 @@
 //! | `conductor duty at` | timestamp | host `CLOCK_MONOTONIC` nanoseconds of the last duty cycle, read at its end with the positions pass; 0 before the first |
 //! | `capability fallback` | event | endpoint capabilities on a fallback, once per endpoint epoch (SPEC §16.8) |
 //! | `capability missing` | event | endpoint opens and reopens refused for a required capability (SPEC §16.8) |
+//! | `endpoint reopens waited` | event | endpoint resets that found their own port in use and waited for it, once per reset, whether the port was free in time or not (karyos#1580) |
 //! | `guard audit records overwritten` | event | guard audit ring records overwritten by newer ones |
 //! | `guard audit records dropped` | event | guard audit ring records dropped once its sequences were exhausted |
 //!
@@ -179,7 +180,7 @@ pub const TYPE_SPIN_TIME: u64 = 3;
 pub const TYPE_TIMESTAMP: u64 = karyos_sys::counters::TYPE_TIMESTAMP;
 
 /// Counters the driver allocates, in cell order.
-const LABELS: [(u64, &str); 81] = [
+const LABELS: [(u64, &str); 82] = [
     (TYPE_EVENTS, "clients admitted"),
     (TYPE_EVENTS, "clients retired"),
     (TYPE_EVENTS, "clients faulty"),
@@ -261,6 +262,7 @@ const LABELS: [(u64, &str); 81] = [
     (TYPE_EVENTS, "image start joins"),
     (TYPE_EVENTS, "image start joins late"),
     (TYPE_EVENTS, "image start joins expired"),
+    (TYPE_EVENTS, "endpoint reopens waited"),
 ];
 
 /// The fixed counters, which every counters region must hold: the labels,
@@ -518,6 +520,10 @@ pub(crate) enum Event {
     ImageStartJoinsLate,
     /// Required awaiting cells ended by `image_join_deadline` (ADR-0100).
     ImageStartJoinsExpired,
+    /// Endpoint resets that found the endpoint's own port in use and waited
+    /// for it, each once, however the wait ended (karyos#1580). After the
+    /// earlier counters, so none of their ids moves.
+    EndpointReopensWaited,
 }
 
 /// The driver's counters region and its counter capabilities.
@@ -889,6 +895,7 @@ mod tests {
             (Event::ImageStartJoins, "image start joins"),
             (Event::ImageStartJoinsLate, "image start joins late"),
             (Event::ImageStartJoinsExpired, "image start joins expired"),
+            (Event::EndpointReopensWaited, "endpoint reopens waited"),
         ];
         assert_eq!(events.len(), LABELS.len());
         let reader = counters.reader();

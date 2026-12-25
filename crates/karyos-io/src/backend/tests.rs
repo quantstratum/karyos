@@ -36,6 +36,20 @@ fn fill(report: &mut TxReport, count: u32) {
     }
 }
 
+/// karyos#1573: only this error lets a reopen be tried again.
+#[test]
+fn only_an_address_in_use_is_named_so() {
+    use crate::sockets::ops::Errno;
+    let os = |errno: Errno| OpenError::Os {
+        operation: "bind",
+        errno: errno.raw(),
+    };
+    assert!(os(Errno::ADDRINUSE).address_in_use());
+    for other in [os(Errno::BADF), os(Errno::NOMEM), OpenError::Retired] {
+        assert!(!other.address_in_use(), "{other}");
+    }
+}
+
 #[test]
 fn identity_counters_are_checked() {
     assert_eq!(InstanceId::FIRST.get().get(), 1);
