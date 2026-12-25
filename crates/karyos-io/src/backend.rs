@@ -1413,7 +1413,8 @@ pub enum OpenError {
     BoundExpired,
     /// Unstable until R-CORE-26. The call needs both halves of the endpoint
     /// back ([`driver::Backend::join`]), and one is still out or is not of
-    /// this endpoint and epoch.
+    /// this endpoint and epoch. The driver made its calls in a wrong order:
+    /// one that sees this has a fault of its own.
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
 }
