@@ -4090,7 +4090,8 @@ impl<T: StreamTerms> Network<T> {
             count: received,
             delta: sent,
         };
-        [sent, events.ok_or(overflow)?, images]
+        let retried = u32::from(self.endpoints.retried());
+        [sent, events.ok_or(overflow)?, retried, images]
             .into_iter()
             .try_fold(received, u32::checked_add)
             .ok_or(overflow)

@@ -197,8 +197,6 @@ struct Wait {
     waited: u64,
     /// The least time from the last try to the next one (ns).
     pause: u64,
-    /// The tries so far.
-    tries: u32,
 }
 
 impl Wait {
@@ -208,7 +206,6 @@ impl Wait {
             tried: now,
             waited: 0,
             pause: REOPEN_PAUSE_MIN,
-            tries: 1,
         }
     }
 
@@ -224,8 +221,16 @@ impl Wait {
                 .saturating_mul(2)
                 .min(REOPEN_PAUSE_MAX)
                 .min(REOPEN_BOUND.saturating_sub(waited)),
-            tries: self.tries.saturating_add(1),
         }
+    }
+
+    /// Where a wait whose pause is over stands in line at `now`; the least
+    /// one is next. A clock that stepped back behind the last try says
+    /// nothing about how long it has been due, so such a wait goes first,
+    /// in the order of the last tries. Its next try is by the new clock, so
+    /// it goes first once. Then the one that has been due longest.
+    fn rank(&self, now: u64) -> (bool, u64) {
+        (self.tried <= now, self.tried.saturating_add(self.pause))
     }
 }
 
@@ -395,6 +400,10 @@ pub struct Endpoints<O: SocketOps> {
     /// clock, ns), the oldest first; at most `max`, so it never grows
     /// ([`Endpoints::vacated`]).
     vacated: std::collections::VecDeque<(std::net::SocketAddr, u64)>,
+    /// The clock at the last poll (ns).
+    polled: u64,
+    /// The last poll tried a waiting reopen again ([`Endpoints::retried`]).
+    retried: bool,
     /// Tests: each reset binds a socket to the endpoint's address between
     /// its close and its rebind, as another process taking the port would
     /// ([`Endpoints::occupy_on_reset`]).
@@ -444,6 +453,8 @@ impl<O: SocketOps> Endpoints<O> {
             counters: EndpointCounters::default(),
             missing: 0,
             vacated: std::collections::VecDeque::with_capacity(max),
+            polled: 0,
+            retried: false,
             #[cfg(test)]
             occupy_on_reset: false,
             #[cfg(test)]
@@ -567,7 +578,9 @@ impl<O: SocketOps> Endpoints<O> {
     /// closed, but a copy of it can still hold the port, so a new endpoint
     /// that finds the address in use may succeed a little later
     /// (karyos#1573). A clock behind the retirement (stepped back) counts
-    /// as past it: the caller then gets the error of the open.
+    /// as past it: the caller then gets the error of the open. The next
+    /// poll forgets the address, so it does not count again once the clock
+    /// has caught up.
     #[must_use]
     pub fn vacated(&self, bind: std::net::SocketAddr, now: u64) -> bool {
         self.vacated
@@ -748,8 +761,9 @@ impl<O: SocketOps> Endpoints<O> {
             let (local, tried) = (*local, wait.tried);
             self.entries.swap_remove(index);
             // The last try found the address in use, so it can be a copy of
-            // the endpoint's own socket that holds it.
-            self.vacate(local, tried);
+            // the endpoint's own socket that holds it. A clock that stepped
+            // back since then does not date the note ahead of itself.
+            self.vacate(local, tried.min(self.polled));
             return Ok(());
         }
         self.detach(links, endpoint, Purpose::Retire)
@@ -806,6 +820,11 @@ impl<O: SocketOps> Endpoints<O> {
         mut on_event: impl FnMut(EndpointEvent),
         mut other: impl FnMut(AgentEvent<O, T>),
     ) {
+        // The clock stepped back: how old the notes are is not known.
+        if now < self.polled {
+            self.vacated.clear();
+        }
+        self.polled = now;
         for link in [&links.sender, &links.receiver] {
             while let Some(event) = link.take_event() {
                 if let AgentEvent::ResetRequested { endpoint, standing } = event {
@@ -877,6 +896,7 @@ impl<O: SocketOps> Endpoints<O> {
             }
         }
         let turn = self.next_reopen(now);
+        self.retried = turn.is_some();
         // Backwards, so a removed entry never makes the loop skip another,
         // and `turn` still names its entry when the loop reaches it.
         // Each entry fails at most once, so at most `max` failures.
@@ -896,6 +916,13 @@ impl<O: SocketOps> Endpoints<O> {
             self.counters.bump(|c| &mut c.failed);
         }
         self.counters.overflowed |= overflowed;
+    }
+
+    /// Whether the last poll tried a waiting reopen again. That is work: a
+    /// driver that went idle after it would make the other endpoints that
+    /// are due wait one idle sleep each. A wait without a try is none.
+    pub(crate) fn retried(&self) -> bool {
+        self.retried
     }
 
     /// The table's counters.
@@ -1151,15 +1178,16 @@ impl<O: SocketOps> Endpoints<O> {
     }
 
     /// The entry whose reopen this poll tries again: of those whose pause is
-    /// over at `now` the one with the fewest tries, so that none waits for
-    /// another one's whole bound.
+    /// over at `now` the one that has been due longest ([`Wait::rank`]).
+    /// Each other one gets at most one try before it, also one that starts
+    /// to wait later.
     fn next_reopen(&self, now: u64) -> Option<usize> {
         self.entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| match &entry.state {
                 State::Reopening { wait, .. } if elapsed(wait.tried, now, wait.pause) => {
-                    Some((wait.tries, index))
+                    Some((wait.rank(now), index))
                 }
                 _ => None,
             })

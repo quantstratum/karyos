@@ -627,6 +627,104 @@ fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
     assert!(endpoints.is_empty());
 }
 
+/// An active endpoint at `port` whose every reopen finds its address in use.
+fn never_reopens(
+    endpoints: &mut Endpoints<S>,
+    agents: &mut NetworkAgents<S>,
+    links: &AgentLinks<S>,
+    port: u16,
+    now: u64,
+) -> (EndpointId, S) {
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let at = SocketAddr::from(([127, 0, 0, 1], port));
+    let id = endpoints
+        .open(links, SocketsConfig::new(at), socket)
+        .unwrap();
+    poll_at(endpoints, agents, links, now);
+    for _ in 0..200 {
+        observer.push_open(Err(IN_USE));
+    }
+    (id, observer)
+}
+
+/// An endpoint near its bound does not lose its turn to those that start to
+/// wait later, also when each of them is due in every poll: polled every
+/// 10 ms, each one fails soon after its own bound.
+#[test]
+fn a_later_wait_does_not_hold_back_the_last_try_of_an_earlier_one() {
+    const MS: u64 = 1_000_000;
+
+    let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
+    let ids =
+        [100, 101, 102].map(|port| never_reopens(&mut endpoints, &mut agents, &links, port, 0).0);
+    let mut failed = Vec::new();
+    for ms in (0..3000).step_by(10) {
+        // One every 450 ms, so two or three wait at a time.
+        if let Some(id) = ids.get(ms / 450).filter(|_| ms % 450 == 0) {
+            endpoints.reset(&links, *id).unwrap();
+        }
+        let now = u64::try_from(ms).unwrap() * MS;
+        for event in poll_at_once(&mut endpoints, &mut agents, &links, now) {
+            let EndpointEvent::Failed { endpoint, .. } = event else {
+                panic!("{event:?}");
+            };
+            failed.push((endpoint, ms));
+        }
+    }
+    assert_eq!(failed.len(), ids.len(), "{failed:?}");
+    for (index, (id, at)) in failed.into_iter().enumerate() {
+        assert_eq!(id, ids[index]);
+        let bound = index * 450 + 1000;
+        assert!((bound..=bound + 30).contains(&at), "{index}: {at} ms");
+    }
+}
+
+/// After a step back of the clock every waiting endpoint is due. Each gets
+/// one try before any gets a second one, also when the first ones are due
+/// again by then.
+#[test]
+fn after_a_step_back_each_waiting_endpoint_gets_a_try_first() {
+    const SEC: u64 = 1_000_000_000;
+    const MS: u64 = 1_000_000;
+
+    let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
+    let waiting = [100, 101, 102, 103]
+        .map(|port| never_reopens(&mut endpoints, &mut agents, &links, port, 100 * SEC));
+    for (id, _) in &waiting {
+        endpoints.reset(&links, *id).unwrap();
+    }
+    poll_at_once(&mut endpoints, &mut agents, &links, 100 * SEC);
+    let calls = || {
+        waiting
+            .each_ref()
+            .map(|(_, observer)| observer.open_calls())
+    };
+    assert_eq!(calls(), [2; 4]);
+    for round in 0..4 {
+        let now = 50 * SEC + round * 20 * MS;
+        assert!(poll_at_once(&mut endpoints, &mut agents, &links, now).is_empty());
+        assert!(endpoints.retried());
+    }
+    assert_eq!(calls(), [3; 4]);
+}
+
+/// A poll that tries a reopen again says so, and one that only waits does
+/// not.
+#[test]
+fn only_a_poll_with_a_try_counts_as_work() {
+    const MS: u64 = 1_000_000;
+
+    let (mut agents, links, mut endpoints, id, _) = waiting_to_reopen(200, 0);
+    for (now, tried) in [(MS - 1, false), (MS, true), (MS, false), (3 * MS, true)] {
+        poll_at_once(&mut endpoints, &mut agents, &links, now);
+        assert_eq!(endpoints.retried(), tried, "at {now}");
+    }
+    endpoints.retire(&links, id).unwrap();
+    poll_at_once(&mut endpoints, &mut agents, &links, 100 * MS);
+    assert!(!endpoints.retried());
+}
+
 /// An endpoint that waits to reopen and that nobody needs any more is gone
 /// at once: it has nothing open. Its address counts as vacated, and while it
 /// waits no other endpoint may take it.
@@ -776,6 +874,44 @@ fn a_retired_address_is_vacated_for_the_bound() {
         .open(&links, SocketsConfig::new(at(42)), ScriptedSocket::new())
         .unwrap();
     assert!(!endpoints.vacated(at(42), 43));
+}
+
+/// A step back of the clock ends every note of a retired address: it does
+/// not count again when the clock comes to that time once more. A note made
+/// after the step counts by the new clock, also that of an endpoint whose
+/// last try was before it.
+#[test]
+fn a_vacated_address_stays_forgotten_after_a_step_back() {
+    const SEC: u64 = 1_000_000_000;
+
+    let (mut agents, links, mut endpoints, id, _) = waiting_to_reopen(200, 100 * SEC);
+    let waited = endpoints.local_address(id).unwrap();
+    let retired = SocketAddr::from(([127, 0, 0, 1], 42));
+    let other = endpoints
+        .open(&links, SocketsConfig::new(retired), ScriptedSocket::new())
+        .unwrap();
+    poll_at(&mut endpoints, &mut agents, &links, 100 * SEC);
+    endpoints.retire(&links, other).unwrap();
+    poll_at(&mut endpoints, &mut agents, &links, 100 * SEC);
+    assert!(endpoints.vacated(retired, 100 * SEC));
+
+    // The poll at 50 s sees the step; only then does the other one go.
+    let (first, _) = never_reopens(&mut endpoints, &mut agents, &links, 43, 100 * SEC);
+    endpoints.reset(&links, first).unwrap();
+    poll_at_once(&mut endpoints, &mut agents, &links, 100 * SEC);
+    poll_at_once(&mut endpoints, &mut agents, &links, 50 * SEC);
+    for now in [50 * SEC, 100 * SEC] {
+        assert!(!endpoints.vacated(retired, now));
+    }
+    for id in [id, first] {
+        endpoints.retire(&links, id).unwrap();
+    }
+    let at = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    for address in [waited, at(43)] {
+        assert!(endpoints.vacated(address, 50 * SEC));
+        assert!(!endpoints.vacated(address, 51 * SEC));
+        assert!(!endpoints.vacated(address, 100 * SEC));
+    }
 }
 
 /// Requested resets are bounded: a request within the endpoint's interval

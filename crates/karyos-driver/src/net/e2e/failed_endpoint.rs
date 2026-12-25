@@ -473,6 +473,69 @@ fn an_add_after_a_remove_is_retryable_while_the_port_is_still_held() {
     }
 }
 
+/// An add that fails for another reason than a used address is final, also
+/// at an address whose endpoint retired a moment ago.
+#[test]
+fn an_add_that_fails_for_another_reason_after_a_remove_is_final() {
+    use karyos_io::backend::Capability;
+    use karyos_io::sockets::endpoint::CapabilitySet;
+
+    let mut b = driver(ThreadingMode::Shared);
+    // The clock stands still, so the address counts as just given up.
+    b.net.as_mut().unwrap().set_clock(|| 1);
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let first = b
+        .add_network_subscription(20, &channel(address, true))
+        .unwrap();
+    assert!(b.remove_network_subscription(first).unwrap());
+    pump(&mut [&mut b], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    let net = b.net.as_mut().unwrap();
+    assert!(net.endpoints.vacated(address, 1));
+    // The sockets backend has no UDP segmentation offload.
+    net.require = CapabilitySet::EMPTY.with(Capability::Gso);
+    assert_eq!(
+        b.add_network_subscription(20, &channel(address, true))
+            .map(drop),
+        Err(DriverError::NetworkEndpoint)
+    );
+}
+
+/// A cycle that tries a waiting reopen again did work, so an idle driver
+/// goes on to the next endpoint that is due; one that only waits did none.
+#[test]
+fn a_cycle_that_tries_a_reopen_again_counts_as_work() {
+    let mut b = driver(ThreadingMode::Shared);
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let subscription = b
+        .add_network_subscription(20, &channel(address, true))
+        .unwrap();
+    pump(&mut [&mut b], |drivers| {
+        let net = drivers[0].net.as_mut().unwrap();
+        net.endpoints_mut().0.is_active(subscription.endpoint())
+    });
+    b.net.as_mut().unwrap().occupy_ports_on_reset();
+    reset(&mut b, &subscription);
+    pump(&mut [&mut b], |drivers| {
+        drivers[0].net.as_ref().unwrap().reopens_waited() == 1
+    });
+    let (mut tries, mut idle) = (0, 0);
+    while tries < 3 || idle < 3 {
+        let (work, error) = b.serve_network();
+        assert!(error.is_none());
+        let net = b.net.as_ref().unwrap();
+        assert_eq!(net.endpoints_failed(), 0, "{tries} tries, {idle} idle");
+        let tried = net.endpoints.retried();
+        assert_eq!(work, u32::from(tried));
+        if tried {
+            tries += 1;
+        } else {
+            idle += 1;
+        }
+    }
+}
+
 /// The address of this host that leads out, for a path beside [`LOOPBACK`];
 /// `None` on a host without one. Connecting a UDP socket sends nothing.
 fn second_address() -> Option<IpAddr> {
