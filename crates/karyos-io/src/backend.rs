@@ -1431,6 +1431,17 @@ pub enum OpenError {
     /// `reopen` of a retired endpoint: retirement is final.
     #[error("endpoint is retired")]
     Retired,
+    /// Unstable until R-CORE-26. A reset or a retirement did not end within
+    /// the bound that the backend holds for it
+    /// ([`driver::Progress::NotYet`]).
+    #[error("reset or retirement not finished within its bound")]
+    BoundExpired,
+    /// Unstable until R-CORE-26. The call needs both halves of the endpoint
+    /// back ([`driver::Backend::join`]), and one is still out or is not of
+    /// this endpoint and epoch. The driver made its calls in a wrong order:
+    /// one that sees this has a fault of its own.
+    #[error("the endpoint's halves are not joined")]
+    HalvesNotJoined,
 }
 
 // ---------------------------------------------------------------------------

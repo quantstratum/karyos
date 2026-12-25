@@ -5,7 +5,9 @@
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`, decision
 //! 12; karyos#1566): it makes tickets, fills reports, lends datagrams and is
 //! used through [`TxHalf`] and [`RxHalf`]. It sends nothing: what is
-//! flushed goes to a shared buffer that its RX half reads.
+//! flushed goes to a shared buffer that its RX half reads. [`Port`] is the
+//! [`Backend`] over these halves, which are not `Send`: like a device, it
+//! opens once, and its reset waits for the device within a bound.
 
 // Test helpers outside #[test] functions are not covered by clippy.toml's
 // test exemptions (ADR-0007 exempts tests from these lints).
@@ -19,21 +21,23 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use karyos_io::backend::driver::{
-    BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, ObservationPoints, Platform,
-    QueueAssignment, RxHalf, TxHalf,
+    Backend, BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, EndpointRequest,
+    ObservationPoints, Platform, Progress, QueueAssignment, RxBack, RxHalf, Seat, Seats, TxBack,
+    TxHalf,
 };
 use karyos_io::backend::{
     Authority, BackendEpoch, Budget, CancelOutcome, CapabilityState, ClaimError, ClockDomain,
     ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler, CompletionOutcome,
-    EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId, PathId,
-    PendingCause, QueueError, Reason, Release, ReturnReason, RouteError, RouteId, RxBackend,
-    RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent, SubmissionId,
-    TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
-    TxQueueId, TxReport, TxTicket,
+    EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId, OpenError,
+    PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError, RouteId,
+    RxBackend, RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
+    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions,
+    TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::{RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderReport, Staged};
 use karyos_io::sockets::SocketsBackend;
+use karyos_io::sockets::backend::Sockets;
 use karyos_io::sockets::endpoint::{EtfDrainError, SocketsConfig};
 use karyos_io::sockets::ops::Errno;
 use karyos_protocol::lanes::drr;
@@ -695,6 +699,216 @@ fn the_sockets_halves_work_through_the_same_traits() {
     let (bytes, source, ..) = seen.0.first().unwrap();
     assert_eq!((bytes.as_slice(), *source), (b"looped".as_slice(), local));
     assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
+}
+
+/// How long a reset of [`Port`] may wait for its device, in nanoseconds.
+const RESET_BOUND: u64 = 1_000;
+
+/// One device with one endpoint, which never opens again.
+#[derive(Default)]
+struct Port {
+    /// The device let go of its memory.
+    released: bool,
+    now: u64,
+    /// When the reset began.
+    reset: Option<u64>,
+    ended: bool,
+}
+
+/// What a half leaves behind: the items that were never sent.
+type Unsent = Vec<TxEntry>;
+
+struct TxSeat;
+struct RxSeat;
+
+/// The TX half stays with the thread and the RX half finds its buffer
+/// there, as two queues of one device would.
+type OnThread = RefCell<Option<Rx>>;
+std::thread_local!(static RX: OnThread = const { RefCell::new(None) });
+
+impl Seat for TxSeat {
+    type Half = Tx;
+    type Back = Unsent;
+
+    fn open(self) -> Result<Tx, OpenError> {
+        let (tx, rx) = halves();
+        RX.set(Some(rx));
+        Ok(tx)
+    }
+
+    fn close(half: Tx) -> Unsent {
+        let reason = ReturnReason::Reset;
+        half.pending
+            .iter()
+            .map(|item| item.entry(TxItemOutcome::Returned { reason }))
+            .collect()
+    }
+}
+
+impl Seat for RxSeat {
+    type Half = Rx;
+    type Back = ();
+
+    fn open(self) -> Result<Rx, OpenError> {
+        RX.take().ok_or(OpenError::Retired)
+    }
+
+    fn close(_half: Rx) {}
+}
+
+impl Backend for Port {
+    type Endpoint = Option<Unsent>;
+    type TxSeat = TxSeat;
+    type RxSeat = RxSeat;
+
+    fn open(
+        &mut self,
+        _request: &EndpointRequest,
+        _instance: InstanceId,
+    ) -> Result<(Option<Unsent>, Seats<Self>), OpenError> {
+        let seats = Seats {
+            tx: TxSeat,
+            rx: RxSeat,
+            capabilities: halves().0.snapshot,
+        };
+        Ok((None, seats))
+    }
+
+    fn join(
+        &mut self,
+        endpoint: &mut Option<Unsent>,
+        tx: TxBack<Self>,
+        (): RxBack<Self>,
+    ) -> Result<(), OpenError> {
+        *endpoint = Some(tx);
+        Ok(())
+    }
+
+    fn reset(
+        &mut self,
+        endpoint: &mut Option<Unsent>,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError> {
+        let unsent = endpoint.as_mut().ok_or(OpenError::HalvesNotJoined)?;
+        let began = *self.reset.get_or_insert(self.now);
+        let Some(mut writer) = report.writer() else {
+            return Ok(Progress::More);
+        };
+        while let Some(entry) = unsent.first().copied() {
+            if writer.push(entry).is_err() {
+                return Ok(Progress::More);
+            }
+            let _ = unsent.remove(0);
+        }
+        self.ended = self.released || self.now.saturating_sub(began) >= RESET_BOUND;
+        match (self.released, self.ended) {
+            (true, _) => Ok(Progress::Done),
+            (false, true) => Err(OpenError::BoundExpired),
+            (false, false) => Ok(Progress::NotYet),
+        }
+    }
+
+    fn reopen(
+        &mut self,
+        _endpoint: &mut Option<Unsent>,
+        _request: &EndpointRequest,
+    ) -> Result<Seats<Self>, OpenError> {
+        Err(OpenError::Retired)
+    }
+
+    fn retire(
+        &mut self,
+        endpoint: &mut Option<Unsent>,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError> {
+        self.reset(endpoint, report)
+    }
+
+    fn poll(&mut self, now: u64) -> bool {
+        self.now = now;
+        !self.ended
+    }
+}
+
+/// Opens an endpoint of any backend, serves its halves on an agent's thread,
+/// which leaves one datagram unsent, and joins what comes back.
+fn serve<B: Backend>(backend: &mut B) -> B::Endpoint {
+    let any = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let request = EndpointRequest::new(any);
+    let (mut endpoint, seats) = backend.open(&request, InstanceId::FIRST).unwrap();
+    let Seats { tx, rx, .. } = seats;
+    let (tx, rx) = std::thread::spawn(move || {
+        let (mut tx, rx) = (tx.open().unwrap(), rx.open().unwrap());
+        let queue = open_queue(&mut tx, LOCAL);
+        let _ = send(&mut tx, queue, 5, b"unsent");
+        (B::TxSeat::close(tx), B::RxSeat::close(rx))
+    })
+    .join()
+    .unwrap();
+    backend.join(&mut endpoint, tx, rx).unwrap();
+    endpoint
+}
+
+/// One duty cycle of a reset: the tokens that came back, and how far it is.
+fn reset<B: Backend>(
+    backend: &mut B,
+    endpoint: &mut B::Endpoint,
+) -> (Vec<u64>, Result<Progress, OpenError>) {
+    let (mut report, mut tokens) = (TxReport::new(), Vec::new());
+    loop {
+        let progress = backend.reset(endpoint, &mut report);
+        while let Some(entry) = report.pop_front() {
+            tokens.push(entry.token.get());
+        }
+        if progress != Ok(Progress::More) {
+            return (tokens, progress);
+        }
+    }
+}
+
+#[test]
+fn an_outside_backend_waits_for_its_device_and_ends_the_driver() {
+    let mut port = Port::default();
+    let mut endpoint = serve(&mut port);
+    assert!(port.poll(10));
+    // What came back before the wait is reported at once.
+    let first = reset(&mut port, &mut endpoint);
+    assert_eq!(first, (vec![5], Ok(Progress::NotYet)));
+    port.released = true;
+    assert_eq!(
+        reset(&mut port, &mut endpoint),
+        (vec![], Ok(Progress::Done))
+    );
+    let request = EndpointRequest::new(LOCAL);
+    let again = port.reopen(&mut endpoint, &request);
+    assert_eq!(again.err(), Some(OpenError::Retired));
+    assert!(!port.poll(11), "nothing is left to serve");
+}
+
+#[test]
+fn an_outside_backend_past_its_bound_fails_the_reset() {
+    let mut port = Port::default();
+    let mut endpoint = serve(&mut port);
+    assert!(port.poll(10));
+    assert_eq!(reset(&mut port, &mut endpoint).1, Ok(Progress::NotYet));
+    assert!(port.poll(9 + RESET_BOUND));
+    assert_eq!(reset(&mut port, &mut endpoint).1, Ok(Progress::NotYet));
+    assert!(port.poll(10 + RESET_BOUND));
+    let expired = Err(OpenError::BoundExpired);
+    assert_eq!(reset(&mut port, &mut endpoint).1, expired);
+}
+
+#[test]
+fn the_sockets_backend_serves_the_same_generic_driver_and_opens_again() {
+    let mut sockets = Sockets::default();
+    let mut endpoint = serve(&mut sockets);
+    let done = (vec![5], Ok(Progress::Done));
+    assert_eq!(reset(&mut sockets, &mut endpoint), done);
+    let any = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let seats = sockets
+        .reopen(&mut endpoint, &EndpointRequest::new(any))
+        .unwrap();
+    assert_eq!(seats.capabilities.epoch.get().get(), 2);
 }
 
 /// Permits one datagram per flush and records how each head left.
