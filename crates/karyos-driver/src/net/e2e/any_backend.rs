@@ -7,11 +7,12 @@
 //! Left for karyos#1588: a backend that finishes work without traffic.
 
 use super::*;
-use crate::agents::AgentKind;
 use crate::agents::tests::any_backend::{Call, Local};
+use crate::agents::{AgentKind, EndpointId};
 use crate::clock::SystemClock;
 use crate::net::{DefaultBackend, NetworkShutdown};
 use karyos_io::sockets::OsSocket;
+use std::sync::Arc;
 
 type OsLocal = Local<OsSocket>;
 type LocalDriver = EmbeddedDriver<HeapTerms, OsLocal>;
@@ -276,6 +277,52 @@ fn an_add_waits_for_a_failing_endpoint_to_go() {
     });
     let next = driver.add_network_subscription(11, &there).unwrap();
     assert_ne!(next.endpoint(), first.endpoint());
+}
+
+/// A driver over scripted sockets, so nothing binds a port, with a
+/// subscription, whose endpoint is attached.
+fn over_device(device: impl FnOnce(&mut Local)) -> (EmbeddedDriver<HeapTerms, Local>, EndpointId) {
+    let mut backend = Local::new();
+    device(&mut backend);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+    let endpoint = driver
+        .add_network_subscription(10, &there)
+        .unwrap()
+        .endpoint();
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.endpoints.is_active(endpoint)
+    });
+    (driver, endpoint)
+}
+
+/// A reset that waits for the device is no work, so the conductor's idle
+/// strategy is reached, and each cycle asks once. It ends once the device
+/// is ready.
+#[test]
+fn a_reset_that_waits_for_the_device_is_no_work() {
+    let mut device = Arc::default();
+    let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+    device.lock().unwrap().busy = Some((Call::Reset, Ok(())));
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    pump(&mut [&mut driver], |_| device.lock().unwrap().asked >= 1);
+    for _ in 0..10 {
+        let asked = device.lock().unwrap().asked;
+        assert_eq!(driver.do_work(), Ok(0));
+        assert_eq!(device.lock().unwrap().asked, asked + 1);
+    }
+    device.lock().unwrap().busy = None;
+    pump(&mut [&mut driver], |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.reopened() == 1 && net.endpoints.is_active(endpoint)
+    });
 }
 
 /// `Debug` asks nothing of the backend, which has none here, and shows

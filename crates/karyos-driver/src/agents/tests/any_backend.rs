@@ -2,12 +2,13 @@
 
 //! The agents and the endpoint table over a backend that is not the sockets
 //! one (ADR-0145 step 4, karyos#1566): its halves are not `Send`, its seats can
-//! refuse to open and its endpoints can be busy when they reset or retire.
+//! refuse to open and its resets and retirements can take several cycles.
 //!
 //! Left for karyos#1588: the end to end case of a backend that finishes work
 //! without traffic, whose completions no agent polls for yet.
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::thread::ThreadId;
 
@@ -15,9 +16,10 @@ use karyos_io::backend::driver::{
     CapabilitySnapshot, EndpointRequest, Progress, RxHalf, Seat, Seats, TxHalf,
 };
 use karyos_io::backend::{
-    Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome, FlushOutcome,
-    FlushRequest, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, RxHandler,
-    RxOutcome, SenderGate, TxBackend, TxQueueConfig, TxQueueId, TxReport,
+    BackendEpoch, Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome,
+    FlushOutcome, FlushRequest, InstanceId, OpenError, QueueError, ReturnReason, RouteError,
+    RouteId, RxBackend, RxHandler, RxOutcome, SenderGate, SenderToken, SubmissionId, TxBackend,
+    TxEntry, TxItemOutcome, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::{Sockets, SocketsHeld};
@@ -73,6 +75,53 @@ const REFUSED: OpenError = OpenError::Os {
     errno: 5,
 };
 
+/// What a test tells the device behind a [`Local`].
+#[derive(Debug, Default)]
+pub(crate) struct Device {
+    /// The call that answers [`Progress::NotYet`], or its error.
+    pub(crate) busy: Option<(Call, Result<(), OpenError>)>,
+    /// How often that call was made.
+    pub(crate) asked: usize,
+    /// What the next reset or retirement returns, whatever it answers.
+    pub(crate) owed: Vec<TxEntry>,
+}
+
+impl Device {
+    /// The answer to `call`, unless the sockets give it.
+    fn answer(&mut self, call: Call, report: &mut TxReport) -> Option<Result<Progress, OpenError>> {
+        let owed = !self.owed.is_empty();
+        let mut writer = report.writer().expect("each call gets an empty report");
+        for entry in self.owed.drain(..) {
+            writer.push(entry).unwrap();
+        }
+        match self.busy {
+            Some((busy, answer)) if busy == call => {
+                self.asked += 1;
+                Some(answer.map(|()| Progress::NotYet))
+            }
+            _ => owed.then_some(Ok(Progress::More)),
+        }
+    }
+}
+
+/// An item that a reset or a retirement returns.
+fn unsent(token: u64) -> TxEntry {
+    TxEntry {
+        ticket: TxTicket::new(SubmissionId::new(
+            InstanceId::FIRST,
+            BackendEpoch::FIRST,
+            0,
+            NonZeroU64::MIN,
+        )),
+        token: SenderToken::new(token),
+        len: 1,
+        outcome: TxItemOutcome::Returned {
+            reason: ReturnReason::Reset,
+        },
+        late: false,
+    }
+}
+
 /// Sockets, scripted ones unless named, behind seats and halves of its own.
 pub(crate) struct Local<O: SocketOps = S> {
     sockets: Sockets<O>,
@@ -81,8 +130,7 @@ pub(crate) struct Local<O: SocketOps = S> {
     pub(crate) isolates: bool,
     /// The seat that does not open.
     pub(crate) refuse: Option<AgentKind>,
-    /// The call that answers [`Progress::NotYet`].
-    busy: Option<Call>,
+    pub(crate) device: Arc<Mutex<Device>>,
 }
 
 impl Local {
@@ -105,7 +153,7 @@ impl<O: SocketOps + Send + 'static> Local<O> {
             calls: Calls::default(),
             isolates: false,
             refuse: None,
-            busy: None,
+            device: Arc::default(),
         }
     }
 
@@ -179,8 +227,9 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         report: &mut TxReport,
     ) -> Result<Progress, OpenError> {
         self.calls.note(Call::Reset);
-        if self.busy == Some(Call::Reset) {
-            return Ok(Progress::NotYet);
+        let answer = self.device.lock().unwrap().answer(Call::Reset, report);
+        if let Some(answer) = answer {
+            return answer;
         }
         self.sockets.reset(&mut endpoint.held, report)
     }
@@ -201,8 +250,9 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         report: &mut TxReport,
     ) -> Result<Progress, OpenError> {
         self.calls.note(Call::Retire);
-        if self.busy == Some(Call::Retire) {
-            return Ok(Progress::NotYet);
+        let answer = self.device.lock().unwrap().answer(Call::Retire, report);
+        if let Some(answer) = answer {
+            return answer;
         }
         self.sockets.retire(&mut endpoint.held, report)
     }
@@ -359,7 +409,7 @@ impl<O: SocketOps + Send + 'static> RxHalf for LocalHalf<SocketsRx<O>> {
 }
 
 fn request() -> EndpointRequest {
-    EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+    EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 4001)))
 }
 
 /// The agents and the table over one `Local`.
@@ -412,6 +462,25 @@ impl Rig {
             std::thread::yield_now();
         }
         panic!("no event");
+    }
+
+    /// One cycle of the agents and the table at `now`, and its events.
+    fn turn(&mut self, now: u64) -> Vec<EndpointEvent> {
+        let (agents, halves) = self.agents.as_mut().unwrap();
+        agents.do_work(halves, now).unwrap();
+        let mut events = Vec::new();
+        self.endpoints
+            .poll(&self.links, now, |event| events.push(event), |_| {});
+        events
+    }
+
+    /// Resets or retires `id`.
+    fn ask(&mut self, call: Call, id: EndpointId) -> Result<(), EndpointError> {
+        match call {
+            Call::Reset => self.endpoints.reset(&self.links, id),
+            Call::Retire => self.endpoints.retire(&self.links, id),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Stops the agents of this thread and reclaims; returns how many
@@ -507,32 +576,97 @@ fn a_seat_that_does_not_open_fails_the_endpoint() {
     }
 }
 
-/// Until step 6 of ADR-0145 an endpoint that cannot reset or retire at once
-/// fails and closes; at a stop it is not counted as retired.
+/// A reset or a retirement that answers `NotYet` (ADR-0145 rule 5): what it
+/// reported with that answer comes at once, it is asked again only in the next
+/// cycle, the entry is busy and keeps its address meanwhile, and the event at
+/// the end counts the items of every cycle.
 #[test]
-fn a_busy_endpoint_fails_its_reset_or_retirement() {
-    for busy in [Call::Reset, Call::Retire] {
-        let mut backend = Local::new();
-        backend.busy = Some(busy);
+fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
+    for call in [Call::Reset, Call::Retire] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
         let mut rig = Rig::new(backend);
         let (id, observer) = rig.open();
         assert_eq!(rig.next(), EndpointEvent::Opened(id));
-        if busy == Call::Reset {
-            rig.endpoints.reset(&rig.links, id).unwrap();
-        } else {
-            rig.endpoints.retire(&rig.links, id).unwrap();
+        let at = rig.endpoints.local_address(id).unwrap();
+        *device.lock().unwrap() = Device {
+            busy: Some((call, Ok(()))),
+            owed: vec![unsent(1), unsent(2)],
+            asked: 0,
+        };
+        rig.ask(call, id).unwrap();
+        let returned = |token| EndpointEvent::Returned {
+            endpoint: id,
+            entry: unsent(token),
+        };
+        assert_eq!(rig.turn(0), [returned(1), returned(2)], "{call:?}");
+        for asked in 1..4 {
+            assert_eq!(device.lock().unwrap().asked, asked, "{call:?}");
+            assert!(rig.endpoints.reserved(at), "{call:?}");
+            for other in [Call::Reset, Call::Retire] {
+                assert_eq!(rig.ask(other, id), Err(EndpointError::Busy(id)));
+            }
+            assert_eq!(rig.turn(0), [], "{call:?}");
         }
+        *device.lock().unwrap() = Device {
+            owed: vec![unsent(3)],
+            ..Device::default()
+        };
+        let mut events = rig.turn(0);
+        if call == Call::Reset {
+            assert_eq!(events, [returned(3)]);
+            events.push(rig.next());
+        }
+        let last = match call {
+            Call::Reset => EndpointEvent::Reopened {
+                endpoint: id,
+                returned: 3,
+            },
+            _ => EndpointEvent::Retired {
+                endpoint: id,
+                returned: 3,
+            },
+        };
+        assert_eq!(events, [returned(3), last], "{call:?}");
+        assert!(!rig.endpoints.reserved(at), "{call:?}");
+        assert_eq!(rig.stop(), usize::from(call == Call::Reset), "{call:?}");
+        assert_eq!(observer.live_descriptors(), 0, "{call:?}");
+    }
+}
+
+/// The bound of a wait is the backend's: its error fails the endpoint for good,
+/// also some cycles after the first `NotYet`.
+#[test]
+fn a_busy_endpoint_past_the_bound_of_its_backend_fails() {
+    for call in [Call::Reset, Call::Retire] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id));
+        device.lock().unwrap().busy = Some((call, Ok(())));
+        rig.ask(call, id).unwrap();
+        for _ in 0..3 {
+            assert_eq!(rig.turn(0), [], "{call:?}");
+        }
+        device.lock().unwrap().busy = Some((call, Err(OpenError::BoundExpired)));
         let failed = EndpointEvent::Failed {
             endpoint: id,
             error: EndpointError::Drain(OpenError::BoundExpired),
         };
-        assert_eq!(rig.next(), failed, "{busy:?}");
-        assert!(rig.endpoints.is_empty(), "{busy:?}");
-        assert_eq!(observer.live_descriptors(), 0, "{busy:?}");
+        assert_eq!(rig.turn(0), [failed], "{call:?}");
+        assert!(rig.endpoints.is_empty(), "{call:?}");
+        assert_eq!(rig.endpoints.counters().failed, 1);
+        assert_eq!(observer.live_descriptors(), 0, "{call:?}");
     }
+}
 
-    let mut backend = Local::new();
-    backend.busy = Some(Call::Retire);
+/// Until the stop goes round the endpoints that are not done, one that is
+/// busy then is dropped and not counted as retired.
+#[test]
+fn a_busy_endpoint_is_dropped_at_a_stop() {
+    let backend = Local::new();
+    backend.device.lock().unwrap().busy = Some((Call::Retire, Ok(())));
     let mut rig = Rig::new(backend);
     let (id, observer) = rig.open();
     assert_eq!(rig.next(), EndpointEvent::Opened(id));

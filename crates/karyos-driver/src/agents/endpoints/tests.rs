@@ -279,14 +279,15 @@ fn a_reset_drains_every_returned_item() {
     backend.join(&mut endpoint, tx, rx).unwrap();
     let mut report = TxReport::new();
     let mut events = Vec::new();
-    let returned = Endpoints::<Scripted>::drain(
+    let mut returned = 0;
+    let done = drain(
         &mut report,
         EndpointId(1),
+        &mut returned,
         &mut |event| events.push(event),
         |report| backend.reset(&mut endpoint, report),
-    )
-    .unwrap();
-    assert_eq!(returned, 150);
+    );
+    assert_eq!((done, returned), (Ok(true), 150));
     assert_eq!(
         events
             .iter()

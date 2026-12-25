@@ -25,6 +25,10 @@
 //!   (karyos#1573).
 //! - **Retire.** The same hand back and join, then `retire` until complete:
 //!   the socket closes and the entry leaves the table.
+//! - **More than one cycle.** A backend that answers [`Progress::NotYet`] to a
+//!   reset or a retirement is asked again in the next poll. The entry stays
+//!   joined and keeps its address meanwhile. The backend bounds how long it
+//!   answers that ([`OpenError::BoundExpired`]); the table does not.
 //! - **Failure.** When an agent refuses a seat, a seat does not open, or a
 //!   command to one agent
 //!   cannot be posted after the other's was, the entry is failing: it is
@@ -97,7 +101,10 @@ pub enum EndpointError {
     #[error("the endpoint did not drain: {0}")]
     Drain(OpenError),
     /// A reset or a retirement returned more items than an endpoint can hold.
-    #[error("the endpoint still returned items after {} calls", MAX_DRAIN_CALLS)]
+    #[error(
+        "the endpoint still returned items after {} calls in one cycle",
+        MAX_DRAIN_CALLS
+    )]
     Endless,
     /// Every endpoint identity was used.
     #[error("endpoint identities exhausted")]
@@ -258,6 +265,9 @@ enum State<B: Backend> {
         sender: bool,
         receiver: bool,
     },
+    /// Joined; its reset or retirement has answered [`Progress::NotYet`] and
+    /// goes on in the next poll. `returned` counts its items so far.
+    Draining { purpose: Purpose, returned: u32 },
     /// Reset, its socket closed, but its own address is still in use:
     /// waiting to try the reopen again (karyos#1573).
     Reopening { returned: u32, wait: Wait },
@@ -432,9 +442,9 @@ impl<B: Backend> std::fmt::Debug for Endpoints<B> {
     }
 }
 
-/// Reset and retire calls one drain may take before it is abandoned: each
-/// call returns up to a report's worth of items, and an endpoint holds at
-/// most `MAX_TX_SLOTS` of them.
+/// Reset and retire calls of one endpoint in one poll before it is abandoned:
+/// each call returns up to a report's worth of items, and an endpoint holds
+/// at most `MAX_TX_SLOTS` of them.
 const MAX_DRAIN_CALLS: u32 = 4096;
 
 /// The link of `agent`.
@@ -565,11 +575,13 @@ impl<B: Backend> Endpoints<B> {
     }
 
     /// Whether `bind`, a fixed port, belongs for a moment to an endpoint
-    /// that is retiring or waits to reopen, so that a new one there must
-    /// wait. A retiring one keeps the address until both halves come back
-    /// (karyos#994), and so does one that fails for good. One that waits to
-    /// reopen has no socket, and a new endpoint would take its port
-    /// (karyos#1573). A port 0 bind never conflicts.
+    /// that is retiring, is being reset by its backend or waits to reopen, so
+    /// that a new one there must wait. A retiring one keeps the address until
+    /// both halves come back (karyos#994) and the backend is done, and one
+    /// that fails for good until its halves are back. One whose reset takes
+    /// several cycles opens there again, and so does one that waits to reopen:
+    /// it has no socket, and a new endpoint would take its port (karyos#1573).
+    /// A port 0 bind never conflicts.
     ///
     /// Until step 6 of ADR-0145 nothing bounds the wait for a half
     /// ([`Backend::detach_bound`]): one that never comes back keeps the
@@ -584,7 +596,8 @@ impl<B: Backend> Endpoints<B> {
                         State::Detaching {
                             purpose: Purpose::Retire,
                             ..
-                        } | State::Failing { .. }
+                        } | State::Draining { .. }
+                            | State::Failing { .. }
                             | State::Reopening { .. }
                     )
             })
@@ -1258,6 +1271,7 @@ impl<B: Backend> Endpoints<B> {
                 receiver: true,
                 ..
             } => self.finish(index, now, on_event),
+            State::Draining { .. } => self.drain_entry(index, now, on_event),
             State::Reopening { .. } if turn == Some(index) => {
                 if let State::Reopening { returned, wait } =
                     std::mem::replace(&mut entry.state, State::Active)
@@ -1308,7 +1322,8 @@ impl<B: Backend> Endpoints<B> {
         }
     }
 
-    /// Both halves are back: join, then reset and reopen, or retire.
+    /// Both halves are back: joins them and begins the reset or the
+    /// retirement.
     fn finish(&mut self, index: usize, now: u64, on_event: &mut impl FnMut(EndpointEvent)) {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
@@ -1319,7 +1334,7 @@ impl<B: Backend> Endpoints<B> {
         else {
             return;
         };
-        let (id, bound) = (entry.id, entry.local);
+        let id = entry.id;
         let joined = match (tx, rx) {
             (Some(tx), Some(rx)) => self
                 .backend
@@ -1332,29 +1347,41 @@ impl<B: Backend> Endpoints<B> {
             self.fail(index, id, error, on_event);
             return;
         }
-        match purpose {
-            Purpose::Reset => {
-                let reset = Self::drain(&mut self.report, id, on_event, |report| {
-                    self.backend.reset(&mut entry.endpoint, report)
-                });
-                match reset {
-                    Ok(returned) => {
-                        #[cfg(test)]
-                        self.occupy(bound);
-                        self.reopen(index, returned, None, now, on_event);
-                    }
-                    Err(error) => self.fail(index, id, error, on_event),
-                }
+        entry.state = State::Draining {
+            purpose,
+            returned: 0,
+        };
+        self.drain_entry(index, now, on_event);
+    }
+
+    /// Goes on with the reset or the retirement of a joined entry. Once it is
+    /// done the endpoint reopens, or its entry leaves the table.
+    fn drain_entry(&mut self, index: usize, now: u64, on_event: &mut impl FnMut(EndpointEvent)) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        let State::Draining { purpose, returned } = &mut entry.state else {
+            return;
+        };
+        let (id, bound, purpose) = (entry.id, entry.local, *purpose);
+        let drained = drain(&mut self.report, id, returned, on_event, |report| {
+            step(&mut self.backend, &mut entry.endpoint, purpose, report)
+        });
+        let returned = *returned;
+        match (purpose, drained) {
+            (_, Ok(false)) => {}
+            (Purpose::Reset, Ok(true)) => {
+                #[cfg(test)]
+                self.occupy(bound);
+                self.reopen(index, returned, None, now, on_event);
             }
-            Purpose::Retire => {
-                let retired = Self::drain(&mut self.report, id, on_event, |report| {
-                    self.backend.retire(&mut entry.endpoint, report)
-                });
+            (Purpose::Reset, Err(error)) => self.fail(index, id, error, on_event),
+            (Purpose::Retire, drained) => {
                 // Its socket closes here, whatever the drain answered.
                 drop(self.entries.swap_remove(index));
                 self.vacate(bound, now);
-                on_event(match retired {
-                    Ok(returned) => EndpointEvent::Retired {
+                on_event(match drained {
+                    Ok(_) => EndpointEvent::Retired {
                         endpoint: id,
                         returned,
                     },
@@ -1541,54 +1568,6 @@ impl<B: Backend> Endpoints<B> {
         };
     }
 
-    /// Calls `step`, a reset or a retirement, until it is done, reporting
-    /// each returned item; returns how many.
-    ///
-    /// Until step 6 of ADR-0145 a [`Progress::NotYet`] is a final failure, as
-    /// is an error of the backend: the next duty cycle does not go on with it.
-    /// So a backend whose receive handles hold the endpoint cannot be reset
-    /// while one lives. The sockets backend never answers it.
-    fn drain(
-        report: &mut TxReport,
-        id: EndpointId,
-        on_event: &mut impl FnMut(EndpointEvent),
-        mut step: impl FnMut(&mut TxReport) -> Result<Progress, OpenError>,
-    ) -> Result<u32, EndpointError> {
-        let mut returned = 0u32;
-        for _ in 0..MAX_DRAIN_CALLS {
-            let progress = step(report);
-            // Whatever the answer, so that nothing reported is lost.
-            returned = returned
-                .checked_add(Self::report_returned(report, id, on_event))
-                .ok_or(EndpointError::Endless)?;
-            match progress {
-                Ok(Progress::More) => {}
-                Ok(Progress::Done) => return Ok(returned),
-                Ok(Progress::NotYet) => return Err(EndpointError::Drain(OpenError::BoundExpired)),
-                Err(error) => return Err(EndpointError::Drain(error)),
-            }
-        }
-        Err(EndpointError::Endless)
-    }
-
-    /// Empties `report`, reporting each entry; returns how many.
-    fn report_returned(
-        report: &mut TxReport,
-        id: EndpointId,
-        on_event: &mut impl FnMut(EndpointEvent),
-    ) -> u32 {
-        let mut count = 0u32;
-        // At most a report's capacity per call: no overflow.
-        while let Some(entry) = report.pop_front() {
-            count += 1;
-            on_event(EndpointEvent::Returned {
-                endpoint: id,
-                entry,
-            });
-        }
-        count
-    }
-
     /// After a stop (DN-8): collects what the closed halves gave back, from
     /// `stopped_halves` (those that the agents held), from the answers still
     /// unread in the links and from the table; joins and retires every endpoint
@@ -1639,7 +1618,8 @@ impl<B: Backend> Endpoints<B> {
             // seats of a reopened one were never opened.
             let (tx, rx) = match state {
                 State::Detaching { tx, rx, .. } => (tx, rx),
-                State::Attaching { .. }
+                State::Draining { .. }
+                | State::Attaching { .. }
                 | State::Active
                 | State::Failing { .. }
                 | State::Reopening { .. }
@@ -1652,16 +1632,60 @@ impl<B: Backend> Endpoints<B> {
                 continue;
             };
             if self.backend.join(&mut endpoint, tx, rx).is_ok()
-                && Self::drain(&mut self.report, id, &mut on_event, |report| {
+                && drain(&mut self.report, id, &mut 0, &mut on_event, |report| {
                     self.backend.retire(&mut endpoint, report)
-                })
-                .is_ok()
+                }) == Ok(true)
             {
                 retired += 1;
             }
         }
         retired
     }
+}
+
+/// One call of the reset or the retirement of a joined endpoint.
+fn step<B: Backend>(
+    backend: &mut B,
+    endpoint: &mut B::Endpoint,
+    purpose: Purpose,
+    report: &mut TxReport,
+) -> Result<Progress, OpenError> {
+    match purpose {
+        Purpose::Reset => backend.reset(endpoint, report),
+        Purpose::Retire => backend.retire(endpoint, report),
+    }
+}
+
+/// Calls `step`, a reset or a retirement, until it is done (`true`) or answers
+/// [`Progress::NotYet`] (`false`). Each returned item is reported and counted
+/// in `returned`.
+fn drain(
+    report: &mut TxReport,
+    id: EndpointId,
+    returned: &mut u32,
+    on_event: &mut impl FnMut(EndpointEvent),
+    mut step: impl FnMut(&mut TxReport) -> Result<Progress, OpenError>,
+) -> Result<bool, EndpointError> {
+    for _ in 0..MAX_DRAIN_CALLS {
+        let progress = step(report);
+        // Whatever the answer, so that nothing reported is lost.
+        let mut counted = Some(*returned);
+        while let Some(entry) = report.pop_front() {
+            on_event(EndpointEvent::Returned {
+                endpoint: id,
+                entry,
+            });
+            counted = counted.and_then(|count| count.checked_add(1));
+        }
+        *returned = counted.ok_or(EndpointError::Endless)?;
+        match progress {
+            Ok(Progress::More) => {}
+            Ok(Progress::Done) => return Ok(true),
+            Ok(Progress::NotYet) => return Ok(false),
+            Err(error) => return Err(EndpointError::Drain(error)),
+        }
+    }
+    Err(EndpointError::Endless)
 }
 
 /// Takes what the half of `endpoint` gave back out of `backs`.
