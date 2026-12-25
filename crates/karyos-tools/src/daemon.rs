@@ -692,6 +692,25 @@ impl Daemon {
     }
 }
 
+/// What `karyosd` does with its options: [`Daemon::start`], then
+/// `install_log`, [`Daemon::log_started`] and [`Daemon::run`]. An error is the
+/// line to print.
+///
+/// It has no type parameter, so its code is in the library. A binary that calls
+/// the methods of [`Daemon`] itself compiles the driver a second time. For
+/// `karyosd` alone: not part of the public interface.
+#[doc(hidden)]
+pub fn run_karyosd(
+    options: &Options,
+    stop: &AtomicBool,
+    install_log: fn(&Options) -> Result<(), String>,
+) -> Result<Shutdown, String> {
+    let daemon = Daemon::start(options).map_err(|error| error.to_string())?;
+    install_log(options)?;
+    daemon.log_started(options);
+    Ok(daemon.run(stop))
+}
+
 impl<B: Backend> Daemon<B> {
     /// Unstable until R-CORE-26. [`Daemon::start`] with the network over
     /// `backend`, for a binary with a backend of its own (ADR-0145 rule 11).
@@ -961,11 +980,15 @@ impl<B: Backend> Daemon<B> {
         let deadline = Instant::now().checked_add(within);
         archive.drain_trace(deadline);
         archive.stop_recordings();
-        while archive.stopping() && deadline.is_none_or(|deadline| Instant::now() < deadline) {
-            let _ = archive.cycle();
+        // Through `cycle`, which logs an error: the end of the backend comes
+        // once, and it is why the daemon then exits.
+        while self.stopping_recordings()
+            && deadline.is_none_or(|deadline| Instant::now() < deadline)
+        {
+            let _ = self.cycle();
             std::thread::yield_now();
         }
-        if archive.stopping() {
+        if self.stopping_recordings() {
             tracing::warn!("boot recordings not confirmed stopped; the agent stops them");
         }
         let Self {
@@ -995,6 +1018,11 @@ impl<B: Backend> Daemon<B> {
             logged,
             next_check,
         }
+    }
+
+    /// Whether the Archive still waits for an answer about a boot recording.
+    fn stopping_recordings(&self) -> bool {
+        matches!(&self.serving, Serving::Archive(archive) if archive.stopping())
     }
 
     fn serve(mut self, stop: &AtomicBool) -> Shutdown {

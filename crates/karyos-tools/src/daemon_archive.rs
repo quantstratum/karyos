@@ -1301,10 +1301,18 @@ impl<B: Backend> DaemonArchive<B> {
         let _ = trace.publish();
         let behind =
             |trace: &DaemonTrace| trace.queued() > 0 || end.is_some_and(|end| trace.cursor() < end);
+        // An error is logged when it differs from the last one here: the end of
+        // the backend comes once.
+        let mut last_error = None;
         while self.trace.as_ref().is_some_and(behind)
             && deadline.is_none_or(|deadline| std::time::Instant::now() < deadline)
         {
-            let _ = self.cycle();
+            if let Err(error) = self.cycle()
+                && last_error != Some(error)
+            {
+                tracing::warn!(%error, "duty cycle error");
+                last_error = Some(error);
+            }
             std::thread::yield_now();
         }
         // Past the deadline what is unread is a loss, said so.
