@@ -211,16 +211,21 @@ impl Wait {
 
     /// The wait after one more try, at `now`.
     fn again(self, now: u64) -> Self {
-        let waited = self.waited.saturating_add(now.saturating_sub(self.tried));
+        #[allow(clippy::manual_saturating_arithmetic)]
+        let elapsed = now.checked_sub(self.tried).unwrap_or(u64::MAX);
+        #[allow(clippy::manual_saturating_arithmetic)]
+        let waited = self.waited.checked_add(elapsed).unwrap_or(u64::MAX);
         Self {
             tried: now,
             waited,
             // The last try is due at the bound.
-            pause: self
-                .pause
-                .saturating_mul(2)
-                .min(REOPEN_PAUSE_MAX)
-                .min(REOPEN_BOUND.saturating_sub(waited)),
+            pause: {
+                #[allow(clippy::manual_saturating_arithmetic)]
+                let doubled = self.pause.checked_mul(2).unwrap_or(u64::MAX);
+                #[allow(clippy::manual_saturating_arithmetic)]
+                let remaining = REOPEN_BOUND.checked_sub(waited).unwrap_or(0);
+                doubled.min(REOPEN_PAUSE_MAX).min(remaining)
+            },
         }
     }
 
@@ -230,7 +235,9 @@ impl Wait {
     /// in the order of the last tries. Its next try is by the new clock, so
     /// it goes first once. Then the one that has been due longest.
     fn rank(&self, now: u64) -> (bool, u64) {
-        (self.tried <= now, self.tried.saturating_add(self.pause))
+        #[allow(clippy::manual_saturating_arithmetic)]
+        let next = self.tried.checked_add(self.pause).unwrap_or(u64::MAX);
+        (self.tried <= now, next)
     }
 }
 

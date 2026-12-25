@@ -65,6 +65,7 @@ fn delivers(
 fn records(driver: &EmbeddedDriver) -> Vec<([u64; 2], String)> {
     let mut found = Vec::new();
     let _ = driver.error_log().scan(&mut 0, |record| {
+        #[allow(clippy::as_conversions)] // ErrorCode is #[repr(u32)]; no From impl available
         if record.code == crate::diagnostics::ErrorCode::EndpointHalfFailed as u32 {
             found.push((record.key, record.message.to_string()));
         }
