@@ -21,9 +21,9 @@
 #
 # Every archive also holds THIRD-PARTY-NOTICES.txt for that artifact and
 # target (karyos#1558), whose last line has the SHA-256 of the lines above it:
-# a file that was cut, emptied or changed is refused. The archives of
-# 0.1.0-alpha.4 to 0.1.0-alpha.9, listed by name below, were published without
-# it: their signatures verify, with a line that says so.
+# a file that was cut, emptied or changed, by one byte, is refused. The
+# archives of 0.1.0-alpha.4 to 0.1.0-alpha.9, listed by name below, were
+# published without it: their signatures verify, with a line that says so.
 #
 # With --check-only it checks SHA256SUMS against the directory, and the
 # notices of every archive, whatever its version, and nothing else
@@ -39,6 +39,13 @@ if [ "${1:-}" = "--check-only" ]; then
     shift
 fi
 dir="${1:-${CARGO_TARGET_DIR:-$root/target}/release-artifacts}"
+home=""
+notices="$(mktemp)"
+cleanup() {
+    [ -z "$home" ] || gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+    rm -rf "$notices" "$home"
+}
+trap cleanup EXIT
 
 fail() {
     echo "verify-release: $*" >&2
@@ -78,9 +85,10 @@ published_without_notices() {
 
 # The third-party notices of the archive $1: the file is there, begins with
 # the artifact and the target of the archive's name, and ends with the line
-# that has the SHA-256 of all the lines above.
+# that has the SHA-256 of all the lines above. The file is compared as bytes: a
+# shell variable drops blank lines at the end and NUL bytes.
 check_notices() {
-    local base="${1%.tar.gz}" artifact text target last digest
+    local base="${1%.tar.gz}" artifact target end above digest
     case "$base" in
     libkaryos-*) artifact=libkaryos ;;
     karyosd-*) artifact=karyosd ;;
@@ -91,62 +99,24 @@ check_notices() {
         echo "no third-party notices, as published: $1"
         return
     fi
-    local notices_file
-    notices_file="$(mktemp)"
-    if ! tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" >"$notices_file" 2>/dev/null; then
-        rm -f "$notices_file"
+    tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" >"$notices" 2>/dev/null ||
         fail "$1 holds no THIRD-PARTY-NOTICES.txt"
+    target="$(LC_ALL=C sed -n '2s/^target: \([A-Za-z0-9_-]*\)$/\1/p' "$notices")"
+    if ! head -n 1 "$notices" | cmp -s - <(echo "Third-party notices of $artifact") ||
+        [ -z "$target" ] || [ "${base%"-$target"}" = "$base" ]; then
+        fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target"
     fi
-    local rc=0
-    python3 - "$notices_file" "$artifact" "$base" <<'PY' || rc=$?
-import hashlib
-import sys
-
-path, artifact, base = sys.argv[1:]
-with open(path, "rb") as f:
-    raw = f.read()
-
-if b"\x00" in raw:
-    sys.stderr.write("NUL byte in THIRD-PARTY-NOTICES.txt\n")
-    sys.exit(2)
-if not raw.endswith(b"\n"):
-    sys.stderr.write("THIRD-PARTY-NOTICES.txt does not end with a newline\n")
-    sys.exit(3)
-
-body_and_last = raw[:-1]
-idx = body_and_last.rfind(b"\n")
-if idx < 0:
-    sys.stderr.write("THIRD-PARTY-NOTICES.txt is cut short\n")
-    sys.exit(3)
-
-body = body_and_last[: idx + 1]
-last = body_and_last[idx + 1 :].decode("utf-8", errors="replace")
-first_lines = body.split(b"\n", 2)
-line1 = first_lines[0].decode("utf-8", errors="replace") if len(first_lines) > 0 else ""
-line2 = first_lines[1].decode("utf-8", errors="replace") if len(first_lines) > 1 else ""
-file_target = line2[len("target: "):] if line2.startswith("target: ") else ""
-if line1 != f"Third-party notices of {artifact}" or not file_target or not base.endswith(f"-{file_target}"):
-    sys.stderr.write("wrong artifact or target\n")
-    sys.exit(4)
-
-prefix = f"End of the third-party notices of {artifact} for {file_target}; SHA-256 of the lines above: "
-if not last.startswith(prefix):
-    sys.stderr.write("THIRD-PARTY-NOTICES.txt is cut short\n")
-    sys.exit(3)
-digest = last[len(prefix):]
-if hashlib.sha256(body).hexdigest() != digest:
-    sys.stderr.write("SHA-256 differs\n")
-    sys.exit(5)
-PY
-    if [ "$rc" -ne 0 ]; then
-        rm -f "$notices_file"
-        case "$rc" in
-        4) fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target" ;;
-        5) fail "$1: its THIRD-PARTY-NOTICES.txt is not the one that was written: its SHA-256 differs" ;;
-        *) fail "$1: its THIRD-PARTY-NOTICES.txt is cut short or has invalid bytes" ;;
-        esac
+    end="End of the third-party notices of $artifact for $target; SHA-256 of the lines above: "
+    # The bytes above the last line: that line is $end, 64 digits and a line end.
+    above=$(($(wc -c <"$notices") - ${#end} - 65))
+    [ "$above" -gt 0 ] || fail "$1: its THIRD-PARTY-NOTICES.txt is cut short"
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest="$(head -c "$above" "$notices" | sha256sum)"
+    else
+        digest="$(head -c "$above" "$notices" | shasum -a 256)"
     fi
-    rm -f "$notices_file"
+    tail -c +"$((above + 1))" "$notices" | cmp -s - <(echo "$end${digest%% *}") ||
+        fail "$1: its THIRD-PARTY-NOTICES.txt was cut or changed: it does not end with the SHA-256 of the lines above"
 }
 if $check_only; then
     while read -r name; do
@@ -164,11 +134,6 @@ pin="$(printf '%s' "$pin" | tr '[:lower:]' '[:upper:]')"
 command -v gpg >/dev/null 2>&1 || fail "gpg is not installed"
 
 home="$(mktemp -d)"
-cleanup() {
-    gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
-    rm -rf "$home"
-}
-trap cleanup EXIT
 chmod 700 "$home"
 g() {
     gpg --homedir "$home" --batch --no-auto-key-locate --no-auto-key-retrieve "$@"

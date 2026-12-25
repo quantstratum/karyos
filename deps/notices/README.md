@@ -45,22 +45,54 @@ that the manifest names, if any.
 
 A crate can hold code of others whose notice is only in a comment of a source
 file. Every comment that names a copyright holder, holds a permission text, or
-names an author and a licence without the word copyright is copied, whole and
-once, from the crates and from the standard library, keeping conditions that
-blank lines split across adjacent comments. All source files of the package
-(including `tests`, `benches`, and `examples`) are read. The comments are
-collected, not kept in a reviewed table, because a table repeats what the
-package of that version already says, is out of date at each new version, and
-holds only what a reviewer noticed. Code adapted without a copyright line or
-licence phrase is recorded in `adapted.tsv` (karyos#1559). A notice that is
-not in a comment the script can read stops the release, so none is left out in
-silence.
+names an author and a licence is copied, whole and once, from the crates and
+from the standard library. Blank lines can split a notice into several
+comments: those next to it that have its terms are copied with it. The sources
+read are those of the whole package, its tests, benchmarks and examples too,
+because a crate can compile a file from there: some are not compiled for the
+target, and their notices are listed all the same. The comments are collected,
+not kept in a reviewed table, because a table repeats what the package of that
+version already says, is out of date at each new version, and holds only what a
+reviewer noticed. A notice that is not in a comment the script can read stops
+the release, so none is left out in silence.
+
+## Code taken from others without a notice
+
+Some code says where it was taken from and has no notice, so the script cannot
+find it. `adapted.tsv` has a reviewed row for each that is known, with its
+origin and the text of its licence, and the archives that link the crate say
+what it says. A row can say what is known and give no licence, and a row for code
+of one architecture is written for its targets only. The rows are for one
+version of a crate: another version needs its own review.
+
+The script looks for comments that say so, "taken from" and the like with an
+address, a file or a known name, in the crates and not in the standard library.
+It refuses a file with such a comment, without a copyright notice, that has no
+row in `adapted.tsv` and none in `remarks.tsv`, which says why a file needs
+none. So a row that is dropped is noticed, except one of two rows for the same
+file. A remark in other words is not found: the review of a new version still
+reads the sources.
+
+What is known and open:
+
+- `sha2` says of two files, compiled for aarch64 only, that they are adapted
+  from mbedtls. Their rows say that and no more: the version and the terms of
+  the original have not been read yet.
+- The row of `libc` names a file of the Linux kernel. The terms of that file
+  have not been read, and the row says only what the comment and the code are.
+- The row of `once_cell` for `sptr` gives no licence: that of `sptr` has not
+  been read.
 
 ## What stops a release
 
 - A copyright notice in a source file that is not in a `//` or `/* */` comment.
 - A crate without the text of its licence and without a row in `crates.tsv`,
   with a licence outside the list above, or from another source than crates.io.
+- A crate with rows in `adapted.tsv` for other versions only, or a row there
+  whose words are not in the file it names.
+- A source file that says that its code came from others, without a notice and
+  without a row in `adapted.tsv` or `remarks.tsv`, or a row of `remarks.tsv`
+  for a file that does not say so.
 - A shared library without a row in `libraries.tsv`, or a row without a licence
   for a system other than macOS.
 - A Rust version without its `rust-std` file, or a crate in its standard
@@ -72,7 +104,8 @@ silence.
 
 `make release-notices-check`, a part of `make pre-push`, checks the crates of
 every artifact and target, so that a dependency without a text fails in the
-pull request that adds it.
+pull request that adds it. It also refuses a row of `adapted.tsv` or
+`remarks.tsv` for a crate that no artifact links.
 
 ## Changing it
 
@@ -81,8 +114,11 @@ pull request that adds it.
   the SHA-256. The reviewer compares it with the source.
 - **A new Rust version:** `rustup component add rust-src`, then
   `python3 -I scripts/release-notices.py rust-std >deps/notices/rust-std-<version>.txt`,
-  put its SHA-256 in `texts.tsv`, and remove the old file and its row. Review the difference, and the lists of standard
-  library crates at the top of the script against the `[dependencies]` of
-  `library/std/Cargo.toml`.
+  put its SHA-256 in `texts.tsv`, and remove the old file and its row. Review
+  the difference, and the lists of standard library crates at the top of the
+  script against the `[dependencies]` of `library/std/Cargo.toml`.
+- **A new version of a crate in `adapted.tsv`:** compare its files with those of
+  the rows, look for more code taken from others, and write the rows of the new
+  version, in `remarks.tsv` too.
 - **A new shared library:** add its row, and its text to `texts/` and
   `texts.tsv` when it needs one.

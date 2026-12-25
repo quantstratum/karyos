@@ -272,11 +272,19 @@ write(registry + "/both-2.0.0/LICENSE", mit + bsd)
 write(registry + "/both-2.0.0/ACKNOWLEDGEMENTS.md", "Copyright (c) 2012 Acknowledged\n")
 write(registry + "/both-2.0.0/src/a.rs", "//! Taken in.\n//! Copyright (c) 2016 Commented\n//!\n//! Its terms.\n\nfn a() {}\n")
 write(registry + "/both-2.0.0/src/b/b.c", "/* Permission is hereby granted\n * to all. */\nint b;\n")
-write(registry + "/both-2.0.0/src/forms.rs",
-      "// (c) NoYear\n\n// Copyright by ByAuthor\n\n// Copyright the Example authors\n\n"
-      "// Author: Jane Doe\n// Originally licensed MIT.\n\n"
-      "// Copyright (c) 2020 Split\n\n// Redistribution and use in source and binary forms, provided that conditions hold.\n")
 write(registry + "/both-2.0.0/tests/t.rs", "// Copyright (c) 2016 Tested\n")
+# The other forms of a notice, one file for each, and what is not one.
+for number, form in enumerate([
+    "// (c) Nameonly", "// (C) ACME", "// © Signonly", "// Copyright by Bywho", "// copyright the Lower authors",
+    "// Author: Written Alone\n// Licensed under MIT.", "// Written by Some One.\n// In the public domain.",
+    "/* Permission is\n * hereby granted. Across lines. */",
+    "// Copyright (c) 2016 Split\n\n// A line between.\n\n// Redistributions must keep this notice.\n\n// Unrelated words.",
+]):
+    write(registry + "/both-2.0.0/src/form%d.rs" % number, form + "\nfn f(c: C) -> C { g(C) }\n")
+# Code that looks like a holder: neither copied nor refused.
+write(registry + "/both-2.0.0/src/cast.c", "#define F(C) (C)X + (C) XY\nint c = (C)X + (C) ACMECAST;\n")
+write(registry + "/both-2.0.0/src/none.rs", "// The author of a type can choose repr(C) Here.\nfn n() {}\n\n// Author: Named Without Terms\n")
+write(registry + "/both-2.0.0/src/taken.rs", "// see https://example.invalid/x\nfn t() {}\n")
 write(registry + "/macro-3.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Macro"))
 write(registry + "/inner-4.0.0/README", "nothing\n")
 for file in ("crates/karyos-io/src/xdp/NOTICE", "crates/karyos-sbe/THIRD-PARTY-NOTICES.md"):
@@ -368,14 +376,18 @@ in_notices yes "Its terms."
 in_notices yes "In src/b/b.c:"
 in_notices yes "Permission is hereby granted"
 in_notices no "fn a() {}"
-in_notices no "// Copyright (c) 2016 Tested"
+in_notices yes "In tests/t.rs:"
 in_notices yes "Copyright (c) 2016 Tested"
-in_notices yes "(c) NoYear"
-in_notices yes "Copyright by ByAuthor"
-in_notices yes "Copyright the Example authors"
-in_notices yes "Originally licensed MIT."
-in_notices yes "Copyright (c) 2020 Split"
-in_notices yes "Redistribution and use in source and binary forms, provided that conditions hold."
+for form in "(c) Nameonly" "(C) ACME" "© Signonly" "Copyright by Bywho" "copyright the Lower authors" "Author: Written Alone" \
+    "Licensed under MIT." "Written by Some One." "hereby granted. Across lines." "Copyright (c) 2016 Split" \
+    "A line between." "Redistributions must keep this notice."; do
+    in_notices yes "$form"
+done
+in_notices no "Unrelated words."
+in_notices no "Author: Named Without Terms"
+in_notices no "In src/none.rs:"
+in_notices no "In src/cast.c:"
+in_notices no "--- Code taken from others ---"
 in_notices no "The package names no copyright holder and no author."
 in_notices yes "The Rust standard library"
 in_notices yes "libgcc_s: libgcc_s.so.1"
@@ -413,6 +425,75 @@ for authors in '' 'A. Author'; do
     fi
     notices_tree
 done
+
+# Code taken from others, with its row in adapted.tsv.
+adapted() { # <version> <words> <text> [<architecture>]
+    printf 'both\t%s\tsrc/taken.rs\t%s\tan origin\tWhat is known.\tMIT\t%s\t%s\n' "$1" "$2" "$3" "${4:--}" >>"$tables/adapted.tsv"
+}
+adapted 2.0.0 "https://example.invalid/x" http-MIT.txt
+expect ok "a crate with a row in adapted.tsv" "" notices
+in_notices yes "--- Code taken from others ---"
+in_notices yes "src/taken.rs: from an origin"
+in_notices yes "  What is known."
+in_notices yes "--- http-MIT.txt ---"
+in_notices yes "Copyright (c) 2017 http-rs authors"
+notices_tree
+adapted 2.0.1 "https://example.invalid/x" http-MIT.txt
+refuse_notices "a row of another version of the crate" "adapted.tsv has rows of version 2.0.1 only"
+adapted 2.0.0 "taken from elsewhere" http-MIT.txt
+refuse_notices "a row whose words are not in the file" "does not have the words"
+adapted 2.0.0 "https://example.invalid/x" none.txt
+refuse_notices "a row whose text is missing" "none.txt has no row in deps/notices/texts.tsv"
+adapted 2.0.0 "https://example.invalid/x" http-MIT.txt x86_64
+expect ok "a row for the architecture of the target" "" notices
+in_notices yes "src/taken.rs: from an origin"
+notices_tree
+adapted 2.0.0 "https://example.invalid/x" http-MIT.txt aarch64
+expect ok "a row for another architecture" "" notices
+in_notices no "--- Code taken from others ---"
+in_notices no "src/taken.rs: from an origin"
+notices_tree
+adapted 2.0.0 "https://example.invalid/x" http-MIT.txt arm65
+refuse_notices "a row for an architecture without a target" "no target of a release is of arm65"
+# A file that says that its code came from others needs a row in one table.
+remark="$work/notices/registry/both-2.0.0/src/taken.rs"
+for words in "taken from https://example.invalid/x" "Copied from \`std::x\`." "derived from Rust's library/std/x.rs" \
+    "adapted from the C implementation" "derived from \`x\` in Rust's x.rs" "Vendored functions" "A fork: it is a fork of x"; do
+    printf '// %s\n' "$words" >"$remark"
+    refuse_notices "a remark without a row: $words" "both 2.0.0: src/taken.rs says that its code came from others"
+done
+for words in "data taken from the queue" "derived from the key" "Copyright (c) 2016 X\n// taken from https://example.invalid/x"; do
+    printf '// %b\n' "$words" >"$remark"
+    expect ok "no remark, or one with a notice: $words" "" notices
+    notices_tree
+done
+echo "// taken from https://example.invalid/x" >"$remark"
+adapted 2.0.0 "https://example.invalid/x" http-MIT.txt
+expect ok "a remark with a row in adapted.tsv" "" notices
+notices_tree
+for file in src/taken.rs src/; do
+    echo "// taken from https://example.invalid/x" >"$remark"
+    printf 'both\t2.0.0\t%s\tWhy.\n' "$file" >>"$tables/remarks.tsv"
+    expect ok "a remark with the row $file in remarks.tsv" "" notices
+    notices_tree
+done
+echo "// taken from https://example.invalid/x" >"$remark"
+printf 'both\t2.0.1\tsrc/taken.rs\tWhy.\n' >>"$tables/remarks.tsv"
+refuse_notices "a remark with a row of another version" "src/taken.rs says that its code came from others"
+printf 'both\t2.0.0\tsrc/taken.rs\tWhy.\n' >>"$tables/remarks.tsv"
+refuse_notices "a row for a file without a remark" "remarks.tsv names src/taken.rs, which has no such remark"
+
+sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv"
+printf 'absent\t1.0.0\tsrc/a.rs\twords\tan origin\tWhat is known.\t-\t-\t-\n' >>"$tables/adapted.tsv"
+expect refuse "a row of a crate that nothing links" "no artifact links absent 1.0.0" env CARGO="$work/notices/cargo" \
+    RUSTC="$work/notices/rustc" python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" check
+notices_tree
+sed -i.bak '/^[a-z]/d' "$tables/adapted.tsv" "$tables/remarks.tsv"
+printf 'absent\t1.0.0\tsrc/a.rs\tWhy.\n' >>"$tables/remarks.tsv"
+expect refuse "a row of remarks.tsv that nothing links" "remarks.tsv: no artifact links absent 1.0.0" env \
+    CARGO="$work/notices/cargo" RUSTC="$work/notices/rustc" python3 -I "$root/scripts/release-notices.py" \
+    --root "$work/notices/root" check
+notices_tree
 
 echo 'const C: &str = "Copyright (c) 2016 Printed";' >"$work/notices/registry/both-2.0.0/src/c.rs"
 refuse_notices "a notice in a source file outside a comment" "both-2.0.0/src/c.rs:1 has a copyright notice that is not in a comment"
@@ -465,26 +546,40 @@ rm "$work/notices/out"
 echo x >>"$tables/texts/Rust-MIT.txt"
 refuse_notices "a row whose text changed" "is not the text whose SHA-256"
 
-# verify-release.sh --check-only must catch trailing blank lines and NUL bytes in THIRD-PARTY-NOTICES.txt.
+# verify-release.sh on notices that release-notices.py wrote: it takes them as
+# they are, and refuses each change. It runs in a directory with Python modules
+# that leave a mark when they are loaded, and with a python3 that leaves one.
 notices_tree
-expect ok "fresh notices for verify-release test" "" notices
-verify_rel="$root/scripts/verify-release.sh"
-mkdir -p "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu"
-cp "$work/notices/out" "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
-tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
-(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
-expect ok "verify-release accepts unmodified THIRD-PARTY-NOTICES.txt" "" "$verify_rel" --check-only "$work/vrel"
-
-printf '\n' >>"$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
-tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
-(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
-expect refuse "verify-release rejects trailing blank line in THIRD-PARTY-NOTICES.txt" "cut short" "$verify_rel" --check-only "$work/vrel"
-
-cp "$work/notices/out" "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
-printf '\0' >>"$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
-tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
-(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
-expect refuse "verify-release rejects NUL byte in THIRD-PARTY-NOTICES.txt" "cut short" "$verify_rel" --check-only "$work/vrel"
+expect ok "notices for an archive" "" notices
+archived="$work/archived"
+name=karyosd-0.0.0-x86_64-unknown-linux-gnu
+mkdir -p "$archived/release" "$archived/$name" "$archived/here" "$archived/bin"
+for module in hashlib sys os re; do
+    printf 'open("%s", "w").close()\n' "$archived/ran" >"$archived/here/$module.py"
+done
+printf '#!/bin/sh\n: >"%s"\nexit 1\n' "$archived/ran" >"$archived/bin/python3"
+chmod 755 "$archived/bin/python3"
+verify_notices() {
+    tar -czf "$archived/release/$name.tar.gz" -C "$archived" "$name"
+    (cd "$archived/release" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)
+    (cd "$archived/here" && PATH="$archived/bin:$PATH" "$root/scripts/verify-release.sh" --check-only "$archived/release")
+}
+generated="$work/notices/out"
+held="$archived/$name/THIRD-PARTY-NOTICES.txt"
+cp "$generated" "$held"
+expect ok "an archive with the notices as they were generated" "" verify_notices
+printf '\n' >>"$held"
+expect refuse "generated notices with a blank line more" "was cut or changed" verify_notices
+{ cat "$generated" && printf '\0'; } >"$held"
+expect refuse "generated notices with a NUL byte more" "was cut or changed" verify_notices
+sed 's/Copyright (c) Plain/Copyright (c) Plane/' "$generated" >"$held"
+expect refuse "generated notices with one letter changed" "was cut or changed" verify_notices
+sed '$d' "$generated" >"$held"
+expect refuse "generated notices without the last line" "was cut or changed" verify_notices
+if [ -e "$archived/ran" ]; then
+    echo "FAIL: verify-release.sh ran python3 or a module of the current directory" >&2
+    failures=$((failures + 1))
+fi
 
 if [ "$failures" -ne 0 ]; then
     echo "release-checks-selftest: $failures failures" >&2
