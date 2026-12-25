@@ -588,6 +588,9 @@ struct NetSubscription {
     /// The driver's unicast control endpoint of the key's family, held by
     /// a multicast key: its SOLICITs leave from there (plan 164).
     solicit: Option<EndpointId>,
+    /// Whether this multicast key lost its `solicit` endpoint and is
+    /// waiting for a replacement to open (karyos#1569).
+    solicit_retry: bool,
     /// The receiver identity every handle of this key shares (MC-1).
     identity: Option<crate::membership::ReceiverIdentity>,
     /// The conflated lane and the view's table configuration every handle
@@ -2032,6 +2035,7 @@ impl<T: StreamTerms> Network<T> {
             reliable,
             control: control.map(|(control, _)| control),
             solicit,
+            solicit_retry: false,
             identity,
             conflated,
             register_at,
@@ -2418,6 +2422,13 @@ impl<T: StreamTerms> Network<T> {
         held.into_iter()
             .flatten()
             .filter_map(|endpoint| self.endpoints.local_address(endpoint))
+    }
+
+    /// Tests: the `EndpointId` of the unicast SOLICIT control endpoint, if
+    /// any multicast subscription holds one.
+    #[cfg(test)]
+    pub(crate) fn solicit_endpoint_id(&self) -> Option<EndpointId> {
+        self.subscriptions.iter().find_map(|entry| entry.solicit)
     }
 
     /// Tests: the address a new endpoint for `bind` binds: a port of
@@ -4114,6 +4125,59 @@ impl<T: StreamTerms> Network<T> {
                 }
                 !gone
             });
+            for entry in &mut self.subscriptions {
+                if let Some(solicit) = entry.solicit
+                    && self
+                        .failed_endpoints
+                        .iter()
+                        .any(|held| held.endpoint == solicit)
+                {
+                    entry.solicit = None;
+                    entry.solicit_retry = true;
+                }
+            }
+        }
+        // Reopen any failed multicast SOLICIT control endpoint and update
+        // the receiver's `solicit_from` mapping so existing subscriptions
+        // do not keep sending SOLICITs through a dead endpoint (karyos#1569).
+        for index in 0..self.subscriptions.len() {
+            let Some((endpoint, stream_id, later)) = self
+                .subscriptions
+                .get(index)
+                .filter(|entry| entry.solicit_retry)
+                .map(|entry| (entry.endpoint, entry.stream_id, entry.later))
+            else {
+                continue;
+            };
+            let bind = self
+                .endpoints
+                .local_address(endpoint)
+                .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+            let replacement = self.hold_solicit_endpoint(bind);
+            if let Some(entry) = self.subscriptions.get_mut(index) {
+                entry.solicit = replacement;
+                entry.solicit_retry = replacement.is_none();
+            }
+            let _ = self
+                .links
+                .receiver
+                .post(|reply| AgentCommand::SetSolicitEndpoint {
+                    reply,
+                    endpoint,
+                    stream_id,
+                    solicit_from: replacement,
+                });
+            for later_ep in later.into_iter().flatten() {
+                let _ = self
+                    .links
+                    .receiver
+                    .post(|reply| AgentCommand::SetSolicitEndpoint {
+                        reply,
+                        endpoint: later_ep,
+                        stream_id,
+                        solicit_from: replacement,
+                    });
+            }
         }
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.

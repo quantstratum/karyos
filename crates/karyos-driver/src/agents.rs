@@ -951,6 +951,20 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// The recreated view's link.
         link: karyos_sys::freshness::FreshnessLink,
     },
+    /// Receiver only: replace or clear the unicast control endpoint
+    /// (`solicit_from`) that `(endpoint, stream_id)` sends SOLICITs from
+    /// after its previous control endpoint failed for good (karyos#1569).
+    /// No reply: the unit is released.
+    SetSolicitEndpoint {
+        /// The reply's slot, unused.
+        reply: Reservation,
+        /// The subscription's endpoint.
+        endpoint: EndpointId,
+        /// The subscribed stream.
+        stream_id: i32,
+        /// The new control endpoint, or `None` to fall back to `endpoint`.
+        solicit_from: Option<EndpointId>,
+    },
     /// Close journal `number`, of `lane` of `publication`. Answer
     /// [`AgentEvent::NetworkJournalClosed`]. The number, not the
     /// publication and lane, names the journal, so a stale close never
@@ -1707,7 +1721,8 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::OpenNetworkJournal { .. }
                 | AgentCommand::CloseNetworkJournal { .. }
                 | AgentCommand::AttachImageCells { .. }
-                | AgentCommand::RelinkView { .. }) => {
+                | AgentCommand::RelinkView { .. }
+                | AgentCommand::SetSolicitEndpoint { .. }) => {
                     if let Some((reply, event)) = role(command)
                         && self.reply(reply, event)?
                     {

@@ -687,3 +687,89 @@ fn a_publication_that_lost_one_of_two_paths_goes_on_with_the_other() {
         assert_eq!((net.send_endpoints(), net.send_endpoint_users()), (2, 2));
     }
 }
+
+/// karyos#1569: when a multicast subscription's unicast SOLICIT control
+/// endpoint fails for good, the driver opens a new one and updates the
+/// receiver so existing subscriptions keep sending SOLICITs and receive.
+#[test]
+fn a_multicast_subscription_replaces_a_failed_solicit_endpoint() {
+    use karyos_protocol::channel::{Destination, Interface};
+    use std::net::Ipv4Addr;
+
+    let group_ip = Ipv4Addr::new(239, 255, 0, 169);
+    let multicast_ok = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .and_then(|rx| {
+            rx.join_multicast_v4(&group_ip, &Ipv4Addr::LOCALHOST)?;
+            rx.set_read_timeout(Some(Duration::from_millis(200)))?;
+            let port = rx.local_addr()?.port();
+            let tx = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+            tx.send_to(b"probe", SocketAddr::new(IpAddr::V4(group_ip), port))?;
+            let mut buf = [0u8; 8];
+            Ok(matches!(rx.recv(&mut buf), Ok(5) if &buf[..5] == b"probe"))
+        })
+        .unwrap_or(false);
+    for mode in MODES {
+        let (mut a, mut b) = (driver(mode), driver(mode));
+        let group = SocketAddr::new(IpAddr::V4(group_ip), free_port());
+        let mut mc = channel(group, true);
+        mc.destination = Destination::Multicast { group, ttl: None };
+        mc.interface = Some(Interface::Address(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+        let _sub = b.add_network_subscription(30, &mc).unwrap();
+        let mut old_solicit = None;
+        pump(&mut [&mut b], |drivers| {
+            let net = drivers[0].net.as_mut().unwrap();
+            let Some(ep) = net.solicit_endpoint_id() else {
+                return false;
+            };
+            let (endpoints, _) = net.endpoints_mut();
+            if endpoints.is_active(ep) {
+                old_solicit = Some(ep);
+                true
+            } else {
+                false
+            }
+        });
+        let old_solicit = old_solicit.unwrap();
+
+        b.net.as_mut().unwrap().occupy_ports_on_reset();
+        let (endpoints, links) = b.net.as_mut().unwrap().endpoints_mut();
+        endpoints.reset(links, old_solicit).unwrap();
+        wait_failed(&mut [&mut b]);
+        assert_eq!(failures(&b).len(), 1, "{mode:?}");
+
+        let mut new_solicit = None;
+        pump(&mut [&mut b], |drivers| {
+            let net = drivers[0].net.as_mut().unwrap();
+            let Some(ep) = net.solicit_endpoint_id() else {
+                return false;
+            };
+            if ep == old_solicit {
+                return false;
+            }
+            let (endpoints, _) = net.endpoints_mut();
+            if endpoints.is_active(ep) {
+                new_solicit = Some(ep);
+                true
+            } else {
+                false
+            }
+        });
+        assert_ne!(new_solicit, Some(old_solicit), "{mode:?}");
+
+        if multicast_ok {
+            let publication = a.add_network_publication(aggregate(30, 3, 1), &mc).unwrap();
+            let mut image = None;
+            pump(&mut [&mut a, &mut b], |drivers| {
+                image = drivers[1].network_image(30, 3);
+                image.is_some()
+            });
+            let _ = delivers(&mut a, &mut b, &publication, &image.unwrap());
+        } else {
+            crate::test_ports::skipped(
+                "host",
+                format_args!("failed_endpoint multicast loopback {mode:?}"),
+            );
+        }
+    }
+}

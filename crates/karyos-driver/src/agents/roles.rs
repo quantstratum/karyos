@@ -3056,6 +3056,19 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 }
                 None
             }
+            AgentCommand::SetSolicitEndpoint {
+                endpoint,
+                stream_id,
+                solicit_from,
+                ..
+            } => {
+                self.solicit_from
+                    .retain(|(held, stream, _)| (*held, *stream) != (endpoint, stream_id));
+                if let Some(from) = solicit_from {
+                    self.solicit_from.push((endpoint, stream_id, from));
+                }
+                None
+            }
             _ => None,
         }
     }
