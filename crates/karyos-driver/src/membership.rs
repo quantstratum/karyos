@@ -292,6 +292,9 @@ pub enum StatusRejected {
     TableFull,
     /// The pending limit is reached.
     PendingFull,
+    /// An SM of an already-joined receiver from another destination of a
+    /// manual multi-destination publication (karyos#1607).
+    DuplicateReceiver,
 }
 
 /// The result of [`Membership::binding_gone`].
@@ -410,6 +413,9 @@ pub struct MembershipCounters {
     pub overflow: u64,
     /// SMs or joins of a second boot of a required receiver.
     pub boot_changed: u64,
+    /// SMs of an already-joined receiver from another destination of a
+    /// manual multi-destination publication (karyos#1607).
+    pub duplicate_receiver: u64,
     /// SMs of a lost required member.
     pub lost_rejected: u64,
     /// SMs of an expired optional member refused by its tombstone.
@@ -533,6 +539,10 @@ pub struct Membership {
     required_sources_joined: Vec<Option<[u64; 2]>>,
     /// Whether each one's missing join was counted (parallel).
     required_sources_reported: Vec<bool>,
+    /// Whether this publication uses manual multi-destination unicast
+    /// (`control-mode=manual`), where each destination must be another
+    /// receiver driver (karyos#1607).
+    manual_destinations: bool,
     tags: Vec<(u64, u64)>,
     sent_high: [u64; MAX_LANES],
     created: u64,
@@ -612,6 +622,7 @@ impl Membership {
             required_sources: Vec::new(),
             required_sources_joined: Vec::new(),
             required_sources_reported: Vec::new(),
+            manual_destinations: false,
             tags: roles.tags.to_vec(),
             sent_high: [0; MAX_LANES],
             created: now,
@@ -640,6 +651,13 @@ impl Membership {
         self.required_sources = sources.to_vec();
         self.required_sources_joined = vec![None; sources.len()];
         self.required_sources_reported = vec![false; sources.len()];
+    }
+
+    /// Marks whether this publication is a manual multi-destination
+    /// publication, where each destination must be another receiver
+    /// driver (karyos#1607).
+    pub fn set_manual_destinations(&mut self, manual: bool) {
+        self.manual_destinations = manual;
     }
 
     /// Whether an active member bound to `source` is live at `now`: a
@@ -925,6 +943,12 @@ impl Membership {
                 _ => found = None,
             }
         }
+        if let Some(slot) = found
+            && self.duplicate_destination(slot, key.source)
+            && self.is_required_source(key.source)
+        {
+            return Err(StatusRejected::DuplicateReceiver);
+        }
         let joining =
             found.is_none_or(|slot| self.entry(slot).is_some_and(|e| e.state == State::Pending));
         if joining && self.restarted(sm.receiver, key.source) {
@@ -1115,6 +1139,10 @@ impl Membership {
                 _ => found = None,
             }
         }
+        let duplicate_dest = found.is_some_and(|slot| self.duplicate_destination(slot, source));
+        if duplicate_dest && self.is_required_source(source) {
+            return Err(StatusRejected::DuplicateReceiver);
+        }
         let joining =
             found.is_none_or(|slot| self.entry(slot).is_some_and(|e| e.state == State::Pending));
         if joining && self.restarted(sm.receiver, source) {
@@ -1204,6 +1232,9 @@ impl Membership {
         }
         let member = self.member_ref(slot);
         self.counters.bump(|c| &mut c.accepted);
+        if duplicate_dest {
+            self.counters.bump(|c| &mut c.duplicate_receiver);
+        }
         if fresh {
             self.counters.bump(|c| &mut c.fresh);
         } else {
@@ -1702,6 +1733,22 @@ impl Membership {
         })
     }
 
+    /// Whether `slot` already has bindings, none of them from `source`, on
+    /// a manual multi-destination publication (karyos#1607).
+    fn duplicate_destination(&self, slot: usize, source: SocketAddr) -> bool {
+        self.manual_destinations
+            && self.entry(slot).is_some_and(|e| {
+                let mut has_any = false;
+                for (_, bound) in e.bindings.iter().flatten() {
+                    if *bound == source {
+                        return false;
+                    }
+                    has_any = true;
+                }
+                has_any
+            })
+    }
+
     fn is_required(&self, receiver_id: u64) -> bool {
         self.required.contains(&receiver_id)
     }
@@ -1742,6 +1789,7 @@ impl Membership {
             StatusRejected::Expired => &mut c.expired_rejected,
             StatusRejected::TableFull => &mut c.table_full,
             StatusRejected::PendingFull => &mut c.pending_full,
+            StatusRejected::DuplicateReceiver => &mut c.duplicate_receiver,
         });
         reason
     }
