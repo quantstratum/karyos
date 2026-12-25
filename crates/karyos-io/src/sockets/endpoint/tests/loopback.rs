@@ -628,10 +628,9 @@ fn path_mtu_on_loopback() {
 /// test `econnrefused_on_send`.
 #[test]
 fn an_unanswered_port_on_loopback() {
-    let closed = UdpSocket::bind(loopback_any_port())
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Port 9 (discard) is below every ephemeral range: no other test's bind
+    // of port 0 gets it, and the datagrams with it (karyos#1574).
+    let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let mut node = Node::loopback();
     let queue = node.queue_to(closed);
     for _ in 0..3 {
