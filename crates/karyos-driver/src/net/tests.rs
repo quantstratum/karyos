@@ -72,12 +72,31 @@ fn the_duty_cycle_serves_the_agents_in_every_mode() {
         let shutdown = driver.close_network().unwrap();
         assert!(shutdown.agents_stopped, "{mode:?}");
         assert_eq!(shutdown.endpoints_retired, 1, "{mode:?}");
+        assert_eq!(shutdown.endpoints_dropped, 0, "{mode:?}");
         assert!(shutdown.failures.is_empty(), "{mode:?}: {shutdown:?}");
         assert!(shutdown.late.is_empty(), "{mode:?}");
         assert!(driver.close_network().is_none(), "closed once");
         // The driver keeps working without its network.
         let _ = driver.do_work().unwrap();
     }
+}
+
+/// The close accounts for every endpoint: one retires, one whose seats no
+/// agent opened yet is dropped (ADR-0145 rule 10).
+#[test]
+fn a_close_accounts_for_every_endpoint() {
+    let mut driver = driver(ThreadingMode::Shared);
+    open_endpoint(&mut driver);
+    let net = driver.net.as_mut().unwrap();
+    let (endpoints, links) = net.endpoints_mut();
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let _ = endpoints.open(links, loopback).unwrap();
+    // The agents' last cycle sees the stop before the commands.
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(
+        (shutdown.endpoints_retired, shutdown.endpoints_dropped),
+        (1, 1)
+    );
 }
 
 /// DN-9: an agent thread that panics is fatal for the driver; the duty

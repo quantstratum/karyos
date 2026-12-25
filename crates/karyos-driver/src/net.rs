@@ -307,6 +307,11 @@ enum Agents<T: StreamTerms> {
 pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
     /// Endpoints retired cleanly.
     pub endpoints_retired: usize,
+    /// The other endpoints open at the close: one that lacked a half that an
+    /// agent opened and gave back, one whose retirement did not finish, and
+    /// all of them after an agent that stopped late. With
+    /// `endpoints_retired` it makes every endpoint that was open.
+    pub endpoints_dropped: usize,
     /// The agents' failures, as their threads reported them.
     pub failures: Vec<AgentError>,
     /// Threads that did not stop within `stop_timeout`; they still own
@@ -323,6 +328,7 @@ impl<T: StreamTerms> Default for NetworkShutdown<T> {
     fn default() -> Self {
         Self {
             endpoints_retired: 0,
+            endpoints_dropped: 0,
             failures: Vec::new(),
             late: Vec::new(),
             agents_stopped: false,
@@ -4144,6 +4150,11 @@ impl<T: StreamTerms> Network<T> {
         let now = (self.clock)();
         let mut shutdown = NetworkShutdown::default();
         let mut stopped_halves = Vec::new();
+        // None on a later call, also when a late agent left the table full.
+        let open = match self.agents {
+            Agents::Closed => 0,
+            Agents::Shared(_) | Agents::Threads(_) => self.endpoints.len(),
+        };
         let agents = match core::mem::replace(&mut self.agents, Agents::Closed) {
             Agents::Shared(mut agents) => {
                 self.links.sender.request_stop();
@@ -4183,6 +4194,10 @@ impl<T: StreamTerms> Network<T> {
             shutdown.endpoints_retired =
                 self.endpoints
                     .reclaim(&self.links, &mut agents, stopped_halves, |_| {});
+        }
+        // At most the open ones retired.
+        if let Some(dropped) = open.checked_sub(shutdown.endpoints_retired) {
+            shutdown.endpoints_dropped = dropped;
         }
         let _ = self.images.poll(&self.links.sessions, lanes, |_| {});
         // The agents are gone: every tracked guard sender is released for

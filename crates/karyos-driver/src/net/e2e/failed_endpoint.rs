@@ -500,6 +500,37 @@ fn an_add_after_a_remove_is_retryable_while_the_port_is_still_held() {
     }
 }
 
+/// An add at an address given up a moment ago succeeds when the port is free:
+/// only a port in use makes it wait.
+#[test]
+fn an_add_right_after_a_remove_takes_a_free_port() {
+    let mut b = driver(ThreadingMode::Shared);
+    // The clock stands still, so the address never stops to count as just
+    // given up.
+    b.net.as_mut().unwrap().set_clock(|| 1);
+    let address = SocketAddr::new(LOOPBACK, free_port());
+    let first = b
+        .add_network_subscription(20, &channel(address, true))
+        .unwrap();
+    assert!(b.remove_network_subscription(first).unwrap());
+    pump(&mut [&mut b], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints.is_empty()
+    });
+    assert!(b.net.as_ref().unwrap().endpoints.vacated(address, 1));
+    // A child process of another test can hold the port for a moment.
+    let mut added = Err(DriverError::NetworkBusy);
+    for _ in 0..TRIES {
+        added = b
+            .add_network_subscription(20, &channel(address, true))
+            .map(drop);
+        if added != Err(DriverError::NetworkBusy) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(added, Ok(()));
+}
+
 /// An add that fails for another reason than a used address is final, also
 /// at an address whose endpoint retired a moment ago.
 #[test]

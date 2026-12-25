@@ -606,7 +606,8 @@ impl<B: Backend> Endpoints<B> {
             .ok_or(EndpointError::Unknown(endpoint))
     }
 
-    /// Opens an endpoint for `request` and attaches its halves to the agents; [`EndpointEvent::Opened`] follows once both answered.
+    /// Opens an endpoint for `request` and attaches its halves to the agents;
+    /// [`EndpointEvent::Opened`] follows once both answered.
     ///
     /// # Errors
     ///
