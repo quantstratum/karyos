@@ -1544,6 +1544,10 @@ pub struct RxDrop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RxDropReason {
     /// More than the datagram limit; `received` when the kernel says.
+    ///
+    /// Best effort: only a datagram that reaches the backend is reported.
+    /// One that the interface or the kernel dropped before is not, so this
+    /// alone cannot show that a peer has a larger limit.
     Oversize {
         /// The datagram limit in bytes.
         limit: u16,
