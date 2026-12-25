@@ -85,6 +85,23 @@ fn gauge(counters: &DriverCounters, id: u32, label: &str) -> u64 {
         .1
 }
 
+/// The gauge of each way to assign queues.
+#[test]
+fn a_queue_assignment_has_a_code() {
+    let label = "capability queue assignment";
+    let index = LABELS.iter().position(|name| *name == label).unwrap();
+    for (assignment, code) in [
+        (QueueAssignment::KernelSelected, 1),
+        (QueueAssignment::BackendAssigned, 2),
+    ] {
+        let snapshot = CapabilitySnapshot {
+            queue_assignment: assignment,
+            ..snapshot(1, 1)
+        };
+        assert_eq!(values(&snapshot)[index], code, "{assignment:?}");
+    }
+}
+
 #[test]
 fn a_state_packs_its_code_reason_and_detail() {
     assert_eq!(state_code(CapabilityState::NotRequested), 0);
