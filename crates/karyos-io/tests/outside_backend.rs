@@ -26,13 +26,13 @@ use karyos_io::backend::driver::{
     TxHalf,
 };
 use karyos_io::backend::{
-    Authority, BackendEpoch, Budget, CancelOutcome, CapabilityState, ClaimError, ClockDomain,
-    ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler, CompletionOutcome,
-    EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId, OpenError,
-    PathId, PendingCause, QueueError, Reason, Release, ReturnReason, RouteError, RouteId,
-    RxBackend, RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent,
-    SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions,
-    TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    Authority, BackendEpoch, BackendFailure, Budget, CancelOutcome, CapabilityState, ClaimError,
+    ClockDomain, ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler,
+    CompletionOutcome, EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision,
+    InstanceId, OpenError, PathId, PendingCause, QueueError, Reason, Release, ReturnReason,
+    RouteError, RouteId, RxBackend, RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate,
+    SenderToken, Spent, SubmissionId, TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame,
+    TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::{RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderReport, Staged};
@@ -358,6 +358,10 @@ impl TxHalf for Tx {
         &self.snapshot
     }
 
+    fn failure(&self) -> Option<BackendFailure> {
+        None
+    }
+
     fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
         if destination.port() == 0 {
             return Err(RouteError::Unsupported);
@@ -452,9 +456,16 @@ impl RxHalf for Rx {
         &self.snapshot
     }
 
+    fn failure(&self) -> Option<BackendFailure> {
+        None
+    }
+
     fn max_datagram(&self) -> u16 {
         self.snapshot.max_datagram
     }
+
+    /// Never called: the half does not share.
+    fn shared_recv_failed(&mut self, _errno: Errno) {}
 }
 
 struct Permit(u16);

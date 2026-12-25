@@ -1890,6 +1890,8 @@ mod bind_time;
 
 mod failed_endpoint;
 
+mod failed_half;
+
 #[cfg(target_os = "linux")]
 mod idle_paths;
 

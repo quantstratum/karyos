@@ -13,12 +13,13 @@
 //! no bind to port 0 ever takes it. What remains is another explicit
 //! binder of the same range, such as another test process using this
 //! helper: each process starts at an offset of its own and walks the range
-//! once, skipping ports it cannot bind. The check binds the port on the
-//! wildcard address, `0.0.0.0`, without `SO_REUSEADDR`: that bind fails
-//! when any socket holds the port on any address, a host address other
-//! than the loopback included. A multicast endpoint binds the wildcard
-//! (with `SO_REUSEADDR`) and fails on exactly such a holder, which a
-//! loopback check passes (the `nak_control` flake of the full Linux run).
+//! once, skipping ports that a socket holds on any address, a host address
+//! other than the loopback included. On Linux the check reads the kernel's
+//! tables of UDP sockets; elsewhere it binds the port on the wildcard
+//! address, `0.0.0.0`, without `SO_REUSEADDR`, which fails for such a port.
+//! A multicast endpoint binds the wildcard (with `SO_REUSEADDR`) and fails
+//! on exactly such a holder, which a loopback check passes (the
+//! `nak_control` flake of the full Linux run).
 //! A port is still only checked, not held, before the driver binds it: a
 //! near certainty, not a guarantee.
 //! The race goes away only when a subscription can take `endpoint=host:0`
@@ -36,6 +37,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::EmbeddedDriver;
+use crate::agents::endpoints::EndpointError;
 use crate::error::DriverError;
 
 /// Says that a test did not run its assertions, on a line that a log of
@@ -120,18 +122,33 @@ fn found_taken(driver: &EmbeddedDriver, port: u16) -> bool {
     let Some((address, error)) = failure else {
         return false;
     };
-    let errno = error.split_once("errno: ").and_then(|(_, rest)| {
-        let end = rest.find(|c: char| !c.is_ascii_digit())?;
-        rest.get(..end)?.parse().ok()
-    });
-    address.port() == port
-        && errno.is_some_and(|errno| {
-            std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::AddrInUse
+    address.port() == port && matches!(error, EndpointError::Open(open) if open.address_in_use())
+}
+
+/// Whether no socket holds `port` on any address, read from the kernel's
+/// tables of UDP sockets. No socket is bound to find out: a child process that
+/// another test starts at that moment would hold a copy of it until its
+/// `exec`, and the bind of the test that got the port would then find it in
+/// use (karyos#1573).
+#[cfg(target_os = "linux")]
+#[allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+fn free(port: u16) -> bool {
+    let held = |table: &str| {
+        table.lines().skip(1).any(|line| {
+            // The second column is the local address, `0100007F:4E20`.
+            let local = line.split_whitespace().nth(1).unwrap();
+            let (_, held) = local.rsplit_once(':').unwrap();
+            u16::from_str_radix(held, 16).unwrap() == port
         })
+    };
+    // A host without IPv6 has no second table.
+    !held(&std::fs::read_to_string("/proc/thread-self/net/udp").unwrap())
+        && !std::fs::read_to_string("/proc/thread-self/net/udp6").is_ok_and(|table| held(&table))
 }
 
 /// Whether no socket holds `port` on any IPv4 address: a bind of the
 /// wildcard address succeeds only then.
+#[cfg(not(target_os = "linux"))]
 fn free(port: u16) -> bool {
     UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))).is_ok()
 }
@@ -201,7 +218,16 @@ mod tests {
         );
         assert!(!free(port), "{port} is held on {local}");
         drop(holder);
-        assert!(free(port));
+        // A child process that another test starts can hold a copy of the
+        // socket until its `exec` (karyos#1573).
+        let freed = (0..5000).any(|_| {
+            let freed = free(port);
+            if !freed {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            freed
+        });
+        assert!(freed, "{port} is still held");
     }
 
     /// A driver with a network, for a subscription that binds a port.

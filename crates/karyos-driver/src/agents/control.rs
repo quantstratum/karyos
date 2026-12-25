@@ -27,13 +27,12 @@ use std::net::SocketAddr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, FlushRequest, FlushStop, GateDecision, PendingCause,
-    RouteId, SenderGate, SenderToken, TxBackend, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
-    TxQueueId, TxReport,
+    RouteId, SenderGate, SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId,
+    TxReport,
 };
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::network::{Control, MAX_CONTROL_LENGTH};
 
 use karyos_protocol::protection::hmac_sha256::Domain;
@@ -900,7 +899,7 @@ impl ControlRoutes {
 
     /// Drops the entry of `queue` from `tx` and the cache; one with frames
     /// in flight stays, closing, until the next duty.
-    fn evict<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, queue: TxQueueId) {
+    fn evict<X: TxHalf>(&mut self, tx: &mut X, queue: TxQueueId) {
         let Some(index) = self
             .entries
             .iter()
@@ -939,7 +938,7 @@ impl ControlRoutes {
     /// it so, counts as a failed close; otherwise it keeps its place. Then
     /// the controls waiting go, in order. A half of another epoch dropped
     /// them all in its reset.
-    pub fn close_lingering<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, now: u64) {
+    pub fn close_lingering<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
         if self.epoch != Some(tx.capabilities().epoch) {
             self.entries.clear();
             self.drop_waiting();
@@ -981,7 +980,7 @@ impl ControlRoutes {
     /// Closes again the closing entries that have closed since, keeping
     /// the others for the duty: none counts as failed here, so a burst of
     /// sends cannot use up their grace.
-    fn reclose_closed<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn reclose_closed<X: TxHalf>(&mut self, tx: &mut X) {
         let mut index = 0;
         while let Some(old) = self.entries.get(index).copied() {
             if old.closing && self.close(tx, old) == Closed::Done {
@@ -1007,7 +1006,7 @@ impl ControlRoutes {
     }
 
     /// Sends the controls waiting, in order, until one is blocked again.
-    fn send_waiting<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn send_waiting<X: TxHalf>(&mut self, tx: &mut X) {
         // Waiting since an epoch the endpoint has left: none goes out on
         // the new one; all are dropped, counted.
         if self
@@ -1038,7 +1037,7 @@ impl ControlRoutes {
     /// queue whose flush latched a fault never comes here: it is evicted
     /// (karyos#1016). A queue the backend refuses to cancel on (closed,
     /// stale, or the endpoint resetting) is evicted too.
-    fn discard<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, queue: TxQueueId) {
+    fn discard<X: TxHalf>(&mut self, tx: &mut X, queue: TxQueueId) {
         loop {
             match tx.cancel_pending(queue, &mut self.report) {
                 Ok(outcome) => {
@@ -1063,7 +1062,7 @@ impl ControlRoutes {
 
     /// Closes `old`'s queue, then its route. A handle already gone counts
     /// as closed.
-    fn close<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, old: Destination) -> Closed {
+    fn close<X: TxHalf>(&mut self, tx: &mut X, old: Destination) -> Closed {
         use karyos_io::backend::{QueueError, RouteError};
 
         #[cfg(test)]
@@ -1099,9 +1098,9 @@ impl ControlRoutes {
 
     /// The control queue to `address` on `tx`, created on first use; the
     /// least recently used destination makes room when the cache is full.
-    fn queue<O: SocketOps>(
+    fn queue<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         transient: bool,
     ) -> Result<TxQueueId, ControlSendError> {
@@ -1232,9 +1231,9 @@ impl ControlRoutes {
     /// The [`ControlSendError`] reason; nothing waits for a later cycle.
     /// `Blocked` while a control to `address` still waits; otherwise the
     /// destination's entry is evicted.
-    pub fn send<O: SocketOps>(
+    pub fn send<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
@@ -1254,9 +1253,9 @@ impl ControlRoutes {
     /// # Errors
     ///
     /// As [`ControlRoutes::send`].
-    pub fn send_reply<O: SocketOps>(
+    pub fn send_reply<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
     ) -> Result<(), ControlSendError> {
@@ -1276,9 +1275,9 @@ impl ControlRoutes {
     /// # Errors
     ///
     /// As [`ControlRoutes::send`].
-    pub fn send_or_wait<O: SocketOps>(
+    pub fn send_or_wait<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
     ) -> Result<bool, ControlSendError> {
@@ -1323,9 +1322,9 @@ impl ControlRoutes {
     /// # Errors
     ///
     /// As [`ControlRoutes::send`].
-    pub fn send_sealed<O: SocketOps>(
+    pub fn send_sealed<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
         seal: &mut dyn ControlSeal,
@@ -1337,9 +1336,9 @@ impl ControlRoutes {
         self.send_encoded(tx, address, control, false, Some(seal))
     }
 
-    fn send_now<O: SocketOps>(
+    fn send_now<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
         transient: bool,
@@ -1347,9 +1346,9 @@ impl ControlRoutes {
         self.send_encoded(tx, address, control, transient, None)
     }
 
-    fn send_encoded<O: SocketOps>(
+    fn send_encoded<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         control: &Control,
         transient: bool,
@@ -1380,9 +1379,9 @@ impl ControlRoutes {
     /// # Errors
     ///
     /// As [`ControlRoutes::send`].
-    pub fn send_raw<O: SocketOps>(
+    pub fn send_raw<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         bytes: &[u8],
     ) -> Result<(), ControlSendError> {
@@ -1393,9 +1392,9 @@ impl ControlRoutes {
         self.send_bytes(tx, address, bytes, false)
     }
 
-    fn send_bytes<O: SocketOps>(
+    fn send_bytes<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         address: SocketAddr,
         encoded: &[u8],
         transient: bool,

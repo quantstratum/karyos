@@ -40,9 +40,8 @@
 //! ends at once, with no linger: it drains nothing and nobody would read
 //! its EOS. It is counted once (`removals_unestablished`).
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::lanes::LaneGate;
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 
 use super::Outbound;
 use crate::embedded::StreamTerms;
@@ -138,9 +137,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// sender holds its TX half: each lane drained to its seal by the drain
     /// bound sends its EOS when it is due, and one not drained by then is
     /// given up. Returns what it did.
-    pub(crate) fn serve_removal<O: SocketOps>(
+    pub(crate) fn serve_removal<X: TxHalf>(
         &mut self,
-        mut tx: Option<&mut SocketsTx<O>>,
+        mut tx: Option<&mut X>,
         now: u64,
     ) -> RemovalStep {
         if self.fanout.is_some() {
@@ -311,7 +310,7 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Sends `lane`'s EOS, a header-only DATA frame at `seal`, on the lane's
     /// queue. A lane whose guard closed sends none.
-    fn send_eos<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, lane: usize, seal: u64) -> EosSent {
+    fn send_eos<X: TxHalf>(&mut self, tx: &mut X, lane: usize, seal: u64) -> EosSent {
         if self.eos_closed(lane) {
             return EosSent::Closed;
         }

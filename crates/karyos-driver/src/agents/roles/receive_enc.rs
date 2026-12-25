@@ -2683,10 +2683,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// path, once per endpoint and epoch: duplicates the descriptor per
     /// shard and starts the threads. When none can start, the role keeps
     /// receiving the endpoint itself.
-    pub(in crate::agents) fn enc_shards_start<O: karyos_io::sockets::ops::SocketOps>(
+    pub(in crate::agents) fn enc_shards_start<X: karyos_io::backend::driver::RxHalf>(
         &mut self,
         endpoint: EndpointId,
-        rx: &karyos_io::sockets::endpoint::SocketsRx<O>,
+        rx: &X,
         now: u64,
     ) {
         let (config, verify) = self.enc.shard_settings();
@@ -2729,6 +2729,32 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 self.enc_shards_publish(now);
             }
             None => self.enc.shards_refused.push((endpoint, epoch)),
+        }
+    }
+
+    /// The error of its socket that a shard of `endpoint` received and that
+    /// only a reset ends.
+    pub(in crate::agents) fn enc_shards_failure(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::ops::Errno> {
+        let held = self.enc.shards.iter();
+        held.filter(|held| held.endpoint == endpoint)
+            .find_map(|held| held.set.failure())
+    }
+
+    /// One receive call of a shard of `endpoint` that answers `errno`
+    /// (tests).
+    #[cfg(test)]
+    pub(in crate::agents) fn enc_shard_receive_error(
+        &self,
+        endpoint: EndpointId,
+        errno: karyos_io::sockets::ops::Errno,
+    ) {
+        for held in &self.enc.shards {
+            if held.endpoint == endpoint {
+                held.set.receive_error(errno);
+            }
         }
     }
 

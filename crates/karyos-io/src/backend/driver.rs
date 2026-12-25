@@ -10,13 +10,15 @@
 //! conductor's thread and gives a [`Seat`] for each half. A seat travels to
 //! the agent that will hold the half and opens it there, so a half need not
 //! be `Send`: [`TxHalf`] and [`RxHalf`] are the halves as the agents use
-//! them. The driver does not use the traits yet: it still names the sockets
+//! them. The driver's functions that send on one endpoint take any
+//! [`TxHalf`]; its agents and its endpoint table still name the sockets
 //! types.
 //!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
 //! change every item here, so an implementation pins the exact version of
 //! this crate.
 
+mod boxed;
 mod capabilities;
 
 use std::net::SocketAddr;
@@ -29,8 +31,8 @@ pub use capabilities::{
 };
 
 use super::{
-    CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, TxBackend,
-    TxQueueConfig, TxQueueId, TxReport,
+    BackendFailure, CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId,
+    RxBackend, TxBackend, TxQueueConfig, TxQueueId, TxReport,
 };
 use crate::sockets::endpoint::{
     DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_TX_SLOTS, EtfDrainError, MulticastConfig,
@@ -187,6 +189,21 @@ pub trait Seat: Send + 'static {
 
     /// Closes `half` on the thread that opened it, without waiting. A half
     /// dropped without this call closes too and gives nothing back.
+    ///
+    /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
+    /// live, and other threads can be receiving on them. The driver does not
+    /// wait for those threads first, so this call bears live handles. A
+    /// backend whose resource cannot go while a handle lives answers
+    /// [`Progress::NotYet`] from [`Backend::reset`] or [`Backend::retire`]
+    /// until the last one is dropped, within its own bound. The handles of
+    /// the sockets backend keep the port in use until then: a reopen can
+    /// find the address in use, and the driver tries it again.
+    ///
+    /// The receiver agent drops the handles later in the duty cycle in which
+    /// it closes the half, and at a stop before the endpoint retires. When
+    /// that agent, or the other one on its thread, ends with an error or a
+    /// panic, they are dropped only after the retirement: a backend that
+    /// waits for them there comes to its bound.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -215,8 +232,9 @@ pub struct Seats<B: Backend + ?Sized> {
 pub enum Progress {
     /// The report is full: empty it and call again.
     More,
-    /// Nothing more to do now: call again in the next duty cycle. The
-    /// backend bounds how long it answers this.
+    /// Nothing more to do now, for example while a handle of
+    /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
+    /// the next duty cycle. The backend bounds how long it answers this.
     NotYet,
     /// Finished.
     Done,
@@ -272,6 +290,17 @@ pub trait TxHalf: TxBackend {
     /// The capability snapshot of the half's epoch.
     #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
+
+    /// The failure that stopped the half: it sends nothing more until its
+    /// endpoint is reset. The sender agent asks after every duty cycle, and
+    /// the driver then resets the endpoint. `None` while the half works,
+    /// also while it waits for its link ([`TxBackend`]).
+    ///
+    /// Asking does not clear it, and a later failure does not replace it:
+    /// the first one stays until the half is gone, and a reset makes a new
+    /// half.
+    #[must_use]
+    fn failure(&self) -> Option<BackendFailure>;
 
     /// Adds a route to `destination`.
     ///
@@ -355,6 +384,16 @@ pub trait RxHalf: RxBackend {
     #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
 
+    /// The failure that stopped the half: it receives nothing more until its
+    /// endpoint is reset. The receiver agent asks after every duty cycle,
+    /// and the driver then resets the endpoint. `None` while the half works.
+    ///
+    /// Asking does not clear it, and a later failure does not replace it:
+    /// the first one stays until the half is gone, and a reset makes a new
+    /// half.
+    #[must_use]
+    fn failure(&self) -> Option<BackendFailure>;
+
     /// The datagram limit in bytes: a longer datagram is dropped as
     /// oversize.
     #[must_use]
@@ -365,8 +404,8 @@ pub trait RxHalf: RxBackend {
     /// datagram is received once.
     ///
     /// A handle can outlive its half: a backend that shares keeps what the
-    /// handles use until each is dropped. The default does not share, and
-    /// the receiver then polls the half itself.
+    /// handles use until each is dropped ([`Seat::close`]). The default does
+    /// not share, and the receiver then polls the half itself.
     ///
     /// # Errors
     ///
@@ -375,4 +414,14 @@ pub trait RxHalf: RxBackend {
     fn share_recv(&self) -> Result<Box<dyn SharedRecv>, Errno> {
         Err(Errno::NOSYS)
     }
+
+    /// Applies `errno`, which a handle of [`share_recv`](Self::share_recv)
+    /// received. An error that would stop the half stops it, as if its own
+    /// poll had received it, and [`failure`](Self::failure) then gives it; any
+    /// other changes nothing. On a half that has stopped it changes nothing
+    /// either: the first failure stays.
+    ///
+    /// There is no default, so that a backend that shares cannot forget it.
+    /// One that does not share never gets the call and has an empty body.
+    fn shared_recv_failed(&mut self, errno: Errno);
 }

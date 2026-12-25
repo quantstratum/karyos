@@ -55,6 +55,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use karyos_io::backend::BackendFailure;
 use karyos_io::sockets::endpoint::{SocketsRx, SocketsTx};
 use karyos_io::sockets::ops::SocketOps;
 use ring::{PostError, Reservation, RingReceiver, RingSender};
@@ -644,6 +645,16 @@ impl<O: SocketOps> Half<O> {
             Half::Rx(_) => AgentKind::Receiver,
         }
     }
+
+    /// The failure that stopped this half and the epoch it is in: only a
+    /// reset of the endpoint ends it.
+    fn failure(&self) -> Option<(karyos_io::backend::BackendEpoch, BackendFailure)> {
+        let (capabilities, failure) = match self {
+            Half::Tx(tx) => (tx.capabilities(), tx.failure()),
+            Half::Rx(rx) => (rx.capabilities(), rx.failure()),
+        };
+        failure.map(|failure| (capabilities.epoch, failure))
+    }
 }
 
 /// The gate of [`AgentCommand::Block`]: armed by the test (karyos#1067).
@@ -970,6 +981,15 @@ pub enum AgentCommand<O: SocketOps, T: StreamTerms = HeapTerms> {
     /// [`BLOCK_RELEASED`] (karyos#1067).
     #[cfg(test)]
     Block(Arc<AtomicU8>),
+    /// Test only, receiver: stop its half of `endpoint` with `errno`, as
+    /// that answer of a receive call does (karyos#1572).
+    #[cfg(test)]
+    FailReceive {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The error.
+        errno: karyos_io::sockets::ops::Errno,
+    },
     /// Test only, sender: mark the publication `alias` on `endpoint` as
     /// needing an endpoint reset, as a send fault would (W4 E2).
     #[cfg(test)]
@@ -1280,6 +1300,20 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
         /// The limit that refused it, or `None` once it opened.
         limit: Option<crate::error::EndpointLimit>,
     },
+    /// The half of `endpoint` that the agent holds stopped on a failure in
+    /// `epoch`, for example an error of its socket (karyos#1572). Posted
+    /// unsolicited into a free slot, once per epoch. The endpoint table
+    /// takes it as a standing reset request.
+    HalfFailed {
+        /// The agent.
+        agent: AgentKind,
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The epoch it failed in.
+        epoch: karyos_io::backend::BackendEpoch,
+        /// Why.
+        failure: BackendFailure,
+    },
     /// An agent asks for an endpoint reset: on the sender, a publication on
     /// `endpoint` needs one before it can send again
     /// (`Outbound::needs_reset`), or a route or queue it refused for its
@@ -1306,6 +1340,19 @@ pub enum AgentEvent<O: SocketOps, T: StreamTerms = HeapTerms> {
 /// A role's answer to a command: the reply's slot and its event, if any.
 type RoleReply<O, T> = Option<(Reservation, AgentEvent<O, T>)>;
 
+/// Test only: whether a half came into a table or left it.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HalfStep {
+    Opened,
+    Closed,
+}
+
+/// Test only: each half that came into an agent's table or left it, with the
+/// thread that did it.
+#[cfg(test)]
+type HalfRecord = Arc<std::sync::Mutex<Vec<(AgentKind, HalfStep, std::thread::ThreadId)>>>;
+
 /// Endpoint halves kept on one agent's thread (ADR-0145 rule 4).
 ///
 /// Pre-allocated with `max_endpoints` capacity when the thread starts so
@@ -1313,7 +1360,13 @@ type RoleReply<O, T> = Option<(Reservation, AgentEvent<O, T>)>;
 #[derive(Debug)]
 pub struct AgentHalves<O: SocketOps> {
     halves: Vec<(EndpointId, Half<O>)>,
+    /// The held halves whose failure was reported, each until it is handed
+    /// back; at most `max_endpoints` (allocated at creation).
+    failures_reported: Vec<EndpointId>,
     max_endpoints: usize,
+    /// Test only: records the halves that come and go, as those of an agent.
+    #[cfg(test)]
+    record: Option<(AgentKind, HalfRecord)>,
 }
 
 impl<O: SocketOps> AgentHalves<O> {
@@ -1322,12 +1375,30 @@ impl<O: SocketOps> AgentHalves<O> {
     pub fn new(max_endpoints: usize) -> Self {
         Self {
             halves: Vec::with_capacity(max_endpoints),
+            failures_reported: Vec::with_capacity(max_endpoints),
             max_endpoints,
+            #[cfg(test)]
+            record: None,
+        }
+    }
+
+    /// Test only: records `step` of one half, on the calling thread.
+    #[cfg(test)]
+    fn note(&self, step: HalfStep) {
+        if let Some((kind, record)) = &self.record
+            && let Ok(mut record) = record.lock()
+        {
+            record.push((*kind, step, std::thread::current().id()));
         }
     }
 
     /// Hands back every half held on this thread.
     pub fn take_halves(&mut self) -> impl Iterator<Item = (EndpointId, Half<O>)> + '_ {
+        self.failures_reported.clear();
+        #[cfg(test)]
+        for _ in &self.halves {
+            self.note(HalfStep::Closed);
+        }
         self.halves.drain(..)
     }
 
@@ -1341,6 +1412,33 @@ impl<O: SocketOps> AgentHalves<O> {
     #[must_use]
     pub fn len(&self) -> usize {
         self.halves.len()
+    }
+
+    /// Reports each held half that stopped on a failure, once: whatever call
+    /// met it, the half does nothing more until its endpoint is reset
+    /// (karyos#1572). A full ring leaves it for the next cycle.
+    fn report_failures<T: StreamTerms>(
+        &mut self,
+        agent: AgentKind,
+        events: &RingSender<AgentEvent<O, T>>,
+    ) {
+        for (endpoint, half) in &self.halves {
+            let Some((epoch, failure)) = half.failure() else {
+                continue;
+            };
+            if self.failures_reported.contains(endpoint) {
+                continue;
+            }
+            let event = AgentEvent::HalfFailed {
+                agent,
+                endpoint: *endpoint,
+                epoch,
+                failure,
+            };
+            if events.try_post(event).is_ok() {
+                self.failures_reported.push(*endpoint);
+            }
+        }
     }
 }
 
@@ -1359,8 +1457,8 @@ impl<O: SocketOps> NetworkHalves<O> {
     #[must_use]
     pub fn for_agents<T: StreamTerms>(agents: &NetworkAgents<O, T>) -> Self {
         Self {
-            sender: AgentHalves::new(agents.sender.max_endpoints()),
-            receiver: AgentHalves::new(agents.receiver.max_endpoints()),
+            sender: agents.sender.core.new_halves(),
+            receiver: agents.receiver.core.new_halves(),
         }
     }
 
@@ -1395,9 +1493,21 @@ struct AgentCore<O: SocketOps, T: StreamTerms = HeapTerms> {
     /// Test only: records each duty cycle's agent, in call order.
     #[cfg(test)]
     calls: Option<Arc<std::sync::Mutex<Vec<AgentKind>>>>,
+    /// Test only: records the halves of the tables made for the agent.
+    #[cfg(test)]
+    record: Option<HalfRecord>,
 }
 
 impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
+    /// An empty table for the agent's halves, on the calling thread.
+    fn new_halves(&self) -> AgentHalves<O> {
+        AgentHalves {
+            #[cfg(test)]
+            record: self.record.clone().map(|record| (self.kind, record)),
+            ..AgentHalves::new(self.max_endpoints)
+        }
+    }
+
     /// One duty cycle: the stop flag first, then up to the budget's
     /// commands; returns how many were served.
     fn serve_commands(
@@ -1463,6 +1573,8 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                         }
                     } else {
                         halves.halves.push((endpoint, half));
+                        #[cfg(test)]
+                        halves.note(HalfStep::Opened);
                         AgentEvent::Attached {
                             agent: self.kind,
                             endpoint,
@@ -1473,11 +1585,16 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                     }
                 }
                 AgentCommand::Detach { reply, endpoint } => {
+                    halves.failures_reported.retain(|held| *held != endpoint);
                     let half = halves
                         .halves
                         .iter()
                         .position(|(held, _)| *held == endpoint)
                         .map(|index| halves.halves.swap_remove(index).1);
+                    #[cfg(test)]
+                    if half.is_some() {
+                        halves.note(HalfStep::Closed);
+                    }
                     let event = AgentEvent::Detached {
                         agent: self.kind,
                         endpoint,
@@ -1527,6 +1644,16 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
                     );
                     while gate.load(Ordering::Acquire) != BLOCK_RELEASED {
                         std::thread::yield_now();
+                    }
+                }
+                #[cfg(test)]
+                AgentCommand::FailReceive { endpoint, errno } => {
+                    for (held, half) in &mut halves.halves {
+                        if *held == endpoint
+                            && let Half::Rx(rx) = half
+                        {
+                            rx.shared_recv_failed(errno);
+                        }
                     }
                 }
                 #[cfg(test)]
@@ -2198,6 +2325,7 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
             return Ok(served);
         }
         let work = role.duty(&mut halves.halves, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A full ring drops the request; the next cycle asks again.
         let events = &core.events;
         role.request_resets(|endpoint, standing| {
@@ -2345,6 +2473,7 @@ impl<O: SocketOps, T: StreamTerms> ReceiverAgent<O, T> {
             return Ok(served);
         }
         let work = role.duty(&mut halves.halves, sessions, now)?;
+        halves.report_failures(core.kind, &core.events);
         // A route fault asks for the endpoint's reset (RC-6); a full ring
         // drops the request and a later cycle asks again.
         let events = &core.events;
@@ -2461,6 +2590,14 @@ impl<O: SocketOps, T: StreamTerms> NetworkAgents<O, T> {
     fn record_calls(&mut self, calls: &Arc<std::sync::Mutex<Vec<AgentKind>>>) {
         self.sender.core.calls = Some(Arc::clone(calls));
         self.receiver.core.calls = Some(Arc::clone(calls));
+    }
+
+    /// Test only: records into `record` the halves of every table made for
+    /// the agents from now on.
+    #[cfg(test)]
+    fn record_halves(&mut self, record: &HalfRecord) {
+        self.sender.core.record = Some(Arc::clone(record));
+        self.receiver.core.record = Some(Arc::clone(record));
     }
 }
 
@@ -2620,6 +2757,8 @@ pub fn network_agents_over<O: SocketOps, T: StreamTerms>(
             max_endpoints: config.max_endpoints,
             #[cfg(test)]
             calls: None,
+            #[cfg(test)]
+            record: None,
         };
         let link = AgentLink {
             kind,
@@ -2692,8 +2831,8 @@ enum WorkHalves<O: SocketOps> {
 impl<O: SocketOps> WorkHalves<O> {
     fn for_work<T: StreamTerms>(work: &Work<O, T>) -> Self {
         match work {
-            Work::Sender(agent) => Self::Sender(AgentHalves::new(agent.max_endpoints())),
-            Work::Receiver(agent) => Self::Receiver(AgentHalves::new(agent.max_endpoints())),
+            Work::Sender(agent) => Self::Sender(agent.core.new_halves()),
+            Work::Receiver(agent) => Self::Receiver(agent.core.new_halves()),
             Work::Both(agents) => Self::Both(NetworkHalves::for_agents(agents)),
         }
     }
