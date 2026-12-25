@@ -412,6 +412,9 @@ pub struct Endpoints<B: Backend> {
     /// Tests: the sockets [`Endpoints::occupy_on_reset`] bound, held.
     #[cfg(test)]
     occupied: Vec<std::net::UdpSocket>,
+    /// Tests: runs when the table is dropped.
+    #[cfg(test)]
+    pub(crate) on_drop: Option<super::test_backend::OnDrop>,
 }
 
 impl<B: Backend> std::fmt::Debug for Endpoints<B> {
@@ -460,6 +463,8 @@ impl<B: Backend> Endpoints<B> {
             occupy_on_reset: false,
             #[cfg(test)]
             occupied: Vec::new(),
+            #[cfg(test)]
+            on_drop: None,
         }
     }
 

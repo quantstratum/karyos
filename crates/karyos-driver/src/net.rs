@@ -304,6 +304,7 @@ enum Agents<T: StreamTerms> {
 
 /// What closing the network left behind.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
     /// Endpoints retired cleanly.
     pub endpoints_retired: usize,

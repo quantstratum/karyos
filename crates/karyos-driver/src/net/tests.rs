@@ -245,6 +245,80 @@ fn dropping_the_driver_joins_a_late_agent() {
     assert_eq!(Arc::strong_count(&gate), 1);
 }
 
+/// A close with a late agent joins nothing: its open endpoint counts as
+/// dropped, not retired.
+#[test]
+fn an_endpoint_of_a_late_agent_counts_as_dropped() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::time::Instant;
+
+    let mut network = NetworkConfig {
+        threading: ThreadingMode::Dedicated,
+        ..NetworkConfig::default()
+    };
+    network.agents.stop_timeout = Duration::from_millis(1);
+    let mut driver = EmbeddedDriver::with_config(DriverConfig {
+        network: Some(network),
+        ..DriverConfig::default()
+    })
+    .unwrap();
+    open_endpoint(&mut driver);
+    let gate = Arc::new(AtomicU8::new(crate::agents::BLOCK_ARMED));
+    let command = Arc::clone(&gate);
+    let sender = &driver.net.as_ref().unwrap().links().sender;
+    sender.post(|_reply| AgentCommand::Block(command)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while gate.load(Ordering::Acquire) != crate::agents::BLOCK_ENTERED {
+        assert!(Instant::now() < deadline, "the sender never blocked");
+        std::thread::yield_now();
+    }
+    let shutdown = driver.close_network().unwrap();
+    // Before the assertions: a failed one would leave the thread blocked.
+    gate.store(crate::agents::BLOCK_RELEASED, Ordering::Release);
+    assert!(!shutdown.late.is_empty());
+    assert_eq!(
+        (shutdown.endpoints_retired, shutdown.endpoints_dropped),
+        (0, 1)
+    );
+    for late in shutdown.late {
+        let _ = late.join();
+    }
+}
+
+/// ADR-0145 rule 4 in `Shared` mode, for a network dropped without a close:
+/// the halves go before the endpoint table and its backend. The halves alone
+/// hold the socket, so its port is free once they are gone.
+#[test]
+fn a_dropped_shared_network_drops_its_halves_before_the_table() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut driver = driver(ThreadingMode::Shared);
+    open_endpoint(&mut driver);
+    let (endpoints, _) = driver.net.as_mut().unwrap().endpoints_mut();
+    let bound = endpoints.capabilities().next().unwrap().1.local;
+    assert!(
+        std::net::UdpSocket::bind(bound).is_err(),
+        "the halves hold it"
+    );
+    let free = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&free);
+    endpoints.on_drop = Some(crate::agents::test_backend::OnDrop(Box::new(move || {
+        // A child process of another test can hold it a moment longer
+        // (karyos#1573).
+        for _ in 0..1000 {
+            if std::net::UdpSocket::bind(bound).is_ok() {
+                seen.store(true, Ordering::Release);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })));
+    drop(driver.net.take());
+    assert!(free.load(Ordering::Acquire), "a half outlived the table");
+}
+
 /// Dropping a driver with running agent threads stops them.
 #[test]
 fn dropping_the_driver_stops_its_agents() {

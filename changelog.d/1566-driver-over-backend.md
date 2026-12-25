@@ -20,6 +20,7 @@
 - At a stop, an endpoint with a seat that no agent opened closes without a
   retirement, so `NetworkShutdown::endpoints_retired` can be lower than before.
   The new `NetworkShutdown::endpoints_dropped` counts it, and every other one
-  that did not retire, so the two make all that were open.
-  Every descriptor still closes. An open that the backend refuses now uses up
-  an instance number. (#1566)
+  that did not retire, so the two make all that were open. The struct is
+  `#[non_exhaustive]` now, so code outside the crate cannot build it field by
+  field. Every descriptor still closes. An open that the backend refuses now
+  uses up an instance number. (#1566)

@@ -33,6 +33,15 @@ pub(crate) fn scripted() -> Scripted {
     Sockets::new(any, || NEXT.take().unwrap_or_default())
 }
 
+/// Runs its function when it is dropped.
+pub(crate) struct OnDrop(pub(crate) Box<dyn FnMut() + Send>);
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 impl<B: Backend> Endpoints<B> {
     /// [`Endpoints::open`] over `socket`, for a backend over [`scripted`]. The
     /// socket is dropped when the open does not come to the backend.
