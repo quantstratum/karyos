@@ -1611,6 +1611,14 @@ impl<T: StreamTerms> Network<T> {
             slots: u32::from(config.tx_slots.get()),
         };
         let opened = self.endpoints.open(&self.links, config, OsSocket::new());
+        if let Err(crate::agents::endpoints::EndpointError::Open(
+            karyos_io::backend::OpenError::Os { errno, .. },
+        )) = &opened
+            && std::io::Error::from_raw_os_error(*errno).kind() == std::io::ErrorKind::AddrInUse
+            && self.endpoints.recently_retired_at(local, (self.clock)())
+        {
+            return Err((DriverError::NetworkBusy, Some(*errno)));
+        }
         #[cfg(test)]
         if let Err(error) = &opened {
             self.last_open_failure = Some((local, format!("{error:?}")));

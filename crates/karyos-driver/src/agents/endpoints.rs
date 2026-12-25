@@ -65,6 +65,15 @@ pub enum EndpointError {
     /// Opening or reopening the socket failed.
     #[error("cannot open the endpoint: {0}")]
     Open(OpenError),
+    /// Reopening the endpoint's own bound port found it taken (`EADDRINUSE`),
+    /// retried across duty cycles within the bound, and gave up.
+    #[error("cannot open the endpoint (reopen retried {attempts} times and gave up): {error}")]
+    ReopenTimedOut {
+        /// Number of reopen attempts made before giving up.
+        attempts: u32,
+        /// The last `EADDRINUSE` error returned by reopen.
+        error: OpenError,
+    },
     /// Splitting the endpoint failed.
     #[error("cannot split the endpoint: {0}")]
     Split(SplitFailure),
@@ -187,6 +196,15 @@ enum State<O: SocketOps> {
         rx: SocketsRx<O>,
         returned: u32,
     },
+    /// Reopen found the endpoint's own port taken (`EADDRINUSE`); retrying
+    /// across duty cycles until `deadline_ns` (karyos#1573).
+    Reopening {
+        endpoint: SocketsEndpoint<O>,
+        returned: u32,
+        start_ns: u64,
+        deadline_ns: u64,
+        attempts: u32,
+    },
     /// Bringing back and closing the halves after a failure.
     Failing {
         error: EndpointError,
@@ -289,6 +307,11 @@ pub struct Endpoints<O: SocketOps> {
     /// Opens and reopens refused for a required capability
     /// (`capability missing`, SPEC §16.8); checked, never wraps.
     missing: u64,
+    /// Fixed-port addresses whose endpoint retired recently, paired with the
+    /// expiry timestamp (`now + REOPEN_RETRY_BOUND_NS`) so an immediate add
+    /// hitting `EADDRINUSE` from a child `fork`/`exec` fd can retry
+    /// (karyos#1573).
+    recently_retired: Vec<(std::net::SocketAddr, u64)>,
     /// Tests: each reset binds a socket to the endpoint's address between
     /// its close and its rebind, as another process taking the port would
     /// ([`Endpoints::occupy_on_reset`]).
@@ -312,6 +335,14 @@ impl<O: SocketOps> std::fmt::Debug for Endpoints<O> {
 /// call returns up to a report's worth of items, and an endpoint holds at
 /// most `MAX_TX_SLOTS` of them.
 const MAX_DRAIN_CALLS: u32 = 4096;
+
+/// How long a reopen (or immediate post-retire re-open) retries when its own
+/// previously bound port returns `EADDRINUSE` (e.g. a child process between
+/// `fork` and `exec` still holding the closed descriptor; karyos#1573).
+const REOPEN_RETRY_BOUND_NS: u64 = 500_000_000;
+
+/// Safety cap on reopen retries when a test passes a frozen clock (`now == start_ns`).
+const MAX_REOPEN_ATTEMPTS_FROZEN_CLOCK: u32 = 50_000;
 
 /// The link of `agent`.
 fn link_of<O: SocketOps, T: StreamTerms>(
@@ -337,6 +368,7 @@ impl<O: SocketOps> Endpoints<O> {
             report: TxReport::new(),
             counters: EndpointCounters::default(),
             missing: 0,
+            recently_retired: Vec::with_capacity(max),
             #[cfg(test)]
             occupy_on_reset: false,
             #[cfg(test)]
@@ -451,6 +483,17 @@ impl<O: SocketOps> Endpoints<O> {
                         }
                     )
             })
+    }
+
+    /// Whether a fixed-port endpoint at `bind` retired within the
+    /// post-retire `EADDRINUSE` retry window (karyos#1573).
+    #[must_use]
+    pub fn recently_retired_at(&mut self, bind: std::net::SocketAddr, now: u64) -> bool {
+        if bind.port() == 0 {
+            return false;
+        }
+        self.recently_retired.retain(|(_, exp)| now < *exp);
+        self.recently_retired.iter().any(|(addr, _)| *addr == bind)
     }
 
     fn index(&self, endpoint: EndpointId) -> Result<usize, EndpointError> {
@@ -702,7 +745,7 @@ impl<O: SocketOps> Endpoints<O> {
         // Each entry fails at most once, so at most `max` failures.
         let (mut failed, mut overflowed) = (0usize, false);
         for index in (0..self.entries.len()).rev() {
-            self.advance(links, index, &mut |event: EndpointEvent| {
+            self.advance(links, index, now, &mut |event: EndpointEvent| {
                 if matches!(event, EndpointEvent::Failed { .. }) {
                     match failed.checked_add(1) {
                         Some(next) => failed = next,
@@ -976,6 +1019,7 @@ impl<O: SocketOps> Endpoints<O> {
         &mut self,
         links: &AgentLinks<O, T>,
         index: usize,
+        now: u64,
         on_event: &mut impl FnMut(EndpointEvent),
     ) {
         let Some(entry) = self.entries.get_mut(index) else {
@@ -1002,8 +1046,9 @@ impl<O: SocketOps> Endpoints<O> {
                 sender: true,
                 receiver: true,
                 ..
-            } => self.finish(index, on_event),
+            } => self.finish(index, now, on_event),
             State::Split { .. } => self.attach_split(links, index, on_event),
+            State::Reopening { .. } => self.retry_reopen(links, index, now, on_event),
             State::Failing {
                 error,
                 sender,
@@ -1045,7 +1090,7 @@ impl<O: SocketOps> Endpoints<O> {
 
     /// Both halves are back: join, then reset, reopen and split, or
     /// retire.
-    fn finish(&mut self, index: usize, on_event: &mut impl FnMut(EndpointEvent)) {
+    fn finish(&mut self, index: usize, now: u64, on_event: &mut impl FnMut(EndpointEvent)) {
         let Some(entry) = self.entries.get_mut(index) else {
             return;
         };
@@ -1084,35 +1129,64 @@ impl<O: SocketOps> Endpoints<O> {
                 #[cfg(test)]
                 let (occupy, occupied) = (self.occupy_on_reset, &mut self.occupied);
                 let mut moved = false;
-                let outcome = Self::drain_reset(&mut endpoint, &mut self.report, id, on_event)
-                    .and_then(|returned| {
-                        #[cfg(test)]
-                        if occupy && let Ok(socket) = std::net::UdpSocket::bind(bound) {
-                            occupied.push(socket);
-                        }
-                        let reopened = match endpoint.reopen(&config).copied() {
-                            // Another socket took the port while it was
-                            // closed: a port 0 publisher binds a new one.
-                            Err(OpenError::Os { errno, .. }) if movable && in_use(errno) => {
-                                moved = true;
-                                let fresh = SocketsConfig {
-                                    local: std::net::SocketAddr::new(bound.ip(), 0),
-                                    ..config
-                                };
-                                endpoint.reopen(&fresh).copied()
-                            }
-                            reopened => reopened,
+                let drained = Self::drain_reset(&mut endpoint, &mut self.report, id, on_event);
+                let returned = match drained {
+                    Ok(returned) => returned,
+                    Err(error) => {
+                        self.entries.swap_remove(index);
+                        on_event(EndpointEvent::Failed {
+                            endpoint: id,
+                            error,
+                        });
+                        return;
+                    }
+                };
+                #[cfg(test)]
+                if occupy && let Ok(socket) = std::net::UdpSocket::bind(bound) {
+                    occupied.push(socket);
+                }
+                let reopened = match endpoint.reopen(&config).copied() {
+                    // Another socket took the port while it was
+                    // closed: a port 0 publisher binds a new one.
+                    Err(OpenError::Os { errno, .. }) if movable && in_use(errno) => {
+                        moved = true;
+                        let fresh = SocketsConfig {
+                            local: std::net::SocketAddr::new(bound.ip(), 0),
+                            ..config
                         };
-                        reopened.map_err(EndpointError::Open).and_then(|snapshot| {
-                            if snapshot.local == bound || moved {
-                                Ok((returned, snapshot))
-                            } else {
-                                Err(EndpointError::AddressChanged {
-                                    expected: bound,
-                                    found: snapshot.local,
-                                })
-                            }
-                        })
+                        endpoint.reopen(&fresh).copied()
+                    }
+                    // Fixed/pinned port taken (e.g. a child process between fork
+                    // and exec): retry across duty cycles within the bound.
+                    Err(OpenError::Os { errno, .. }) if !movable && in_use(errno) => {
+                        #[allow(clippy::manual_saturating_arithmetic)]
+                        // Explicit checked_add per repo rule.
+                        let deadline_ns =
+                            now.checked_add(REOPEN_RETRY_BOUND_NS).unwrap_or(u64::MAX);
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.state = State::Reopening {
+                                endpoint,
+                                returned,
+                                start_ns: now,
+                                deadline_ns,
+                                attempts: 1,
+                            };
+                        }
+                        return;
+                    }
+                    reopened => reopened,
+                };
+                let outcome = reopened
+                    .map_err(EndpointError::Open)
+                    .and_then(|snapshot| {
+                        if snapshot.local == bound || moved {
+                            Ok((returned, snapshot))
+                        } else {
+                            Err(EndpointError::AddressChanged {
+                                expected: bound,
+                                found: snapshot.local,
+                            })
+                        }
                     })
                     .and_then(|(returned, snapshot)| {
                         endpoint
@@ -1145,6 +1219,16 @@ impl<O: SocketOps> Endpoints<O> {
             }
             Purpose::Retire => {
                 let retired = Self::drain_retire(&mut endpoint, &mut self.report, id, on_event);
+                if retired.is_ok() && bound.port() != 0 {
+                    #[allow(clippy::manual_saturating_arithmetic)]
+                    // Explicit checked_add per repo rule.
+                    let expiry = now.checked_add(REOPEN_RETRY_BOUND_NS).unwrap_or(u64::MAX);
+                    self.recently_retired
+                        .retain(|(addr, exp)| *addr != bound && now < *exp);
+                    if self.recently_retired.len() < self.max {
+                        self.recently_retired.push((bound, expiry));
+                    }
+                }
                 self.entries.swap_remove(index);
                 on_event(match retired {
                     Ok(returned) => EndpointEvent::Retired {
@@ -1155,6 +1239,104 @@ impl<O: SocketOps> Endpoints<O> {
                         endpoint: id,
                         error,
                     },
+                });
+            }
+        }
+    }
+
+    /// Retries a `reopen` that hit `EADDRINUSE` on the endpoint's own bound
+    /// port across duty cycles until `deadline_ns` (karyos#1573).
+    fn retry_reopen<T: StreamTerms>(
+        &mut self,
+        links: &AgentLinks<O, T>,
+        index: usize,
+        now: u64,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        let State::Reopening {
+            mut endpoint,
+            returned,
+            start_ns,
+            deadline_ns,
+            attempts,
+        } = std::mem::replace(&mut entry.state, State::Active)
+        else {
+            return;
+        };
+        let id = entry.id;
+        let bound = entry.local;
+        let config = SocketsConfig {
+            local: bound,
+            ..entry.config
+        };
+        match endpoint.reopen(&config).copied() {
+            Ok(snapshot) => {
+                if snapshot.local != bound {
+                    self.entries.swap_remove(index);
+                    on_event(EndpointEvent::Failed {
+                        endpoint: id,
+                        error: EndpointError::AddressChanged {
+                            expected: bound,
+                            found: snapshot.local,
+                        },
+                    });
+                    return;
+                }
+                match endpoint.split() {
+                    Ok((tx, rx)) => {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.local = snapshot.local;
+                            entry.capabilities = snapshot;
+                            entry.state = State::Split { tx, rx, returned };
+                        }
+                        self.attach_split(links, index, on_event);
+                    }
+                    Err(error) => {
+                        self.entries.swap_remove(index);
+                        on_event(EndpointEvent::Failed {
+                            endpoint: id,
+                            error: EndpointError::Split(error.error),
+                        });
+                    }
+                }
+            }
+            Err(open @ OpenError::Os { errno, .. }) if in_use(errno) => {
+                let within_time = now < deadline_ns;
+                let within_frozen = now > start_ns || attempts < MAX_REOPEN_ATTEMPTS_FROZEN_CLOCK;
+                if within_time && within_frozen {
+                    #[allow(clippy::manual_saturating_arithmetic)]
+                    // Explicit checked_add per repo rule.
+                    let next_attempts = attempts.checked_add(1).unwrap_or(u32::MAX);
+                    if let Some(entry) = self.entries.get_mut(index) {
+                        entry.state = State::Reopening {
+                            endpoint,
+                            returned,
+                            start_ns,
+                            deadline_ns,
+                            attempts: next_attempts,
+                        };
+                    }
+                } else {
+                    self.count_missing(&open);
+                    self.entries.swap_remove(index);
+                    on_event(EndpointEvent::Failed {
+                        endpoint: id,
+                        error: EndpointError::ReopenTimedOut {
+                            attempts,
+                            error: open,
+                        },
+                    });
+                }
+            }
+            Err(open) => {
+                self.count_missing(&open);
+                self.entries.swap_remove(index);
+                on_event(EndpointEvent::Failed {
+                    endpoint: id,
+                    error: EndpointError::Open(open),
                 });
             }
         }
@@ -1324,7 +1506,10 @@ impl<O: SocketOps> Endpoints<O> {
                     txs.push((entry.id, tx));
                     rxs.push((entry.id, rx));
                 }
-                State::Attaching { .. } | State::Active | State::Failing { .. } => {}
+                State::Attaching { .. }
+                | State::Active
+                | State::Failing { .. }
+                | State::Reopening { .. } => {}
             }
         }
         // At most one per collected TX half: no overflow.

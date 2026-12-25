@@ -535,15 +535,45 @@ fn a_reset_into_a_used_address_fails() {
         operation: "bind",
         errno: Errno::ADDRINUSE.raw(),
     };
+    // A single transient EADDRINUSE recovers on the next duty cycle (#1573).
     observer.push_open(Err(in_use));
     endpoints.reset(&links, id).unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
-        [EndpointEvent::Failed {
+        [EndpointEvent::Reopened {
             endpoint: id,
-            error: EndpointError::Open(in_use),
+            returned: 0,
         }]
     );
+    assert!(endpoints.is_active(id));
+
+    // A persistent EADDRINUSE gives up once the retry bound expires.
+    endpoints.reset(&links, id).unwrap();
+    let mut now = 0u64;
+    let mut failed = None;
+    for _ in 0..30 {
+        observer.push_open(Err(in_use));
+        agents.do_work(&mut halves, now).unwrap();
+        endpoints.poll(
+            &links,
+            now,
+            |event| {
+                if let EndpointEvent::Failed { endpoint, error } = event {
+                    failed = Some((endpoint, error));
+                }
+            },
+            |_| {},
+        );
+        if failed.is_some() {
+            break;
+        }
+        now += 50_000_000;
+    }
+    assert!(matches!(
+        failed,
+        Some((failed_id, EndpointError::ReopenTimedOut { error, .. }))
+            if failed_id == id && error == in_use
+    ));
     assert!(endpoints.is_empty());
     assert_eq!(endpoints.counters().failed, 1);
 }
@@ -1068,4 +1098,126 @@ fn a_fault_after_the_interval_while_inactive_does_not_double_it() {
     let counters = endpoints.counters();
     assert_eq!(counters.resets_deferred, 0, "the interval is 1 s, not 2 s");
     assert_eq!(counters.resets, resets + 1);
+}
+
+/// #1573: a reopen that hits `EADDRINUSE` on its own pinned port while a
+/// child process holds the closed fd between fork and exec retries across
+/// duty cycles and survives many resets without losing the endpoint.
+#[test]
+fn reset_survives_concurrent_child_spawns() {
+    use karyos_io::sockets::OsSocket;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let agent_config = AgentConfig::default();
+    let (mut agents, links) = network_agents::<OsSocket>(agent_config).unwrap();
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let mut endpoints = Endpoints::new(&agent_config);
+    let id = endpoints.open(&links, config(), OsSocket::new()).unwrap();
+    assert_eq!(
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+        [EndpointEvent::Opened(id)]
+    );
+    endpoints.pin(id);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_child = Arc::clone(&done);
+    let spawner = std::thread::spawn(move || {
+        while !done_child.load(Ordering::Acquire) {
+            let _ = std::process::Command::new("true").output();
+        }
+    });
+
+    for _ in 0..80 {
+        endpoints.reset(&links, id).unwrap();
+        let mut reopened = false;
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(2) {
+            let now = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            agents.do_work(&mut halves, now).unwrap();
+            let mut events = Vec::new();
+            endpoints.poll(&links, now, |event| events.push(event), |_| {});
+            for event in events {
+                match event {
+                    EndpointEvent::Reopened { endpoint, .. } if endpoint == id => {
+                        reopened = true;
+                    }
+                    EndpointEvent::Failed { error, .. } => {
+                        done.store(true, Ordering::Release);
+                        let _ = spawner.join();
+                        panic!("endpoint failed during concurrent child spawns: {error}");
+                    }
+                    _ => {}
+                }
+            }
+            if reopened {
+                break;
+            }
+        }
+        assert!(reopened, "endpoint did not reopen within 2s");
+    }
+
+    done.store(true, Ordering::Release);
+    spawner.join().unwrap();
+}
+
+/// #1573: when another socket permanently holds the endpoint's bound port,
+/// reopen retries across duty cycles until the bound expires and then fails
+/// for good with `ReopenTimedOut` (while a first open fails at once).
+#[test]
+fn reopen_gives_up_within_bound_when_port_is_held() {
+    use karyos_io::sockets::OsSocket;
+
+    let agent_config = AgentConfig::default();
+    let (mut agents, links) = network_agents::<OsSocket>(agent_config).unwrap();
+    let mut halves = NetworkHalves::for_agents(&agents);
+    let mut endpoints = Endpoints::new(&agent_config);
+    let id = endpoints.open(&links, config(), OsSocket::new()).unwrap();
+    assert_eq!(
+        settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
+        [EndpointEvent::Opened(id)]
+    );
+    endpoints.pin(id);
+    let bound = endpoints.local_address(id).unwrap();
+
+    // First open of an already-taken address fails at once.
+    let holder = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken_addr = holder.local_addr().unwrap();
+    assert!(matches!(
+        endpoints.open(&links, SocketsConfig::new(taken_addr), OsSocket::new()),
+        Err(EndpointError::Open(OpenError::Os { .. }))
+    ));
+    drop(holder);
+
+    // Hold `bound` permanently across the reset.
+    endpoints.occupy_on_reset();
+    endpoints.reset(&links, id).unwrap();
+    let mut now = 0u64;
+    let mut failed = None;
+    for _ in 0..200 {
+        agents.do_work(&mut halves, now).unwrap();
+        endpoints.poll(
+            &links,
+            now,
+            |event| {
+                if let EndpointEvent::Failed { endpoint, error } = event {
+                    failed = Some((endpoint, error));
+                }
+            },
+            |_| {},
+        );
+        if failed.is_some() {
+            break;
+        }
+        now += 25_000_000; // 25 ms per duty cycle
+    }
+    let (failed_id, error) = failed.expect("reopen must give up within the bound");
+    assert_eq!(failed_id, id);
+    assert!(
+        matches!(error, EndpointError::ReopenTimedOut { attempts, .. } if attempts > 1),
+        "expected ReopenTimedOut with retries, got {error:?}"
+    );
+    assert!(error.to_string().contains("reopen retried"));
+    assert!(error.to_string().contains("gave up"));
+    assert!(!endpoints.recently_retired_at(bound, now));
 }
