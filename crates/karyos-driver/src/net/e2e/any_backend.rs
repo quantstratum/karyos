@@ -281,9 +281,56 @@ fn an_add_waits_for_a_failing_endpoint_to_go() {
     assert_ne!(next.endpoint(), first.endpoint());
 }
 
+/// A half that stays out past the bound, of an endpoint that had failed before,
+/// has one record of its own beside the one with the first error.
+#[test]
+fn an_overdue_half_has_a_record_of_its_own() {
+    let mut backend = Local::new();
+    backend.refuse = Some(AgentKind::Sender);
+    backend.detach_bound = Some(std::time::Duration::ZERO);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+    let failing = driver.add_network_subscription(10, &there).unwrap();
+    // More commands than the receiver serves in two cycles, before the call for
+    // its half.
+    let links = driver.net.as_ref().unwrap().links();
+    for token in 0..40 {
+        links.receiver.ping(token).unwrap();
+    }
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+    });
+    for _ in 0..50 {
+        let _ = driver.do_work().unwrap();
+    }
+    let records = records(&driver);
+    let id = u64::from(failing.endpoint().0);
+    let of = |wanted: ErrorCode| {
+        let mut found = records.iter().filter(|(code, ..)| *code == wanted as u32);
+        let (_, key, message) = found.next().unwrap();
+        assert!(found.next().is_none(), "{records:?}");
+        (*key, message.as_str())
+    };
+    let (key, message) = of(ErrorCode::EndpointHalfOverdue);
+    assert_eq!(key, [id, 2]);
+    assert!(
+        message.contains("receiving half") && message.contains("0ns"),
+        "{message}"
+    );
+    let (key, message) = of(ErrorCode::EndpointFailed);
+    assert_eq!(key, [id, 0]);
+    assert!(message.contains("cannot open the endpoint"), "{message}");
+}
+
 /// A multicast endpoint that fails, or is being reset, makes an add of its
-/// group wait on its own interface only (scripted interfaces). One that names
-/// no interface can mean either, so it waits too.
+/// group wait on its own interface only (scripted interfaces), if the backend
+/// isolates paths; else on any. One that names no interface can mean either, so
+/// it waits too.
 #[test]
 fn an_add_on_another_interface_does_not_wait() {
     let group = SocketAddr::from(([239, 255, 0, 1], 4001));
@@ -296,8 +343,9 @@ fn an_add_on_another_interface_does_not_wait() {
         ..channel(group, true)
     };
     let (one, other) = ([10, 77, 0, 1], [10, 78, 0, 1]);
-    for resets in [false, true] {
+    for (resets, isolates) in [(false, true), (true, true), (false, false), (true, false)] {
         let mut backend = Local::new();
+        backend.isolates = isolates;
         backend.refuse = (!resets).then_some(AgentKind::Sender);
         let mut driver = EmbeddedDriver::with_backend(
             config(ThreadingMode::Shared),
@@ -317,6 +365,16 @@ fn an_add_on_another_interface_does_not_wait() {
         }
         let any = driver.add_network_subscription(11, &on([0; 4], 4001));
         assert_eq!(any.unwrap_err(), DriverError::NetworkBusy, "{resets}");
+        let second = driver.add_network_subscription(11, &on(other, 4001));
+        if isolates {
+            assert_ne!(second.unwrap().endpoint(), first.endpoint(), "{resets}");
+            continue;
+        }
+        assert_eq!(second.unwrap_err(), DriverError::NetworkBusy, "{resets}");
+        pump(&mut [&mut driver], |drivers| {
+            let net = drivers[0].net.as_ref().unwrap();
+            net.reopened() == 1 || net.endpoints.is_empty()
+        });
         let second = driver.add_network_subscription(11, &on(other, 4001));
         assert_ne!(second.unwrap().endpoint(), first.endpoint(), "{resets}");
     }

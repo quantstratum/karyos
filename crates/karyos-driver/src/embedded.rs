@@ -6140,6 +6140,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.apply_schedule_violations();
         self.record_etf_late_reports();
         self.record_failed_halves();
+        self.record_overdue_halves();
         self.record_failed_endpoints();
         self.record_network_end(served.1);
         served
@@ -6864,6 +6865,34 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             self.diagnostics.error(
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EndpointHalfFailed,
+                [u64::from(endpoint), key],
+                &message,
+            );
+        }
+    }
+
+    /// Records each half of a failing network endpoint that did not come back
+    /// within the bound of the backend in the error log (ADR-0145 rule 6),
+    /// keyed by the endpoint's id and the half.
+    fn record_overdue_halves(&mut self) {
+        while let Some(overdue) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_overdue_half)
+        {
+            let endpoint = overdue.endpoint.0;
+            let (half, key) = match overdue.agent {
+                crate::agents::AgentKind::Sender => ("sending", 1),
+                crate::agents::AgentKind::Receiver => ("receiving", 2),
+            };
+            let message = format!(
+                "the {half} half of network endpoint {endpoint}, which failed before, did not come \
+                 back from its agent within {:?}, the bound of the backend: it can still be open",
+                overdue.bound
+            );
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointHalfOverdue,
                 [u64::from(endpoint), key],
                 &message,
             );

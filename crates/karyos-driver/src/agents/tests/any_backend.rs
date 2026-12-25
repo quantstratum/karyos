@@ -554,6 +554,15 @@ impl Rig {
         self.poll(now)
     }
 
+    /// One cycle of `agent` alone.
+    fn work(&mut self, agent: AgentKind) {
+        let (agents, halves) = self.agents.as_mut().unwrap();
+        match agent {
+            AgentKind::Sender => agents.sender.do_work(&mut halves.sender, 0).unwrap(),
+            AgentKind::Receiver => agents.receiver.do_work(&mut halves.receiver, 0).unwrap(),
+        };
+    }
+
     /// One poll of the table at `now`, and its events; the agents rest.
     fn poll(&mut self, now: u64) -> Vec<EndpointEvent> {
         let mut events = Vec::new();
@@ -919,35 +928,45 @@ fn a_half_not_called_back_yet_has_no_bound() {
     assert_eq!(observer.live_descriptors(), 0);
 }
 
-/// The bound holds for the other half of an endpoint whose seat did not open,
-/// which then reports why it failed first. It does not hold for a seat that an
-/// agent has not answered.
+/// The bound holds for the other half of an endpoint whose seat did not open.
+/// The endpoint reports the late half once, and why it failed first. The bound
+/// does not hold for a seat that an agent has not answered.
 #[test]
 fn the_other_half_of_a_failing_endpoint_has_the_bound() {
-    let mut backend = Local::new();
-    backend.detach_bound = Some(Duration::from_nanos(100));
-    backend.refuse = Some(AgentKind::Sender);
-    let mut rig = Rig::new(backend);
-    let (id, observer) = rig.open();
-    let (agents, halves) = rig.agents.as_mut().unwrap();
-    agents.sender.do_work(&mut halves.sender, 0).unwrap();
-    for now in [0, 1000, 2000] {
-        assert_eq!(rig.poll(now), [], "the receiver has not answered");
+    let bound = Duration::from_nanos(100);
+    for refuses in [AgentKind::Sender, AgentKind::Receiver] {
+        let mut backend = Local::new();
+        backend.detach_bound = Some(bound);
+        backend.refuse = Some(refuses);
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        let other = match refuses {
+            AgentKind::Sender => AgentKind::Receiver,
+            AgentKind::Receiver => AgentKind::Sender,
+        };
+        rig.work(refuses);
+        for now in [0, 1000, 2000] {
+            assert_eq!(rig.poll(now), [], "the {other:?} has not answered");
+        }
+        rig.work(other);
+        for now in [3000, 3099] {
+            assert_eq!(rig.poll(now), []);
+            assert!(rig.endpoints.is_failing(id));
+        }
+        let overdue = EndpointEvent::HalfOverdue {
+            endpoint: id,
+            agent: other,
+            bound,
+        };
+        let failed = EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Open(REFUSED),
+        };
+        assert_eq!(rig.poll(3100), [overdue, failed]);
+        assert!(rig.endpoints.is_empty());
+        assert_eq!(rig.turn(3100), []);
+        assert_eq!(observer.live_descriptors(), 0);
     }
-    let (agents, halves) = rig.agents.as_mut().unwrap();
-    agents.receiver.do_work(&mut halves.receiver, 0).unwrap();
-    for now in [3000, 3099] {
-        assert_eq!(rig.poll(now), []);
-        assert!(rig.endpoints.is_failing(id));
-    }
-    let failed = EndpointEvent::Failed {
-        endpoint: id,
-        error: EndpointError::Open(REFUSED),
-    };
-    assert_eq!(rig.poll(3100), [failed]);
-    assert!(rig.endpoints.is_empty());
-    assert_eq!(rig.turn(3100), []);
-    assert_eq!(observer.live_descriptors(), 0);
 }
 
 /// A stop goes round the endpoints that are not done, all at once (ADR-0145
