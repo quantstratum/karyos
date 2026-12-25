@@ -8315,20 +8315,20 @@ mod stream_cells_tests {
             .count()
     }
 
-    /// With room for seventeen cells, a publication's eighteen are refused
-    /// whole: the seventeen taken are freed, `counters unavailable` counts
-    /// one, and the region holds what it held. With room, all eighteen are
+    /// With room for eighteen cells, a publication's nineteen are refused
+    /// whole: the eighteen taken are freed, `counters unavailable` counts
+    /// one, and the region holds what it held. With room, all nineteen are
     /// keyed by the stream's registration.
     #[test]
     fn a_full_region_refuses_the_whole_group_once() {
         let labels = &crate::agents::PUBLICATION_CELLS;
-        assert_eq!(labels.len(), 18);
-        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 17).unwrap();
+        assert_eq!(labels.len(), 19);
+        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 18).unwrap();
         let before = allocated(&counters);
         assert!(stream_network_cells(&mut counters, 7, labels).is_none());
         assert_eq!(allocated(&counters), before);
         assert_eq!(counters.value(Event::CountersUnavailable), 1);
-        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 18).unwrap();
+        let mut counters = DriverCounters::with_capacity(FIXED_COUNTERS + 19).unwrap();
         let mut cells = stream_network_cells(&mut counters, 7, labels).unwrap();
         assert_eq!(counters.value(Event::CountersUnavailable), 0);
         let reader = counters.reader();
