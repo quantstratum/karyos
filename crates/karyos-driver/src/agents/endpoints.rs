@@ -86,13 +86,19 @@ pub enum EndpointError {
     /// sized for the agents' capacity).
     #[error("the {0:?} agent refused a half")]
     Refused(AgentKind),
-    /// The halves handed back did not join (a broken invariant).
-    #[error("the endpoint's halves did not join")]
-    Join,
-    /// A reset or retirement did not finish within its bound, or the backend
-    /// could not finish it at once ([`Progress::NotYet`]).
-    #[error("the endpoint did not drain")]
-    Drain,
+    /// A half that was called back gave nothing back: its agent is gone.
+    #[error("a half of the endpoint gave nothing back")]
+    HalfMissing,
+    /// The backend did not join the halves handed back (a broken invariant).
+    #[error("the endpoint's halves did not join: {0}")]
+    Join(OpenError),
+    /// The backend could not finish a reset or a retirement, for example
+    /// within its own bound ([`OpenError::BoundExpired`]).
+    #[error("the endpoint did not drain: {0}")]
+    Drain(OpenError),
+    /// A reset or a retirement returned more items than an endpoint can hold.
+    #[error("the endpoint still returned items after {} calls", MAX_DRAIN_CALLS)]
+    Endless,
     /// Every endpoint identity was used.
     #[error("endpoint identities exhausted")]
     Exhausted,
@@ -1315,12 +1321,15 @@ impl<B: Backend> Endpoints<B> {
         };
         let (id, bound) = (entry.id, entry.local);
         let joined = match (tx, rx) {
-            (Some(tx), Some(rx)) => self.backend.join(&mut entry.endpoint, tx, rx).is_ok(),
-            // A missing half: what came back is dropped, closing it.
-            _ => false,
+            (Some(tx), Some(rx)) => self
+                .backend
+                .join(&mut entry.endpoint, tx, rx)
+                .map_err(EndpointError::Join),
+            // What came back is dropped, closing it.
+            _ => Err(EndpointError::HalfMissing),
         };
-        if !joined {
-            self.fail(index, id, EndpointError::Join, on_event);
+        if let Err(error) = joined {
+            self.fail(index, id, error, on_event);
             return;
         }
         match purpose {
@@ -1551,14 +1560,15 @@ impl<B: Backend> Endpoints<B> {
             // Whatever the answer, so that nothing reported is lost.
             returned = returned
                 .checked_add(Self::report_returned(report, id, on_event))
-                .ok_or(EndpointError::Drain)?;
+                .ok_or(EndpointError::Endless)?;
             match progress {
                 Ok(Progress::More) => {}
                 Ok(Progress::Done) => return Ok(returned),
-                Ok(Progress::NotYet) | Err(_) => break,
+                Ok(Progress::NotYet) => return Err(EndpointError::Drain(OpenError::BoundExpired)),
+                Err(error) => return Err(EndpointError::Drain(error)),
             }
         }
-        Err(EndpointError::Drain)
+        Err(EndpointError::Endless)
     }
 
     /// Empties `report`, reporting each entry; returns how many.

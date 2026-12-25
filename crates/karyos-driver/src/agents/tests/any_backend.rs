@@ -524,7 +524,7 @@ fn a_busy_endpoint_fails_its_reset_or_retirement() {
         }
         let failed = EndpointEvent::Failed {
             endpoint: id,
-            error: EndpointError::Drain,
+            error: EndpointError::Drain(OpenError::BoundExpired),
         };
         assert_eq!(rig.next(), failed, "{busy:?}");
         assert!(rig.endpoints.is_empty(), "{busy:?}");
