@@ -1420,8 +1420,9 @@ fn accepted_sms_and_gone_bindings_reach_the_membership() {
 
 /// karyos#1594: after the publisher moved to a new port, the reset row of a
 /// listed destination lives until `receiver_timeout` after the last SM of
-/// its member. A receiver not known before, a row reset without a move and
-/// one whose member is gone keep the time of an unconfirmed row.
+/// its member. A receiver not known before, a row reset without a move, one
+/// whose member is gone and one that sent an SM since the move keep the time
+/// of an unconfirmed row, whatever another destination or publication does.
 #[test]
 fn a_row_reset_after_a_move_lives_as_long_as_its_member() {
     use karyos_protocol::network::{LaneStatus, Receiver, SetupAnswer, StatusMessage};
@@ -1460,16 +1461,32 @@ fn a_row_reset_after_a_move_lives_as_long_as_its_member() {
     let timeout = 5 * unconfirmed;
     assert!(timeout < config.image_liveness_timeout);
     let gone = 1 + timeout;
+    // Never answers after the move.
+    let silent: SocketAddr = "10.0.0.8:5000".parse().unwrap();
     for (case, known, moved, answered, expires) in [
         ("after a move", true, true, 10, 1 + timeout),
         ("no move", true, false, 10, 10 + unconfirmed),
         ("not known", false, true, 10, 10 + unconfirmed),
         ("member gone", true, true, gone, gone + unconfirmed),
+        ("back since the move", true, true, 10, 10 + unconfirmed),
     ] {
         let (mut sender, _receiver) = super::roles(&config).unwrap();
         sender.sessions.add(publication(endpoint)).unwrap();
+        // Another publication on the endpoint, which awaits nobody.
+        let (other, _other_log) = super::super::data::testing::outbound(
+            endpoint,
+            Alias {
+                session_id: alias().session_id + 1,
+                ..alias()
+            },
+            receiver,
+            publication(endpoint).term,
+            1,
+            false,
+        );
+        sender.publications.push(other);
         let (mut path, _log) = outbound(endpoint, receiver);
-        path.set_destinations(4, &[receiver], &[], Some(true))
+        path.set_destinations(4, &[silent, receiver], &[], Some(true))
             .unwrap();
         let mut settings = MembershipConfig::new(1, 1408, 32_768);
         settings.receiver_timeout = timeout;
@@ -1484,7 +1501,11 @@ fn a_row_reset_after_a_move_lives_as_long_as_its_member() {
             sender.bindings[0].receiver_id = None;
         }
         if moved {
-            sender.publications[0].destinations_moved(2);
+            sender.publications[1].destinations_moved(2);
+        }
+        if case == "back since the move" {
+            sender.bind(endpoint, receiver, &answer, None, 3);
+            sender.status(endpoint, receiver, &status, 4);
         }
         sender.bind(endpoint, receiver, &answer, None, answered);
         sender.expire_bindings(expires - 1);
