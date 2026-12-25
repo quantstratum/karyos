@@ -7,4 +7,4 @@
   comes back keeps the address busy until the driver closes. Two adds do not
   answer `NetworkBusy`: a later path of a subscription and a NAK control group at
   such an address are left out for the life of the subscription, and counted as a
-  failed path and a failed join. (#1566)
+  failed path and a failed join, until #1606 tries them again. (#1566)
