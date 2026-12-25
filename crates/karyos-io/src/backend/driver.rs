@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the driver asks of a backend beyond the data calls of
-//! [`TxBackend`] and [`RxBackend`] (`quantstratum-docs:
+//! Unstable until R-CORE-26. What the driver asks of a backend beyond the
+//! data calls of [`TxBackend`] and [`RxBackend`] (`quantstratum-docs:
 //! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`;
 //! karyos#1566).
 //!
@@ -11,9 +11,9 @@
 //! [`CapabilitySnapshot`] both carry. The driver does not use the traits
 //! yet: it still names the sockets types.
 //!
-//! Every trait here is unstable until R-CORE-26 gives the backend contract a
-//! version: a release may change it, so an implementation pins the exact
-//! version of this crate.
+//! R-CORE-26 gives the backend contract a version. Until then a release may
+//! change every item here, so an implementation pins the exact version of
+//! this crate.
 
 mod capabilities;
 
@@ -40,6 +40,7 @@ use crate::sockets::ops::{Errno, SharedRecv};
 /// waits.
 pub trait TxHalf: TxBackend {
     /// The capability snapshot of the half's epoch.
+    #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
 
     /// Adds a route to `destination`.
@@ -121,10 +122,12 @@ pub trait TxHalf: TxBackend {
 /// waits.
 pub trait RxHalf: RxBackend {
     /// The capability snapshot of the half's epoch.
+    #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
 
     /// The datagram limit in bytes: a longer datagram is dropped as
     /// oversize.
+    #[must_use]
     fn max_datagram(&self) -> u16;
 
     /// A receive handle of its own for a receive shard (ADR-0127 decision

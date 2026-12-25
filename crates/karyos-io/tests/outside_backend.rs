@@ -247,20 +247,28 @@ impl TxBackend for Tx {
             outcome.stop = FlushStop::ReportNotEmpty;
             return outcome;
         };
-        let offered = self
-            .pending
-            .len()
-            .min(TX_REPORT_CAPACITY)
-            .min(usize::from(request.max_datagrams.get()));
+        let most = TX_REPORT_CAPACITY.min(usize::from(request.max_datagrams.get()));
+        let (mut tokens, mut lengths) = (Vec::new(), Vec::new());
+        // A head prefix within `max_bytes`, that many bytes included.
+        let mut room = request.max_bytes;
+        for item in self.pending.iter().take(most) {
+            let len = u16::try_from(item.bytes.len()).unwrap();
+            let Some(left) = room.checked_sub(u32::from(len)) else {
+                break;
+            };
+            room = left;
+            tokens.push(item.token);
+            lengths.push(len);
+        }
+        let offered = tokens.len();
         if offered == 0 {
-            outcome.stop = FlushStop::QueueEmpty;
+            outcome.stop = self.pending.front().map_or(FlushStop::QueueEmpty, |item| {
+                FlushStop::HeadExceedsBudget {
+                    head_len: u16::try_from(item.bytes.len()).unwrap(),
+                }
+            });
             return outcome;
         }
-        let head = || self.pending.iter().take(offered);
-        let tokens: Vec<_> = head().map(|item| item.token).collect();
-        let lengths: Vec<_> = head()
-            .map(|item| u16::try_from(item.bytes.len()).unwrap())
-            .collect();
         let decision = gate.check(&Exposure {
             authority: config.authority,
             route: config.route,
@@ -269,7 +277,15 @@ impl TxBackend for Tx {
             lengths: &lengths,
         });
         let permitted = match decision {
-            GateDecision::Permit { count } => usize::from(count.get()).min(offered),
+            // A broken gate: nothing is exposed, as after a denial.
+            GateDecision::Permit { count } if usize::from(count.get()) > offered => {
+                outcome.stop = FlushStop::GateError {
+                    permitted: count.get(),
+                    offered: u16::try_from(offered).unwrap(),
+                };
+                0
+            }
+            GateDecision::Permit { count } => usize::from(count.get()),
             GateDecision::Deny => {
                 outcome.stop = FlushStop::GateDenied;
                 0
@@ -385,13 +401,20 @@ impl RxBackend for Rx {
             spent: Spent::default(),
             stop: RxStop::Budget,
         };
-        while outcome.delivered < budget.datagrams() {
+        // A receive happens only with room for the longest datagram, so the
+        // payload never exceeds the budget.
+        while outcome.spent.datagrams < budget.datagrams()
+            && outcome.spent.ops < budget.ops()
+            && budget.bytes() - outcome.spent.bytes >= u64::from(self.snapshot.max_datagram)
+        {
+            outcome.spent.ops += 1;
             let Some(bytes) = self.wire.borrow_mut().pop_front() else {
                 outcome.stop = RxStop::WouldBlock;
                 break;
             };
             outcome.delivered += 1;
             outcome.spent.datagrams += 1;
+            outcome.spent.bytes += u64::try_from(bytes.len()).unwrap();
             let lent = RxDatagram::new(&bytes, LOCAL, PathId::new(3), self.snapshot.epoch, None);
             if handler.datagram(lent).is_break() {
                 outcome.stop = RxStop::HandlerStopped;
@@ -513,6 +536,69 @@ fn an_outside_backend_makes_tickets_fills_reports_and_lends_datagrams() {
         BackendEpoch::FIRST,
     );
     assert_eq!(seen.0, [lent]);
+}
+
+#[test]
+fn a_permit_above_the_offer_is_a_gate_error_and_exposes_nothing() {
+    let (mut tx, mut rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    let tickets = [1, 2].map(|token| send(&mut tx, queue, token, b"kept"));
+    let mut report = TxReport::new();
+    let error = FlushStop::GateError {
+        permitted: 3,
+        offered: 2,
+    };
+    assert_eq!(flush(&mut tx, queue, 3, &mut report), error);
+    let cause = PendingCause::GateDenied;
+    for ticket in tickets {
+        let entry = report.pop_front().unwrap();
+        assert_eq!(entry.ticket, ticket);
+        assert_eq!(entry.outcome, TxItemOutcome::Pending { cause });
+    }
+    assert_eq!(report.pop_front(), None);
+    let mut seen = Seen::default();
+    assert_eq!(poll(&mut rx, &mut seen).delivered, 0);
+
+    // Both are still queued, and a permit of exactly the offer sends them.
+    assert_eq!(flush(&mut tx, queue, 2, &mut report), FlushStop::Exposed);
+    assert_eq!(poll(&mut rx, &mut seen).delivered, 2);
+}
+
+#[test]
+fn a_flush_and_a_poll_stay_within_their_byte_budgets() {
+    let (mut tx, mut rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    for token in 1..=3 {
+        let _ = send(&mut tx, queue, token, &[0; 100]);
+    }
+    let mut report = TxReport::new();
+    let mut flush_within = |max_bytes, permit| {
+        let request = FlushRequest {
+            queue,
+            max_datagrams: NonZeroU16::MAX,
+            max_bytes,
+        };
+        let outcome = tx.flush(request, &mut Permit(permit), &mut report);
+        let entries = std::iter::from_fn(|| report.pop_front()).count();
+        (outcome.stop, outcome.bytes, entries)
+    };
+    let too_long = FlushStop::HeadExceedsBudget { head_len: 100 };
+    assert_eq!(flush_within(99, 1), (too_long, 0, 0));
+    // The bound is inclusive, and what is past it is not a candidate.
+    assert_eq!(flush_within(200, 2), (FlushStop::Exposed, 200, 2));
+    assert_eq!(flush_within(299, 1), (FlushStop::Exposed, 100, 1));
+    assert_eq!(flush_within(299, 1), (FlushStop::QueueEmpty, 0, 0));
+
+    let mut seen = Seen::default();
+    let longest = u64::from(MAX_DATAGRAM);
+    let mut poll_within = |bytes, ops| {
+        let outcome = rx.poll_rx(Budget::new(8, bytes, ops), &mut seen);
+        (outcome.stop, outcome.delivered, outcome.spent.bytes)
+    };
+    assert_eq!(poll_within(longest - 1, 8), (RxStop::Budget, 0, 0));
+    assert_eq!(poll_within(longest, 8), (RxStop::Budget, 1, 100));
+    assert_eq!(poll_within(1 << 20, 1), (RxStop::Budget, 1, 100));
+    assert_eq!(poll_within(1 << 20, 8), (RxStop::WouldBlock, 1, 100));
 }
 
 #[test]
