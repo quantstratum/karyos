@@ -830,6 +830,18 @@ pub enum AgentCommand<B: Backend, T: StreamTerms = HeapTerms> {
         /// refuses another).
         path_skew: Option<u64>,
     },
+    /// Attaches a NAK control group endpoint to an existing subscription
+    /// once its endpoint opens (karyos#1606).
+    SetControlGroup {
+        /// The reply's slot.
+        reply: Reservation,
+        /// The subscription's data endpoint.
+        endpoint: EndpointId,
+        /// The stream id.
+        stream_id: i32,
+        /// The control group endpoint and address.
+        control_group: (EndpointId, std::net::SocketAddr),
+    },
     /// Receiver only: `alias` on `endpoint` is a local publication, so
     /// controls for it go to the sender (the pre-filter of DN-4). Answer
     /// [`AgentEvent::Configured`].
@@ -1707,6 +1719,7 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
                 | AgentCommand::RemovePublishedAlias { .. }
                 | AgentCommand::RemoveSubscription { .. }
                 | AgentCommand::AddSubscription { .. }
+                | AgentCommand::SetControlGroup { .. }
                 | AgentCommand::AddPublishedAlias { .. }
                 | AgentCommand::Authenticate { .. }
                 | AgentCommand::AddAuthenticated { .. }

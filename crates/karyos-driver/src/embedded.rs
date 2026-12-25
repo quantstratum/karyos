@@ -2291,6 +2291,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             Event::NetworkTraceJournalsOpen,
             gauge(self.trace_journals.network_open()),
         );
+        self.counters.set(
+            Event::NetworkPathsMissing,
+            gauge(
+                self.net
+                    .as_ref()
+                    .map_or(0, crate::net::Network::missing_paths),
+            ),
+        );
     }
 
     /// Runs a positions sampling pass when `position_sample_interval` has
