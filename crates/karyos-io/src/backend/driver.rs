@@ -198,6 +198,12 @@ pub trait Seat: Send + 'static {
     /// until the last one is dropped, within its own bound. The handles of
     /// the sockets backend keep the port in use until then: a reopen can
     /// find the address in use, and the driver tries it again.
+    ///
+    /// The receiver agent drops the handles later in the duty cycle in which
+    /// it closes the half, and at a stop before the endpoint retires. When
+    /// that agent, or the other one on its thread, ends with an error or a
+    /// panic, they are dropped only after the retirement: a backend that
+    /// waits for them there comes to its bound.
     fn close(half: Self::Half) -> Self::Back;
 }
 

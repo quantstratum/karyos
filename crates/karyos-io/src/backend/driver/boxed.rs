@@ -4,7 +4,8 @@
 //! are large boxes them when it opens the endpoint, on the conductor's
 //! thread, and the agent then moves a pointer and allocates nothing.
 //!
-//! Every call goes to the half in the box, those with a default too.
+//! Every call goes to the half in the box, those with a default too. The lint
+//! on each impl refuses a method that is not passed on.
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use crate::sockets::endpoint::EtfDrainError;
 use crate::sockets::errqueue::ErrEntry;
 use crate::sockets::ops::{Errno, SharedRecv};
 
+#[deny(clippy::missing_trait_methods)]
 impl<X: TxBackend> TxBackend for Box<X> {
     type Frame<'a>
         = X::Frame<'a>
@@ -73,6 +75,7 @@ impl<X: TxBackend> TxBackend for Box<X> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<X: TxHalf> TxHalf for Box<X> {
     #[inline]
     fn capabilities(&self) -> &CapabilitySnapshot {
@@ -128,6 +131,7 @@ impl<X: TxHalf> TxHalf for Box<X> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<X: RxBackend> RxBackend for Box<X> {
     #[inline]
     fn poll_rx<H: RxHandler>(&mut self, budget: Budget, handler: &mut H) -> RxOutcome {
@@ -135,6 +139,7 @@ impl<X: RxBackend> RxBackend for Box<X> {
     }
 }
 
+#[deny(clippy::missing_trait_methods)]
 impl<X: RxHalf> RxHalf for Box<X> {
     #[inline]
     fn capabilities(&self) -> &CapabilitySnapshot {
