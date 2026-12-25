@@ -832,6 +832,14 @@ pub enum ReturnReason {
     /// backend's neighbour table to start resolving the next hop
     /// (R-CORE-44).
     NeighbourTableFull,
+    /// A flush of a backend waiting for its link to return refused the item
+    /// rather than hold it (karyos#1570). The endpoint is still open and in
+    /// the same epoch; no reset is needed. Claims and flushes refuse with
+    /// [`ClaimError::NotActive`] and [`QueueError::NotActive`] while the
+    /// link is down; every other call (open, close, cancel, retry a queue,
+    /// routes, receive, poll) goes on. The backends in this repository do
+    /// not wait for a link; this variant is for backends outside it.
+    LinkDown,
 }
 
 /// The result of one flush.
@@ -1147,7 +1155,8 @@ pub enum ClaimError {
     /// The queue is closed or the handle is stale.
     #[error("unknown tx queue")]
     UnknownQueue,
-    /// The endpoint is resetting or retired.
+    /// The endpoint is resetting, retired, or waiting for its link to
+    /// return ([`ReturnReason::LinkDown`]).
     #[error("endpoint is not active")]
     NotActive,
     /// No slot is free, slots were retired for generation overflow and
@@ -1179,7 +1188,8 @@ pub enum CommitError {
     /// The queue is closed or the handle is stale.
     #[error("unknown tx queue")]
     UnknownQueue,
-    /// The endpoint is resetting or retired.
+    /// The endpoint is resetting, retired, or waiting for its link to
+    /// return ([`ReturnReason::LinkDown`]).
     #[error("endpoint is not active")]
     NotActive,
 }
@@ -1249,8 +1259,11 @@ pub enum BackendFailure {
         /// The operation whose result broke its contract.
         operation: &'static str,
     },
-    /// The endpoint is resetting, reset or retired: the half makes no
-    /// system call until the control path reopens it (section 7.3).
+    /// The endpoint is resetting, reset, retired, or waiting for its link
+    /// to return ([`ReturnReason::LinkDown`]): the half makes no system
+    /// call until the control path reopens or unblocks it (section 7.3).
+    /// A flush that returns `NotActive` for this reason returns its own
+    /// candidates and no other pending item.
     #[error("endpoint is not active")]
     NotActive,
 }
@@ -1286,7 +1299,9 @@ pub enum QueueError {
     /// Queue generations are exhausted for the instance. Terminal.
     #[error("tx queue identities exhausted")]
     IdentityExhausted,
-    /// The endpoint is resetting or retired.
+    /// The endpoint is resetting, retired, or waiting for its link to
+    /// return ([`ReturnReason::LinkDown`]). Open, close, cancel, route and
+    /// receive calls go on; claims and flushes refuse.
     #[error("endpoint is not active")]
     NotActive,
     /// The queue was faulted by an invariant violation; only a reset
@@ -1344,7 +1359,8 @@ pub enum RouteError {
     /// Route generations are exhausted for the instance. Terminal.
     #[error("route identities exhausted")]
     IdentityExhausted,
-    /// The endpoint is resetting, reset or retired.
+    /// The endpoint is resetting, reset, retired, or waiting for its link
+    /// to return ([`ReturnReason::LinkDown`]).
     #[error("endpoint is not active")]
     NotActive,
 }

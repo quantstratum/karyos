@@ -506,7 +506,16 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
                 // The item left its queue without exposure: not service.
                 entry.staged.pop_front();
                 self.gate.left(lane, head, Left::Returned);
-                Service::NotServed
+                // A link-down flush returns its candidates and reports
+                // `Queue(NotActive)` as the stop (karyos#1570): honour it
+                // so the call does not continue as though the endpoint were
+                // healthy.
+                if stop == FlushStop::Queue(QueueError::NotActive) {
+                    self.inactive = true;
+                    Service::Backpressure
+                } else {
+                    Service::NotServed
+                }
             }
             TxItemOutcome::Unknown => {
                 // Exposure unproven, with `Failed(Invariant)` faulting only

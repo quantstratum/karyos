@@ -856,3 +856,76 @@ fn invariant_and_sender_rows_halt_the_call() {
         assert_eq!(backend.flushes, 1, "{reply:?}");
     }
 }
+
+/// karyos#1570: a backend waiting for its link returns pending items with
+/// `ReturnReason::LinkDown` and stops with `Queue(NotActive)`. The driver
+/// sees backpressure (no reset); when the link returns the next flush
+/// submits normally.
+#[test]
+fn link_down_is_backpressure_not_a_reset() {
+    use crate::backend::{Release, ReturnReason, TxItemOutcome};
+
+    // One-lane sender: one item (ticket 0, charge 64).
+    let mut sender =
+        LaneSender::new(DrrConfig::new(&[100], 100).unwrap(), &[fake::queue(0)], 4).unwrap();
+    sender
+        .staged(
+            0,
+            Staged {
+                ticket: fake::ticket(0),
+                charge: 64,
+                len: 50,
+            },
+        )
+        .unwrap();
+
+    let link_down_reply = (
+        Some((
+            TxItemOutcome::Returned {
+                reason: ReturnReason::LinkDown,
+            },
+            fake::ticket(0),
+        )),
+        FlushStop::Queue(crate::backend::QueueError::NotActive),
+    );
+
+    // First serve: link is down. The head is returned with LinkDown; the
+    // sender reports backpressure (inactive), not a failure.
+    let mut backend = fake::Fake {
+        replies: vec![link_down_reply].into(),
+        flushes: 0,
+    };
+    let report = serve_faked(&mut sender, &mut backend);
+    assert!(
+        report.inactive,
+        "link-down must be backpressure, not a halt"
+    );
+    assert!(report.failure.is_none(), "no sender failure on link-down");
+    assert_eq!(report.drr.stop, Stop::Backpressure { lane: 0 });
+    assert_eq!(backend.flushes, 1);
+
+    // Link returned: re-stage the item and flush it successfully.
+    sender
+        .staged(
+            0,
+            Staged {
+                ticket: fake::ticket(0),
+                charge: 64,
+                len: 50,
+            },
+        )
+        .unwrap();
+    backend.replies.push_back((
+        Some((
+            TxItemOutcome::Submitted {
+                release: Release::AtSubmission,
+            },
+            fake::ticket(0),
+        )),
+        FlushStop::QueueEmpty,
+    ));
+    let report2 = serve_faked(&mut sender, &mut backend);
+    assert!(!report2.inactive, "normal flush after link returns");
+    assert!(report2.failure.is_none());
+    assert_eq!(report2.drr.lanes[0].served_bytes, 64);
+}
