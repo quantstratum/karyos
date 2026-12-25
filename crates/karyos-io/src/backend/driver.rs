@@ -159,8 +159,22 @@ pub trait Backend: 'static {
         true
     }
 
-    /// How long the driver waits for a half that it called back before the
-    /// endpoint fails; `None`, the default, waits without a bound.
+    /// How long the driver waits for a half that it called back, for a reset,
+    /// a retirement or because the other half failed; then the endpoint fails
+    /// for good. `None`, the default, waits without a bound. The driver asks
+    /// once, when it starts.
+    ///
+    /// The driver adds up its clock from one duty cycle to the next, from the
+    /// first one that finds the half out: a clock that steps back adds nothing,
+    /// and one that jumps ahead counts. A half that arrived in time is served
+    /// first, however late the duty cycle is. With a bound of zero the endpoint
+    /// fails in the first duty cycle that does not find both halves back, so it
+    /// suits no driver whose agents run on threads of their own.
+    ///
+    /// After the bound the driver drops the endpoint, while its agent can still
+    /// use the half, and drops what [`Seat::close`] gives back later. So
+    /// [`open`](Self::open) refuses what the old half still uses. A seat that
+    /// its agent never opens has no bound.
     #[must_use]
     fn detach_bound(&self) -> Option<Duration> {
         None

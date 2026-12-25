@@ -29,6 +29,13 @@
 //!   reset or a retirement is asked again in the next poll. The entry stays
 //!   joined and keeps its address meanwhile. The backend bounds how long it
 //!   answers that ([`OpenError::BoundExpired`]); the table does not.
+//! - **A half that stays out.** An agent that does not give a half back within
+//!   [`Backend::detach_bound`] fails the endpoint
+//!   ([`EndpointError::DetachBound`]). The bound counts the time between polls,
+//!   from the first one that finds the half out. An answer that arrived is
+//!   served before the bound. It holds for a half that was called back, not for
+//!   a seat that the agent has not answered yet. Without that bound, as over
+//!   sockets, the table waits.
 //! - **Failure.** When an agent refuses a seat, a seat does not open, or a
 //!   command to one agent
 //!   cannot be posted after the other's was, the entry is failing: it is
@@ -45,6 +52,8 @@
 //! agents' `max_endpoints` entries, allocated at creation. Reference
 //! counting endpoints per stream and their lookup by local bind and family
 //! (design §4.2) belong to phase 4, where streams use them.
+
+use std::time::Duration;
 
 use karyos_io::backend::driver::{
     Backend, CapabilitySnapshot, EndpointRequest, Progress, RxBack, Seats, TxBack,
@@ -86,13 +95,23 @@ pub enum EndpointError {
     /// An agent's rings refused or failed.
     #[error(transparent)]
     Agent(AgentError),
-    /// An agent refused the seat of a half (a broken invariant: the table is
-    /// sized for the agents' capacity).
+    /// An agent refused the seat of a half: a broken invariant, since the table
+    /// is sized for the agents' capacity, unless the agent still holds a half
+    /// past the bound of the backend ([`EndpointError::DetachBound`]).
     #[error("the {0:?} agent refused a half")]
     Refused(AgentKind),
     /// A half that was called back gave nothing back: its agent is gone.
     #[error("a half of the endpoint gave nothing back")]
     HalfMissing,
+    /// An agent did not give a half back within the bound of the backend
+    /// ([`Backend::detach_bound`]). The half can still be open.
+    #[error("the {agent:?} agent did not give its half back within {} ms", bound.as_millis())]
+    DetachBound {
+        /// The agent. The sender when both halves are out.
+        agent: AgentKind,
+        /// The bound.
+        bound: Duration,
+    },
     /// The backend did not join the halves handed back (a broken invariant).
     #[error("the endpoint's halves did not join: {0}")]
     Join(OpenError),
@@ -199,6 +218,27 @@ enum Fate {
     Done,
 }
 
+/// How long the table has waited for a half that it called back.
+#[derive(Debug, Clone, Copy, Default)]
+struct Called {
+    /// The clock at the last poll that found it out (driver clock, ns);
+    /// `None` before the first one.
+    last: Option<u64>,
+    /// The time from the first of those polls to the last (ns): a clock that
+    /// steps back adds nothing, and one that jumps ahead counts.
+    waited: u64,
+}
+
+impl Called {
+    /// Whether a half that is still out at `now` is past `bound`.
+    fn expired(&mut self, now: u64, bound: Duration) -> bool {
+        let since = now.saturating_sub(self.last.unwrap_or(now));
+        self.waited = self.waited.saturating_add(since);
+        self.last = Some(now);
+        Duration::from_nanos(self.waited) >= bound
+    }
+}
+
 /// How long a reopen has waited for its address.
 #[derive(Debug, Clone, Copy)]
 struct Wait {
@@ -264,6 +304,7 @@ enum State<B: Backend> {
         rx: Option<RxBack<B>>,
         sender: bool,
         receiver: bool,
+        called: Called,
     },
     /// Joined; its reset or retirement has answered [`Progress::NotYet`] and
     /// goes on in the next poll. `returned` counts its items so far.
@@ -282,6 +323,7 @@ enum State<B: Backend> {
         error: EndpointError,
         sender: Fate,
         receiver: Fate,
+        called: Called,
     },
 }
 
@@ -405,6 +447,8 @@ pub struct Endpoints<B: Backend> {
     entries: Vec<Entry<B>>,
     /// After the entries, so that it is dropped after the last endpoint.
     backend: B,
+    /// [`Backend::detach_bound`], asked once.
+    detach_bound: Option<Duration>,
     max: usize,
     next: Option<InstanceId>,
     report: TxReport,
@@ -466,6 +510,7 @@ impl<B: Backend> Endpoints<B> {
         let max = config.max_endpoints;
         Self {
             entries: Vec::with_capacity(max),
+            detach_bound: backend.detach_bound(),
             backend,
             max,
             next: Some(InstanceId::FIRST),
@@ -583,9 +628,9 @@ impl<B: Backend> Endpoints<B> {
     /// waits to reopen it has no socket, so a new endpoint would take its port
     /// (karyos#1573). A port 0 bind never conflicts.
     ///
-    /// Until step 6 of ADR-0145 nothing bounds the wait for a half
-    /// ([`Backend::detach_bound`]): one that never comes back keeps the
-    /// address reserved until the driver closes.
+    /// The wait for a half ends at [`Backend::detach_bound`]. Without that
+    /// bound, as over sockets, one that never comes back keeps the address
+    /// reserved until the driver closes.
     #[must_use]
     pub fn reserved(&self, bind: std::net::SocketAddr) -> bool {
         bind.port() != 0
@@ -723,6 +768,7 @@ impl<B: Backend> Endpoints<B> {
                         error: EndpointError::Agent(error.clone()),
                         sender: Fate::Posted,
                         receiver: Fate::Done,
+                        called: Called::default(),
                     },
                 });
                 return Err(EndpointError::Agent(error));
@@ -849,6 +895,7 @@ impl<B: Backend> Endpoints<B> {
             rx: None,
             sender: false,
             receiver: receiver_gone,
+            called: Called::default(),
         };
         Ok(())
     }
@@ -1175,6 +1222,7 @@ impl<B: Backend> Endpoints<B> {
                     error: error.map_or(EndpointError::Refused(agent), EndpointError::Open),
                     sender,
                     receiver,
+                    called: Called::default(),
                 };
             }
             (
@@ -1274,6 +1322,23 @@ impl<B: Backend> Endpoints<B> {
                 receiver: true,
                 ..
             } => self.finish(index, now, on_event),
+            State::Detaching { sender, called, .. } => {
+                if let Some(bound) = self.detach_bound
+                    && called.expired(now, bound)
+                {
+                    let agent = if *sender {
+                        AgentKind::Receiver
+                    } else {
+                        AgentKind::Sender
+                    };
+                    self.give_up(
+                        index,
+                        now,
+                        EndpointError::DetachBound { agent, bound },
+                        on_event,
+                    );
+                }
+            }
             State::Draining { .. } => self.drain_entry(index, now, on_event),
             State::Reopening { .. } if turn == Some(index) => {
                 if let State::Reopening { returned, wait } =
@@ -1287,6 +1352,7 @@ impl<B: Backend> Endpoints<B> {
                 error,
                 sender,
                 receiver,
+                called,
             } => {
                 for (agent, fate) in [
                     (AgentKind::Sender, &mut *sender),
@@ -1309,19 +1375,20 @@ impl<B: Backend> Endpoints<B> {
                         Err(_) => Fate::Done,
                     };
                 }
-                if *sender == Fate::Done && *receiver == Fate::Done {
+                let fates = [*sender, *receiver];
+                if fates == [Fate::Done; 2] {
                     let error = error.clone();
-                    self.entries.swap_remove(index);
-                    on_event(EndpointEvent::Failed {
-                        endpoint: id,
-                        error,
-                    });
+                    self.fail(index, id, error, on_event);
+                } else if !fates.contains(&Fate::Posted)
+                    && let Some(bound) = self.detach_bound
+                    && called.expired(now, bound)
+                {
+                    // Why it failed first says more than the late half.
+                    let error = error.clone();
+                    self.give_up(index, now, error, on_event);
                 }
             }
-            State::Attaching { .. }
-            | State::Active
-            | State::Detaching { .. }
-            | State::Reopening { .. } => {}
+            State::Attaching { .. } | State::Active | State::Reopening { .. } => {}
         }
     }
 
@@ -1479,7 +1546,26 @@ impl<B: Backend> Endpoints<B> {
         }
     }
 
-    /// Removes the entry at `index`, whose halves are back, as failed.
+    /// Removes the entry at `index`, a half of which did not come back in time,
+    /// as failed. What the half gives back later finds no entry and is
+    /// dropped. Its address can be in use until then, so a new endpoint there
+    /// may succeed a little later ([`Endpoints::vacated`]).
+    fn give_up(
+        &mut self,
+        index: usize,
+        now: u64,
+        error: EndpointError,
+        on_event: &mut impl FnMut(EndpointEvent),
+    ) {
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        let (id, local) = (entry.id, entry.local);
+        self.fail(index, id, error, on_event);
+        self.vacate(local, now);
+    }
+
+    /// Removes the entry at `index`, which waits for no half, as failed.
     fn fail(
         &mut self,
         index: usize,
@@ -1567,6 +1653,7 @@ impl<B: Backend> Endpoints<B> {
                 error: EndpointError::Agent(error),
                 sender: Fate::Posted,
                 receiver: Fate::Done,
+                called: Called::default(),
             },
         };
     }
