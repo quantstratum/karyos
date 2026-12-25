@@ -211,8 +211,9 @@ impl Wait {
 
     /// The wait after one more try, at `now`.
     fn again(self, now: u64) -> Self {
+        // When the clock steps back, elapsed is 0 so waited does not grow.
         #[allow(clippy::manual_saturating_arithmetic)]
-        let elapsed = now.checked_sub(self.tried).unwrap_or(u64::MAX);
+        let elapsed = now.checked_sub(self.tried).unwrap_or(0);
         #[allow(clippy::manual_saturating_arithmetic)]
         let waited = self.waited.checked_add(elapsed).unwrap_or(u64::MAX);
         Self {

@@ -653,6 +653,8 @@ fn a_late_poll_tries_again_before_it_gives_up() {
 fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
     const MS: u64 = 1_000_000;
     const COUNT: u16 = 8;
+    #[allow(clippy::as_conversions)] // COUNT is a small literal; const context requires as
+    const N: usize = COUNT as usize;
 
     let (mut agents, links, mut endpoints) = table(&AgentConfig::default());
     let mut halves = NetworkHalves::for_agents(&agents);
@@ -673,11 +675,7 @@ fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
     assert!(poll_at_once(&mut endpoints, &mut agents, &mut halves, &links, 0).is_empty());
     let calls = || -> Vec<u64> { observers.iter().map(S::open_calls).collect() };
     let mut before = calls();
-    assert_eq!(
-        before,
-        [2; usize::try_from(COUNT).unwrap_or_else(|_| unreachable!("COUNT fits usize"))],
-        "the first try is the reset's"
-    );
+    assert_eq!(before, [2; N], "the first try is the reset's");
     let mut failed = 0;
     // Polled only every 5 ms: at most two endpoints could keep the full pace.
     for round in 1..=208 {
