@@ -1635,6 +1635,15 @@ impl<T: StreamTerms> Network<T> {
                 ) => Some(errno),
                 _ => None,
             };
+            // An endpoint retired here a moment ago: a copy of its socket
+            // can still hold the address, so the add is refused as
+            // retryable, as while it retires (karyos#1573).
+            let in_use = errno.is_some_and(|errno| {
+                std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::AddrInUse
+            });
+            if in_use && self.endpoints.vacated(bind, (self.clock)()) {
+                return (DriverError::NetworkBusy, errno);
+            }
             (DriverError::NetworkEndpoint, errno)
         })?;
         self.send_endpoints.push(SendEndpoint {
@@ -2437,6 +2446,12 @@ impl<T: StreamTerms> Network<T> {
     #[cfg(test)]
     pub(crate) fn ports_moved(&self) -> u64 {
         self.endpoints.counters().ports_moved
+    }
+
+    /// Resets that waited for the endpoint's own address, for tests.
+    #[cfg(test)]
+    pub(crate) fn reopens_waited(&self) -> u64 {
+        self.endpoints.counters().reopens_waited
     }
 
     /// Endpoints that failed, for tests.

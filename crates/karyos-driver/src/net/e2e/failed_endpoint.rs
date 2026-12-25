@@ -128,7 +128,8 @@ fn a_publication_after_a_final_failure_opens_a_new_endpoint_and_is_received() {
         assert_eq!(records.len(), 1, "{mode:?}: {records:?}");
         assert_eq!(records[0].0, [u64::from(failed.0), 0]);
         for part in [
-            "cannot open",
+            "cannot open the endpoint again",
+            "tried for 1",
             "opened for 127.0.0.1:0",
             "users 1",
             "add them again",
@@ -314,6 +315,92 @@ fn an_endpoint_that_several_subscriptions_share_fails_for_all_of_them() {
         let net = b.net.as_ref().unwrap();
         assert_eq!((net.send_endpoints(), net.send_endpoint_users()), (1, 1));
         assert_eq!(b.network_subscription_address(21), Some(address));
+    }
+}
+
+/// karyos#1573: a reset whose port is taken for a moment waits for it and
+/// binds it again: nothing fails, and the subscription goes on at the same
+/// address with the same image.
+#[test]
+fn a_reset_waits_for_a_port_that_is_free_again_in_time() {
+    for mode in MODES {
+        let (mut a, mut b) = (driver(mode), driver(mode));
+        let address = SocketAddr::new(LOOPBACK, free_port());
+        let subscription = b
+            .add_network_subscription(20, &channel(address, true))
+            .unwrap();
+        let publication = a
+            .add_network_publication(aggregate(20, 3, 1), &channel(address, true))
+            .unwrap();
+        let mut image = None;
+        pump(&mut [&mut a, &mut b], |drivers| {
+            image = drivers[1].network_image(20, 3);
+            image.is_some()
+        });
+        let image = image.unwrap();
+        let mut lane = delivers(&mut a, &mut b, &publication, &image);
+
+        b.net.as_mut().unwrap().occupy_ports_on_reset();
+        reset(&mut b, &subscription);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[1].net.as_ref().unwrap().reopens_waited() == 1
+        });
+        assert_eq!(b.net.as_ref().unwrap().reopened(), 0, "{mode:?}");
+        assert_eq!(b.net.as_mut().unwrap().take_occupied().len(), 1);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            let net = drivers[1].net.as_ref().unwrap();
+            net.reopened() == 1 || net.endpoints_failed() > 0
+        });
+        assert_eq!(b.net.as_ref().unwrap().endpoints_failed(), 0, "{mode:?}");
+        assert_eq!(failures(&b), [], "{mode:?}: nothing to report");
+        assert_eq!(b.network_subscription_address(20), Some(address));
+        delivers_on(&mut a, &mut b, &mut lane, &image);
+    }
+}
+
+/// karyos#1573: an add at an address whose endpoint just retired, and that
+/// is still in use, is refused as retryable, and taken once it is free. An
+/// address that no endpoint had is refused for good.
+#[test]
+fn an_add_after_a_remove_is_retryable_while_the_port_is_still_held() {
+    for mode in MODES {
+        let mut b = driver(mode);
+        let address = SocketAddr::new(LOOPBACK, free_port());
+        let first = b
+            .add_network_subscription(20, &channel(address, true))
+            .unwrap();
+        // What a child process does until its `exec`: it holds the port
+        // after the driver closed its socket.
+        let mut held = None;
+        assert!(b.remove_network_subscription(first).unwrap());
+        pump(&mut [&mut b], |_| {
+            held = UdpSocket::bind(address).ok();
+            held.is_some()
+        });
+        assert_eq!(
+            b.add_network_subscription(20, &channel(address, true))
+                .map(drop),
+            Err(DriverError::NetworkBusy),
+            "{mode:?}"
+        );
+        drop(held);
+        let mut added = None;
+        pump(&mut [&mut b], |drivers| {
+            match drivers[0].add_network_subscription(20, &channel(address, true)) {
+                Ok(subscription) => added = Some(subscription),
+                Err(error) => assert_eq!(error, DriverError::NetworkBusy, "{mode:?}"),
+            }
+            added.is_some()
+        });
+
+        let other = UdpSocket::bind((LOOPBACK, 0)).unwrap();
+        let taken = other.local_addr().unwrap();
+        assert_eq!(
+            b.add_network_subscription(21, &channel(taken, true))
+                .map(drop),
+            Err(DriverError::NetworkEndpoint),
+            "{mode:?}"
+        );
     }
 }
 

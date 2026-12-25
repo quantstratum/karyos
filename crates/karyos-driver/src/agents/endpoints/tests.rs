@@ -478,36 +478,204 @@ fn a_reset_at_another_address_fails() {
     assert!(endpoints.is_empty());
 }
 
-/// A reset whose reopen finds the address in use fails the endpoint with
-/// the open error, reported and counted (#265 P3).
-#[test]
-fn a_reset_into_a_used_address_fails() {
-    use karyos_io::sockets::ops::Errno;
+/// The bind error of an address in use.
+const IN_USE: OpenError = OpenError::Os {
+    operation: "bind",
+    errno: karyos_io::sockets::ops::Errno::ADDRINUSE.raw(),
+};
 
+/// An active endpoint whose reset, requested at `now`, found its address in
+/// use at the first of `taken` tries.
+fn waiting_to_reopen(
+    taken: usize,
+    now: u64,
+) -> (NetworkAgents<S>, AgentLinks<S>, Endpoints<S>, EndpointId, S) {
     let agent_config = AgentConfig::default();
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
     let id = endpoints.open(&links, config(), socket).unwrap();
-    assert_eq!(
-        settle(&mut agents, &links, &mut endpoints, 1),
-        [EndpointEvent::Opened(id)]
-    );
-    let in_use = OpenError::Os {
-        operation: "bind",
-        errno: Errno::ADDRINUSE.raw(),
+    settle(&mut agents, &links, &mut endpoints, 1);
+    for _ in 0..taken {
+        observer.push_open(Err(IN_USE));
+    }
+    endpoints.requested(&links, id, None, now);
+    assert!(poll_at(&mut endpoints, &mut agents, &links, now).is_empty());
+    assert_eq!(observer.open_calls(), 2, "one try at one time");
+    assert_eq!(observer.live_descriptors(), 0, "nothing open meanwhile");
+    assert!(!endpoints.is_active(id));
+    assert_eq!(endpoints.len(), 1);
+    (agents, links, endpoints, id, observer)
+}
+
+/// A reset whose address stays in use tries it again at most once per
+/// millisecond and fails the endpoint after a second, reported and counted
+/// once, with the last error and the time (#265 P3, karyos#1573).
+#[test]
+fn a_reset_into_a_used_address_fails_after_the_bound() {
+    const MS: u64 = 1_000_000;
+
+    let (mut agents, links, mut endpoints, id, observer) = waiting_to_reopen(1001, 0);
+    for ms in 1..1000 {
+        assert!(poll_at_once(&mut endpoints, &mut agents, &links, ms * MS - 1).is_empty());
+        assert!(poll_at_once(&mut endpoints, &mut agents, &links, ms * MS).is_empty());
+        assert_eq!(observer.open_calls(), 2 + ms, "one try per millisecond");
+    }
+    let error = EndpointError::StillInUse {
+        error: IN_USE,
+        waited_ns: REOPEN_BOUND,
     };
-    observer.push_open(Err(in_use));
-    endpoints.reset(&links, id).unwrap();
+    assert!(error.to_string().ends_with("tried for 1000 ms"), "{error}");
     assert_eq!(
-        settle(&mut agents, &links, &mut endpoints, 1),
+        poll_at_once(&mut endpoints, &mut agents, &links, 1000 * MS),
         [EndpointEvent::Failed {
             endpoint: id,
-            error: EndpointError::Open(in_use),
+            error,
         }]
     );
     assert!(endpoints.is_empty());
-    assert_eq!(endpoints.counters().failed, 1);
+    let counters = endpoints.counters();
+    assert_eq!((counters.failed, counters.reopens_waited), (1, 1));
+}
+
+/// One duty of the agents and one poll at `now`.
+fn poll_at_once(
+    endpoints: &mut Endpoints<S>,
+    agents: &mut NetworkAgents<S>,
+    links: &AgentLinks<S>,
+    now: u64,
+) -> Vec<EndpointEvent> {
+    let mut events = Vec::new();
+    agents.do_work(now).unwrap();
+    endpoints.poll(links, now, |event| events.push(event), |_| {});
+    events
+}
+
+/// karyos#1573: an address that is free again in time is bound again. The
+/// wait is part of one reset: the next interval counts from its start and
+/// doubles once, however many tries it took. Meanwhile a retirement is
+/// refused as busy.
+#[test]
+fn a_reset_waits_for_its_address_and_counts_once() {
+    const SEC: u64 = 1_000_000_000;
+
+    let (mut agents, links, mut endpoints, id, observer) = waiting_to_reopen(20, 10 * SEC);
+    let (bound, epoch) = (endpoints.local_address(id), epoch_of(&endpoints, id));
+    assert_eq!(endpoints.retire(&links, id), Err(EndpointError::Busy(id)));
+    let mut now = 10 * SEC;
+    let events = loop {
+        now += SEC / 100;
+        let events = poll_at(&mut endpoints, &mut agents, &links, now);
+        if !events.is_empty() {
+            break events;
+        }
+    };
+    assert_eq!(
+        events,
+        [EndpointEvent::Reopened {
+            endpoint: id,
+            returned: 0
+        }]
+    );
+    assert_eq!(now, 10 * SEC + SEC / 5, "20 tries in vain, 10 ms apart");
+    assert_eq!(endpoints.local_address(id), bound);
+    assert_ne!(epoch_of(&endpoints, id), epoch);
+    assert_eq!(observer.live_descriptors(), 2);
+    let counters = endpoints.counters();
+    assert_eq!(
+        (counters.resets, counters.reopens_waited, counters.failed),
+        (1, 1, 0)
+    );
+    // The fault comes back: deferred to the end of the first interval.
+    let epoch = epoch_of(&endpoints, id);
+    endpoints.requested(&links, id, Some(epoch), 11 * SEC - 1);
+    assert_eq!(endpoints.counters().resets, 1);
+    poll_at(&mut endpoints, &mut agents, &links, 11 * SEC);
+    assert_eq!(endpoints.counters().resets, 2);
+    // And then to that of the doubled one, 2 s.
+    let epoch = epoch_of(&endpoints, id);
+    endpoints.requested(&links, id, Some(epoch), 13 * SEC - 1);
+    assert_eq!(endpoints.counters().resets, 2);
+    poll_at(&mut endpoints, &mut agents, &links, 13 * SEC);
+    assert_eq!(endpoints.counters().resets, 3);
+}
+
+/// Another error of a later try is final at once.
+#[test]
+fn another_error_while_waiting_to_reopen_is_final() {
+    let (mut agents, links, mut endpoints, id, observer) = waiting_to_reopen(1, 0);
+    observer.push_open(Err(OpenError::Retired));
+    assert_eq!(
+        poll_at(&mut endpoints, &mut agents, &links, REOPEN_PAUSE),
+        [EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Open(OpenError::Retired),
+        }]
+    );
+    assert!(endpoints.is_empty());
+}
+
+/// A clock that steps back neither stops the tries nor ends the wait: the
+/// time before the step and the time after it make up the bound.
+#[test]
+fn a_clock_stepped_back_keeps_the_bound_of_a_reopen() {
+    const SEC: u64 = 1_000_000_000;
+
+    let (mut agents, links, mut endpoints, _, observer) = waiting_to_reopen(100, 100 * SEC);
+    let mut tries = observer.open_calls();
+    for now in [100 * SEC + SEC / 2, 50 * SEC, 50 * SEC + SEC / 4] {
+        assert!(poll_at(&mut endpoints, &mut agents, &links, now).is_empty());
+        tries += 1;
+        assert_eq!(observer.open_calls(), tries);
+    }
+    let events = poll_at(&mut endpoints, &mut agents, &links, 50 * SEC + SEC / 2);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [EndpointEvent::Failed {
+                error: EndpointError::StillInUse { waited_ns: SEC, .. },
+                ..
+            }]
+        ),
+        "{events:?}"
+    );
+}
+
+/// A stop while an endpoint waits for its address drops it: it has no
+/// socket and nothing to retire.
+#[test]
+fn a_stop_drops_an_endpoint_that_waits_to_reopen() {
+    let (mut agents, links, mut endpoints, _, observer) = waiting_to_reopen(1, 0);
+    assert_eq!(endpoints.reclaim(&links, &mut agents, |_| {}), 0);
+    assert!(endpoints.is_empty());
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
+/// The address of a retired endpoint counts as vacated for the bound, and
+/// no other does; a reused table never remembers more than it can hold.
+#[test]
+fn a_retired_address_is_vacated_for_the_bound() {
+    let agent_config = AgentConfig {
+        max_endpoints: 2,
+        ..AgentConfig::default()
+    };
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let at = |port| SocketAddr::from(([127, 0, 0, 1], port));
+    for port in [41, 42, 43] {
+        let now = u64::from(port);
+        let id = endpoints
+            .open(&links, SocketsConfig::new(at(port)), ScriptedSocket::new())
+            .unwrap();
+        poll_at(&mut endpoints, &mut agents, &links, now);
+        assert!(!endpoints.vacated(at(port), now), "still open");
+        endpoints.retire(&links, id).unwrap();
+        poll_at(&mut endpoints, &mut agents, &links, now);
+        assert!(endpoints.vacated(at(port), now + REOPEN_BOUND - 1));
+        assert!(!endpoints.vacated(at(port), now + REOPEN_BOUND));
+    }
+    assert!(!endpoints.vacated(at(41), 43), "the oldest one gives way");
+    assert!(endpoints.vacated(at(42), 43));
+    assert!(!endpoints.vacated(at(44), 43));
 }
 
 /// Requested resets are bounded: a request within the endpoint's interval
