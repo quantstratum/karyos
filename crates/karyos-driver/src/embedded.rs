@@ -6945,9 +6945,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     "network endpoint {endpoint} failed for good: {error}; opened for {bind}, \
                      users {users}: remove and add them again"
                 ),
-                Some((bind, local, users)) => format!(
+                Some((bind, local, users)) if bind.port() == 0 => format!(
                     "network endpoint {endpoint} failed for good: {error}; opened for {bind} \
                      (bound {local}), users {users}: remove and add them again"
+                ),
+                Some((bind, _, users)) => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {bind}, \
+                     users {users}: remove and add them again"
                 ),
                 // The endpoint failed while retiring with no users left; it
                 // was no longer held by any publication or subscription.
