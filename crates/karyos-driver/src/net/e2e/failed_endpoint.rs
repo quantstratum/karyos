@@ -293,6 +293,7 @@ fn an_endpoint_that_several_subscriptions_share_fails_for_all_of_them() {
         let records = failures(&b);
         assert_eq!(records.len(), 1, "{mode:?}: {records:?}");
         assert!(records[0].1.contains("users 3"), "{mode:?}: {records:?}");
+        assert_eq!(published_waits(&b), 1, "{mode:?}: a wait in vain counts");
         assert_eq!(b.net.as_ref().unwrap().send_endpoints(), 0, "{mode:?}");
 
         let refused = b.add_network_subscription(22, &channel(address, true));
@@ -318,9 +319,23 @@ fn an_endpoint_that_several_subscriptions_share_fails_for_all_of_them() {
     }
 }
 
+/// `endpoint reopens waited` as a tool reads it from the counters.
+fn published_waits(driver: &EmbeddedDriver) -> u64 {
+    use karyos_sys::counters::CellRead;
+    let reader = driver.counters();
+    (0..reader.capacity())
+        .find_map(|index| match reader.read(index) {
+            CellRead::Allocated {
+                metadata, value, ..
+            } if metadata.label() == b"endpoint reopens waited" => Some(value),
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// karyos#1573: a reset whose port is taken for a moment waits for it and
 /// binds it again: nothing fails, and the subscription goes on at the same
-/// address with the same image.
+/// address with the same image. A tool sees the wait once (karyos#1580).
 #[test]
 fn a_reset_waits_for_a_port_that_is_free_again_in_time() {
     for mode in MODES {
@@ -355,6 +370,11 @@ fn a_reset_waits_for_a_port_that_is_free_again_in_time() {
         assert_eq!(failures(&b), [], "{mode:?}: nothing to report");
         assert_eq!(b.network_subscription_address(20), Some(address));
         delivers_on(&mut a, &mut b, &mut lane, &image);
+        assert_eq!(
+            (published_waits(&a), published_waits(&b)),
+            (0, 1),
+            "{mode:?}"
+        );
     }
 }
 

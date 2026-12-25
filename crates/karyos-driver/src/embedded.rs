@@ -6051,10 +6051,12 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
             Ok(work) => (work, None),
             Err(error) => (0, Some(error)),
         };
-        // The endpoints' capabilities after their opens and resets (M3).
+        // The endpoints' capabilities after their opens and resets (M3), and
+        // the resets that waited for their port.
+        let reopens_waited = net.reopens_waited();
         let (snapshots, missing) = net.endpoint_capabilities();
         self.capabilities
-            .sync(&mut self.counters, snapshots, missing);
+            .sync(&mut self.counters, snapshots, missing, reopens_waited);
         // Subscriptions created since the last cycle learn of the images
         // already there first; the cycle's image events then go to every
         // announced subscription, so none is told twice.

@@ -2449,8 +2449,8 @@ impl<T: StreamTerms> Network<T> {
         self.endpoints.counters().ports_moved
     }
 
-    /// Resets that waited for the endpoint's own address, for tests.
-    #[cfg(test)]
+    /// Resets that waited for the endpoint's own address
+    /// (`endpoint reopens waited`).
     pub(crate) fn reopens_waited(&self) -> u64 {
         self.endpoints.counters().reopens_waited
     }

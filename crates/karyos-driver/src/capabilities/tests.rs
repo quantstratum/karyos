@@ -130,6 +130,7 @@ fn endpoint_gauges_follow_the_table() {
         &mut counters,
         [(EndpointId(1), &one), (EndpointId(2), &two)].into_iter(),
         0,
+        0,
     );
     // The gauges and their pass cell, even after one pass.
     assert_eq!(gauges(&counters, 1).len(), LABELS.len() + 1);
@@ -151,6 +152,7 @@ fn endpoint_gauges_follow_the_table() {
         &mut counters,
         [(EndpointId(1), &one), (EndpointId(2), &two)].into_iter(),
         0,
+        0,
     );
     assert_eq!(counters.value(Event::CapabilityFallback), 4);
     // Endpoint 1 reopens at epoch 2 with TX batching active; endpoint 2
@@ -159,7 +161,12 @@ fn endpoint_gauges_follow_the_table() {
         tx_batch: CapabilityState::Active,
         ..snapshot(1, 2)
     };
-    cells.sync(&mut counters, [(EndpointId(1), &reopened)].into_iter(), 1);
+    cells.sync(
+        &mut counters,
+        [(EndpointId(1), &reopened)].into_iter(),
+        1,
+        0,
+    );
     assert_eq!(gauge(&counters, 1, "capability epoch"), 2);
     // The rewrite was a second pass.
     assert_eq!(gauge(&counters, 1, PASS_LABEL), 4);
@@ -167,9 +174,22 @@ fn endpoint_gauges_follow_the_table() {
     assert_eq!(counters.value(Event::CapabilityFallback), 5);
     assert!(gauges(&counters, 2).is_empty());
     assert_eq!(counters.value(Event::CapabilityMissing), 1);
-    // The missing count moves by its delta only.
-    cells.sync(&mut counters, [(EndpointId(1), &reopened)].into_iter(), 3);
+    assert_eq!(counters.value(Event::EndpointReopensWaited), 0);
+    // Each count moves by its own delta only.
+    cells.sync(
+        &mut counters,
+        [(EndpointId(1), &reopened)].into_iter(),
+        3,
+        2,
+    );
+    cells.sync(
+        &mut counters,
+        [(EndpointId(1), &reopened)].into_iter(),
+        3,
+        5,
+    );
     assert_eq!(counters.value(Event::CapabilityMissing), 3);
+    assert_eq!(counters.value(Event::EndpointReopensWaited), 5);
     cells.close(&mut counters);
     assert!(gauges(&counters, 1).is_empty());
 }
@@ -182,7 +202,7 @@ fn a_full_region_skips_the_gauges() {
     let mut counters = DriverCounters::with_capacity(crate::counters::FIXED_COUNTERS + 3).unwrap();
     let mut cells = CapabilityCells::default();
     let one = snapshot(1, 1);
-    cells.sync(&mut counters, [(EndpointId(1), &one)].into_iter(), 0);
+    cells.sync(&mut counters, [(EndpointId(1), &one)].into_iter(), 0, 0);
     // The pass cell first, then two gauges.
     assert_eq!(gauges(&counters, 1).len(), 3);
     assert_eq!(gauge(&counters, 1, PASS_LABEL), 2);
