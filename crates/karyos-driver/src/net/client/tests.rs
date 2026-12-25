@@ -2868,8 +2868,11 @@ fn network_busy_detail_marks_the_top_byte() {
                 // Top byte must be the NetworkBusy discriminant (4, karyos#1578).
                 assert_eq!(detail >> 56, 4, "NetworkBusy top byte must be 4");
                 // Low 32 bits carry the refused stream id.
+                let low32 = u32::try_from(detail & u64::from(u32::MAX))
+                    .unwrap_or_else(|_| unreachable!("low-32 fits u32"));
                 assert_eq!(
-                    detail as u32, stream_id as u32,
+                    low32,
+                    u32::try_from(stream_id).expect("stream_id fits u32"),
                     "low 32 bits must be stream id"
                 );
                 // The ClientError helper must agree.
