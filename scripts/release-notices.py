@@ -5,7 +5,7 @@
 Usage:
   release-notices.py generate --artifact NAME --target TRIPLE --out FILE
                               (--binary FILE | --libraries NAME[,NAME...])
-  release-notices.py check
+  release-notices.py check [--require-rust-src]
   release-notices.py rust-std
 
 "generate" writes THIRD-PARTY-NOTICES.txt for one artifact. It reads what the
@@ -19,7 +19,9 @@ SHA-256 of the lines above it, which scripts/verify-release.sh compares.
 
 "check" does the same for every artifact and target, with every library of
 the tables, and writes nothing: a dependency without a text fails on the
-change that brings it in, not at the release.
+change that brings it in, not at the release. With the rust-src component it
+also compares the notices of the standard library with what "rust-std" prints;
+without it, it says that it did not, or refuses with --require-rust-src.
 
 "rust-std" prints deps/notices/rust-std-VERSION.txt for the toolchain in use,
 from its rust-src component. Run it, and review the result, when
@@ -85,7 +87,7 @@ TERMS = re.compile(r"licen[cs]|permission|permitted|redistribut|warrant|\bliab|d
 # with an address, a file, or a name that the linked crates use for one.
 ORIGIN = re.compile(r"\b(?:copied|taken|adapted|derived|ported|borrowed|stolen|translated|transliterated)\s+from\s+(?:the\s+|`\w+`\s+in\s+)?"
                     r"[<`\"']*(?:https?://|[\w.-]+/[\w.-]+|(?:std|core|num)\b|Rust\b|standard library|C implementation"
-                    r"|MaybeUninit|bytemuck|mbedtls)|\bvendored\b|\bis a fork of\b|\bpolyfill of [\w ]+ from https?://", re.I)
+                    r"|MaybeUninit|bytemuck|mbedtls)|\bvendored\b|\bis a fork of\b|\boriginally derived from\b|\bpolyfill of [\w ]+ from https?://", re.I)
 SOURCE_FILE = re.compile(r"\.(rs|c|cc|cpp|h|hpp|inc|in|s|asm)$", re.I)
 # One comment, or several with only blank lines between them.
 COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", re.S | re.M)
@@ -356,38 +358,43 @@ def crate_texts(root: str, package: dict, rows: list) -> tuple:
 
 @functools.lru_cache(maxsize=None)
 def origin_remarks(top: str) -> tuple:
-    """The source files of a package with a comment that ORIGIN finds and
-    without a notice of a copyright holder, which source_notices copies."""
+    """The comments of a package that ORIGIN finds and that name no holder, as
+    (file, line, comment). source_notices copies one that names a holder; a
+    notice elsewhere in the file can be of other code."""
     found = []
     for directory, directories, files in os.walk(top):
         directories.sort()
         for file in sorted(files):
             if SOURCE_FILE.search(file):
                 source = read(os.path.join(directory, file))
-                comments = [" ".join(uncommented(c.group()).split()) for c in COMMENT.finditer(source)]
-                if any(ORIGIN.search(c) for c in comments) and not any(names_holder(c) for c in comments):
-                    found.append(os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/"))
+                path = os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/")
+                for comment in COMMENT.finditer(source):
+                    text = uncommented(comment.group())
+                    if ORIGIN.search(" ".join(text.split())) and not names_holder(text):
+                        found.append((path, source.count("\n", 0, comment.start()) + 1, comment.group()))
     return tuple(found)
 
 
 def check_remarks(root: str, package: dict) -> None:
-    """Refuse a file that says that its code came from others and that no row
-    of adapted.tsv or remarks.tsv names, and a row of remarks.tsv for nothing."""
+    """Refuse a comment that says that code came from others when no row of
+    adapted.tsv or remarks.tsv for its file quotes words of it, and a row of
+    remarks.tsv that quotes no such comment."""
     crate = [package["name"], package["version"]]
     remarks = origin_remarks(os.path.dirname(package["manifest_path"]))
-    adapted = [r[2] for r in table(root, "adapted.tsv", 9) if r[:2] == crate]
-    reviewed = [r[2] for r in table(root, "remarks.tsv", 4) if r[:2] == crate]
+    adapted = [r[2:4] for r in table(root, "adapted.tsv", 9) if r[:2] == crate]
+    reviewed = [r[2:4] for r in table(root, "remarks.tsv", 5) if r[:2] == crate]
 
-    def names(row: str, file: str) -> bool:
-        return file == row or row.endswith("/") and file.startswith(row)
+    def quotes(row: list, file: str, comment: str) -> bool:
+        return (file == row[0] or row[0].endswith("/") and file.startswith(row[0])) and row[1] in comment
 
-    for file in remarks:
-        if file not in adapted and not any(names(row, file) for row in reviewed):
-            raise Refusal("%s %s: %s says that its code came from others, and no row of deps/notices/adapted.tsv"
-                          " or remarks.tsv names it" % (*crate, file))
+    for file, line, comment in remarks:
+        if not any(quotes(row, file, comment) for row in adapted + reviewed):
+            raise Refusal("%s %s: %s:%d says that its code came from others, and no row of deps/notices/adapted.tsv"
+                          " or remarks.tsv quotes it" % (*crate, file, line))
     for row in reviewed:
-        if not any(names(row, file) for file in remarks):
-            raise Refusal("%s %s: deps/notices/remarks.tsv names %s, which has no such remark" % (*crate, row))
+        if not any(quotes(row, file, comment) for file, _, comment in remarks):
+            raise Refusal("%s %s: deps/notices/remarks.tsv has a row for %s, which has no such remark with the words: %s"
+                          % (*crate, *row))
 
 
 def adapted_sections(root: str, package: dict, target: str) -> list:
@@ -526,6 +533,22 @@ def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str
     return recorded(root, "deps/notices/" + file, sha256)
 
 
+def check_rust_std(root: str, rustc: str, required: bool) -> str:
+    """Refuse a rust-std file that is not what print_rust_std writes now: its
+    SHA-256 does not say whether the patterns above have changed since."""
+    version = run([rustc, "-V"], root).split()[1]
+    sysroot = run([rustc, "--print", "sysroot"], root).strip()
+    if not os.path.isdir(os.path.join(sysroot, "lib/rustlib/src/rust/library")):
+        text = "rust-std-%s.txt NOT compared, not a pass: no rust-src component (rustup component add rust-src)" % version
+        if required:
+            raise Refusal(text)
+        return text
+    if read(os.path.join(root, "deps/notices/rust-std-%s.txt" % version)) != print_rust_std(root, rustc):
+        raise Refusal("deps/notices/rust-std-%s.txt is not the output of release-notices.py rust-std: write and review it again"
+                      % version)
+    return "rust-std-%s.txt is the output of release-notices.py rust-std" % version
+
+
 def print_rust_std(root: str, rustc: str) -> str:
     version = run([rustc, "-V"], root).split()[1]
     sysroot = run([rustc, "--print", "sysroot"], root).strip()
@@ -633,7 +656,9 @@ def main() -> int:
     which = generate.add_mutually_exclusive_group(required=True)
     which.add_argument("--binary")
     which.add_argument("--libraries")
-    commands.add_parser("check")
+    check = commands.add_parser("check")
+    # CI sets it: there a comparison that was not made is a failure.
+    check.add_argument("--require-rust-src", action="store_true")
     commands.add_parser("rust-std")
     args = parser.parse_args()
     try:
@@ -654,9 +679,10 @@ def main() -> int:
                     count = text.count("\nDeclared: ")
                     linked_somewhere |= set(re.findall(r"^Source: https://crates\.io/crates/(.+)/(.+)$", text, re.M))
                     print("release-notices: %s for %s: %d crates, each with its text" % (artifact, target, count))
-            for name, columns in (("adapted.tsv", 9), ("remarks.tsv", 4)):
+            for name, columns in (("adapted.tsv", 9), ("remarks.tsv", 5)):
                 for crate, version in sorted({(r[0], r[1]) for r in table(args.root, name, columns)} - linked_somewhere):
                     raise Refusal("deps/notices/%s: no artifact links %s %s" % (name, crate, version))
+            print("release-notices: %s" % check_rust_std(args.root, os.environ.get("RUSTC", "rustc"), args.require_rust_src))
         else:
             sys.stdout.write(print_rust_std(args.root, os.environ.get("RUSTC", "rustc")))
     except Refusal as e:

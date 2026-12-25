@@ -14,3 +14,4 @@ libc-MIT.txt	123a331b5dbf04c30097fa43b8f858bc85df671fe776de498d01f3d6b7c1f69e	cr
 bytemuck-MIT.txt	9df9ba60a11af705f2e451b53762686e615d86f76b169cf075c3237730dbd7e2	crates.io bytemuck 1.25.2 LICENSE-MIT
 nom-MIT.txt	4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0	crates.io nom 8.0.0 LICENSE
 num-traits-MIT.txt	6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb	crates.io num-traits 0.2.19 LICENSE-MIT
+mbedtls-Apache-2.0.txt	cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30	github.com/Mbed-TLS/mbedtls v3.2.1 LICENSE

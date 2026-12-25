@@ -1888,6 +1888,8 @@ mod netem;
 
 mod bind_time;
 
+mod failed_endpoint;
+
 #[cfg(target_os = "linux")]
 mod idle_paths;
 
