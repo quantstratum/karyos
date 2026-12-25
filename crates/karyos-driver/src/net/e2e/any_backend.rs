@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The driver over a backend that is not the default one (ADR-0145 step 5,
+//! karyos#1566): the operating system's sockets behind seats and halves of its
+//! own, and the halves are not `Send`.
+//!
+//! Left for karyos#1588: a backend that finishes work without traffic.
+
+use super::*;
+use crate::agents::AgentKind;
+use crate::agents::tests::any_backend::{Call, Local};
+use crate::clock::SystemClock;
+use crate::net::{DefaultBackend, NetworkShutdown};
+use karyos_io::sockets::OsSocket;
+
+type OsLocal = Local<OsSocket>;
+type LocalDriver = EmbeddedDriver<HeapTerms, OsLocal>;
+
+const MODES: [ThreadingMode; 3] = [
+    ThreadingMode::Shared,
+    ThreadingMode::Dedicated,
+    ThreadingMode::SharedNetwork,
+];
+
+fn config(threading: ThreadingMode) -> DriverConfig {
+    DriverConfig {
+        network: Some(NetworkConfig {
+            threading,
+            ..NetworkConfig::default()
+        }),
+        ..DriverConfig::default()
+    }
+}
+
+fn over(backend: OsLocal, config: DriverConfig) -> Result<LocalDriver, DriverError> {
+    EmbeddedDriver::with_backend(config, Box::new(SystemClock::new()), backend)
+}
+
+/// In every mode: open, send, receive, reset, send again, close. The backend
+/// and its endpoints stay on the thread of the driver, each half on that of
+/// its agent.
+#[test]
+fn a_driver_works_over_another_backend_in_every_mode() {
+    let conductor = std::thread::current().id();
+    for mode in MODES {
+        let (sender, receiver) = (OsLocal::os(), OsLocal::os());
+        let calls = [sender.calls.clone(), receiver.calls.clone()];
+        let mut a = over(sender, config(mode)).unwrap();
+        let mut b = over(receiver, config(mode)).unwrap();
+        let (publication, image) = connected(&mut a, &mut b, true, 10);
+        let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..64);
+        force_reset(&a, &publication);
+        pump(&mut [&mut a, &mut b], |drivers| {
+            drivers[0].net.as_ref().unwrap().reopened() == 1
+        });
+        exchange_on(&mut a, &mut b, &mut lane, &mut reader, 64..128);
+
+        drop((lane, reader));
+        for driver in [&mut a, &mut b] {
+            let shutdown = driver.close_network().unwrap();
+            assert!(shutdown.agents_stopped, "{mode:?}");
+            assert!(shutdown.failures.is_empty() && shutdown.late.is_empty());
+            assert!(shutdown.endpoints_retired >= 1, "{mode:?}");
+            assert_eq!(shutdown.endpoints_dropped, 0, "{mode:?}");
+        }
+        drop((a, b));
+        for call in [Call::Join, Call::Reset, Call::Reopen] {
+            assert_eq!(calls[0].threads(call), [conductor], "{mode:?} {call:?}");
+        }
+        for calls in &calls {
+            for call in [
+                Call::Open,
+                Call::Retire,
+                Call::DropEndpoint,
+                Call::DropBackend,
+            ] {
+                assert_eq!(calls.threads(call), [conductor], "{mode:?} {call:?}");
+            }
+            let agents = [AgentKind::Sender, AgentKind::Receiver].map(|agent| {
+                let used = calls.threads(Call::Use(agent));
+                assert_eq!(used.len(), 1, "{mode:?} {agent:?}");
+                assert_eq!(calls.threads(Call::OpenSeat(agent)), used);
+                assert_eq!(calls.threads(Call::Close(agent)), used);
+                used[0]
+            });
+            assert_eq!(agents[0] == conductor, mode == ThreadingMode::Shared);
+            assert_eq!(agents[0] != agents[1], mode == ThreadingMode::Dedicated);
+        }
+    }
+}
+
+/// A constructor that fails drops the backend before it returns, on the
+/// thread of its caller. Without a network it says so.
+#[test]
+fn a_failed_constructor_drops_the_backend() {
+    let me = std::thread::current().id();
+    let mut late = config(ThreadingMode::Dedicated);
+    late.network
+        .as_mut()
+        .unwrap()
+        .stream_defaults
+        .publication_linger = u64::MAX;
+    for (config, expected) in [
+        (DriverConfig::default(), DriverError::BackendWithoutNetwork),
+        (late, DriverError::InvalidConfig),
+    ] {
+        let backend = OsLocal::os();
+        let calls = backend.calls.clone();
+        assert_eq!(over(backend, config).unwrap_err(), expected);
+        assert_eq!(calls.threads(Call::DropBackend), [me], "{expected:?}");
+    }
+    let text = DriverError::BackendWithoutNetwork.to_string();
+    assert!(text.contains("a backend was given") && text.contains("the network is off"));
+}
+
+/// The same two failures, and a stream from end to end, of drivers whose
+/// streams live in shared regions.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_ipc_driver_takes_a_backend() {
+    use karyos_sys::term_bytes::SharedTerms;
+
+    let over = |name: &str, backend, config, hellos| {
+        let dir = std::env::temp_dir().join(format!("karyos-ab-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
+        let ipc = crate::admission::IpcConfig {
+            max_pending_hellos: hellos,
+            ..ipc_config(&dir)
+        };
+        let made = EmbeddedDriver::<SharedTerms, OsLocal>::with_ipc_backend(
+            config,
+            ipc,
+            Box::new(SystemClock::new()),
+            backend,
+        );
+        (made, dir)
+    };
+    let me = std::thread::current().id();
+    for (config, hellos, expected) in [
+        (
+            DriverConfig::default(),
+            2,
+            DriverError::BackendWithoutNetwork,
+        ),
+        (config(ThreadingMode::Shared), 0, DriverError::InvalidConfig),
+    ] {
+        let backend = OsLocal::os();
+        let calls = backend.calls.clone();
+        let (made, dir) = over("refused", backend, config, hellos);
+        assert_eq!(made.unwrap_err(), expected);
+        assert_eq!(calls.threads(Call::DropBackend), [me], "{expected:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let (a, a_dir) = over("a", OsLocal::os(), config(ThreadingMode::Shared), 2);
+    let (b, b_dir) = over("b", OsLocal::os(), config(ThreadingMode::Shared), 2);
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    let (publication, image) = connected(&mut a, &mut b, true, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    exchange(&mut a, &mut b, &publication, &mut reader, 64);
+    drop((reader, a, b));
+    for dir in [a_dir, b_dir] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn ipc_config(dir: &std::path::Path) -> crate::admission::IpcConfig {
+    let timeout = 5_000_000_000;
+    crate::admission::IpcConfig {
+        dir: dir.to_path_buf(),
+        max_pending_hellos: 2,
+        hello_timeout: timeout,
+        max_outbound_per_client: 8,
+        fetch_deadline: timeout,
+        max_exports_per_client: 16,
+        max_fetches_per_client: 4,
+        max_regions_per_fetch: 4,
+        max_fetch_bytes: 1 << 30,
+        max_tools: crate::admission::DEFAULT_MAX_TOOLS,
+        client_send_buffer: None,
+    }
+}
+
+/// A multicast channel whose two paths have addresses for documentation
+/// (RFC 5737), which no host has.
+fn unknown_paths() -> UdpConfig {
+    let path = |last| Interface::Address(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)));
+    UdpConfig {
+        destination: Destination::Multicast {
+            group: SocketAddr::from(([239, 255, 0, 1], free_port())),
+            ttl: Some(0),
+        },
+        interface: None,
+        paths: vec![path(1), path(2)],
+        ..channel(ANY_PORT, true)
+    }
+}
+
+/// The backend says at the start whether it isolates paths.
+#[test]
+fn the_backend_says_whether_it_isolates_paths() {
+    for isolates in [false, true] {
+        let mut backend = OsLocal::os();
+        backend.isolates = isolates;
+        let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+        assert_eq!(driver.net.as_ref().unwrap().paths_isolated(), isolates);
+        if !isolates {
+            let refused = driver.add_network_subscription(10, &unknown_paths());
+            assert_eq!(refused.unwrap_err(), DriverError::UnsupportedChannel);
+        }
+    }
+}
+
+/// A refusal of the operating system's names the address it does not know,
+/// but over the default backend it stays as it was.
+#[test]
+fn a_refused_path_names_the_address_that_the_system_does_not_know() {
+    use crate::net::subscribe::path_refusal;
+
+    let refused = DriverError::UnsupportedChannel;
+    let unknown = DriverError::UnknownInterface {
+        interface: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+    };
+    let mut channel = unknown_paths();
+    assert_eq!(path_refusal::<OsLocal>(&channel, refused), unknown);
+    assert_eq!(path_refusal::<DefaultBackend>(&channel, refused), refused);
+    channel.paths = vec![
+        Interface::Address(LOOPBACK),
+        Interface::Address(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+    ];
+    assert_eq!(path_refusal::<OsLocal>(&channel, refused), refused);
+
+    // Only Linux looks the interfaces up.
+    #[cfg(target_os = "linux")]
+    {
+        let mut backend = OsLocal::os();
+        backend.isolates = true;
+        let mut driver = over(backend, config(ThreadingMode::Shared)).unwrap();
+        let answer = driver.add_network_subscription(10, &unknown_paths());
+        assert_eq!(answer.unwrap_err(), unknown);
+        let answer = driver.add_network_publication(aggregate(11, 3, 1), &unknown_paths());
+        assert_eq!(answer.unwrap_err(), unknown);
+    }
+}
+
+/// `Debug` asks nothing of the backend, which has none here, and shows
+/// nothing of it.
+#[test]
+fn a_driver_is_debug_over_any_backend() {
+    fn debug<B: Backend>(
+        driver: &EmbeddedDriver<HeapTerms, B>,
+        shutdown: &NetworkShutdown<HeapTerms, B>,
+    ) -> String {
+        format!("{driver:?} {shutdown:?}")
+    }
+    let mut driver = over(OsLocal::os(), config(ThreadingMode::Dedicated)).unwrap();
+    let shutdown = driver.close_network().unwrap();
+    let text = debug(&driver, &shutdown);
+    assert!(text.contains("EmbeddedDriver {") && text.contains("NetworkShutdown {"));
+    assert!(
+        !text.contains("Local") && !text.contains("Sockets"),
+        "{text}"
+    );
+}
+
+/// The driver over halves that are not `Send` is not `Send` (ADR-0145 rule
+/// 4): with it, the last line would name two impls and not compile.
+#[test]
+fn a_driver_over_halves_that_are_not_send_is_not_send() {
+    trait Ambiguous<A> {
+        fn once() {}
+    }
+    struct IsSend;
+    impl<T> Ambiguous<()> for T {}
+    impl<T: Send> Ambiguous<IsSend> for T {}
+    <LocalDriver as Ambiguous<_>>::once();
+}
+
+/// The methods of the driver are there over any backend: one of each `impl`
+/// block that has one for this module. A block without `B` still compiles
+/// and is there for the default backend only, so the sources are read too.
+#[test]
+fn every_method_of_the_driver_is_there_over_any_backend() {
+    let _ = LocalDriver::set_network_trace_hook;
+    let _ = LocalDriver::deregister_guard_sender;
+    let _ = LocalDriver::recording_reader;
+    let _ = LocalDriver::generations;
+    let _ = LocalDriver::connect;
+    let _ = LocalDriver::fences_pending;
+    let _ = LocalDriver::finish_replay;
+    #[cfg(target_os = "linux")]
+    let _ = LocalDriver::held_hellos;
+    let _ = LocalDriver::ipc_stream;
+    let _ = LocalDriver::network_image;
+    let _ = LocalDriver::network_subscription_address;
+    let _ = LocalDriver::add_network_publication;
+    let _ = LocalDriver::wire_key_counters;
+    let _ = LocalDriver::add_image_aggregate;
+    let _ = LocalDriver::do_work;
+
+    // The constructors of the default backend, and nothing else.
+    let allowed = ["EmbeddedDriver<HeapTerms>", "EmbeddedDriver<SharedTerms>"];
+    let mut blocks = 0;
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src"
+    ))];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            for part in source.split("\nimpl").skip(1) {
+                let head = part.split('{').next().unwrap().trim();
+                let Some((_, driver)) = head.split_once("EmbeddedDriver") else {
+                    continue;
+                };
+                blocks += 1;
+                if !driver.ends_with(", B>") {
+                    found.push(format!("EmbeddedDriver{driver}"));
+                }
+            }
+        }
+    }
+    found.sort();
+    assert_eq!(found, allowed, "a block for the default backend only");
+    assert!(blocks >= 18, "{blocks}");
+}

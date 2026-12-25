@@ -19,8 +19,10 @@ use karyos_io::backend::{
     FlushRequest, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, RxHandler,
     RxOutcome, SenderGate, TxBackend, TxQueueConfig, TxQueueId, TxReport,
 };
+use karyos_io::sockets::OsSocket;
+use karyos_io::sockets::backend::{Sockets, SocketsHeld};
 use karyos_io::sockets::endpoint::{SocketsConfig, SocketsRx, SocketsTx};
-use karyos_io::sockets::ops::Errno;
+use karyos_io::sockets::ops::{Errno, SocketOps};
 use karyos_io::sockets::scripted::default_probes;
 
 use super::super::endpoints::{EndpointError, EndpointEvent, Endpoints};
@@ -30,7 +32,7 @@ use crate::agents::test_backend::scripted;
 
 /// A call that the backend, a seat or a half got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Call {
+pub(crate) enum Call {
     Open,
     Join,
     Reset,
@@ -47,7 +49,7 @@ enum Call {
 
 /// The calls so far, each once with its thread, in the order of the first.
 #[derive(Debug, Clone, Default)]
-struct Calls(Arc<Mutex<Vec<(Call, ThreadId)>>>);
+pub(crate) struct Calls(Arc<Mutex<Vec<(Call, ThreadId)>>>);
 
 impl Calls {
     fn note(&self, call: Call) {
@@ -59,7 +61,7 @@ impl Calls {
     }
 
     /// The threads that made `call`.
-    fn threads(&self, call: Call) -> Vec<ThreadId> {
+    pub(crate) fn threads(&self, call: Call) -> Vec<ThreadId> {
         let calls = self.0.lock().unwrap();
         let of_call = calls.iter().filter(|(made, _)| *made == call);
         of_call.map(|(_, thread)| *thread).collect()
@@ -71,11 +73,12 @@ const REFUSED: OpenError = OpenError::Os {
     errno: 5,
 };
 
-/// Scripted sockets behind seats and halves of its own.
-#[derive(Debug)]
-struct Local {
-    sockets: Scripted,
-    calls: Calls,
+/// Sockets, scripted ones unless named, behind seats and halves of its own.
+pub(crate) struct Local<O: SocketOps = S> {
+    sockets: Sockets<O>,
+    pub(crate) calls: Calls,
+    /// The answer of [`Backend::isolates_paths`].
+    pub(crate) isolates: bool,
     /// The seat that does not open.
     refuse: Option<AgentKind>,
     /// The call that answers [`Progress::NotYet`].
@@ -84,15 +87,29 @@ struct Local {
 
 impl Local {
     fn new() -> Self {
+        Self::over(scripted())
+    }
+}
+
+impl Local<OsSocket> {
+    /// Over the operating system's sockets.
+    pub(crate) fn os() -> Self {
+        Self::over(Sockets::default())
+    }
+}
+
+impl<O: SocketOps + Send + 'static> Local<O> {
+    fn over(sockets: Sockets<O>) -> Self {
         Self {
-            sockets: scripted(),
+            sockets,
             calls: Calls::default(),
+            isolates: false,
             refuse: None,
             busy: None,
         }
     }
 
-    fn seats(&self, seats: Seats<Scripted>) -> Seats<Self> {
+    fn seats(&self, seats: Seats<Sockets<O>>) -> Seats<Self> {
         Seats {
             tx: LocalSeat {
                 half: seats.tx,
@@ -109,28 +126,28 @@ impl Local {
     }
 }
 
-impl Drop for Local {
+impl<O: SocketOps> Drop for Local<O> {
     fn drop(&mut self) {
         self.calls.note(Call::DropBackend);
     }
 }
 
 /// What the table keeps of an endpoint.
-struct LocalEndpoint {
-    held: <Scripted as Backend>::Endpoint,
+pub(crate) struct LocalEndpoint<O: SocketOps> {
+    held: SocketsHeld<O>,
     calls: Calls,
 }
 
-impl Drop for LocalEndpoint {
+impl<O: SocketOps> Drop for LocalEndpoint<O> {
     fn drop(&mut self) {
         self.calls.note(Call::DropEndpoint);
     }
 }
 
-impl Backend for Local {
-    type Endpoint = LocalEndpoint;
-    type TxSeat = LocalSeat<SocketsTx<S>>;
-    type RxSeat = LocalSeat<SocketsRx<S>>;
+impl<O: SocketOps + Send + 'static> Backend for Local<O> {
+    type Endpoint = LocalEndpoint<O>;
+    type TxSeat = LocalSeat<SocketsTx<O>>;
+    type RxSeat = LocalSeat<SocketsRx<O>>;
 
     fn open(
         &mut self,
@@ -149,8 +166,8 @@ impl Backend for Local {
     fn join(
         &mut self,
         endpoint: &mut Self::Endpoint,
-        tx: Box<SocketsTx<S>>,
-        rx: Box<SocketsRx<S>>,
+        tx: Box<SocketsTx<O>>,
+        rx: Box<SocketsRx<O>>,
     ) -> Result<(), OpenError> {
         self.calls.note(Call::Join);
         self.sockets.join(&mut endpoint.held, tx, rx)
@@ -189,9 +206,13 @@ impl Backend for Local {
         }
         self.sockets.retire(&mut endpoint.held, report)
     }
+
+    fn isolates_paths(&self) -> bool {
+        self.isolates
+    }
 }
 
-struct LocalSeat<H> {
+pub(crate) struct LocalSeat<H> {
     half: Box<H>,
     calls: Calls,
     refuse: bool,
@@ -199,21 +220,21 @@ struct LocalSeat<H> {
 
 /// An open half. Its `Rc` keeps it on the thread that opened it, which the
 /// compiler checks wherever an agent holds one.
-struct LocalHalf<H> {
+pub(crate) struct LocalHalf<H> {
     half: Box<H>,
     calls: Rc<Calls>,
 }
 
 /// The agent that holds a half.
-trait Side: Send + 'static {
+pub(crate) trait Side: Send + 'static {
     const AGENT: AgentKind;
 }
 
-impl Side for SocketsTx<S> {
+impl<O: SocketOps + Send + 'static> Side for SocketsTx<O> {
     const AGENT: AgentKind = AgentKind::Sender;
 }
 
-impl Side for SocketsRx<S> {
+impl<O: SocketOps + Send + 'static> Side for SocketsRx<O> {
     const AGENT: AgentKind = AgentKind::Receiver;
 }
 
@@ -245,8 +266,8 @@ impl<H: Side> LocalHalf<H> {
     }
 }
 
-impl TxBackend for LocalHalf<SocketsTx<S>> {
-    type Frame<'a> = <SocketsTx<S> as TxBackend>::Frame<'a>;
+impl<O: SocketOps + Send + 'static> TxBackend for LocalHalf<SocketsTx<O>> {
+    type Frame<'a> = <SocketsTx<O> as TxBackend>::Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
         self.used().claim_tx(queue, len)
@@ -278,7 +299,7 @@ impl TxBackend for LocalHalf<SocketsTx<S>> {
     }
 }
 
-impl TxHalf for LocalHalf<SocketsTx<S>> {
+impl<O: SocketOps + Send + 'static> TxHalf for LocalHalf<SocketsTx<O>> {
     fn capabilities(&self) -> &CapabilitySnapshot {
         self.half.capabilities()
     }
@@ -313,13 +334,13 @@ impl TxHalf for LocalHalf<SocketsTx<S>> {
     }
 }
 
-impl RxBackend for LocalHalf<SocketsRx<S>> {
+impl<O: SocketOps + Send + 'static> RxBackend for LocalHalf<SocketsRx<O>> {
     fn poll_rx<H: RxHandler>(&mut self, budget: Budget, handler: &mut H) -> RxOutcome {
         self.used().poll_rx(budget, handler)
     }
 }
 
-impl RxHalf for LocalHalf<SocketsRx<S>> {
+impl<O: SocketOps + Send + 'static> RxHalf for LocalHalf<SocketsRx<O>> {
     fn capabilities(&self) -> &CapabilitySnapshot {
         self.half.capabilities()
     }

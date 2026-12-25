@@ -32,6 +32,7 @@ use karyos_client::{
     ClientConcurrentPublication, ClientPublication, ClientSubscription, ConflatedSubscription,
     GenerationLink, MessageLimit,
 };
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::cnc::{
     CloseReason, Event as DriverEvent, MAX_RESPONSE_LENGTH, StreamId, StreamKey,
 };
@@ -60,6 +61,7 @@ use crate::counters::{DriverCounters, Event, TYPE_EVENTS};
 use crate::error::{DriverError, WalkerUnavailable};
 use crate::generations::{Cutover, Member, MemberKind, Retained};
 use crate::guards::GuardHandle;
+use crate::net::DefaultBackend;
 
 /// The term backing of a driver's streams (`quantstratum-docs:
 /// karyos/design/ipc-data-path.md`, Terms in the types): heap words for an
@@ -73,6 +75,7 @@ impl StreamTerms for HeapTerms {}
 impl StreamTerms for SharedTerms {}
 
 pub(crate) mod sealed {
+    use karyos_io::backend::driver::Backend;
     use karyos_sys::log_buffer::{ConflationShape, LogBuffer, LogBufferConfig};
     use karyos_sys::term::Generation;
     use karyos_sys::term_bytes::TermBytes;
@@ -96,8 +99,8 @@ pub(crate) mod sealed {
     pub trait Create: Sized {
         /// A log buffer of `generation` for `config`, carrying the shape of
         /// the stream's conflation table, if it has one.
-        fn create(
-            driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -124,8 +127,8 @@ pub(crate) mod sealed {
     }
 
     impl Create for karyos_sys::term_bytes::HeapTerms {
-        fn create(
-            _driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            _driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -151,8 +154,8 @@ pub(crate) mod sealed {
 
     #[cfg(target_os = "linux")]
     impl Create for karyos_sys::term_bytes::SharedTerms {
-        fn create(
-            driver: &mut EmbeddedDriver<Self>,
+        fn create<B: Backend>(
+            driver: &mut EmbeddedDriver<Self, B>,
             config: LogBufferConfig,
             generation: Generation,
             conflation: Option<ConflationShape>,
@@ -1416,8 +1419,13 @@ impl std::fmt::Debug for RetireAnnounceProbe {
 }
 
 /// Owns streams and clients and runs conductor duty on demand.
-#[derive(Debug)]
-pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
+///
+/// `B`, the backend of its network, is unstable until R-CORE-26. A driver that
+/// names none runs over the operating system's sockets ([`DefaultBackend`]);
+/// [`with_backend`](EmbeddedDriver::with_backend) takes another one
+/// (ADR-0145). An `impl` block names `B` unless it is for the default backend
+/// only.
+pub struct EmbeddedDriver<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     pub(crate) id: u64,
     /// The random 128-bit `driver_id` of SPEC.md §4, drawn at start and
     /// again after each VM generation change (ADR-0114 section 10).
@@ -1542,7 +1550,7 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
     /// the same words until its last outcome record is written.
     pub(crate) binding_exports: Vec<(u64, Arc<crate::shared_words::Words>)>,
     /// The network agents and their tables, when configured.
-    pub(crate) net: Option<crate::net::Network<T>>,
+    pub(crate) net: Option<crate::net::Network<T, B>>,
     /// Each guard's word gauge (M4).
     guard_cells: crate::guards::GuardCells,
     /// Each guard's close acknowledgement gauges (M4b).
@@ -1593,7 +1601,19 @@ pub struct EmbeddedDriver<T: StreamTerms = HeapTerms> {
 /// stream registration, kept across mapping cutovers.
 pub const FIRST_INCARNATION: u64 = 1;
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> std::fmt::Debug for EmbeddedDriver<T, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedDriver")
+            .field("id", &self.id)
+            .field("streams", &self.streams.len())
+            .field("clients", &self.clients.len())
+            .field("terminal", &self.terminal)
+            .field("net", &self.net)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// Exposes the lanes of an installed image as the lane streams of one
     /// aggregate, named by its registration (`quantstratum-docs:
     /// karyos/design/per-source-images.md`, D2-1; wiring note W-e, W3).
@@ -1752,7 +1772,32 @@ impl EmbeddedDriver<HeapTerms> {
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
     ) -> Result<Self, DriverError> {
-        Self::build(config, clock, None)
+        Self::build(config, clock, None, DefaultBackend::default)
+    }
+}
+
+impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
+    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_clock`] over
+    /// `backend`, which opens the endpoints of the network (ADR-0145).
+    ///
+    /// The driver uses and drops `backend` on the thread that owns the
+    /// driver, and a call that fails drops it before it returns. A driver
+    /// whose backend, endpoints or halves are not `Send` is not `Send`
+    /// either.
+    ///
+    /// # Errors
+    ///
+    /// As [`EmbeddedDriver::with_config`], and
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    pub fn with_backend(
+        config: DriverConfig,
+        clock: Box<dyn MonotonicClock>,
+        backend: B,
+    ) -> Result<Self, DriverError> {
+        if config.network.is_none() {
+            return Err(DriverError::BackendWithoutNetwork);
+        }
+        Self::build(config, clock, None, move || backend)
     }
 }
 
@@ -1774,16 +1819,39 @@ impl EmbeddedDriver<SharedTerms> {
         ipc: crate::admission::IpcConfig,
         clock: Box<dyn MonotonicClock>,
     ) -> Result<Self, DriverError> {
-        Self::build(config, clock, Some(ipc))
+        Self::build(config, clock, Some(ipc), DefaultBackend::default)
     }
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+#[cfg(target_os = "linux")]
+impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
+    /// Unstable until R-CORE-26. [`EmbeddedDriver::with_ipc`] over
+    /// `backend`, which it takes as [`EmbeddedDriver::with_backend`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`EmbeddedDriver::with_ipc`], and
+    /// [`DriverError::BackendWithoutNetwork`] when `config` has no network.
+    pub fn with_ipc_backend(
+        config: DriverConfig,
+        ipc: crate::admission::IpcConfig,
+        clock: Box<dyn MonotonicClock>,
+        backend: B,
+    ) -> Result<Self, DriverError> {
+        if config.network.is_none() {
+            return Err(DriverError::BackendWithoutNetwork);
+        }
+        Self::build(config, clock, Some(ipc), move || backend)
+    }
+}
+
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     fn build(
         config: DriverConfig,
         clock: Box<dyn MonotonicClock>,
         #[cfg(target_os = "linux")] ipc: Option<crate::admission::IpcConfig>,
         #[cfg(not(target_os = "linux"))] ipc: Option<core::convert::Infallible>,
+        backend: impl FnOnce() -> B,
     ) -> Result<Self, DriverError>
     where
         T: 'static,
@@ -2049,7 +2117,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 .network
                 .as_ref()
                 .zip(network_cells)
-                .map(|(network, cells)| crate::net::Network::start(network, cells))
+                .map(|(network, cells)| crate::net::Network::start(network, cells, backend()))
                 .transpose()?,
         })
     }
@@ -6723,7 +6791,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// the driver does the same, then joins any agent thread that did not
     /// stop in time (blocking: such a thread exits once its rings are
     /// gone), so none is ever detached.
-    pub fn close_network(&mut self) -> Option<crate::net::NetworkShutdown<T>> {
+    pub fn close_network(&mut self) -> Option<crate::net::NetworkShutdown<T, B>> {
         let net = self.net.as_mut()?;
         // An image still asked for at the close is refused: no region or
         // memory is spent on a network that stops.

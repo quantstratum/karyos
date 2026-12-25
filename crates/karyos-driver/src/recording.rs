@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use karyos_client::GenerationLink;
 use karyos_client::link::{Lease, LeaseEnd};
+use karyos_io::backend::driver::Backend;
 use karyos_sys::SysError;
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{DEFAULT_CORRUPT_RETRIES, Role, SenderRead};
@@ -105,7 +106,7 @@ pub struct RecordingLease {
     _lease: Lease,
 }
 
-impl<T: StreamTerms> EmbeddedDriver<T> {
+impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// A recording's reader of `stream`'s log, admitted as `role`:
     /// [`Role::Required`], with its spare-slot reservation, bounds the
     /// publisher as the network sender's readers do (a `required`

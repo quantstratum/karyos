@@ -2997,7 +2997,6 @@ type RunOutput<B, T> = (
 type ThreadResult<B, T> = Option<RunOutput<B, T>>;
 
 /// One runner thread: the agents it drives and its state cell.
-#[derive(Debug)]
 struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
     kinds: Vec<AgentKind>,
     state: Arc<AtomicU8>,
@@ -3008,7 +3007,6 @@ struct AgentThread<B: Backend, T: StreamTerms = HeapTerms> {
 ///
 /// Dropping it without [`AgentRunner::stop`] asks the agents to stop and does
 /// not wait: each thread ends after its cycle and closes its halves itself.
-#[derive(Debug)]
 pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
     threads: Vec<AgentThread<B, T>>,
     stops: [Arc<AtomicBool>; 2],
@@ -3016,7 +3014,6 @@ pub struct AgentRunner<B: Backend, T: StreamTerms = HeapTerms> {
 }
 
 /// Why [`AgentRunner::start`] failed. The agents come back, unstarted.
-#[derive(Debug)]
 pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
     /// What failed.
     pub error: AgentError,
@@ -3025,7 +3022,6 @@ pub struct StartError<B: Backend, T: StreamTerms = HeapTerms> {
 }
 
 /// What [`AgentRunner::stop`] got back.
-#[derive(Debug)]
 pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// The sender agent, unless its thread is late or lost it.
     pub sender: Option<SenderAgent<B, T>>,
@@ -3039,6 +3035,52 @@ pub struct Stopped<B: Backend, T: StreamTerms = HeapTerms> {
     /// Threads still running after the timeout, for the conductor to wait
     /// on or abandon.
     pub late: Vec<LateAgent<B, T>>,
+}
+
+// `Debug` by hand: a backend need not have it.
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for AgentRunner<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRunner")
+            .field(
+                "threads",
+                &self
+                    .threads
+                    .iter()
+                    .map(|thread| &thread.kinds)
+                    .collect::<Vec<_>>(),
+            )
+            .field("stop_timeout", &self.stop_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for StartError<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartError")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for Stopped<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stopped")
+            .field("sender", &self.sender.is_some())
+            .field("receiver", &self.receiver.is_some())
+            .field("halves", &self.halves)
+            .field("failures", &self.failures)
+            .field("late", &self.late)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend, T: StreamTerms> std::fmt::Debug for LateAgent<B, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LateAgent")
+            .field("kinds", &self.thread.kinds)
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<B: Backend, T: StreamTerms> Default for Stopped<B, T> {
@@ -3090,7 +3132,6 @@ impl<B: Backend, T: StreamTerms> Stopped<B, T> {
 }
 
 /// A runner thread that did not stop within the timeout.
-#[derive(Debug)]
 pub struct LateAgent<B: Backend, T: StreamTerms = HeapTerms> {
     thread: AgentThread<B, T>,
 }
@@ -3310,4 +3351,4 @@ fn run<B: Backend, T: StreamTerms, I: IdleStrategy>(
 #[cfg(test)]
 pub(crate) mod test_backend;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

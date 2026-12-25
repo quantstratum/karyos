@@ -55,7 +55,7 @@
 use karyos_sys::frame::Lane;
 use std::net::{IpAddr, SocketAddr};
 
-use karyos_io::backend::driver::EndpointRequest;
+use karyos_io::backend::driver::{Backend, EndpointRequest};
 use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::backend::Sockets;
 use karyos_io::sockets::endpoint::{CapabilitySet, InterfaceSel, MulticastConfig};
@@ -287,25 +287,24 @@ impl Default for NetworkStreamDefaults {
     }
 }
 
-/// The backend of the network until it is a parameter (step 5 of ADR-0145):
-/// the operating system's sockets.
-type NetBackend = Sockets<OsSocket>;
+/// Unstable until R-CORE-26. The backend of a driver that names none
+/// (ADR-0145 rule 1): the operating system's sockets.
+pub type DefaultBackend = Sockets<OsSocket>;
 
 /// Where the agents are.
-#[derive(Debug)]
-enum Agents<T: StreamTerms> {
+enum Agents<T: StreamTerms, B: Backend> {
     /// On the conductor's thread.
-    Shared(Box<NetworkAgents<NetBackend, T>>),
+    Shared(Box<NetworkAgents<B, T>>),
     /// On their own threads.
-    Threads(AgentRunner<NetBackend, T>),
+    Threads(AgentRunner<B, T>),
     /// Stopped and reclaimed.
     Closed,
 }
 
-/// What closing the network left behind.
-#[derive(Debug)]
+/// What closing the network left behind. `B`, the backend of the network, is
+/// unstable until R-CORE-26.
 #[non_exhaustive]
-pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
+pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     /// Endpoints retired cleanly.
     pub endpoints_retired: usize,
     /// The other endpoints open at the close: one that lacked a half that an
@@ -317,7 +316,7 @@ pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
     pub failures: Vec<AgentError>,
     /// Threads that did not stop within `stop_timeout`; they still own
     /// their agents and can be joined.
-    pub late: Vec<LateAgent<NetBackend, T>>,
+    pub late: Vec<LateAgent<B, T>>,
     /// Whether every agent that was handed back saw its stop flag.
     pub agents_stopped: bool,
     /// Guard senders of network publications deregistered with the close,
@@ -325,7 +324,20 @@ pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
     pub guard_senders_released: usize,
 }
 
-impl<T: StreamTerms> Default for NetworkShutdown<T> {
+impl<T: StreamTerms, B: Backend> std::fmt::Debug for NetworkShutdown<T, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkShutdown")
+            .field("endpoints_retired", &self.endpoints_retired)
+            .field("endpoints_dropped", &self.endpoints_dropped)
+            .field("failures", &self.failures)
+            .field("late", &self.late)
+            .field("agents_stopped", &self.agents_stopped)
+            .field("guard_senders_released", &self.guard_senders_released)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: StreamTerms, B: Backend> Default for NetworkShutdown<T, B> {
     fn default() -> Self {
         Self {
             endpoints_retired: 0,
@@ -913,19 +925,18 @@ struct NetImage<T: StreamTerms> {
 }
 
 /// The conductor's network state.
-#[derive(Debug)]
-pub(crate) struct Network<T: StreamTerms = HeapTerms> {
+pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBackend> {
     // The halves and the agents stand before the endpoints, whose table has
     // the backend, so a network dropped without a close drops them first.
     /// Thread-local endpoint halves for [`Agents::Shared`] on the
     /// conductor's thread (ADR-0145 rule 4).
-    shared_halves: crate::agents::NetworkHalves<NetBackend>,
+    shared_halves: crate::agents::NetworkHalves<B>,
     /// The halves that the agents of this thread gave back at a failure, for
     /// the close to reclaim their endpoints (ADR-0145 rule 4).
-    returned_halves: Vec<(EndpointId, crate::agents::HalfBack<NetBackend>)>,
-    agents: Agents<T>,
-    links: AgentLinks<NetBackend, T>,
-    endpoints: Endpoints<NetBackend>,
+    returned_halves: Vec<(EndpointId, crate::agents::HalfBack<B>)>,
+    agents: Agents<T, B>,
+    links: AgentLinks<B, T>,
+    endpoints: Endpoints<B>,
     images: ImageTable<T>,
     /// The first agent that failed (DN-9), latched.
     failed: Option<AgentKind>,
@@ -1037,7 +1048,7 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// ([`Self::last_open_failure`]), so a test's failure names the bind.
     #[cfg(test)]
     last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
-    /// Whether the backend isolates redundant path sockets.
+    /// [`Backend::isolates_paths`], read once at the start.
     paths_isolated: bool,
     /// Channels with `paths` refused because they cannot be isolated.
     paths_refused: u64,
@@ -1066,7 +1077,31 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     wire: Option<wire::WireKeys>,
 }
 
+impl<T: StreamTerms, B: Backend> std::fmt::Debug for Network<T, B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Network")
+            .field("endpoints", &self.endpoints)
+            .field("publications", &self.publications.len())
+            .field("images", &self.net_images.len())
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
 impl<T: StreamTerms> Network<T> {
+    pub(crate) fn shared_tx_commitment(
+        &self,
+        endpoint: EndpointId,
+    ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
+        crate::agents::SenderAgent::<DefaultBackend, T>::tx_commitment(
+            &self.shared_halves.sender,
+            endpoint,
+        )
+    }
+}
+
+impl<T: StreamTerms, B: Backend> Network<T, B> {
     /// The agents of `config`, started in its threading mode (control
     /// path, at driver start).
     ///
@@ -1080,6 +1115,7 @@ impl<T: StreamTerms> Network<T> {
     pub(crate) fn start(
         config: &NetworkConfig,
         cells: (AgentCells, AgentCells),
+        backend: B,
     ) -> Result<Self, DriverError>
     where
         T: 'static,
@@ -1098,8 +1134,10 @@ impl<T: StreamTerms> Network<T> {
                 value: config.agents.max_destinations,
             });
         }
+        // Read once: the answer holds for the life of the value.
+        let paths_isolated = backend.isolates_paths();
         let (mut agents, links) =
-            network_agents_over::<NetBackend, T>(config.agents).map_err(|error| match error {
+            network_agents_over::<B, T>(config.agents).map_err(|error| match error {
                 AgentError::BarrierAckTimeout(bound) => DriverError::BarrierAckTimeout(bound),
                 AgentError::MaxDestinations { value } => DriverError::MaxDestinations { value },
                 _ => DriverError::InvalidConfig,
@@ -1116,7 +1154,7 @@ impl<T: StreamTerms> Network<T> {
         };
         Ok(Self {
             links,
-            endpoints: Endpoints::new(&config.agents, NetBackend::default()),
+            endpoints: Endpoints::new(&config.agents, backend),
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
             failed: None,
@@ -1197,7 +1235,7 @@ impl<T: StreamTerms> Network<T> {
             pin_data_ports: false,
             #[cfg(test)]
             last_open_failure: None,
-            paths_isolated: <OsSocket as karyos_io::sockets::ops::SocketOps>::isolates_paths(),
+            paths_isolated,
             paths_refused: 0,
             path_failures: 0,
             views: NetworkViewCounters::default(),
@@ -2136,7 +2174,7 @@ impl<T: StreamTerms> Network<T> {
     }
 
     /// Whether this driver can isolate the sockets of redundant paths
-    /// ([`SocketOps::isolates_paths`]); a channel with `paths` is refused
+    /// ([`Backend::isolates_paths`]); a channel with `paths` is refused
     /// while it cannot.
     /// Enters `channel`'s `nak-control` groups, one per path, into the
     /// driver's one control group table (owner item 8, karyos#654), all
@@ -4147,7 +4185,7 @@ impl<T: StreamTerms> Network<T> {
     /// Stops the agents, reclaims every endpoint and drains the image
     /// table at the network clock's reading (control path; at most once,
     /// later calls report nothing).
-    pub(crate) fn close(&mut self, lanes: &mut LaneSource<'_>) -> NetworkShutdown<T> {
+    pub(crate) fn close(&mut self, lanes: &mut LaneSource<'_>) -> NetworkShutdown<T, B> {
         let now = (self.clock)();
         let mut shutdown = NetworkShutdown::default();
         let mut stopped_halves = Vec::new();
@@ -4164,13 +4202,13 @@ impl<T: StreamTerms> Network<T> {
                 // failed agent is not run again.
                 if self.failed.is_none() {
                     if let Err(error) = guarded(AgentKind::Receiver, || {
-                        (&mut agents.receiver as &mut dyn Stop)
+                        (&mut agents.receiver as &mut dyn Stop<B>)
                             .cycle(&mut self.shared_halves.receiver, now)
                     }) {
                         shutdown.failures.push(error);
                     }
                     if let Err(error) = guarded(AgentKind::Sender, || {
-                        (&mut agents.sender as &mut dyn Stop)
+                        (&mut agents.sender as &mut dyn Stop<B>)
                             .cycle(&mut self.shared_halves.sender, now)
                     }) {
                         shutdown.failures.push(error);
@@ -4212,17 +4250,6 @@ impl<T: StreamTerms> Network<T> {
         self.release_guard_senders(!sender_late);
         self.end_reincarnations();
         shutdown
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shared_tx_commitment(
-        &self,
-        endpoint: EndpointId,
-    ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
-        crate::agents::SenderAgent::<NetBackend, T>::tx_commitment(
-            &self.shared_halves.sender,
-            endpoint,
-        )
     }
 
     /// Each endpoint's effective capabilities of its current epoch, and the
@@ -4564,7 +4591,7 @@ impl<T: StreamTerms> Network<T> {
 
     /// The links, for tests that talk to the agents directly.
     #[cfg(test)]
-    pub(crate) fn links(&self) -> &AgentLinks<NetBackend, T> {
+    pub(crate) fn links(&self) -> &AgentLinks<B, T> {
         &self.links
     }
 
@@ -4589,9 +4616,7 @@ impl<T: StreamTerms> Network<T> {
 
     /// The endpoint table, for tests.
     #[cfg(test)]
-    pub(crate) fn endpoints_mut(
-        &mut self,
-    ) -> (&mut Endpoints<NetBackend>, &AgentLinks<NetBackend, T>) {
+    pub(crate) fn endpoints_mut(&mut self) -> (&mut Endpoints<B>, &AgentLinks<B, T>) {
         (&mut self.endpoints, &self.links)
     }
 }
@@ -4625,8 +4650,8 @@ fn retire_aborted(entry: &mut NetPublication) -> bool {
 /// stale alias. The receiver keeps admitting the alias's controls (SMs
 /// and NAKs) through the linger. A full ring leaves the rest for the next
 /// cycle.
-fn post_removals<T: StreamTerms>(
-    links: &AgentLinks<NetBackend, T>,
+fn post_removals<T: StreamTerms, B: Backend>(
+    links: &AgentLinks<B, T>,
     publications: &mut [NetPublication],
     stale: &mut Stale<'_>,
     linger: u64,
@@ -4785,7 +4810,7 @@ pub(crate) fn supersede(frontier: &karyos_sys::submission_frontier::SubmissionFr
 }
 
 /// Applies the sender's answer about a publication.
-fn publication_answer<T: StreamTerms>(
+fn publication_answer<T: StreamTerms, B: Backend>(
     publications: &mut Vec<NetPublication>,
     send_endpoints: &mut [SendEndpoint],
     stale: &mut Stale<'_>,
@@ -4795,7 +4820,7 @@ fn publication_answer<T: StreamTerms>(
         &mut ScheduleViolations,
     ),
     (reincarnations, clock): (&mut [Reincarnation], fn() -> u64),
-    event: AgentEvent<NetBackend, T>,
+    event: AgentEvent<B, T>,
 ) {
     // Each tracked publication releases its guard sender once, and the
     // list holds one per tracked publication: it never grows past it.
@@ -5094,28 +5119,28 @@ fn publication_answer<T: StreamTerms>(
 }
 
 /// One duty cycle of either agent, for the final cycle of a close.
-trait Stop {
+trait Stop<B: Backend> {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<NetBackend>,
+        halves: &mut crate::agents::AgentHalves<B>,
         now: u64,
     ) -> Result<u32, AgentError>;
 }
 
-impl<T: StreamTerms> Stop for crate::agents::SenderAgent<NetBackend, T> {
+impl<T: StreamTerms, B: Backend> Stop<B> for crate::agents::SenderAgent<B, T> {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<NetBackend>,
+        halves: &mut crate::agents::AgentHalves<B>,
         now: u64,
     ) -> Result<u32, AgentError> {
         self.do_work(halves, now)
     }
 }
 
-impl<T: StreamTerms> Stop for crate::agents::ReceiverAgent<NetBackend, T> {
+impl<T: StreamTerms, B: Backend> Stop<B> for crate::agents::ReceiverAgent<B, T> {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<NetBackend>,
+        halves: &mut crate::agents::AgentHalves<B>,
         now: u64,
     ) -> Result<u32, AgentError> {
         self.do_work(halves, now)

@@ -250,7 +250,8 @@ pub enum DriverError {
     NetworkEndpoint,
     /// A path of a paired unicast paths channel names an interface address
     /// this host does not have (`EADDRNOTAVAIL` at its bind), refused at
-    /// channel admission (karyos#1043).
+    /// channel admission (karyos#1043). With a backend other than the default
+    /// one, also a path of any channel with `paths` that is refused.
     #[error("no interface of this host has address {interface}")]
     UnknownInterface {
         /// The path's interface address.
@@ -348,6 +349,11 @@ pub enum DriverError {
     /// A control-channel limit or size is invalid.
     #[error("invalid driver configuration")]
     InvalidConfig,
+    /// Unstable until R-CORE-26. `EmbeddedDriver::with_backend` or
+    /// `with_ipc_backend` got a configuration without a network
+    /// (`DriverConfig::network`), which would never use the backend.
+    #[error("invalid driver configuration: a backend was given, but the network is off")]
+    BackendWithoutNetwork,
     /// A `control-mode=dynamic` publication's registration settings are
     /// refused, the field at fault named (karyos#941 item 7).
     #[error(transparent)]

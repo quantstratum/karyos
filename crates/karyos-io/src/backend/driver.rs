@@ -10,8 +10,8 @@
 //! conductor's thread and gives a [`Seat`] for each half. A seat travels to
 //! the agent that will hold the half and opens it there, so a half need not
 //! be `Send`: [`TxHalf`] and [`RxHalf`] are the halves as the agents use
-//! them. The driver's agents and its endpoint table take any [`Backend`]; its
-//! network driver still names the sockets one.
+//! them. A driver is made over one [`Backend`], and over the sockets one when
+//! it names none.
 //!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
 //! change every item here, so an implementation pins the exact version of
@@ -73,10 +73,17 @@ pub trait Backend: 'static {
     /// Opens an endpoint for `request`, with the identity `instance`, which
     /// the driver never gives again.
     ///
+    /// [`Seats::capabilities`] name the bound address in `local`, never port
+    /// 0: receivers are told of it, and the driver compares it after a
+    /// [`reopen`](Self::reopen).
+    ///
     /// # Errors
     ///
     /// Returns an [`OpenError`]; nothing stays open then. An address that an
-    /// older half may still use is refused.
+    /// older half may still use is refused. An address in use is
+    /// [`OpenError::Os`] with `EADDRINUSE`
+    /// ([`OpenError::address_in_use`]), and nothing else is: only for that
+    /// error does the driver try a reopen again or call an add retryable.
     fn open(
         &mut self,
         request: &EndpointRequest,
@@ -162,6 +169,14 @@ pub trait Backend: 'static {
     /// Whether a datagram that arrives on the interface of one redundant
     /// path never reaches the endpoint of another. With `false`, the
     /// default, the driver refuses channels with redundant paths.
+    ///
+    /// The driver asks once, when it starts: the answer does not change
+    /// during the life of the value.
+    ///
+    /// `true` does not make the driver take the backend's word for the
+    /// addresses. For redundant paths and for an `etf` declaration it still
+    /// asks the operating system which interface has an address, and refuses
+    /// a channel whose address only the backend knows.
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
