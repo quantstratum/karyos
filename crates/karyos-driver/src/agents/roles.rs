@@ -10789,6 +10789,7 @@ impl<T: StreamTerms> SenderRole<T> {
         // (SPEC.md §4) until a receiver's SMs are live again.
         let mut changes = 0u64;
         for outbound in &mut self.publications {
+            outbound.refresh_targets(now);
             let alias = outbound.alias();
             // A confirmed binding on any of its paths keeps it live.
             let bound = self.bindings.iter().any(|binding| {
@@ -10813,10 +10814,12 @@ impl<T: StreamTerms> SenderRole<T> {
             // dead required slot included (design 9.2, 11.2; karyos#977).
             // A publication whose guard close has taken effect is also
             // silent (guards-and-abort.md, Trusted sockets; karyos#1483).
+            let is_established = established(&self.sessions, outbound);
             let silent = outbound.is_dynamic() || outbound_guard_closed(outbound);
+            let announcing = outbound.announces_destinations()
+                || (!is_established && outbound.destinations().is_some());
             for path in outbound.route_endpoints() {
-                self.sessions
-                    .set_announcing(path, alias, outbound.announces_destinations());
+                self.sessions.set_announcing(path, alias, announcing);
                 self.sessions.set_silent(path, alias, silent);
             }
         }
@@ -10841,10 +10844,19 @@ impl<T: StreamTerms> SenderRole<T> {
                     .filter(|outbound| outbound.destinations().is_some())
                     .map(|outbound| {
                         let mut targets = [None; super::data::MAX_MAX_DESTINATIONS];
-                        for (slot, address) in
-                            targets.iter_mut().zip(outbound.destinations_not_live())
-                        {
-                            *slot = Some(address);
+                        if !established(&self.sessions, outbound) {
+                            for (slot, address) in targets
+                                .iter_mut()
+                                .zip(outbound.destinations().into_iter().flatten())
+                            {
+                                *slot = Some(address);
+                            }
+                        } else {
+                            for (slot, address) in
+                                targets.iter_mut().zip(outbound.destinations_not_live())
+                            {
+                                *slot = Some(address);
+                            }
                         }
                         targets
                     });
@@ -10876,8 +10888,17 @@ impl<T: StreamTerms> SenderRole<T> {
             let endpoint = outbound.endpoint();
             if !established(&self.sessions, outbound) {
                 // Not served yet, but a guard close still applies (the
-                // close acknowledgement waits for it).
+                // close acknowledgement waits for it), and an endpoint
+                // already reopened in a new epoch clears its pending reset
+                // request (karyos#1594).
+                let epoch = halves.iter().find_map(|(held, half)| match half {
+                    Half::Tx(tx) if *held == endpoint => Some(tx.capabilities().epoch),
+                    _ => None,
+                });
                 if let Some(outbound) = self.publications.get_mut(index) {
+                    if let Some(epoch) = epoch {
+                        outbound.clear_reset_for_new_epoch(epoch);
+                    }
                     outbound.guard_tick(now);
                     promote_sessions(&mut self.sessions, &mut self.deferred_sessions, outbound);
                 }

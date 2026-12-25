@@ -1488,3 +1488,291 @@ fn test_multi_destination_isolation_tagged_stopped_optional_is_removed() {
     assert_eq!(removed[0].destination, addresses[0]);
     assert_eq!(removed[0].reason, RemovalReason::Slow);
 }
+
+/// #1594: a publisher with several destinations whose port moves at an
+/// endpoint reset (`occupy_ports_on_reset`) refreshes its targets while
+/// disconnected, announces to every destination again, causes no extra
+/// reset request by itself, and delivers to both reliable and unreliable
+/// destinations (plus one added after the move).
+#[test]
+fn publisher_with_destinations_recovers_from_port_move() {
+    use crate::agents::data::DestinationChange;
+
+    for reliable in [false, true] {
+        let mut a = driver(ThreadingMode::Shared);
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+        let (mut receivers, addresses) = receivers_on(2, reliable);
+        let (mut late_rx, late_addr) = receivers_on(1, reliable);
+        let (publication, images) = connect(
+            &mut a,
+            &mut receivers,
+            &destinations(&addresses, reliable),
+            &[],
+            None,
+        );
+        let (endpoint, alias) = a
+            .net
+            .as_ref()
+            .unwrap()
+            .publication_route(publication.registration())
+            .unwrap();
+        let mut r0 = receivers[0]
+            .subscribe_aggregate(&images[0], Role::Required)
+            .unwrap();
+        let mut r1 = receivers[1]
+            .subscribe_aggregate(&images[1], Role::Required)
+            .unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let mut sent = 0u32;
+        let mut seen = [0u32; 2];
+        let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .collect();
+        pump(&mut all, |_| {
+            while sent < 16 {
+                if matches!(
+                    lane.offer(&sent.to_le_bytes()).unwrap(),
+                    OfferOutcome::Accepted { .. }
+                ) {
+                    sent += 1;
+                } else {
+                    break;
+                }
+            }
+            for (reader, count) in [&mut r0, &mut r1].into_iter().zip(&mut seen) {
+                let _ = reader.poll(
+                    |bytes, _, _| {
+                        assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), *count);
+                        *count += 1;
+                    },
+                    BUDGET,
+                );
+            }
+            seen == [16, 16]
+        });
+
+        // Reset and move the publisher's port; verify it recovers, asks for
+        // no extra reset, and delivers the rest (with gap fill if reliable).
+        all[0]
+            .net
+            .as_ref()
+            .unwrap()
+            .links()
+            .sender
+            .post(|_reply| crate::agents::AgentCommand::ForceReset { endpoint, alias })
+            .unwrap();
+        pump(&mut all, |_drivers| {
+            while sent < 32 {
+                if matches!(
+                    lane.offer(&sent.to_le_bytes()).unwrap(),
+                    OfferOutcome::Accepted { .. }
+                ) {
+                    sent += 1;
+                } else {
+                    break;
+                }
+            }
+            for (reader, count) in [&mut r0, &mut r1].into_iter().zip(&mut seen) {
+                let _ = reader.poll(
+                    |bytes, _, _| {
+                        let val = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                        if reliable {
+                            assert_eq!(val, *count);
+                            *count += 1;
+                        } else if val >= *count {
+                            *count = val + 1;
+                        }
+                    },
+                    BUDGET,
+                );
+            }
+            if reliable {
+                seen == [32, 32]
+            } else {
+                seen[0] >= 32 && seen[1] >= 32
+            }
+        });
+        let counters = super::shared(&mut a).sender.counters();
+        assert!(counters.endpoints_moved >= 1, "reliable={reliable}");
+        assert!(
+            counters.reset_requests <= 1,
+            "reliable={reliable}: {:?}",
+            counters.reset_requests
+        );
+
+        // A destination added after the move also receives.
+        a.add_network_destination(&publication, late_addr[0])
+            .unwrap();
+        assert_eq!(
+            answer(&mut a, &mut receivers, &publication),
+            (late_addr[0], DestinationChange::Added)
+        );
+        let mut late_image = None;
+        let mut with_late: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .chain(late_rx.iter_mut())
+            .collect();
+        pump(&mut with_late, |drivers| {
+            late_image = drivers[3].network_image(10, 3);
+            late_image.is_some()
+        });
+        let mut r2 = late_rx[0]
+            .subscribe_aggregate(&late_image.unwrap(), Role::Required)
+            .unwrap();
+        let mut with_late: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .chain(late_rx.iter_mut())
+            .collect();
+        let mut late_seen = 0u32;
+        pump(&mut with_late, |_| {
+            while sent < 48 {
+                if matches!(
+                    lane.offer(&sent.to_le_bytes()).unwrap(),
+                    OfferOutcome::Accepted { .. }
+                ) {
+                    sent += 1;
+                } else {
+                    break;
+                }
+            }
+            let _ = r2.poll(|_, _, _| late_seen += 1, BUDGET);
+            late_seen >= 16
+        });
+    }
+}
+
+/// #1594: when the publisher pauses past the receivers' liveness timeout
+/// (`fast_driver`) and bindings expire while the sender still held targets
+/// as live, refreshing targets while disconnected lets announcements and
+/// traffic resume for every destination.
+#[test]
+fn publisher_with_destinations_recovers_after_liveness_lapse() {
+    let mut a = super::fast_driver(ThreadingMode::Shared);
+    let mut r0_drv = super::fast_driver(ThreadingMode::Shared);
+    let mut r1_drv = super::fast_driver(ThreadingMode::Shared);
+    for drv in [&mut r0_drv, &mut r1_drv] {
+        let _ = drv
+            .add_network_subscription(10, &channel(ANY_PORT, true))
+            .unwrap();
+    }
+    let addresses = [bound(&r0_drv, 10), bound(&r1_drv, 10)];
+    let mut receivers = [r0_drv, r1_drv];
+    let publication = a
+        .add_network_publication_with_destinations(
+            aggregate(10, 3, 1),
+            &destinations(&addresses, true),
+            None,
+            &[],
+        )
+        .unwrap();
+    let mut images = [None, None];
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        for (slot, rx) in images.iter_mut().zip(drivers.iter().skip(1)) {
+            if slot.is_none() {
+                *slot = rx.network_image(10, 3);
+            }
+        }
+        images.iter().all(Option::is_some)
+    });
+    drop(all);
+    let mut r0 = receivers[0]
+        .subscribe_aggregate(images[0].as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let mut r1 = receivers[1]
+        .subscribe_aggregate(images[1].as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    let mut sent = 0u32;
+    let mut seen = [0u32; 2];
+    pump(&mut all, |_| {
+        while sent < 8 {
+            if matches!(
+                lane.offer(&sent.to_le_bytes()).unwrap(),
+                OfferOutcome::Accepted { .. }
+            ) {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        for (reader, count) in [&mut r0, &mut r1].into_iter().zip(&mut seen) {
+            let _ = reader.poll(|_, _, _| *count += 1, BUDGET);
+        }
+        seen == [8, 8]
+    });
+
+    // Pause the publisher while pumping only receivers past fast_driver's
+    // liveness timeout so bindings expire while sender targets were live.
+    let lapse_until = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    while std::time::Instant::now() < lapse_until {
+        for rx in receivers.iter_mut() {
+            let _ = rx.do_work().unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // Resume pumping publisher and receivers: announcements resume, new
+    // images install after the liveness lapse, and both destinations
+    // receive new messages.
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    let old_regs = [
+        images[0].as_ref().unwrap().registration(),
+        images[1].as_ref().unwrap().registration(),
+    ];
+    let mut new_images = [None, None];
+    pump(&mut all, |drivers| {
+        for (slot, (rx, old_reg)) in new_images
+            .iter_mut()
+            .zip(drivers.iter().skip(1).zip(old_regs))
+        {
+            if slot.is_none()
+                && let Some(img) = rx.network_image(10, 3)
+                && img.registration() != old_reg
+            {
+                *slot = Some(img);
+            }
+        }
+        new_images.iter().all(Option::is_some)
+    });
+    drop(all);
+    drop(r0);
+    drop(r1);
+    let mut r0 = receivers[0]
+        .subscribe_aggregate(new_images[0].as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let mut r1 = receivers[1]
+        .subscribe_aggregate(new_images[1].as_ref().unwrap(), Role::Required)
+        .unwrap();
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    let mut resumed_seen = [0u32; 2];
+    pump(&mut all, |_| {
+        while sent < 16 {
+            if matches!(
+                lane.offer(&sent.to_le_bytes()).unwrap(),
+                OfferOutcome::Accepted { .. }
+            ) {
+                sent += 1;
+            } else {
+                break;
+            }
+        }
+        for (reader, count) in [&mut r0, &mut r1].into_iter().zip(&mut resumed_seen) {
+            let _ = reader.poll(|_, _, _| *count += 1, BUDGET);
+        }
+        resumed_seen[0] > 0 && resumed_seen[1] > 0
+    });
+}

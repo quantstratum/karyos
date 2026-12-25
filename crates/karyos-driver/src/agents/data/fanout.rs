@@ -1399,7 +1399,7 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Marks each target live when its member is: an active member bound
     /// to the target's address (MD-16).
-    fn refresh_targets(&mut self, now: u64) {
+    pub(crate) fn refresh_targets(&mut self, now: u64) {
         let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
         else {
             return;

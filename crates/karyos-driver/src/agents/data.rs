@@ -2535,6 +2535,16 @@ impl<T: StreamTerms> Outbound<T> {
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
     }
 
+    /// Clears a pending reset request once the endpoint has reopened in a
+    /// new epoch, before `open` / `open_targets` runs after establishment,
+    /// without changing `opened` so readers still rewind (karyos#1594).
+    pub(crate) fn clear_reset_for_new_epoch(&mut self, epoch: karyos_io::backend::BackendEpoch) {
+        if self.opened.is_some_and(|opened| opened != epoch) {
+            self.needs_reset = false;
+            self.reset_requested = None;
+        }
+    }
+
     /// Posts, through `post` (which says whether the request was posted),
     /// the reset request of each endpoint that needs one and is due in
     /// sender cycle `cycle` ([`Outbound::reset_request_due`]): the
