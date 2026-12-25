@@ -157,18 +157,20 @@ pub enum EndpointEvent {
     Reopened {
         /// The endpoint.
         endpoint: EndpointId,
-        /// TX items the reset returned.
+        /// TX items the reset reported ([`EndpointEvent::Returned`]).
         returned: u32,
     },
     /// A retirement finished: the socket is closed, the entry gone.
     Retired {
         /// The endpoint.
         endpoint: EndpointId,
-        /// TX items the retirement returned.
+        /// TX items the retirement reported ([`EndpointEvent::Returned`]).
         returned: u32,
     },
-    /// One TX item a reset or retirement returned, never sent: its report
-    /// entry, for the sender's outcome accounting (phase 7).
+    /// One TX item that a reset or a retirement reported: its report entry, for
+    /// the sender's outcome accounting (phase 7). It was never sent, or its
+    /// outcome is `Unknown`. An item that was sent, and whose release the
+    /// backend saw, is not here: its flush reported it.
     Returned {
         /// The endpoint.
         endpoint: EndpointId,

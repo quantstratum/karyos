@@ -109,6 +109,11 @@ pub trait Backend: 'static {
     /// in `report` with `ReturnReason::Reset`. The driver gives an empty
     /// report and empties it after every call.
     ///
+    /// An item that a flush reported `Submitted`, and whose release the backend
+    /// has seen by now, also after [`Seat::close`], was sent: no report has it
+    /// again. One without that evidence comes back as
+    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
+    ///
     /// # Errors
     ///
     /// Returns [`OpenError::HalvesNotJoined`] before the join,
@@ -243,9 +248,12 @@ pub trait Seat: Send + 'static {
     /// dropped without this call closes too and gives nothing back.
     ///
     /// After this call nobody asks a TX half for completions
-    /// ([`TxBackend::poll_completions`]) any more. What was still in flight
-    /// comes back in the report of [`Backend::reset`] or [`Backend::retire`],
-    /// and [`Progress::NotYet`] gives the device the time for it.
+    /// ([`TxBackend::poll_completions`]) any more. The backend looks for the
+    /// release of what was still in flight itself, in [`Backend::reset`] or
+    /// [`Backend::retire`], and [`Progress::NotYet`] gives the device the time
+    /// for it. A frame whose release is seen by then is not reported. Only one
+    /// without that evidence is, as
+    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
     ///
     /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
     /// live, and other threads can be receiving on them. The driver does not

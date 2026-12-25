@@ -773,7 +773,8 @@ pub enum TxItemOutcome {
     },
     /// Exposure unproven. The item leaves its queue, is never retried and
     /// its slot is quarantined until reset. Sockets produce it only after a
-    /// kernel result outside its documented range.
+    /// kernel result outside its documented range. A reset or a retirement
+    /// reports it for a submitted item whose release was never seen.
     Unknown,
 }
 

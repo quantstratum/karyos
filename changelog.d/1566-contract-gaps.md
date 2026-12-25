@@ -4,3 +4,6 @@
   free queue or port left for another endpoint. The driver takes it as final, not
   as `NetworkBusy`. Unstable until the backend contract has a version
   (R-CORE-26). (#1566)
+- The text of `Seat::close`, `Backend::reset` and `TxItemOutcome::Unknown` says
+  what a backend reports of the frames that were in flight at a close: only those
+  whose release it has not seen, as `Unknown`. (#1566)

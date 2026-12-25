@@ -750,6 +750,40 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
     }
 }
 
+/// A reset reports what was never sent and what may have been sent, and the
+/// event at its end counts both. A frame whose release the backend saw is in no
+/// report and in no count.
+#[test]
+fn a_reset_counts_the_items_that_it_reports() {
+    let unknown = TxEntry {
+        outcome: TxItemOutcome::Unknown,
+        ..unsent(2)
+    };
+    for owed in [vec![], vec![unknown], vec![unsent(1), unknown]] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let mut rig = Rig::new(backend);
+        let (id, _observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id));
+        device.lock().unwrap().owed.clone_from(&owed);
+        rig.ask(Call::Reset, id).unwrap();
+        let mut events = rig.turn(0);
+        events.push(rig.next());
+        let mut expected: Vec<_> = owed
+            .iter()
+            .map(|&entry| EndpointEvent::Returned {
+                endpoint: id,
+                entry,
+            })
+            .collect();
+        expected.push(EndpointEvent::Reopened {
+            endpoint: id,
+            returned: u32::try_from(owed.len()).unwrap(),
+        });
+        assert_eq!(events, expected);
+    }
+}
+
 /// A reopen that finds no free queue is not tried again, as one that finds its
 /// address in use is: the endpoint fails at once.
 #[test]
