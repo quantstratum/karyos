@@ -55,6 +55,12 @@ pub enum ErrorCode {
     /// is the aggregate registration and the report's time; the message
     /// names the lane.
     EtfLateDropReport = 12,
+    /// A network endpoint failed for good, for example because a reset could
+    /// not bind its address again (karyos#1567): its socket is closed, and
+    /// the publications and subscriptions on it send and receive nothing
+    /// there. The key is the endpoint's id; the message has the reason, the
+    /// address it was opened for and how many held it.
+    EndpointFailed = 13,
 }
 
 /// The agent that reported an error.
