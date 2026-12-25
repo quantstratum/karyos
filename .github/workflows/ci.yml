@@ -145,6 +145,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
+      # Notice generation runs `cargo metadata --offline --locked`, which
+      # needs every locked package in the registry cache, not only the
+      # subset compiled by the release artifacts (karyos#1562).
+      - run: cargo fetch --locked
       - run: make libkaryos-release-check
 
   loom:
