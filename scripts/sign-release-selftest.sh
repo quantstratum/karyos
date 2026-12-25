@@ -36,15 +36,21 @@ gpg --batch --armor --export "$a" >"$work/a.pub.asc"
 gpg --batch --armor --passphrase '' --pinentry-mode loopback \
     --export-secret-keys "$a" >"$work/a.secret.asc"
 
-# An archive of artifact $1, version $2, whose third-party notices are those
-# of artifact $3 for target $4, cut to $5 lines; none when $5 is 0.
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi | cut -d ' ' -f 1
+}
+# An archive of artifact $1, version $2, for $triple, whose third-party notices
+# are those of artifact $3 for target $4, without line $6 if given, cut to $5
+# lines; none when $5 is 0.
+triple=x86_64
 artifact() {
-    local base="$1-$2-x86_64" tree="$work/tree"
+    local base="$1-$2-$triple" tree="$work/tree" head="Third-party notices of $3"$'\n'"target: $4"$'\n'"a text"
     rm -rf "$tree"
     mkdir -p "$tree/$base"
     echo "$1" >"$tree/$base/MANIFEST"
-    [ "$5" = 0 ] || printf '%s\n' "Third-party notices of $3" "target: $4" "a text" \
-        "End of the third-party notices of $3 for $4" | head -n "$5" >"$tree/$base/THIRD-PARTY-NOTICES.txt"
+    [ "$5" = 0 ] || printf '%s\n' "$head" \
+        "End of the third-party notices of $3 for $4; SHA-256 of the lines above: $(sha256 <<<"$head")" |
+        sed "${6:-9}d" | head -n "$5" >"$tree/$base/THIRD-PARTY-NOTICES.txt"
     tar -czf "$work/rel/$base.tar.gz" -C "$tree" "$base"
 }
 sums() {
@@ -60,7 +66,7 @@ release() {
     rm -rf "$work/rel"
     mkdir "$work/rel"
     for name in libkaryos karyosd karyos-agent; do
-        artifact "$name" "$version" "$name" x86_64 "$lines"
+        artifact "$name" "$version" "$name" "$triple" "$lines"
     done
     sums
 }
@@ -117,8 +123,11 @@ notices_case "an archive without notices" "karyosd-0.0.0-x86_64.tar.gz holds no 
 notices_case "the notices of another artifact" "of another artifact or target" karyosd 0.0.0 libkaryos x86_64 4
 notices_case "the notices of another target" "of another artifact or target" karyosd 0.0.0 karyosd aarch64 4
 notices_case "notices cut short" "is cut short" karyosd 0.0.0 karyosd x86_64 3
+notices_case "notices with nothing between the first lines and the last" "its SHA-256 differs" karyosd 0.0.0 karyosd x86_64 4 3
+triple=x86_64-unknown-linux-gnu
 release 0.1.0-alpha.9 0
 expect fail "a new signature on a release without notices" "holds no THIRD-PARTY-NOTICES.txt" sign "$a" "$work/a.pub.asc"
+triple=x86_64
 release
 
 # Signed and verified.
@@ -177,12 +186,30 @@ sign_all() {
         gpg --batch --yes --armor --local-user "$a!" --output "$file.asc" --detach-sign "$file"
     done
 }
-release 0.1.0-alpha.10 0
-sign_all
-expect fail "a signed release without notices" "holds no THIRD-PARTY-NOTICES.txt" verify "$a" "$work/a.pub.asc"
-release 0.1.0-alpha.9 0
-sign_all
-expect ok "a release published without notices" "" verify "$a" "$work/a.pub.asc"
+triple=x86_64-unknown-linux-gnu
+# exempt ok|fail <artifact> <version>: a release of that one archive.
+exempt() {
+    rm -rf "$work/rel"
+    mkdir "$work/rel"
+    artifact "$2" "$3" "$2" "$triple" 0
+    sums
+    sign_all
+    expect "$1" "$2-$3-$triple without notices" "holds no THIRD-PARTY-NOTICES.txt" verify "$a" "$work/a.pub.asc"
+}
+exempt ok karyosd 0.1.0-alpha.4
+exempt ok karyosd 0.1.0-alpha.9
+exempt ok karyos-agent 0.1.0-alpha.9
+exempt ok libkaryos 0.1.7-0.1.0-alpha.4
+exempt ok libkaryos 0.1.9-0.1.0-alpha.8
+exempt ok libkaryos 0.1.10-0.1.0-alpha.9
+exempt fail karyosd 0.1.0-alpha.10
+exempt fail karyosd 0.1.0-alpha.9-hotfix.1
+exempt fail karyosd 0.1.0-alpha.3
+exempt fail karyos-agent 0.1.0-alpha.8
+exempt fail libkaryos 0.1.11-0.1.0-alpha.9
+triple=aarch64-apple-darwin
+exempt fail karyos-agent 0.1.0-alpha.9
+triple=x86_64
 
 # A signature by a key revoked in the pinned export: gpg still reports
 # VALIDSIG, and the verify must refuse it. gpg keeps each new key's

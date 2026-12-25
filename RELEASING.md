@@ -339,9 +339,10 @@ host:
      `KARYOS_RELEASE_FINGERPRINT`, which is published apart from the
      artifacts;
    - it uses a throwaway keyring, with no keyserver and no network;
-   - it checks that every archive holds `THIRD-PARTY-NOTICES.txt`, whole
-     and for its artifact and target. The releases up to 0.1.0-alpha.9
-     have none, and it says so for them. `scripts/sign-release.sh` signs no
+   - it checks that every archive holds `THIRD-PARTY-NOTICES.txt` for its
+     artifact and target, unchanged since it was written: its last line has
+     the SHA-256 of the lines above. The published archives of 0.1.0-alpha.4
+     to 0.1.0-alpha.9 have none; the script lists them by name and says so. `scripts/sign-release.sh` signs no
      archive without it, whatever its version.
 
    It refuses an export that carries a secret key, or that does not hold

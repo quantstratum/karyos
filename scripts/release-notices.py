@@ -12,8 +12,10 @@ Usage:
 artifact links from Cargo, offline, and copies the texts from the packages in
 the registry. deps/notices/README.md says what is listed, which licence of a
 choice is taken and what the tables there hold. It refuses, and writes
-nothing, when a crate has no text of its licence, a dynamic library of
---binary has no row, or the Rust standard library is not the reviewed one.
+nothing, when a crate has no text of its licence or a notice in its sources
+that cannot be copied, a dynamic library of --binary has no row, or the Rust
+standard library is not the reviewed one. The last line of the file has the
+SHA-256 of the lines above it, which scripts/verify-release.sh compares.
 
 "check" does the same for every artifact and target, with every library of
 the tables, and writes nothing: a dependency without a text fails on the
@@ -29,6 +31,7 @@ host: no path, time or host name is in it.
 """
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -45,7 +48,9 @@ REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # phrases that its text holds. MIT first, as crates/karyos-io/src/xdp/NOTICE
 # does: its text carries the copyright notice that it asks for.
 LICENCES = {
-    "MIT": ["permission is hereby granted, free of charge"],
+    # The whole phrase: the Unicode licence begins with the same words.
+    "MIT": ["permission is hereby granted, free of charge, to any person obtaining a copy of this software and "
+            "associated documentation files"],
     "BSD-3-Clause": ["redistribution and use in source and binary forms", "neither the name"],
     "BSD-2-Clause": ["redistribution and use in source and binary forms"],
     "ISC": ["permission to use, copy, modify, and/or distribute this software"],
@@ -55,8 +60,16 @@ LICENCES = {
     "Apache-2.0 WITH LLVM-exception": ["apache license", "llvm exception"],
 }
 LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|unlicense)", re.I)
-NOTICE_FILE = re.compile(r"^(copyright|notice|third[-_]party)", re.I)
-COPYRIGHT = re.compile(r"^\W*(portions )?copyright\b", re.I | re.M)
+NOTICE_FILE = re.compile(r"^(copyright|notice|third[-_]party|acknowledg)", re.I)
+# A line that names a copyright holder, not one that speaks of copyright, as
+# "copyright license to reproduce" or "COPYRIGHT AND PERMISSION NOTICE" do.
+HOLDER = re.compile(r"\b(?:[Cc]opyright|COPYRIGHT):?[ \t]*(?:\([cC]\)|©|\d{4})|(?:\([cC]\)|©)[ \t]*\d{4}"
+                    r"|\bCopyright[ \t]+(?!(?:And|Holders?|Law|Licen[cs]e|Notices?|Owners?)\b)[A-Z]"
+                    r"|SPDX-FileCopyrightText:")
+PERMISSION = re.compile(r"permission is hereby granted|permission to use, copy, modify|redistribution and use in source",
+                        re.I)
+SOURCE_FILE = re.compile(r"\.(rs|c|cc|cpp|h|hpp|inc|in|s|asm)$", re.I)
+COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", re.S | re.M)
 RULE = "=" * 78
 
 # The crates of the Rust standard library that a program links on the
@@ -213,8 +226,56 @@ def linked(root: str, cargo: str, package: str, target: str) -> tuple:
     return found
 
 
+@functools.lru_cache(maxsize=None)
+def source_notices(top: str, parts: tuple) -> tuple:
+    """The comments of the source files under the directories "parts" of
+    "top" that name a copyright holder or hold a permission text, whole, each
+    once, with the files that have it. Tests, benchmarks and examples at the
+    top of a package are not linked and are not read."""
+    notices = {}
+    for part in parts:
+        for directory, directories, files in os.walk(os.path.join(top, part)):
+            if part == ".":
+                here = os.path.relpath(directory, top)
+                directories[:] = [d for d in directories if here != "." or d not in ("benches", "examples", "tests")]
+            directories.sort()
+            for file in sorted(files):
+                if not SOURCE_FILE.search(file):
+                    continue
+                path = os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/")
+                source = read(os.path.join(directory, file))
+                left = [m for pattern in (HOLDER, PERMISSION) for m in pattern.finditer(source)]
+                if not left:
+                    continue
+                for comment in COMMENT.finditer(source):
+                    outside = [m for m in left if not comment.start() <= m.start() < comment.end()]
+                    if len(outside) == len(left):
+                        continue
+                    left = outside
+                    lines = [re.sub(r"^\s*(/\*+|\*+/|\*|//+!?)?\s?", "", l).replace("*/", "").rstrip()
+                             for l in comment.group().splitlines()]
+                    text = "\n".join(lines).strip("\n")
+                    paths = notices.setdefault(" ".join(text.split()), (text, []))[1]
+                    if path not in paths:
+                        paths.append(path)
+                if left:
+                    raise Refusal("%s:%d has a copyright notice that is not in a comment release-notices.py can read"
+                                  % (os.path.join(os.path.basename(top), path),
+                                     source.count("\n", 0, min(m.start() for m in left)) + 1))
+    return tuple((text, tuple(paths)) for text, paths in sorted(notices.values(), key=lambda n: (n[1][0], n[0])))
+
+
+def source_sections(found: tuple, prefix: str = "") -> list:
+    out = []
+    for text, paths in found:
+        out += ["In %s%s%s:" % (prefix, paths[0], " and %d more" % (len(paths) - 1) if len(paths) > 1 else ""),
+                "", text, ""]
+    return out
+
+
 def crate_texts(root: str, package: dict, rows: list) -> tuple:
-    """The licences taken of a registry package, and its texts by file."""
+    """The licences taken of a registry package, the texts of these by file,
+    and its other notice files."""
     name, version = package["name"], package["version"]
     top = os.path.dirname(package["manifest_path"])
     choices = preferred(package.get("license"))
@@ -254,9 +315,7 @@ def crate_texts(root: str, package: dict, rows: list) -> tuple:
     texts = {}
     for licence in licences:
         texts.update(find(licence))
-    for file in others:
-        texts[file] = read(os.path.join(top, file))
-    return licences, texts
+    return licences, texts, {file: read(os.path.join(top, file)) for file in others}
 
 
 def repository_notices(root: str, found: dict) -> dict:
@@ -267,6 +326,9 @@ def repository_notices(root: str, found: dict) -> dict:
         if package["source"] is not None:
             continue
         top = os.path.dirname(package["manifest_path"])
+        for crate, feature, _ in rows:
+            if crate == name and feature != "-" and feature not in package["features"]:
+                raise Refusal("deps/notices/repository.tsv: %s has no feature %s" % (name, feature))
         listed = {file: feature for crate, feature, file in rows if crate == name}
         for directory, directories, files in os.walk(top):
             directories[:] = sorted(d for d in directories if d != "target")
@@ -299,7 +361,11 @@ def libraries_of(binary: str, target: str) -> list:
 
 def library_sections(root: str, target: str, names: list) -> list:
     system = "linux" if target in LINUX else "macos"
-    rows = [r for r in table(root, "libraries.tsv", 6) if r[1] == system]
+    rows = table(root, "libraries.tsv", 6)
+    for row in rows:
+        if row[3] == "-" and row[1] != "macos":
+            raise Refusal("%s has no licence in deps/notices/libraries.tsv: only a library of macOS can" % row[0])
+    rows = [r for r in rows if r[1] == system]
     texts = {row[0]: row[1:] for row in table(root, "texts.tsv", 3)}
     components, files = {}, []
     for name in sorted(set(names)):
@@ -337,9 +403,10 @@ def library_sections(root: str, target: str, names: list) -> list:
 
 def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str:
     version = run([rustc, "-V"], root).split()[1]
-    file = "deps/notices/rust-std-%s.txt" % version
-    if not os.path.isfile(os.path.join(root, file)):
-        raise Refusal("%s does not exist: no reviewed notices of the standard library of Rust %s "
+    file = "rust-std-%s.txt" % version
+    sha256 = next((row[1] for row in table(root, "texts.tsv", 3) if row[0] == file), None)
+    if sha256 is None:
+        raise Refusal("%s has no row in deps/notices/texts.tsv: no reviewed notices of the standard library of Rust %s "
                       "(release-notices.py rust-std)" % (file, version))
     library = os.path.join(run([rustc, "--print", "sysroot"], root).strip(), "lib/rustlib", target, "lib")
     if os.path.isdir(library):
@@ -350,7 +417,7 @@ def rust_std(root: str, rustc: str, target: str, must_be_installed: bool) -> str
                           % (target, ", ".join(sorted(present - known)) or "none found at all"))
     elif must_be_installed:
         raise Refusal("the toolchain has no standard library for %s" % target)
-    return read(os.path.join(root, file))
+    return recorded(root, "deps/notices/" + file, sha256)
 
 
 def print_rust_std(root: str, rustc: str) -> str:
@@ -369,6 +436,9 @@ def print_rust_std(root: str, rustc: str) -> str:
     for file in ("backtrace/LICENSE-MIT", "portable-simd/LICENSE-MIT", "stdarch/LICENSE-MIT",
                  "compiler-builtins/LICENSE.txt", "compiler-builtins/libm/LICENSE.txt"):
         out += ["--- library/%s ---" % file, "", read(os.path.join(source, file))]
+    parts = ["alloc/src", "backtrace/src", "compiler-builtins/compiler-builtins/src", "compiler-builtins/libm/src",
+             "core/src", "panic_unwind/src", "portable-simd/crates/core_simd/src", "std/src",
+             "std_detect/src", "stdarch/crates/core_arch/src", "unwind/src"]
     with os.scandir(os.path.join(source, "vendor")) as entries:
         vendored = sorted(e.name for e in entries)
     for name in STD_VENDORED:
@@ -382,26 +452,12 @@ def print_rust_std(root: str, rustc: str) -> str:
         # A crate can hold the same licence twice: the file named for it.
         file = next((f for f in files if "MIT" in f), files[0])
         out += ["--- %s: %s ---" % (directories[0], file), "", read(os.path.join(top, file))]
+        parts.append("vendor/%s/src" % directories[0])
     out += ["--- Notices in the source files of the library ---", ""]
-    notices = {}
-    for part in ("alloc/src", "backtrace/src", "compiler-builtins/compiler-builtins/src", "compiler-builtins/libm/src",
-                 "core/src", "panic_unwind/src", "portable-simd/crates/core_simd/src", "std/src",
-                 "std_detect/src", "stdarch/crates/core_arch/src", "unwind/src"):
+    for part in parts:
         if not os.path.isdir(os.path.join(source, part)):
             raise Refusal("rust-src has no library/%s" % part)
-        for directory, directories, files in os.walk(os.path.join(source, part)):
-            directories.sort()
-            for file in sorted(files):
-                if not file.endswith(".rs"):
-                    continue
-                path = os.path.relpath(os.path.join(directory, file), source).replace(os.sep, "/")
-                for block in re.findall(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", read(os.path.join(directory, file)), re.S | re.M):
-                    lines = [re.sub(r"^\s*(/\*+|\*+/|\*|//+!?)?\s?", "", l).replace("*/", "").rstrip() for l in block.splitlines()]
-                    text = "\n".join(lines).strip("\n")
-                    if re.search(r"copyright (\(c\)|\d{4}|©)", text, re.I):
-                        notices.setdefault(" ".join(text.split()), (text, []))[1].append(path)
-    for text, paths in sorted(notices.values(), key=lambda n: n[1][0]):
-        out += ["In library/%s%s:" % (paths[0], " and %d more" % (len(paths) - 1) if len(paths) > 1 else ""), "", text, ""]
+    out += source_sections(source_notices(source, tuple(parts)), "library/")
     return "\n".join(out).rstrip("\n") + "\n"
 
 
@@ -420,7 +476,8 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
             refusals.append("%s %s comes from %s, not from crates.io" % (name, version, package["source"]))
             continue
         try:
-            licences, texts = crate_texts(root, package, rows)
+            licences, texts, others = crate_texts(root, package, rows)
+            comments = source_notices(os.path.dirname(package["manifest_path"]), (".",))
         except Refusal as e:
             refusals.append(str(e))
             continue
@@ -429,11 +486,20 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
                    "Source: https://crates.io/crates/%s/%s" % (name, version)]
         if macro:
             crates += ["A procedural macro: the code that it writes is compiled in."]
-        if package.get("authors") and not any(COPYRIGHT.search(t) for t in texts.values()):
-            crates += ["Authors, as its manifest names them: %s" % ", ".join(package["authors"])]
+        # A holder named in another file can be that of code the crate took in.
+        if not any(HOLDER.search(t) for t in texts.values()):
+            if package.get("authors"):
+                crates += ["Its licence text names no copyright holder. Authors, as its manifest names them: %s"
+                           % ", ".join(package["authors"])]
+            elif not any(HOLDER.search(t) for t in [*others.values(), *(c[0] for c in comments)]):
+                crates += ["The package names no copyright holder and no author."]
+            else:
+                crates += ["Its licence text names no copyright holder, and its manifest no author."]
         crates += [""]
-        for file, text in sorted(texts.items()):
+        for file, text in sorted({**texts, **others}.items()):
             crates += ["--- %s ---" % file, "", text]
+        if comments:
+            crates += ["--- Notices in its source files ---", ""] + source_sections(comments)
     if refusals:
         raise Refusal("\n".join(refusals))
     out += crates
@@ -441,8 +507,9 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
         out += [RULE, "Code that this repository includes: %s" % file, "", text]
     out += [RULE, "The Rust standard library", "", rust_std(root, rustc, target, host)]
     out += library_sections(root, target, libraries)
-    out += [RULE, "End of the third-party notices of %s for %s" % (artifact, target)]
-    return "\n".join(out) + "\n"
+    text = "\n".join(out + [RULE]) + "\n"
+    return text + "End of the third-party notices of %s for %s; SHA-256 of the lines above: %s\n" % (
+        artifact, target, hashlib.sha256(text.encode("utf-8")).hexdigest())
 
 
 def main() -> int:

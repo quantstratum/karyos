@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-# The licence texts that scripts/release-notices.py takes from this directory,
-# not from a package. They are unchanged copies of the source named.
+# The licence texts of texts/, which are unchanged copies of the source named,
+# and the reviewed notices of the standard library, rust-std-<version>.txt.
+# scripts/release-notices.py refuses one with another SHA-256.
 # Format: file<TAB>sha256<TAB>source
-GCC-exception-3.1.txt	9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74	github.com/gcc-mirror/gcc releases/gcc-14.2.0 COPYING.RUNTIME; copied from Homebrew gcc 16.2.0, COPYING.RUNTIME
-GPL-3.0.txt	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903	github.com/gcc-mirror/gcc releases/gcc-14.2.0 COPYING3; copied from Homebrew ansible 15.1.0, google/cloud/LICENSE; the same as Homebrew bash 5.3.20, COPYING
-LGPL-2.1.txt	dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551	github.com/numactl/numactl v2.0.18 LICENSE.LGPL2.1; copied from Homebrew libiscsi 1.20.3, LICENCE-LGPL-2.1.txt; the same as Homebrew gdk-pixbuf 2.44.8, COPYING
-Rust-MIT.txt	b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1	github.com/rust-lang/rust 55b6bd8ecbed23599e966a04508a8a13cbfe90b3 LICENSE-MIT; copied from a clone; the text in crates/karyos-io/src/xdp/NOTICE
-Unicode-3.0.txt	f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443	the Rust 1.99.0 toolchain, share/doc/rust/licenses/Unicode-3.0.txt; the same in the Rust 1.101.0 toolchain for x86_64-unknown-linux-gnu
+GCC-exception-3.1.txt	9d6b43ce4d8de0c878bf16b54d8e7a10d9bd42b75178153e3af6a815bdc90f74	github.com/gcc-mirror/gcc releases/gcc-14.2.0 COPYING.RUNTIME
+GPL-3.0.txt	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903	github.com/gcc-mirror/gcc releases/gcc-14.2.0 COPYING3
+LGPL-2.1.txt	dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551	github.com/numactl/numactl v2.0.18 LICENSE.LGPL2.1
+Rust-MIT.txt	b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1	github.com/rust-lang/rust 55b6bd8ecbed23599e966a04508a8a13cbfe90b3 LICENSE-MIT
+Unicode-3.0.txt	f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443	the Rust 1.99.0 toolchain, share/doc/rust/licenses/Unicode-3.0.txt
+rust-std-1.99.0.txt	0aa8cf01afe85b880bb2443e6c9ed2548e2f5cb56fe66afa78ba118c469b0e44	release-notices.py rust-std, from the rust-src component of Rust 1.99.0

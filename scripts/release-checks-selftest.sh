@@ -269,13 +269,17 @@ bsd = "Copyright (c) B\nRedistribution and use in source and binary forms\nNeith
 write(registry + "/plain-1.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Plain"))
 write(registry + "/plain-1.0.0/src/taken/LICENSE", "the licence of code that plain took in\n")
 write(registry + "/both-2.0.0/LICENSE", mit + bsd)
+write(registry + "/both-2.0.0/ACKNOWLEDGEMENTS.md", "Copyright (c) 2012 Acknowledged\n")
+write(registry + "/both-2.0.0/src/a.rs", "//! Taken in.\n//! Copyright (c) 2016 Commented\n//!\n//! Its terms.\n\nfn a() {}\n")
+write(registry + "/both-2.0.0/src/b/b.c", "/* Permission is hereby granted\n * to all. */\nint b;\n")
+write(registry + "/both-2.0.0/tests/t.rs", "// Copyright (c) 2016 Tested\n")
 write(registry + "/macro-3.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Macro"))
 write(registry + "/inner-4.0.0/README", "nothing\n")
 for file in ("crates/karyos-io/src/xdp/NOTICE", "crates/karyos-sbe/THIRD-PARTY-NOTICES.md"):
     write(root + "/" + file, open(source + "/" + file, encoding="utf-8").read())
 crates = "registry+https://github.com/rust-lang/crates.io-index"
 def package(name, version, licence, where):
-    return {"name": name, "version": version, "license": licence, "license_file": None, "authors": [],
+    return {"name": name, "version": version, "license": licence, "license_file": None, "authors": [], "features": {"xdp": []},
             "source": crates if where.startswith(registry) else None, "manifest_path": where + "/Cargo.toml"}
 json.dump({"packages": [
     package("karyos-tools", "0.0.0", "Apache-2.0", root + "/crates/karyos-tools"),
@@ -353,12 +357,24 @@ in_notices yes "the licence of code that plain took in"
 in_notices yes "Licence: MIT AND BSD-3-Clause"
 in_notices yes "Copyright (c) Macro"
 in_notices no "inner 4.0.0"
+in_notices yes "--- ACKNOWLEDGEMENTS.md ---"
+in_notices yes "In src/a.rs:"
+in_notices yes "Copyright (c) 2016 Commented"
+in_notices yes "Its terms."
+in_notices yes "In src/b/b.c:"
+in_notices yes "Permission is hereby granted"
+in_notices no "fn a() {}"
+in_notices no "// Copyright (c) 2016 Tested"
+in_notices no "Copyright (c) 2016 Tested"
+in_notices no "The package names no copyright holder and no author."
 in_notices yes "The Rust standard library"
 in_notices yes "libgcc_s: libgcc_s.so.1"
 in_notices yes "glibc: libc.so.6"
 in_notices yes "                  GNU LESSER GENERAL PUBLIC LICENSE"
 in_notices no "Code that this repository includes: crates/karyos-io/src/xdp/NOTICE"
-in_notices yes "End of the third-party notices of karyosd for x86_64-unknown-linux-gnu"
+digest="$(python3 -I -c 'import hashlib, sys
+print(hashlib.sha256(b"".join(open(sys.argv[1], "rb").readlines()[:-1])).hexdigest())' "$work/notices/out")"
+in_notices yes "End of the third-party notices of karyosd for x86_64-unknown-linux-gnu; SHA-256 of the lines above: $digest"
 # The same bytes from another directory, umask, locale and time zone.
 mv "$work/notices/out" "$work/notices/first"
 (cd / && umask 077 && export TZ=Asia/Tokyo LC_ALL=C && notices) || failures=$((failures + 1))
@@ -369,6 +385,39 @@ expect ok "notices with the xdp feature" "" notices
 in_notices yes "Code that this repository includes: crates/karyos-io/src/xdp/NOTICE"
 notices_tree
 
+# A licence text without a holder, with words that speak of copyright: the
+# authors of the manifest, or a line that says that there is none.
+plain="$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+for authors in '' 'A. Author'; do
+    sed -i.bak '/^Copyright/d' "$plain"
+    printf '%s\n' "COPYRIGHT AND PERMISSION NOTICE" "copyright license to reproduce" \
+        "Copyright License" "Copyright [yyyy] [name of copyright owner]" >>"$plain"
+    rm "$plain.bak"
+    if [ -z "$authors" ]; then
+        expect ok "a crate that names no holder" "" notices
+        in_notices yes "The package names no copyright holder and no author."
+    else
+        sed -i.bak "s/\"authors\": \[\]/\"authors\": [\"$authors\"]/g" "$work/notices/metadata.json"
+        expect ok "a crate whose manifest names its authors" "" notices
+        in_notices yes "Its licence text names no copyright holder. Authors, as its manifest names them: $authors"
+    fi
+    notices_tree
+done
+
+echo 'const C: &str = "Copyright (c) 2016 Printed";' >"$work/notices/registry/both-2.0.0/src/c.rs"
+refuse_notices "a notice in a source file outside a comment" "both-2.0.0/src/c.rs:1 has a copyright notice that is not in a comment"
+cp "$tables/texts/Unicode-3.0.txt" "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+refuse_notices "the Unicode licence as the text of MIT" "plain 1.0.0 has no text of its licence"
+sed -i.bak 's/	xdp	/	xpd	/' "$tables/repository.tsv"
+refuse_notices "a feature that the manifest does not declare" "karyos-io has no feature xpd"
+sed -i.bak 's/^\(libc\.so\.6	linux	glibc	\)[^	]*/\1-/' "$tables/libraries.tsv"
+refuse_notices "a library of Linux without a licence" "libc.so.6 has no licence"
+sed -i.bak '/^LGPL-2\.1\.txt/d' "$tables/texts.tsv"
+refuse_notices "a shared library whose licence text is missing" "LGPL-2.1.txt has no row in deps/notices/texts.tsv"
+rm "$tables/texts/LGPL-2.1.txt"
+refuse_notices "a shared library whose licence text has no file" "cannot read"
+rm -r "$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu"
+refuse_notices "a target without its standard library" "the toolchain has no standard library for x86_64-unknown-linux-gnu"
 rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
 refuse_notices "a crate without its licence text" "plain 1.0.0 has no text of its licence"
 echo "MIT" >"$work/notices/registry/plain-1.0.0/LICENSE-MIT"
@@ -386,7 +435,11 @@ refuse_notices "a shared library without a row" "the shared library libssl.so.3 
 unset FAKE_NEEDED
 echo x >>"$tables/texts/LGPL-2.1.txt"
 refuse_notices "a licence text that changed" "is not the text whose SHA-256"
-rm "$tables"/rust-std-*.txt
+echo x >>"$tables/rust-std-$version.txt"
+refuse_notices "notices of the standard library that were extended" "is not the text whose SHA-256"
+: >"$tables/rust-std-$version.txt"
+refuse_notices "notices of the standard library that were emptied" "is not the text whose SHA-256"
+sed -i.bak '/^rust-std-/d' "$tables/texts.tsv"
 refuse_notices "a Rust version whose standard library nobody reviewed" "no reviewed notices of the standard library"
 : >"$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu/lib/libnewcrate-0123456789abcdef.rlib"
 refuse_notices "a standard library with a crate that nobody reviewed" "holds crates that nobody reviewed: newcrate"
