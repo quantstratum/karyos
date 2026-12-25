@@ -331,7 +331,7 @@
 //! | `0xC5` | `Fenced` | stream and session | registration | | | |
 //! | `0xC6` | `ImageAvailable` | stream and session | network subscription registration | image registration (nonzero) | source family, port and scope (see below) | source address, high word |
 //! | `0xC7` | `ImageUnavailable` | stream and session | network subscription registration | image registration (nonzero) | | |
-//! | `0xC8` | `PublicationAdmission` | stream and session | network publication registration | admission: 1 open, 2 not joined, 3 lost required | | |
+//! | `0xC8` | `PublicationAdmission` | stream and session | network publication registration | admission: 1 open, 2 not joined, 3 lost required, 4 endpoint failed | | |
 //! | `0xC9` | `ImageJoinLoss` | parent network subscription registration (nonzero) | image registration (nonzero) | lane: below 4 | from: the lane's join | to: where the reader started, above `from` |
 //! | `0xCA` | `SubscriptionEndpointFailed` | stream and session | network subscription registration | | | |
 //!
@@ -4014,7 +4014,7 @@ mod tests {
                 Err(CncError::UnknownType { type_id })
             );
         }
-        for type_id in [IMAGE_JOIN_LOSS + 1, NETWORK_SUBSCRIPTION_READY] {
+        for type_id in [SUBSCRIPTION_ENDPOINT_FAILED + 1, NETWORK_SUBSCRIPTION_READY] {
             assert_eq!(
                 Event::decode(type_id, &bytes),
                 Err(CncError::UnknownType { type_id })
@@ -4350,6 +4350,7 @@ mod tests {
             (NetworkAdmission::Open, 1),
             (NetworkAdmission::NotJoined, 2),
             (NetworkAdmission::LostRequired, 3),
+            (NetworkAdmission::EndpointFailed, 4),
         ] {
             let event = Event::PublicationAdmission {
                 stream,
@@ -4363,7 +4364,7 @@ mod tests {
             assert_eq!(Event::decode(0xC8, &out[..length]), Ok(event));
             assert_eq!(NetworkAdmission::from_code(code), Some(admission));
         }
-        for code in [0u64, 4, u64::MAX] {
+        for code in [0u64, 5, u64::MAX] {
             let mut bytes = Vec::new();
             for word in [10 | 3 << 32, 7, code] {
                 bytes.extend_from_slice(&u64::to_le_bytes(word));
@@ -4375,6 +4376,29 @@ mod tests {
         }
         assert!(matches!(
             Event::decode(0xC8, &[0; 16]),
+            Err(CncError::WrongLength { .. })
+        ));
+    }
+
+    /// karyos#1571: `SubscriptionEndpointFailed` (0xCA) is two words: the
+    /// stream key and the subscription registration, and round-trips cleanly.
+    #[test]
+    fn subscription_endpoint_failed_round_trips() {
+        let stream = StreamKey {
+            stream_id: 20,
+            session_id: 5,
+        };
+        let event = Event::SubscriptionEndpointFailed {
+            stream,
+            registration: 9,
+        };
+        let mut out = [0u8; MAX_EVENT_LENGTH];
+        let length = event.encode(&mut out).unwrap();
+        assert_eq!(command_words(&out[..length]), [20 | 5 << 32, 9]);
+        assert_eq!(event.type_id(), 0xCA);
+        assert_eq!(Event::decode(0xCA, &out[..length]), Ok(event));
+        assert!(matches!(
+            Event::decode(0xCA, &[0; 8]),
             Err(CncError::WrongLength { .. })
         ));
     }
