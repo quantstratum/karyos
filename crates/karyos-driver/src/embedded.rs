@@ -6068,6 +6068,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         self.deregister_released_guards();
         self.apply_schedule_violations();
         self.record_etf_late_reports();
+        self.record_failed_halves();
         self.record_failed_endpoints();
         served
     }
@@ -6758,6 +6759,33 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EtfLateDropReport,
                 [report.registration, report.txtime],
+                &message,
+            );
+        }
+    }
+
+    /// Records each half of a network endpoint that stopped on a failure in
+    /// the error log (karyos#1572), keyed by the endpoint's id and the half.
+    fn record_failed_halves(&mut self) {
+        while let Some(failed) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_failed_half)
+        {
+            let endpoint = failed.endpoint.0;
+            let (half, key) = match failed.agent {
+                crate::agents::AgentKind::Sender => ("sending", 1),
+                crate::agents::AgentKind::Receiver => ("receiving", 2),
+            };
+            let message = format!(
+                "the {half} half of network endpoint {endpoint} at {} stopped: {}; the driver \
+                 resets the endpoint",
+                failed.local, failed.failure
+            );
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointHalfFailed,
+                [u64::from(endpoint), key],
                 &message,
             );
         }

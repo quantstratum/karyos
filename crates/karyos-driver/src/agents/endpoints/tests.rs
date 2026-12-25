@@ -980,3 +980,165 @@ fn a_fault_after_the_interval_while_inactive_does_not_double_it() {
     assert_eq!(counters.resets_deferred, 0, "the interval is 1 s, not 2 s");
     assert_eq!(counters.resets, resets + 1);
 }
+
+/// The half `half` of `agent` holds for `id` in its current epoch, as a
+/// report of its failure.
+fn half_failed(
+    endpoints: &Endpoints<S>,
+    links: &AgentLinks<S>,
+    id: EndpointId,
+    agent: AgentKind,
+) -> bool {
+    link_of(links, agent).post_event(AgentEvent::HalfFailed {
+        agent,
+        endpoint: id,
+        epoch: epoch_of(endpoints, id),
+        failure: karyos_io::backend::BackendFailure::Os {
+            operation: "recv",
+            errno: 103,
+        },
+    })
+}
+
+/// karyos#1572: a half that stops on an error of its socket leads to one
+/// reset, whichever half received the error, and the event names it. The
+/// kernel gives such an error once, so the other half sees none.
+#[test]
+fn a_socket_error_on_either_half_resets_the_endpoint_once() {
+    use karyos_io::backend::{FlushRequest, GateDecision, SenderGate};
+    use karyos_io::sockets::ops::{Errno, RecvResult, SendResult};
+
+    struct Open;
+    impl SenderGate for Open {
+        fn check(&mut self, _: &karyos_io::backend::Exposure<'_>) -> GateDecision {
+            GateDecision::Permit {
+                count: NonZeroU16::MIN,
+            }
+        }
+    }
+
+    for agent in [AgentKind::Sender, AgentKind::Receiver] {
+        let agent_config = AgentConfig::default();
+        let (mut agents, links, mut endpoints) = table(&agent_config);
+        let socket = ScriptedSocket::new();
+        let observer = socket.observer();
+        let id = endpoints.open(&links, config(), socket).unwrap();
+        settle(&mut agents, &links, &mut endpoints, 1);
+        match agent {
+            AgentKind::Receiver => {
+                observer.push_recv(RecvResult::Error(Errno::CONNABORTED), &[]);
+            }
+            AgentKind::Sender => {
+                observer.push_send(SendResult::Error(Errno::CONNABORTED));
+                let Some((_, Half::Tx(tx))) = agents.sender.core.halves.first_mut() else {
+                    panic!("the sender holds the TX half");
+                };
+                let route = tx
+                    .add_route(SocketAddr::from(([127, 0, 0, 1], 40_000)))
+                    .unwrap();
+                let queue = tx
+                    .open_queue(TxQueueConfig {
+                        authority: Authority::FIRST,
+                        route,
+                        max_pending: NonZeroU16::MIN,
+                        etf: None,
+                    })
+                    .unwrap();
+                let frame = tx.claim_tx(queue, 10).unwrap();
+                frame
+                    .commit(Commit {
+                        len: 10,
+                        token: SenderToken::new(0),
+                        options: TxOptions::none(),
+                    })
+                    .unwrap();
+                let _ = tx.flush(
+                    FlushRequest {
+                        queue,
+                        max_datagrams: NonZeroU16::MIN,
+                        max_bytes: u32::MAX,
+                    },
+                    &mut Open,
+                    &mut TxReport::new(),
+                );
+            }
+        }
+        let events: Vec<_> = poll_at(&mut endpoints, &mut agents, &links, 0)
+            .into_iter()
+            .filter(|event| !matches!(event, EndpointEvent::Returned { .. }))
+            .collect();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    EndpointEvent::HalfFailed { endpoint, agent: half, failure, .. },
+                    EndpointEvent::Reopened { .. }
+                ] if *endpoint == id
+                    && *half == agent
+                    && matches!(failure, BackendFailure::Os { errno, .. }
+                        if *errno == Errno::CONNABORTED.raw())
+            ),
+            "{agent:?}: {events:?}"
+        );
+        assert_eq!(endpoints.counters().resets, 1, "{agent:?}");
+        assert_eq!(observer.open_calls(), 2, "{agent:?}");
+    }
+}
+
+/// karyos#1572: a half that fails again in every epoch gets one reset per
+/// interval, and the interval doubles up to its limit.
+#[test]
+fn a_half_that_fails_in_every_epoch_is_reset_at_growing_intervals() {
+    const SEC: u64 = 1_000_000_000;
+
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let id = endpoints
+        .open(&links, config(), ScriptedSocket::new())
+        .unwrap();
+    settle(&mut agents, &links, &mut endpoints, 1);
+    let (mut resets, mut failed) = (Vec::new(), None);
+    for half_second in 0..400u64 {
+        let now = half_second * SEC / 2;
+        let epoch = epoch_of(&endpoints, id);
+        if failed != Some(epoch) {
+            assert!(half_failed(&endpoints, &links, id, AgentKind::Receiver));
+            failed = Some(epoch);
+        }
+        for _ in 0..10 {
+            agents.do_work(now).unwrap();
+            endpoints.poll(&links, now, |_| {}, |_| {});
+        }
+        if endpoints.counters().resets > resets.len() as u64 {
+            resets.push(now / SEC);
+        }
+    }
+    assert_eq!(resets, [0, 1, 3, 7, 15, 31, 63, 123, 183]);
+}
+
+/// A failure reported for an epoch that has passed, or for a half on its
+/// way back, asks for nothing.
+#[test]
+fn a_failure_of_an_older_epoch_or_of_a_retiring_endpoint_is_dropped() {
+    let agent_config = AgentConfig::default();
+    let (mut agents, links, mut endpoints) = table(&agent_config);
+    let id = endpoints
+        .open(&links, config(), ScriptedSocket::new())
+        .unwrap();
+    settle(&mut agents, &links, &mut endpoints, 1);
+    endpoints.reset(&links, id).unwrap();
+    assert!(half_failed(&endpoints, &links, id, AgentKind::Receiver));
+    let events = poll_at(&mut endpoints, &mut agents, &links, 0);
+    assert!(
+        matches!(events.as_slice(), [EndpointEvent::Reopened { .. }]),
+        "{events:?}"
+    );
+    endpoints.retire(&links, id).unwrap();
+    assert!(half_failed(&endpoints, &links, id, AgentKind::Sender));
+    let events = poll_at(&mut endpoints, &mut agents, &links, 0);
+    assert!(
+        matches!(events.as_slice(), [EndpointEvent::Retired { .. }]),
+        "{events:?}"
+    );
+    assert_eq!(endpoints.counters().reset_requests, 0);
+}

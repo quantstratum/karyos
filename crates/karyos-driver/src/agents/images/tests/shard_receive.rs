@@ -389,3 +389,37 @@ fn stopping_the_receiver_joins_its_shards_before_it_is_handed_back() {
     );
     drop(receiver);
 }
+
+/// karyos#1572: an error of the socket that a shard receives stops the
+/// endpoint's receiving half, which resets the endpoint; the shards of the
+/// new epoch receive its data.
+#[test]
+fn a_socket_error_on_a_shard_resets_the_endpoint_and_data_arrives_again() {
+    let (mut rig, b) = with_enc_shards(SHARDS, VERIFY, encrypted_rig);
+    let slot = established(&mut rig);
+    let (_conductor, mut subscriber) = image_subscriber(&rig, slot, 0, Role::Optional);
+    let messages = |from: u8| -> Vec<Vec<u8>> { (from..from + 8).map(|i| vec![i; 100]).collect() };
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(0)),
+        messages(0)
+    );
+    let before = rig.agents.receiver.role.enc_shard_stats(b).unwrap();
+    assert!(before.received > 0);
+
+    rig.agents
+        .receiver
+        .role
+        .enc_shard_receive_error(b, karyos_io::sockets::ops::Errno::CONNABORTED);
+    for _ in 0..100 {
+        rig.round(true);
+    }
+    assert_eq!(rig.endpoints.counters().resets, 1);
+    assert!(rig.endpoints.is_active(b));
+    assert_eq!(
+        enc_deliver(&mut rig, &mut subscriber, &messages(8)),
+        messages(8)
+    );
+    let stats = rig.agents.receiver.role.enc_shard_stats(b).unwrap();
+    assert_eq!((stats.shards, stats.errors), (2, 0), "the shards are new");
+    assert!(stats.received > 0, "and receive: {stats:?}");
+}

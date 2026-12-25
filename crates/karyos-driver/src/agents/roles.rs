@@ -5335,6 +5335,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
                 work = work.checked_add(served).ok_or(overflow.clone())?;
                 read = read.saturating_add(served);
                 self.enc_collect(sessions, now);
+                // An error of the shared socket that a shard took stops the
+                // half, which the agent reports (karyos#1572).
+                if let Some(errno) = self.enc_shards_failure(*endpoint) {
+                    rx.shared_recv_failed(errno);
+                }
                 continue;
             }
             let budget = self.budget;

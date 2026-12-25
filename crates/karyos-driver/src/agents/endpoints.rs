@@ -17,7 +17,9 @@
 //!   The sender asks for a reset when a publication needs one
 //!   ([`AgentEvent::ResetRequested`]); a request within the endpoint's
 //!   interval is deferred, and the interval doubles while the fault
-//!   recurs (1 s to 60 s).
+//!   recurs (1 s to 60 s). A half that stopped on a failure, for example
+//!   an error of its socket, asks for one too ([`AgentEvent::HalfFailed`],
+//!   karyos#1572), under the same interval.
 //! - **Retire.** The same hand back and join, then `retire` until complete:
 //!   the socket closes and the entry leaves the table.
 //! - **Failure.** When an agent refuses a half, or a command to one agent
@@ -36,7 +38,7 @@
 //! counting endpoints per stream and their lookup by local bind and family
 //! (design §4.2) belong to phase 4, where streams use them.
 
-use karyos_io::backend::{InstanceId, OpenError, TxEntry, TxReport};
+use karyos_io::backend::{BackendFailure, InstanceId, OpenError, TxEntry, TxReport};
 use karyos_io::sockets::endpoint::{
     CapabilitySnapshot, Retired, SocketsConfig, SocketsEndpoint, SocketsRx, SocketsTx, SplitFailure,
 };
@@ -125,6 +127,18 @@ pub enum EndpointEvent {
         endpoint: EndpointId,
         /// The item's report entry.
         entry: TxEntry,
+    },
+    /// A half of the endpoint stopped on a failure (karyos#1572). The table
+    /// resets the endpoint, at once or when its interval ends.
+    HalfFailed {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The agent that holds the half.
+        agent: AgentKind,
+        /// The address the endpoint is bound to.
+        local: std::net::SocketAddr,
+        /// Why.
+        failure: BackendFailure,
     },
     /// The endpoint failed: both halves are closed and the entry is gone.
     Failed {
@@ -238,7 +252,7 @@ pub const RESET_BACKOFF_MAX: u64 = 60_000_000_000;
 pub struct EndpointCounters {
     /// Endpoints that failed ([`EndpointEvent::Failed`]).
     pub failed: u64,
-    /// Reset requests received from the sender.
+    /// Reset requests received from the agents, a stopped half's included.
     pub reset_requests: u64,
     /// Resets started for a request.
     pub resets: u64,
@@ -643,8 +657,8 @@ impl<O: SocketOps> Endpoints<O> {
         Ok(())
     }
 
-    /// Serves the agents' endpoint answers and the sender's reset requests
-    /// at `now` (driver clock, ns), and advances every entry, reporting
+    /// Serves the agents' endpoint answers and their reset requests at
+    /// `now` (driver clock, ns), and advances every entry, reporting
     /// endpoint events to `on_event` (failures are counted); other agent
     /// events go to `other`.
     pub fn poll<T: StreamTerms>(
@@ -658,6 +672,32 @@ impl<O: SocketOps> Endpoints<O> {
             while let Some(event) = link.take_event() {
                 if let AgentEvent::ResetRequested { endpoint, standing } = event {
                     self.requested(links, endpoint, standing, now);
+                    continue;
+                }
+                if let AgentEvent::HalfFailed {
+                    agent,
+                    endpoint,
+                    epoch,
+                    failure,
+                } = event
+                {
+                    // Only a half its agent still works with: one of an
+                    // endpoint being reset or retired is on its way back.
+                    let local = self.entries.iter().find_map(|entry| {
+                        (entry.id == endpoint
+                            && entry.capabilities.epoch == epoch
+                            && matches!(entry.state, State::Active | State::Attaching { .. }))
+                        .then_some(entry.local)
+                    });
+                    if let Some(local) = local {
+                        on_event(EndpointEvent::HalfFailed {
+                            endpoint,
+                            agent,
+                            local,
+                            failure,
+                        });
+                        self.requested(links, endpoint, Some(epoch), now);
+                    }
                     continue;
                 }
                 if let Some(event) = self.answer(event) {
@@ -883,6 +923,7 @@ impl<O: SocketOps> Endpoints<O> {
             | AgentEvent::NetworkJournalRefused { .. }
             | AgentEvent::NetworkJournalClosed { .. }
             | AgentEvent::Unsupported { .. }
+            | AgentEvent::HalfFailed { .. }
             | AgentEvent::ResetRequested { .. } => return Some(event),
         };
         let Ok(index) = self.index(endpoint) else {

@@ -793,6 +793,20 @@ pub(crate) struct FailedEndpoint {
     pub(crate) held: Option<(SocketAddr, usize)>,
 }
 
+/// A half of an endpoint that stopped on a failure, for the conductor's error
+/// log (karyos#1572). The endpoint table resets the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailedHalf {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The agent that held the half.
+    pub(crate) agent: AgentKind,
+    /// The address the endpoint was bound to.
+    pub(crate) local: SocketAddr,
+    /// Why it stopped.
+    pub(crate) failure: karyos_io::backend::BackendFailure,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -905,6 +919,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// The endpoints that failed for good in the last cycle, for the
     /// conductor's error log: at most the table's size, reserved at start.
     failed_endpoints: Vec<FailedEndpoint>,
+    /// The halves that stopped on a failure in the last cycle, for the
+    /// conductor's error log: at most two per endpoint, reserved at start.
+    failed_halves: Vec<FailedHalf>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1086,6 +1103,7 @@ impl<T: StreamTerms> Network<T> {
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -3354,6 +3372,12 @@ impl<T: StreamTerms> Network<T> {
         self.failed_endpoints.pop()
     }
 
+    /// The next half that stopped on a failure, for the conductor's error
+    /// log (karyos#1572).
+    pub(crate) fn pop_failed_half(&mut self) -> Option<FailedHalf> {
+        self.failed_halves.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -3905,6 +3929,7 @@ impl<T: StreamTerms> Network<T> {
         let mut refusals = self.subscription_refusals;
         let violations = &mut self.schedule_violations;
         let failed_endpoints = &mut self.failed_endpoints;
+        let failed_halves = &mut self.failed_halves;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -3930,6 +3955,20 @@ impl<T: StreamTerms> Network<T> {
                     crate::agents::endpoints::EndpointEvent::Reopened { .. }
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
+                }
+                if let crate::agents::endpoints::EndpointEvent::HalfFailed {
+                    endpoint,
+                    agent,
+                    local,
+                    failure,
+                } = event
+                {
+                    failed_halves.push(FailedHalf {
+                        endpoint,
+                        agent,
+                        local,
+                        failure,
+                    });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed_endpoints.push(FailedEndpoint {
