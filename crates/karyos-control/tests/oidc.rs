@@ -591,12 +591,10 @@ fn an_unreachable_issuer_refuses_every_token() {
         let state = state.lock().unwrap();
         state.signer.token("at+jwt", &state.claims("alice@example"))
     };
-    // Nothing listens on this port.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("https://localhost:{}", closed.local_addr().unwrap().port());
-    drop(closed);
+    // Nothing listens on port 9 (discard), and no bind of port 0 gets it: it
+    // is below every ephemeral range (karyos#1574).
     let (socket, lines) = agent("unreachable");
-    let address = control(&url, socket, quick());
+    let address = control("https://localhost:9", socket, quick());
     let (status, body) = exchange(address, client(None), &view(&token));
     assert_eq!(
         (status, body.as_str()),

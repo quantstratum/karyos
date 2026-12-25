@@ -7,7 +7,7 @@
 //! endpoint level rows of section 12 run in `endpoint/tests/loopback.rs`
 //! on both platforms.
 
-use std::net::{Ipv6Addr, UdpSocket};
+use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -337,10 +337,9 @@ fn a_long_datagram_fills_the_buffer_without_a_length() {
 /// and nothing is reported later on either direction.
 #[test]
 fn a_closed_port_reports_nothing_on_an_unconnected_socket() {
-    let closed = {
-        let probe = UdpSocket::bind(ipv4_any_port()).unwrap();
-        probe.local_addr().unwrap()
-    };
+    // Port 9 (discard) is below every ephemeral range: no other test's bind
+    // of port 0 gets it, and the datagrams with it (karyos#1574).
+    let closed = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
     let (mut socket, _) = open_ipv4();
     let route = RouteAddr::new(closed);
     for _ in 0..3 {
