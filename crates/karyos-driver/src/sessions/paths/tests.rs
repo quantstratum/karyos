@@ -48,6 +48,7 @@ fn table(paths: u8) -> PathBindings {
         max_images: 4,
         max_paths: paths,
         path_liveness_timeout: SECOND,
+        path_evict_silent: SECOND,
     })
     .unwrap()
 }
@@ -74,6 +75,7 @@ fn a_table_needs_rows_and_paths() {
                 max_images,
                 max_paths,
                 path_liveness_timeout: SECOND,
+                path_evict_silent: SECOND,
             })
             .is_err()
         );
@@ -270,4 +272,134 @@ fn a_first_binding_replaces_an_older_generation() {
     assert_eq!(table.lookup(key(1, 1)), None);
     assert_eq!(table.lookup(key(0, 7000)), None);
     assert_eq!(table.live(next), 1);
+}
+
+/// When all `max_paths` places are occupied, a new address of the same
+/// image evicts the binding that has been silent longest once it has been
+/// silent for `path_evict_silent`, reporting it as lost to its owner.
+#[test]
+fn a_silent_binding_is_evicted_when_full_and_reported_lost() {
+    let mut table = PathBindings::new(PathBindingsConfig {
+        max_images: 4,
+        max_paths: 4,
+        path_liveness_timeout: 10 * SECOND,
+        path_evict_silent: SECOND,
+    })
+    .unwrap();
+    assert_eq!(
+        table.bind_first(SLOT, identity(1), term(), key(0, 7000), joins(&[0, 0]), 0),
+        Ok(0)
+    );
+    assert_eq!(
+        table.offer_later(
+            SLOT,
+            key(1, 7001),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            100_000_000
+        ),
+        Ok(1)
+    );
+    assert_eq!(
+        table.offer_later(
+            SLOT,
+            key(2, 7002),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            200_000_000
+        ),
+        Ok(2)
+    );
+    assert_eq!(
+        table.offer_later(
+            SLOT,
+            key(3, 7003),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            300_000_000
+        ),
+        Ok(3)
+    );
+    // Keep paths 1..=3 fresh while path 0 stays silent since t = 0.
+    assert!(table.refresh(SLOT, 1, 500_000_000));
+    assert!(table.refresh(SLOT, 2, 600_000_000));
+    assert!(table.refresh(SLOT, 3, 700_000_000));
+
+    // Before `path_evict_silent` (1 s), all 4 places are kept and a 5th is refused.
+    let mut lost = Vec::new();
+    assert_eq!(
+        table.offer_later_with(
+            SLOT,
+            key(4, 7004),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            SECOND - 1,
+            |slot, path, k| lost.push((slot, path, k)),
+        ),
+        Err(PathRefusal::Full)
+    );
+    assert!(lost.is_empty());
+
+    // At 1 s, path 0 (silent longest) is evicted and reported lost.
+    assert_eq!(
+        table.offer_later_with(
+            SLOT,
+            key(4, 7004),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            SECOND,
+            |slot, path, k| lost.push((slot, path, k)),
+        ),
+        Ok(0)
+    );
+    assert_eq!(lost, vec![(SLOT, 0, key(0, 7000))]);
+    assert_eq!(table.lookup(key(0, 7000)), None);
+    assert_eq!(table.lookup(key(4, 7004)), Some((SLOT, 0)));
+    assert_eq!(table.counters().lost, 1);
+    assert_eq!(table.live(SLOT), 4);
+}
+
+/// While a place is still free, a silent binding keeps its place until
+/// `path_liveness_timeout`.
+#[test]
+fn a_silent_binding_keeps_its_place_until_liveness_timeout_while_a_place_is_free() {
+    let mut table = PathBindings::new(PathBindingsConfig {
+        max_images: 4,
+        max_paths: 4,
+        path_liveness_timeout: 10 * SECOND,
+        path_evict_silent: SECOND,
+    })
+    .unwrap();
+    assert_eq!(
+        table.bind_first(SLOT, identity(1), term(), key(0, 7000), joins(&[0, 0]), 0),
+        Ok(0)
+    );
+    assert_eq!(
+        table.offer_later(SLOT, key(1, 7001), identity(1), term(), joins(&[0, 0]), 0),
+        Ok(1)
+    );
+    assert_eq!(table.timers(2 * SECOND, 8, |_, _, _| {}), 0);
+    // A 3rd path takes the free index 2 without evicting path 0 or 1.
+    let mut lost = Vec::new();
+    assert_eq!(
+        table.offer_later_with(
+            SLOT,
+            key(2, 7002),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            2 * SECOND,
+            |slot, path, k| lost.push((slot, path, k)),
+        ),
+        Ok(2)
+    );
+    assert!(lost.is_empty());
+    assert_eq!(table.live(SLOT), 3);
+    assert_eq!(table.timers(10 * SECOND, 8, |_, _, _| {}), 2);
+    assert_eq!(table.live(SLOT), 1);
 }

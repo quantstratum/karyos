@@ -1488,3 +1488,72 @@ fn test_multi_destination_isolation_tagged_stopped_optional_is_removed() {
     assert_eq!(removed[0].destination, addresses[0]);
     assert_eq!(removed[0].reason, RemovalReason::Slow);
 }
+
+/// karyos#1610: a publisher moving its port four times inside three seconds
+/// does not stall the receiver for `path_liveness_timeout` (10 s) on either
+/// reliable or unreliable channels.
+#[test]
+fn a_publisher_moving_four_times_in_three_seconds_does_not_stall_receiver() {
+    use std::time::{Duration, Instant};
+
+    for reliable in [true, false] {
+        let mut a = driver(ThreadingMode::Shared);
+        let (mut receivers, addresses) = receivers_on(1, reliable);
+        let (publication, images) = connect(
+            &mut a,
+            &mut receivers,
+            &destinations(&addresses, reliable),
+            &[],
+            None,
+        );
+        let (endpoint, alias) = a
+            .net
+            .as_ref()
+            .unwrap()
+            .publication_route(publication.registration())
+            .unwrap();
+        let mut reader = receivers[0]
+            .subscribe_aggregate(&images[0], Role::Required)
+            .unwrap();
+        let mut lane = a
+            .publication(publication.lane(Lane::ZERO).unwrap())
+            .unwrap();
+        let (mut sent, mut seen) = (0u32, 0u32);
+        let start = Instant::now();
+        for move_idx in 1..=4u64 {
+            let until = u32::try_from(move_idx).unwrap() * 16;
+            let pace_until = Duration::from_millis(move_idx * 750);
+            while start.elapsed() < pace_until {
+                let _ = a.do_work().unwrap();
+                let _ = receivers[0].do_work().unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            a.net
+                .as_ref()
+                .unwrap()
+                .links()
+                .sender
+                .post(|_reply| crate::agents::AgentCommand::ForceReset { endpoint, alias })
+                .unwrap();
+            let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+                .chain(receivers.iter_mut())
+                .collect();
+            pump(&mut all, |drivers| {
+                while sent < until {
+                    match lane.offer(&sent.to_le_bytes()).unwrap() {
+                        OfferOutcome::Accepted { .. } => sent += 1,
+                        _ => break,
+                    }
+                }
+                let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
+                drivers[0].net.as_ref().unwrap().reopened() >= move_idx && seen >= until
+            });
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "reliable={reliable}: 4 moves took {:?}, stalled at path_liveness_timeout",
+            start.elapsed()
+        );
+        assert_eq!(receivers[0].network_image(10, 3), Some(images[0]));
+    }
+}
