@@ -250,6 +250,34 @@ fn a_refused_path_names_the_address_that_the_system_does_not_know() {
     }
 }
 
+/// An add at the address of an endpoint that fails for good is refused as
+/// retryable while a half of it is out, and opens a new endpoint once the
+/// failed one has gone.
+#[test]
+fn an_add_waits_for_a_failing_endpoint_to_go() {
+    let mut backend = Local::new();
+    backend.refuse = Some(AgentKind::Sender);
+    let mut driver = EmbeddedDriver::with_backend(
+        config(ThreadingMode::Shared),
+        Box::new(SystemClock::new()),
+        backend,
+    )
+    .unwrap();
+    // Scripted sockets: nothing binds the port.
+    let there = channel(SocketAddr::new(LOOPBACK, 4001), true);
+    let first = driver.add_network_subscription(10, &there).unwrap();
+    let _ = driver.do_work().unwrap();
+    for stream in [10, 11] {
+        let refused = driver.add_network_subscription(stream, &there);
+        assert_eq!(refused.unwrap_err(), DriverError::NetworkBusy);
+    }
+    pump(&mut [&mut driver], |drivers| {
+        drivers[0].net.as_ref().unwrap().endpoints_failed() == 1
+    });
+    let next = driver.add_network_subscription(11, &there).unwrap();
+    assert_ne!(next.endpoint(), first.endpoint());
+}
+
 /// `Debug` asks nothing of the backend, which has none here, and shows
 /// nothing of it.
 #[test]

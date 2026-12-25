@@ -561,9 +561,13 @@ impl<B: Backend> Endpoints<B> {
     /// Whether `bind`, a fixed port, belongs for a moment to an endpoint
     /// that is retiring or waits to reopen, so that a new one there must
     /// wait. A retiring one keeps the address until both halves come back
-    /// (karyos#994). One that waits to reopen has no socket, and a new
-    /// endpoint would take its port (karyos#1573). A port 0 bind never
-    /// conflicts.
+    /// (karyos#994), and so does one that fails for good. One that waits to
+    /// reopen has no socket, and a new endpoint would take its port
+    /// (karyos#1573). A port 0 bind never conflicts.
+    ///
+    /// Until step 6 of ADR-0145 nothing bounds the wait for a half
+    /// ([`Backend::detach_bound`]): one that never comes back keeps the
+    /// address reserved until the driver closes.
     #[must_use]
     pub fn reserved(&self, bind: std::net::SocketAddr) -> bool {
         bind.port() != 0
@@ -574,9 +578,19 @@ impl<B: Backend> Endpoints<B> {
                         State::Detaching {
                             purpose: Purpose::Retire,
                             ..
-                        } | State::Reopening { .. }
+                        } | State::Failing { .. }
+                            | State::Reopening { .. }
                     )
             })
+    }
+
+    /// Whether `endpoint` is failing for good: a half of it is still to come
+    /// back, and then it leaves the table.
+    #[must_use]
+    pub fn is_failing(&self, endpoint: EndpointId) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.id == endpoint && matches!(entry.state, State::Failing { .. }))
     }
 
     /// Whether an endpoint bound to `bind` retired less than

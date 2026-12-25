@@ -80,13 +80,13 @@ pub(crate) struct Local<O: SocketOps = S> {
     /// The answer of [`Backend::isolates_paths`].
     pub(crate) isolates: bool,
     /// The seat that does not open.
-    refuse: Option<AgentKind>,
+    pub(crate) refuse: Option<AgentKind>,
     /// The call that answers [`Progress::NotYet`].
     busy: Option<Call>,
 }
 
 impl Local {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::over(scripted())
     }
 }
@@ -747,6 +747,33 @@ fn the_driver_and_the_agents_are_send() {
     send::<NetworkAgents<Local>>();
     send::<AgentLinks<Local>>();
     send::<Endpoints<Scripted>>();
+}
+
+/// An address stays reserved while its endpoint fails, until the half that
+/// opened is back.
+#[test]
+fn a_failing_endpoint_reserves_its_address() {
+    for agent in [AgentKind::Sender, AgentKind::Receiver] {
+        let mut backend = Local::new();
+        backend.refuse = Some(agent);
+        let mut rig = Rig::new(backend);
+        let at = SocketAddr::from(([127, 0, 0, 1], 41));
+        let id = rig
+            .endpoints
+            .open(&rig.links, EndpointRequest::new(at))
+            .unwrap();
+        assert!(!rig.endpoints.reserved(at) && !rig.endpoints.is_failing(id));
+        let (agents, halves) = rig.agents.as_mut().unwrap();
+        agents.do_work(halves, 0).unwrap();
+        rig.endpoints
+            .poll(&rig.links, 0, |event| panic!("{event:?}"), |_| {});
+        assert!(rig.endpoints.reserved(at) && rig.endpoints.is_failing(id));
+        assert!(matches!(
+            rig.next(),
+            EndpointEvent::Failed { endpoint, .. } if endpoint == id
+        ));
+        assert!(!rig.endpoints.reserved(at) && !rig.endpoints.is_failing(id));
+    }
 }
 
 /// One Back already in the table at the stop, the other still unread.

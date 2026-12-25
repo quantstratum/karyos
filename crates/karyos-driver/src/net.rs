@@ -1656,13 +1656,18 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if let Some(entry) = self.send_endpoints.iter_mut().find(|entry| {
             share && (entry.bind, entry.multicast, entry.purpose) == (bind, multicast, purpose)
         }) {
+            // One that fails for good serves nobody more, and its row goes
+            // with it: the next add opens a new endpoint.
+            if self.endpoints.is_failing(entry.endpoint) {
+                return Err((DriverError::NetworkBusy, None));
+            }
             entry.users = entry
                 .users
                 .checked_add(1)
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
-        // An endpoint retiring at this fixed address still holds it, and one
+        // An endpoint retiring or failing at this fixed address still holds it, and one
         // that waits to reopen there needs it again: the add is refused as
         // retryable (karyos#994, karyos#1573).
         if self.endpoints.reserved(bind) {
