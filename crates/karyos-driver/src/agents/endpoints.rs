@@ -1861,6 +1861,10 @@ fn drain(
 /// Whether both are multicast, on interfaces that are named and differ. The
 /// unspecified address and index 0 leave the choice to the system, and an
 /// address and an index can name one interface: neither is told apart.
+///
+/// On Linux such endpoints share a port. On the portable sockets a group port
+/// has one receiver for each host, so there the add that does not wait can fail
+/// for good while the old socket is open, or take the port that a reset needs.
 fn on_two_interfaces(one: Option<MulticastConfig>, other: Option<MulticastConfig>) -> bool {
     match (one.map(|c| c.interface), other.map(|c| c.interface)) {
         (Some(InterfaceSel::Address(one)), Some(InterfaceSel::Address(other))) => {
