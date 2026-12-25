@@ -35,6 +35,9 @@
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::EmbeddedDriver;
+use crate::error::DriverError;
+
 /// Says that a test did not run its assertions, on a line that a log of
 /// the run holds: `KARYOS-SKIP <family>: <test>: <reason>` written on the
 /// process's standard error directly, which libtest does not keep to
@@ -79,6 +82,54 @@ pub(crate) fn test_port() -> u16 {
     }
 }
 
+/// How many ports [`on_test_port`] tries.
+const TRIES: u32 = 5;
+
+/// What `open` returns for a port of [`test_port`] that `driver` binds in
+/// it, and that port. When another socket took the port before the driver
+/// bound it, `open` runs again with another one, [`TRIES`] times in all
+/// (karyos#1576).
+///
+/// # Panics
+///
+/// At once when `open` fails for any other reason, and when every port
+/// tried was taken.
+#[allow(clippy::panic, reason = "tests, as ADR-0007 allows")]
+pub(crate) fn on_test_port<T>(
+    driver: &mut EmbeddedDriver,
+    mut open: impl FnMut(&mut EmbeddedDriver, u16) -> Result<T, DriverError>,
+) -> (T, u16) {
+    for _ in 0..TRIES {
+        let port = test_port();
+        match open(driver, port) {
+            Ok(opened) => return (opened, port),
+            Err(DriverError::NetworkEndpoint) if found_taken(driver, port) => {}
+            Err(error) => panic!(
+                "port {port}: {error:?}; the endpoint that could not open: {:?}",
+                driver.net.as_ref().and_then(|net| net.last_open_failure())
+            ),
+        }
+    }
+    panic!("{TRIES} test ports were taken before the driver bound them");
+}
+
+/// Whether the last endpoint `driver` could not open was on `port`, and
+/// the address was in use.
+fn found_taken(driver: &EmbeddedDriver, port: u16) -> bool {
+    let failure = driver.net.as_ref().and_then(|net| net.last_open_failure());
+    let Some((address, error)) = failure else {
+        return false;
+    };
+    let errno = error.split_once("errno: ").and_then(|(_, rest)| {
+        let end = rest.find(|c: char| !c.is_ascii_digit())?;
+        rest.get(..end)?.parse().ok()
+    });
+    address.port() == port
+        && errno.is_some_and(|errno| {
+            std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::AddrInUse
+        })
+}
+
 /// Whether no socket holds `port` on any IPv4 address: a bind of the
 /// wildcard address succeeds only then.
 fn free(port: u16) -> bool {
@@ -87,7 +138,12 @@ fn free(port: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::panic,
+        clippy::indexing_slicing,
+        reason = "tests, as ADR-0007 allows"
+    )]
 
     use super::*;
 
@@ -146,5 +202,72 @@ mod tests {
         assert!(!free(port), "{port} is held on {local}");
         drop(holder);
         assert!(free(port));
+    }
+
+    /// A driver with a network, for a subscription that binds a port.
+    fn driver() -> EmbeddedDriver {
+        EmbeddedDriver::with_config(crate::DriverConfig {
+            network: Some(crate::net::NetworkConfig {
+                threading: crate::agents::ThreadingMode::Shared,
+                ..crate::net::NetworkConfig::default()
+            }),
+            ..crate::DriverConfig::default()
+        })
+        .unwrap()
+    }
+
+    /// A trusted channel to `address`, for a subscription to bind.
+    fn channel(address: SocketAddr) -> karyos_protocol::channel::UdpConfig {
+        let uri = format!("karyos:udp?endpoint={address}");
+        match karyos_protocol::channel::ChannelConfig::parse(&uri)
+            .unwrap()
+            .media
+        {
+            karyos_protocol::channel::Media::Udp(channel) => channel,
+            _ => panic!("not udp: {uri}"),
+        }
+    }
+
+    /// karyos#1576: a port that another socket takes between the choice and
+    /// the driver's bind is left, and the driver binds the next one.
+    #[test]
+    fn a_port_taken_before_the_bind_is_replaced() {
+        let mut driver = driver();
+        let mut holder = None;
+        let mut tried = Vec::new();
+        let (_, port) = on_test_port(&mut driver, |driver, port| {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            if holder.is_none() {
+                holder = Some(UdpSocket::bind(address).unwrap());
+            }
+            tried.push(port);
+            driver.add_network_subscription(11, &channel(address))
+        });
+        assert_eq!(tried.len(), 2, "{tried:?}");
+        assert_eq!(tried[1], port);
+        assert_eq!(
+            driver.network_subscription_address(11),
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        );
+    }
+
+    /// karyos#1576: a bind that fails for another reason, here an address
+    /// that this host does not have (TEST-NET-1), is not tried again.
+    #[test]
+    fn a_bind_that_fails_for_another_reason_is_not_tried_again() {
+        let mut driver = driver();
+        let mut tries = 0;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_test_port(&mut driver, |driver, port| {
+                tries += 1;
+                let address = SocketAddr::from(([192, 0, 2, 77], port));
+                let added = driver.add_network_subscription(11, &channel(address));
+                assert_eq!(added.err(), Some(DriverError::NetworkEndpoint));
+                Err::<(), _>(DriverError::NetworkEndpoint)
+            })
+        }));
+        let message = *outcome.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("192.0.2.77"), "{message}");
+        assert_eq!(tries, 1);
     }
 }
