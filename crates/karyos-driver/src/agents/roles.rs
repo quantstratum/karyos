@@ -2324,6 +2324,8 @@ pub struct SenderRole<T: StreamTerms = HeapTerms> {
     naks_this_cycle: u32,
     /// The publication whose repairs run first next cycle.
     repair_cursor: usize,
+    /// The order of the publications' first sends.
+    turns: turns::Turns,
     /// Step 8 ERRs drained this cycle, with their endpoint (allocated at
     /// creation).
     nak_replies: Vec<(EndpointId, NakReply)>,
@@ -2527,6 +2529,7 @@ pub(super) fn roles<T: StreamTerms>(
             repair: config.repair,
             naks_this_cycle: 0,
             repair_cursor: 0,
+            turns: turns::Turns::new(config.publications, config.max_endpoints),
             nak_replies: Vec::with_capacity(config.repair.replies),
             clock: karyos_sys::host_clock::host_monotonic_ns,
             counters: SenderCounters::default(),
@@ -10880,7 +10883,11 @@ impl<T: StreamTerms> SenderRole<T> {
             .ok_or(overflow.clone())?;
         // First sends (§3.1 step 8), only after establishment (§4.3).
         let mut needing_reset = 0u64;
-        for index in 0..self.publications.len() {
+        self.turns.begin(self.publications.len());
+        for place in 0..self.publications.len() {
+            let Some(index) = self.turns.at(place) else {
+                break;
+            };
             let Some(outbound) = self.publications.get(index) else {
                 break;
             };
@@ -10919,6 +10926,7 @@ impl<T: StreamTerms> SenderRole<T> {
                     now,
                 )?;
                 work = work.checked_add(served).ok_or(overflow.clone())?;
+                self.turns.sent(place, outbound.take_first_sends());
                 // An idle lane's heartbeat on every live path (SPEC §6,
                 // karyos#834).
                 let beats = outbound
@@ -10960,6 +10968,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 self.trace.hook(),
             )?;
             work = work.checked_add(served).ok_or(overflow.clone())?;
+            self.turns.sent(place, outbound.take_first_sends());
             // An idle lane's heartbeat (SPEC §6), after its first sends.
             let beats = outbound
                 .serve_heartbeats(tx, now, self.sender_heartbeat_interval)
@@ -10973,6 +10982,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 needing_reset = needing_reset.checked_add(1).ok_or(overflow.clone())?;
             }
         }
+        self.turns.end();
         self.counters.needs_reset = needing_reset;
         // Purge any queued SETUP ANNOUNCEs for publications whose guard close
         // became effective in this cycle before another control can drain them
@@ -13420,6 +13430,7 @@ pub(crate) mod publish_auth;
 pub(crate) mod publish_enc;
 pub(crate) mod receive_auth;
 pub(crate) mod receive_enc;
+mod turns;
 
 pub use bind_auth::AuthBinding;
 pub(crate) use bind_auth::{Binding, BoundAuthority};

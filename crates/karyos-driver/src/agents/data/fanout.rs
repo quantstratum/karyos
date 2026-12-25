@@ -1725,7 +1725,11 @@ impl<T: StreamTerms> Outbound<T> {
                 target.path_sent = Some(now);
             }
             for track in &mut target.lanes {
-                track.submitted = false;
+                if std::mem::take(&mut track.submitted)
+                    && let Some(first) = self.first_sends.first_mut()
+                {
+                    *first = Some(self.endpoint);
+                }
             }
         }
         fanout.backpressure = backpressure;

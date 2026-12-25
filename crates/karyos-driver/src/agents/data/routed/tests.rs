@@ -219,6 +219,22 @@ fn every_datagram_goes_on_both_paths_once() {
     assert_eq!(frontier, 3 * FRAME);
 }
 
+/// karyos#1619: the first sends name the endpoints that took DATA, once:
+/// not a path whose buffer is full, and none in a cycle that sent nothing.
+#[test]
+fn the_first_sends_name_the_paths_that_took_data() {
+    let (a, observer_a, _) = path(1, 0);
+    let (b, _observer_b, _) = path(2, 8);
+    sent(&observer_a, 16);
+    let mut halves = vec![a, b];
+    let (mut outbound, _log) = routed(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    let first: Vec<_> = outbound.take_first_sends().into_iter().flatten().collect();
+    assert_eq!(first, [EndpointId(1)]);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    assert!(outbound.take_first_sends().iter().all(Option::is_none));
+}
+
 /// karyos#1594: a new epoch of one path's endpoint ends that path's need of
 /// a reset without serving it, and no other's; a need that arose in the
 /// epoch stays.

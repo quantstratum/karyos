@@ -7379,6 +7379,7 @@ fn a_plain_send_never_overtakes_a_waiting_control() {
 }
 
 mod registration;
+mod send_order;
 
 /// On an authenticated channel a control goes sealed: it opens under its
 /// domain's key, holds the bare control's bytes, and a control that cannot

@@ -1978,6 +1978,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             }
             if sent {
                 slot.last_sent = Some(now);
+                if let Some(first) = self.first_sends.get_mut(index) {
+                    *first = Some(slot.endpoint);
+                }
             }
             if failed.get(index).copied().flatten().is_some() {
                 self.counters.bump(|c| &mut c.send_failures, 1);
