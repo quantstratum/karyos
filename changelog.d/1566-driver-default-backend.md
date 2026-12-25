@@ -13,4 +13,4 @@
 - Redundant paths and `etf` declarations still need addresses that the
   operating system knows, whatever the backend. Over a backend that is not the
   default one, a channel refused for its paths names the first address that no
-  interface of the host has (`DriverError::UnknownInterface`). (#1566)
+  interface of the host has (`DriverError::UnknownInterface`). (#1566, #1603)

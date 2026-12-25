@@ -202,7 +202,7 @@ pub trait Backend: 'static {
     /// `true` does not make the driver take the backend's word for the
     /// addresses. For redundant paths and for an `etf` declaration it still
     /// asks the operating system which interface has an address, and refuses
-    /// a channel whose address only the backend knows.
+    /// a channel whose address only the backend knows (karyos#1603).
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
