@@ -10596,6 +10596,37 @@ impl<T: StreamTerms> SenderRole<T> {
         // Bindings past their lifetime go even when nothing arrives.
         self.expire_bindings(now);
         let mut work = 0u32;
+        // Poll transmit completions once per held TX half before the receive
+        // and flush steps, even when idle (#1588). The budget allows at
+        // least two items so a backend can do bounded work of its own beside
+        // a completion.
+        let completion_items = self.budget.max(2);
+        let completion_budget = karyos_io::backend::Budget::new(
+            completion_items,
+            u64::from(completion_items) * 65_536,
+            completion_items,
+        );
+        for (_, half) in halves.iter_mut() {
+            let Half::Tx(tx) = half else {
+                continue;
+            };
+            let mut handler = SenderCompletionHandler::new(tx.capabilities().epoch);
+            let outcome = karyos_io::backend::TxBackend::poll_completions(
+                &mut **tx,
+                completion_budget,
+                &mut handler,
+            );
+            for _ in 0..handler.send_failures {
+                self.count(|c| &mut c.send_failures);
+            }
+            if outcome.events > 0 || outcome.spent.ops > 0 || outcome.spent.datagrams > 0 {
+                let did = outcome
+                    .events
+                    .max(outcome.spent.ops)
+                    .max(outcome.spent.datagrams);
+                work = work.checked_add(did).ok_or(overflow.clone())?;
+            }
+        }
         let mut control_spent = 0u32;
         for _ in 0..self.budget {
             let Ok(Some(item)) = self.from_receiver.try_take() else {
@@ -13381,6 +13412,43 @@ pub(crate) fn image_skip_config(paths: &PathConfig, reliable: bool) -> SkipConfi
             SkipConfig::reliable()
         } else {
             SkipConfig::unreliable()
+        }
+    }
+}
+
+struct SenderCompletionHandler {
+    epoch: karyos_io::backend::BackendEpoch,
+    released: u64,
+    send_failures: u64,
+}
+
+impl SenderCompletionHandler {
+    const fn new(epoch: karyos_io::backend::BackendEpoch) -> Self {
+        Self {
+            epoch,
+            released: 0,
+            send_failures: 0,
+        }
+    }
+}
+
+impl karyos_io::backend::CompletionHandler for SenderCompletionHandler {
+    fn event(&mut self, event: karyos_io::backend::TxEvent) {
+        use karyos_io::backend::TxEvent;
+        match event {
+            TxEvent::Released { id, .. } if id.epoch() == self.epoch => {
+                self.released += 1;
+            }
+            TxEvent::SendResult {
+                id, result: Err(_), ..
+            } if id.epoch() == self.epoch => {
+                self.send_failures += 1;
+            }
+            TxEvent::Released { .. }
+            | TxEvent::SendResult { .. }
+            | TxEvent::Timestamp { .. }
+            | TxEvent::ObservationLost { .. }
+            | TxEvent::Unmatched { .. } => {}
         }
     }
 }

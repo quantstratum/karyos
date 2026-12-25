@@ -943,6 +943,11 @@ pub trait TxBackend {
 
     /// Reports completion events within `budget`. Copied sockets report
     /// none (decision O-10).
+    ///
+    /// The driver calls this once per duty cycle for each transmit half it
+    /// holds, including when it has nothing to send, with a budget of at
+    /// least two items so a backend may do bounded work of its own beside
+    /// a completion (#1588).
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,
