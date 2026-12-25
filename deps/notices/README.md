@@ -76,16 +76,21 @@ sources. A `//` remark after code on the same line is not seen either.
 
 What is known and open:
 
+- The row of `libc` names a file of the Linux kernel, from which libc says that
+  it adapted the code of five functions. The first line of that file is
+  "SPDX-License-Identifier: GPL-2.0". The row says so and states no licence for
+  the five functions. What follows from it is not decided here.
 - `sha2` says of two files, compiled for aarch64 only, that they are adapted
-  from mbedtls. Their rows say that and no more: the version and the terms of
-  the original have not been read yet.
-- The row of `libc` names a file of the Linux kernel. The terms of that file
-  have not been read, and the row says only what the comment and the code are.
-- The rows of `curve25519-dalek` give no licence: the terms of `ref10`, before
-  the Go implementation whose notice the crate has, and the page with the points
-  of low order have not been read.
-- The row of `once_cell` for `sptr` gives no licence: that of `sptr` has not
-  been read.
+  from mbedtls, and names no version. They were compared with mbedtls 3.2.1: the
+  rounds are the same steps in the same order. The rows take the licence of that
+  version, Apache-2.0. Other versions of mbedtls have not been read.
+- The rows of `curve25519-dalek` give no licence. The authors of Ed25519 say
+  that their software is in the public domain, on a page that does not name
+  `ref10`. The page with the points of low order says so of its library, and
+  not of itself.
+- The row of `once_cell` for `sptr` has the licence that the `Cargo.toml` of
+  `sptr` 0.3.2 names. Its repository has no licence text, so there is none to
+  copy, and no copyright holder to name.
 
 ## What stops a release
 
