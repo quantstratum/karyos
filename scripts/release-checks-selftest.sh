@@ -272,6 +272,10 @@ write(registry + "/both-2.0.0/LICENSE", mit + bsd)
 write(registry + "/both-2.0.0/ACKNOWLEDGEMENTS.md", "Copyright (c) 2012 Acknowledged\n")
 write(registry + "/both-2.0.0/src/a.rs", "//! Taken in.\n//! Copyright (c) 2016 Commented\n//!\n//! Its terms.\n\nfn a() {}\n")
 write(registry + "/both-2.0.0/src/b/b.c", "/* Permission is hereby granted\n * to all. */\nint b;\n")
+write(registry + "/both-2.0.0/src/forms.rs",
+      "// (c) NoYear\n\n// Copyright by ByAuthor\n\n// Copyright the Example authors\n\n"
+      "// Author: Jane Doe\n// Originally licensed MIT.\n\n"
+      "// Copyright (c) 2020 Split\n\n// Redistribution and use in source and binary forms, provided that conditions hold.\n")
 write(registry + "/both-2.0.0/tests/t.rs", "// Copyright (c) 2016 Tested\n")
 write(registry + "/macro-3.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Macro"))
 write(registry + "/inner-4.0.0/README", "nothing\n")
@@ -365,7 +369,13 @@ in_notices yes "In src/b/b.c:"
 in_notices yes "Permission is hereby granted"
 in_notices no "fn a() {}"
 in_notices no "// Copyright (c) 2016 Tested"
-in_notices no "Copyright (c) 2016 Tested"
+in_notices yes "Copyright (c) 2016 Tested"
+in_notices yes "(c) NoYear"
+in_notices yes "Copyright by ByAuthor"
+in_notices yes "Copyright the Example authors"
+in_notices yes "Originally licensed MIT."
+in_notices yes "Copyright (c) 2020 Split"
+in_notices yes "Redistribution and use in source and binary forms, provided that conditions hold."
 in_notices no "The package names no copyright holder and no author."
 in_notices yes "The Rust standard library"
 in_notices yes "libgcc_s: libgcc_s.so.1"
@@ -454,6 +464,27 @@ in_notices yes "--- deps/notices/texts/Rust-MIT.txt (reviewed here) ---"
 rm "$work/notices/out"
 echo x >>"$tables/texts/Rust-MIT.txt"
 refuse_notices "a row whose text changed" "is not the text whose SHA-256"
+
+# verify-release.sh --check-only must catch trailing blank lines and NUL bytes in THIRD-PARTY-NOTICES.txt.
+notices_tree
+expect ok "fresh notices for verify-release test" "" notices
+verify_rel="$root/scripts/verify-release.sh"
+mkdir -p "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu"
+cp "$work/notices/out" "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
+tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
+(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
+expect ok "verify-release accepts unmodified THIRD-PARTY-NOTICES.txt" "" "$verify_rel" --check-only "$work/vrel"
+
+printf '\n' >>"$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
+tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
+(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
+expect refuse "verify-release rejects trailing blank line in THIRD-PARTY-NOTICES.txt" "cut short" "$verify_rel" --check-only "$work/vrel"
+
+cp "$work/notices/out" "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
+printf '\0' >>"$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu/THIRD-PARTY-NOTICES.txt"
+tar -czf "$work/vrel/karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz" -C "$work/vrel" karyosd-0.0.0-x86_64-unknown-linux-gnu
+(cd "$work/vrel" && shasum -a 256 karyosd-0.0.0-x86_64-unknown-linux-gnu.tar.gz >SHA256SUMS)
+expect refuse "verify-release rejects NUL byte in THIRD-PARTY-NOTICES.txt" "cut short" "$verify_rel" --check-only "$work/vrel"
 
 if [ "$failures" -ne 0 ]; then
     echo "release-checks-selftest: $failures failures" >&2

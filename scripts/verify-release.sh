@@ -91,23 +91,62 @@ check_notices() {
         echo "no third-party notices, as published: $1"
         return
     fi
-    text="$(tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" 2>/dev/null)" ||
+    local notices_file
+    notices_file="$(mktemp)"
+    if ! tar -xzOf "$dir/$1" "$base/THIRD-PARTY-NOTICES.txt" >"$notices_file" 2>/dev/null; then
+        rm -f "$notices_file"
         fail "$1 holds no THIRD-PARTY-NOTICES.txt"
-    target="$(sed -n '2s/^target: //p' <<<"$text")"
-    if [ "$(sed -n 1p <<<"$text")" != "Third-party notices of $artifact" ] ||
-        [ -z "$target" ] || [ "${base%"-$target"}" = "$base" ]; then
-        fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target"
     fi
-    last="$(tail -n 1 <<<"$text")"
-    digest="${last#"End of the third-party notices of $artifact for $target; SHA-256 of the lines above: "}"
-    [ "$digest" != "$last" ] || fail "$1: its THIRD-PARTY-NOTICES.txt is cut short"
-    if command -v sha256sum >/dev/null 2>&1; then
-        text="$(LC_ALL=C sed '$d' <<<"$text" | sha256sum)"
-    else
-        text="$(LC_ALL=C sed '$d' <<<"$text" | shasum -a 256)"
+    local rc=0
+    python3 - "$notices_file" "$artifact" "$base" <<'PY' || rc=$?
+import hashlib
+import sys
+
+path, artifact, base = sys.argv[1:]
+with open(path, "rb") as f:
+    raw = f.read()
+
+if b"\x00" in raw:
+    sys.stderr.write("NUL byte in THIRD-PARTY-NOTICES.txt\n")
+    sys.exit(2)
+if not raw.endswith(b"\n"):
+    sys.stderr.write("THIRD-PARTY-NOTICES.txt does not end with a newline\n")
+    sys.exit(3)
+
+body_and_last = raw[:-1]
+idx = body_and_last.rfind(b"\n")
+if idx < 0:
+    sys.stderr.write("THIRD-PARTY-NOTICES.txt is cut short\n")
+    sys.exit(3)
+
+body = body_and_last[: idx + 1]
+last = body_and_last[idx + 1 :].decode("utf-8", errors="replace")
+first_lines = body.split(b"\n", 2)
+line1 = first_lines[0].decode("utf-8", errors="replace") if len(first_lines) > 0 else ""
+line2 = first_lines[1].decode("utf-8", errors="replace") if len(first_lines) > 1 else ""
+file_target = line2[len("target: "):] if line2.startswith("target: ") else ""
+if line1 != f"Third-party notices of {artifact}" or not file_target or not base.endswith(f"-{file_target}"):
+    sys.stderr.write("wrong artifact or target\n")
+    sys.exit(4)
+
+prefix = f"End of the third-party notices of {artifact} for {file_target}; SHA-256 of the lines above: "
+if not last.startswith(prefix):
+    sys.stderr.write("THIRD-PARTY-NOTICES.txt is cut short\n")
+    sys.exit(3)
+digest = last[len(prefix):]
+if hashlib.sha256(body).hexdigest() != digest:
+    sys.stderr.write("SHA-256 differs\n")
+    sys.exit(5)
+PY
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$notices_file"
+        case "$rc" in
+        4) fail "$1: its THIRD-PARTY-NOTICES.txt is of another artifact or target" ;;
+        5) fail "$1: its THIRD-PARTY-NOTICES.txt is not the one that was written: its SHA-256 differs" ;;
+        *) fail "$1: its THIRD-PARTY-NOTICES.txt is cut short or has invalid bytes" ;;
+        esac
     fi
-    [ "${text%% *}" = "$digest" ] ||
-        fail "$1: its THIRD-PARTY-NOTICES.txt is not the one that was written: its SHA-256 differs"
+    rm -f "$notices_file"
 }
 if $check_only; then
     while read -r name; do
