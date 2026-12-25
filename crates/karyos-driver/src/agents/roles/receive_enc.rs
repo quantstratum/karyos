@@ -2683,10 +2683,10 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// path, once per endpoint and epoch: duplicates the descriptor per
     /// shard and starts the threads. When none can start, the role keeps
     /// receiving the endpoint itself.
-    pub(in crate::agents) fn enc_shards_start<O: karyos_io::sockets::ops::SocketOps>(
+    pub(in crate::agents) fn enc_shards_start<X: karyos_io::backend::driver::RxHalf>(
         &mut self,
         endpoint: EndpointId,
-        rx: &karyos_io::sockets::endpoint::SocketsRx<O>,
+        rx: &X,
         now: u64,
     ) {
         let (config, verify) = self.enc.shard_settings();

@@ -578,12 +578,12 @@ struct HalfRoutes<'a, O: SocketOps> {
 }
 
 impl<O: SocketOps> Routes for HalfRoutes<'_, O> {
-    type Backend = SocketsTx<O>;
+    type Backend = Box<SocketsTx<O>>;
 
     fn route(&mut self, route: usize) -> Option<&mut Self::Backend> {
         let endpoint = self.endpoints.get(route).copied().flatten()?;
         self.halves.iter_mut().find_map(|(held, half)| match half {
-            Half::Tx(tx) if *held == endpoint => Some(&mut **tx),
+            Half::Tx(tx) if *held == endpoint => Some(tx),
             _ => None,
         })
     }
@@ -1042,7 +1042,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         let Some(routed) = self.routed.as_deref() else {
             return 0;
         };
-        let mut routes: [Option<&mut SocketsTx<O>>; MAX_ROUTES] = std::array::from_fn(|_| None);
+        let mut routes: [Option<&mut Box<SocketsTx<O>>>; MAX_ROUTES] =
+            std::array::from_fn(|_| None);
         for (held, half) in halves.iter_mut() {
             let Half::Tx(tx) = half else {
                 continue;
@@ -1057,7 +1058,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             if routed.repair_live(index, tx.capabilities().epoch)
                 && let Some(slot) = routes.get_mut(index)
             {
-                *slot = Some(&mut **tx);
+                *slot = Some(tx);
             }
         }
         // A route in the live set that cannot take repairs now (not open
@@ -1216,7 +1217,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             }
             for (index, endpoint, queue) in queues.into_iter().flatten() {
                 let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                    Half::Tx(tx) if *held == endpoint => Some(&mut **tx),
+                    Half::Tx(tx) if *held == endpoint => Some(tx),
                     _ => None,
                 });
                 if let Some(tx) = tx
@@ -1268,7 +1269,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         let mut submitted = false;
         for (endpoint, queue) in queues.into_iter().flatten() {
             let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                Half::Tx(tx) if *held == endpoint => Some(&mut **tx),
+                Half::Tx(tx) if *held == endpoint => Some(tx),
                 _ => None,
             });
             if let Some(tx) = tx {
@@ -1320,7 +1321,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
         }
         for (index, slot) in routed.routes.iter_mut().enumerate() {
             let Some(tx) = halves.iter_mut().find_map(|(held, half)| match half {
-                Half::Tx(tx) if *held == slot.endpoint => Some(&mut **tx),
+                Half::Tx(tx) if *held == slot.endpoint => Some(tx),
                 _ => None,
             }) else {
                 continue;
@@ -1522,7 +1523,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             // and room. A frame is read only once a route holds a claimed
             // frame for it, so with no route to take it, it waits, as on one
             // path; it is never read and lost (#321 review).
-            let mut frames: [Option<<SocketsTx<O> as TxBackend>::Frame<'_>>; MAX_ROUTES] =
+            let mut frames: [Option<<Box<SocketsTx<O>> as TxBackend>::Frame<'_>>; MAX_ROUTES] =
                 std::array::from_fn(|_| None);
             for (held, half) in halves.iter_mut() {
                 let Half::Tx(tx) = half else {

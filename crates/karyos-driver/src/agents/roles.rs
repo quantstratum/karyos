@@ -11025,7 +11025,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 // Without its TX half (an endpoint being reset) the drain bound
                 // still runs: nothing waits for the half to come back.
                 let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                    Half::Tx(tx) if *held == endpoint => Some(&mut **tx),
+                    Half::Tx(tx) if *held == endpoint => Some(tx),
                     _ => None,
                 });
                 let Some(outbound) = self.publications.get_mut(index) else {

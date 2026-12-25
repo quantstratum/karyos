@@ -10,7 +10,8 @@
 //! conductor's thread and gives a [`Seat`] for each half. A seat travels to
 //! the agent that will hold the half and opens it there, so a half need not
 //! be `Send`: [`TxHalf`] and [`RxHalf`] are the halves as the agents use
-//! them. The driver does not use the traits yet: it still names the sockets
+//! them. The driver's functions that send on one endpoint take any
+//! [`TxHalf`]; its agents and its endpoint table still name the sockets
 //! types.
 //!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
@@ -389,8 +390,8 @@ pub trait RxHalf: RxBackend {
     /// datagram is received once.
     ///
     /// A handle can outlive its half: a backend that shares keeps what the
-    /// handles use until each is dropped ([`Seat::close`]). The default does not share, and
-    /// the receiver then polls the half itself.
+    /// handles use until each is dropped ([`Seat::close`]). The default does
+    /// not share, and the receiver then polls the half itself.
     ///
     /// # Errors
     ///
