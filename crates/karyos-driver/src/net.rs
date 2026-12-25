@@ -1600,10 +1600,10 @@ impl<T: StreamTerms> Network<T> {
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
-        // An endpoint retiring at this fixed address still holds it: the
-        // add is refused as retryable, and taken once it has retired
-        // (karyos#994).
-        if self.endpoints.retiring_at(bind) {
+        // An endpoint retiring at this fixed address still holds it, and one
+        // that waits to reopen there needs it again: the add is refused as
+        // retryable (karyos#994, karyos#1573).
+        if self.endpoints.reserved(bind) {
             return Err((DriverError::NetworkBusy, None));
         }
         // The entry stays keyed by `bind`, so it is shared as before.
@@ -1629,18 +1629,19 @@ impl<T: StreamTerms> Network<T> {
             self.last_open_failure = Some((local, format!("{error:?}")));
         }
         let endpoint = opened.map_err(|error| {
-            let errno = match error {
-                crate::agents::endpoints::EndpointError::Open(
-                    karyos_io::backend::OpenError::Os { errno, .. },
-                ) => Some(errno),
-                _ => None,
+            let (errno, in_use) = match error {
+                crate::agents::endpoints::EndpointError::Open(open) => (
+                    match open {
+                        karyos_io::backend::OpenError::Os { errno, .. } => Some(errno),
+                        _ => None,
+                    },
+                    open.address_in_use(),
+                ),
+                _ => (None, false),
             };
             // An endpoint retired here a moment ago: a copy of its socket
             // can still hold the address, so the add is refused as
             // retryable, as while it retires (karyos#1573).
-            let in_use = errno.is_some_and(|errno| {
-                std::io::Error::from_raw_os_error(errno).kind() == std::io::ErrorKind::AddrInUse
-            });
             if in_use && self.endpoints.vacated(bind, (self.clock)()) {
                 return (DriverError::NetworkBusy, errno);
             }

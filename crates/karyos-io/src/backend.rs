@@ -1394,6 +1394,17 @@ pub enum OpenError {
     Retired,
 }
 
+impl OpenError {
+    /// Whether the address to bind is in use (`EADDRINUSE`): the only error
+    /// after which the same `reopen` can succeed a little later
+    /// (karyos#1573).
+    #[must_use]
+    pub fn address_in_use(&self) -> bool {
+        matches!(self, Self::Os { errno, .. }
+            if std::io::Error::from_raw_os_error(*errno).kind() == std::io::ErrorKind::AddrInUse)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 3.7 RX (the types the traits of 3.5 name)
 // ---------------------------------------------------------------------------

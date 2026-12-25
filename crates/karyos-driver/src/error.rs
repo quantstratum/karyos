@@ -281,8 +281,8 @@ pub enum DriverError {
     /// A network agent's command ring is full, or an endpoint at the
     /// fixed address an add needs is still retiring after its last
     /// publication or subscription went (karyos#994), or retired less than a
-    /// second ago and its address is still in use (karyos#1573); retry
-    /// later.
+    /// second ago and its address is still in use, or waits to bind that
+    /// address again after a reset (karyos#1573); retry later.
     #[error("network agent busy")]
     NetworkBusy,
     /// The driver's export and occupant ids are exhausted.

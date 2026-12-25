@@ -358,6 +358,55 @@ fn a_reset_waits_for_a_port_that_is_free_again_in_time() {
     }
 }
 
+/// karyos#1573: an endpoint that waits for its port is gone as soon as its
+/// last subscription is, and does not come back when the port is free. An
+/// add there is retryable, and taken once the port is free.
+#[test]
+fn a_remove_while_a_reset_waits_drops_the_endpoint_at_once() {
+    for mode in MODES {
+        let mut b = driver(mode);
+        let address = SocketAddr::new(LOOPBACK, free_port());
+        let subscription = b
+            .add_network_subscription(20, &channel(address, true))
+            .unwrap();
+        pump(&mut [&mut b], |drivers| {
+            let net = drivers[0].net.as_mut().unwrap();
+            let endpoint = net.subscription_endpoints(20)[0];
+            net.endpoints_mut().0.is_active(endpoint)
+        });
+        b.net.as_mut().unwrap().occupy_ports_on_reset();
+        reset(&mut b, &subscription);
+        pump(&mut [&mut b], |drivers| {
+            drivers[0].net.as_ref().unwrap().reopens_waited() == 1
+        });
+        assert!(b.remove_network_subscription(subscription).unwrap());
+        let held = b.net.as_mut().unwrap().take_occupied();
+        assert_eq!(held.len(), 1);
+        pump(&mut [&mut b], |drivers| {
+            drivers[0].net.as_ref().unwrap().send_endpoints() == 0
+        });
+        assert_eq!(
+            b.add_network_subscription(20, &channel(address, true))
+                .map(drop),
+            Err(DriverError::NetworkBusy),
+            "{mode:?}"
+        );
+        drop(held);
+        pump(&mut [&mut b], |drivers| {
+            match drivers[0].add_network_subscription(20, &channel(address, true)) {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(error, DriverError::NetworkBusy, "{mode:?}");
+                    false
+                }
+            }
+        });
+        let net = b.net.as_ref().unwrap();
+        assert_eq!((net.reopened(), net.endpoints_failed()), (0, 0), "{mode:?}");
+        assert_eq!(failures(&b), [], "{mode:?}");
+    }
+}
+
 /// karyos#1573: an add at an address whose endpoint just retired, and that
 /// is still in use, is refused as retryable, and taken once it is free. An
 /// address that no endpoint had is refused for good.
