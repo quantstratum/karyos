@@ -800,6 +800,9 @@ pub trait Connection: sealed::Sealed {
     ) -> Option<karyos_protocol::cnc::NetworkAdmission>;
 
     #[doc(hidden)]
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool;
+
+    #[doc(hidden)]
     fn add_network_publication_with_roles(
         &mut self,
         uri: &str,
@@ -987,6 +990,10 @@ impl Connection for ClientConductor {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         ClientConductor::network_admission(self, registration)
+    }
+
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        ClientConductor::network_subscription_endpoint_failed(self, registration)
     }
 
     fn add_network_publication_with_roles(
@@ -1195,6 +1202,10 @@ impl Connection for crate::ipc::RemoteClient {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         crate::ipc::RemoteClient::network_admission(self, registration)
+    }
+
+    fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        crate::ipc::RemoteClient::network_subscription_endpoint_failed(self, registration)
     }
 
     fn add_network_publication_with_roles(
@@ -2323,6 +2334,16 @@ impl<C: Connection> Client<C> {
         registration: u64,
     ) -> Option<karyos_protocol::cnc::NetworkAdmission> {
         self.connection.network_admission(registration)
+    }
+
+    /// Whether the driver reported that the network subscription whose grant
+    /// is `registration` has failed for good (karyos#1571): `true` once the
+    /// driver broadcasts `SubscriptionEndpointFailed` and the client polled
+    /// it; `false` before that.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed_of(&self, registration: u64) -> bool {
+        self.connection
+            .network_subscription_endpoint_failed(registration)
     }
 
     /// A concurrent publication of `stream_id` on the `karyos:ipc` channel

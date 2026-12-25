@@ -538,6 +538,9 @@ pub struct ClientConductor<T: TermBytes = HeapTerms> {
     /// sending the state); a remote client's control path asks about every
     /// registration already.
     admission_resync: bool,
+    /// Network subscriptions whose endpoint failed for good (karyos#1571),
+    /// by registration: set when `SubscriptionEndpointFailed` arrives.
+    subscription_endpoint_failures: Vec<u64>,
     cutover_events: Vec<Event>,
     /// A remote client fell a lap behind the broadcast buffer since its
     /// control path last asked: cutover events may be lost.
@@ -595,6 +598,7 @@ impl<T: TermBytes> ClientConductor<T> {
             remote: false,
             admissions: Vec::new(),
             admission_resync: false,
+            subscription_endpoint_failures: Vec::new(),
             cutover_events: Vec::new(),
             lapped: false,
             laps: 0,
@@ -701,6 +705,14 @@ impl<T: TermBytes> ClientConductor<T> {
             .iter()
             .find(|(held, _)| *held == registration)
             .and_then(|(_, state)| *state)
+    }
+
+    /// Whether the driver reported that `registration`'s endpoint failed for
+    /// good (karyos#1571): `true` once `SubscriptionEndpointFailed` arrives,
+    /// and `false` before that.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        self.subscription_endpoint_failures.contains(&registration)
     }
 
     /// After a lap, an in-process conductor asks for each tracked
@@ -1948,6 +1960,11 @@ impl<T: TermBytes> ClientConductor<T> {
                                 .find(|(held, _)| *held == registration)
                         {
                             *state = Some(admission);
+                        }
+                        if let Event::SubscriptionEndpointFailed { registration, .. } = event
+                            && !self.subscription_endpoint_failures.contains(&registration)
+                        {
+                            self.subscription_endpoint_failures.push(registration);
                         }
                         if self.remote
                             && matches!(

@@ -953,6 +953,20 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             .publication_admission(aggregate.registration())
     }
 
+    /// Whether the endpoint of every path of `subscription` has failed for
+    /// good (karyos#1571): if so it receives nothing more and must be removed
+    /// and added again to recover. `false` for an unknown subscription or
+    /// before the receiver's first cycle. The check runs on the control path.
+    #[must_use]
+    pub fn network_subscription_endpoint_failed(
+        &self,
+        subscription: &crate::net::NetworkSubscription,
+    ) -> bool {
+        self.net
+            .as_ref()
+            .is_some_and(|net| net.subscription_endpoint_failed(subscription))
+    }
+
     /// Adds the optional destination `destination` to the multi-destination
     /// publication `aggregate` at run time (MD-3; ADR-0082; karyos#630):
     /// it is announced to and joins at the sender's position, and a

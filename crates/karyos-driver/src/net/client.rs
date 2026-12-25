@@ -85,6 +85,9 @@ pub(crate) struct OwnedNetwork {
     /// The admission state's code last sent for a publication
     /// (`PublicationAdmission`, karyos#637); 0 before the first.
     pub(crate) admission_sent: u64,
+    /// Whether `SubscriptionEndpointFailed` was sent for a subscription
+    /// whose endpoint failed (karyos#1571); false before it is sent.
+    pub(crate) endpoint_failed_sent: bool,
 }
 
 /// One word of the system's random source; `None` when it fails.
@@ -401,6 +404,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     client,
                     owned: Owned::Publication(handle),
                     admission_sent: 0,
+                    endpoint_failed_sent: false,
                 });
             }
             // Nothing was granted: nothing may stay.
@@ -573,6 +577,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 role,
             },
             admission_sent: 0,
+            endpoint_failed_sent: false,
         });
         self.refresh_awaiting();
         Ok(Response::NetworkSubscriptionReady {
@@ -580,6 +585,50 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             registration,
             bound,
         })
+    }
+
+    /// Sends a `SubscriptionEndpointFailed` event once to each IPC client
+    /// that owns a network subscription whose endpoint has failed for good
+    /// (karyos#1571). Run every cycle alongside `send_network_admissions`.
+    pub(crate) fn send_subscription_endpoint_failures(&mut self) {
+        for index in 0..self.net_owned.len() {
+            let Some(owned) = self.net_owned.get(index).copied() else {
+                continue;
+            };
+            let Owned::Subscription { handle, .. } = owned.owned else {
+                continue;
+            };
+            if owned.endpoint_failed_sent {
+                continue;
+            }
+            let failed = self
+                .net
+                .as_ref()
+                .is_some_and(|net| net.subscription_endpoint_failed(&handle));
+            if !failed {
+                continue;
+            }
+            // Build a stream key: subscription's stream_id, with session_id
+            // from one of its received images (0 if none yet).
+            let session_id = self
+                .streams
+                .iter()
+                .find(|s| s.stream_id == handle.stream_id() && !s.retiring)
+                .map_or(0, |s| s.session_id);
+            let stream = karyos_protocol::cnc::StreamKey {
+                stream_id: handle.stream_id(),
+                session_id,
+            };
+            let event = karyos_protocol::cnc::Event::SubscriptionEndpointFailed {
+                stream,
+                registration: owned.registration,
+            };
+            if self.try_emit(&event)
+                && let Some(owned) = self.net_owned.get_mut(index)
+            {
+                owned.endpoint_failed_sent = true;
+            }
+        }
     }
 
     /// Sends the admission state of each network publication a client

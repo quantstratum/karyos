@@ -1846,6 +1846,15 @@ impl RemoteClient {
         self.conductor.as_ref()?.network_admission(registration)
     }
 
+    /// Whether the driver reported that `registration`'s endpoint failed for
+    /// good, as [`ClientConductor::network_subscription_endpoint_failed`].
+    #[must_use]
+    pub fn network_subscription_endpoint_failed(&self, registration: u64) -> bool {
+        self.conductor
+            .as_ref()
+            .is_some_and(|c| c.network_subscription_endpoint_failed(registration))
+    }
+
     fn conductor_mut(&mut self) -> Result<&mut ClientConductor, ConductorError> {
         self.conductor.as_mut().ok_or(ConductorError::Closed)
     }
