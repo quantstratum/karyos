@@ -178,6 +178,26 @@ where
     fn isolates_paths(&self) -> bool {
         O::isolates_paths()
     }
+
+    fn owns_address(&self, address: std::net::IpAddr) -> bool {
+        O::owns_address(address)
+    }
+
+    fn path_interface(
+        &self,
+        address: std::net::Ipv4Addr,
+        target: std::net::Ipv4Addr,
+    ) -> Option<String> {
+        O::path_interface(address, target)
+    }
+
+    fn etf_supported(&self) -> bool {
+        O::etf_supported()
+    }
+
+    fn interface_index(&self, address: std::net::IpAddr) -> Option<u32> {
+        O::interface_index(address)
+    }
 }
 
 /// Splits the joined endpoint into its seats. A refused split leaves it

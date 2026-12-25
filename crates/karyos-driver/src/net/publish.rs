@@ -153,7 +153,10 @@ fn route(channel: &UdpConfig, dynamic: bool) -> Result<(SocketAddr, Vec<Path>), 
 /// fails with `EADDRNOTAVAIL` for an address no interface has, refused as
 /// [`DriverError::UnknownInterface`]. The unspecified address and a
 /// channel without paired paths pass. Control path.
-fn paired_sources_owned(channel: &UdpConfig) -> Result<(), DriverError> {
+fn paired_sources_owned(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Result<(), DriverError> {
     if !matches!(channel.destination, Destination::PairedPaths { .. }) {
         return Ok(());
     }
@@ -164,7 +167,7 @@ fn paired_sources_owned(channel: &UdpConfig) -> Result<(), DriverError> {
         if ip.is_unspecified() {
             continue;
         }
-        if unassigned(*ip) {
+        if !backend.owns_address(*ip) {
             return Err(DriverError::UnknownInterface { interface: *ip });
         }
     }
@@ -746,7 +749,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                     network.agents.sender_heartbeat_interval,
                 )
             });
-            timed_supported(channel, options, liveness)?;
+            timed_supported(channel, options, liveness, net.backend())?;
         }
         // Redundant paths need sockets isolated per interface; without it
         // they are refused and counted, as for subscriptions.
@@ -757,13 +760,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // A paired path's source address must be this host's before its
         // route is checked, so an unassigned one is named as such
         // (karyos#1043, Codex review of #1230).
-        paired_sources_owned(channel)?;
-        if let Err(error) = super::subscribe::paths_on_distinct_interfaces(channel)
-            .and_then(|()| super::subscribe::paired_paths_on_distinct_interfaces(channel))
+        paired_sources_owned(channel, net.backend())?;
+        if let Err(error) = super::subscribe::paths_on_distinct_interfaces(channel, net.backend())
+            .and_then(|()| {
+                super::subscribe::paired_paths_on_distinct_interfaces(channel, net.backend())
+            })
         {
             net.count_paths_refused();
             return Err(super::subscribe::path_refusal::<B>(channel, error));
         }
+        let etf = etf_queue(channel, net.backend()).filter(|_| timed.is_some());
         let (destination, binds) = route(channel, allowlist.is_some())?;
         let max_destinations = net.max_destinations();
         // An allowlist belongs to a dynamic channel only. Its required
@@ -888,7 +894,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
             path_skew,
             registration,
             auth,
-            etf: etf_queue(channel).filter(|_| timed.is_some()),
+            etf,
         };
         let added = self.attach_sender(&handle, channel, FIRST_INCARNATION, false);
         if let Err(error) = added {
@@ -1587,12 +1593,13 @@ fn timed_supported(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
     liveness: Option<(u64, u64)>,
+    backend: &impl karyos_io::backend::driver::Backend,
 ) -> Result<(), DriverError> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
     let reason = if !channel.paths.is_empty() {
         Some(Unsupported::Routed)
-    } else if let Some(reason) = etf_refused(channel, options) {
+    } else if let Some(reason) = etf_refused(channel, options, backend) {
         Some(reason)
     } else if options.domain == karyos_client::schedule::ClockDomain::Tai {
         Some(Unsupported::TaiDomain)
@@ -1621,6 +1628,7 @@ fn timed_supported(
 fn etf_refused(
     channel: &UdpConfig,
     options: karyos_client::schedule::ScheduleOptions,
+    backend: &impl karyos_io::backend::driver::Backend,
 ) -> Option<crate::error::TimedNetworkUnsupported> {
     use crate::error::TimedNetworkUnsupported as Unsupported;
 
@@ -1630,14 +1638,14 @@ fn etf_refused(
         (0, Some(_)) => Some(Unsupported::EtfWithoutRoute),
         (_, None) => Some(Unsupported::EtfUndeclared),
         (_, Some(_))
-            if !cfg!(target_os = "linux")
+            if !backend.etf_supported()
                 || !matches!(channel.destination, Destination::Unicast(_)) =>
         {
             Some(Unsupported::EtfUnavailable)
         }
         (advance, Some(etf)) => {
             let delta = u64::try_from(etf.delta.as_nanos()).unwrap_or(u64::MAX);
-            if etf_queue(channel).is_none() {
+            if etf_queue(channel, backend).is_none() {
                 Some(Unsupported::EtfDeclarationInvalid)
             } else if delta > advance {
                 Some(Unsupported::EtfDeltaAboveAdvance)
@@ -1652,10 +1660,13 @@ fn etf_refused(
 /// the channel's declaration, with the index of the interface that owns
 /// the channel's `interface` address. `None` for a declaration a URI could
 /// not give (a zero `delta` or one of 2^32 ns or more, no interface
-/// address) or an address no interface of this host owns; [`etf_refused`]
+/// address) or an address no interface of this backend owns; [`etf_refused`]
 /// refuses those. The declaration is recorded; only the priority reaches
 /// the kernel.
-fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
+fn etf_queue(
+    channel: &UdpConfig,
+    backend: &impl karyos_io::backend::driver::Backend,
+) -> Option<karyos_io::backend::EtfQueue> {
     let etf = channel.etf?;
     let Some(Interface::Address(address)) = channel.interface else {
         return None;
@@ -1664,7 +1675,7 @@ fn etf_queue(channel: &UdpConfig) -> Option<karyos_io::backend::EtfQueue> {
         .ok()
         .filter(|delta| *delta > 0)?;
     Some(karyos_io::backend::EtfQueue {
-        interface: karyos_io::sockets::path_interface::interface_index(address)?,
+        interface: backend.interface_index(address)?,
         priority: etf.priority,
         delta_ns,
     })

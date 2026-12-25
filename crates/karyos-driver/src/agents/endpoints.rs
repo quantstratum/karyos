@@ -568,6 +568,12 @@ impl<B: Backend> Endpoints<B> {
         }
     }
 
+    /// The driver backend holding this pool's endpoints.
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     /// Keeps `endpoint` at its address for good: a subscription holds it,
     /// and publishers send to that address.
     pub fn pin(&mut self, endpoint: EndpointId) {

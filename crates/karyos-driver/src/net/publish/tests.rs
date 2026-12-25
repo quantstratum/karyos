@@ -2945,3 +2945,181 @@ fn schedule_stream_refuses_the_etf_route() {
         ))
     ));
 }
+
+/// karyos#1603: redundant-path and ETF admission ask the `DriverBackend`
+/// rather than opening sockets or reading `/proc` directly, so a backend
+/// with interfaces the host lacks admits them and still refuses two paths
+/// on one interface.
+#[test]
+fn backend_interface_admission_uses_the_backend_over_non_host_interfaces() {
+    use std::net::Ipv4Addr;
+
+    use karyos_client::schedule::{ScheduleOptions, TimedRoute};
+    use karyos_io::backend::driver::{Backend, EndpointRequest, Progress, RxBack, Seats, TxBack};
+    use karyos_io::backend::{EtfQueue, InstanceId, OpenError, TxReport};
+    use karyos_io::sockets::OsSocket;
+    use karyos_io::sockets::backend::Sockets;
+    use karyos_protocol::channel::EtfDeclaration;
+
+    use super::{etf_queue, etf_refused, paired_sources_owned};
+
+    struct VirtualBackend(Sockets<OsSocket>);
+
+    impl Backend for VirtualBackend {
+        type TxSeat = <Sockets<OsSocket> as Backend>::TxSeat;
+        type RxSeat = <Sockets<OsSocket> as Backend>::RxSeat;
+        type Endpoint = <Sockets<OsSocket> as Backend>::Endpoint;
+
+        fn open(
+            &mut self,
+            request: &EndpointRequest,
+            id: InstanceId,
+        ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
+            let (ep, seats) = self.0.open(request, id)?;
+            Ok((
+                ep,
+                Seats {
+                    tx: seats.tx,
+                    rx: seats.rx,
+                    capabilities: seats.capabilities,
+                },
+            ))
+        }
+        fn join(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            tx: TxBack<Self>,
+            rx: RxBack<Self>,
+        ) -> Result<(), OpenError> {
+            self.0.join(endpoint, tx, rx)
+        }
+        fn reset(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            report: &mut TxReport,
+        ) -> Result<Progress, OpenError> {
+            self.0.reset(endpoint, report)
+        }
+        fn reopen(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            request: &EndpointRequest,
+        ) -> Result<Seats<Self>, OpenError> {
+            let seats = self.0.reopen(endpoint, request)?;
+            Ok(Seats {
+                tx: seats.tx,
+                rx: seats.rx,
+                capabilities: seats.capabilities,
+            })
+        }
+        fn retire(
+            &mut self,
+            endpoint: &mut Self::Endpoint,
+            report: &mut TxReport,
+        ) -> Result<Progress, OpenError> {
+            self.0.retire(endpoint, report)
+        }
+        fn isolates_paths(&self) -> bool {
+            true
+        }
+        fn owns_address(&self, address: IpAddr) -> bool {
+            matches!(
+                address,
+                IpAddr::V4(ip)
+                    if ip == Ipv4Addr::new(198, 51, 100, 1)
+                        || ip == Ipv4Addr::new(198, 51, 100, 2)
+                        || ip == Ipv4Addr::new(198, 51, 100, 3)
+            )
+        }
+        fn path_interface(&self, address: Ipv4Addr, target: Ipv4Addr) -> Option<String> {
+            let pick = if address.is_unspecified() {
+                target
+            } else {
+                address
+            };
+            if pick == Ipv4Addr::new(198, 51, 100, 1)
+                || pick == Ipv4Addr::new(198, 51, 100, 3)
+                || pick == Ipv4Addr::new(203, 0, 113, 1)
+            {
+                Some("virt0".to_owned())
+            } else if pick == Ipv4Addr::new(198, 51, 100, 2)
+                || pick == Ipv4Addr::new(203, 0, 113, 2)
+            {
+                Some("virt1".to_owned())
+            } else {
+                None
+            }
+        }
+        fn etf_supported(&self) -> bool {
+            true
+        }
+        fn interface_index(&self, address: IpAddr) -> Option<u32> {
+            match address {
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(198, 51, 100, 1) => Some(10),
+                IpAddr::V4(ip) if ip == Ipv4Addr::new(198, 51, 100, 2) => Some(11),
+                _ => None,
+            }
+        }
+    }
+
+    let backend = VirtualBackend(Sockets::default());
+    let addr1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let addr2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+    let addr3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+    let unknown = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99));
+
+    // 1. Multicast channel with two paths on distinct virtual interfaces.
+    let mut mc = channel(Destination::Multicast {
+        group: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 1)), 4000),
+        ttl: None,
+    });
+    mc.paths = vec![Interface::Address(addr1), Interface::Address(addr2)];
+    assert!(super::super::subscribe::paths_on_distinct_interfaces(&mc, &backend).is_ok());
+
+    // Two paths on the same virtual interface are refused.
+    mc.paths = vec![Interface::Address(addr1), Interface::Address(addr3)];
+    assert!(matches!(
+        super::super::subscribe::paths_on_distinct_interfaces(&mc, &backend),
+        Err(DriverError::UnsupportedChannel)
+    ));
+
+    // 2. Paired paths channel with two non-host source addresses.
+    let mut paired = channel(Destination::PairedPaths {
+        endpoints: vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)), 4000),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)), 4000),
+        ],
+    });
+    paired.paths = vec![Interface::Address(addr1), Interface::Address(addr2)];
+    assert!(paired_sources_owned(&paired, &backend).is_ok());
+    assert!(
+        super::super::subscribe::paired_paths_on_distinct_interfaces(&paired, &backend).is_ok()
+    );
+
+    paired.paths = vec![Interface::Address(unknown), Interface::Address(addr2)];
+    assert!(matches!(
+        paired_sources_owned(&paired, &backend),
+        Err(DriverError::UnknownInterface { interface }) if interface == unknown
+    ));
+
+    // 3. ETF publication over a virtual interface index.
+    let mut etf_ch = channel(Destination::Unicast(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
+        4000,
+    )));
+    etf_ch.interface = Some(Interface::Address(addr1));
+    etf_ch.etf = Some(EtfDeclaration {
+        delta: std::time::Duration::from_micros(50),
+        priority: 3,
+    });
+    let options = ScheduleOptions::default().with_route(TimedRoute::Etf { advance: 100_000 });
+    assert_eq!(etf_refused(&etf_ch, options, &backend), None);
+    assert_eq!(
+        etf_queue(&etf_ch, &backend),
+        Some(EtfQueue {
+            interface: 10,
+            priority: 3,
+            delta_ns: 50_000,
+        })
+    );
+}

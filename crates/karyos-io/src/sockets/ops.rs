@@ -263,6 +263,34 @@ pub trait SocketOps: Sized {
         false
     }
 
+    /// Whether this host owns `address` as a local interface address.
+    #[must_use]
+    fn owns_address(address: std::net::IpAddr) -> bool {
+        !matches!(
+            std::net::UdpSocket::bind(std::net::SocketAddr::new(address, 0)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
+        )
+    }
+
+    /// The name of the interface owning `address`, or, when `address` is
+    /// unspecified, the interface of the route to `target`.
+    #[must_use]
+    fn path_interface(address: std::net::Ipv4Addr, target: std::net::Ipv4Addr) -> Option<String> {
+        crate::sockets::path_interface::path_interface(address, target)
+    }
+
+    /// Whether this socket backend supports ETF scheduled transmission.
+    #[must_use]
+    fn etf_supported() -> bool {
+        false
+    }
+
+    /// The interface index of `address`, for ETF queue admission.
+    #[must_use]
+    fn interface_index(address: std::net::IpAddr) -> Option<u32> {
+        crate::sockets::path_interface::interface_index(address)
+    }
+
     /// Creates, configures and binds the socket for `config` (4.1) and
     /// runs the probes of 8.2. A failure leaves no socket open.
     ///

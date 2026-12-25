@@ -2327,6 +2327,11 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         self.paths_isolated
     }
 
+    /// The backend holding this network's endpoints.
+    pub(crate) fn backend(&self) -> &NetBackend {
+        self.endpoints.backend()
+    }
+
     /// Whether a conflated view of an unreliable channel may open: its
     /// `barrier_ack_timeout` fits the skip deadlines.
     ///
