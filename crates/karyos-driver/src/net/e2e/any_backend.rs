@@ -314,11 +314,11 @@ fn a_reset_that_waits_for_the_device_is_no_work() {
     device.lock().unwrap().busy = Some((Call::Reset, Ok(())));
     let net = driver.net.as_mut().unwrap();
     net.endpoints.reset(&net.links, endpoint).unwrap();
-    pump(&mut [&mut driver], |_| device.lock().unwrap().asked >= 1);
+    pump(&mut [&mut driver], |_| Device::asked(&device) >= 1);
     for _ in 0..10 {
-        let asked = device.lock().unwrap().asked;
+        let asked = Device::asked(&device);
         assert_eq!(driver.do_work(), Ok(0));
-        assert_eq!(device.lock().unwrap().asked, asked + 1);
+        assert_eq!(Device::asked(&device), asked + 1);
     }
     device.lock().unwrap().busy = None;
     pump(&mut [&mut driver], |drivers| {
@@ -349,7 +349,7 @@ fn a_backend_with_nothing_left_ends_the_driver() {
         let mut driver = over(backend, config(mode)).unwrap();
         for polls in 1..4 {
             driver.do_work().unwrap();
-            assert_eq!(device.lock().unwrap().polls, polls, "once per cycle");
+            assert_eq!(Device::polls(&device), polls, "once per cycle");
         }
         assert!(!driver.is_terminal());
         device.lock().unwrap().ended = true;
@@ -357,7 +357,7 @@ fn a_backend_with_nothing_left_ends_the_driver() {
         assert!(driver.is_terminal(), "{mode:?}");
         for polls in 5..8 {
             driver.do_work().unwrap();
-            assert_eq!(device.lock().unwrap().polls, polls, "{mode:?}");
+            assert_eq!(Device::polls(&device), polls, "{mode:?}");
         }
         let records = records(&driver);
         let [(code, key, message)] = &records[..] else {
@@ -367,9 +367,9 @@ fn a_backend_with_nothing_left_ends_the_driver() {
         assert!(message.contains("nothing left to serve") && message.contains("terminal"));
         assert_eq!(calls.threads(Call::Poll), [conductor], "{mode:?}");
         let _ = driver.close_network();
-        let polls = device.lock().unwrap().polls;
+        let polls = Device::polls(&device);
         let _ = driver.do_work();
-        assert_eq!(device.lock().unwrap().polls, polls, "closed: {mode:?}");
+        assert_eq!(Device::polls(&device), polls, "closed: {mode:?}");
     }
 }
 
@@ -386,9 +386,9 @@ fn a_backend_can_end_after_an_agent_failed() {
         let links = driver.net.as_ref().unwrap().links();
         links.receiver.post(|_reply| AgentCommand::Panic).unwrap();
         for _ in 0..cycles {
-            let polls = device.lock().unwrap().polls;
+            let polls = Device::polls(&device);
             assert_eq!(driver.do_work(), failed);
-            assert_eq!(device.lock().unwrap().polls, polls + 1);
+            assert_eq!(Device::polls(&device), polls + 1);
         }
         assert!(!driver.is_terminal());
         device.lock().unwrap().ended = true;
@@ -444,6 +444,82 @@ fn a_backend_can_end_with_an_endpoint_that_fails() {
         assert_eq!(of(ErrorCode::BackendEnded), 1, "{call:?}");
         assert_eq!(of(ErrorCode::EndpointFailed), failed, "{call:?}");
     }
+}
+
+/// A close over a backend whose endpoints need time, which it learns only from
+/// `poll`: it waits for them in every mode, and one past its bound ends too.
+#[test]
+fn a_close_waits_for_the_backend() {
+    for mode in MODES {
+        for expires in [false, true] {
+            let backend = OsLocal::os();
+            let device = Arc::clone(&backend.device);
+            let mut driver = over(backend, config(mode)).unwrap();
+            for stream in [10, 11] {
+                driver
+                    .add_network_subscription(stream, &channel(ANY_PORT, true))
+                    .unwrap();
+            }
+            pump(&mut [&mut driver], |drivers| {
+                let net = drivers[0].net.as_ref().unwrap();
+                net.send_endpoints
+                    .iter()
+                    .all(|row| net.endpoints.is_active(row.endpoint))
+            });
+            let open = driver.net.as_ref().unwrap().endpoints.len();
+            *device.lock().unwrap() = Device {
+                takes: Some(20_000_000),
+                expires,
+                ..Device::default()
+            };
+            let began = std::time::Instant::now();
+            let shutdown = driver.close_network().unwrap();
+            assert!(began.elapsed() >= std::time::Duration::from_millis(20));
+            assert!(shutdown.agents_stopped, "{mode:?}");
+            let ended = (shutdown.endpoints_retired, shutdown.endpoints_dropped);
+            let expected = if expires { (0, open) } else { (open, 0) };
+            assert_eq!(ended, expected, "{mode:?}");
+            let of_failed = records(&driver)
+                .into_iter()
+                .filter(|(code, ..)| *code == ErrorCode::EndpointFailed as u32);
+            assert_eq!(of_failed.count(), if expires { open } else { 0 });
+        }
+    }
+}
+
+/// After an agent has failed a reset in progress stands still, while the
+/// backend is polled on. The close finishes it, and its endpoint is dropped.
+#[test]
+fn a_reset_stands_still_after_an_agent_failed() {
+    let (mut device, mut calls) = (Arc::default(), None);
+    let (mut driver, endpoint) = over_device(|backend| {
+        device = Arc::clone(&backend.device);
+        calls = Some(backend.calls.clone());
+    });
+    device.lock().unwrap().busy = Some((Call::Reset, Ok(())));
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    pump(&mut [&mut driver], |_| Device::asked(&device) >= 1);
+    let links = driver.net.as_ref().unwrap().links();
+    links.sender.post(|_reply| AgentCommand::Panic).unwrap();
+    assert!(driver.do_work().is_err());
+    let seen = || {
+        let device = device.lock().unwrap();
+        (device.asked, device.polls)
+    };
+    let (asked, polls) = seen();
+    for _ in 0..5 {
+        assert!(driver.do_work().is_err());
+    }
+    assert_eq!(seen(), (asked, polls + 5));
+
+    device.lock().unwrap().busy = None;
+    let shutdown = driver.close_network().unwrap();
+    assert_eq!(shutdown.endpoints_retired, 0);
+    assert_eq!(shutdown.endpoints_dropped, 1);
+    let calls = calls.unwrap();
+    assert!(calls.threads(Call::Reopen).is_empty() && calls.threads(Call::Retire).is_empty());
+    assert_eq!(calls.threads(Call::DropEndpoint).len(), 1);
 }
 
 /// An add that cannot share an endpoint is refused as retryable from the

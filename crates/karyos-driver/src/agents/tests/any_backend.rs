@@ -87,26 +87,65 @@ pub(crate) struct Device {
     pub(crate) owed: Vec<TxEntry>,
     /// Nothing is left to serve: [`Backend::poll`] answers `false`.
     pub(crate) ended: bool,
+    /// How long each reset and retirement takes, by the time that the backend
+    /// is polled with (ns), and whether it then fails at its bound.
+    pub(crate) takes: Option<u64>,
+    pub(crate) expires: bool,
+    pub(crate) joins: usize,
     /// How often the backend was polled, and the last time it got.
     pub(crate) polls: usize,
     pub(crate) now: u64,
 }
 
 impl Device {
-    /// The answer to `call`, unless the sockets give it.
-    fn answer(&mut self, call: Call, report: &mut TxReport) -> Option<Result<Progress, OpenError>> {
+    // Copies, so that a failed assertion does not hold the lock which the
+    // drop of the driver takes.
+    pub(crate) fn asked(device: &Mutex<Self>) -> usize {
+        device.lock().unwrap().asked
+    }
+
+    pub(crate) fn polls(device: &Mutex<Self>) -> usize {
+        device.lock().unwrap().polls
+    }
+
+    pub(crate) fn joins(device: &Mutex<Self>) -> usize {
+        device.lock().unwrap().joins
+    }
+
+    /// The answer to `call` of an endpoint, unless the sockets give it.
+    /// `began` is the time of the first such call.
+    fn answer(
+        &mut self,
+        call: Call,
+        began: &mut Option<u64>,
+        report: &mut TxReport,
+    ) -> Option<Result<Progress, OpenError>> {
         let owed = !self.owed.is_empty();
         let mut writer = report.writer().expect("each call gets an empty report");
         for entry in self.owed.drain(..) {
             writer.push(entry).unwrap();
         }
-        match self.busy {
-            Some((busy, answer)) if busy == call => {
-                self.asked += 1;
-                Some(answer.map(|()| Progress::NotYet))
+        if let Some((busy, answer)) = self.busy
+            && busy == call
+        {
+            self.asked += 1;
+            // Its bound, so that a test that fails meanwhile still ends.
+            if self.asked >= 10_000 {
+                return Some(Err(OpenError::BoundExpired));
             }
-            _ => owed.then_some(Ok(Progress::More)),
+            return Some(answer.map(|()| Progress::NotYet));
         }
+        if let Some(takes) = self.takes {
+            let began = *began.get_or_insert(self.now);
+            if self.now.saturating_sub(began) < takes {
+                self.asked += 1;
+                return Some(Ok(Progress::NotYet));
+            }
+            if self.expires {
+                return Some(Err(OpenError::BoundExpired));
+            }
+        }
+        owed.then_some(Ok(Progress::More))
     }
 }
 
@@ -193,6 +232,8 @@ impl<O: SocketOps> Drop for Local<O> {
 pub(crate) struct LocalEndpoint<O: SocketOps> {
     held: SocketsHeld<O>,
     calls: Calls,
+    /// When the reset or the retirement of this epoch began.
+    began: Option<u64>,
 }
 
 impl<O: SocketOps> Drop for LocalEndpoint<O> {
@@ -220,6 +261,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         let endpoint = LocalEndpoint {
             held,
             calls: self.calls.clone(),
+            began: None,
         };
         Ok((endpoint, self.seats(seats)))
     }
@@ -231,6 +273,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         rx: Box<SocketsRx<O>>,
     ) -> Result<(), OpenError> {
         self.calls.note(Call::Join);
+        self.device.lock().unwrap().joins += 1;
         self.sockets.join(&mut endpoint.held, tx, rx)
     }
 
@@ -240,10 +283,11 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         report: &mut TxReport,
     ) -> Result<Progress, OpenError> {
         self.calls.note(Call::Reset);
-        let answer = self.device.lock().unwrap().answer(Call::Reset, report);
-        if let Some(answer) = answer {
+        let mut device = self.device.lock().unwrap();
+        if let Some(answer) = device.answer(Call::Reset, &mut endpoint.began, report) {
             return answer;
         }
+        drop(device);
         self.sockets.reset(&mut endpoint.held, report)
     }
 
@@ -253,6 +297,7 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         request: &EndpointRequest,
     ) -> Result<Seats<Self>, OpenError> {
         self.calls.note(Call::Reopen);
+        endpoint.began = None;
         let seats = self.sockets.reopen(&mut endpoint.held, request)?;
         Ok(self.seats(seats))
     }
@@ -263,10 +308,11 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         report: &mut TxReport,
     ) -> Result<Progress, OpenError> {
         self.calls.note(Call::Retire);
-        let answer = self.device.lock().unwrap().answer(Call::Retire, report);
-        if let Some(answer) = answer {
+        let mut device = self.device.lock().unwrap();
+        if let Some(answer) = device.answer(Call::Retire, &mut endpoint.began, report) {
             return answer;
         }
+        drop(device);
         self.sockets.retire(&mut endpoint.held, report)
     }
 
@@ -516,12 +562,27 @@ impl Rig {
     /// Stops the agents of this thread and reclaims; returns how many
     /// endpoints retired.
     fn stop(&mut self) -> usize {
+        self.stop_by(|| 0)
+    }
+
+    /// [`Self::stop`] with the clock of the stop.
+    fn stop_by(&mut self, clock: impl FnMut() -> u64) -> usize {
+        self.stop_events(clock).0
+    }
+
+    /// [`Self::stop_by`], with the events too.
+    fn stop_events(&mut self, clock: impl FnMut() -> u64) -> (usize, Vec<EndpointEvent>) {
         self.links.sender.request_stop();
         self.links.receiver.request_stop();
-        let (mut agents, mut halves) = self.agents.take().unwrap();
+        let (agents, mut halves) = self.agents.take().unwrap();
         let halves = halves.take_halves();
-        self.endpoints
-            .reclaim(&self.links, &mut agents, halves, |_| {})
+        let mut events = Vec::new();
+        let retired = self
+            .endpoints
+            .reclaim(&self.links, agents, halves, clock, |event| {
+                events.push(event)
+            });
+        (retired, events)
     }
 }
 
@@ -557,9 +618,9 @@ fn each_call_is_made_on_its_own_thread() {
         let retired = if let Some(runner) = runner {
             let mut stopped = runner.stop();
             let halves = std::mem::take(&mut stopped.halves);
-            let mut agents = stopped.into_agents().unwrap();
+            let agents = stopped.into_agents().unwrap();
             rig.endpoints
-                .reclaim(&rig.links, &mut agents, halves, |_| {})
+                .reclaim(&rig.links, agents, halves, || 0, |_| {})
         } else {
             rig.stop()
         };
@@ -631,7 +692,7 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
         };
         assert_eq!(rig.turn(0), [returned(1), returned(2)], "{call:?}");
         for asked in 1..4 {
-            assert_eq!(device.lock().unwrap().asked, asked, "{call:?}");
+            assert_eq!(Device::asked(&device), asked, "{call:?}");
             assert!(rig.endpoints.reserved(at), "{call:?}");
             for other in [Call::Reset, Call::Retire] {
                 assert_eq!(rig.ask(other, id), Err(EndpointError::Busy(id)));
@@ -802,17 +863,78 @@ fn the_other_half_of_a_failing_endpoint_has_the_bound() {
     assert_eq!(observer.live_descriptors(), 0);
 }
 
-/// Until the stop goes round the endpoints that are not done, one that is
-/// busy then is dropped and not counted as retired.
+/// A stop goes round the endpoints that are not done, all at once (ADR-0145
+/// rule 10): two that take 100 ns each end after 100 ns of the clock, which the
+/// backend learns only from `poll`. One past the bound of its backend is not
+/// counted as retired. The agents are gone before the first round.
 #[test]
-fn a_busy_endpoint_is_dropped_at_a_stop() {
-    let backend = Local::new();
-    backend.device.lock().unwrap().busy = Some((Call::Retire, Ok(())));
-    let mut rig = Rig::new(backend);
-    let (id, observer) = rig.open();
-    assert_eq!(rig.next(), EndpointEvent::Opened(id));
-    assert_eq!(rig.stop(), 0);
-    assert_eq!(observer.live_descriptors(), 0);
+fn a_stop_waits_for_the_longest_bound_of_its_endpoints() {
+    for expires in [false, true] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let mut rig = Rig::new(backend);
+        let opened = [(); 2].map(|()| {
+            let (id, observer) = rig.open();
+            assert_eq!(rig.next(), EndpointEvent::Opened(id));
+            observer
+        });
+        *device.lock().unwrap() = Device {
+            takes: Some(100),
+            expires,
+            ..Device::default()
+        };
+        let agents_alive = Arc::default();
+        rig.agents.as_mut().unwrap().0.record_calls(&agents_alive);
+        let mut now = 0;
+        let (retired, events) = rig.stop_events(|| {
+            assert_eq!(Arc::strong_count(&agents_alive), 1);
+            now += 10;
+            now
+        });
+        assert_eq!(retired, if expires { 0 } else { 2 });
+        let failed = events.iter().filter(|event| {
+            let error = EndpointError::Drain(OpenError::BoundExpired);
+            matches!(event, EndpointEvent::Failed { error: found, .. } if *found == error)
+        });
+        assert_eq!((failed.count(), events.len()), (2 - retired, 2 - retired));
+        let device = device.lock().unwrap();
+        assert_eq!((device.polls, device.now), (11, 110), "{expires}");
+        assert_eq!(device.asked, 20, "each endpoint once per round");
+        for observer in opened {
+            assert_eq!(observer.live_descriptors(), 0, "{expires}");
+        }
+    }
+}
+
+/// A stop during a reset finishes the reset and drops the endpoint, without a
+/// reopen or a retirement. One during a retirement goes on with it, without
+/// another join.
+#[test]
+fn a_stop_goes_on_with_a_reset_or_a_retirement() {
+    for call in [Call::Reset, Call::Retire] {
+        let backend = Local::new();
+        let device = Arc::clone(&backend.device);
+        let calls = backend.calls.clone();
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id));
+        device.lock().unwrap().takes = Some(100);
+        rig.ask(call, id).unwrap();
+        assert_eq!(rig.turn(0), []);
+        assert_eq!(Device::asked(&device), 1, "{call:?}");
+        let mut now = 0;
+        let retired = rig.stop_by(|| {
+            now += 50;
+            now
+        });
+        assert_eq!(retired, usize::from(call == Call::Retire));
+        assert_eq!(Device::joins(&device), 1, "{call:?}");
+        assert_eq!(Device::asked(&device), 2, "{call:?}");
+        assert!(calls.threads(Call::Reopen).is_empty(), "{call:?}");
+        let retires = calls.threads(Call::Retire).len();
+        assert_eq!(retires, usize::from(call == Call::Retire));
+        assert_eq!(observer.live_descriptors(), 0, "{call:?}");
+    }
 }
 
 /// A stop before the agents read `Attach`: the seats are dropped, never

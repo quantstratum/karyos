@@ -46,13 +46,16 @@
 //!   [`Endpoints::reclaim`] collects what every closed half gave back: from
 //!   the agents, in unpolled answers and in the table. It joins and retires
 //!   every endpoint whose two halves gave something back and drops the rest,
-//!   seats that no agent opened included, so every descriptor closes.
+//!   seats that no agent opened included, so every descriptor closes. It goes
+//!   round the endpoints whose backend is not done until each one is or fails,
+//!   so it takes as long as the longest bound of the backend, not their sum.
 //!
 //! Every step runs on the control path. The table holds at most the
 //! agents' `max_endpoints` entries, allocated at creation. Reference
 //! counting endpoints per stream and their lookup by local bind and family
 //! (design §4.2) belong to phase 4, where streams use them.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use karyos_io::backend::driver::{
@@ -490,6 +493,9 @@ impl<B: Backend> std::fmt::Debug for Endpoints<B> {
 /// each call returns up to a report's worth of items, and an endpoint holds
 /// at most `MAX_TX_SLOTS` of them.
 const MAX_DRAIN_CALLS: u32 = 4096;
+
+/// The pause between two rounds of a stop ([`Endpoints::reclaim`]).
+const STOP_PAUSE: Duration = Duration::from_millis(1);
 
 /// The link of `agent`.
 fn link_of<B: Backend, T: StreamTerms>(
@@ -1669,13 +1675,25 @@ impl<B: Backend> Endpoints<B> {
     /// unread in the links and from the table; joins and retires every endpoint
     /// with both and drops the others, so every descriptor closes. An endpoint
     /// with a seat that no agent opened is dropped with that seat (ADR-0145
-    /// rule 10). Returned items are reported to `on_event`; returns how many
-    /// endpoints retired cleanly.
+    /// rule 10), and one that waits to reopen is dropped at once. A retirement
+    /// that has begun goes on, and a reset that has begun is finished; its
+    /// endpoint is then dropped and does not count as retired.
+    ///
+    /// The agents are dropped before the first retirement, so no handle of
+    /// [`karyos_io::backend::driver::RxHalf::share_recv`] lives on.
+    ///
+    /// While a backend answers [`Progress::NotYet`] this waits: it calls
+    /// [`Backend::poll`] with `clock` (driver clock, ns) and asks every endpoint
+    /// that is not done, once per millisecond, until none is left. Only the
+    /// bounds of the backend end that. Returned items, and each endpoint that
+    /// the backend could not join or finish, are reported to `on_event`; returns
+    /// how many endpoints retired cleanly.
     pub fn reclaim<T: StreamTerms>(
         &mut self,
         links: &AgentLinks<B, T>,
-        agents: &mut NetworkAgents<B, T>,
+        mut agents: NetworkAgents<B, T>,
         stopped_halves: impl IntoIterator<Item = (EndpointId, HalfBack<B>)>,
+        mut clock: impl FnMut() -> u64,
         mut on_event: impl FnMut(EndpointEvent),
     ) -> usize {
         agents.sender.drop_unread();
@@ -1701,8 +1719,13 @@ impl<B: Backend> Endpoints<B> {
                 }
             }
         }
-        // At most one per entry: no overflow.
-        let mut retired = 0usize;
+        // The receive shards end here with their handles, also those of an
+        // agent that failed: a backend can wait for them to retire. A panic
+        // there must not keep the endpoints from closing; the panic hook has
+        // reported it.
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(agents)));
+        // The joined ones, with what is left to do.
+        let mut open = Vec::with_capacity(self.entries.len());
         for entry in self.entries.drain(..) {
             let Entry {
                 id,
@@ -1714,8 +1737,11 @@ impl<B: Backend> Endpoints<B> {
             // seats of a reopened one were never opened.
             let (tx, rx) = match state {
                 State::Detaching { tx, rx, .. } => (tx, rx),
-                State::Draining { .. }
-                | State::Attaching { .. }
+                State::Draining { purpose, .. } => {
+                    open.push((id, endpoint, purpose));
+                    continue;
+                }
+                State::Attaching { .. }
                 | State::Active
                 | State::Failing { .. }
                 | State::Reopening { .. }
@@ -1727,12 +1753,41 @@ impl<B: Backend> Endpoints<B> {
             ) else {
                 continue;
             };
-            if self.backend.join(&mut endpoint, tx, rx).is_ok()
-                && drain(&mut self.report, id, &mut 0, &mut on_event, |report| {
-                    self.backend.retire(&mut endpoint, report)
-                }) == Ok(true)
-            {
-                retired += 1;
+            match self.backend.join(&mut endpoint, tx, rx) {
+                Ok(()) => open.push((id, endpoint, Purpose::Retire)),
+                Err(error) => on_event(EndpointEvent::Failed {
+                    endpoint: id,
+                    error: EndpointError::Join(error),
+                }),
+            }
+        }
+        // At most one per entry: no overflow.
+        let mut retired = 0usize;
+        while !open.is_empty() {
+            // The answer no longer counts.
+            let _ = self.backend.poll(clock());
+            open.retain_mut(|(id, endpoint, purpose)| {
+                let drained = drain(&mut self.report, *id, &mut 0, &mut on_event, |report| {
+                    step(&mut self.backend, endpoint, *purpose, report)
+                });
+                match drained {
+                    Ok(done) => {
+                        if done && *purpose == Purpose::Retire {
+                            retired += 1;
+                        }
+                        !done
+                    }
+                    Err(error) => {
+                        on_event(EndpointEvent::Failed {
+                            endpoint: *id,
+                            error,
+                        });
+                        false
+                    }
+                }
+            });
+            if !open.is_empty() {
+                std::thread::sleep(STOP_PAUSE);
             }
         }
         retired

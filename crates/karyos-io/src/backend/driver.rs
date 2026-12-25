@@ -222,6 +222,10 @@ pub trait Seat: Send + 'static {
     /// endpoints of the agent wait meanwhile, so what the half needs comes
     /// with the seat where that is possible.
     ///
+    /// An agent that is late at a stop can still make this call when the
+    /// endpoint and the [`Backend`] value are gone. It then opens the half or
+    /// returns an error, and touches nothing that went with them.
+    ///
     /// # Errors
     ///
     /// Returns an [`OpenError`]; the endpoint then fails for good.
@@ -247,8 +251,8 @@ pub trait Seat: Send + 'static {
     /// The receiver agent drops the handles later in the duty cycle in which
     /// it closes the half, and at a stop before the endpoint retires. When
     /// that agent, or the other one on its thread, ends with an error or a
-    /// panic, they are dropped only after the retirement: a backend that
-    /// waits for them there comes to its bound.
+    /// panic, they live until the stop, which drops them before it goes on
+    /// with any reset or retirement.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -280,6 +284,12 @@ pub enum Progress {
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
     /// the next duty cycle. The backend bounds how long it answers this.
+    ///
+    /// When the driver stops there is no next duty cycle. It then asks all its
+    /// endpoints again once per millisecond, after a call of
+    /// [`Backend::poll`], and waits for the longest of these bounds. Meanwhile
+    /// it serves no client and its heartbeat stands still, so clients can take
+    /// it for dead. A short bound keeps a stop short.
     NotYet,
     /// Finished.
     Done,

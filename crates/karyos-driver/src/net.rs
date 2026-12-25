@@ -312,7 +312,8 @@ pub struct NetworkShutdown<T: StreamTerms = HeapTerms, B: Backend = DefaultBacke
     /// Endpoints retired cleanly.
     pub endpoints_retired: usize,
     /// The other endpoints open at the close: one that lacked a half that an
-    /// agent opened and gave back, one whose retirement did not finish, and
+    /// agent opened and gave back, one that was being reset, one whose
+    /// retirement failed, for example past the bound of the backend, and
     /// all of them after an agent that stopped late. With
     /// `endpoints_retired` it makes every endpoint that was open.
     pub endpoints_dropped: usize,
@@ -818,7 +819,7 @@ pub(crate) struct FailedEndpoint {
     pub(crate) error: crate::agents::endpoints::EndpointError,
     /// The address it was opened for and how many holds publications and
     /// subscriptions had on it; `None` when it failed while it retired,
-    /// with none left.
+    /// with none left, or at the close.
     pub(crate) held: Option<(SocketAddr, usize)>,
 }
 
@@ -4215,7 +4216,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
 
     /// Stops the agents, reclaims every endpoint and drains the image
     /// table at the network clock's reading (control path; at most once,
-    /// later calls report nothing).
+    /// later calls report nothing). It waits for the backend to finish the
+    /// endpoints ([`Endpoints::reclaim`]).
     pub(crate) fn close(&mut self, lanes: &mut LaneSource<'_>) -> NetworkShutdown<T, B> {
         let now = (self.clock)();
         let mut shutdown = NetworkShutdown::default();
@@ -4261,9 +4263,19 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         if let Some(mut agents) = agents {
             self.cells.extend(agents.take_cells());
             shutdown.agents_stopped = agents.is_stopped();
+            let failed = &mut self.failed_endpoints;
+            let on_event = |event| {
+                if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
+                    failed.push(FailedEndpoint {
+                        endpoint,
+                        error,
+                        held: None,
+                    });
+                }
+            };
             shutdown.endpoints_retired =
                 self.endpoints
-                    .reclaim(&self.links, &mut agents, stopped_halves, |_| {});
+                    .reclaim(&self.links, agents, stopped_halves, self.clock, on_event);
         }
         // At most the open ones retired.
         if let Some(dropped) = open.checked_sub(shutdown.endpoints_retired) {

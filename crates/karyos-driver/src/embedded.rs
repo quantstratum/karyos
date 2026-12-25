@@ -6800,6 +6800,12 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// the driver does the same, then joins any agent thread that did not
     /// stop in time (blocking: such a thread exits once its rings are
     /// gone), so none is ever detached.
+    ///
+    /// It waits until the backend has finished every endpoint, or given up on
+    /// it at its own bound (ADR-0145 rule 10): sockets are done at once. The
+    /// bounds run together, so the longest one counts. Meanwhile the driver
+    /// serves nothing and its heartbeat stands still, so clients that are still
+    /// attached can take it for dead. A supervisor must allow that time too.
     pub fn close_network(&mut self) -> Option<crate::net::NetworkShutdown<T, B>> {
         let net = self.net.as_mut()?;
         // An image still asked for at the close is refused: no region or
@@ -6809,6 +6815,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         for cell in net.take_cells() {
             self.counters.free(cell);
         }
+        self.record_failed_endpoints();
         self.capabilities.close(&mut self.counters);
         // The closed network released every tracked guard sender: none of
         // them stays in a close acknowledgement.
