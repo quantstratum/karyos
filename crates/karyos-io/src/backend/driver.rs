@@ -153,6 +153,9 @@ pub trait Backend: 'static {
     /// duty cycle, and once in each round of a stop. `now` is the driver
     /// clock in nanoseconds; it can step back. `false` says that nothing is
     /// left to serve, which ends the driver. The default has no such work.
+    ///
+    /// Until step 6 of ADR-0145 the driver does not call this method, so a
+    /// backend cannot end the driver yet.
     #[must_use]
     fn poll(&mut self, now: u64) -> bool {
         let _ = now;
@@ -161,6 +164,9 @@ pub trait Backend: 'static {
 
     /// How long the driver waits for a half that it called back before the
     /// endpoint fails; `None`, the default, waits without a bound.
+    ///
+    /// Until step 6 of ADR-0145 the driver does not call this method and
+    /// always waits without a bound.
     #[must_use]
     fn detach_bound(&self) -> Option<Duration> {
         None
@@ -176,7 +182,7 @@ pub trait Backend: 'static {
     /// `true` does not make the driver take the backend's word for the
     /// addresses. For redundant paths and for an `etf` declaration it still
     /// asks the operating system which interface has an address, and refuses
-    /// a channel whose address only the backend knows.
+    /// a channel whose address only the backend knows (karyos#1603).
     #[must_use]
     fn isolates_paths(&self) -> bool {
         false
@@ -249,6 +255,9 @@ pub enum Progress {
     /// Nothing more to do now, for example while a handle of
     /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
     /// the next duty cycle. The backend bounds how long it answers this.
+    ///
+    /// Until step 6 of ADR-0145 the driver does not call again: it takes this
+    /// answer as a final failure and drops the endpoint.
     NotYet,
     /// Finished.
     Done,

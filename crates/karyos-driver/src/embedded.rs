@@ -1785,6 +1785,10 @@ impl<B: Backend> EmbeddedDriver<HeapTerms, B> {
     /// whose backend, endpoints or halves are not `Send` is not `Send`
     /// either.
     ///
+    /// Until step 6 of ADR-0145 the driver calls neither `Backend::poll` nor
+    /// `Backend::detach_bound`, and an endpoint whose reset or retirement
+    /// answers `Progress::NotYet` fails for good.
+    ///
     /// # Errors
     ///
     /// As [`EmbeddedDriver::with_config`], and
@@ -1826,7 +1830,9 @@ impl EmbeddedDriver<SharedTerms> {
 #[cfg(target_os = "linux")]
 impl<B: Backend> EmbeddedDriver<SharedTerms, B> {
     /// Unstable until R-CORE-26. [`EmbeddedDriver::with_ipc`] over
-    /// `backend`, which it takes as [`EmbeddedDriver::with_backend`] does.
+    /// `backend`, which it takes as [`EmbeddedDriver::with_backend`] does, with
+    /// the same limits until step 6 of ADR-0145: no call of `Backend::poll` or
+    /// `Backend::detach_bound`, and `Progress::NotYet` is a final failure.
     ///
     /// # Errors
     ///
