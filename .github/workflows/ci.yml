@@ -145,6 +145,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup toolchain install
+      # The third-party notices are generated offline and read every locked
+      # package, not only the ones that the release build downloads.
+      - run: cargo fetch --locked
       - run: make libkaryos-release-check
 
   loom:
