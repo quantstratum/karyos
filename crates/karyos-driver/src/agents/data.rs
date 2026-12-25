@@ -2427,7 +2427,11 @@ impl<T: StreamTerms> Outbound<T> {
             // The hold only grows (`SenderRead::hold_at`); below the
             // window's first bytes it stays at the publication's start,
             // where it was admitted.
-            if let Some(held) = retransmit_window.and_then(|window| submitted.checked_sub(window)) {
+            let held = retransmit_window.and_then(|window| match self.fanout.as_deref() {
+                Some(fanout) => fanout.hold(lane, submitted, window),
+                None => submitted.checked_sub(window),
+            });
+            if let Some(held) = held {
                 let held = retention.map_or(held, |retained| held.min(retained));
                 let _ = reader.hold_at(held);
             }
@@ -2533,6 +2537,20 @@ impl<T: StreamTerms> Outbound<T> {
                 .routed
                 .as_deref()
                 .is_some_and(|routed| routed.routes_needing_reset().next().is_some())
+    }
+
+    /// For a publication not served: its `endpoint` is held in `epoch`, so a
+    /// reset it needed in the earlier epoch it is open in is done. Serving
+    /// it would open it in the new one and end the need there; until a
+    /// receiver answers it would ask for another reset, and each one
+    /// interrupts the answer (karyos#1594). A need of `epoch` itself stays.
+    pub(crate) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        if let Some(routed) = self.routed.as_deref_mut() {
+            routed.reset_done(endpoint, epoch);
+        } else if self.endpoint == endpoint && self.opened.is_some_and(|opened| opened != epoch) {
+            self.needs_reset = false;
+            self.reset_requested = None;
+        }
     }
 
     /// Posts, through `post` (which says whether the request was posted),

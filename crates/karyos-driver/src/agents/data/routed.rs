@@ -479,6 +479,16 @@ impl Routed {
             .map(|route| route.endpoint)
     }
 
+    /// [`Outbound::reset_done`] for the route on `endpoint`.
+    pub(super) fn reset_done(&mut self, endpoint: EndpointId, epoch: BackendEpoch) {
+        for route in self.routes.iter_mut().filter(|route| {
+            route.endpoint == endpoint && route.opened.is_some_and(|opened| opened != epoch)
+        }) {
+            route.needs_reset = false;
+            route.reset_requested = None;
+        }
+    }
+
     /// The routes needing a reset whose request is due in `cycle`: each
     /// endpoint with the cycle of its last request, to record a new one.
     pub(super) fn reset_requests_due(

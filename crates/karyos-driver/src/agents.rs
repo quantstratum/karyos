@@ -2104,6 +2104,22 @@ impl<O: SocketOps, T: StreamTerms> SenderAgent<O, T> {
             .and_then(data::Outbound::etf_counts)
     }
 
+    /// The destinations publication `index` announces to again (tests).
+    #[cfg(test)]
+    pub(crate) fn destinations_not_live(&self, index: usize) -> Vec<std::net::SocketAddr> {
+        self.role
+            .outbound(index)
+            .map(|outbound| outbound.destinations_not_live().collect())
+            .unwrap_or_default()
+    }
+
+    /// Where the receivers answered again that sent no SM since are
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn reset_bindings(&self) -> Vec<std::net::SocketAddr> {
+        self.role.reset_bindings()
+    }
+
     /// The per-destination counters of its `index`-th publication (tests).
     #[cfg(test)]
     pub(crate) fn destination_counters(

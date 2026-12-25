@@ -25,6 +25,11 @@
 //! [`DESTINATION_FAULT_LIMIT`] consecutive faults an optional target is
 //! removed and a required one held; a queue that refuses its retry goes to
 //! the control path, which for a required target resets the endpoint.
+//! After the publisher moved to a new port (karyos#1594), a target gets
+//! nothing until it answers there. On a reliable publication the retention
+//! keeps what it lacks meanwhile, and an optional target that does not
+//! bound the others is removed as slow when the retention passes that, not
+//! for a full queue.
 //!
 //! A reliable publication repairs per target (MD-8): each target has its
 //! own repair path and repair queue on its route, with a share of the job
@@ -270,8 +275,21 @@ pub(super) struct Target {
     lanes: Vec<TargetLane>,
     route: Option<RouteId>,
     opened: Option<BackendEpoch>,
-    /// Its member is active and live: it gets copies.
+    /// Its member is active and live, and it knows the publisher's address:
+    /// it gets copies.
     live: bool,
+    /// When the publisher moved to another local address, until the
+    /// destination answers there. Its member may still be live, but its
+    /// receiver knows only the old source: it is announced to again and
+    /// gets nothing else until then (karyos#1594).
+    moved: Option<u64>,
+    /// It answered after a move and is not live again yet: what it was not
+    /// sent meanwhile joins its catch-up then.
+    returning: bool,
+    /// The publisher moved and it has not caught up yet, on a publication
+    /// with repair paths and with its member live: the retention keeps what
+    /// it lacks ([`Fanout::hold`]; karyos#1594).
+    behind: bool,
     /// Per lane, its member's edge this cycle (MD-1): a staged head is
     /// submitted only once it ends at or below it.
     edges: [u64; 4],
@@ -367,6 +385,9 @@ impl Target {
             route: None,
             opened: None,
             live: false,
+            moved: None,
+            returning: false,
+            behind: false,
             edges: [0; 4],
             bounds: false,
             stalled: false,
@@ -384,6 +405,31 @@ impl Target {
             sealer_epoch: 0,
             keyed: None,
         })
+    }
+
+    /// Whether it neither is required nor bounds the strategy edge: the
+    /// others never wait for it (MD-7).
+    const fn optional(&self) -> bool {
+        !self.required && !self.bounds
+    }
+
+    /// Where what it lacks of `lane` since a move begins: its waiting
+    /// catch-up, and until it is live again its own submissions' end.
+    fn lacks(&self, lane: usize) -> Option<u64> {
+        let track = self.lanes.get(lane).filter(|_| self.behind)?;
+        let from = track.catch_up.map(|(from, _)| from);
+        if self.live {
+            return from;
+        }
+        let end = track.hole.unwrap_or(track.high);
+        Some(from.map_or(end, |from| from.min(end)))
+    }
+
+    /// Whether what it lacks of `lane` since a move begins below the
+    /// retention `floor`, and it is one that is removed for it: the hold
+    /// keeps what the others lack ([`Fanout::hold`]).
+    fn passed(&self, lane: usize, floor: u64) -> bool {
+        self.optional() && self.lacks(lane).is_some_and(|lacks| lacks < floor)
     }
 }
 
@@ -876,12 +922,14 @@ impl Fanout {
 
     /// `lane`'s sent frontier: the least position its live targets
     /// submitted (`sent_low`, design 4.3), or the most any target not
-    /// removed did when none is live.
+    /// removed did when none is live. An optional one still behind after a
+    /// move does not count: it must not hold the others.
     fn sent(&self, lane: usize) -> Option<u64> {
         let high = |target: &Target| target.lanes.get(lane).map(|track| track.high);
         self.targets
             .iter()
             .filter(|target| target.live && target.removed.is_none())
+            .filter(|target| !(target.behind && target.optional()))
             .filter_map(high)
             .min()
             .or_else(|| {
@@ -891,6 +939,35 @@ impl Fanout {
                     .filter_map(high)
                     .max()
             })
+    }
+
+    /// `lane`'s retention hold with the publication's frontier at `sent`:
+    /// `sent` less `window`, lowered to what a target still behind after a
+    /// move lacks (karyos#1594). One that bounds the edge keeps it all: it
+    /// stops doing so when its member expires. An optional one keeps at most
+    /// half a term, the default window, or `window` if that is larger, so
+    /// the others never wait for it; it is removed when the hold passes
+    /// what it lacks ([`Outbound::remove_passed`]). A required one that
+    /// does not bound the edge also holds by its consumption
+    /// (`Membership::retention`).
+    pub(super) fn hold(&self, lane: usize, sent: u64, window: u64) -> Option<u64> {
+        let term = self.repair.as_ref().map_or(0, |(_, term, _, _)| *term);
+        let most = window.max(u64::from(term / 2));
+        let held = sent.checked_sub(window)?;
+        let held = self
+            .targets
+            .iter()
+            .filter(|target| target.removed.is_none())
+            .filter_map(|target| {
+                let lacks = target.lacks(lane)?;
+                Some(if target.optional() {
+                    lacks.max(sent.saturating_sub(most))
+                } else {
+                    lacks
+                })
+            })
+            .fold(held, u64::min);
+        Some(held)
     }
 }
 
@@ -1397,22 +1474,95 @@ impl<T: StreamTerms> Outbound<T> {
         true
     }
 
+    /// The publisher's endpoint moved to another local address at `now`:
+    /// no destination knows it yet, so each is announced to again until it
+    /// answers there (karyos#1594). A dynamic publication's registrants
+    /// are never announced to again (design 3.2): they are left as they
+    /// are.
+    pub(crate) fn destinations_moved(&mut self, now: u64) {
+        if self.registration.is_some() {
+            return;
+        }
+        let Some(fanout) = self.fanout.as_deref_mut() else {
+            return;
+        };
+        let catches_up = self.reliable && fanout.repair.is_some();
+        for target in fanout.targets.iter_mut().filter(|t| t.removed.is_none()) {
+            let had = target.live || target.returning || target.behind;
+            target.behind = catches_up && had;
+            target.live = false;
+            target.moved = Some(now);
+        }
+    }
+
+    /// Whether the destination at `address` has sent no SM since the
+    /// publisher moved and its member is still live at `now`: its binding,
+    /// once reset by an answer, still stands for that member (karyos#1594).
+    pub(crate) fn awaits_destination(&self, address: SocketAddr, now: u64) -> bool {
+        let moved = self.fanout.as_deref().is_some_and(|fanout| {
+            fanout.targets.iter().any(|target| {
+                target.address == address && target.moved.is_some() && target.removed.is_none()
+            })
+        });
+        moved
+            && self
+                .membership
+                .as_deref()
+                .is_some_and(|membership| membership.live_at(address, now))
+    }
+
+    /// An SM from `source` was accepted through a binding answered at
+    /// `answered_at`. An answer after the publisher moved went out from its
+    /// new address, so the destination knows it; an SM through an older one
+    /// was on its way to the old address.
+    pub(crate) fn destination_answered(&mut self, source: SocketAddr, answered_at: u64) {
+        let target = self
+            .fanout
+            .as_deref_mut()
+            .and_then(|fanout| fanout.targets.iter_mut().find(|t| t.address == source));
+        if let Some(target) = target
+            && target.moved.is_some_and(|moved| answered_at >= moved)
+        {
+            target.moved = None;
+            target.returning = true;
+        }
+    }
+
+    /// Ends the liveness of each target whose member is not live any more,
+    /// at each duty that does not serve the publication:
+    /// [`Self::refresh_targets`] does not run then, and a target left live
+    /// is never announced to again (karyos#1594). A target goes live only
+    /// there, once its reopen queued what it lacks.
+    pub(crate) fn lapse_destinations(&mut self, now: u64) {
+        let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
+        else {
+            return;
+        };
+        for target in fanout.targets.iter_mut().filter(|target| target.live) {
+            target.live =
+                membership.is_some_and(|membership| membership.live_at(target.address, now));
+        }
+    }
+
     /// Marks each target live when its member is: an active member bound
-    /// to the target's address (MD-16).
+    /// to the target's address (MD-16), which knows the publisher's.
     fn refresh_targets(&mut self, now: u64) {
         let (Some(fanout), membership) = (self.fanout.as_deref_mut(), self.membership.as_deref())
         else {
             return;
         };
+        let catches_up = self.reliable && fanout.repair.is_some();
+        let mut widest = [0u64; 4];
+        for target in fanout.targets.iter().filter(|target| target.live) {
+            for (widest, edge) in widest.iter_mut().zip(target.edges) {
+                *widest = edge.max(*widest);
+            }
+        }
         for target in &mut fanout.targets {
             let was_live = target.live;
-            target.live = target.removed.is_none()
-                && membership.is_some_and(|membership| membership.live_at(target.address, now));
-            if target.live && !was_live {
-                join_at(target, self.readers.iter().map(|reader| reader.position()));
-            }
-            target.bounds =
-                membership.is_some_and(|membership| membership.bounds_at(target.address, now));
+            let member =
+                membership.is_some_and(|membership| membership.live_at(target.address, now));
+            target.live = target.removed.is_none() && target.moved.is_none() && member;
             for (lane, edge) in target.edges.iter_mut().enumerate() {
                 *edge = u8::try_from(lane)
                     .ok()
@@ -1423,6 +1573,33 @@ impl<T: StreamTerms> Outbound<T> {
                     })
                     .unwrap_or(0);
             }
+            // Behind until its catch-up is sent and its window has room for
+            // new data again, at least what it is short of the widest one:
+            // before that its queue would fill for the move's sake. Or
+            // until its member expired: a receiver that comes back after
+            // that gets what the retention still has.
+            let lanes = target.lanes.iter().zip(&self.readers);
+            let lacking = !target.live
+                || target.returning
+                || lanes.zip(target.edges.iter().zip(&widest)).any(
+                    |((track, reader), (edge, widest))| {
+                        track.catch_up.is_some()
+                            || edge
+                                .checked_sub(reader.position())
+                                .is_none_or(|room| room < widest.saturating_sub(*edge).max(1))
+                    },
+                );
+            target.behind = target.behind && member && lacking;
+            if target.live && !was_live {
+                if std::mem::take(&mut target.returning) && catches_up {
+                    for (track, reader) in target.lanes.iter_mut().zip(&self.readers) {
+                        track.catch_up_after_reset(reader.position());
+                    }
+                }
+                join_at(target, self.readers.iter().map(|reader| reader.position()));
+            }
+            target.bounds =
+                membership.is_some_and(|membership| membership.bounds_at(target.address, now));
         }
     }
 
@@ -1579,7 +1756,28 @@ impl<T: StreamTerms> Outbound<T> {
             }
         }
         self.advance_registered(consumption);
+        self.remove_passed(now);
         Ok(work)
+    }
+
+    /// Removes as slow (MD-7) each optional target still behind after a
+    /// move when the retention floor passed what it lacks: it cannot get it
+    /// any more, and without the removal nobody would know (karyos#1594).
+    fn remove_passed(&mut self, now: u64) {
+        let Some(fanout) = self.fanout.as_deref_mut() else {
+            return;
+        };
+        for target in &mut fanout.targets {
+            let passed = self
+                .readers
+                .iter()
+                .enumerate()
+                .any(|(lane, reader)| target.passed(lane, reader.floor()));
+            if passed && target.removed.is_none() {
+                remove_target(target, RemovalReason::Slow, now);
+                self.counters.bump(|c| &mut c.removed_slow, 1);
+            }
+        }
     }
 
     /// Reads `lane`'s committed datagrams once each and stages each into
@@ -1708,6 +1906,27 @@ impl<T: StreamTerms> Outbound<T> {
                     target.counters.window_waits = target.counters.window_waits.saturating_add(1);
                 }
                 let has_room = room(target);
+                // An optional one still behind after a move is not slow for
+                // it: what its window or its queue does not admit yet joins
+                // its catch-up, and the others go on (karyos#1594).
+                if target.behind
+                    && target.optional()
+                    && (!has_room || pending.next > target.edges.get(lane).copied().unwrap_or(0))
+                {
+                    if let Some(track) = target.lanes.get_mut(lane) {
+                        let from = track.catch_up.map_or(pending.from, |(from, _)| from);
+                        track.catch_up = Some((from, pending.next));
+                        track.catch_up_to = track.catch_up_to.max(pending.next);
+                    }
+                    if let Some(flag) = fanout
+                        .staged_for
+                        .get_mut(lane)
+                        .and_then(|flags| flags.get_mut(at))
+                    {
+                        *flag = true;
+                    }
+                    continue;
+                }
                 let Some(queue) = target.queues.get(lane).copied().filter(|_| has_room) else {
                     if slow(target, held, backpressure, advancing) {
                         // MD-7: removed at once, so the others never wait
@@ -2243,7 +2462,8 @@ impl<T: StreamTerms> Outbound<T> {
             let Some(target) = fanout.targets.get_mut(at) else {
                 continue;
             };
-            if target.removed.is_some() {
+            // One the publisher moved away from would not take a repair.
+            if target.removed.is_some() || target.moved.is_some() {
                 continue;
             }
             let mut sent_high = [0u64; karyos_protocol::network::MAX_LANES];
@@ -3606,6 +3826,204 @@ mod tests {
             .push_back((ticket(), 210, super::super::SealStamp::default()));
         join_at(&mut first, [300].into_iter());
         assert_eq!(first.lanes[0].high, 200, "back live with data staged");
+    }
+
+    /// [`fanned`] whose destination has a live member and was not served yet.
+    fn fanned_with_member(source: SocketAddr) -> Box<Outbound> {
+        use karyos_protocol::network::{LaneStatus, Lanes, Receiver, StatusMessage};
+
+        use crate::membership::{Membership, MembershipConfig, Roles, SmKey};
+
+        let mut outbound = fanned(source);
+        let alias = karyos_protocol::network::Alias {
+            session_id: 5,
+            stream_id: 6,
+        };
+        let identity = karyos_protocol::network::Identity {
+            driver_id: [1, 2],
+            registration_id: 1,
+            incarnation: 1,
+        };
+        let receiver = Receiver {
+            receiver_boot_id: [7, 8],
+            receiver_id: 1,
+        };
+        outbound.attach_membership(Box::new(
+            Membership::new(
+                MembershipConfig::new(1, 1408, 32_768),
+                identity,
+                alias,
+                &Roles::default(),
+                0,
+            )
+            .unwrap(),
+        ));
+        let key = SmKey {
+            endpoint: crate::agents::EndpointId(1),
+            alias,
+            source,
+            identity,
+            receiver,
+        };
+        let status = StatusMessage {
+            alias,
+            identity,
+            receiver,
+            group_tag: 0,
+            lanes: Lanes::new(&[LaneStatus {
+                consumption: 0,
+                window: 4_096,
+            }])
+            .unwrap(),
+        };
+        let _ = outbound.membership_mut().unwrap().status(&key, &status, 1);
+        outbound
+    }
+
+    /// The repair settings of a reliable fan-out with terms of 64 KiB.
+    fn repairing() -> (
+        crate::agents::repair::RepairConfig,
+        u32,
+        karyos_protocol::network::Alias,
+        karyos_protocol::network::Identity,
+    ) {
+        (
+            crate::agents::repair::RepairConfig::default(),
+            65_536,
+            karyos_protocol::network::Alias {
+                session_id: 5,
+                stream_id: 6,
+            },
+            karyos_protocol::network::Identity {
+                driver_id: [1, 2],
+                registration_id: 1,
+                incarnation: 1,
+            },
+        )
+    }
+
+    /// karyos#1594: only a destination that got the stream before a move
+    /// lacks something after it. One that joined and was not served yet
+    /// starts at the cursor, so the retention keeps nothing for it.
+    #[test]
+    fn a_destination_not_served_before_a_move_is_not_behind_after_it() {
+        let source = SocketAddr::from(([127, 0, 0, 1], 4000));
+        for served in [false, true] {
+            let mut outbound = fanned_with_member(source);
+            outbound.reliable = true;
+            outbound.fanout.as_deref_mut().unwrap().repair = Some(repairing());
+            if served {
+                outbound.refresh_targets(2);
+            }
+            outbound.destinations_moved(10);
+            outbound.refresh_targets(10);
+            let fanout = outbound.fanout.as_deref().unwrap();
+            assert_eq!(fanout.targets[0].behind, served);
+        }
+    }
+
+    /// karyos#1594: after a move a destination is live again only once it
+    /// answered at or after it, although its member is live all the time;
+    /// a second move starts that over. A dynamic publication's registrants
+    /// are left as they are.
+    #[test]
+    fn a_moved_destination_is_live_again_only_after_a_later_answer() {
+        use crate::membership::MembershipConfig;
+
+        let source = SocketAddr::from(([127, 0, 0, 1], 4000));
+        let mut outbound = fanned_with_member(source);
+        let live = |outbound: &mut Outbound, now| {
+            outbound.refresh_targets(now);
+            outbound.fanout.as_deref().unwrap().targets[0].live
+        };
+        assert!(live(&mut outbound, 2));
+        for moved in [10, 20] {
+            outbound.destinations_moved(moved);
+            assert!(!live(&mut outbound, moved), "not announced to yet");
+            outbound.destination_answered(source, moved - 1);
+            assert!(!live(&mut outbound, moved), "answered at the old address");
+        }
+        outbound.destination_answered(source, 20);
+        assert!(live(&mut outbound, 21));
+
+        // Behind until its catch-up is sent and its window has room for at
+        // least what it is short of the widest one, or its member expires.
+        let other = SocketAddr::from(([127, 0, 0, 1], 4001));
+        let _ = outbound.change_destination(other, true, 21, 0);
+        let behind = |outbound: &mut Outbound, widest: u64, now| {
+            let fanout = outbound.fanout.as_deref_mut().unwrap();
+            fanout.targets[0].behind = true;
+            fanout.targets[1].live = true;
+            fanout.targets[1].edges = [widest; 4];
+            outbound.refresh_targets(now);
+            let fanout = outbound.fanout.as_deref().unwrap();
+            fanout.targets[0].behind
+        };
+        assert!(behind(&mut outbound, 8_193, 22), "short of the widest");
+        assert!(!behind(&mut outbound, 8_192, 22), "caught up");
+        let target = |outbound: &mut Outbound, catch_up| {
+            outbound.fanout.as_deref_mut().unwrap().targets[0].lanes[0].catch_up = catch_up;
+        };
+        target(&mut outbound, Some((0, 1_024)));
+        assert!(behind(&mut outbound, 4_096, 22), "catching up");
+        let expired = MembershipConfig::new(1, 1408, 32_768).receiver_timeout + 1;
+        assert!(!behind(&mut outbound, 4_096, expired), "expired");
+        target(&mut outbound, None);
+        assert!(live(&mut outbound, 23));
+
+        outbound.registration = Some(Box::new(
+            crate::sessions::register::RegistrationPolicy::new(
+                crate::sessions::register::RegistrationAllowlist::new(&[
+                    crate::sessions::register::AddressRange::new([127, 0, 0, 0].into(), 8).unwrap(),
+                ])
+                .unwrap(),
+                true,
+            ),
+        ));
+        outbound.destinations_moved(30);
+        assert!(live(&mut outbound, 30), "a registrant");
+    }
+
+    /// karyos#1594: what a destination still behind after a move lacks
+    /// lowers the retention hold: all of it when it bounds the edge, else at
+    /// most half a term; without repair paths, or when it is not behind,
+    /// nothing.
+    #[test]
+    fn the_hold_keeps_what_a_destination_behind_after_a_move_lacks() {
+        let mut fanout = Fanout::new(
+            DEFAULT_MAX_DESTINATIONS,
+            &[SocketAddr::from(([127, 0, 0, 1], 4000))],
+            &[],
+            DrrConfig::new(&[1536], 1536).unwrap(),
+            1,
+            1500,
+            &[0],
+            true,
+        )
+        .unwrap();
+        fanout.repair = Some(repairing());
+        let hold = |fanout: &Fanout| fanout.hold(0, 100_000, 4_096);
+        fanout.targets[0].lanes[0].high = 10_000;
+        assert_eq!(hold(&fanout), Some(95_904), "not behind");
+        assert_eq!(fanout.hold(0, 4_000, 4_096), None, "nothing to hold yet");
+        fanout.targets[0].behind = true;
+        assert_eq!(hold(&fanout), Some(67_232), "half a term");
+        // Removed only when it is optional and the floor passed that.
+        assert!(!fanout.targets[0].passed(0, 10_000), "still there");
+        assert!(fanout.targets[0].passed(0, 10_001));
+        fanout.targets[0].required = true;
+        assert!(!fanout.targets[0].passed(0, 10_001), "required");
+        fanout.targets[0].required = false;
+        fanout.targets[0].bounds = true;
+        assert!(!fanout.targets[0].passed(0, 10_001), "it bounds the edge");
+        assert_eq!(hold(&fanout), Some(10_000), "it bounds the edge");
+        // Live again and joined at the cursor: its catch-up counts.
+        fanout.targets[0].live = true;
+        fanout.targets[0].lanes[0].high = 100_000;
+        fanout.targets[0].lanes[0].catch_up = Some((12_000, 100_000));
+        assert_eq!(hold(&fanout), Some(12_000));
+        fanout.targets[0].lanes[0].catch_up = None;
+        assert_eq!(hold(&fanout), Some(95_904), "caught up");
     }
 
     /// MD-12, review N3: only a destination's own open failures count, at

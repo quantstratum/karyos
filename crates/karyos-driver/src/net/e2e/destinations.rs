@@ -1147,6 +1147,20 @@ fn an_addition_after_every_destination_removed_is_still_taken() {
 /// of traffic, remove no optional destination, the idle one included.
 #[test]
 fn endpoint_resets_remove_no_optional_destination() {
+    unreliable_resets(false);
+}
+
+/// karyos#1594: the same when each reset finds the publisher's port taken,
+/// so the publisher moves to a new one: its receiver binds the new source
+/// and still gets the stream, and one move asks for no further reset.
+#[test]
+fn a_moved_publisher_reaches_its_destinations_again() {
+    unreliable_resets(true);
+}
+
+/// Three resets between rounds of traffic to a receiver and an idle
+/// destination, each moving the publisher's port when `moves`.
+fn unreliable_resets(moves: bool) {
     let mut a = driver(ThreadingMode::Shared);
     let (mut receivers, addresses) = receivers(1);
     let reserved = Reserved::new(1);
@@ -1170,6 +1184,10 @@ fn endpoint_resets_remove_no_optional_destination() {
     let mut lane = a
         .publication(publication.lane(Lane::ZERO).unwrap())
         .unwrap();
+    if moves {
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+    }
+    let half = 8;
     let (mut sent, mut seen) = (0u32, 0u32);
     for (reset, until) in (0..=3u64).zip([16u32, 32, 48, 64]) {
         if reset > 0 {
@@ -1185,16 +1203,20 @@ fn endpoint_resets_remove_no_optional_destination() {
             .chain(receivers.iter_mut())
             .collect();
         pump(&mut all, |drivers| {
-            while sent < until {
+            // Half of the round's messages only once the reset is done, so
+            // the round ends with the endpoint in use in its new epoch.
+            let done = drivers[0].net.as_ref().unwrap().reopened() >= reset;
+            while sent < if done { until } else { until - half } {
                 match lane.offer(&sent.to_le_bytes()).unwrap() {
                     OfferOutcome::Accepted { .. } => sent += 1,
                     _ => break,
                 }
             }
             let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
-            drivers[0].net.as_ref().unwrap().reopened() >= reset && seen >= until
+            done && seen >= until
         });
     }
+    assert_resets(&a, moves);
     assert!(a.network_removed_destinations(&publication).is_empty());
     let destinations: Vec<SocketAddr> = super::shared(&mut a)
         .sender
@@ -1208,6 +1230,535 @@ fn endpoint_resets_remove_no_optional_destination() {
     assert_eq!(counters.endpoint_limits, 0, "{counters:?}");
 }
 
+/// Pumps until `a` serves `publication`, so that a reset forced next is one
+/// it asks for.
+fn served(
+    a: &mut EmbeddedDriver,
+    receivers: &mut [EmbeddedDriver],
+    publication: &crate::embedded::AggregateHandle,
+) {
+    let registration = publication.registration();
+    let mut all: Vec<&mut EmbeddedDriver> =
+        std::iter::once(a).chain(receivers.iter_mut()).collect();
+    pump(&mut all, |drivers| {
+        let net = drivers[0].net.as_ref().unwrap();
+        net.publication_established(registration)
+    });
+}
+
+/// karyos#1594: a destination added after the publisher moved, and one
+/// added while no receiver has answered at the new port yet, both join and
+/// get what is sent from then on, as does the one there from the start.
+#[test]
+fn destinations_added_around_a_move_join() {
+    use crate::agents::data::DestinationChange;
+
+    let mut a = driver(ThreadingMode::Shared);
+    let (mut receivers, addresses) = receivers_on(3, true);
+    let (publication, _) = connect(
+        &mut a,
+        &mut receivers[..1],
+        &destinations(&addresses[..1], true),
+        &[],
+        None,
+    );
+    served(&mut a, &mut receivers[..1], &publication);
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    super::force_reset(&a, &publication);
+    // The publisher alone, so nothing answers it after the move.
+    pump(&mut [&mut a], |drivers| {
+        drivers[0].net.as_ref().unwrap().reopened() == 1
+    });
+    a.add_network_destination(&publication, addresses[1])
+        .unwrap();
+    assert_eq!(
+        answer(&mut a, &mut [], &publication),
+        (addresses[1], DestinationChange::Added)
+    );
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let mut readers: Vec<Option<_>> = (0..3).map(|_| None).collect();
+    let (mut sent, mut last) = (0u32, [None::<u32>; 3]);
+    for (count, until) in [(2usize, 32u32), (3, 64)] {
+        if count == 3 {
+            a.add_network_destination(&publication, addresses[2])
+                .unwrap();
+            assert_eq!(
+                answer(&mut a, &mut receivers, &publication),
+                (addresses[2], DestinationChange::Added)
+            );
+        }
+        let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+            .chain(receivers.iter_mut())
+            .collect();
+        pump(&mut all, |drivers| {
+            for (reader, receiver) in readers.iter_mut().zip(drivers.iter_mut().skip(1)) {
+                if reader.is_none()
+                    && let Some(image) = receiver.network_image(10, 3)
+                {
+                    *reader = receiver.subscribe_aggregate(&image, Role::Required).ok();
+                }
+            }
+            if readers.iter().take(count).any(Option::is_none) {
+                return false;
+            }
+            while sent < until {
+                match lane.offer(&sent.to_le_bytes()).unwrap() {
+                    OfferOutcome::Accepted { .. } => sent += 1,
+                    _ => break,
+                }
+            }
+            for (reader, last) in readers.iter_mut().flatten().zip(last.iter_mut()) {
+                let _ = reader.poll(
+                    |bytes, _, _| {
+                        let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                        assert!(last.is_none_or(|last| index == last + 1), "in order");
+                        *last = Some(index);
+                    },
+                    BUDGET,
+                );
+            }
+            last.iter().take(count).all(|last| *last == Some(until - 1))
+        });
+    }
+    assert_eq!(a.net.as_ref().unwrap().reopened(), 1);
+}
+
+/// karyos#1594: a publisher whose receivers answer long after the reset
+/// asks for no other one meanwhile, with one destination and with several.
+#[test]
+fn a_moved_publisher_asks_for_no_further_reset_while_unanswered() {
+    for count in [1usize, 2] {
+        let mut a = driver(ThreadingMode::Shared);
+        let (mut receivers, addresses) = receivers_on(count, true);
+        let channel = if count == 1 {
+            channel(addresses[0], true)
+        } else {
+            destinations(&addresses, true)
+        };
+        let (publication, _) = connect(&mut a, &mut receivers, &channel, &[], None);
+        served(&mut a, &mut receivers, &publication);
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+        super::force_reset(&a, &publication);
+        pump(&mut [&mut a], |drivers| {
+            drivers[0].net.as_ref().unwrap().reopened() == 1
+        });
+        let asked = super::shared(&mut a).sender.counters().reset_requests;
+        for _ in 0..crate::agents::data::RESET_REQUEST_CYCLES * 8 {
+            let _ = a.do_work().unwrap();
+        }
+        let now = super::shared(&mut a).sender.counters().reset_requests;
+        assert_eq!(now, asked, "{count} destinations");
+        assert_eq!(a.net.as_ref().unwrap().reopened(), 1);
+        // A new fault in the new epoch asks for its own reset.
+        served(&mut a, &mut receivers, &publication);
+        super::force_reset(&a, &publication);
+        pump(&mut [&mut a], |drivers| {
+            drivers[0].net.as_ref().unwrap().reopened() == 2
+        });
+        assert!(super::shared(&mut a).sender.counters().reset_requests > asked);
+    }
+}
+
+/// karyos#1594: after a move, a reliable destination that answers several
+/// announcements after the other gets all it missed, in order and exactly
+/// once: what was sent before the move, and at the new port before it
+/// answered.
+#[test]
+fn a_late_reliable_destination_gets_what_it_missed_after_a_move() {
+    let mut a = driver(ThreadingMode::Shared);
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let (publication, images) = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &[],
+        None,
+    );
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        super::shared(drivers[0])
+            .sender
+            .destinations_not_live(0)
+            .is_empty()
+    });
+    let mut second = receivers.pop().unwrap();
+    let mut first = receivers.pop().unwrap();
+    let mut readers = [
+        first
+            .subscribe_aggregate(&images[0], Role::Required)
+            .unwrap(),
+        second
+            .subscribe_aggregate(&images[1], Role::Required)
+            .unwrap(),
+    ];
+    let mut seen = [0u32; 2];
+    let mut read = |at: usize| {
+        let count = &mut seen[at];
+        let _ = readers[at].poll(
+            |bytes, _, _| {
+                let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                assert_eq!(index, *count, "in order, exactly once");
+                *count += 1;
+            },
+            BUDGET,
+        );
+        *count
+    };
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    super::force_reset(&a, &publication);
+    let start = std::time::Instant::now();
+    let mut sent = 0u32;
+    pump(&mut [&mut a, &mut first], |drivers| {
+        let done = drivers[0].net.as_ref().unwrap().reopened() == 1;
+        while sent < if done { 64 } else { 32 } {
+            match lane.offer(&sent.to_le_bytes()).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        read(0) >= 64 && start.elapsed() > std::time::Duration::from_millis(400)
+    });
+    pump(&mut [&mut a, &mut first, &mut second], |_| read(1) >= 64);
+    assert_eq!(read(0), 64);
+}
+
+/// What two reliable destinations read around `moves` moves of the
+/// publisher's port, the second one not running from each move until `lag`
+/// after it. With `silent` it runs after each move only until it is
+/// answered, before its next SM, and after the last one not for that long:
+/// messages each read, of the total, and the destinations removed. Each reads its messages in order and exactly
+/// once.
+fn read_around_moves(
+    max: bool,
+    required: bool,
+    moves: u64,
+    lag: std::time::Duration,
+    silent: Option<std::time::Duration>,
+) -> ([u32; 2], u32, Vec<crate::agents::data::DestinationRemoval>) {
+    let mut a = driver(ThreadingMode::Shared);
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let mut channel = destinations(&addresses, true);
+    // Four messages: what is lost if only the one that answers first
+    // counts for the retention.
+    channel.retransmit_window = Some(4096);
+    channel.flow_control = max.then_some(FlowControl::Max);
+    let bounding = if required { &addresses[1..] } else { &[] };
+    let roles = PublicationRoles {
+        strategy: if max { Strategy::Max } else { Strategy::Min },
+        required: Vec::new(),
+        tags: Vec::new(),
+    };
+    // The second one joins first: the images of both have the same receiver
+    // id, and a required destination is refused once another has its id.
+    let (publication, late) = connect(&mut a, &mut receivers[1..], &channel, bounding, Some(roles));
+    served(&mut a, &mut receivers[1..], &publication);
+    let mut images = vec![None, late.into_iter().next()];
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        images[0] = drivers[1].network_image(10, 3);
+        images[0].is_some()
+            && super::shared(drivers[0])
+                .sender
+                .destinations_not_live(0)
+                .is_empty()
+    });
+    let mut readers: Vec<_> = receivers
+        .iter_mut()
+        .zip(&images)
+        .map(|(receiver, image)| {
+            receiver
+                .subscribe_aggregate(image.as_ref().unwrap(), Role::Required)
+                .unwrap()
+        })
+        .collect();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let mut second = receivers.pop().unwrap();
+    let mut first = receivers.pop().unwrap();
+    let (mut sent, mut seen) = (0u32, [0u32; 2]);
+    let mut step = |until: u32| {
+        while sent < until {
+            let mut payload = [0u8; 1000];
+            payload[..4].copy_from_slice(&sent.to_le_bytes());
+            match lane.offer(&payload).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        for (reader, count) in readers.iter_mut().zip(&mut seen) {
+            let _ = reader.poll(
+                |bytes, _, _| {
+                    let index = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+                    assert_eq!(index, *count, "in order, exactly once");
+                    *count += 1;
+                },
+                BUDGET,
+            );
+        }
+        (sent, seen)
+    };
+    pump(&mut [&mut a, &mut first, &mut second], |_| {
+        step(16) == (16, [16, 16])
+    });
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    for reset in 1..=moves {
+        super::force_reset(&a, &publication);
+        let mut back = None;
+        pump(&mut [&mut a, &mut first], |drivers| {
+            let done = drivers[0].net.as_ref().unwrap().reopened() >= reset;
+            if done && back.is_none() {
+                back = Some(std::time::Instant::now() + lag);
+            }
+            let _ = step(if done { 5000 } else { 16 });
+            back.is_some_and(|back| std::time::Instant::now() >= back)
+        });
+        // Until it is answered at the new port, before its next SM. The
+        // other one is live there first: a reset forced before the
+        // publication is served again counts as done.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while silent.is_some() {
+            assert!(std::time::Instant::now() < deadline, "never answered");
+            let _ = a.do_work().unwrap();
+            let _ = first.do_work().unwrap();
+            let _ = step(5000);
+            let sender = &super::shared(&mut a).sender;
+            let answered = sender.reset_bindings().contains(&addresses[1]);
+            if answered || !a.network_removed_destinations(&publication).is_empty() {
+                break;
+            }
+            let sender = &super::shared(&mut a).sender;
+            if !sender.destinations_not_live(0).contains(&addresses[0]) {
+                let _ = second.do_work().unwrap();
+            }
+        }
+    }
+    if let Some(silent) = silent {
+        let back = std::time::Instant::now() + silent;
+        pump(&mut [&mut a, &mut first], |_| {
+            let _ = step(5000);
+            std::time::Instant::now() >= back
+        });
+    }
+    let total = step(0).0 + 64;
+    let mut removed = Vec::new();
+    pump(&mut [&mut a, &mut first, &mut second], |drivers| {
+        let (_, seen) = step(total);
+        removed = drivers[0].network_removed_destinations(&publication);
+        seen[0] == total && (seen[1] == total || !removed.is_empty())
+    });
+    (step(0).1, total, removed)
+}
+
+/// karyos#1594: a reliable destination that answers later than the other
+/// after a move loses nothing, with a small retransmit window too: under
+/// `min` after one move and after two in a row, and under `max` when it is
+/// required. Nor does one that is silent again after the answer for longer
+/// than an unconfirmed binding lives (`setup_challenge_timeout`, 1 s).
+#[test]
+fn a_destination_that_answers_later_after_a_move_loses_nothing() {
+    let millis = std::time::Duration::from_millis;
+    for (max, required, moves, lag, silent) in [
+        (false, false, 1, millis(0), None),
+        (false, false, 1, millis(300), None),
+        (false, false, 2, millis(200), None),
+        (true, true, 1, millis(300), None),
+        (false, false, 1, millis(0), Some(millis(1500))),
+        (false, false, 2, millis(0), Some(millis(1500))),
+        (false, true, 1, millis(0), Some(millis(1500))),
+        (false, true, 2, millis(0), Some(millis(1500))),
+        (true, true, 1, millis(0), Some(millis(1500))),
+        (true, true, 2, millis(0), Some(millis(1500))),
+    ] {
+        let (seen, total, removed) = read_around_moves(max, required, moves, lag, silent);
+        let case =
+            format!("max {max}, required {required}, {moves} moves, {lag:?}, silent {silent:?}");
+        assert_eq!(seen, [total; 2], "{case}: {removed:?}");
+        assert!(removed.is_empty(), "{case}: {removed:?}");
+    }
+}
+
+/// karyos#1594, MD-7: under `max` an optional destination that lacks what
+/// the retention no longer has after a move is removed and reported as
+/// slow, and the other one gets everything: one that stood still while the
+/// endpoint reopened or for longer, and one silent again after its answer.
+#[test]
+fn an_optional_destination_too_late_after_a_move_is_removed_as_slow() {
+    let millis = std::time::Duration::from_millis;
+    for (moves, lag, silent) in [
+        (1, millis(0), None),
+        (1, millis(400), None),
+        (1, millis(0), Some(millis(1500))),
+        (2, millis(0), Some(millis(1500))),
+    ] {
+        let (seen, total, removed) = read_around_moves(true, false, moves, lag, silent);
+        let case = format!("{moves} moves, {lag:?}, silent {silent:?}: {removed:?}");
+        assert_eq!(seen, [total, 16], "{case}");
+        assert_eq!(removed.len(), 1, "{case}");
+        assert_eq!(
+            removed[0].reason,
+            crate::agents::data::RemovalReason::Slow,
+            "{case}"
+        );
+    }
+}
+
+/// karyos#1594: a destination that never answers after a move, or never
+/// comes back after its answer, bounds the others under `min` only until
+/// its member expires.
+#[test]
+fn a_destination_that_never_answers_after_a_move_stops_holding_the_others() {
+    for answers in [false, true] {
+        never_back_after_a_move(answers);
+    }
+}
+
+fn never_back_after_a_move(answers: bool) {
+    let mut a = driver_with(ThreadingMode::Shared, super::fast_agents());
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let (publication, images) = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &[],
+        None,
+    );
+    served(&mut a, &mut receivers, &publication);
+    let mut gone = receivers.pop().unwrap();
+    let mut first = receivers.pop().unwrap();
+    let mut reader = first
+        .subscribe_aggregate(&images[0], Role::Required)
+        .unwrap();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    super::force_reset(&a, &publication);
+    if answers {
+        pump(&mut [&mut a, &mut first, &mut gone], |drivers| {
+            let sender = &super::shared(drivers[0]).sender;
+            sender.reset_bindings().contains(&addresses[1])
+        });
+    }
+    let (mut sent, mut seen) = (0u32, 0u32);
+    // Several terms.
+    pump(&mut [&mut a, &mut first], |_| {
+        while sent < 512 {
+            match lane.offer(&[0; 1000]).unwrap() {
+                OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
+        seen == 512
+    });
+    assert!(a.network_removed_destinations(&publication).is_empty());
+}
+
+/// karyos#1594: when every receiver goes silent, with no reset, and the
+/// bindings expire before the members, each destination is announced to
+/// again.
+#[test]
+fn destinations_that_all_lapsed_are_announced_to_again() {
+    let mut a = driver_with(ThreadingMode::Shared, super::fast_agents());
+    let (mut receivers, addresses) = receivers_on(2, true);
+    let _ = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &[],
+        None,
+    );
+    let not_live =
+        |driver: &mut EmbeddedDriver| super::shared(driver).sender.destinations_not_live(0);
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| not_live(drivers[0]).is_empty());
+    // The receivers stop until the publication is not connected.
+    let changes =
+        |driver: &mut EmbeddedDriver| super::shared(driver).sender.counters().connection_changes;
+    let before = changes(&mut a);
+    pump(&mut [&mut a], |drivers| changes(drivers[0]) > before);
+    assert_eq!(not_live(&mut a), addresses);
+}
+
+/// karyos#1594: a publisher that did not run for longer than its bindings
+/// live, with no reset, reaches each of its destinations again.
+#[test]
+fn a_paused_publisher_reaches_its_destinations_again() {
+    let mut a = driver_with(ThreadingMode::Shared, super::fast_agents());
+    let mut receivers = Vec::new();
+    let mut addresses = Vec::new();
+    for _ in 0..2 {
+        let mut receiver = driver_with(ThreadingMode::Shared, super::fast_agents());
+        let _ = receiver
+            .add_network_subscription(10, &channel(ANY_PORT, true))
+            .unwrap();
+        addresses.push(bound(&receiver, 10));
+        receivers.push(receiver);
+    }
+    let (publication, _) = connect(
+        &mut a,
+        &mut receivers,
+        &destinations(&addresses, true),
+        &[],
+        None,
+    );
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        super::shared(drivers[0])
+            .sender
+            .destinations_not_live(0)
+            .is_empty()
+    });
+    // Only the receivers run, until their images are gone.
+    let committed = |driver: &EmbeddedDriver| {
+        let counters = driver.net.as_ref().unwrap().receiver_counters().unwrap();
+        (counters.data_committed, counters.images_retired)
+    };
+    let mut running: Vec<&mut EmbeddedDriver> = receivers.iter_mut().collect();
+    pump(&mut running, |drivers| {
+        drivers.iter().all(|driver| committed(driver).1 >= 1)
+    });
+    let before: Vec<u64> = receivers.iter().map(|driver| committed(driver).0).collect();
+    let mut lane = a
+        .publication(publication.lane(Lane::ZERO).unwrap())
+        .unwrap();
+    let mut all: Vec<&mut EmbeddedDriver> = std::iter::once(&mut a)
+        .chain(receivers.iter_mut())
+        .collect();
+    pump(&mut all, |drivers| {
+        let _ = lane.offer(&[0; 4]);
+        drivers
+            .iter()
+            .skip(1)
+            .zip(&before)
+            .all(|(driver, before)| committed(driver).0 > *before)
+    });
+}
+
+/// The three resets asked for were the only ones, and with `moves` the
+/// port moved. Not each time for certain, nor never without `moves`: a
+/// process another test starts holds a copy of the socket until its exec,
+/// so it can take the port in the place of the test's own socket.
+fn assert_resets(a: &EmbeddedDriver, moves: bool) {
+    let net = a.net.as_ref().unwrap();
+    assert_eq!(net.reopened(), 3);
+    assert!(!moves || net.ports_moved() >= 1, "never moved");
+}
+
 /// MD-20 (karyos#802): a reliable publication whose endpoint resets three
 /// times between rounds of traffic catches each destination up by its own
 /// repair path instead of resending everything to all of them: both
@@ -1215,6 +1766,19 @@ fn endpoint_resets_remove_no_optional_destination() {
 /// destination is removed.
 #[test]
 fn a_reliable_reset_catches_each_destination_up_in_order() {
+    reliable_resets(false);
+}
+
+/// karyos#1594: the same when each reset moves the publisher to a new
+/// port: each destination binds the new source and gets what it missed.
+#[test]
+fn a_moved_reliable_publisher_catches_each_destination_up_in_order() {
+    reliable_resets(true);
+}
+
+/// Three resets between rounds of traffic to two reliable receivers, each
+/// moving the publisher's port when `moves`.
+fn reliable_resets(moves: bool) {
     let mut a = driver(ThreadingMode::Shared);
     let (mut receivers, addresses) = receivers_on(2, true);
     let (publication, images) = connect(
@@ -1243,6 +1807,10 @@ fn a_reliable_reset_catches_each_destination_up_in_order() {
     let mut lane = a
         .publication(publication.lane(Lane::ZERO).unwrap())
         .unwrap();
+    if moves {
+        a.net.as_mut().unwrap().occupy_ports_on_reset();
+    }
+    let half = 32;
     let mut sent = 0u32;
     let mut seen = [0u32; 2];
     for (reset, until) in (0..=3u64).zip([64u32, 128, 192, 256]) {
@@ -1256,7 +1824,10 @@ fn a_reliable_reset_catches_each_destination_up_in_order() {
                 .unwrap();
         }
         pump(&mut [&mut a, &mut first, &mut second], |drivers| {
-            while sent < until {
+            // Half of the round's messages only once the reset is done, so
+            // the round ends with the endpoint in use in its new epoch.
+            let done = drivers[0].net.as_ref().unwrap().reopened() >= reset;
+            while sent < if done { until } else { until - half } {
                 match lane.offer(&sent.to_le_bytes()).unwrap() {
                     OfferOutcome::Accepted { .. } => sent += 1,
                     _ => break,
@@ -1272,11 +1843,11 @@ fn a_reliable_reset_catches_each_destination_up_in_order() {
                     BUDGET,
                 );
             }
-            drivers[0].net.as_ref().unwrap().reopened() >= reset
-                && seen.iter().all(|count| *count >= until)
+            done && seen.iter().all(|count| *count >= until)
         });
     }
     assert_eq!(seen, [256, 256]);
+    assert_resets(&a, moves);
     assert!(a.network_removed_destinations(&publication).is_empty());
     // That nothing below a reset's position goes twice to a destination
     // that had it is shown frame by frame at driver level

@@ -218,6 +218,36 @@ fn every_datagram_goes_on_both_paths_once() {
     assert_eq!(frontier, 3 * FRAME);
 }
 
+/// karyos#1594: a new epoch of one path's endpoint ends that path's need of
+/// a reset without serving it, and no other's; a need that arose in the
+/// epoch stays.
+#[test]
+fn a_new_epoch_ends_only_its_own_paths_older_need_of_a_reset() {
+    let (a, observer_a, _) = path(1, 0);
+    let (b, observer_b, _) = path(2, 0);
+    sent(&observer_a, 16);
+    sent(&observer_b, 16);
+    let mut halves = vec![a, b];
+    let (mut outbound, _log) = routed(1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 0).unwrap();
+    for route in &mut outbound.routed.as_deref_mut().unwrap().routes {
+        route.needs_reset = true;
+    }
+    let epoch = karyos_io::backend::BackendEpoch::FIRST;
+    let needing = |outbound: &Outbound| -> Vec<EndpointId> {
+        outbound
+            .routed
+            .as_deref()
+            .unwrap()
+            .routes_needing_reset()
+            .collect()
+    };
+    outbound.reset_done(EndpointId(1), epoch);
+    assert_eq!(needing(&outbound), [EndpointId(1), EndpointId(2)]);
+    outbound.reset_done(EndpointId(1), epoch.next().unwrap());
+    assert_eq!(needing(&outbound), [EndpointId(2)]);
+}
+
 /// A path that would block falls behind and catches up: it sends every
 /// datagram afterwards, counted late, while the frontier never moves
 /// back and nothing is debited twice.
