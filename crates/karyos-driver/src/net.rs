@@ -4141,24 +4141,25 @@ impl<T: StreamTerms> Network<T> {
         // the receiver's `solicit_from` mapping so existing subscriptions
         // do not keep sending SOLICITs through a dead endpoint (karyos#1569).
         for index in 0..self.subscriptions.len() {
-            let Some((endpoint, stream_id, later)) = self
+            let Some((endpoint, stream_id, later, current_solicit)) = self
                 .subscriptions
                 .get(index)
                 .filter(|entry| entry.solicit_retry)
-                .map(|entry| (entry.endpoint, entry.stream_id, entry.later))
+                .map(|entry| (entry.endpoint, entry.stream_id, entry.later, entry.solicit))
             else {
                 continue;
             };
-            let bind = self
-                .endpoints
-                .local_address(endpoint)
-                .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
-            let replacement = self.hold_solicit_endpoint(bind);
-            if let Some(entry) = self.subscriptions.get_mut(index) {
-                entry.solicit = replacement;
-                entry.solicit_retry = replacement.is_none();
-            }
-            let _ = self
+            let replacement = match current_solicit {
+                Some(held) => Some(held),
+                None => {
+                    let bind = self
+                        .endpoints
+                        .local_address(endpoint)
+                        .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+                    self.hold_solicit_endpoint(bind)
+                }
+            };
+            let mut all_posted = self
                 .links
                 .receiver
                 .post(|reply| AgentCommand::SetSolicitEndpoint {
@@ -4166,9 +4167,10 @@ impl<T: StreamTerms> Network<T> {
                     endpoint,
                     stream_id,
                     solicit_from: replacement,
-                });
+                })
+                .is_ok();
             for later_ep in later.into_iter().flatten() {
-                let _ = self
+                if self
                     .links
                     .receiver
                     .post(|reply| AgentCommand::SetSolicitEndpoint {
@@ -4176,7 +4178,15 @@ impl<T: StreamTerms> Network<T> {
                         endpoint: later_ep,
                         stream_id,
                         solicit_from: replacement,
-                    });
+                    })
+                    .is_err()
+                {
+                    all_posted = false;
+                }
+            }
+            if let Some(entry) = self.subscriptions.get_mut(index) {
+                entry.solicit = replacement;
+                entry.solicit_retry = replacement.is_none() || !all_posted;
             }
         }
         // A send endpoint no publication holds any more retires; one not
