@@ -108,6 +108,9 @@ pub struct SessionConfig {
     /// A path with no fresh evidence for this long may give its place to
     /// a new address of the same image when `max_paths` are full, in ns
     /// (`path_evict_silent`, RP-2; default 1 s, 10 `PATH_HB`s of 100 ms).
+    /// Must be several times the publisher's `path_heartbeat_interval`: at
+    /// 1 s or more, an idle but live path counts as silent and can lose
+    /// its place.
     pub path_evict_silent: u64,
 }
 

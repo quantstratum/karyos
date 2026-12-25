@@ -362,6 +362,31 @@ fn a_silent_binding_is_evicted_when_full_and_reported_lost() {
     assert_eq!(table.lookup(key(4, 7004)), Some((SLOT, 0)));
     assert_eq!(table.counters().lost, 1);
     assert_eq!(table.live(SLOT), 4);
+
+    // When two places are both past `path_evict_silent` with different ages,
+    // the one silent longest is evicted (not the shorter-silent one).
+    // Here key(1, 7001) has been silent since 500 ms and key(2, 7002) since
+    // 600 ms; refresh key(3, 7003) and key(4, 7004) so only 1 and 2 are past
+    // 1 s at t = 2.0 s.
+    assert!(table.refresh(SLOT, 3, 1_500_000_000));
+    assert!(table.refresh(SLOT, 0, 1_600_000_000));
+    let mut lost_two = Vec::new();
+    assert_eq!(
+        table.offer_later_with(
+            SLOT,
+            key(5, 7005),
+            identity(1),
+            term(),
+            joins(&[0, 0]),
+            2 * SECOND,
+            |slot, path, k| lost_two.push((slot, path, k)),
+        ),
+        Ok(1)
+    );
+    assert_eq!(lost_two, vec![(SLOT, 1, key(1, 7001))]);
+    assert_eq!(table.lookup(key(1, 7001)), None);
+    assert_eq!(table.lookup(key(2, 7002)), Some((SLOT, 2)));
+    assert_eq!(table.lookup(key(5, 7005)), Some((SLOT, 1)));
 }
 
 /// While a place is still free, a silent binding keeps its place until
