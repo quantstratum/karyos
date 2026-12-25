@@ -9,7 +9,9 @@
 //! the addresses, says which faults it can cause, and sets the limit of every
 //! wait. [`Suite::run`] runs every case; [`Suite::names`] and
 //! [`Suite::run_one`] let each case have a process of its own, for a backend
-//! that starts only once in a process. A case never panics: it gives an
+//! that starts only once in a process: no case makes a second one. Its peer
+//! is then a backend of another type, or [`Harness::reaches_peer`] says why there
+//! is none. The suite writes nothing to standard output. A case never panics: it gives an
 //! [`Outcome`]. One that needs a fault or a peer which the harness does not have
 //! is [`Outcome::NotRun`], with the [`Need`] and the reason, and never passes.
 //!
