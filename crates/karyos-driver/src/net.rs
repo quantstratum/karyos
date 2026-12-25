@@ -20,7 +20,11 @@
 //!   the driver: the duty cycle returns [`DriverError::NetworkAgent`] from
 //!   then on, and the failed agents never run again. In `Shared` mode each
 //!   agent's cycle is guarded as on a runner thread, so a panic becomes
-//!   that error instead of unwinding through the conductor.
+//!   that error instead of unwinding through the conductor. A reset or a
+//!   retirement in progress then stands still until the close finishes it.
+//! - **Backend (ADR-0145 rule 9).** The duty cycle ends with
+//!   `Backend::poll`, also after an agent has failed. `false` becomes
+//!   [`DriverError::BackendEnded`] once, and the driver's terminal state.
 //! - **Shutdown (W-g).** `Network::close` stops the agents (their stop
 //!   cannot be refused), reclaims every endpoint half and drains the image
 //!   table. A thread that does not stop in time is kept, never detached,
@@ -940,6 +944,10 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms, B: Backend = DefaultBacken
     images: ImageTable<T>,
     /// The first agent that failed (DN-9), latched.
     failed: Option<AgentKind>,
+    /// It is not in the error log yet ([`Self::take_agent_failure`]).
+    failure_unlogged: bool,
+    /// The backend said that nothing is left to serve, reported once.
+    ended: bool,
     /// `max_destinations` (MD-6; karyos#889), from the agents' settings.
     max_destinations: usize,
     /// `receiver_bindings`, from the agents' settings: the most
@@ -1158,6 +1166,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
             failed: None,
+            failure_unlogged: false,
+            ended: false,
             max_destinations: config.agents.max_destinations,
             receiver_bindings: config.agents.receiver_bindings,
             publications: Vec::with_capacity(config.agents.publications),
@@ -3941,15 +3951,30 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
     }
 
     /// One conductor cycle of network work at the network clock's reading:
-    /// the agents when they share this thread, then their events. Returns
-    /// the work done.
+    /// the agents when they share this thread, then their events, then the
+    /// backend's own work. Returns the work done.
     ///
     /// # Errors
     ///
-    /// [`DriverError::NetworkAgent`] once an agent failed (DN-9), and on
-    /// every later cycle; [`DriverError::WorkCountOverflow`].
+    /// [`DriverError::BackendEnded`] once, when the backend says that nothing
+    /// is left to serve; [`DriverError::NetworkAgent`] once an agent failed
+    /// (DN-9), and on every later cycle; [`DriverError::WorkCountOverflow`].
     pub(crate) fn duty(&mut self, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         let now = (self.clock)();
+        let done = self.cycle(now, lanes);
+        // Also after an agent has failed: the other endpoints of the backend
+        // still need it (ADR-0145 rule 9). Its error wins, because it comes
+        // only once and ends the driver.
+        let closed = matches!(self.agents, Agents::Closed);
+        if !closed && !self.endpoints.poll_backend(now) && !self.ended {
+            self.ended = true;
+            return Err(DriverError::BackendEnded);
+        }
+        done
+    }
+
+    /// The part of [`Self::duty`] before the backend's.
+    fn cycle(&mut self, now: u64, lanes: &mut LaneSource<'_>) -> Result<u32, DriverError> {
         if let Some(agent) = self.failed {
             return Err(DriverError::NetworkAgent { agent });
         }
@@ -3995,6 +4020,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                     Agents::Closed => true,
                 };
                 self.failed = Some(agent);
+                self.failure_unlogged = true;
                 self.release_guard_senders(gates_stopped);
                 self.end_reincarnations();
                 return Err(DriverError::NetworkAgent { agent });
@@ -4271,6 +4297,12 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
         u64,
     ) {
         (self.endpoints.capabilities(), self.endpoints.missing())
+    }
+
+    /// The agent that failed (DN-9), once, for the error log.
+    pub(crate) fn take_agent_failure(&mut self) -> Option<AgentKind> {
+        let unlogged = core::mem::take(&mut self.failure_unlogged);
+        self.failed.filter(|_| unlogged)
     }
 
     /// The agents' CnC cells taken back at the close, for the conductor to

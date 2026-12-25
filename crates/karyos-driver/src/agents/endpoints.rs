@@ -1009,6 +1009,12 @@ impl<B: Backend> Endpoints<B> {
         self.counters.overflowed |= overflowed;
     }
 
+    /// The backend's own work at `now` ([`Backend::poll`]), after
+    /// [`Endpoints::poll`]; `false` when nothing is left to serve.
+    pub(crate) fn poll_backend(&mut self, now: u64) -> bool {
+        self.backend.poll(now)
+    }
+
     /// Whether the last poll tried a waiting reopen again. That is work: a
     /// driver that went idle after it would make the other endpoints that
     /// are due wait one idle sleep each. A wait without a try is none.

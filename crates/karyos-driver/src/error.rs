@@ -354,6 +354,12 @@ pub enum DriverError {
     /// (`DriverConfig::network`), which would never use the backend.
     #[error("invalid driver configuration: a backend was given, but the network is off")]
     BackendWithoutNetwork,
+    /// Unstable until R-CORE-26. The backend of the network says that nothing
+    /// is left to serve (`karyos_io::backend::driver::Backend::poll`). The
+    /// duty cycle returns it once, and the driver is in its terminal state
+    /// (`EmbeddedDriver::is_terminal`).
+    #[error("the network backend has nothing left to serve")]
+    BackendEnded,
     /// A `control-mode=dynamic` publication's registration settings are
     /// refused, the field at fault named (karyos#941 item 7).
     #[error(transparent)]

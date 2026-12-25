@@ -2546,7 +2546,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     }
 
     /// Whether the driver is in its terminal state: the broadcast buffer is
-    /// closed and no command is served.
+    /// closed and no command is served. It enters it when the broadcast buffer
+    /// is full, or when the backend of its network has nothing left to serve
+    /// ([`DriverError::BackendEnded`]).
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         self.terminal
@@ -5307,7 +5309,8 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// deadline and duty cycle and the gauges were refreshed: a stream
     /// error (a corrupt claim record or a broken conductor invariant), or
     /// [`DriverError::WorkCountOverflow`] when the work count does not fit
-    /// `u32`.
+    /// `u32`. [`DriverError::BackendEnded`] wins over every other one: it comes
+    /// once.
     pub fn do_work(&mut self) -> Result<u32, DriverError> {
         // ADR-0114 section 10 step 3: the fresh `driver_id` of each VM
         // generation change, the one the sender role took; the admission
@@ -5344,8 +5347,13 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         // An agent failure is an error, not a counter overflow.
         let (network, failure) = self.serve_network();
         add_work(&self.counters, &mut work, &mut first_error, network);
-        if let Some(error) = failure {
-            first_error.get_or_insert(error);
+        match failure {
+            // Reported only once, and it ends the driver: it wins.
+            Some(DriverError::BackendEnded) => first_error = failure,
+            Some(error) => {
+                first_error.get_or_insert(error);
+            }
+            None => {}
         }
         add_work(&self.counters, &mut work, &mut first_error, alive);
         let charged = self.charged_generations();
@@ -6140,6 +6148,7 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
         self.record_etf_late_reports();
         self.record_failed_halves();
         self.record_failed_endpoints();
+        self.record_network_end(served.1);
         served
     }
 
@@ -6858,6 +6867,37 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
                 [u64::from(endpoint), key],
                 &message,
             );
+        }
+    }
+
+    /// Records in the error log, once each, that a network agent failed and that
+    /// the backend has nothing left to serve, when `error` says so; the second
+    /// is the driver's terminal state (ADR-0145 rule 9).
+    fn record_network_end(&mut self, error: Option<DriverError>) {
+        let failed = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::take_agent_failure);
+        if let Some(agent) = failed {
+            let key = match agent {
+                crate::agents::AgentKind::Sender => 1,
+                crate::agents::AgentKind::Receiver => 2,
+            };
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::NetworkAgentFailed,
+                [key, 0],
+                &DriverError::NetworkAgent { agent }.to_string(),
+            );
+        }
+        if let Some(ended @ DriverError::BackendEnded) = error {
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::BackendEnded,
+                [0, 0],
+                &format!("{ended}: the driver enters its terminal state"),
+            );
+            self.enter_terminal();
         }
     }
 

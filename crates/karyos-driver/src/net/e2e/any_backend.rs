@@ -7,10 +7,12 @@
 //! Left for karyos#1588: a backend that finishes work without traffic.
 
 use super::*;
-use crate::agents::tests::any_backend::{Call, Local};
-use crate::agents::{AgentKind, EndpointId};
+use crate::agents::tests::any_backend::{Call, Device, Local};
+use crate::agents::{AgentCommand, AgentKind, EndpointId};
 use crate::clock::SystemClock;
+use crate::diagnostics::ErrorCode;
 use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
+use karyos_io::backend::OpenError;
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
 
@@ -323,6 +325,125 @@ fn a_reset_that_waits_for_the_device_is_no_work() {
         let net = drivers[0].net.as_ref().unwrap();
         net.reopened() == 1 && net.endpoints.is_active(endpoint)
     });
+}
+
+/// The records of `driver`'s error log.
+fn records<B: Backend>(driver: &EmbeddedDriver<HeapTerms, B>) -> Vec<(u32, [u64; 2], String)> {
+    let mut found = Vec::new();
+    let _ = driver.error_log().scan(&mut 0, |record| {
+        found.push((record.code, record.key, record.message.to_string()));
+    });
+    found
+}
+
+/// A backend that has nothing left to serve ends the driver (ADR-0145 rule
+/// 9), here without any endpoint, in every mode: one error, one record and the
+/// terminal state. It is polled on until the close, and its answer no longer
+/// counts.
+#[test]
+fn a_backend_with_nothing_left_ends_the_driver() {
+    let conductor = std::thread::current().id();
+    for mode in MODES {
+        let backend = OsLocal::os();
+        let (device, calls) = (Arc::clone(&backend.device), backend.calls.clone());
+        let mut driver = over(backend, config(mode)).unwrap();
+        for polls in 1..4 {
+            driver.do_work().unwrap();
+            assert_eq!(device.lock().unwrap().polls, polls, "once per cycle");
+        }
+        assert!(!driver.is_terminal());
+        device.lock().unwrap().ended = true;
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{mode:?}");
+        assert!(driver.is_terminal(), "{mode:?}");
+        for polls in 5..8 {
+            driver.do_work().unwrap();
+            assert_eq!(device.lock().unwrap().polls, polls, "{mode:?}");
+        }
+        let records = records(&driver);
+        let [(code, key, message)] = &records[..] else {
+            panic!("{mode:?}: {records:?}");
+        };
+        assert_eq!((*code, *key), (ErrorCode::BackendEnded as u32, [0, 0]));
+        assert!(message.contains("nothing left to serve") && message.contains("terminal"));
+        assert_eq!(calls.threads(Call::Poll), [conductor], "{mode:?}");
+        let _ = driver.close_network();
+        let polls = device.lock().unwrap().polls;
+        let _ = driver.do_work();
+        assert_eq!(device.lock().unwrap().polls, polls, "closed: {mode:?}");
+    }
+}
+
+/// The backend is polled on after an agent has failed. When its end comes in
+/// the cycle of that failure or later, it is the error of the cycle, and the
+/// error log has both, once each.
+#[test]
+fn a_backend_can_end_after_an_agent_failed() {
+    let agent = AgentKind::Receiver;
+    let failed = Err(DriverError::NetworkAgent { agent });
+    for cycles in [0, 1, 3] {
+        let mut device = Arc::default();
+        let (mut driver, _) = over_device(|backend| device = Arc::clone(&backend.device));
+        let links = driver.net.as_ref().unwrap().links();
+        links.receiver.post(|_reply| AgentCommand::Panic).unwrap();
+        for _ in 0..cycles {
+            let polls = device.lock().unwrap().polls;
+            assert_eq!(driver.do_work(), failed);
+            assert_eq!(device.lock().unwrap().polls, polls + 1);
+        }
+        assert!(!driver.is_terminal());
+        device.lock().unwrap().ended = true;
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{cycles}");
+        assert!(driver.is_terminal(), "{cycles}");
+        assert_eq!(driver.do_work(), failed, "{cycles}");
+        let codes: Vec<_> = records(&driver)
+            .iter()
+            .map(|(code, key, _)| (*code, *key))
+            .collect();
+        let expected = [
+            (ErrorCode::NetworkAgentFailed as u32, [2, 0]),
+            (ErrorCode::BackendEnded as u32, [0, 0]),
+        ];
+        assert_eq!(codes, expected, "{cycles}");
+    }
+}
+
+/// The end of the last port also ends the driver when it shows in a failed
+/// open, or in a reset or a retirement past the bound of the backend. The
+/// endpoint still fails with its own reason.
+#[test]
+fn a_backend_can_end_with_an_endpoint_that_fails() {
+    for call in [Call::Open, Call::Reset, Call::Retire] {
+        let mut device = Arc::default();
+        let (mut driver, endpoint) = over_device(|backend| device = Arc::clone(&backend.device));
+        *device.lock().unwrap() = Device {
+            busy: Some((call, Err(OpenError::BoundExpired))),
+            ended: true,
+            ..Device::default()
+        };
+        let net = driver.net.as_mut().unwrap();
+        match call {
+            Call::Open => {
+                let there = channel(SocketAddr::new(LOOPBACK, 4002), true);
+                let refused = driver.add_network_subscription(11, &there);
+                assert_eq!(refused.unwrap_err(), DriverError::NetworkEndpoint);
+            }
+            Call::Reset => net.endpoints.reset(&net.links, endpoint).unwrap(),
+            _ => net.release_send_endpoint(endpoint),
+        }
+        assert_eq!(driver.do_work(), Err(DriverError::BackendEnded), "{call:?}");
+        assert!(driver.is_terminal(), "{call:?}");
+        let failed = u64::from(call != Call::Open);
+        pump(&mut [&mut driver], |drivers| {
+            drivers[0].net.as_ref().unwrap().endpoints_failed() == failed
+        });
+        let records = records(&driver);
+        let of = |wanted: ErrorCode| {
+            let found = records.iter().filter(|(code, ..)| *code == wanted as u32);
+            u64::try_from(found.count()).unwrap()
+        };
+        assert_eq!(of(ErrorCode::BackendEnded), 1, "{call:?}");
+        assert_eq!(of(ErrorCode::EndpointFailed), failed, "{call:?}");
+    }
 }
 
 /// An add that cannot share an endpoint is refused as retryable from the

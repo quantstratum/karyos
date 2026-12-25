@@ -150,9 +150,21 @@ pub trait Backend: 'static {
     ) -> Result<Progress, OpenError>;
 
     /// The backend's own control work, a bounded part per call: once in each
-    /// duty cycle, and once in each round of a stop. `now` is the driver
-    /// clock in nanoseconds; it can step back. `false` says that nothing is
-    /// left to serve, which ends the driver. The default has no such work.
+    /// duty cycle, after the endpoints' resets and retirements, and once in
+    /// each round of a stop. The driver goes on with it when one of its agents
+    /// has failed. `now` is the driver clock in nanoseconds; it can step back.
+    /// The default has no such work.
+    ///
+    /// `false` says that nothing is left to serve. The driver then reports an
+    /// error and enters its terminal state, in which it serves no client
+    /// command. It goes on calling this method until it is closed, and the
+    /// answer no longer counts.
+    ///
+    /// This is not where sent datagrams are completed. That is
+    /// [`TxBackend::poll_completions`], a call on one open TX half on the
+    /// sender's thread. This method runs on the conductor's thread, once for
+    /// the whole backend: here belong bounds, the state of ports, and whether
+    /// anything is left.
     #[must_use]
     fn poll(&mut self, now: u64) -> bool {
         let _ = now;
@@ -217,6 +229,11 @@ pub trait Seat: Send + 'static {
 
     /// Closes `half` on the thread that opened it, without waiting. A half
     /// dropped without this call closes too and gives nothing back.
+    ///
+    /// After this call nobody asks a TX half for completions
+    /// ([`TxBackend::poll_completions`]) any more. What was still in flight
+    /// comes back in the report of [`Backend::reset`] or [`Backend::retire`],
+    /// and [`Progress::NotYet`] gives the device the time for it.
     ///
     /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
     /// live, and other threads can be receiving on them. The driver does not

@@ -47,6 +47,7 @@ pub(crate) enum Call {
     /// What the table keeps of an endpoint was dropped.
     DropEndpoint,
     DropBackend,
+    Poll,
 }
 
 /// The calls so far, each once with its thread, in the order of the first.
@@ -84,6 +85,11 @@ pub(crate) struct Device {
     pub(crate) asked: usize,
     /// What the next reset or retirement returns, whatever it answers.
     pub(crate) owed: Vec<TxEntry>,
+    /// Nothing is left to serve: [`Backend::poll`] answers `false`.
+    pub(crate) ended: bool,
+    /// How often the backend was polled, and the last time it got.
+    pub(crate) polls: usize,
+    pub(crate) now: u64,
 }
 
 impl Device {
@@ -206,6 +212,10 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
         instance: InstanceId,
     ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
         self.calls.note(Call::Open);
+        let busy = self.device.lock().unwrap().busy;
+        if let Some((Call::Open, Err(error))) = busy {
+            return Err(error);
+        }
         let (held, seats) = self.sockets.open(request, instance)?;
         let endpoint = LocalEndpoint {
             held,
@@ -258,6 +268,14 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
             return answer;
         }
         self.sockets.retire(&mut endpoint.held, report)
+    }
+
+    fn poll(&mut self, now: u64) -> bool {
+        self.calls.note(Call::Poll);
+        let mut device = self.device.lock().unwrap();
+        device.polls += 1;
+        device.now = now;
+        !device.ended
     }
 
     fn detach_bound(&self) -> Option<Duration> {
@@ -604,7 +622,7 @@ fn a_busy_endpoint_is_asked_again_in_the_next_cycle() {
         *device.lock().unwrap() = Device {
             busy: Some((call, Ok(()))),
             owed: vec![unsent(1), unsent(2)],
-            asked: 0,
+            ..Device::default()
         };
         rig.ask(call, id).unwrap();
         let returned = |token| EndpointEvent::Returned {
