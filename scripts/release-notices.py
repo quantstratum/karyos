@@ -12,8 +12,8 @@ Usage:
 artifact links from Cargo, offline, and copies the texts from the packages in
 the registry. deps/notices/README.md says what is listed, which licence of a
 choice is taken and what the tables there hold. It refuses, and writes
-nothing, when a crate has no text of its licence or a notice in its sources
-that cannot be copied, a dynamic library of --binary has no row, or the Rust
+nothing, when a crate has no text of its licence, a notice in its sources
+that cannot be copied or a remark there on an origin that nobody reviewed, a dynamic library of --binary has no row, or the Rust
 standard library is not the reviewed one. The last line of the file has the
 SHA-256 of the lines above it, which scripts/verify-release.sh compares.
 
@@ -63,21 +63,31 @@ LICENCE_FILE = re.compile(r"^(licen[cs]e|copying|unlicense)", re.I)
 NOTICE_FILE = re.compile(r"^(copyright|notice|third[-_]party|acknowledg)", re.I)
 # A line that names a copyright holder, not one that speaks of copyright, as
 # "copyright license to reproduce" or "COPYRIGHT AND PERMISSION NOTICE" do.
-HOLDER = re.compile(r"\b(?:[Cc]opyright|COPYRIGHT):?[ \t]*(?:\([cC]\)|©|\d{4})|(?:\([cC]\)|©)[ \t]*(?:\d{4}|[A-Z])"
+HOLDER = re.compile(r"\b(?:[Cc]opyright|COPYRIGHT):?[ \t]*(?:\([cC]\)|©|\d{4})|(?:\([cC]\)|©)[ \t]*\d{4}"
                     r"|\bCopyright[ \t]+(?!(?:And|Holders?|Law|Licen[cs]e|Notices?|Owners?)\b)[A-Z]"
-                    r"|\b[Cc]opyright[ \t]+[Bb]y[ \t]+[A-Z]"
-                    r"|\b[Cc]opyright[ \t]+[Tt]he[ \t]+[A-Z][^\n]*\b[Aa]uthors\b"
+                    r"|\b[Cc]opyright[ \t]+by[ \t]+\S"
+                    r"|\b[Cc]opyright[ \t]+the[ \t][^\n]*\b(?:[Aa]uthors|[Cc]ontributors|[Dd]evelopers|[Pp]roject|[Tt]eam)\b"
+                    r"|(?<![\w)])(?:\([cC]\)|©)[ \t]+[A-Z][a-z]"
                     r"|SPDX-FileCopyrightText:")
-PERMISSION = re.compile(r"permission is hereby granted|permission to use, copy, modify|redistribution and use in source",
-                        re.I)
-AUTHOR_MARKER = re.compile(r"\b[Aa]uthors?\b|\bwritten[ \t]+by\b|\badapted[ \t]+from\b")
-LICENCE_MARKER = re.compile(r"\b(?:MIT|BSD(?:-\d-Clause)?|Apache[- ]2\.0|ISC|Zlib|GPL|LGPL|MPL)\b|\b(?:re)?licen[cs]ed\b", re.I)
-CONTINUATION = re.compile(
-    r"\b(?:permission|redistribution|conditions?|warrant(?:y|ies)|liab(?:le|ility)|damages|"
-    r"copyright|licen[cs]e|derived|endorse|provided[ \t]+that|subject[ \t]+to|above|following|disclaimer)\b",
-    re.I,
-)
+# "(C) ACME", which code can have too, as a cast or the argument of a macro:
+# it counts in a comment, and outside one it is not refused.
+HOLDER_IN_CAPITALS = re.compile(r"(?<![\w)])(?:\([cC]\)|©)[ \t]+[A-Z]{2}")
+PERMISSION = re.compile(r"permission\s+is\s+hereby\s+granted|permission\s+to\s+use,\s+copy,\s+modify"
+                        r"|redistribution\s+and\s+use\s+in\s+source", re.I)
+# A comment that names an author and a licence is a notice too.
+AUTHOR = re.compile(r"^\W*(?:[Oo]riginal |ORIGINAL )?(?:[Aa]uthors?|AUTHORS?)[ \t]*(?:\(|:|$)"
+                    r"|\b[Ww]ritten by [A-Z]", re.M)
+LICENSED = re.compile(r"\blicen[cs]e[ds]?\b|\bpublic domain\b", re.I)
+# What a comment next to a notice says when it goes on with its terms.
+TERMS = re.compile(r"licen[cs]|permission|permitted|redistribut|warrant|\bliab|disclaim|copyright|\bas is\b"
+                   r"|(?:following|these|above) conditions|\bthis notice\b|\bendorse", re.I)
+# A comment that says that code came from others: "taken from" and the like,
+# with an address, a file, or a name that the linked crates use for one.
+ORIGIN = re.compile(r"\b(?:copied|taken|adapted|derived|ported|borrowed|stolen|translated|transliterated)\s+from\s+(?:the\s+|`\w+`\s+in\s+)?"
+                    r"[<`\"']*(?:https?://|[\w.-]+/[\w.-]+|(?:std|core|num)\b|Rust\b|standard library|C implementation"
+                    r"|MaybeUninit|bytemuck|mbedtls)|\bvendored\b|\bis a fork of\b|\bpolyfill of [\w ]+ from https?://", re.I)
 SOURCE_FILE = re.compile(r"\.(rs|c|cc|cpp|h|hpp|inc|in|s|asm)$", re.I)
+# One comment, or several with only blank lines between them.
 COMMENT = re.compile(r"/\*.*?\*/|(?:^[ \t]*//[^\n]*\n)+", re.S | re.M)
 RULE = "=" * 78
 
@@ -235,17 +245,47 @@ def linked(root: str, cargo: str, package: str, target: str) -> tuple:
     return found
 
 
-def strip_comment(raw: str) -> str:
-    lines = [re.sub(r"^\s*(/\*+|\*+/|\*|//+!?)?\s?", "", l).replace("*/", "").rstrip()
-             for l in raw.splitlines()]
+def uncommented(comment: str) -> str:
+    lines = [re.sub(r"^\s*(/\*+|\*+/|\*|//+!?)?\s?", "", l).replace("*/", "").rstrip() for l in comment.splitlines()]
     return "\n".join(lines).strip("\n")
+
+
+def names_holder(text: str) -> bool:
+    """Whether a comment or a licence text, not code, names a holder."""
+    return bool(HOLDER.search(text) or HOLDER_IN_CAPITALS.search(text))
+
+
+def notices_in(source: str, where: str) -> list:
+    """The notices in the comments of a source file. Blank lines can split a
+    notice into several comments: from the first to the last one of a row of
+    comments that is a notice or has terms, all are taken."""
+    rows, end = [], None
+    for comment in COMMENT.finditer(source):
+        if end is None or source[end:comment.start()].strip():
+            rows.append([])
+        rows[-1].append(comment)
+        end = comment.end()
+    found, spans = [], []
+    for row in rows:
+        texts = [uncommented(comment.group()) for comment in row]
+        notice = [bool(names_holder(t) or PERMISSION.search(t) or AUTHOR.search(t) and LICENSED.search(t)) for t in texts]
+        if not any(notice):
+            continue
+        taken = [i for i, t in enumerate(texts) if notice[i] or TERMS.search(t)]
+        found.append("\n\n".join(texts[taken[0]:taken[-1] + 1]))
+        spans.append((row[taken[0]].start(), row[taken[-1]].end()))
+    for pattern in (HOLDER, PERMISSION):
+        for m in pattern.finditer(source):
+            if not any(start <= m.start() < end for start, end in spans):
+                raise Refusal("%s:%d has a copyright notice that is not in a comment release-notices.py can read"
+                              % (where, source.count("\n", 0, m.start()) + 1))
+    return found
 
 
 @functools.lru_cache(maxsize=None)
 def source_notices(top: str, parts: tuple) -> tuple:
-    """The comments of the source files under the directories "parts" of
-    "top" that name a copyright holder, hold a permission text, or name an
-    author and a licence, whole, each once, with the files that have it."""
+    """The notices in the source files under the directories "parts" of
+    "top", whole, each once, with the files that have it."""
     notices = {}
     for part in parts:
         for directory, directories, files in os.walk(os.path.join(top, part)):
@@ -254,42 +294,10 @@ def source_notices(top: str, parts: tuple) -> tuple:
                 if not SOURCE_FILE.search(file):
                     continue
                 path = os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/")
-                source = read(os.path.join(directory, file))
-                left = [m for pattern in (HOLDER, PERMISSION) for m in pattern.finditer(source)]
-                comments = list(COMMENT.finditer(source))
-                i = 0
-                while i < len(comments):
-                    comment = comments[i]
-                    raw = comment.group()
-                    outside = [m for m in left if not comment.start() <= m.start() < comment.end()]
-                    matched_notice = len(outside) < len(left)
-                    left = outside
-                    if not matched_notice:
-                        stripped = strip_comment(raw)
-                        matched_notice = bool(AUTHOR_MARKER.search(stripped) and LICENCE_MARKER.search(stripped))
-                    if not matched_notice:
-                        i += 1
-                        continue
-                    parts_text = [strip_comment(raw)]
-                    end = comment.end()
-                    while i + 1 < len(comments) and not source[end:comments[i + 1].start()].strip():
-                        nxt = comments[i + 1]
-                        nxt_text = strip_comment(nxt.group())
-                        if not CONTINUATION.search(nxt_text):
-                            break
-                        left = [m for m in left if not nxt.start() <= m.start() < nxt.end()]
-                        parts_text.append(nxt_text)
-                        end = nxt.end()
-                        i += 1
-                    text = "\n\n".join(p for p in parts_text if p).strip("\n")
+                for text in notices_in(read(os.path.join(directory, file)), os.path.join(os.path.basename(top), path)):
                     paths = notices.setdefault(" ".join(text.split()), (text, []))[1]
                     if path not in paths:
                         paths.append(path)
-                    i += 1
-                if left:
-                    raise Refusal("%s:%d has a copyright notice that is not in a comment release-notices.py can read"
-                                  % (os.path.join(os.path.basename(top), path),
-                                     source.count("\n", 0, min(m.start() for m in left)) + 1))
     return tuple((text, tuple(paths)) for text, paths in sorted(notices.values(), key=lambda n: (n[1][0], n[0])))
 
 
@@ -344,6 +352,76 @@ def crate_texts(root: str, package: dict, rows: list) -> tuple:
     for licence in licences:
         texts.update(find(licence))
     return licences, texts, {file: read(os.path.join(top, file)) for file in others}
+
+
+@functools.lru_cache(maxsize=None)
+def origin_remarks(top: str) -> tuple:
+    """The source files of a package with a comment that ORIGIN finds and
+    without a notice of a copyright holder, which source_notices copies."""
+    found = []
+    for directory, directories, files in os.walk(top):
+        directories.sort()
+        for file in sorted(files):
+            if SOURCE_FILE.search(file):
+                source = read(os.path.join(directory, file))
+                comments = [" ".join(uncommented(c.group()).split()) for c in COMMENT.finditer(source)]
+                if any(ORIGIN.search(c) for c in comments) and not any(names_holder(c) for c in comments):
+                    found.append(os.path.relpath(os.path.join(directory, file), top).replace(os.sep, "/"))
+    return tuple(found)
+
+
+def check_remarks(root: str, package: dict) -> None:
+    """Refuse a file that says that its code came from others and that no row
+    of adapted.tsv or remarks.tsv names, and a row of remarks.tsv for nothing."""
+    crate = [package["name"], package["version"]]
+    remarks = origin_remarks(os.path.dirname(package["manifest_path"]))
+    adapted = [r[2] for r in table(root, "adapted.tsv", 9) if r[:2] == crate]
+    reviewed = [r[2] for r in table(root, "remarks.tsv", 4) if r[:2] == crate]
+
+    def names(row: str, file: str) -> bool:
+        return file == row or row.endswith("/") and file.startswith(row)
+
+    for file in remarks:
+        if file not in adapted and not any(names(row, file) for row in reviewed):
+            raise Refusal("%s %s: %s says that its code came from others, and no row of deps/notices/adapted.tsv"
+                          " or remarks.tsv names it" % (*crate, file))
+    for row in reviewed:
+        if not any(names(row, file) for file in remarks):
+            raise Refusal("%s %s: deps/notices/remarks.tsv names %s, which has no such remark" % (*crate, row))
+
+
+def adapted_sections(root: str, package: dict, target: str) -> list:
+    """What deps/notices/adapted.tsv says of code that a package took from
+    others without a notice that source_notices can find."""
+    name, version = package["name"], package["version"]
+    rows = [r for r in table(root, "adapted.tsv", 9) if r[0] == name]
+    if not rows:
+        return []
+    if version not in [r[1] for r in rows]:
+        raise Refusal("%s %s: deps/notices/adapted.tsv has rows of version %s only: review them for this one"
+                      % (name, version, ", ".join(sorted({r[1] for r in rows}))))
+    texts = {row[0]: row[1:] for row in table(root, "texts.tsv", 3)}
+    out, files = [], []
+    for _, _, file, words, origin, notice, licence, needed, where in [r for r in rows if r[1] == version]:
+        if words not in read(os.path.join(os.path.dirname(package["manifest_path"]), file)):
+            raise Refusal("%s %s: %s does not have the words that deps/notices/adapted.tsv quotes: %s"
+                          % (name, version, file, words))
+        if where != "-" and not any(t.startswith(where + "-") for t in LINUX + MACOS):
+            raise Refusal("deps/notices/adapted.tsv: no target of a release is of %s" % where)
+        if where != "-" and not target.startswith(where + "-"):
+            continue
+        out += ["%s: from %s" % (file, origin), "  %s" % notice]
+        if licence != "-":
+            out += ["  Licence: %s" % licence]
+        if needed != "-":
+            out += ["  Text below: %s" % needed]
+            files += [needed] if needed not in files else []
+        out += [""]
+    for file in sorted(files):
+        if file not in texts:
+            raise Refusal("%s has no row in deps/notices/texts.tsv" % file)
+        out += ["--- %s ---" % file, "", recorded(root, "deps/notices/texts/%s" % file, texts[file][0])]
+    return ["--- Code taken from others ---", ""] + out if out else []
 
 
 def repository_notices(root: str, found: dict) -> dict:
@@ -493,7 +571,6 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
     cargo, rustc = os.environ.get("CARGO", "cargo"), os.environ.get("RUSTC", "rustc")
     found = linked(root, cargo, ARTIFACTS[artifact], target)
     rows = table(root, "crates.tsv", 6)
-    adapted_rows = table(root, "adapted.tsv", 6)
     out = ["Third-party notices of %s" % artifact, "target: %s" % target, "",
            "%s is under the Apache License 2.0 (LICENSE.md). It contains the code named" % artifact,
            "here, under the licences given. Where a licence is a choice, one is taken.", ""]
@@ -507,6 +584,8 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
         try:
             licences, texts, others = crate_texts(root, package, rows)
             comments = source_notices(os.path.dirname(package["manifest_path"]), (".",))
+            adapted = adapted_sections(root, package, target)
+            check_remarks(root, package)
         except Refusal as e:
             refusals.append(str(e))
             continue
@@ -516,11 +595,11 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
         if macro:
             crates += ["A procedural macro: the code that it writes is compiled in."]
         # A holder named in another file can be that of code the crate took in.
-        if not any(HOLDER.search(t) for t in texts.values()):
+        if not any(names_holder(t) for t in texts.values()):
             if package.get("authors"):
                 crates += ["Its licence text names no copyright holder. Authors, as its manifest names them: %s"
                            % ", ".join(package["authors"])]
-            elif not any(HOLDER.search(t) for t in [*others.values(), *(c[0] for c in comments)]):
+            elif not any(names_holder(t) for t in [*others.values(), *(c[0] for c in comments)]):
                 crates += ["The package names no copyright holder and no author."]
             else:
                 crates += ["Its licence text names no copyright holder, and its manifest no author."]
@@ -529,11 +608,7 @@ def notices(root: str, artifact: str, target: str, libraries: list, host: bool) 
             crates += ["--- %s ---" % file, "", text]
         if comments:
             crates += ["--- Notices in its source files ---", ""] + source_sections(comments)
-        adapted = [r for r in adapted_rows if r[:2] == [name, version]]
-        if adapted:
-            crates += ["--- Adapted code notices ---", ""]
-            for _, _, files, origin, terms, note in adapted:
-                crates += ["Files: %s" % files, "Origin: %s" % origin, "Terms: %s" % terms, "Note: %s" % note, ""]
+        crates += adapted
     if refusals:
         raise Refusal("\n".join(refusals))
     out += crates
@@ -568,14 +643,20 @@ def main() -> int:
             with open(args.out, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)
         elif args.command == "check":
+            linked_somewhere = set()
             for target in LINUX + MACOS:
                 system = "linux" if target in LINUX else "macos"
                 names = [r[0] for r in table(args.root, "libraries.tsv", 6) if r[1] == system]
                 for artifact in sorted(ARTIFACTS):
                     if artifact == "karyos-agent" and target in MACOS:
                         continue
-                    count = notices(args.root, artifact, target, names, False).count("\nDeclared: ")
+                    text = notices(args.root, artifact, target, names, False)
+                    count = text.count("\nDeclared: ")
+                    linked_somewhere |= set(re.findall(r"^Source: https://crates\.io/crates/(.+)/(.+)$", text, re.M))
                     print("release-notices: %s for %s: %d crates, each with its text" % (artifact, target, count))
+            for name, columns in (("adapted.tsv", 9), ("remarks.tsv", 4)):
+                for crate, version in sorted({(r[0], r[1]) for r in table(args.root, name, columns)} - linked_somewhere):
+                    raise Refusal("deps/notices/%s: no artifact links %s %s" % (name, crate, version))
         else:
             sys.stdout.write(print_rust_std(args.root, os.environ.get("RUSTC", "rustc")))
     except Refusal as e:

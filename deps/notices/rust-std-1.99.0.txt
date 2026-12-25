@@ -1013,6 +1013,8 @@ Optimized by Bruce D. Evans.
 
 In library/compiler-builtins/libm/src/math/cbrt.rs:
 
+SPDX-License-Identifier: MIT
+
 origin: core-math/src/binary64/cbrt/cbrt.c
 Copyright (c) 2021-2022 Alexei Sibidanov.
 Ported to Rust in 2025 by Trevor Gross.
@@ -1097,6 +1099,8 @@ OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 SUCH DAMAGE.
 
 In library/compiler-builtins/libm/src/math/hypot.rs:
+
+SPDX-License-Identifier: MIT
 
 origin: core-math/src/binary64/hypot/hypot.c
 Copyright (c) 2022 Alexei Sibidanov.

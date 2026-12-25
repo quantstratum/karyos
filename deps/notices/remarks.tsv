@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
+# Source files of linked crates with a comment that says that their code came
+# from others, without a notice and without a row in adapted.tsv, and why there
+# is none. scripts/release-notices.py refuses such a file that neither table
+# names, and a row here for a file without such a comment.
+# Format: crate<TAB>version<TAB>file, or directory with a "/" at its end<TAB>why it has no row in adapted.tsv
+libc	0.2.190	src/primitives.rs	The definitions that the comment speaks of are now re-exports of core::ffi. The aliases that are left are of the crate.
+libc	0.2.190	src/unix/linux_like/linux/uclibc/arm/mod.rs	Not compiled: uclibc is not a target of a release. The origin is another file of the crate.
+rustix	1.1.6	src/maybe_polyfill/no_std/io/	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
+rustix	1.1.6	src/maybe_polyfill/no_std/os/	The row of src/maybe_polyfill/no_std/mod.rs is for the whole directory.
+tracing-core	0.1.36	src/lib.rs	Not compiled: the copy of spin is for builds without the feature std, and karyosd has it. src/spin/LICENSE is copied all the same.
+tracing-subscriber	0.3.23	src/registry/sharded.rs	One fence, as in the Drop of std::sync::Arc: an ordering, not a copied text.
