@@ -112,7 +112,11 @@ pub trait Backend: 'static {
     /// An item that a flush reported `Submitted`, and whose release the backend
     /// has seen by now, also after [`Seat::close`], was sent: no report has it
     /// again. One without that evidence comes back as
-    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown).
+    /// [`TxItemOutcome::Unknown`](super::TxItemOutcome::Unknown) when the
+    /// device under it ends with the reset. When the device goes on, for example
+    /// because other endpoints use the same port, the report may leave such an
+    /// item out instead: it can still leave, as from the send buffer of a
+    /// socket. The driver waits for no entry of a submitted item.
     ///
     /// # Errors
     ///

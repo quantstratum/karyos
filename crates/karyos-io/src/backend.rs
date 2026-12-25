@@ -774,7 +774,9 @@ pub enum TxItemOutcome {
     /// Exposure unproven. The item leaves its queue, is never retried and
     /// its slot is quarantined until reset. Sockets produce it only after a
     /// kernel result outside its documented range. A reset or a retirement
-    /// reports it for a submitted item whose release was never seen.
+    /// reports it for a submitted item whose release was never seen, unless
+    /// the device goes on and can still send it
+    /// ([`Backend::reset`](driver::Backend::reset)).
     Unknown,
 }
 
@@ -1447,9 +1449,9 @@ pub enum OpenError {
     #[error("the endpoint's halves are not joined")]
     HalvesNotJoined,
     /// Unstable until R-CORE-26. The backend has no free queue or port left for
-    /// another endpoint. The driver takes it as final: an add fails, and is not
+    /// another endpoint, or holds as many endpoints as it can. The driver takes it as final: an add fails, and is not
     /// called retryable.
-    #[error("no free queue or port left for another endpoint")]
+    #[error("the backend has no room for another endpoint")]
     NoCapacity,
 }
 
