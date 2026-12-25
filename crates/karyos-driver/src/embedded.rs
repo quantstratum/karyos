@@ -6068,6 +6068,7 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
         self.deregister_released_guards();
         self.apply_schedule_violations();
         self.record_etf_late_reports();
+        self.record_failed_endpoints();
         served
     }
 
@@ -6757,6 +6758,31 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
                 &mut self.counters,
                 crate::diagnostics::ErrorCode::EtfLateDropReport,
                 [report.registration, report.txtime],
+                &message,
+            );
+        }
+    }
+
+    /// Records each network endpoint that failed for good in the error log
+    /// (karyos#1567), keyed by its id, which is never reused.
+    fn record_failed_endpoints(&mut self) {
+        while let Some(failed) = self
+            .net
+            .as_mut()
+            .and_then(crate::net::Network::pop_failed_endpoint)
+        {
+            let (endpoint, error) = (failed.endpoint.0, &failed.error);
+            let message = match failed.held {
+                Some((bind, users)) => format!(
+                    "network endpoint {endpoint} failed for good: {error}; opened for {bind}, users \
+                     {users}: remove and add them again"
+                ),
+                None => format!("network endpoint {endpoint} failed while it retired: {error}"),
+            };
+            self.diagnostics.error(
+                &mut self.counters,
+                crate::diagnostics::ErrorCode::EndpointFailed,
+                [u64::from(endpoint), 0],
                 &message,
             );
         }

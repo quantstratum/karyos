@@ -42,6 +42,15 @@
 //!   lane streams of one aggregate (per-source images, D2) and seals
 //!   and retires them with the image. An image it cannot expose is still
 //!   fed: its lane conductors are driven here until it retires.
+//! - **A failed endpoint (karyos#1567).** An endpoint that fails for good
+//!   leaves the endpoint table and the shared send endpoints in the same
+//!   cycle, so the next publication or subscription on its address opens a
+//!   new one. Those that used it are not moved: a publication with no path
+//!   left reads [`NetworkPublicationState::EndpointFailed`], a subscription
+//!   receives nothing more and its images end by their liveness, and each
+//!   must be removed and added again. The driver's error log has the
+//!   endpoint and its reason
+//!   ([`EndpointFailed`](crate::diagnostics::ErrorCode::EndpointFailed)).
 
 use karyos_sys::frame::Lane;
 use std::net::{IpAddr, SocketAddr};
@@ -337,6 +346,11 @@ pub enum NetworkPublicationState {
     /// the old incarnation's session is being removed, or its alias waits
     /// out the quarantine before the next one is added.
     Reincarnating,
+    /// The endpoint of every path it has failed for good (karyos#1567): it
+    /// sends nothing more, and its offers answer `BackPressured` once its
+    /// window is full. It does not recover: remove it and add it again,
+    /// which opens a new endpoint.
+    EndpointFailed,
 }
 
 /// A network publication of this driver.
@@ -760,6 +774,20 @@ pub(crate) struct EtfLateReport {
     pub(crate) unlogged: u64,
 }
 
+/// An endpoint that failed for good, for the conductor's error log
+/// (karyos#1567).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedEndpoint {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// Why it failed.
+    pub(crate) error: crate::agents::endpoints::EndpointError,
+    /// The address it was opened for and how many holds publications and
+    /// subscriptions had on it; `None` when it failed while it retired,
+    /// with none left.
+    pub(crate) held: Option<(SocketAddr, usize)>,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -869,6 +897,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     receiver_bindings: usize,
     publications: Vec<NetPublication>,
     send_endpoints: Vec<SendEndpoint>,
+    /// The endpoints that failed for good in the last cycle, for the
+    /// conductor's error log: at most the table's size, reserved at start.
+    failed_endpoints: Vec<FailedEndpoint>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -1049,6 +1080,7 @@ impl<T: StreamTerms> Network<T> {
             receiver_bindings: config.agents.receiver_bindings,
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -2739,13 +2771,13 @@ impl<T: StreamTerms> Network<T> {
 
     /// The bound local address of the endpoint `stream_id`'s first
     /// subscription path is on, in its current epoch (a port 0 bind
-    /// resolved by the kernel); `None` without such a subscription.
+    /// resolved by the kernel); `None` without such a subscription. One
+    /// whose endpoint failed for good is passed over (karyos#1567).
     pub(crate) fn subscription_address(&self, stream_id: i32) -> Option<SocketAddr> {
-        let entry = self
-            .subscriptions
+        self.subscriptions
             .iter()
-            .find(|entry| entry.stream_id == stream_id)?;
-        self.endpoints.local_address(entry.endpoint)
+            .filter(|entry| entry.stream_id == stream_id)
+            .find_map(|entry| self.endpoints.local_address(entry.endpoint))
     }
 
     /// The exposed image aggregate that `matches`, the oldest first.
@@ -3311,6 +3343,12 @@ impl<T: StreamTerms> Network<T> {
         self.schedule_violations.etf_late.pop()
     }
 
+    /// The next endpoint that failed for good, for the conductor's error log
+    /// (karyos#1567).
+    pub(crate) fn pop_failed_endpoint(&mut self) -> Option<FailedEndpoint> {
+        self.failed_endpoints.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -3765,6 +3803,13 @@ impl<T: StreamTerms> Network<T> {
             .iter()
             .find(|entry| entry.registration == registration)
             .map(|entry| match (entry.state, entry.limited) {
+                (NetworkPublicationState::Active, _)
+                    if entry
+                        .paths()
+                        .all(|path| self.endpoints.local_address(path).is_none()) =>
+                {
+                    NetworkPublicationState::EndpointFailed
+                }
                 (NetworkPublicationState::Active, Some(limit)) => {
                     NetworkPublicationState::Limited(limit)
                 }
@@ -3854,6 +3899,7 @@ impl<T: StreamTerms> Network<T> {
         let mut reopened = Some(self.reopened);
         let mut refusals = self.subscription_refusals;
         let violations = &mut self.schedule_violations;
+        let failed_endpoints = &mut self.failed_endpoints;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -3880,8 +3926,13 @@ impl<T: StreamTerms> Network<T> {
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
                 }
-                #[cfg(not(test))]
-                let _ = event;
+                if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
+                    failed_endpoints.push(FailedEndpoint {
+                        endpoint,
+                        error,
+                        held: None,
+                    });
+                }
                 events = events.and_then(|count| count.checked_add(1));
             },
             |event| {
@@ -3943,6 +3994,20 @@ impl<T: StreamTerms> Network<T> {
             self.reopened = count;
         }
         self.subscription_refusals = refusals;
+        // An endpoint that failed for good is gone from the table: nothing
+        // shares it any more, and the next hold of its address opens a new
+        // one (karyos#1567). Its users' releases then find no row.
+        if !self.failed_endpoints.is_empty() {
+            let failed = &mut self.failed_endpoints;
+            self.send_endpoints.retain(|row| {
+                let failure = failed.iter_mut().find(|held| held.endpoint == row.endpoint);
+                let gone = failure.is_some();
+                if let Some(failure) = failure {
+                    failure.held = Some((row.bind, row.users));
+                }
+                !gone
+            });
+        }
         // A send endpoint no publication holds any more retires; one not
         // active yet is tried again next cycle.
         let (endpoints, links) = (&mut self.endpoints, &self.links);
