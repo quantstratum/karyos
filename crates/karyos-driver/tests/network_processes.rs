@@ -35,7 +35,7 @@ use karyos_driver::{
     DriverConfig, EmbeddedDriver, IpcConfig, LossPolicy, SealReason, StreamConfig, SystemClock,
 };
 use karyos_protocol::channel::{Destination, Interface, Security, UdpConfig};
-use karyos_protocol::cnc::{Event, StreamKey, SubscriberRole};
+use karyos_protocol::cnc::{ErrorCode, Event, StreamKey, SubscriberRole};
 use karyos_protocol::lanes::drr::Budget;
 use karyos_sys::counters::CellRead;
 use karyos_sys::frame::Lane;
@@ -146,13 +146,13 @@ fn heap_driver(network: NetworkConfig) -> EmbeddedDriver {
     .unwrap()
 }
 
+/// How many addresses [`subscribe_on_free_address`] tries.
+const ADDRESS_TRIES: u32 = 5;
+
 /// A loopback address on a port the OS picked as free, for a `karyos:udp`
-/// URI, which cannot name port 0. The probe socket closes before the child
-/// subscribes, so another process may take the port in between: the child
-/// cannot bind it itself, since a subscription URI names its port and a
-/// remote client has no call that reads back the address a driver bound.
-/// The window is one process spawn; a collision fails the subscription
-/// loudly, never silently.
+/// URI, which cannot name port 0. The probe socket closes before the driver
+/// binds the port, so another process may take it in between:
+/// [`subscribe_on_free_address`] then tries another.
 fn free_address() -> SocketAddr {
     std::net::UdpSocket::bind(ANY_PORT)
         .unwrap()
@@ -505,11 +505,10 @@ fn a_remote_udp_subscriber_process_reads_an_image_it_took() {
     let dir = dir("sub");
     let mut b = ipc_driver(&dir, network());
     let mut a = heap_driver(network());
-    // A URI names no port 0: the OS picks a free one.
-    let address = free_address();
-    let (mut child, reports) = spawn("udp-subscribe", &dir, &address.to_string());
+    // The child picks the port; the driver tells which one it bound.
+    let (mut child, reports) = spawn("udp-subscribe", &dir, "");
     let registration = pump_until_report(&mut a, &mut b, &reports, "subscribed ");
-    assert_eq!(b.network_subscription_address(STREAM_ID), Some(address));
+    let address = b.network_subscription_address(STREAM_ID).unwrap();
     let publication = a
         .add_network_publication(aggregate(3), &channel(address))
         .unwrap();
@@ -830,6 +829,39 @@ fn udp_publication(
     client.take_publication(&grant).unwrap()
 }
 
+/// Subscribes to [`STREAM_ID`] on a free loopback address; returns the
+/// registration. An address that another socket took before the driver bound
+/// it is left for another, [`ADDRESS_TRIES`] in all; any other refusal fails
+/// at once (karyos#1576).
+fn subscribe_on_free_address(client: &mut RemoteClient) -> u64 {
+    for _ in 0..ADDRESS_TRIES {
+        let address = free_address();
+        let _ = client
+            .add_network_subscription(
+                &format!("karyos:udp?endpoint={address}"),
+                STREAM_ID,
+                SubscriberRole::Required,
+            )
+            .unwrap();
+        match next_outcome(client) {
+            Outcome::NetworkSubscription { registration, .. } => return registration,
+            Outcome::Refused {
+                code: ErrorCode::ResourcesUnavailable,
+                ..
+            } if is_taken(address) => {}
+            other => panic!("no network subscription on {address}: {other:?}"),
+        }
+    }
+    panic!("{ADDRESS_TRIES} addresses were taken before the driver bound them");
+}
+
+/// Whether a socket holds `address` now. The driver's refusal does not say
+/// why its bind failed.
+fn is_taken(address: SocketAddr) -> bool {
+    std::net::UdpSocket::bind(address)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::AddrInUse)
+}
+
 /// Offers `payload` until accepted, within [`STEP`].
 fn offer(publication: &mut karyos_client::ClientPublication<SharedTerms>, payload: &[u8]) {
     let start = Instant::now();
@@ -969,17 +1001,7 @@ fn child() {
         }
         "udp-subscribe" => {
             let mut client = attach(&dir, timeout, 16).unwrap();
-            let _ = client
-                .add_network_subscription(
-                    &format!("karyos:udp?endpoint={arg}"),
-                    STREAM_ID,
-                    SubscriberRole::Required,
-                )
-                .unwrap();
-            let Outcome::NetworkSubscription { registration, .. } = next_outcome(&mut client)
-            else {
-                panic!("no network subscription");
-            };
+            let registration = subscribe_on_free_address(&mut client);
             report(&format!("subscribed {registration}"));
             let mut available = None;
             let start = Instant::now();
