@@ -1,0 +1,594 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A backend written outside `karyos-io`, with public items only
+//! (`quantstratum-docs:
+//! karyos/adr/0145-a-driver-and-daemon-over-one-backend-type.md`, decision
+//! 12; karyos#1566): it makes tickets, fills reports, lends datagrams and is
+//! used through [`TxHalf`] and [`RxHalf`]. It sends nothing: what is
+//! flushed goes to a shared buffer that its RX half reads.
+
+// Test helpers outside #[test] functions are not covered by clippy.toml's
+// test exemptions (ADR-0007 exempts tests from these lints).
+#![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
+use std::ops::ControlFlow;
+use std::rc::Rc;
+
+use karyos_io::backend::driver::{
+    BufferSize, CapabilitySnapshot, ClockInfo, CopyMode, ObservationPoints, Platform,
+    QueueAssignment, RxHalf, TxHalf,
+};
+use karyos_io::backend::{
+    Authority, BackendEpoch, Budget, CancelOutcome, CapabilityState, ClaimError, ClockDomain,
+    ClockEpoch, Commit, CommitError, CommitRejected, CompletionHandler, CompletionOutcome,
+    EtfQueue, Exposure, FlushOutcome, FlushRequest, FlushStop, GateDecision, InstanceId, PathId,
+    PendingCause, QueueError, Reason, Release, ReturnReason, RouteError, RouteId, RxBackend,
+    RxDatagram, RxDrop, RxHandler, RxOutcome, RxStop, SenderGate, SenderToken, Spent, SubmissionId,
+    TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
+    TxQueueId, TxReport, TxTicket,
+};
+use karyos_io::sockets::SocketsBackend;
+use karyos_io::sockets::endpoint::{EtfDrainError, SocketsConfig};
+use karyos_io::sockets::ops::Errno;
+
+const MAX_DATAGRAM: u16 = 256;
+const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4001);
+
+/// What the TX half flushed and the RX half has not lent yet. Its `Rc`
+/// makes both halves stay on one thread, which the traits allow.
+type Wire = Rc<RefCell<VecDeque<Vec<u8>>>>;
+
+struct Pending {
+    ticket: TxTicket,
+    token: SenderToken,
+    bytes: Vec<u8>,
+}
+
+impl Pending {
+    fn entry(&self, outcome: TxItemOutcome) -> TxEntry {
+        TxEntry {
+            ticket: self.ticket,
+            token: self.token,
+            len: u16::try_from(self.bytes.len()).unwrap(),
+            outcome,
+            late: false,
+        }
+    }
+}
+
+/// One route and one queue at most.
+struct Tx {
+    snapshot: CapabilitySnapshot,
+    route: Option<RouteId>,
+    queue: Option<TxQueueConfig>,
+    pending: VecDeque<Pending>,
+    claims: u64,
+    wire: Wire,
+}
+
+struct Rx {
+    snapshot: CapabilitySnapshot,
+    wire: Wire,
+}
+
+struct Frame<'a> {
+    tx: &'a mut Tx,
+    bytes: Vec<u8>,
+}
+
+fn halves() -> (Tx, Rx) {
+    let snapshot = CapabilitySnapshot {
+        instance: InstanceId::FIRST,
+        epoch: BackendEpoch::FIRST,
+        platform: Platform::current(),
+        copy_mode: CopyMode::Staged,
+        local: LOCAL,
+        interface: None,
+        queue_assignment: QueueAssignment::KernelSelected,
+        max_datagram: MAX_DATAGRAM,
+        observation_points: ObservationPoints {
+            send_return: false,
+            recv_return: false,
+        },
+        clock: ClockInfo {
+            domain: ClockDomain::HostMonotonic,
+            epoch: ClockEpoch::new(1),
+            granularity_ns: 1,
+        },
+        dont_fragment: CapabilityState::Active,
+        tx_batch: CapabilityState::NotRequested,
+        rx_batch: CapabilityState::NotRequested,
+        gso: CapabilityState::NotRequested,
+        gro: CapabilityState::NotRequested,
+        kernel_stamps: CapabilityState::NotRequested,
+        hardware_stamps: CapabilityState::NotRequested,
+        busy_poll: CapabilityState::NotRequested,
+        user_observations: CapabilityState::NotRequested,
+        send_buffer: BufferSize::NOT_REQUESTED,
+        recv_buffer: BufferSize::NOT_REQUESTED,
+        multicast: None,
+        enobufs_reported: false,
+    };
+    let wire = Wire::default();
+    let tx = Tx {
+        snapshot,
+        route: None,
+        queue: None,
+        pending: VecDeque::new(),
+        claims: 0,
+        wire: Rc::clone(&wire),
+    };
+    (tx, Rx { snapshot, wire })
+}
+
+fn queue_id() -> TxQueueId {
+    TxQueueId::new(BackendEpoch::FIRST, 0, NonZeroU32::MIN)
+}
+
+impl Tx {
+    fn known(&self, queue: TxQueueId) -> Result<TxQueueConfig, QueueError> {
+        self.queue
+            .filter(|_| queue == queue_id())
+            .ok_or(QueueError::UnknownQueue)
+    }
+
+    /// Returns pending items, one report at a time.
+    fn give_back(
+        &mut self,
+        report: &mut TxReport,
+        reason: ReturnReason,
+    ) -> Result<CancelOutcome, QueueError> {
+        let mut writer = report.writer().ok_or(QueueError::ReportNotEmpty)?;
+        let mut returned = 0;
+        while let Some(item) = self.pending.front() {
+            if writer
+                .push(item.entry(TxItemOutcome::Returned { reason }))
+                .is_err()
+            {
+                break;
+            }
+            let _ = self.pending.pop_front();
+            returned += 1;
+        }
+        Ok(CancelOutcome {
+            returned,
+            more: !self.pending.is_empty(),
+        })
+    }
+}
+
+impl TxFrame for Frame<'_> {
+    fn capacity(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+
+    fn commit(mut self, commit: Commit) -> Result<TxTicket, CommitRejected<Self>> {
+        let capacity = self.bytes.len();
+        let error = match commit.len {
+            0 => Some(CommitError::Empty),
+            len if len > capacity => Some(CommitError::LengthExceedsClaim { len, capacity }),
+            _ if !commit.options.is_none() => Some(CommitError::UnsupportedOption),
+            _ => None,
+        };
+        if let Some(error) = error {
+            return Err(CommitRejected { frame: self, error });
+        }
+        self.bytes.truncate(commit.len);
+        // One slot: the generation alone tells its claims apart.
+        let ticket = TxTicket::new(SubmissionId::new(
+            self.tx.snapshot.instance,
+            self.tx.snapshot.epoch,
+            0,
+            NonZeroU64::new(self.tx.claims).unwrap(),
+        ));
+        self.tx.pending.push_back(Pending {
+            ticket,
+            token: commit.token,
+            bytes: self.bytes,
+        });
+        Ok(ticket)
+    }
+}
+
+impl TxBackend for Tx {
+    type Frame<'a> = Frame<'a>;
+
+    fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Frame<'_>, ClaimError> {
+        let config = self.known(queue).map_err(|_| ClaimError::UnknownQueue)?;
+        if len == 0 {
+            return Err(ClaimError::Empty);
+        }
+        if len > usize::from(MAX_DATAGRAM) {
+            return Err(ClaimError::TooLarge {
+                len,
+                max: MAX_DATAGRAM,
+            });
+        }
+        if self.pending.len() >= usize::from(config.max_pending.get()) {
+            return Err(ClaimError::QueueFull {
+                max_pending: config.max_pending.get(),
+            });
+        }
+        self.claims += 1;
+        Ok(Frame {
+            tx: self,
+            bytes: vec![0; len],
+        })
+    }
+
+    fn flush<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        let mut outcome = FlushOutcome {
+            submitted: 0,
+            bytes: 0,
+            spent: Spent::default(),
+            stop: FlushStop::Exposed,
+        };
+        let config = match self.known(request.queue) {
+            Ok(config) => config,
+            Err(error) => {
+                outcome.stop = FlushStop::Queue(error);
+                return outcome;
+            }
+        };
+        let Some(mut writer) = report.writer() else {
+            outcome.stop = FlushStop::ReportNotEmpty;
+            return outcome;
+        };
+        let offered = self
+            .pending
+            .len()
+            .min(TX_REPORT_CAPACITY)
+            .min(usize::from(request.max_datagrams.get()));
+        if offered == 0 {
+            outcome.stop = FlushStop::QueueEmpty;
+            return outcome;
+        }
+        let head = || self.pending.iter().take(offered);
+        let tokens: Vec<_> = head().map(|item| item.token).collect();
+        let lengths: Vec<_> = head()
+            .map(|item| u16::try_from(item.bytes.len()).unwrap())
+            .collect();
+        let decision = gate.check(&Exposure {
+            authority: config.authority,
+            route: config.route,
+            epoch: self.snapshot.epoch,
+            tokens: &tokens,
+            lengths: &lengths,
+        });
+        let permitted = match decision {
+            GateDecision::Permit { count } => usize::from(count.get()).min(offered),
+            GateDecision::Deny => {
+                outcome.stop = FlushStop::GateDenied;
+                0
+            }
+        };
+        for item in self.pending.drain(..permitted) {
+            let entry = item.entry(TxItemOutcome::Submitted {
+                release: Release::AtSubmission,
+            });
+            writer.push(entry).unwrap();
+            outcome.submitted += 1;
+            outcome.bytes += u32::from(entry.len);
+            self.wire.borrow_mut().push_back(item.bytes);
+        }
+        for item in self.pending.iter().take(offered - permitted) {
+            let cause = if permitted == 0 {
+                PendingCause::GateDenied
+            } else {
+                PendingCause::NotAttempted
+            };
+            writer
+                .push(item.entry(TxItemOutcome::Pending { cause }))
+                .unwrap();
+        }
+        outcome
+    }
+
+    fn poll_completions<H: CompletionHandler>(
+        &mut self,
+        _budget: Budget,
+        _handler: &mut H,
+    ) -> CompletionOutcome {
+        CompletionOutcome::default()
+    }
+
+    fn cancel_pending(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        let _ = self.known(queue)?;
+        self.give_back(report, ReturnReason::Cancelled)
+    }
+}
+
+impl TxHalf for Tx {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        &self.snapshot
+    }
+
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+        if destination.port() == 0 {
+            return Err(RouteError::Unsupported);
+        }
+        if self.route.is_some() {
+            return Err(RouteError::RouteLimit);
+        }
+        let route = RouteId::new(self.snapshot.epoch, 0, NonZeroU32::MIN);
+        self.route = Some(route);
+        Ok(route)
+    }
+
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+        if self.route != Some(route) {
+            return Err(RouteError::Unknown);
+        }
+        if self.queue.is_some() {
+            return Err(RouteError::InUse);
+        }
+        self.route = None;
+        Ok(())
+    }
+
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+        if self.route != Some(config.route) {
+            return Err(QueueError::RouteUnknown);
+        }
+        if config.etf.is_some() {
+            return Err(QueueError::EtfUnavailable {
+                reason: Reason::LibraryApi,
+            });
+        }
+        if self.queue.is_some() {
+            return Err(QueueError::QueueLimit);
+        }
+        self.queue = Some(config);
+        Ok(queue_id())
+    }
+
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        let _ = self.known(queue)?;
+        let outcome = self.give_back(report, ReturnReason::QueueClosed)?;
+        if !outcome.more {
+            self.queue = None;
+        }
+        Ok(outcome)
+    }
+
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        self.known(queue).map(|_| ())
+    }
+}
+
+impl RxBackend for Rx {
+    fn poll_rx<H: RxHandler>(&mut self, budget: Budget, handler: &mut H) -> RxOutcome {
+        let mut outcome = RxOutcome {
+            delivered: 0,
+            dropped: 0,
+            spent: Spent::default(),
+            stop: RxStop::Budget,
+        };
+        while outcome.delivered < budget.datagrams() {
+            let Some(bytes) = self.wire.borrow_mut().pop_front() else {
+                outcome.stop = RxStop::WouldBlock;
+                break;
+            };
+            outcome.delivered += 1;
+            outcome.spent.datagrams += 1;
+            let lent = RxDatagram::new(&bytes, LOCAL, PathId::new(3), self.snapshot.epoch, None);
+            if handler.datagram(lent).is_break() {
+                outcome.stop = RxStop::HandlerStopped;
+                break;
+            }
+        }
+        outcome
+    }
+}
+
+impl RxHalf for Rx {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        &self.snapshot
+    }
+
+    fn max_datagram(&self) -> u16 {
+        self.snapshot.max_datagram
+    }
+}
+
+struct Permit(u16);
+
+impl SenderGate for Permit {
+    fn check(&mut self, _candidate: &Exposure<'_>) -> GateDecision {
+        NonZeroU16::new(self.0).map_or(GateDecision::Deny, |count| GateDecision::Permit { count })
+    }
+}
+
+#[derive(Default)]
+struct Seen(Vec<(Vec<u8>, SocketAddr, PathId, BackendEpoch)>);
+
+impl RxHandler for Seen {
+    fn datagram(&mut self, datagram: RxDatagram<'_>) -> ControlFlow<()> {
+        self.0.push((
+            datagram.bytes().to_vec(),
+            datagram.source(),
+            datagram.path(),
+            datagram.epoch(),
+        ));
+        ControlFlow::Continue(())
+    }
+
+    fn dropped(&mut self, _drop: RxDrop) {}
+}
+
+/// Opens a route and a queue as an agent does, through the trait only.
+fn open_queue(tx: &mut impl TxHalf, destination: SocketAddr) -> TxQueueId {
+    let route = tx.add_route(destination).unwrap();
+    tx.open_queue(TxQueueConfig {
+        authority: Authority::FIRST,
+        route,
+        max_pending: NonZeroU16::new(100).unwrap(),
+        etf: None,
+    })
+    .unwrap()
+}
+
+/// Queues one datagram of `bytes` through the trait only.
+fn send(tx: &mut impl TxHalf, queue: TxQueueId, token: u64, bytes: &[u8]) -> TxTicket {
+    let mut frame = tx.claim_tx(queue, bytes.len()).unwrap();
+    frame.bytes_mut().copy_from_slice(bytes);
+    let commit = Commit {
+        len: bytes.len(),
+        token: SenderToken::new(token),
+        options: TxOptions::none(),
+    };
+    frame
+        .commit(commit)
+        .map_err(|refused| refused.error)
+        .unwrap()
+}
+
+fn poll(rx: &mut impl RxHalf, seen: &mut Seen) -> RxOutcome {
+    rx.poll_rx(Budget::new(8, 1 << 20, 8), seen)
+}
+
+fn flush(tx: &mut impl TxHalf, queue: TxQueueId, permit: u16, report: &mut TxReport) -> FlushStop {
+    let request = FlushRequest {
+        queue,
+        max_datagrams: NonZeroU16::MAX,
+        max_bytes: u32::MAX,
+    };
+    tx.flush(request, &mut Permit(permit), report).stop
+}
+
+#[test]
+fn an_outside_backend_makes_tickets_fills_reports_and_lends_datagrams() {
+    let (mut tx, mut rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    let first = send(&mut tx, queue, 7, b"first");
+    let second = send(&mut tx, queue, 8, b"second");
+    assert_ne!(first, second);
+    assert_eq!(second.id().generation().get(), 2);
+
+    let mut report = TxReport::new();
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    // The evidence is not overwritten while it is unread.
+    assert_eq!(
+        flush(&mut tx, queue, 1, &mut report),
+        FlushStop::ReportNotEmpty
+    );
+    let sent = report.pop_front().unwrap();
+    assert_eq!((sent.ticket, sent.token.get(), sent.len), (first, 7, 5));
+    let release = Release::AtSubmission;
+    assert_eq!(sent.outcome, TxItemOutcome::Submitted { release });
+    let kept = report.pop_front().unwrap();
+    assert_eq!(kept.ticket, second);
+    let cause = PendingCause::NotAttempted;
+    assert_eq!(kept.outcome, TxItemOutcome::Pending { cause });
+    assert_eq!(report.pop_front(), None);
+
+    let mut seen = Seen::default();
+    let outcome = poll(&mut rx, &mut seen);
+    assert_eq!((outcome.delivered, outcome.stop), (1, RxStop::WouldBlock));
+    let lent = (
+        b"first".to_vec(),
+        LOCAL,
+        PathId::new(3),
+        BackendEpoch::FIRST,
+    );
+    assert_eq!(seen.0, [lent]);
+}
+
+#[test]
+fn a_full_report_gives_the_entry_back_and_a_close_goes_on_with_the_next() {
+    let (mut tx, _rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    let tickets: Vec<_> = (0..70).map(|at| send(&mut tx, queue, at, b"x")).collect();
+
+    let mut report = TxReport::new();
+    let full = tx.close_queue(queue, &mut report).unwrap();
+    assert_eq!(usize::from(full.returned), TX_REPORT_CAPACITY);
+    assert!(full.more);
+    let mut returned = Vec::new();
+    while let Some(entry) = report.pop_front() {
+        returned.push(entry.ticket);
+    }
+    let rest = tx.close_queue(queue, &mut report).unwrap();
+    assert_eq!((rest.returned, rest.more), (6, false));
+    while let Some(entry) = report.pop_front() {
+        returned.push(entry.ticket);
+    }
+    assert_eq!(returned, tickets);
+    assert_eq!(tx.retry_queue(queue), Err(QueueError::UnknownQueue));
+}
+
+#[test]
+fn the_defaults_refuse_the_timed_route_and_the_receive_shards() {
+    let (mut tx, rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    assert_eq!(
+        tx.drain_etf(queue, &mut []),
+        Err(EtfDrainError::Queue(QueueError::EtfRefused))
+    );
+    assert_eq!(tx.tai_now_ns(), None);
+    assert_eq!(rx.share_recv().err(), Some(Errno::NOSYS));
+    assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
+    assert_eq!(rx.max_datagram(), MAX_DATAGRAM);
+
+    let etf = EtfQueue {
+        interface: 1,
+        priority: 1,
+        delta_ns: 1,
+    };
+    let route = tx.route.unwrap();
+    let timed = tx.open_queue(TxQueueConfig {
+        authority: Authority::FIRST,
+        route,
+        max_pending: NonZeroU16::MIN,
+        etf: Some(etf),
+    });
+    assert!(matches!(timed, Err(QueueError::EtfUnavailable { .. })));
+}
+
+#[test]
+fn the_sockets_halves_work_through_the_same_traits() {
+    let any = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let endpoint = SocketsBackend::open(
+        &SocketsConfig::new(any),
+        InstanceId::FIRST,
+        Default::default(),
+    )
+    .unwrap();
+    let local = endpoint.capabilities().local;
+    let (mut tx, mut rx) = endpoint.split().unwrap();
+    let queue = open_queue(&mut tx, local);
+    let ticket = send(&mut tx, queue, 9, b"looped");
+    let mut report = TxReport::new();
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    assert_eq!(report.pop_front().unwrap().ticket, ticket);
+
+    let mut seen = Seen::default();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while seen.0.is_empty() && std::time::Instant::now() < end {
+        let _ = poll(&mut rx, &mut seen);
+    }
+    let (bytes, source, ..) = seen.0.first().unwrap();
+    assert_eq!((bytes.as_slice(), *source), (b"looped".as_slice(), local));
+    assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
+}
