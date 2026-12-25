@@ -1,7 +1,7 @@
 ### Fixed
 
 - After the publisher's endpoint moves to a new ephemeral port, registered
-  receivers (dynamic registration) are not announced to — the publisher's
+  receivers (dynamic registration) are not announced to, because the publisher's
   listed-destination logic does not cover them. The receiver detects the
   silence once its image loses liveness (`image_liveness_timeout`, 10 s by
   default) and re-registers at the control address, which does not move,
