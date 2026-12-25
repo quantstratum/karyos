@@ -31,9 +31,12 @@ use karyos_io::backend::{
     TX_REPORT_CAPACITY, TxBackend, TxEntry, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
     TxQueueId, TxReport, TxTicket,
 };
+use karyos_io::lanes::routes::{RoutedLaneSender, RoutedStaged, Routes};
+use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderReport, Staged};
 use karyos_io::sockets::SocketsBackend;
 use karyos_io::sockets::endpoint::{EtfDrainError, SocketsConfig};
 use karyos_io::sockets::ops::Errno;
+use karyos_protocol::lanes::drr;
 
 const MAX_DATAGRAM: u16 = 256;
 const LOCAL: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST), 4001);
@@ -68,6 +71,8 @@ struct Tx {
     pending: VecDeque<Pending>,
     claims: u64,
     wire: Wire,
+    /// Down: the endpoint stays open and waits for the link.
+    link_down: bool,
 }
 
 struct Rx {
@@ -121,6 +126,7 @@ fn halves() -> (Tx, Rx) {
         pending: VecDeque::new(),
         claims: 0,
         wire: Rc::clone(&wire),
+        link_down: false,
     };
     (tx, Rx { snapshot, wire })
 }
@@ -202,6 +208,9 @@ impl TxBackend for Tx {
     type Frame<'a> = Frame<'a>;
 
     fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Frame<'_>, ClaimError> {
+        if self.link_down {
+            return Err(ClaimError::NotActive);
+        }
         let config = self.known(queue).map_err(|_| ClaimError::UnknownQueue)?;
         if len == 0 {
             return Err(ClaimError::Empty);
@@ -261,6 +270,15 @@ impl TxBackend for Tx {
             lengths.push(len);
         }
         let offered = tokens.len();
+        if self.link_down {
+            let reason = ReturnReason::LinkDown;
+            for item in self.pending.drain(..offered) {
+                let entry = item.entry(TxItemOutcome::Returned { reason });
+                writer.push(entry).unwrap();
+            }
+            outcome.stop = FlushStop::Queue(QueueError::NotActive);
+            return outcome;
+        }
         if offered == 0 {
             outcome.stop = self.pending.front().map_or(FlushStop::QueueEmpty, |item| {
                 FlushStop::HeadExceedsBudget {
@@ -677,4 +695,173 @@ fn the_sockets_halves_work_through_the_same_traits() {
     let (bytes, source, ..) = seen.0.first().unwrap();
     assert_eq!((bytes.as_slice(), *source), (b"looped".as_slice(), local));
     assert_eq!(TxHalf::capabilities(&tx), RxHalf::capabilities(&rx));
+}
+
+/// Permits one datagram per flush and records how each head left.
+#[derive(Default)]
+struct OneByOne {
+    asked: u32,
+    left: Vec<(TxTicket, Left)>,
+}
+
+impl SenderGate for OneByOne {
+    fn check(&mut self, _candidate: &Exposure<'_>) -> GateDecision {
+        self.asked += 1;
+        GateDecision::Permit {
+            count: NonZeroU16::MIN,
+        }
+    }
+}
+
+impl LaneGate for OneByOne {
+    fn admits(&mut self, _lane: usize) -> bool {
+        true
+    }
+
+    fn left(&mut self, _lane: usize, staged: Staged, how: Left) {
+        self.left.push((staged.ticket, how));
+    }
+}
+
+/// The one route of a routed sender.
+struct OneRoute<'a>(&'a mut Tx);
+
+impl Routes for OneRoute<'_> {
+    type Backend = Tx;
+
+    fn route(&mut self, route: usize) -> Option<&mut Tx> {
+        (route == 0).then_some(&mut *self.0)
+    }
+}
+
+const SERVE: drr::Budget = drr::Budget {
+    work: 16,
+    bytes: 1_000,
+};
+
+fn one_lane() -> drr::DrrConfig {
+    drr::DrrConfig::new(&[100], 100).unwrap()
+}
+
+/// Queues a datagram of 5 bytes and gives the record of it.
+fn stage(tx: &mut Tx, queue: TxQueueId, token: u64) -> Staged {
+    Staged {
+        ticket: send(tx, queue, token, b"frame"),
+        charge: 64,
+        len: 5,
+    }
+}
+
+/// Nothing in `report` makes the driver ask for a reset: no failure of the
+/// call. The caller checks that no lane waits for the control path.
+fn served(report: SenderReport) -> u64 {
+    assert_eq!(report.failure, None);
+    report.drr.lanes[0].served_bytes
+}
+
+/// While the link is down the lane sender loses its heads as returned items
+/// and asks for nothing: no failure, and no lane that waits for the control
+/// path, which are what the driver resets for. The same queue sends again
+/// once the link is back.
+#[test]
+fn a_wait_for_the_link_asks_for_no_reset_and_sending_goes_on_after_it() {
+    let (mut tx, mut rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    let mut lanes = LaneSender::new(one_lane(), &[queue], 4).unwrap();
+    let mut gate = OneByOne::default();
+    let lost = [1, 2].map(|token| stage(&mut tx, queue, token));
+    for staged in lost {
+        lanes.staged(0, staged).unwrap();
+    }
+
+    tx.link_down = true;
+    for _cycle in 0..3 {
+        assert_eq!(served(lanes.serve(&mut tx, &mut gate, SERVE)), 0);
+        assert_eq!(lanes.needs_control(0), Some(false));
+        assert_eq!(tx.claim_tx(queue, 5).err(), Some(ClaimError::NotActive));
+    }
+    assert_eq!(gate.asked, 0, "nothing is exposed");
+    let returned = lost.map(|staged| (staged.ticket, Left::Returned));
+    assert_eq!(gate.left, returned);
+    assert_eq!(lanes.pending(0), Some(0));
+
+    tx.link_down = false;
+    let staged = stage(&mut tx, queue, 3);
+    lanes.staged(0, staged).unwrap();
+    assert_eq!(served(lanes.serve(&mut tx, &mut gate, SERVE)), 64);
+    assert_eq!(gate.left.last(), Some(&(staged.ticket, Left::Submitted)));
+    assert_eq!(poll(&mut rx, &mut Seen::default()).delivered, 1);
+}
+
+/// As above over the routes of a routed sender.
+#[test]
+fn a_route_that_waits_for_its_link_asks_for_no_reset_and_goes_on_after_it() {
+    let (mut tx, mut rx) = halves();
+    let queue = open_queue(&mut tx, LOCAL);
+    let mut lanes = RoutedLaneSender::new(one_lane(), &[&[queue]], 4).unwrap();
+    let mut gate = OneByOne::default();
+    let lost = stage(&mut tx, queue, 1);
+    let copy = |staged, position| RoutedStaged { staged, position };
+    lanes.staged(0, 0, copy(lost, 1)).unwrap();
+
+    tx.link_down = true;
+    let report = lanes.serve(&mut OneRoute(&mut tx), &mut gate, SERVE);
+    assert_eq!(served(report), 0);
+    assert_eq!(lanes.needs_control(0, 0), Some(false));
+    assert_eq!(gate.left, [(lost.ticket, Left::Returned)]);
+
+    tx.link_down = false;
+    let staged = stage(&mut tx, queue, 2);
+    lanes.staged(0, 0, copy(staged, 2)).unwrap();
+    let report = lanes.serve(&mut OneRoute(&mut tx), &mut gate, SERVE);
+    assert_eq!(served(report), 64);
+    assert!(lanes.take_failures().iter().all(Option::is_none));
+    assert_eq!(poll(&mut rx, &mut Seen::default()).delivered, 1);
+}
+
+/// Only a claim and a flush are refused during the wait. The flush gives
+/// back its own candidates alone, with the reason.
+#[test]
+fn during_a_wait_for_the_link_every_other_call_goes_on() {
+    let (mut tx, mut rx) = halves();
+    let epoch = TxHalf::capabilities(&tx).epoch;
+    let queue = open_queue(&mut tx, LOCAL);
+    let mut report = TxReport::new();
+    let _ = send(&mut tx, queue, 1, b"before");
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    let _ = report.pop_front();
+    let tickets = [2, 3].map(|token| send(&mut tx, queue, token, b"kept"));
+
+    tx.link_down = true;
+    let one = FlushRequest {
+        queue,
+        max_datagrams: NonZeroU16::MIN,
+        max_bytes: u32::MAX,
+    };
+    let refused = FlushStop::Queue(QueueError::NotActive);
+    assert_eq!(tx.flush(one, &mut Permit(1), &mut report).stop, refused);
+    let entry = report.pop_front().unwrap();
+    assert_eq!((entry.ticket, entry.token.get()), (tickets[0], 2));
+    let reason = ReturnReason::LinkDown;
+    assert_eq!(entry.outcome, TxItemOutcome::Returned { reason });
+    assert_eq!(report.pop_front(), None, "the other item was no candidate");
+
+    let mut seen = Seen::default();
+    assert_eq!(poll(&mut rx, &mut seen).delivered, 1);
+    assert_eq!(tx.retry_queue(queue), Ok(()));
+    let cancelled = tx.cancel_pending(queue, &mut report).unwrap();
+    assert_eq!((cancelled.returned, cancelled.more), (1, false));
+    assert_eq!(report.pop_front().unwrap().ticket, tickets[1]);
+    assert_eq!(tx.flush(one, &mut Permit(1), &mut report).stop, refused);
+    assert_eq!(report.pop_front(), None);
+    assert!(!tx.close_queue(queue, &mut report).unwrap().more);
+    assert_eq!(tx.remove_route(tx.route.unwrap()), Ok(()));
+    let queue = open_queue(&mut tx, LOCAL);
+
+    // The queue opened during the wait sends after it, in the same epoch.
+    tx.link_down = false;
+    let _ = send(&mut tx, queue, 4, b"after");
+    assert_eq!(flush(&mut tx, queue, 1, &mut report), FlushStop::Exposed);
+    assert_eq!(poll(&mut rx, &mut seen).delivered, 1);
+    assert_eq!(TxHalf::capabilities(&tx).epoch, epoch);
 }
