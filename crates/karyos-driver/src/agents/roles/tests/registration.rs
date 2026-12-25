@@ -18,7 +18,6 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use karyos_io::sockets::OsSocket;
 use karyos_protocol::network::{
     ChallengeBlock, Control, Receiver, Registration, RegistrationReason, RspChallenge, RspRegister,
 };
@@ -26,6 +25,7 @@ use karyos_protocol::network::{
 use super::super::super::{AgentCommand, AgentConfig, AgentEvent, EndpointId};
 use super::{alias, event_ring, identity, intake, publication, receiver_with, sm_status};
 use crate::agents::data::RemovalReason;
+use crate::agents::test_backend::Os;
 use crate::sessions::register::{AddressRange, RegistrationAllowlist, RegistrationPolicy};
 
 /// Far from zero, so ages never saturate.
@@ -49,9 +49,8 @@ fn add_dynamic(
     max: usize,
     publication: crate::sessions::send::Publication,
 ) -> bool {
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let (mut outbound, _log) = super::super::super::data::testing::outbound(
         publication.endpoint,
         publication.alias,
@@ -61,7 +60,7 @@ fn add_dynamic(
         false,
     );
     outbound.set_registration(max, lan()).unwrap();
-    match sender.command(AgentCommand::<OsSocket>::AddPublication {
+    match sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication,
         outbound,
@@ -301,7 +300,7 @@ fn a_register_for_no_dynamic_publication_causes_nothing() {
     );
     assert_eq!(sender.registration_counters().dropped_not_allowed, 1);
     // Being removed: no new registrant (driver-network-agents.md §7).
-    let _ = sender.begin_remove::<OsSocket>(EndpointId(1), alias(), 3, 0);
+    let _ = sender.begin_remove::<Os>(EndpointId(1), alias(), 3, 0);
     assert_eq!(
         sender.register(EndpointId(1), from, &register_of(7), T0),
         None
@@ -501,10 +500,9 @@ fn the_receiver_forwards_a_register_only_for_a_published_stream() {
     assert_eq!(role.counters().not_published, 1);
     assert!(matches!(sender.from_receiver.try_take(), Ok(None)));
     // Published on endpoint 1 (any session of the stream).
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
-    let _ = role.command(AgentCommand::<OsSocket>::AddPublishedAlias {
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let _ = role.command(AgentCommand::<Os>::AddPublishedAlias {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         alias: alias(),
@@ -541,11 +539,10 @@ fn subscribe_dynamic_stream(
     control: SocketAddr,
     identity: Option<crate::membership::ReceiverIdentity>,
 ) -> std::sync::Arc<crate::sessions::register::RegistrationStatus> {
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let status = std::sync::Arc::<crate::sessions::register::RegistrationStatus>::default();
-    let _ = role.command(AgentCommand::<OsSocket>::AddSubscription {
+    let _ = role.command(AgentCommand::<Os>::AddSubscription {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         stream_id,
@@ -812,10 +809,9 @@ fn a_dynamic_subscription_registers_every_interval_until_bound() {
     assert_eq!(role.send_registers(&events, T0 + 5 * interval), 1);
     let _ = registers_posted(&sender);
     // Removed: never again.
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
-    let _ = role.command(AgentCommand::<OsSocket>::RemoveSubscription {
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let _ = role.command(AgentCommand::<Os>::RemoveSubscription {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         stream_id: alias().stream_id,
@@ -879,9 +875,8 @@ fn dynamic_sender_config(
     required: &[u64],
 ) -> super::super::SenderRole {
     let (mut sender, _receiver) = super::super::roles(config).unwrap();
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let publication = publication(EndpointId(1));
     let (mut outbound, _log) = super::super::super::data::testing::outbound(
         publication.endpoint,
@@ -897,7 +892,7 @@ fn dynamic_sender_config(
     // The publication's roles name the same required receiver ids as its
     // registration policy, as `net/publish.rs` wires both: `AddPublication`
     // builds the publication's `Membership` from them.
-    let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let added = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication,
         outbound,
@@ -2316,9 +2311,8 @@ fn a_binding_removal_leaves_a_commanded_destination_in_place() {
 fn add_second_dynamic_publication(
     sender: &mut super::super::SenderRole,
 ) -> karyos_protocol::network::Alias {
-    let (replies, _keep) = super::super::super::ring::ring::<AgentEvent<OsSocket>>(
-        std::num::NonZeroUsize::new(4).unwrap(),
-    );
+    let (replies, _keep) =
+        super::super::super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let mut publication = publication(EndpointId(1));
     publication.alias.session_id = 7;
     publication.alias.stream_id = 8;
@@ -2331,7 +2325,7 @@ fn add_second_dynamic_publication(
         false,
     );
     outbound.set_registration(4, lan()).unwrap();
-    let added = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let added = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication,
         outbound,

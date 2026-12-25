@@ -461,8 +461,8 @@ mod sender {
         }
     }
 
-    type Event = AgentEvent<karyos_io::sockets::OsSocket>;
-    type Command = AgentCommand<karyos_io::sockets::OsSocket>;
+    type Event = AgentEvent<crate::agents::test_backend::Os>;
+    type Command = AgentCommand<crate::agents::test_backend::Os>;
 
     /// The journal commands: refused without a hook, for the wrong side,
     /// publication or a lane already traced (the journal comes back);

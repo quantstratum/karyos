@@ -7,10 +7,12 @@
 use std::net::SocketAddr;
 use std::thread::ThreadId;
 
+use karyos_io::backend::driver::EndpointRequest;
 use karyos_io::sockets::endpoint::SocketsConfig;
 
 use super::super::endpoints::{EndpointEvent, Endpoints};
 use super::*;
+use crate::agents::test_backend::{Scripted, scripted};
 
 /// How the agents of a case end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,11 @@ fn config() -> SocketsConfig {
     SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
-fn link(links: &AgentLinks<S>, kind: AgentKind) -> &AgentLink<S> {
+fn request() -> EndpointRequest {
+    EndpointRequest::new(config().local)
+}
+
+fn link(links: &AgentLinks<Scripted>, kind: AgentKind) -> &AgentLink<Scripted> {
     match kind {
         AgentKind::Sender => &links.sender,
         AgentKind::Receiver => &links.receiver,
@@ -55,7 +61,7 @@ fn link(links: &AgentLinks<S>, kind: AgentKind) -> &AgentLink<S> {
 }
 
 /// The thread that runs `kind`: this one without a runner.
-fn thread_of(runner: Option<&AgentRunner<S>>, kind: AgentKind) -> ThreadId {
+pub(super) fn thread_of<B: Backend>(runner: Option<&AgentRunner<B>>, kind: AgentKind) -> ThreadId {
     runner.map_or_else(
         || std::thread::current().id(),
         |runner| {
@@ -78,9 +84,9 @@ fn steps(record: &HalfRecord, kind: AgentKind) -> Vec<(HalfStep, ThreadId)> {
 
 /// Polls the table, with the agents of this thread, until its next event.
 fn next_event(
-    local: &mut Option<(NetworkAgents<S>, NetworkHalves<S>)>,
-    links: &AgentLinks<S>,
-    endpoints: &mut Endpoints<S>,
+    local: &mut Option<(NetworkAgents<Scripted>, NetworkHalves<Scripted>)>,
+    links: &AgentLinks<Scripted>,
+    endpoints: &mut Endpoints<Scripted>,
 ) -> EndpointEvent {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -99,13 +105,13 @@ fn next_event(
 
 /// Makes the next duty cycle of `kind` fail as `end` says; returns the
 /// failure it gives.
-fn break_agent(links: &AgentLinks<S>, end: End) -> Option<AgentError> {
+fn break_agent(links: &AgentLinks<Scripted>, end: End) -> Option<AgentError> {
     match end {
         End::Detach | End::Stop => None,
         End::Error(kind) => {
             // A reply slot of another ring: the answer to it breaks an
             // invariant of the agent.
-            let (foreign, _) = ring::ring::<AgentEvent<S>>(NonZeroUsize::MIN);
+            let (foreign, _) = ring::ring::<AgentEvent<Scripted>>(NonZeroUsize::MIN);
             let reply = foreign.reserve().unwrap();
             let ping = AgentCommand::Ping { reply, token: 0 };
             assert!(link(links, kind).commands.try_post(ping).is_ok());
@@ -131,7 +137,7 @@ fn a_half_opens_and_closes_on_the_thread_of_its_agent() {
             let (mut agents, links) = new_agents(patient());
             let record = HalfRecord::default();
             agents.record_halves(&record);
-            let mut endpoints = Endpoints::new(&patient());
+            let mut endpoints = Endpoints::new(&patient(), scripted());
             let (mut local, runner) = if mode == ThreadingMode::Shared {
                 let halves = NetworkHalves::for_agents(&agents);
                 (Some((agents, halves)), None)
@@ -140,7 +146,7 @@ fn a_half_opens_and_closes_on_the_thread_of_its_agent() {
             };
             let socket = S::new();
             let observer = socket.observer();
-            let id = endpoints.open(&links, config(), socket).unwrap();
+            let id = endpoints.open_over(&links, request(), socket).unwrap();
             assert_eq!(
                 next_event(&mut local, &links, &mut endpoints),
                 EndpointEvent::Opened(id),
@@ -207,9 +213,9 @@ fn a_failed_agent_closes_only_its_own_half() {
         let (mut agents, links) = new_agents(patient());
         let record = HalfRecord::default();
         agents.record_halves(&record);
-        let mut endpoints = Endpoints::new(&patient());
+        let mut endpoints = Endpoints::new(&patient(), scripted());
         let runner = start(ThreadingMode::Dedicated, agents, patient());
-        let _id = endpoints.open(&links, config(), S::new()).unwrap();
+        let _id = endpoints.open_over(&links, request(), S::new()).unwrap();
         next_event(&mut None, &links, &mut endpoints);
 
         break_agent(&links, End::Panic(kind));
@@ -240,12 +246,12 @@ fn a_late_agent_closes_its_half_on_its_own_thread() {
     let (mut agents, links) = new_agents(config_late);
     let record = HalfRecord::default();
     agents.record_halves(&record);
-    let mut endpoints = Endpoints::new(&config_late);
+    let mut endpoints = Endpoints::new(&config_late, scripted());
     let runner = start(ThreadingMode::Dedicated, agents, config_late);
     let thread = thread_of(Some(&runner), AgentKind::Sender);
     let socket = S::new();
     let observer = socket.observer();
-    let _id = endpoints.open(&links, config(), socket).unwrap();
+    let _id = endpoints.open_over(&links, request(), socket).unwrap();
     next_event(&mut None, &links, &mut endpoints);
 
     let gate = Arc::new(AtomicU8::new(BLOCK_ARMED));
@@ -287,16 +293,16 @@ fn the_end_of_an_agent_shows_before_its_half_closes() {
         let (mut agents, links) = new_agents(patient());
         let record = HalfRecord::default();
         agents.record_halves(&record);
-        let mut endpoints = Endpoints::new(&patient());
+        let mut endpoints = Endpoints::new(&patient(), scripted());
         let runner = start(ThreadingMode::Dedicated, agents, patient());
-        endpoints.open(&links, config(), S::new()).unwrap();
+        endpoints.open_over(&links, request(), S::new()).unwrap();
         next_event(&mut None, &links, &mut endpoints);
 
         let closes = record.lock().unwrap();
         if break_agent(&links, end).is_none() {
             links.sender.request_stop();
         }
-        let of_kind = |thread: &&AgentThread<S>| thread.kinds.contains(&kind);
+        let of_kind = |thread: &&AgentThread<Scripted>| thread.kinds.contains(&kind);
         let thread = runner.threads.iter().find(of_kind).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while thread.state.load(Ordering::Acquire) != state {
@@ -331,7 +337,7 @@ fn a_failure_is_reported_again_for_a_half_that_came_after_the_halves_were_taken(
             .post(|reply| AgentCommand::Attach {
                 reply,
                 endpoint,
-                half: Half::Rx(Box::new(rx)),
+                seat: HalfSeat::Rx(Box::new(rx)),
             })
             .unwrap();
         commands

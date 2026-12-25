@@ -10,9 +10,8 @@
 //! conductor's thread and gives a [`Seat`] for each half. A seat travels to
 //! the agent that will hold the half and opens it there, so a half need not
 //! be `Send`: [`TxHalf`] and [`RxHalf`] are the halves as the agents use
-//! them. The driver's functions that send on one endpoint take any
-//! [`TxHalf`]; its agents and its endpoint table still name the sockets
-//! types.
+//! them. The driver's agents and its endpoint table take any [`Backend`]; its
+//! network driver still names the sockets one.
 //!
 //! R-CORE-26 gives the backend contract a version. Until then a release may
 //! change every item here, so an implementation pins the exact version of
