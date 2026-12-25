@@ -2564,6 +2564,7 @@ fn nak_control_entries_leave_with_their_last_subscription() {
 /// read it.
 #[test]
 fn a_failed_add_releases_its_nak_control_entry() {
+    use crate::agents::endpoints::EndpointError;
     use crate::error::DriverError;
 
     let mut b = driver(ThreadingMode::Shared);
@@ -2584,8 +2585,11 @@ fn a_failed_add_releases_its_nak_control_entry() {
     let (address, error) = b.net.as_ref().unwrap().last_open_failure().unwrap();
     assert_eq!(address.port(), group.port(), "{address} {error}");
     assert!(
-        error.contains("Os {"),
-        "an OS error with its errno: {error}"
+        matches!(
+            error,
+            EndpointError::Open(karyos_io::backend::OpenError::Os { .. })
+        ),
+        "an OS error with its errno: {error:?}"
     );
 }
 

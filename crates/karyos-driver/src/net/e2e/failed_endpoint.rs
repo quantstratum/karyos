@@ -10,6 +10,7 @@ use karyos_protocol::channel::{ChannelConfig, Media};
 
 use super::*;
 use crate::agents::EndpointId;
+use crate::agents::endpoints::EndpointError;
 use crate::net::{NetworkPublicationState, NetworkSubscription};
 
 const MODES: [ThreadingMode; 3] = [
@@ -29,6 +30,36 @@ fn wait_failed(drivers: &mut [&mut EmbeddedDriver]) {
     let net = drivers[0].net.as_mut().unwrap();
     assert_eq!(net.endpoints_failed(), 1);
     assert_eq!(net.take_occupied().len(), 1);
+}
+
+/// How often a test tries an address again that was just given up, 1 ms
+/// apart.
+const TRIES: u32 = 5000;
+
+/// Subscribes to `stream` at `address`, whose socket the test closed a
+/// moment ago. A child process that another test starts holds a copy of that
+/// socket until its `exec` (karyos#1573), and the driver does not wait for it
+/// on a new endpoint (ADR-0146), so this does. Only for an address in use: any
+/// other failure ends the test at once.
+fn subscribe_once_free(
+    driver: &mut EmbeddedDriver,
+    stream: i32,
+    address: SocketAddr,
+) -> NetworkSubscription {
+    let _ = driver.net.as_mut().unwrap().take_open_failure();
+    for _ in 0..TRIES {
+        let error = match driver.add_network_subscription(stream, &channel(address, true)) {
+            Ok(subscription) => return subscription,
+            Err(error) => error,
+        };
+        match driver.net.as_mut().unwrap().take_open_failure() {
+            Some((tried, EndpointError::Open(open)))
+                if tried == address && open.address_in_use() => {}
+            failure => panic!("{error:?}: {failure:?}"),
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("{address} is still in use");
 }
 
 /// Sends 16 messages on `publication` of `a` and reads each of them from
@@ -204,9 +235,7 @@ fn a_subscription_after_a_final_failure_binds_the_address_and_receives() {
         assert_eq!(failures(&b).len(), 1, "{mode:?}");
 
         for stream in [20, 21] {
-            let next = b
-                .add_network_subscription(stream, &channel(address, true))
-                .unwrap();
+            let next = subscribe_once_free(&mut b, stream, address);
             assert_ne!(next.endpoint(), first.endpoint(), "{mode:?}");
             assert_eq!(b.network_subscription_address(stream), Some(address));
             assert!(UdpSocket::bind(address).is_err(), "a socket is bound");
@@ -300,9 +329,7 @@ fn an_endpoint_that_several_subscriptions_share_fails_for_all_of_them() {
         assert_eq!(b.net.as_ref().unwrap().send_endpoints(), 0, "{mode:?}");
         assert_eq!(b.net.as_mut().unwrap().take_occupied().len(), 1);
 
-        let next = b
-            .add_network_subscription(21, &channel(address, true))
-            .unwrap();
+        let next = subscribe_once_free(&mut b, 21, address);
         assert_ne!(next.endpoint(), failed, "{mode:?}");
         assert!(UdpSocket::bind(address).is_err(), "a socket is bound");
         for old in shared {
@@ -475,11 +502,19 @@ fn an_add_that_fails_for_another_reason_after_a_remove_is_final() {
     assert!(net.endpoints.vacated(address, 1));
     // The sockets backend has no UDP segmentation offload.
     net.require = CapabilitySet::EMPTY.with(Capability::Gso);
-    assert_eq!(
-        b.add_network_subscription(20, &channel(address, true))
-            .map(drop),
-        Err(DriverError::NetworkEndpoint)
-    );
+    // The open binds before it checks the capabilities, and a child process
+    // can still hold the port then: that refusal is the retryable one.
+    let mut refused = Err(DriverError::NetworkBusy);
+    for _ in 0..TRIES {
+        refused = b
+            .add_network_subscription(20, &channel(address, true))
+            .map(drop);
+        if refused != Err(DriverError::NetworkBusy) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(refused, Err(DriverError::NetworkEndpoint));
 }
 
 /// A cycle that tries a waiting reopen again did work, so an idle driver

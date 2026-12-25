@@ -1015,7 +1015,7 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// Tests: the last endpoint that could not open, its address and why
     /// ([`Self::last_open_failure`]), so a test's failure names the bind.
     #[cfg(test)]
-    last_open_failure: Option<(SocketAddr, String)>,
+    last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// Whether the backend isolates redundant path sockets.
     paths_isolated: bool,
     /// Channels with `paths` refused because they cannot be isolated.
@@ -1626,7 +1626,7 @@ impl<T: StreamTerms> Network<T> {
         let opened = self.endpoints.open(&self.links, config, OsSocket::new());
         #[cfg(test)]
         if let Err(error) = &opened {
-            self.last_open_failure = Some((local, format!("{error:?}")));
+            self.last_open_failure = Some((local, error.clone()));
         }
         let endpoint = opened.map_err(|error| {
             let (errno, in_use) = match error {
@@ -2421,8 +2421,19 @@ impl<T: StreamTerms> Network<T> {
     /// Tests: the last endpoint that could not open, the address it tried
     /// and its error (an OS error with its errno), if any did.
     #[cfg(test)]
-    pub(crate) fn last_open_failure(&self) -> Option<&(SocketAddr, String)> {
+    pub(crate) fn last_open_failure(
+        &self,
+    ) -> Option<&(SocketAddr, crate::agents::endpoints::EndpointError)> {
         self.last_open_failure.as_ref()
+    }
+
+    /// Tests: [`Self::last_open_failure`], forgotten once read, so the next
+    /// one belongs to a later add.
+    #[cfg(test)]
+    pub(crate) fn take_open_failure(
+        &mut self,
+    ) -> Option<(SocketAddr, crate::agents::endpoints::EndpointError)> {
+        self.last_open_failure.take()
     }
 
     /// Tests: every later IPv4 loopback data endpoint on port 0 binds a
