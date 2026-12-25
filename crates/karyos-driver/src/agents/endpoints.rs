@@ -1287,11 +1287,10 @@ impl<O: SocketOps> Endpoints<O> {
         &mut self,
         links: &AgentLinks<O, T>,
         agents: &mut NetworkAgents<O, T>,
+        stopped_halves: impl IntoIterator<Item = (EndpointId, Half<O>)>,
         mut on_event: impl FnMut(EndpointEvent),
     ) -> usize {
-        let mut halves = Vec::new();
-        halves.extend(agents.sender.take_halves());
-        halves.extend(agents.receiver.take_halves());
+        let mut halves: Vec<(EndpointId, Half<O>)> = stopped_halves.into_iter().collect();
         halves.extend(agents.sender.take_unread_halves());
         halves.extend(agents.receiver.take_unread_halves());
         for link in [&links.sender, &links.receiver] {

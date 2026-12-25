@@ -5134,7 +5134,12 @@ fn the_endpoint_accounting_matches_its_use_through_adds_removals_and_a_reset() {
         )
     };
     let used = |a: &mut EmbeddedDriver, endpoint| {
-        let used = shared(a).sender.tx_commitment(endpoint).unwrap();
+        let used = a
+            .net
+            .as_ref()
+            .unwrap()
+            .shared_tx_commitment(endpoint)
+            .unwrap();
         (used.routes, used.queues, used.slots)
     };
     // Every endpoint's routes and queues open or close; then the two agree.
