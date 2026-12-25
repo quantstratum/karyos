@@ -188,6 +188,15 @@ pub trait Seat: Send + 'static {
 
     /// Closes `half` on the thread that opened it, without waiting. A half
     /// dropped without this call closes too and gives nothing back.
+    ///
+    /// When the RX half closes, handles of [`RxHalf::share_recv`] can still
+    /// live, and other threads can be receiving on them. The driver does not
+    /// wait for those threads first, so this call bears live handles. A
+    /// backend whose resource cannot go while a handle lives answers
+    /// [`Progress::NotYet`] from [`Backend::reset`] or [`Backend::retire`]
+    /// until the last one is dropped, within its own bound. The handles of
+    /// the sockets backend keep the port in use until then: a reopen can
+    /// find the address in use, and the driver tries it again.
     fn close(half: Self::Half) -> Self::Back;
 }
 
@@ -216,8 +225,9 @@ pub struct Seats<B: Backend + ?Sized> {
 pub enum Progress {
     /// The report is full: empty it and call again.
     More,
-    /// Nothing more to do now: call again in the next duty cycle. The
-    /// backend bounds how long it answers this.
+    /// Nothing more to do now, for example while a handle of
+    /// [`RxHalf::share_recv`] still lives ([`Seat::close`]): call again in
+    /// the next duty cycle. The backend bounds how long it answers this.
     NotYet,
     /// Finished.
     Done,
@@ -379,7 +389,7 @@ pub trait RxHalf: RxBackend {
     /// datagram is received once.
     ///
     /// A handle can outlive its half: a backend that shares keeps what the
-    /// handles use until each is dropped. The default does not share, and
+    /// handles use until each is dropped ([`Seat::close`]). The default does not share, and
     /// the receiver then polls the half itself.
     ///
     /// # Errors
