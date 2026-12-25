@@ -10,7 +10,7 @@ use super::*;
 use crate::agents::tests::any_backend::{Call, Local};
 use crate::agents::{AgentKind, EndpointId};
 use crate::clock::SystemClock;
-use crate::net::{DefaultBackend, NetworkShutdown};
+use crate::net::{DefaultBackend, EndpointPurpose, NetworkShutdown};
 use karyos_io::sockets::OsSocket;
 use std::sync::Arc;
 
@@ -323,6 +323,42 @@ fn a_reset_that_waits_for_the_device_is_no_work() {
         let net = drivers[0].net.as_ref().unwrap();
         net.reopened() == 1 && net.endpoints.is_active(endpoint)
     });
+}
+
+/// An add that cannot share an endpoint is refused as retryable from the
+/// start of its reset to the end: then the endpoint retires here, since nobody
+/// holds it, and the add opens a new one.
+#[test]
+fn an_add_waits_for_a_reset_at_its_address() {
+    let (mut driver, endpoint) = over_device(|_| {});
+    let there = SocketAddr::new(LOOPBACK, 4001);
+    let add = |driver: &mut EmbeddedDriver<HeapTerms, Local>, share| {
+        let net = driver.net.as_mut().unwrap();
+        net.hold_for(there, None, EndpointPurpose::Data, share)
+    };
+    let net = driver.net.as_mut().unwrap();
+    net.endpoints.reset(&net.links, endpoint).unwrap();
+    assert_eq!(
+        add(&mut driver, true),
+        Ok(endpoint),
+        "a shared one joins it"
+    );
+    let net = driver.net.as_mut().unwrap();
+    net.release_send_endpoint(endpoint);
+    net.release_send_endpoint(endpoint);
+    let mut refused = 0;
+    let next = loop {
+        match add(&mut driver, false) {
+            Err(DriverError::NetworkBusy) => refused += 1,
+            added => break added.unwrap(),
+        }
+        assert!(refused < 1000);
+        let _ = driver.do_work().unwrap();
+    };
+    assert_ne!(next, endpoint);
+    let net = driver.net.as_ref().unwrap();
+    assert_eq!(net.reopened(), 1);
+    assert_eq!(net.endpoints.len(), 1, "the reset one retired first");
 }
 
 /// `Debug` asks nothing of the backend, which has none here, and shows

@@ -1667,8 +1667,8 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
-        // An endpoint retiring or failing at this fixed address still holds it, and one
-        // that waits to reopen there needs it again: the add is refused as
+        // An endpoint retiring or failing at this fixed address still holds
+        // it, and one being reset there needs it again: the add is refused as
         // retryable (karyos#994, karyos#1573).
         if self.endpoints.reserved(bind) {
             return Err((DriverError::NetworkBusy, None));

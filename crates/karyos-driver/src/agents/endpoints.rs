@@ -575,13 +575,13 @@ impl<B: Backend> Endpoints<B> {
     }
 
     /// Whether `bind`, a fixed port, belongs for a moment to an endpoint
-    /// that is retiring, is being reset by its backend or waits to reopen, so
-    /// that a new one there must wait. A retiring one keeps the address until
-    /// both halves come back (karyos#994) and the backend is done, and one
-    /// that fails for good until its halves are back. One whose reset takes
-    /// several cycles opens there again, and so does one that waits to reopen:
-    /// it has no socket, and a new endpoint would take its port (karyos#1573).
-    /// A port 0 bind never conflicts.
+    /// that is retiring, being reset or waiting to reopen, so that a new one
+    /// there must wait. A retiring one keeps the address until both halves
+    /// come back (karyos#994) and the backend is done, and one that fails for
+    /// good until its halves are back. One that is being reset keeps it until
+    /// both agents hold the new halves: it opens there again, and while it
+    /// waits to reopen it has no socket, so a new endpoint would take its port
+    /// (karyos#1573). A port 0 bind never conflicts.
     ///
     /// Until step 6 of ADR-0145 nothing bounds the wait for a half
     /// ([`Backend::detach_bound`]): one that never comes back keeps the
@@ -593,10 +593,13 @@ impl<B: Backend> Endpoints<B> {
                 entry.local == bind
                     && matches!(
                         entry.state,
-                        State::Detaching {
-                            purpose: Purpose::Retire,
-                            ..
-                        } | State::Draining { .. }
+                        State::Detaching { .. }
+                            | State::Draining { .. }
+                            | State::Reopened { .. }
+                            | State::Attaching {
+                                reopen: Some(_),
+                                ..
+                            }
                             | State::Failing { .. }
                             | State::Reopening { .. }
                     )
