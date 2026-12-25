@@ -182,7 +182,7 @@ pub trait Backend: 'static {
         true
     }
 
-    /// How long the driver waits for a half that it called back, for a reset,
+    /// How long the driver waits for a half that it wants back, for a reset,
     /// a retirement or because the other half failed; then the endpoint fails
     /// for good. `None`, the default, waits without a bound. The driver asks
     /// once, when it starts.
@@ -192,13 +192,18 @@ pub trait Backend: 'static {
     /// and one that jumps ahead counts. A half that arrived in time is served
     /// first, however late the duty cycle is. The endpoint fails at the earliest
     /// in the duty cycle after that first one, also with a bound of zero. In
-    /// Shared mode the agents have run by then, so zero suits that mode alone. A
-    /// half whose agent has no room for the call yet has no bound until then.
+    /// Shared mode the agents have run by then, so zero suits that mode alone.
+    ///
+    /// The time also counts while the agent has no room for the call, or has not
+    /// opened its seat yet. Once there is room and the call is out, the count
+    /// starts again, so the wait can be twice the bound. An agent that is only
+    /// slow to open a seat, of an endpoint that nobody wants back, has no bound.
     ///
     /// After the bound the driver drops the endpoint, while its agent can still
-    /// use the half, and drops what [`Seat::close`] gives back later. So
-    /// [`open`](Self::open) refuses what the old half still uses. A seat that
-    /// its agent never opens has no bound.
+    /// use the half or open the seat. It calls the half back as soon as it can,
+    /// and drops what [`Seat::close`] gives back then. So
+    /// [`open`](Self::open) refuses what the old half still uses, and what an
+    /// old seat still needs unless that seat no longer opens.
     #[must_use]
     fn detach_bound(&self) -> Option<Duration> {
         None
