@@ -5,7 +5,9 @@
 //! Binaries).
 //!
 //! [`Daemon::start`] builds an `EmbeddedDriver::with_ipc` from the parsed
-//! [`Options`] and configures the streams they name. [`Daemon::run`] loops
+//! [`Options`] and configures the streams they name. [`Daemon::start_with`]
+//! does the same over a network backend that the binary built.
+//! [`Daemon::run`] loops
 //! on `do_work` with a [`crate::idle::BackoffIdle`] strategy until the stop flag is set
 //! (by `SIGTERM` or `SIGINT` in the binary). It then stops admitting
 //! clients, removes every stream (which seals it and marks it retiring,
@@ -89,11 +91,14 @@ use std::sync::atomic::Ordering;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use karyos_driver::{DriverError, LossPolicy, StreamConfig};
+use karyos_driver::net::DefaultBackend;
 #[cfg(target_os = "linux")]
 use karyos_driver::{
-    EmbeddedDriver, FailedReason, IpcConfig, Readiness, StreamHandle, StreamState, SystemClock,
+    DriverConfig, EmbeddedDriver, FailedReason, IpcConfig, Readiness, StreamHandle, StreamState,
+    SystemClock,
 };
+use karyos_driver::{DriverError, LossPolicy, StreamConfig};
+use karyos_io::backend::driver::Backend;
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::{LogBufferConfig, PublicationMode};
 use karyos_sys::sizing::TermLength;
@@ -125,6 +130,13 @@ pub const EXIT_TERMINAL: u8 = 4;
 pub enum StartError {
     /// IPC mode, and so the daemon, exists only on Linux.
     Unsupported,
+    /// The options name another I/O backend than the one that
+    /// [`Daemon::start`] runs.
+    Backend {
+        /// The backend that the options name (`[io] backend`,
+        /// `--io-backend`).
+        name: String,
+    },
     /// The term settings are invalid.
     InvalidTerms,
     /// The driver refused its configuration or could not create its
@@ -203,6 +215,11 @@ impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unsupported => write!(f, "IPC mode needs Linux"),
+            Self::Backend { name } => write!(
+                f,
+                "io backend {name:?} is configured, but this start runs {:?}",
+                crate::config::DEFAULT_BACKEND
+            ),
             Self::InvalidTerms => write!(f, "invalid term settings"),
             Self::Driver(error) => write!(f, "driver start failed: {error}"),
             Self::SocketPath {
@@ -474,8 +491,8 @@ pub fn conflation_of(
 /// option's message rate limit over each publication when it has one,
 /// before any handle is issued.
 #[cfg(target_os = "linux")]
-fn guard(
-    driver: &mut EmbeddedDriver<SharedTerms>,
+fn guard<B: Backend>(
+    driver: &mut EmbeddedDriver<SharedTerms, B>,
     options: &Options,
     stream: StreamOption,
     handle: StreamHandle,
@@ -537,7 +554,10 @@ pub fn ipc_config(admission: &AdmissionOptions) -> IpcConfig {
 /// clock and holding at most `journals` journals, so the network journals
 /// (kinds 3 and 4) reach the trace mirror.
 #[cfg(target_os = "linux")]
-fn set_network_trace_hooks(driver: &mut EmbeddedDriver<SharedTerms>, journals: usize) {
+fn set_network_trace_hooks<B: Backend>(
+    driver: &mut EmbeddedDriver<SharedTerms, B>,
+    journals: usize,
+) {
     use karyos_protocol::trace_hook::NetSide;
     use karyos_trace::{HostMonotonicClock, NetworkTraceAgent};
     let id = driver.driver_id();
@@ -549,12 +569,21 @@ fn set_network_trace_hooks(driver: &mut EmbeddedDriver<SharedTerms>, journals: u
 
 /// The daemon's driver, alone or behind its Archive (`--archive`).
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-enum Serving {
+enum Serving<B: Backend> {
     /// The driver alone (boxed, as the Archive is).
-    Plain(Box<EmbeddedDriver<SharedTerms>>),
+    Plain(Box<EmbeddedDriver<SharedTerms, B>>),
     /// The driver behind the Archive's control server.
-    Archive(Box<crate::daemon_archive::DaemonArchive>),
+    Archive(Box<crate::daemon_archive::DaemonArchive<B>>),
+}
+
+#[cfg(target_os = "linux")]
+impl<B: Backend> fmt::Debug for Serving<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(driver) => f.debug_tuple("Plain").field(driver).finish(),
+            Self::Archive(archive) => f.debug_tuple("Archive").field(archive).finish(),
+        }
+    }
 }
 
 /// What a start has to say once a log subscriber exists
@@ -567,11 +596,11 @@ struct StartReport {
     cycle_error: Option<DriverError>,
 }
 
-/// A started daemon: its driver and the streams it configured.
-#[derive(Debug)]
-pub struct Daemon {
+/// A started daemon: its driver and the streams it configured. `B`, the backend
+/// of its network, is unstable until R-CORE-26.
+pub struct Daemon<B: Backend = DefaultBackend> {
     #[cfg(target_os = "linux")]
-    serving: Serving,
+    serving: Serving<B>,
     #[cfg(target_os = "linux")]
     streams: Vec<StreamHandle>,
     /// The configured streams of several lanes (`--stream`'s `lanes=`),
@@ -601,6 +630,22 @@ pub struct Daemon {
     next_check: Instant,
     #[cfg(not(target_os = "linux"))]
     never: core::convert::Infallible,
+    #[cfg(not(target_os = "linux"))]
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> fmt::Debug for Daemon<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut shown = f.debug_struct("Daemon");
+        #[cfg(target_os = "linux")]
+        shown
+            .field("serving", &self.serving)
+            .field("streams", &self.streams)
+            .field("aggregates", &self.aggregates)
+            .field("linger", &self.linger)
+            .field("last_error", &self.last_error);
+        shown.finish_non_exhaustive()
+    }
 }
 
 impl Daemon {
@@ -615,6 +660,11 @@ impl Daemon {
     /// `--archive` it fails at the deadline, seen from those duty cycles,
     /// and does not wait for the Archive's start.
     ///
+    /// The network runs over the operating system's sockets. Options that name
+    /// another backend, which a schema of the caller's can allow
+    /// ([`crate::args::parse_with`]), are refused: [`Daemon::start_with`]
+    /// takes it.
+    ///
     /// # Errors
     ///
     /// Returns [`StartError`]; nothing is left running, but for one case:
@@ -623,15 +673,77 @@ impl Daemon {
     /// with its part of the start and drops what it started, or ends with
     /// the process, as it does in `karyosd`, which exits.
     pub fn start(options: &Options) -> Result<Self, StartError> {
+        let name = options.io.backend();
+        if name != crate::config::DEFAULT_BACKEND {
+            return Err(StartError::Backend {
+                name: name.to_owned(),
+            });
+        }
         #[cfg(target_os = "linux")]
         {
-            let configs = declared_streams(options)?;
-            let mut driver = EmbeddedDriver::with_ipc(
-                options.driver,
-                ipc_config(&options.admission),
-                Box::new(SystemClock::new()),
-            )
-            .map_err(|error| match error {
+            Self::over(options, |config, ipc| {
+                EmbeddedDriver::with_ipc(config, ipc, Box::new(SystemClock::new()))
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(StartError::Unsupported)
+        }
+    }
+}
+
+impl<B: Backend> Daemon<B> {
+    /// Unstable until R-CORE-26. [`Daemon::start`] with the network over
+    /// `backend`, for a binary with a backend of its own (ADR-0145 rule 11).
+    /// It then calls [`Daemon::run`] on the same thread: neither the backend
+    /// nor its halves have to be `Send`.
+    ///
+    /// The backend is ready when it comes here. So the startup deadline does
+    /// not cover its activation, during which no admission socket exists and
+    /// nothing answers a probe: the backend keeps a bound of its own.
+    ///
+    /// The binary answers for what the options say of the backend:
+    ///
+    /// - The name in [`Options::io`] is not checked against `backend`.
+    /// - The table of a backend is not read here. Only that of the sockets
+    ///   backend sets the TX slots, the queues and the routes of an endpoint
+    ///   and the capabilities that it needs. With any other one they are the
+    ///   defaults, and no capability is required, unless the binary sets
+    ///   `endpoint_tables` and `require` in the network of
+    ///   [`Options::driver`] first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Daemon::start`], but for the name of the backend, and
+    /// [`StartError::Driver`] with [`DriverError::BackendWithoutNetwork`] when
+    /// the network is off. The backend is dropped before this returns.
+    pub fn start_with(options: &Options, backend: B) -> Result<Self, StartError> {
+        #[cfg(target_os = "linux")]
+        {
+            Self::over(options, |config, ipc| {
+                EmbeddedDriver::with_ipc_backend(config, ipc, Box::new(SystemClock::new()), backend)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = options;
+            drop(backend);
+            Err(StartError::Unsupported)
+        }
+    }
+
+    /// The start over the driver that `make` builds.
+    #[cfg(target_os = "linux")]
+    fn over(
+        options: &Options,
+        make: impl FnOnce(
+            DriverConfig,
+            IpcConfig,
+        ) -> Result<EmbeddedDriver<SharedTerms, B>, DriverError>,
+    ) -> Result<Self, StartError> {
+        let configs = declared_streams(options)?;
+        let mut driver =
+            make(options.driver, ipc_config(&options.admission)).map_err(|error| match error {
                 // The driver knows the lengths; the path is the daemon's
                 // to name (karyos#1421).
                 DriverError::Sys(karyos_sys::SysError::SocketPath { length, limit }) => {
@@ -643,133 +755,124 @@ impl Daemon {
                 }
                 error => StartError::Driver(error),
             })?;
-            // No client before the start is declared, below: a `Hello`
-            // waits on its connection while probes are answered
-            // (karyos#1356).
-            driver.hold_hellos_until_startup_complete();
-            if options.trace_network {
-                set_network_trace_hooks(&mut driver, options.driver.max_trace_journals);
+        // No client before the start is declared, below: a `Hello`
+        // waits on its connection while probes are answered
+        // (karyos#1356).
+        driver.hold_hellos_until_startup_complete();
+        if options.trace_network {
+            set_network_trace_hooks(&mut driver, options.driver.max_trace_journals);
+        }
+        let mut streams = Vec::with_capacity(configs.len().checked_add(2).unwrap_or(0));
+        let mut aggregates = Vec::new();
+        for (stream, config) in configs {
+            let refused = |error| StartError::Stream { stream, error };
+            if stream.lanes > 1 {
+                // One stream of that many lanes (karyos#1433), each
+                // served with the quantum a network publication's
+                // lanes get: four MTUs.
+                let quantum = u64::from(config.buffer.mtu).saturating_mul(4);
+                let aggregate = driver
+                    .add_aggregate(karyos_driver::AggregateConfig {
+                        stream: config,
+                        quanta: vec![quantum; usize::from(stream.lanes)],
+                    })
+                    .map_err(refused)?;
+                streams.extend(
+                    (0..stream.lanes).filter_map(|lane| aggregate.lane(Lane::try_new(lane).ok()?)),
+                );
+                aggregates.push(aggregate);
+            } else {
+                let handle = driver.add_stream(config).map_err(refused)?;
+                guard(&mut driver, options, stream, handle)?;
+                streams.push(handle);
             }
-            let mut streams = Vec::with_capacity(configs.len().checked_add(2).unwrap_or(0));
-            let mut aggregates = Vec::new();
-            for (stream, config) in configs {
-                let refused = |error| StartError::Stream { stream, error };
-                if stream.lanes > 1 {
-                    // One stream of that many lanes (karyos#1433), each
-                    // served with the quantum a network publication's
-                    // lanes get: four MTUs.
-                    let quantum = u64::from(config.buffer.mtu).saturating_mul(4);
-                    let aggregate = driver
-                        .add_aggregate(karyos_driver::AggregateConfig {
-                            stream: config,
-                            quanta: vec![quantum; usize::from(stream.lanes)],
-                        })
-                        .map_err(refused)?;
-                    streams.extend(
-                        (0..stream.lanes)
-                            .filter_map(|lane| aggregate.lane(Lane::try_new(lane).ok()?)),
-                    );
-                    aggregates.push(aggregate);
-                } else {
-                    let handle = driver.add_stream(config).map_err(refused)?;
-                    guard(&mut driver, options, stream, handle)?;
-                    streams.push(handle);
-                }
-            }
-            // This thread drives the conductor from here on, through the
-            // Archive's start and then in `serve`: its spin time is the
-            // driver's `conductor spin time` (M5).
-            let mut idle = BackoffIdle::default()
-                .with_max_sleep(max_sleep(options.driver.network.as_ref()))
-                .with_spin_meter(driver.take_spin_meter());
-            let mut start = StartReport::default();
-            let serving = match &options.archive {
-                Some(archive) => {
-                    // R-CORE-35 (karyos#1356): the Archive's start waits
-                    // for the disk. The duty cycles run here meanwhile, on
-                    // the thread that owns the driver, so a probe is
-                    // answered `starting` and never left in the backlog.
-                    // They admit no client: its `Hello` is held.
-                    //
-                    // They also see the startup deadline pass (karyos#1355,
-                    // owner decision D82): the start fails then, and does
-                    // not wait for the Archive's, which may never end.
-                    let mut missed = None;
-                    let started = crate::daemon_archive::DaemonArchive::start(
-                        driver,
-                        &options.terms,
-                        archive,
-                        |driver| {
-                            let work = driver.do_work().unwrap_or_else(|error| {
-                                start.cycle_error = Some(error);
-                                0
-                            });
-                            if driver.readiness()
-                                == Readiness::Failed(FailedReason::StartupDeadline)
-                            {
-                                missed = Some(driver.uptime());
-                                return ControlFlow::Break(());
-                            }
-                            idle.idle(work);
-                            ControlFlow::Continue(())
-                        },
-                    );
-                    let (archive, control) = match (started, missed) {
-                        (Ok(started), _) => started,
-                        (
-                            Err(crate::daemon_archive::ArchiveStartError::Abandoned { during }),
-                            Some(elapsed),
-                        ) => {
-                            return Err(StartError::StartupDeadline {
-                                elapsed,
-                                timeout: options.driver.startup_timeout,
-                                cycle_error: start.cycle_error,
-                                during: Some(during),
-                            });
+        }
+        // This thread drives the conductor from here on, through the
+        // Archive's start and then in `serve`: its spin time is the
+        // driver's `conductor spin time` (M5).
+        let mut idle = BackoffIdle::default()
+            .with_max_sleep(max_sleep(options.driver.network.as_ref()))
+            .with_spin_meter(driver.take_spin_meter());
+        let mut start = StartReport::default();
+        let serving = match &options.archive {
+            Some(archive) => {
+                // R-CORE-35 (karyos#1356): the Archive's start waits
+                // for the disk. The duty cycles run here meanwhile, on
+                // the thread that owns the driver, so a probe is
+                // answered `starting` and never left in the backlog.
+                // They admit no client: its `Hello` is held.
+                //
+                // They also see the startup deadline pass (karyos#1355,
+                // owner decision D82): the start fails then, and does
+                // not wait for the Archive's, which may never end.
+                let mut missed = None;
+                let started = crate::daemon_archive::DaemonArchive::start(
+                    driver,
+                    &options.terms,
+                    archive,
+                    |driver| {
+                        let work = driver.do_work().unwrap_or_else(|error| {
+                            start.cycle_error = Some(error);
+                            0
+                        });
+                        if driver.readiness() == Readiness::Failed(FailedReason::StartupDeadline) {
+                            missed = Some(driver.uptime());
+                            return ControlFlow::Break(());
                         }
-                        (Err(error), _) => return Err(StartError::Archive(error)),
-                    };
-                    streams.extend(control);
-                    Serving::Archive(Box::new(archive))
-                }
-                None => Serving::Plain(Box::new(driver)),
-            };
-            let mut daemon = Self {
-                serving,
-                streams,
-                aggregates,
-                linger: options.shutdown_linger,
-                idle,
-                start,
-                last_error: None,
-                logged: Vec::new(),
-                next_check: Instant::now(),
-            };
-            // R-CORE-35: the configured streams, their guards and the
-            // Archive exist, so a probe may now report ready. Past the
-            // driver's startup deadline it reports failed for good, and a
-            // daemon whose probe says failed must not serve (karyos#1355,
-            // owner decision D82): the start fails. This is where a start
-            // with no Archive finds its deadline missed, and one whose
-            // Archive started between the last duty cycle and here.
-            // Dropping the daemon stops the Archive and closes the socket
-            // with every `Hello` held for the start, before a duty cycle
-            // could admit one.
-            if !daemon.driver_mut().startup_complete() {
-                return Err(StartError::StartupDeadline {
-                    elapsed: daemon.driver_mut().uptime(),
-                    timeout: options.driver.startup_timeout,
-                    cycle_error: daemon.start.cycle_error,
-                    during: None,
-                });
+                        idle.idle(work);
+                        ControlFlow::Continue(())
+                    },
+                );
+                let (archive, control) = match (started, missed) {
+                    (Ok(started), _) => started,
+                    (
+                        Err(crate::daemon_archive::ArchiveStartError::Abandoned { during }),
+                        Some(elapsed),
+                    ) => {
+                        return Err(StartError::StartupDeadline {
+                            elapsed,
+                            timeout: options.driver.startup_timeout,
+                            cycle_error: start.cycle_error,
+                            during: Some(during),
+                        });
+                    }
+                    (Err(error), _) => return Err(StartError::Archive(error)),
+                };
+                streams.extend(control);
+                Serving::Archive(Box::new(archive))
             }
-            Ok(daemon)
+            None => Serving::Plain(Box::new(driver)),
+        };
+        let mut daemon = Self {
+            serving,
+            streams,
+            aggregates,
+            linger: options.shutdown_linger,
+            idle,
+            start,
+            last_error: None,
+            logged: Vec::new(),
+            next_check: Instant::now(),
+        };
+        // R-CORE-35: the configured streams, their guards and the
+        // Archive exist, so a probe may now report ready. Past the
+        // driver's startup deadline it reports failed for good, and a
+        // daemon whose probe says failed must not serve (karyos#1355,
+        // owner decision D82): the start fails. This is where a start
+        // with no Archive finds its deadline missed, and one whose
+        // Archive started between the last duty cycle and here.
+        // Dropping the daemon stops the Archive and closes the socket
+        // with every `Hello` held for the start, before a duty cycle
+        // could admit one.
+        if !daemon.driver_mut().startup_complete() {
+            return Err(StartError::StartupDeadline {
+                elapsed: daemon.driver_mut().uptime(),
+                timeout: options.driver.startup_timeout,
+                cycle_error: daemon.start.cycle_error,
+                during: None,
+            });
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = options;
-            Err(StartError::Unsupported)
-        }
+        Ok(daemon)
     }
 
     /// Logs the start with the daemon's settings, once a subscriber is
@@ -826,9 +929,9 @@ impl Daemon {
 }
 
 #[cfg(target_os = "linux")]
-impl Daemon {
+impl<B: Backend> Daemon<B> {
     /// The driver.
-    fn driver(&self) -> &EmbeddedDriver<SharedTerms> {
+    fn driver(&self) -> &EmbeddedDriver<SharedTerms, B> {
         match &self.serving {
             Serving::Plain(driver) => driver,
             Serving::Archive(archive) => archive.driver(),
@@ -836,7 +939,7 @@ impl Daemon {
     }
 
     /// The driver, mutably.
-    fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms> {
+    fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms, B> {
         match &mut self.serving {
             Serving::Plain(driver) => driver,
             Serving::Archive(archive) => archive.driver_mut(),

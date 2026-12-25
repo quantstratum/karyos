@@ -62,7 +62,9 @@ use karyos_client::{
 };
 use karyos_driver::embedded::{EmbeddedDriver, StreamHandle};
 use karyos_driver::grant_audit::GrantAudit;
+use karyos_driver::net::DefaultBackend;
 use karyos_driver::{DriverError, StreamConfig};
+use karyos_io::backend::driver::Backend;
 use karyos_sys::log_buffer::{PublicationMode, Role};
 use karyos_sys::term_bytes::SharedTerms;
 
@@ -208,15 +210,26 @@ fn signing(
     })
 }
 
-/// The production host with the daemon's free-space floor in front of it.
-#[derive(Debug)]
-pub struct DaemonHost {
-    inner: DriverHost<SharedTerms>,
+/// The production host with the daemon's free-space floor in front of it. `B`,
+/// the backend of the driver's network, is unstable until R-CORE-26.
+pub struct DaemonHost<B: Backend = DefaultBackend> {
+    inner: DriverHost<SharedTerms, B>,
     dir: PathBuf,
     min_free: u64,
     /// The retention state answer stream (`--archive-control`'s third id,
     /// ADR-0101) and its publication, shared by every answer on it.
     retention: Option<(i32, Arc<Mutex<Responses>>)>,
+}
+
+impl<B: Backend> std::fmt::Debug for DaemonHost<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonHost")
+            .field("inner", &self.inner)
+            .field("dir", &self.dir)
+            .field("min_free", &self.min_free)
+            .field("retention", &self.retention)
+            .finish()
+    }
 }
 
 /// A retention state answer's sink: the daemon's one retention state
@@ -233,20 +246,20 @@ impl ResponseSink for SharedResponses {
     }
 }
 
-impl DaemonHost {
+impl<B: Backend> DaemonHost<B> {
     /// The driver.
     #[must_use]
-    pub fn driver(&self) -> &EmbeddedDriver<SharedTerms> {
+    pub fn driver(&self) -> &EmbeddedDriver<SharedTerms, B> {
         self.inner.driver()
     }
 
     /// The driver, mutably.
-    pub fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms> {
+    pub fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms, B> {
         self.inner.driver_mut()
     }
 }
 
-impl ArchiveHost for DaemonHost {
+impl<B: Backend> ArchiveHost for DaemonHost<B> {
     fn open_recording(
         &mut self,
         request: &StartRecording<'_>,
@@ -546,9 +559,10 @@ impl Requester {
 }
 
 /// The Archive of a running daemon: the control server over the daemon's
-/// driver, and the daemon's own requests.
-pub struct DaemonArchive {
-    server: ControlServer<DaemonHost, Requests, Responses>,
+/// driver, and the daemon's own requests. `B`, the backend of the driver's
+/// network, is unstable until R-CORE-26.
+pub struct DaemonArchive<B: Backend = DefaultBackend> {
+    server: ControlServer<DaemonHost<B>, Requests, Responses>,
     requester: Requester,
     /// The replications this source pushes (ADR-0102).
     replications: crate::daemon_replication::Replications,
@@ -604,7 +618,7 @@ pub struct DaemonArchive {
     trace_past_logged: Vec<(u64, bool)>,
 }
 
-impl std::fmt::Debug for DaemonArchive {
+impl<B: Backend> std::fmt::Debug for DaemonArchive<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonArchive").finish_non_exhaustive()
     }
@@ -665,7 +679,7 @@ fn sealed_at_recovery_text(
     text
 }
 
-impl DaemonArchive {
+impl<B: Backend> DaemonArchive<B> {
     /// Adds the control streams to `driver`, audits their grants, starts
     /// the agent in `options.dir`, and asks for the boot recordings.
     /// Returns the Archive and the control streams, which the daemon
@@ -693,10 +707,10 @@ impl DaemonArchive {
     ///
     /// [`ArchiveStartError`]; the driver is dropped with what it holds.
     pub fn start(
-        mut driver: EmbeddedDriver<SharedTerms>,
+        mut driver: EmbeddedDriver<SharedTerms, B>,
         terms: &TermOptions,
         options: &ArchiveOptions,
-        mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
+        mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms, B>) -> ControlFlow<()>,
     ) -> Result<(Self, Vec<StreamHandle>), ArchiveStartError> {
         let mut configs = control_configs(terms, options)?.into_iter();
         let (Some(requests_config), Some(responses_config)) = (configs.next(), configs.next())
@@ -898,12 +912,12 @@ impl DaemonArchive {
 
     /// The driver.
     #[must_use]
-    pub fn driver(&self) -> &EmbeddedDriver<SharedTerms> {
+    pub fn driver(&self) -> &EmbeddedDriver<SharedTerms, B> {
         self.server.host().driver()
     }
 
     /// The driver, mutably.
-    pub fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms> {
+    pub fn driver_mut(&mut self) -> &mut EmbeddedDriver<SharedTerms, B> {
         self.server.host_mut().driver_mut()
     }
 
@@ -1329,7 +1343,7 @@ impl DaemonArchive {
     /// Stops the agent, finishes every replay that ended, and hands the
     /// driver back.
     #[must_use]
-    pub fn shutdown(self) -> EmbeddedDriver<SharedTerms> {
+    pub fn shutdown(self) -> EmbeddedDriver<SharedTerms, B> {
         let replications = self.replications;
         let replicas = self.replicas;
         let (mut host, stopped) = self.server.shutdown_into_host();
@@ -1775,9 +1789,9 @@ fn log_trace_past(
 /// what `during` says the start was doing then;
 /// [`ArchiveStartError::Agent`] when the thread cannot be created, or when
 /// `start` panicked.
-fn serving_while<T: Send + 'static>(
-    driver: &mut EmbeddedDriver<SharedTerms>,
-    mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms>) -> ControlFlow<()>,
+fn serving_while<B: Backend, T: Send + 'static>(
+    driver: &mut EmbeddedDriver<SharedTerms, B>,
+    mut serve: impl FnMut(&mut EmbeddedDriver<SharedTerms, B>) -> ControlFlow<()>,
     start: impl FnOnce() -> T + Send + 'static,
     during: impl Fn() -> String,
 ) -> Result<T, ArchiveStartError> {

@@ -23,6 +23,8 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::ExitCode;
 
+use crate::config::IoSchema;
+
 /// The name of the output's own schema.
 pub const SCHEMA: &str = "karyos-versions";
 /// The version of the output's own schema.
@@ -74,12 +76,19 @@ pub struct Versions {
     pub features: &'static [&'static str],
 }
 
-/// The versions of this build, from their source constants.
+/// The versions of this build, from their source constants. The backends are
+/// what `karyosd` can select (sockets, on Linux and macOS).
 #[must_use]
 pub fn current() -> Versions {
-    // What this build's daemon can select: the backends its schema
-    // registers (the sockets backend on Linux and macOS).
-    let registered = crate::config::IoSchema::core().names();
+    current_with(&IoSchema::core())
+}
+
+/// [`current`] for a driver binary with backends of its own: a backend of
+/// [`BACKENDS`] is compiled when `schema` registers it, and one of another
+/// name is not listed.
+#[must_use]
+pub fn current_with(schema: &IoSchema) -> Versions {
+    let registered = schema.names();
     Versions {
         core: karyos::CORE_VERSION,
         admission: karyos::PROTOCOL_VERSION,
@@ -175,12 +184,21 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    intercept_with(args, &IoSchema::core())
+}
+
+/// [`intercept`] with the versions of [`current_with`].
+pub fn intercept_with<I, S>(args: I, schema: &IoSchema) -> Option<ExitCode>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if !asked(args) {
         return None;
     }
     let mut out = std::io::stdout().lock();
     let written = out
-        .write_all(current().json().as_bytes())
+        .write_all(current_with(schema).json().as_bytes())
         .and_then(|()| out.flush());
     Some(if written.is_ok() {
         ExitCode::SUCCESS
@@ -271,6 +289,30 @@ mod tests {
             json.contains(r#"{"name":"sockets","compiled":true}"#),
             "{json}"
         );
+    }
+
+    /// With a schema, the backends are those that it registers.
+    #[test]
+    fn a_schema_names_the_compiled_backends() {
+        struct Dpdk;
+        impl crate::config::IoBackend for Dpdk {
+            const NAME: &'static str = "dpdk";
+            type Table = ();
+            fn validate((): &()) -> Result<(), crate::config::TableError> {
+                Ok(())
+            }
+            fn capabilities() -> &'static [&'static str] {
+                &[]
+            }
+        }
+        let mut schema = IoSchema::empty();
+        schema.register::<Dpdk>().unwrap();
+        let versions = current_with(&schema);
+        for backend in versions.backends {
+            assert_eq!(backend.compiled, backend.name == "dpdk", "{backend:?}");
+        }
+        assert_eq!(versions.core, current().core);
+        assert!(!current().backends[4].compiled);
     }
 
     #[test]

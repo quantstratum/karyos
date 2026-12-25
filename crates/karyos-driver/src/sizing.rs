@@ -62,7 +62,7 @@ use crate::embedded::{DriverConfig, StreamConfig};
 pub const EXCLUDED: [&str; 7] = [
     "streams added after start and Archive replay targets: no configuration sets their maximum geometry, so nothing bounds them",
     "the application's and karyosd's own heap, code and thread stacks, except the network trace journal budget",
-    "kernel socket buffers and network receive buffers",
+    "kernel socket buffers and network receive buffers, and all memory of a network backend that is not the default one",
     "the Archive's page cache and recording files",
     "page tables and other kernel memory",
     "the network image lanes and network publications, sized by remote senders and URIs, not by this configuration",
@@ -74,7 +74,7 @@ pub const EXCLUDED: [&str; 7] = [
 /// counted in the bounded figures.
 pub const EXCLUDED_CAPPED: [&str; 6] = [
     "the application's and karyosd's own heap, code and thread stacks, except the network trace journal budget",
-    "kernel socket buffers and network receive buffers",
+    "kernel socket buffers and network receive buffers, and all memory of a network backend that is not the default one",
     "the Archive's page cache and recording files",
     "page tables and other kernel memory",
     "the network image lanes, sized by remote senders within ImageTemplate::storage_budget, not by max_stream_bytes",

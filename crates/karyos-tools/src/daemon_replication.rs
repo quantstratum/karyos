@@ -54,6 +54,7 @@ use karyos_archive::replication::{
 use karyos_client::{ClientPublication, ClientSubscription, MessageLimit, OfferOutcome};
 use karyos_driver::embedded::{AggregateHandle, EmbeddedDriver, StreamHandle};
 use karyos_driver::{AggregateConfig, DriverError};
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::channel::{Destination, Security, UdpConfig};
 use karyos_sys::frame::Lane;
 use karyos_sys::log_buffer::Role;
@@ -468,8 +469,8 @@ impl Replications {
     ///
     /// [`ReplicationStartError::Untrusted`] for any replication without
     /// `trusted_network`, and a refused stream.
-    pub fn start(
-        driver: &mut EmbeddedDriver<SharedTerms>,
+    pub fn start<B: Backend>(
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         terms: &TermOptions,
         options: &[ReplicateOption],
         trusted_network: bool,
@@ -563,10 +564,10 @@ impl Replications {
     }
 
     /// One duty of every replication; returns whether anything moved.
-    pub fn duty(
+    pub fn duty<B: Backend>(
         &mut self,
         agent: &ArchiveHandle,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
     ) -> bool {
         let now = Instant::now();
         let mut worked = false;
@@ -579,7 +580,7 @@ impl Replications {
 
     /// Removes every forwarding publication; the pair's streams are the
     /// caller's to remove ([`Self::streams`]).
-    pub fn shutdown(self, driver: &mut EmbeddedDriver<SharedTerms>) {
+    pub fn shutdown<B: Backend>(self, driver: &mut EmbeddedDriver<SharedTerms, B>) {
         if !self.replications.is_empty() {
             tracing::info!(counters = ?self.counters, "replications stopped");
         }
@@ -757,10 +758,10 @@ fn encode(
 }
 
 impl Replication {
-    fn duty(
+    fn duty<B: Backend>(
         &mut self,
         agent: &ArchiveHandle,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         next: &mut u64,
         counters: &mut ReplicationCounters,
@@ -809,9 +810,9 @@ impl Replication {
     }
 
     /// Takes the description once the agent answered, then asks.
-    fn described(
+    fn described<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         next: &mut u64,
         counters: &mut ReplicationCounters,
@@ -843,9 +844,9 @@ impl Replication {
 
     /// Asks from the recording's current start, `from`, on a fresh
     /// incarnation.
-    fn ask(
+    fn ask<B: Backend>(
         &mut self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         from: u64,
         next: &mut u64,
         counters: &mut ReplicationCounters,
@@ -914,9 +915,9 @@ impl Replication {
         }
     }
 
-    fn open_forward(
+    fn open_forward<B: Backend>(
         &self,
-        driver: &mut EmbeddedDriver<SharedTerms>,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
         session: i32,
     ) -> Result<(AggregateHandle, ClientPublication<SharedTerms>), DriverError> {
         let mut stream = crate::daemon::stream_config(
@@ -971,10 +972,10 @@ impl Replication {
 
     /// Waits until the agent says the stopped request is gone, discarding
     /// what is left of it on the response stream, then for `at`.
-    fn confirm(
+    fn confirm<B: Backend>(
         &mut self,
         agent: &ArchiveHandle,
-        _driver: &mut EmbeddedDriver<SharedTerms>,
+        _driver: &mut EmbeddedDriver<SharedTerms, B>,
         now: Instant,
         at: Instant,
     ) -> bool {
@@ -1132,7 +1133,11 @@ impl Replication {
     /// from the start once a lost replica is back for [`RECONNECT_SETTLE`]
     /// (ADR-0102 decision 7), and closes the forward publication once
     /// [`FINISHED_WATCH`] passed.
-    fn watch_finished(&mut self, driver: &mut EmbeddedDriver<SharedTerms>, now: Instant) -> bool {
+    fn watch_finished<B: Backend>(
+        &mut self,
+        driver: &mut EmbeddedDriver<SharedTerms, B>,
+        now: Instant,
+    ) -> bool {
         let Some(mut watch) = self.finished else {
             self.phase = Phase::Ended;
             return true;
