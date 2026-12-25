@@ -32,13 +32,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
+pub use crate::backend::driver::{
+    BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, InterfaceSel, Membership,
+    ObservationPoints, Platform, QueueAssignment,
+};
 pub use config::{
-    BufferSize, CapabilitySet, CapabilitySnapshot, ClockInfo, CopyMode, DEFAULT_MAX_BATCH,
-    DEFAULT_MAX_DATAGRAM, DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_MEMORY_CAP,
-    DEFAULT_MULTICAST_TTL, DEFAULT_RECV_BUFFER, DEFAULT_RX_BUDGET_DATAGRAMS, DEFAULT_SEND_BUFFER,
-    DEFAULT_TX_SLOTS, InterfaceSel, MAX_BUFFER_REQUEST, MAX_DATAGRAM, MAX_TABLE_ENTRIES,
-    MAX_TX_SLOTS, MIN_DATAGRAM, Membership, MulticastConfig, ObservationPoints, Platform,
-    Protection, QueueAssignment, SOCKETS_MAX_BATCH, SocketsConfig,
+    DEFAULT_MAX_BATCH, DEFAULT_MAX_DATAGRAM, DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES,
+    DEFAULT_MEMORY_CAP, DEFAULT_MULTICAST_TTL, DEFAULT_RECV_BUFFER, DEFAULT_RX_BUDGET_DATAGRAMS,
+    DEFAULT_SEND_BUFFER, DEFAULT_TX_SLOTS, MAX_BUFFER_REQUEST, MAX_DATAGRAM, MAX_TABLE_ENTRIES,
+    MAX_TX_SLOTS, MIN_DATAGRAM, MulticastConfig, Protection, SOCKETS_MAX_BATCH, SocketsConfig,
 };
 pub use tx::{EtfDrainError, RouteInfo, SocketsFrame, TxCommitment};
 
@@ -46,6 +48,7 @@ use self::rx::RxCore;
 use self::tx::TxCore;
 use super::errqueue::ErrEntry;
 use super::ops::{SocketOps, SocketProbes};
+use crate::backend::driver::{RxHalf, TxHalf};
 use crate::backend::{
     BackendEpoch, Budget, CancelOutcome, CapabilityState, ClaimError, CompletionHandler,
     CompletionOutcome, FlushOutcome, FlushRequest, InstanceId, OpenError, QueueError, RouteError,
@@ -699,6 +702,48 @@ impl<O: SocketOps> TxBackend for SocketsTx<O> {
     }
 }
 
+impl<O: SocketOps> TxHalf for SocketsTx<O> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        &self.snapshot
+    }
+
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+        self.core.add_route(&mut self.ops, destination)
+    }
+
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+        self.core.remove_route(route)
+    }
+
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+        self.core.open_queue(&mut self.ops, config)
+    }
+
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.core.close_queue(&mut self.ops, queue, report)
+    }
+
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        self.core.retry_queue(queue)
+    }
+
+    fn drain_etf(
+        &mut self,
+        queue: TxQueueId,
+        out: &mut [ErrEntry],
+    ) -> Result<usize, EtfDrainError> {
+        self.core.drain_etf(&mut self.ops, queue, out)
+    }
+
+    fn tai_now_ns(&mut self) -> Option<u64> {
+        self.ops.tai_now_ns()
+    }
+}
+
 /// The RX half: the receive buffer and the duplicated descriptor. One
 /// owning agent; `Send`, neither `Sync` nor `Clone` (3.10).
 pub struct SocketsRx<O: SocketOps> {
@@ -761,5 +806,19 @@ impl<O: SocketOps> SocketsRx<O> {
 impl<O: SocketOps> RxBackend for SocketsRx<O> {
     fn poll_rx<H: RxHandler>(&mut self, budget: Budget, handler: &mut H) -> RxOutcome {
         self.core.poll_rx(&mut self.ops, budget, handler)
+    }
+}
+
+impl<O: SocketOps> RxHalf for SocketsRx<O> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        &self.snapshot
+    }
+
+    fn max_datagram(&self) -> u16 {
+        self.core.max_datagram()
+    }
+
+    fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, super::ops::Errno> {
+        self.ops.share_recv()
     }
 }
