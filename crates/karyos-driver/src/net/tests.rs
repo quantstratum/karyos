@@ -11,8 +11,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use karyos_io::sockets::OsSocket;
-use karyos_io::sockets::endpoint::SocketsConfig;
+use karyos_io::backend::driver::EndpointRequest;
 
 use super::NetworkConfig;
 use crate::agents::{AgentCommand, AgentKind, ThreadingMode};
@@ -35,8 +34,8 @@ fn driver(threading: ThreadingMode) -> EmbeddedDriver {
 fn open_endpoint(driver: &mut EmbeddedDriver) {
     let net = driver.net.as_mut().unwrap();
     let (endpoints, links) = net.endpoints_mut();
-    let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let endpoint = endpoints.open(links, loopback, OsSocket::new()).unwrap();
+    let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let endpoint = endpoints.open(links, loopback).unwrap();
     for _ in 0..2000 {
         let _ = driver.do_work().unwrap();
         let net = driver.net.as_mut().unwrap();

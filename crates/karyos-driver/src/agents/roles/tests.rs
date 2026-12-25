@@ -14,7 +14,6 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
 
-use karyos_io::sockets::OsSocket;
 use karyos_io::sockets::endpoint::SocketsConfig;
 use karyos_protocol::network::{
     Alias, ChallengeBlock, Control, Identity, Lanes, MAX_CONTROL_LENGTH, RspSolicit, TermParams,
@@ -24,10 +23,11 @@ use super::super::endpoints::{EndpointEvent, Endpoints};
 use super::super::{
     AgentCommand, AgentConfig, AgentEvent, AgentLinks, EndpointId, NetworkAgents, network_agents,
 };
+use crate::agents::test_backend::{Os, Scripted};
 use crate::sessions::send::Publication;
 
-type Agents = NetworkAgents<OsSocket>;
-type Links = AgentLinks<OsSocket>;
+type Agents = NetworkAgents<Os>;
+type Links = AgentLinks<Os>;
 
 fn loopback() -> SocketsConfig {
     SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -52,9 +52,9 @@ fn identity() -> Identity {
 /// B).
 fn two_endpoints() -> (
     Agents,
-    crate::agents::NetworkHalves<OsSocket>,
+    crate::agents::NetworkHalves<Os>,
     Links,
-    Endpoints<OsSocket>,
+    Endpoints<Os>,
     EndpointId,
     EndpointId,
 ) {
@@ -65,20 +65,25 @@ fn two_endpoints_with(
     config: AgentConfig,
 ) -> (
     Agents,
-    crate::agents::NetworkHalves<OsSocket>,
+    crate::agents::NetworkHalves<Os>,
     Links,
-    Endpoints<OsSocket>,
+    Endpoints<Os>,
     EndpointId,
     EndpointId,
 ) {
-    let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+    let (mut agents, links) = network_agents::<Os>(config).unwrap();
     let mut halves = crate::agents::NetworkHalves::for_agents(&agents);
-    let mut endpoints = Endpoints::new(&config);
+    let mut endpoints = Endpoints::new(&config, Os::default());
     // One at a time: a single event slot holds one answer.
     let open = |agents: &mut Agents,
-                halves: &mut crate::agents::NetworkHalves<OsSocket>,
-                endpoints: &mut Endpoints<OsSocket>| {
-        let id = endpoints.open(&links, loopback(), OsSocket::new()).unwrap();
+                halves: &mut crate::agents::NetworkHalves<Os>,
+                endpoints: &mut Endpoints<Os>| {
+        let id = endpoints
+            .open(
+                &links,
+                karyos_io::backend::driver::EndpointRequest::new(loopback().local),
+            )
+            .unwrap();
         for _ in 0..100 {
             agents.do_work(halves, 0).unwrap();
             let mut opened = false;
@@ -103,10 +108,10 @@ fn two_endpoints_with(
 /// 1 ms per round.
 fn drive<T>(
     agents: &mut Agents,
-    halves: &mut crate::agents::NetworkHalves<OsSocket>,
+    halves: &mut crate::agents::NetworkHalves<Os>,
     links: &Links,
-    endpoints: &mut Endpoints<OsSocket>,
-    mut found: impl FnMut(AgentEvent<OsSocket>) -> Option<T>,
+    endpoints: &mut Endpoints<Os>,
+    mut found: impl FnMut(AgentEvent<Os>) -> Option<T>,
 ) -> T {
     let mut now = 0u64;
     for _ in 0..2000 {
@@ -135,9 +140,9 @@ fn drive<T>(
 /// ring: (endpoint, identity, joins).
 fn created(
     agents: &mut Agents,
-    halves: &mut crate::agents::NetworkHalves<OsSocket>,
+    halves: &mut crate::agents::NetworkHalves<Os>,
     links: &Links,
-    endpoints: &mut Endpoints<OsSocket>,
+    endpoints: &mut Endpoints<Os>,
 ) -> (EndpointId, Identity, Lanes<u64>) {
     let mut now = 0u64;
     for _ in 0..2000 {
@@ -357,7 +362,7 @@ fn a_removing_publication_admits_no_new_receiver() {
         })
     };
     let source: SocketAddr = "10.0.0.9:5000".parse().unwrap();
-    let draining = sender.begin_remove::<OsSocket>(EndpointId(1), alias(), 1, 0);
+    let draining = sender.begin_remove::<Os>(EndpointId(1), alias(), 1, 0);
     assert!(matches!(
         draining,
         AgentEvent::PublicationDraining { found: true, .. }
@@ -928,12 +933,12 @@ fn control_routes_survive_a_reset() {
 fn a_published_alias_is_removed() {
     let (_sender, mut role) = receiver_with(AgentConfig::default());
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let alias = Alias {
         session_id: 5,
         stream_id: 6,
     };
-    let add = AgentCommand::<OsSocket>::AddPublishedAlias {
+    let add = AgentCommand::<Os>::AddPublishedAlias {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         alias,
@@ -944,7 +949,7 @@ fn a_published_alias_is_removed() {
     ));
     assert_eq!(role.published, [(EndpointId(1), alias)]);
     for accepted in [true, false] {
-        let remove = AgentCommand::<OsSocket>::RemovePublishedAlias {
+        let remove = AgentCommand::<Os>::RemovePublishedAlias {
             reply: replies.reserve().unwrap(),
             endpoint: EndpointId(1),
             alias,
@@ -963,9 +968,9 @@ fn a_published_alias_is_removed() {
 fn a_duplicate_subscription_keeps_the_smaller_limit() {
     let (_sender, mut role) = receiver_with(AgentConfig::default());
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     for max_term_length in [1 << 20, 2 << 20, 512 << 10] {
-        let command = AgentCommand::<OsSocket>::AddSubscription {
+        let command = AgentCommand::<Os>::AddSubscription {
             reply: replies.reserve().unwrap(),
             endpoint: EndpointId(1),
             stream_id: 6,
@@ -1423,10 +1428,10 @@ fn a_publication_membership_follows_the_driver_timing() {
     };
     let (mut sender, _receiver) = super::roles(&config).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let endpoint = EndpointId(1);
     let (path, _log) = outbound(endpoint, "10.0.0.9:5000".parse().unwrap());
-    let command = AgentCommand::<OsSocket>::AddPublication {
+    let command = AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(endpoint),
         outbound: path,
@@ -2001,9 +2006,7 @@ fn rttm_probes_measure_bound_paths() {
     assert_eq!(role.probe_paths(0, 6_000_000_000).unwrap(), 1);
     let (request, guard) = take(&mut sender);
     role.images[0].evidence = 20_000_000_000;
-    let _ = role
-        .duty::<OsSocket>(&mut [], &events, 20_000_000_000)
-        .unwrap();
+    let _ = role.duty::<Os>(&mut [], &events, 20_000_000_000).unwrap();
     assert_eq!(role.sessions.paths().live(slot), 0, "the path is lost");
     let mut guard = guard;
     guard.sending(6_000_000_000);
@@ -2084,7 +2087,7 @@ fn rttm_requests_are_reported_and_answered() {
     }));
     let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    let mut halves = vec![(EndpointId(1), Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(EndpointId(1), Half::tx(tx))];
     let source: SocketAddr = "10.0.0.9:5000".parse().unwrap();
     // A REQUEST submitted: its start is the clock before the call.
     let slot = Arc::new(ReportSlot::default());
@@ -2354,10 +2357,7 @@ fn an_sm_never_lowers_its_consumption() {
 struct RepairRig {
     sender: super::SenderRole,
     role: super::ReceiverRole,
-    halves: Vec<(
-        EndpointId,
-        super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
-    )>,
+    halves: Vec<(EndpointId, super::super::Half<Scripted>)>,
     observer: karyos_io::sockets::scripted::ScriptedSocket,
     sent: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// The publishing sides, kept alive with the rig.
@@ -2388,10 +2388,10 @@ impl RepairRig {
         }));
         let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
         let (tx, _rx) = endpoint.split().unwrap();
-        let halves = vec![(EndpointId(1), super::super::Half::Tx(Box::new(tx)))];
+        let halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
         let source = SocketAddr::from(RECEIVER_SOURCE);
         let (replies, _keep) =
-            super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(8).unwrap());
+            super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(8).unwrap());
         let mut logs = Vec::new();
         for alias in aliases {
             let publication = Publication {
@@ -2406,7 +2406,7 @@ impl RepairRig {
                 1,
                 true,
             );
-            let command = AgentCommand::<OsSocket>::AddPublication {
+            let command = AgentCommand::<Os>::AddPublication {
                 reply: replies.reserve().unwrap(),
                 publication,
                 outbound: path,
@@ -2884,7 +2884,7 @@ fn a_confirmed_binding_keeps_the_publication_established() {
     sender.bind(endpoint, receiver, &sm_answer([7, 8], 0), None, 0);
     sender.status(endpoint, receiver, &sm_status([7, 8], 0), 1);
     assert!(sender.sessions.is_established(endpoint, alias()));
-    let mut halves: [(EndpointId, super::Half<karyos_io::sockets::OsSocket>); 0] = [];
+    let mut halves: [(EndpointId, super::Half<Os>); 0] = [];
     sender.duty(&mut halves, 2).unwrap();
     assert!(sender.sessions.is_established(endpoint, alias()));
     assert_eq!(sender.session_counters().reannounced, 0);
@@ -3344,9 +3344,9 @@ fn an_unestablished_guarded_publication_applies_a_close() {
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let cell = Arc::new(AppliedEpoch::new());
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let (path, _log) = outbound(EndpointId(1), "10.0.0.9:5000".parse().unwrap());
-    let command = AgentCommand::<OsSocket>::AddPublication {
+    let command = AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -3369,7 +3369,7 @@ fn an_unestablished_guarded_publication_applies_a_close() {
         Some((_, AgentEvent::PublicationAdded { .. }))
     ));
     let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
-    let _ = sender.duty::<OsSocket>(&mut [], 1).unwrap();
+    let _ = sender.duty::<Os>(&mut [], 1).unwrap();
     assert_eq!(cell.try_read().unwrap().epoch, 3);
 }
 
@@ -3384,10 +3384,10 @@ fn a_publication_takes_its_configured_roles() {
     let add = |roles: Option<PublicationRoles>| {
         let (mut sender, _role) = receiver_with(AgentConfig::default());
         let (replies, _keep) =
-            super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+            super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
         let (path, _log) = outbound(EndpointId(1), "10.0.0.9:5000".parse().unwrap());
         let event = sender
-            .command(AgentCommand::<OsSocket>::AddPublication {
+            .command(AgentCommand::<Os>::AddPublication {
                 reply: replies.reserve().unwrap(),
                 publication: publication(EndpointId(1)),
                 outbound: path,
@@ -3657,7 +3657,7 @@ fn the_sender_serves_a_routed_publication_on_every_path() {
         let instance = InstanceId::new(NonZeroU32::new(id).unwrap());
         let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
         let (tx, _rx) = endpoint.split().unwrap();
-        halves.push((EndpointId(id), Half::Tx(Box::new(tx))));
+        halves.push((EndpointId(id), Half::tx(tx)));
         counts.push(data);
     }
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
@@ -3683,7 +3683,7 @@ fn the_sender_serves_a_routed_publication_on_every_path() {
 fn a_routed_publication_has_a_setup_side_per_path() {
     let (mut sender, _receiver) = super::roles(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let routes = [
         (EndpointId(1), "10.0.0.2:4000".parse().unwrap()),
         (EndpointId(2), "10.0.0.3:4000".parse().unwrap()),
@@ -3695,7 +3695,7 @@ fn a_routed_publication_has_a_setup_side_per_path() {
         1,
         false,
     );
-    let event = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let event = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -3717,7 +3717,7 @@ fn a_routed_publication_has_a_setup_side_per_path() {
         &sender.publications[0]
     ));
     // Removing it (its drained session) ends both paths' SETUP sides.
-    let removed = sender.command(AgentCommand::<OsSocket>::RemoveSenderSession {
+    let removed = sender.command(AgentCommand::<Os>::RemoveSenderSession {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         alias: alias(),
@@ -3763,8 +3763,8 @@ fn an_idle_path_sends_a_path_heartbeat() {
         false,
     );
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
-    let event = sender.command(AgentCommand::<OsSocket>::AddPublication {
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let event = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -3804,7 +3804,7 @@ fn an_idle_path_sends_a_path_heartbeat() {
         let instance = InstanceId::new(NonZeroU32::new(id).unwrap());
         let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
         let (tx, _rx) = endpoint.split().unwrap();
-        halves.push((EndpointId(id), Half::Tx(Box::new(tx))));
+        halves.push((EndpointId(id), Half::tx(tx)));
         beats.push(count);
     }
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
@@ -3843,12 +3843,9 @@ fn an_idle_path_sends_a_path_heartbeat() {
 /// posted to `sender`; returns the event and the log.
 fn add_routed(
     sender: &mut super::SenderRole,
-) -> (
-    Option<AgentEvent<OsSocket>>,
-    super::super::data::testing::TestLog,
-) {
+) -> (Option<AgentEvent<Os>>, super::super::data::testing::TestLog) {
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let routes = [
         (EndpointId(1), "10.0.0.2:4000".parse().unwrap()),
         (EndpointId(2), "10.0.0.3:4000".parse().unwrap()),
@@ -3861,7 +3858,7 @@ fn add_routed(
         true,
     );
     let event = sender
-        .command(AgentCommand::<OsSocket>::AddPublication {
+        .command(AgentCommand::<Os>::AddPublication {
             reply: replies.reserve().unwrap(),
             publication: publication(EndpointId(1)),
             outbound: path,
@@ -3949,8 +3946,8 @@ fn a_refused_path_heartbeat_is_tried_next_cycle() {
         false,
     );
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
-    let event = sender.command(AgentCommand::<OsSocket>::AddPublication {
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
+    let event = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -4000,7 +3997,7 @@ fn a_refused_path_heartbeat_is_tried_next_cycle() {
         let instance = InstanceId::new(NonZeroU32::new(id).unwrap());
         let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
         let (tx, _rx) = endpoint.split().unwrap();
-        halves.push((EndpointId(id), Half::Tx(Box::new(tx))));
+        halves.push((EndpointId(id), Half::tx(tx)));
         beats.push(count);
     }
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
@@ -4391,7 +4388,7 @@ type Headers = std::sync::Arc<std::sync::Mutex<Vec<(u32, i32, u8)>>>;
 /// The header-only DATA frames a scripted endpoint sent, in order, and a
 /// count of its DATA datagrams. Every send is accepted.
 fn header_only_frames() -> (
-    super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
+    super::super::Half<Scripted>,
     Headers,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) {
@@ -4401,7 +4398,7 @@ fn header_only_frames() -> (
 
 /// [`header_only_frames`], with the endpoint's RX half, to reset it.
 fn header_only_endpoint() -> (
-    super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
+    super::super::Half<Scripted>,
     Headers,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     karyos_io::sockets::endpoint::SocketsRx<karyos_io::sockets::scripted::ScriptedSocket>,
@@ -4443,7 +4440,7 @@ fn header_only_endpoint() -> (
     let instance = InstanceId::new(NonZeroU32::new(1).unwrap());
     let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
     let (tx, rx) = endpoint.split().unwrap();
-    (super::super::Half::Tx(Box::new(tx)), frames, data, rx)
+    (super::super::Half::tx(tx), frames, data, rx)
 }
 
 /// SPEC §6: an established single-path lane that sent no DATA for
@@ -4464,9 +4461,9 @@ fn an_idle_lane_sends_a_data_heartbeat_at_its_position() {
     };
     let (mut sender, _receiver) = super::roles(&config).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let (path, mut log) = outbound(EndpointId(1), "10.0.0.9:5000".parse().unwrap());
-    let event = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let event = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -4538,9 +4535,9 @@ fn a_guard_closed_lane_sends_no_heartbeat() {
     word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
     assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let (path, _log) = outbound(EndpointId(1), "10.0.0.9:5000".parse().unwrap());
-    let event = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let event = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -4595,10 +4592,7 @@ fn the_sender_heartbeat_interval_is_bounded() {
 }
 
 /// A scripted half per path, its sends accepted.
-type Halves = Vec<(
-    EndpointId,
-    super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
-)>;
+type Halves = Vec<(EndpointId, super::super::Half<Scripted>)>;
 
 /// The sender of a removed single-path publication added and established
 /// on endpoint 1, its queues opened by a few cycles; the halves.
@@ -4642,7 +4636,7 @@ fn removed_after_opening_full(
 ) {
     let (mut sender, _receiver) = super::roles(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let term = publication(EndpointId(1)).term;
     let (path, _log) = match routes {
         [(endpoint, destination)] => super::super::data::testing::outbound(
@@ -4655,7 +4649,7 @@ fn removed_after_opening_full(
         ),
         _ => super::super::data::testing::outbound_routed(routes, alias(), term, 1, reliable),
     };
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -4684,7 +4678,7 @@ fn removed_after_opening_full(
             sender.closing.push(opened[0]);
         }
     }
-    let removed = sender.command(AgentCommand::<OsSocket>::RemoveSenderSession {
+    let removed = sender.command(AgentCommand::<Os>::RemoveSenderSession {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         alias: alias(),
@@ -4810,7 +4804,7 @@ fn a_removed_publication_with_no_half_closes_nothing() {
     for queue in opened.queues.into_iter().flatten() {
         assert!(tx.claim_tx(queue, 32).is_err(), "gone with the reset");
     }
-    halves.push((endpoint, super::super::Half::Tx(Box::new(tx))));
+    halves.push((endpoint, super::super::Half::tx(tx)));
     let _ = sender.duty(&mut halves, 5).unwrap();
     assert_eq!(sender.counters().removed_closed, 0, "nothing waited");
 }
@@ -4875,7 +4869,7 @@ fn a_move_right_after_the_report_is_added_in_the_cycle_order() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(64).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(64).unwrap());
     let address = |port: u16| SocketAddr::from(([10, 0, 0, 9], port));
     let destinations: Vec<SocketAddr> = (0..u16::try_from(DEFAULT_MAX_DESTINATIONS).unwrap())
         .map(|index| address(5000 + index))
@@ -4915,7 +4909,7 @@ fn a_move_right_after_the_report_is_added_in_the_cycle_order() {
             .0
     };
     outbound.open_destinations(&mut tx, 0);
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound,
@@ -4923,7 +4917,7 @@ fn a_move_right_after_the_report_is_added_in_the_cycle_order() {
         roles: None,
     });
     let change = |sender: &mut super::SenderRole, destination, add| {
-        let answered = sender.command(AgentCommand::<OsSocket>::ChangeDestination {
+        let answered = sender.command(AgentCommand::<Os>::ChangeDestination {
             reply: replies.reserve().unwrap(),
             endpoint: EndpointId(1),
             alias: alias(),
@@ -4942,7 +4936,7 @@ fn a_move_right_after_the_report_is_added_in_the_cycle_order() {
         DestinationChange::Removed
     );
     let mut reported = 0;
-    sender.report_removals(|_: AgentEvent<OsSocket>| {
+    sender.report_removals(|_: AgentEvent<Os>| {
         reported += 1;
         true
     });
@@ -5012,7 +5006,7 @@ fn a_removed_destinations_member_is_released_with_the_ring_full() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(64).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(64).unwrap());
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
     let other: SocketAddr = "10.0.0.9:5001".parse().unwrap();
     let term = publication(EndpointId(1)).term;
@@ -5026,7 +5020,7 @@ fn a_removed_destinations_member_is_released_with_the_ring_full() {
             Some(true),
         )
         .unwrap();
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound,
@@ -5041,7 +5035,7 @@ fn a_removed_destinations_member_is_released_with_the_ring_full() {
             .is_some_and(|membership| membership.live_at(receiver, 2))
     };
     assert!(live(&mut sender), "a member bound to the destination");
-    let removed = sender.command(AgentCommand::<OsSocket>::ChangeDestination {
+    let removed = sender.command(AgentCommand::<Os>::ChangeDestination {
         reply: replies.reserve().unwrap(),
         endpoint: EndpointId(1),
         alias: alias(),
@@ -5060,7 +5054,7 @@ fn a_removed_destinations_member_is_released_with_the_ring_full() {
         ))
     ));
     // The ring is full: nothing is posted.
-    sender.report_removals(|_: AgentEvent<OsSocket>| false);
+    sender.report_removals(|_: AgentEvent<Os>| false);
     assert!(!live(&mut sender), "released though not reported");
     assert!(sender.publications[0].removal_unreported().is_some());
 }
@@ -5080,7 +5074,7 @@ fn a_move_closes_the_old_route_before_opening_the_new_one() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(64).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(64).unwrap());
     let address = |port: u16| SocketAddr::from(([10, 0, 0, 9], port));
     let destinations: Vec<SocketAddr> = (0..u16::try_from(DEFAULT_MAX_DESTINATIONS).unwrap())
         .map(|index| address(5000 + index))
@@ -5102,7 +5096,7 @@ fn a_move_closes_the_old_route_before_opening_the_new_one() {
             Some(true),
         )
         .unwrap();
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound,
@@ -5118,7 +5112,7 @@ fn a_move_closes_the_old_route_before_opening_the_new_one() {
         .unwrap()
         .split()
         .unwrap();
-    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::Tx(Box::new(tx)))];
+    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
     sender.bind(
         EndpointId(1),
         destinations[0],
@@ -5132,27 +5126,26 @@ fn a_move_closes_the_old_route_before_opening_the_new_one() {
     }
     let opened = sender.publications[0].counters();
     assert_eq!(opened.route_failures, 0, "every route opened: {opened:?}");
-    let change =
-        |sender: &mut super::SenderRole, destination, add| match sender.command(AgentCommand::<
-            OsSocket,
-        >::ChangeDestination {
+    let change = |sender: &mut super::SenderRole, destination, add| match sender.command(
+        AgentCommand::<Os>::ChangeDestination {
             reply: replies.reserve().unwrap(),
             endpoint: EndpointId(1),
             alias: alias(),
             registration: 1,
             destination,
             add,
-        }) {
-            Some((_, AgentEvent::DestinationChanged { outcome, .. })) => outcome,
-            other => panic!("{other:?}"),
-        };
+        },
+    ) {
+        Some((_, AgentEvent::DestinationChanged { outcome, .. })) => outcome,
+        other => panic!("{other:?}"),
+    };
     // A cycle: the removal, the duty, the report.
     assert_eq!(
         change(&mut sender, address(5003), false),
         DestinationChange::Removed
     );
     let _ = sender.duty(&mut halves, 4).unwrap();
-    sender.report_removals(|_: AgentEvent<OsSocket>| true);
+    sender.report_removals(|_: AgentEvent<Os>| true);
     // The next cycle: the move, then the duty that closes and opens.
     assert_eq!(
         change(&mut sender, address(6000), true),
@@ -5242,7 +5235,7 @@ fn scripted_endpoint(
     first: &[karyos_io::sockets::ops::SendResult],
     oks: usize,
 ) -> (
-    super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
+    super::super::Half<Scripted>,
     Headers,
     std::sync::Arc<std::sync::atomic::AtomicUsize>,
     karyos_io::sockets::scripted::ScriptedSocket,
@@ -5294,13 +5287,7 @@ fn scripted_endpoint(
     let instance = InstanceId::new(NonZeroU32::new(id).unwrap());
     let endpoint = SocketsEndpoint::open(&loopback(), instance, socket).unwrap();
     let (tx, rx) = endpoint.split().unwrap();
-    (
-        super::super::Half::Tx(Box::new(tx)),
-        frames,
-        data,
-        observer,
-        rx,
-    )
+    (super::super::Half::tx(tx), frames, data, observer, rx)
 }
 
 /// A routed publication on endpoints 1 and 2, bound on both, its first
@@ -5312,10 +5299,7 @@ fn routed_lane(
 ) -> (
     super::SenderRole,
     super::super::data::testing::TestLog,
-    Vec<(
-        EndpointId,
-        super::super::Half<karyos_io::sockets::scripted::ScriptedSocket>,
-    )>,
+    Vec<(EndpointId, super::super::Half<Scripted>)>,
     [Headers; 2],
     [std::sync::Arc<std::sync::atomic::AtomicUsize>; 2],
     karyos_io::sockets::endpoint::SocketsRx<karyos_io::sockets::scripted::ScriptedSocket>,
@@ -5641,7 +5625,7 @@ fn a_left_route_with_its_half_away_bounds_nothing() {
     while report.pop_front().is_some() {}
     let _ = endpoint.reopen(&loopback()).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    halves.push((EndpointId(2), super::super::Half::Tx(Box::new(tx))));
+    halves.push((EndpointId(2), super::super::Half::tx(tx)));
     let back = 7 + 4 * interval;
     let _ = sender.duty(&mut halves, back).unwrap();
     assert_eq!(
@@ -5746,7 +5730,7 @@ fn a_route_back_in_a_new_epoch_but_not_reopened_bounds_nothing() {
     let _ = endpoint.reopen(&loopback()).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
     sender.publications[0].fail_route_open(1, true);
-    halves.push((EndpointId(2), super::super::Half::Tx(Box::new(tx))));
+    halves.push((EndpointId(2), super::super::Half::tx(tx)));
     frames[0].lock().unwrap().clear();
     for step in 1..=3 {
         let _ = sender.duty(&mut halves, 6 + step * interval).unwrap();
@@ -5806,23 +5790,17 @@ fn the_receiver_duty_retries_an_unanswered_solicit() {
     let first = take();
     assert_eq!(first.len(), 1);
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 10 * MS);
-    let _ = receiver
-        .duty::<OsSocket>(&mut [], &sessions, 49 * MS)
-        .unwrap();
+    let _ = receiver.duty::<Os>(&mut [], &sessions, 49 * MS).unwrap();
     assert!(take().is_empty(), "not before 50 ms, DATA sends none");
     let _ = receiver
-        .duty::<OsSocket>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
         .unwrap();
     let second = take();
     assert_eq!(second.len(), 1, "the first retry");
     assert_eq!(second, first, "the entry's nonce");
-    let _ = receiver
-        .duty::<OsSocket>(&mut [], &sessions, 149 * MS)
-        .unwrap();
+    let _ = receiver.duty::<Os>(&mut [], &sessions, 149 * MS).unwrap();
     assert!(take().is_empty());
-    let _ = receiver
-        .duty::<OsSocket>(&mut [], &sessions, 151 * MS)
-        .unwrap();
+    let _ = receiver.duty::<Os>(&mut [], &sessions, 151 * MS).unwrap();
     assert_eq!(take().len(), 1, "the second, 100 ms on");
     assert_eq!(receiver.session_counters().solicit_retries, 2);
 }
@@ -5954,7 +5932,7 @@ fn an_entry_of_another_epoch_is_dropped_and_counted() {
     let _ = endpoint.reopen(&config).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
     assert!(tx.capabilities().epoch > older);
-    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::Tx(Box::new(tx)))];
+    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
     sender.closing.push(super::super::data::Opened {
         endpoint: EndpointId(1),
         epoch: older,
@@ -5997,7 +5975,7 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&AgentConfig::default()).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(64).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(64).unwrap());
     let mut config = SocketsConfig::new("10.0.0.1:7000".parse().unwrap());
     if queue_limit {
         config.max_routes = std::num::NonZeroU16::new(2).unwrap();
@@ -6020,7 +5998,7 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
         })
         .unwrap();
     let epoch = tx.capabilities().epoch;
-    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::Tx(Box::new(tx)))];
+    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
     if routed {
         let (half, _frames, _data, _rx) = header_only_endpoint();
         halves.push((EndpointId(2), half));
@@ -6057,7 +6035,7 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
         }
         (path, log)
     };
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -6112,7 +6090,7 @@ fn limit_after(case: LimitCase) -> (usize, bool) {
     }
     let _ = endpoint.reopen(&config).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    halves.insert(at, (EndpointId(1), super::super::Half::Tx(Box::new(tx))));
+    halves.insert(at, (EndpointId(1), super::super::Half::tx(tx)));
     let before = failures(&sender);
     // Past any open spacing of a multi-destination target.
     for now in [
@@ -6870,9 +6848,9 @@ fn a_draining_publication_purges_its_waiting_announces() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&config).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(4).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(4).unwrap());
     let (path, _log) = outbound(EndpointId(1), "10.0.0.9:5000".parse().unwrap());
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound: path,
@@ -6903,7 +6881,7 @@ fn a_draining_publication_purges_its_waiting_announces() {
         let _ = sender.send_or_wait(&mut halves, EndpointId(1), at(port), &announce);
     }
     assert!(sender.routes[slot].routes.waiting() > 0, "some wait");
-    let _ = sender.begin_remove::<OsSocket>(EndpointId(1), alias(), 1, 0);
+    let _ = sender.begin_remove::<Os>(EndpointId(1), alias(), 1, 0);
     assert_eq!(sender.routes[slot].routes.waiting(), 0, "purged");
     sender.routes[slot].routes.hold_closes = false;
 }
@@ -6994,12 +6972,12 @@ fn a_refused_open_counts_an_endpoint_limit_and_waits_its_spacing() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&config).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(8).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(8).unwrap());
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
     let term = publication(EndpointId(1)).term;
     let (outbound, _log) =
         super::super::data::testing::outbound(EndpointId(1), alias(), receiver, term, 1, false);
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound,
@@ -7012,7 +6990,7 @@ fn a_refused_open_counts_an_endpoint_limit_and_waits_its_spacing() {
         .unwrap()
         .split()
         .unwrap();
-    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::Tx(Box::new(tx)))];
+    let mut halves: Halves = vec![(EndpointId(1), super::super::Half::tx(tx))];
     sender.bind(EndpointId(1), receiver, &sm_answer([7, 8], 0), None, 0);
     sender.status(EndpointId(1), receiver, &sm_status([7, 8], 0), 1);
     // Many cycles within one spacing: one try.
@@ -7045,12 +7023,12 @@ fn a_limited_open_is_reported_once_and_ends_at_the_open() {
     let (mut sender, _receiver) =
         super::roles::<karyos_sys::term_bytes::HeapTerms>(&config).unwrap();
     let (replies, _keep) =
-        super::ring::ring::<AgentEvent<OsSocket>>(std::num::NonZeroUsize::new(8).unwrap());
+        super::ring::ring::<AgentEvent<Os>>(std::num::NonZeroUsize::new(8).unwrap());
     let receiver: SocketAddr = "10.0.0.9:5000".parse().unwrap();
     let term = publication(EndpointId(1)).term;
     let (outbound, _log) =
         super::super::data::testing::outbound(EndpointId(1), alias(), receiver, term, 1, false);
-    let _ = sender.command(AgentCommand::<OsSocket>::AddPublication {
+    let _ = sender.command(AgentCommand::<Os>::AddPublication {
         reply: replies.reserve().unwrap(),
         publication: publication(EndpointId(1)),
         outbound,
@@ -7065,7 +7043,7 @@ fn a_limited_open_is_reported_once_and_ends_at_the_open() {
             .unwrap()
             .split()
             .unwrap();
-        super::super::Half::Tx(Box::new(tx))
+        super::super::Half::tx(tx)
     };
     let mut halves: Halves = vec![(EndpointId(1), half(4, 1))];
     sender.bind(EndpointId(1), receiver, &sm_answer([7, 8], 0), None, 0);
@@ -7073,7 +7051,7 @@ fn a_limited_open_is_reported_once_and_ends_at_the_open() {
     let mut reported = Vec::new();
     let mut run = |sender: &mut super::SenderRole, halves: &mut Halves, now: u64| {
         let _ = sender.duty(halves, now).unwrap();
-        sender.report_limits(|event: AgentEvent<OsSocket>| {
+        sender.report_limits(|event: AgentEvent<Os>| {
             if let AgentEvent::PublicationLimit { limit, .. } = event {
                 reported.push(limit);
             }
@@ -7129,7 +7107,7 @@ fn solicits_leave_from_the_control_endpoint() {
     receiver.inject_data(&sessions, EndpointId(1), source, alias(), &bytes, 1);
     assert_eq!(from(), [EndpointId(9)], "the first");
     let _ = receiver
-        .duty::<OsSocket>(&mut [], &sessions, 50 * MS + 1)
+        .duty::<Os>(&mut [], &sessions, 50 * MS + 1)
         .unwrap();
     assert_eq!(from(), [EndpointId(9)], "the retry");
     // Unmapped: from the DATA's endpoint, as before.
@@ -7439,7 +7417,7 @@ fn the_sender_sends_a_sealed_receiver_control_only_sealed() {
     }
     let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    let mut halves = vec![(EndpointId(1), Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(EndpointId(1), Half::tx(tx))];
     let pair = crate::wire_keys::parse(
         "9-1.key",
         b"format=karyos-wire-key-v1\nkey_id=9\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=2222222222222222222222222222222222222222222222222222222222222222\nreceiver_id=66\npublisher_id=5\n",
@@ -7533,7 +7511,7 @@ fn sender_controls_of_an_authenticated_publication_go_sealed_in_domain_1() {
     }
     let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    let mut halves = vec![(EndpointId(1), Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(EndpointId(1), Half::tx(tx))];
     let channel = crate::wire_keys::parse(
         "3-1.key",
         b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=1111111111111111111111111111111111111111111111111111111111111111\nchannel_id=7\nstream_id=6\n",
@@ -7617,7 +7595,7 @@ fn a_reload_without_the_channel_key_stops_an_authenticated_publication() {
     }
     let endpoint = SocketsEndpoint::open(&loopback(), InstanceId::FIRST, socket).unwrap();
     let (tx, _rx) = endpoint.split().unwrap();
-    let mut halves = vec![(EndpointId(1), Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(EndpointId(1), Half::tx(tx))];
     let channel_text = b"format=karyos-wire-key-v1\nkey_id=3\nfile_epoch=1\npurpose=channel\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=1111111111111111111111111111111111111111111111111111111111111111\nchannel_id=7\nstream_id=6\n";
     let pair_text = b"format=karyos-wire-key-v1\nkey_id=9\nfile_epoch=1\npurpose=pairwise\nprofile_id=1\nnot_before=2026-11-01T00:00:00Z\nnot_after=2027-01-30T00:00:00Z\nsecret=2222222222222222222222222222222222222222222222222222222222222222\nreceiver_id=66\npublisher_id=5\n";
     let parse = |name: &str, text: &[u8]| crate::wire_keys::parse(name, text).unwrap();

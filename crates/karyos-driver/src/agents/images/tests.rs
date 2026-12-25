@@ -14,17 +14,18 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use karyos_io::sockets::OsSocket;
+use karyos_io::backend::driver::EndpointRequest;
 use karyos_io::sockets::endpoint::SocketsConfig;
 use karyos_protocol::network::{Alias, Identity, Lanes, SetupAnnounce, TermParams};
 
 use super::super::endpoints::{EndpointEvent, Endpoints};
 use super::super::{AgentCommand, AgentConfig, AgentLinks, NetworkAgents, network_agents};
 use super::*;
+use crate::agents::test_backend::Os;
 use crate::sessions::send::Publication;
 
-type Agents = NetworkAgents<OsSocket>;
-type Links = AgentLinks<OsSocket>;
+type Agents = NetworkAgents<Os>;
+type Links = AgentLinks<Os>;
 
 const MS: u64 = 1_000_000;
 
@@ -202,13 +203,13 @@ struct Rig {
     /// A second publisher's log, with [`Rig::second_publisher`].
     second: Option<super::super::data::testing::TestLog>,
     agents: Agents,
-    halves: crate::agents::NetworkHalves<OsSocket>,
+    halves: crate::agents::NetworkHalves<Os>,
     links: Links,
-    endpoints: Endpoints<OsSocket>,
+    endpoints: Endpoints<Os>,
     images: ImageTable,
     events: Vec<ImageEvent>,
     /// The network trace events the agents answered (P2.12 step 3).
-    trace_events: Vec<crate::agents::AgentEvent<OsSocket>>,
+    trace_events: Vec<crate::agents::AgentEvent<Os>>,
     now: u64,
     /// The sender agent no longer runs: its publisher is silent, no DATA
     /// and no heartbeat of any kind.
@@ -232,7 +233,7 @@ impl Rig {
         if let Some(tune) = setup.tune {
             tune(&mut config);
         }
-        let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+        let (mut agents, links) = network_agents::<Os>(config).unwrap();
         VIRTUAL_NOW.with(|now| now.set(0));
         agents.sender.role.set_clock(virtual_now);
         agents.receiver.role.set_clock(virtual_now);
@@ -252,7 +253,7 @@ impl Rig {
             agents,
             halves,
             links,
-            endpoints: Endpoints::new(&config),
+            endpoints: Endpoints::new(&config, Os::default()),
             images: ImageTable::new(config.sessions.max_images, setup.template),
             events: Vec::new(),
             now: 0,
@@ -260,17 +261,13 @@ impl Rig {
             sender_stopped: false,
             events_full: false,
         };
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
         // Split over two hosts, this process opens only its own side's
         // endpoint, bound to that side's address.
         let side = setup.two_host.map(|split| split.side);
         let mut open_at = |address: Option<SocketAddr>| {
             rig.endpoints
-                .open(
-                    &rig.links,
-                    address.map_or(loopback, SocketsConfig::new),
-                    OsSocket::new(),
-                )
+                .open(&rig.links, address.map_or(loopback, EndpointRequest::new))
                 .unwrap()
         };
         let a = if side == Some(HostSide::Receiver) {
@@ -283,16 +280,12 @@ impl Rig {
         } else {
             open_at(setup.two_host.map(|split| split.receiver))
         };
-        let control = setup.control_group.then(|| {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        });
-        let solicit = setup.solicit.then(|| {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        });
+        let control = setup
+            .control_group
+            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
+        let solicit = setup
+            .solicit
+            .then(|| rig.endpoints.open(&rig.links, loopback).unwrap());
         let endpoints = if side.is_some() { 1 } else { 2 }
             + usize::from(control.is_some())
             + usize::from(solicit.is_some());
@@ -425,7 +418,7 @@ impl Rig {
         if let Some(tune) = setup.tune {
             tune(&mut config);
         }
-        let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+        let (mut agents, links) = network_agents::<Os>(config).unwrap();
         VIRTUAL_NOW.with(|now| now.set(0));
         agents.sender.role.set_clock(virtual_now);
         agents.receiver.role.set_clock(virtual_now);
@@ -442,7 +435,7 @@ impl Rig {
             agents,
             halves,
             links,
-            endpoints: Endpoints::new(&config),
+            endpoints: Endpoints::new(&config, Os::default()),
             images: ImageTable::new(config.sessions.max_images, setup.template),
             events: Vec::new(),
             now: 0,
@@ -450,12 +443,8 @@ impl Rig {
             sender_stopped: false,
             events_full: false,
         };
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let mut open = || {
-            rig.endpoints
-                .open(&rig.links, loopback, OsSocket::new())
-                .unwrap()
-        };
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let mut open = || rig.endpoints.open(&rig.links, loopback).unwrap();
         let (a, a2, b, b2) = (open(), open(), open(), open());
         let mut opened = 0;
         for _ in 0..100 {
@@ -609,11 +598,8 @@ impl Rig {
         identity: Identity,
         guard: Option<super::super::data::GuardSpec>,
     ) -> EndpointId {
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let a2 = self
-            .endpoints
-            .open(&self.links, loopback, OsSocket::new())
-            .unwrap();
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let a2 = self.endpoints.open(&self.links, loopback).unwrap();
         let mut opened = false;
         for _ in 0..100 {
             self.agents.do_work(&mut self.halves, self.now).unwrap();
@@ -671,11 +657,8 @@ impl Rig {
         announce: SetupAnnounce,
         joins: Option<Lanes<u64>>,
     ) -> EndpointId {
-        let loopback = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-        let b2 = self
-            .endpoints
-            .open(&self.links, loopback, OsSocket::new())
-            .unwrap();
+        let loopback = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let b2 = self.endpoints.open(&self.links, loopback).unwrap();
         let mut opened = false;
         for _ in 0..100 {
             self.agents.do_work(&mut self.halves, self.now).unwrap();
@@ -693,10 +676,7 @@ impl Rig {
         // Its own control group (karyos#1064), sending to itself as the
         // first path's does.
         let control_group = setup.control_group.then(|| {
-            let control = self
-                .endpoints
-                .open(&self.links, loopback, OsSocket::new())
-                .unwrap();
+            let control = self.endpoints.open(&self.links, loopback).unwrap();
             let mut opened = false;
             for _ in 0..100 {
                 self.agents.do_work(&mut self.halves, self.now).unwrap();
@@ -7608,7 +7588,7 @@ fn an_authenticated_images_rttm_request_leaves_the_duty_cycle_sealed() {
     };
     assert!(seal.is_some(), "it carries the image's sealer");
     let on = EndpointId(77);
-    let mut halves = vec![(on, super::super::Half::Tx(Box::new(tx)))];
+    let mut halves = vec![(on, super::super::Half::tx(tx))];
     auth.rig
         .agents
         .receiver
@@ -10844,7 +10824,7 @@ fn an_ack_is_checked_against_each_lanes_start_and_submitted_high() {
         "{sender:?}"
     );
     let mut posted = Vec::new();
-    role.report_aborts::<OsSocket>(|event| {
+    role.report_aborts::<Os>(|event| {
         posted.push(event);
         true
     });

@@ -25,19 +25,18 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 
+use karyos_io::backend::driver::{Backend, TxHalf};
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
     TxBackend, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
 };
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, Left, Staged};
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
 
 use super::super::repair::RouteRepairCounts;
-use super::super::{AgentError, AgentKind, EndpointId, Half};
+use super::super::{AgentError, AgentKind, EndpointId, Half, TxOf};
 use super::removal::{EosSent, RemovalStep};
 use super::{
     Limit, Outbound, OutboundError, STAGED_PER_LANE, TxDemand, align_frame, messages_started,
@@ -572,13 +571,13 @@ impl Routed {
 }
 
 /// The agent's TX halves lent to the routed sender, one route at a time.
-struct HalfRoutes<'a, O: SocketOps> {
-    halves: &'a mut [(EndpointId, Half<O>)],
+struct HalfRoutes<'a, B: Backend> {
+    halves: &'a mut [(EndpointId, Half<B>)],
     endpoints: [Option<EndpointId>; MAX_ROUTES],
 }
 
-impl<O: SocketOps> Routes for HalfRoutes<'_, O> {
-    type Backend = Box<SocketsTx<O>>;
+impl<B: Backend> Routes for HalfRoutes<'_, B> {
+    type Backend = TxOf<B>;
 
     fn route(&mut self, route: usize) -> Option<&mut Self::Backend> {
         let endpoint = self.endpoints.get(route).copied().flatten()?;
@@ -1033,17 +1032,16 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// half in `halves` that is open at its epoch, not resetting and in the
     /// live set, within `budget`, which it spends, at `now`. Returns the
     /// heads submitted; 0 on one path (see [`Outbound::serve_repair`]).
-    pub fn serve_repair_routes<O: SocketOps>(
+    pub fn serve_repair_routes<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         budget: &mut RepairBudget,
         now: u64,
     ) -> u32 {
         let Some(routed) = self.routed.as_deref() else {
             return 0;
         };
-        let mut routes: [Option<&mut Box<SocketsTx<O>>>; MAX_ROUTES] =
-            std::array::from_fn(|_| None);
+        let mut routes: [Option<&mut TxOf<B>>; MAX_ROUTES] = std::array::from_fn(|_| None);
         for (held, half) in halves.iter_mut() {
             let Half::Tx(tx) = half else {
                 continue;
@@ -1088,9 +1086,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// half), resetting or out of the live set neither holds the drain nor
     /// gets the EOS; one that comes back during the linger gets the repeats.
     /// The EOS counts as sent once one path submitted it.
-    pub(crate) fn serve_removal_routes<O: SocketOps>(
+    pub(crate) fn serve_removal_routes<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
     ) -> RemovalStep {
         if self.routed.is_none() {
@@ -1126,7 +1124,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
 
     /// The routes that can send now, by route: those whose endpoint's TX
     /// half is held, live in its epoch.
-    fn sending_routes<O: SocketOps>(&self, halves: &[(EndpointId, Half<O>)]) -> [bool; MAX_ROUTES] {
+    fn sending_routes<B: Backend>(&self, halves: &[(EndpointId, Half<B>)]) -> [bool; MAX_ROUTES] {
         let mut sending = [false; MAX_ROUTES];
         let Some(routed) = self.routed.as_deref() else {
             return sending;
@@ -1156,9 +1154,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// still keeps each path's binding live (RP-3); this frame is what tells an image where the lane stands, so
     /// a tail lost on every path shows. None while the publication is
     /// removed (its EOS replaces them). Returns the frames submitted.
-    pub(crate) fn serve_routed_heartbeats<O: SocketOps>(
+    pub(crate) fn serve_routed_heartbeats<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         now: u64,
         interval: u64,
     ) -> Option<u32> {
@@ -1247,9 +1245,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     }
 
     /// Sends `lane`'s EOS at `seal` on every `sending` route's lane queue.
-    fn send_eos_routes<O: SocketOps>(
+    fn send_eos_routes<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         sending: &[bool; MAX_ROUTES],
         lane: usize,
         seal: u64,
@@ -1302,11 +1300,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// epoch, and one refused for an endpoint limit counts in
     /// `endpoint_limits` (karyos#859). Returns whether at least one route
     /// is open.
-    fn open_routes<O: SocketOps>(
-        &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
-        now: u64,
-    ) -> bool {
+    fn open_routes<B: Backend>(&mut self, halves: &mut [(EndpointId, Half<B>)], now: u64) -> bool {
         let spacing = self.open_spacing;
         let Some(routed) = self.routed.as_deref_mut() else {
             return false;
@@ -1478,9 +1472,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
 
     /// Stages `lane`'s committed frames on every route with room, each read
     /// once (module docs). Returns the datagrams read.
-    fn stage_routes<O: SocketOps>(
+    fn stage_routes<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         lane: usize,
         limit: Limit,
         now: u64,
@@ -1523,7 +1517,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             // and room. A frame is read only once a route holds a claimed
             // frame for it, so with no route to take it, it waits, as on one
             // path; it is never read and lost (#321 review).
-            let mut frames: [Option<<Box<SocketsTx<O>> as TxBackend>::Frame<'_>>; MAX_ROUTES] =
+            let mut frames: [Option<<TxOf<B> as TxBackend>::Frame<'_>>; MAX_ROUTES] =
                 std::array::from_fn(|_| None);
             for (held, half) in halves.iter_mut() {
                 let Half::Tx(tx) = half else {
@@ -1725,9 +1719,9 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub fn serve_routes<O: SocketOps>(
+    pub fn serve_routes<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         budget: Budget,
         consumption: Option<&[u64]>,
         now: u64,

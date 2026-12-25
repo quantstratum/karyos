@@ -37,7 +37,7 @@ use crate::wire_enc::{
     quiesced,
 };
 use crate::wire_keys::KeyFile;
-use karyos_io::sockets::ops::SocketOps;
+use karyos_io::backend::driver::Backend;
 use std::net::SocketAddr;
 
 /// How many fresh challenges of one receiver boot may re-key a binding
@@ -1654,9 +1654,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// not at all: an ANNOUNCE as it is, an ANSWER as an ENC ANSWER stating
     /// the session's epochs (section 6a). `None` for a publication that is
     /// not encrypted, which takes its own path; never a bare SETUP.
-    pub(super) fn send_enc_setup<O: SocketOps>(
+    pub(super) fn send_enc_setup<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,
@@ -1693,9 +1693,9 @@ impl<T: StreamTerms> SenderRole<T> {
     /// Sends a sender control (PATH_HB, ERR, RTTM REPLY) of an encrypted
     /// publication sealed in domain 1 by its session sealer, or not at all
     /// while it has none. `None` for a publication that is not encrypted.
-    pub(super) fn send_enc_sender_control<O: SocketOps>(
+    pub(super) fn send_enc_sender_control<B: Backend>(
         &mut self,
-        halves: &mut [(EndpointId, Half<O>)],
+        halves: &mut [(EndpointId, Half<B>)],
         endpoint: EndpointId,
         destination: SocketAddr,
         control: &Control,

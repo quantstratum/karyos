@@ -43,6 +43,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use karyos_io::backend::driver::{Backend, RxHalf};
 use karyos_protocol::network::encrypted::{EncAnswer, EncSetup, decode_setup};
 use karyos_protocol::network::{
     Alias, ChallengeBlock, Control, Datagram, Identity, RspSolicit, RttmKind, TermParams, classify,
@@ -2683,7 +2684,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// path, once per endpoint and epoch: duplicates the descriptor per
     /// shard and starts the threads. When none can start, the role keeps
     /// receiving the endpoint itself.
-    pub(in crate::agents) fn enc_shards_start<X: karyos_io::backend::driver::RxHalf>(
+    pub(in crate::agents) fn enc_shards_start<X: RxHalf>(
         &mut self,
         endpoint: EndpointId,
         rx: &X,
@@ -2765,9 +2766,9 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// rings is decided before the set goes; the role then receives the
     /// endpoint itself. Then the clock is published, and the snapshots
     /// when they changed.
-    pub(in crate::agents) fn enc_shards_tend<O: karyos_io::sockets::ops::SocketOps>(
+    pub(in crate::agents) fn enc_shards_tend<B: Backend>(
         &mut self,
-        halves: &[(EndpointId, crate::agents::Half<O>)],
+        halves: &[(EndpointId, crate::agents::Half<B>)],
         sessions: &SessionEnd<T>,
         now: u64,
     ) {

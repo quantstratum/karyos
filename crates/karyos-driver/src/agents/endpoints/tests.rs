@@ -17,11 +17,14 @@ use std::num::NonZeroU16;
 use karyos_io::backend::{
     Authority, Commit, SenderToken, TxBackend, TxFrame, TxOptions, TxQueueConfig,
 };
-use karyos_io::sockets::endpoint::CapabilitySet;
+use karyos_io::sockets::endpoint::{CapabilitySet, SocketsConfig, SocketsEndpoint};
 use karyos_io::sockets::scripted::ScriptedSocket;
 
-use super::super::{AgentRunner, NetworkHalves, ThreadingMode, YieldThenSleep, network_agents};
+use super::super::{
+    AgentRunner, Half, NetworkHalves, ThreadingMode, YieldThenSleep, network_agents,
+};
 use super::*;
+use crate::agents::test_backend::{Os, Scripted, scripted};
 
 type S = ScriptedSocket;
 
@@ -29,18 +32,28 @@ fn config() -> SocketsConfig {
     SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)))
 }
 
-fn table(agent_config: &AgentConfig) -> (NetworkAgents<S>, AgentLinks<S>, Endpoints<S>) {
-    let (agents, links) = network_agents::<S>(*agent_config).unwrap();
-    (agents, links, Endpoints::new(agent_config))
+fn request() -> EndpointRequest {
+    EndpointRequest::new(config().local)
+}
+
+fn table(
+    agent_config: &AgentConfig,
+) -> (
+    NetworkAgents<Scripted>,
+    AgentLinks<Scripted>,
+    Endpoints<Scripted>,
+) {
+    let (agents, links) = network_agents::<Scripted>(*agent_config).unwrap();
+    (agents, links, Endpoints::new(agent_config, scripted()))
 }
 
 /// Drives the agents and the table until `want` events arrived (`Returned`
 /// items included).
-fn settle<O: SocketOps>(
-    agents: &mut NetworkAgents<O>,
-    halves: &mut NetworkHalves<O>,
-    links: &AgentLinks<O>,
-    endpoints: &mut Endpoints<O>,
+fn settle<B: Backend>(
+    agents: &mut NetworkAgents<B>,
+    halves: &mut NetworkHalves<B>,
+    links: &AgentLinks<B>,
+    endpoints: &mut Endpoints<B>,
     want: usize,
 ) -> Vec<EndpointEvent> {
     let mut events = Vec::new();
@@ -65,7 +78,7 @@ fn open_reset_and_retire() {
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
 
-    let id = endpoints.open(&links, config(), socket).unwrap();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Opened(id)]
@@ -108,7 +121,7 @@ fn opened_needs_both_answers() {
     let agent_config = AgentConfig::default();
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
-    let id = endpoints.open(&links, config(), S::new()).unwrap();
+    let id = endpoints.open_over(&links, request(), S::new()).unwrap();
     let mut events = Vec::new();
     agents.sender.do_work(&mut halves.sender, 0).unwrap();
     endpoints.poll(&links, 0, |event| events.push(event), |_| {});
@@ -135,7 +148,7 @@ fn a_refused_open_leaves_nothing_behind() {
     let observer = failing.observer();
     failing.push_open(Err(OpenError::Retired));
     assert_eq!(
-        endpoints.open(&links, config(), failing),
+        endpoints.open_over(&links, request(), failing),
         Err(EndpointError::Open(OpenError::Retired))
     );
     assert_eq!(observer.live_descriptors(), 0);
@@ -149,18 +162,18 @@ fn a_refused_open_leaves_nothing_behind() {
         let busy = S::new();
         let observer = busy.observer();
         assert_eq!(
-            endpoints.open(&links, config(), busy),
+            endpoints.open_over(&links, request(), busy),
             Err(EndpointError::Agent(AgentError::Busy(link.kind())))
         );
         assert_eq!(observer.open_calls(), 0, "{:?}", link.kind());
         while link.take_event().is_some() {}
     }
 
-    let first = endpoints.open(&links, config(), S::new()).unwrap();
+    let first = endpoints.open_over(&links, request(), S::new()).unwrap();
     let full = S::new();
     let observer = full.observer();
     assert_eq!(
-        endpoints.open(&links, config(), full),
+        endpoints.open_over(&links, request(), full),
         Err(EndpointError::TableFull)
     );
     assert_eq!(observer.open_calls(), 0);
@@ -180,13 +193,13 @@ fn refused_halves_fail_the_endpoint_once() {
         max_endpoints: 1,
         ..AgentConfig::default()
     };
-    let (mut agents, links) = network_agents::<S>(small).unwrap();
+    let (mut agents, links) = network_agents::<Scripted>(small).unwrap();
     let mut halves = NetworkHalves::for_agents(&agents);
-    let mut endpoints = Endpoints::new(&AgentConfig::default());
-    let first = endpoints.open(&links, config(), S::new()).unwrap();
+    let mut endpoints = Endpoints::new(&AgentConfig::default(), scripted());
+    let first = endpoints.open_over(&links, request(), S::new()).unwrap();
     let socket = S::new();
     let observer = socket.observer();
-    let second = endpoints.open(&links, config(), socket).unwrap();
+    let second = endpoints.open_over(&links, request(), socket).unwrap();
     // Events of different endpoints come in no particular order.
     let events = settle(&mut agents, &mut halves, &links, &mut endpoints, 2);
     assert_eq!(events.len(), 2);
@@ -205,7 +218,7 @@ fn refused_halves_fail_the_endpoint_once() {
 /// Review M4: an agent refuses the other agent's half.
 #[test]
 fn an_agent_refuses_the_wrong_half() {
-    let (mut agents, links) = network_agents::<S>(AgentConfig::default()).unwrap();
+    let (mut agents, links) = network_agents::<Scripted>(AgentConfig::default()).unwrap();
     let mut halves = NetworkHalves::for_agents(&agents);
     let endpoint = SocketsEndpoint::open(&config(), InstanceId::FIRST, S::new()).unwrap();
     let (tx, rx) = endpoint.split().unwrap();
@@ -214,7 +227,7 @@ fn an_agent_refuses_the_wrong_half() {
         .post(|reply| AgentCommand::Attach {
             reply,
             endpoint: EndpointId(9),
-            half: Half::Rx(Box::new(rx)),
+            seat: HalfSeat::Rx(Box::new(rx)),
         })
         .unwrap();
     links
@@ -222,7 +235,7 @@ fn an_agent_refuses_the_wrong_half() {
         .post(|reply| AgentCommand::Attach {
             reply,
             endpoint: EndpointId(9),
-            half: Half::Tx(Box::new(tx)),
+            seat: HalfSeat::Tx(Box::new(tx)),
         })
         .unwrap();
     agents.do_work(&mut halves, 0).unwrap();
@@ -238,8 +251,9 @@ fn an_agent_refuses_the_wrong_half() {
 /// drained over several calls, every item reported.
 #[test]
 fn a_reset_drains_every_returned_item() {
-    let endpoint = SocketsEndpoint::open(&config(), InstanceId::FIRST, S::new()).unwrap();
-    let (mut tx, rx) = endpoint.split().unwrap();
+    let mut backend = scripted();
+    let (mut endpoint, seats) = backend.open(&request(), InstanceId::FIRST).unwrap();
+    let (mut tx, rx) = (seats.tx, seats.rx);
     let route = tx
         .add_route(SocketAddr::from(([127, 0, 0, 1], 40_000)))
         .unwrap();
@@ -262,14 +276,16 @@ fn a_reset_drains_every_returned_item() {
             })
             .unwrap();
     }
-    let mut endpoint = SocketsEndpoint::join(tx, rx).unwrap();
+    backend.join(&mut endpoint, tx, rx).unwrap();
     let mut report = TxReport::new();
     let mut events = Vec::new();
-    let returned =
-        Endpoints::<S>::drain_reset(&mut endpoint, &mut report, EndpointId(1), &mut |event| {
-            events.push(event);
-        })
-        .unwrap();
+    let returned = Endpoints::<Scripted>::drain(
+        &mut report,
+        EndpointId(1),
+        &mut |event| events.push(event),
+        |report| backend.reset(&mut endpoint, report),
+    )
+    .unwrap();
     assert_eq!(returned, 150);
     assert_eq!(
         events
@@ -296,7 +312,7 @@ fn a_stop_reclaims_every_endpoint() {
     let sockets: Vec<S> = (0..3).map(|_| S::new()).collect();
     let observers: Vec<S> = sockets.iter().map(S::observer).collect();
     for socket in sockets {
-        endpoints.open(&links, config(), socket).unwrap();
+        endpoints.open_over(&links, request(), socket).unwrap();
     }
     let mut opened = 0usize;
     for _ in 0..10_000 {
@@ -325,10 +341,10 @@ fn a_stop_reclaims_every_endpoint() {
     }
 }
 
-/// Review P2-2 and M3: halves in flight at the stop are reclaimed by join
-/// and retire too: an `Attach` the agent never read, a `Detached` answer
-/// never polled, and halves the table holds after a reset waiting for ring
-/// room.
+/// Review P2-2 and M3: no descriptor of work in flight at the stop stays
+/// open. An endpoint whose `Detached` answers were never polled retires. Two
+/// others are dropped with seats that no agent opened (ADR-0145 rule 10): one
+/// whose `Attach` was never read, one reopened and waiting for ring room.
 #[test]
 fn a_stop_reclaims_work_in_flight() {
     let agent_config = AgentConfig {
@@ -342,10 +358,10 @@ fn a_stop_reclaims_work_in_flight() {
     let observers: Vec<S> = sockets.iter().map(S::observer).collect();
     let mut sockets = sockets.into_iter();
     let held = endpoints
-        .open(&links, config(), sockets.next().unwrap())
+        .open_over(&links, request(), sockets.next().unwrap())
         .unwrap();
     let detached = endpoints
-        .open(&links, config(), sockets.next().unwrap())
+        .open_over(&links, request(), sockets.next().unwrap())
         .unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 2).len(),
@@ -353,8 +369,8 @@ fn a_stop_reclaims_work_in_flight() {
     );
 
     // `held`: reset; the agents hand the halves back and the table joins,
-    // reopens and splits it, but the sender's command ring is then full
-    // (pings), so the new halves stay in the table.
+    // reopens it, but the sender's command ring is then full
+    // (pings), so the new seats stay in the table.
     endpoints.reset(&links, held).unwrap();
     agents.do_work(&mut halves, 0).unwrap();
     links.sender.ping(1).unwrap();
@@ -370,7 +386,7 @@ fn a_stop_reclaims_work_in_flight() {
     agents.do_work(&mut halves, 0).unwrap();
     // A third endpoint whose `Attach` commands are never read.
     endpoints
-        .open(&links, config(), sockets.next().unwrap())
+        .open_over(&links, request(), sockets.next().unwrap())
         .unwrap();
 
     agents
@@ -385,7 +401,7 @@ fn a_stop_reclaims_work_in_flight() {
         .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
         endpoints.reclaim(&links, &mut agents, halves.take_halves(), |_| {}),
-        3
+        1
     );
     assert!(endpoints.is_empty());
     for observer in observers {
@@ -398,13 +414,12 @@ fn a_stop_reclaims_work_in_flight() {
 /// threads.
 #[test]
 fn a_loopback_endpoint_opens_resets_and_retires() {
-    use karyos_io::sockets::OsSocket;
     let agent_config = AgentConfig::default();
 
-    let (mut agents, links) = network_agents::<OsSocket>(agent_config).unwrap();
+    let (mut agents, links) = network_agents::<Os>(agent_config).unwrap();
     let mut halves = NetworkHalves::for_agents(&agents);
-    let mut endpoints = Endpoints::new(&agent_config);
-    let id = endpoints.open(&links, config(), OsSocket::new()).unwrap();
+    let mut endpoints = Endpoints::new(&agent_config, Os::default());
+    let id = endpoints.open(&links, request()).unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Opened(id)]
@@ -413,7 +428,7 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
     let bound = endpoints.local_address(id).unwrap();
     assert_ne!(bound.port(), 0);
     // The table keeps each epoch's capabilities (M3).
-    let epoch = |endpoints: &Endpoints<OsSocket>| {
+    let epoch = |endpoints: &Endpoints<Os>| {
         let all: Vec<_> = endpoints.capabilities().collect();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, id);
@@ -444,11 +459,11 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
     );
 
     for mode in [ThreadingMode::Dedicated, ThreadingMode::SharedNetwork] {
-        let (agents, links) = network_agents::<OsSocket>(agent_config).unwrap();
-        let mut endpoints = Endpoints::new(&agent_config);
+        let (agents, links) = network_agents::<Os>(agent_config).unwrap();
+        let mut endpoints = Endpoints::new(&agent_config, Os::default());
         let runner =
             AgentRunner::start(mode, agents, agent_config, YieldThenSleep::default).unwrap();
-        let wait = |endpoints: &mut Endpoints<OsSocket>, want: usize| {
+        let wait = |endpoints: &mut Endpoints<Os>, want: usize| {
             let mut events = Vec::new();
             for _ in 0..10_000 {
                 endpoints.poll(&links, 0, |event| events.push(event), |_| {});
@@ -459,7 +474,7 @@ fn a_loopback_endpoint_opens_resets_and_retires() {
             }
             panic!("{mode:?}: only {events:?}");
         };
-        let id = endpoints.open(&links, config(), OsSocket::new()).unwrap();
+        let id = endpoints.open(&links, request()).unwrap();
         assert_eq!(wait(&mut endpoints, 1), [EndpointEvent::Opened(id)]);
         endpoints.reset(&links, id).unwrap();
         assert!(matches!(
@@ -492,7 +507,7 @@ fn a_reset_at_another_address_fails() {
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
-    let id = endpoints.open(&links, config(), socket).unwrap();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Opened(id)]
@@ -527,10 +542,10 @@ fn waiting_to_reopen(
     taken: usize,
     now: u64,
 ) -> (
-    NetworkAgents<S>,
-    NetworkHalves<S>,
-    AgentLinks<S>,
-    Endpoints<S>,
+    NetworkAgents<Scripted>,
+    NetworkHalves<Scripted>,
+    AgentLinks<Scripted>,
+    Endpoints<Scripted>,
     EndpointId,
     S,
 ) {
@@ -539,8 +554,8 @@ fn waiting_to_reopen(
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
-    let fixed = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 41)));
-    let id = endpoints.open(&links, fixed, socket).unwrap();
+    let fixed = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 41)));
+    let id = endpoints.open_over(&links, fixed, socket).unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     for _ in 0..taken {
         observer.push_open(Err(IN_USE));
@@ -601,10 +616,10 @@ fn a_reset_into_a_used_address_fails_after_the_bound() {
 
 /// One duty of the agents and one poll at `now`.
 fn poll_at_once(
-    endpoints: &mut Endpoints<S>,
-    agents: &mut NetworkAgents<S>,
-    halves: &mut NetworkHalves<S>,
-    links: &AgentLinks<S>,
+    endpoints: &mut Endpoints<Scripted>,
+    agents: &mut NetworkAgents<Scripted>,
+    halves: &mut NetworkHalves<Scripted>,
+    links: &AgentLinks<Scripted>,
     now: u64,
 ) -> Vec<EndpointEvent> {
     let mut events = Vec::new();
@@ -662,7 +677,7 @@ fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
         observers.push(socket.observer());
         let at = SocketAddr::from(([127, 0, 0, 1], 100 + port));
         let id = endpoints
-            .open(&links, SocketsConfig::new(at), socket)
+            .open_over(&links, EndpointRequest::new(at), socket)
             .unwrap();
         poll_at(&mut endpoints, &mut agents, &mut halves, &links, 0);
         for _ in 0..200 {
@@ -698,10 +713,10 @@ fn one_poll_tries_one_waiting_endpoint_and_each_gets_its_turn() {
 
 /// An active endpoint at `port` whose every reopen finds its address in use.
 fn never_reopens(
-    endpoints: &mut Endpoints<S>,
-    agents: &mut NetworkAgents<S>,
-    halves: &mut NetworkHalves<S>,
-    links: &AgentLinks<S>,
+    endpoints: &mut Endpoints<Scripted>,
+    agents: &mut NetworkAgents<Scripted>,
+    halves: &mut NetworkHalves<Scripted>,
+    links: &AgentLinks<Scripted>,
     port: u16,
     now: u64,
 ) -> (EndpointId, S) {
@@ -709,7 +724,7 @@ fn never_reopens(
     let observer = socket.observer();
     let at = SocketAddr::from(([127, 0, 0, 1], port));
     let id = endpoints
-        .open(links, SocketsConfig::new(at), socket)
+        .open_over(links, EndpointRequest::new(at), socket)
         .unwrap();
     poll_at(endpoints, agents, halves, links, now);
     for _ in 0..200 {
@@ -953,7 +968,11 @@ fn a_retired_address_is_vacated_for_the_bound() {
     for port in [41, 42, 43] {
         let now = u64::from(port);
         let id = endpoints
-            .open(&links, SocketsConfig::new(at(port)), ScriptedSocket::new())
+            .open_over(
+                &links,
+                EndpointRequest::new(at(port)),
+                ScriptedSocket::new(),
+            )
             .unwrap();
         poll_at(&mut endpoints, &mut agents, &mut halves, &links, now);
         assert!(!endpoints.vacated(at(port), now), "still open");
@@ -969,7 +988,7 @@ fn a_retired_address_is_vacated_for_the_bound() {
     // An endpoint open there again: whoever finds the address in use now
     // does not find a leftover.
     endpoints
-        .open(&links, SocketsConfig::new(at(42)), ScriptedSocket::new())
+        .open_over(&links, EndpointRequest::new(at(42)), ScriptedSocket::new())
         .unwrap();
     assert!(!endpoints.vacated(at(42), 43));
 }
@@ -986,7 +1005,7 @@ fn a_vacated_address_stays_forgotten_after_a_step_back() {
     let waited = endpoints.local_address(id).unwrap();
     let retired = SocketAddr::from(([127, 0, 0, 1], 42));
     let other = endpoints
-        .open(&links, SocketsConfig::new(retired), ScriptedSocket::new())
+        .open_over(&links, EndpointRequest::new(retired), ScriptedSocket::new())
         .unwrap();
     poll_at(&mut endpoints, &mut agents, &mut halves, &links, 100 * SEC);
     endpoints.retire(&links, other).unwrap();
@@ -1031,15 +1050,15 @@ fn requested_resets_back_off_while_the_fault_recurs() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Opened(id)]
     );
-    let reset_at = |endpoints: &mut Endpoints<S>,
-                    agents: &mut NetworkAgents<S>,
-                    halves: &mut NetworkHalves<S>,
+    let reset_at = |endpoints: &mut Endpoints<Scripted>,
+                    agents: &mut NetworkAgents<Scripted>,
+                    halves: &mut NetworkHalves<Scripted>,
                     now| {
         let resets = endpoints.counters().resets;
         endpoints.requested(&links, id, None, now);
@@ -1112,7 +1131,7 @@ fn a_clock_stepped_back_does_not_defer_resets() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     endpoints.requested(&links, id, None, 100 * SEC);
@@ -1130,17 +1149,14 @@ fn a_clock_stepped_back_does_not_defer_resets() {
 #[test]
 fn a_required_capability_refusal_counts_as_missing() {
     use karyos_io::backend::Capability;
-    use karyos_io::sockets::OsSocket;
     let agent_config = AgentConfig::default();
-    let (_agents, links) = network_agents::<OsSocket>(agent_config).unwrap();
-    let mut endpoints = Endpoints::new(&agent_config);
-    let config = SocketsConfig {
-        // The baseline has no UDP segmentation offload.
-        require: CapabilitySet::EMPTY.with(Capability::Gso),
-        ..config()
-    };
+    let (_agents, links) = network_agents::<Os>(agent_config).unwrap();
+    let mut endpoints = Endpoints::new(&agent_config, Os::default());
+    let mut needy = request();
+    // The baseline has no UDP segmentation offload.
+    needy.require = CapabilitySet::EMPTY.with(Capability::Gso);
     assert!(matches!(
-        endpoints.open(&links, config, OsSocket::new()),
+        endpoints.open(&links, needy),
         Err(EndpointError::Open(OpenError::RequiredCapability {
             capability: Capability::Gso,
             ..
@@ -1149,8 +1165,8 @@ fn a_required_capability_refusal_counts_as_missing() {
     assert_eq!(endpoints.missing(), 1);
     assert_eq!(endpoints.capabilities().count(), 0);
     let used = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let taken = SocketsConfig::new(used.local_addr().unwrap());
-    assert!(endpoints.open(&links, taken, OsSocket::new()).is_err());
+    let taken = EndpointRequest::new(used.local_addr().unwrap());
+    assert!(endpoints.open(&links, taken).is_err());
     assert_eq!(endpoints.missing(), 1);
 }
 
@@ -1170,7 +1186,7 @@ fn a_reopen_refused_for_a_required_capability_counts_as_missing() {
             capability: Capability::TxBatch,
             state: CapabilityState::Fallback(Reason::Platform),
         }));
-    let id = endpoints.open(&links, config(), socket).unwrap();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
     assert_eq!(
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1),
         [EndpointEvent::Opened(id)]
@@ -1193,7 +1209,7 @@ fn a_reopen_refused_for_a_required_capability_counts_as_missing() {
 }
 
 /// The current epoch of endpoint `id` in `endpoints`.
-fn epoch_of(endpoints: &Endpoints<S>, id: EndpointId) -> karyos_io::backend::BackendEpoch {
+fn epoch_of(endpoints: &Endpoints<Scripted>, id: EndpointId) -> karyos_io::backend::BackendEpoch {
     endpoints
         .capabilities()
         .find(|(endpoint, _)| *endpoint == id)
@@ -1203,10 +1219,10 @@ fn epoch_of(endpoints: &Endpoints<S>, id: EndpointId) -> karyos_io::backend::Bac
 
 /// Polls `endpoints` at `now` until the agents settle: the events.
 fn poll_at(
-    endpoints: &mut Endpoints<S>,
-    agents: &mut NetworkAgents<S>,
-    halves: &mut NetworkHalves<S>,
-    links: &AgentLinks<S>,
+    endpoints: &mut Endpoints<Scripted>,
+    agents: &mut NetworkAgents<Scripted>,
+    halves: &mut NetworkHalves<Scripted>,
+    links: &AgentLinks<Scripted>,
     now: u64,
 ) -> Vec<EndpointEvent> {
     let mut events = Vec::new();
@@ -1230,7 +1246,7 @@ fn a_standing_request_is_served_when_its_interval_ends() {
         let (mut agents, links, mut endpoints) = table(&agent_config);
         let mut halves = NetworkHalves::for_agents(&agents);
         let id = endpoints
-            .open(&links, config(), ScriptedSocket::new())
+            .open_over(&links, request(), ScriptedSocket::new())
             .unwrap();
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
         endpoints.requested(&links, id, None, 10 * SEC);
@@ -1288,7 +1304,7 @@ fn a_standing_request_while_attaching_is_served_when_active() {
         let (mut agents, links, mut endpoints) = table(&agent_config);
         let mut halves = NetworkHalves::for_agents(&agents);
         let id = endpoints
-            .open(&links, config(), ScriptedSocket::new())
+            .open_over(&links, request(), ScriptedSocket::new())
             .unwrap();
         // Still attaching: the agents have not answered.
         let epoch = epoch_of(&endpoints, id);
@@ -1320,7 +1336,7 @@ fn a_standing_request_is_dropped_when_its_epoch_changes() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     endpoints.requested(&links, id, None, 10 * SEC);
@@ -1358,7 +1374,7 @@ fn a_standing_request_the_ring_refuses_is_retried_paced() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     // The sender's ring full: every slot reserved and held.
@@ -1399,7 +1415,7 @@ fn a_standing_request_refused_for_good_is_dropped() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let epoch = epoch_of(&endpoints, id);
@@ -1426,7 +1442,7 @@ fn a_refused_ordinary_request_keeps_the_standing_one() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let mut held = Vec::new();
@@ -1456,7 +1472,7 @@ fn a_standing_request_kept_through_a_reset_is_dropped_at_the_reopen() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let old = epoch_of(&endpoints, id);
@@ -1489,7 +1505,7 @@ fn a_standing_request_refused_then_dropped_is_counted_once() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let mut held = Vec::new();
@@ -1518,7 +1534,7 @@ fn a_fault_after_the_interval_while_inactive_does_not_double_it() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     endpoints.requested(&links, id, None, 10 * SEC);
@@ -1544,8 +1560,8 @@ fn a_fault_after_the_interval_while_inactive_does_not_double_it() {
 /// Posts a report that the half `agent` holds for `id` in its current epoch
 /// failed; whether the ring took it.
 fn half_failed(
-    endpoints: &Endpoints<S>,
-    links: &AgentLinks<S>,
+    endpoints: &Endpoints<Scripted>,
+    links: &AgentLinks<Scripted>,
     id: EndpointId,
     agent: AgentKind,
 ) -> bool {
@@ -1555,7 +1571,7 @@ fn half_failed(
 /// [`half_failed`] for the half of `epoch`.
 fn half_failed_in(
     epoch: karyos_io::backend::BackendEpoch,
-    links: &AgentLinks<S>,
+    links: &AgentLinks<Scripted>,
     id: EndpointId,
     agent: AgentKind,
 ) -> bool {
@@ -1593,7 +1609,7 @@ fn a_socket_error_on_either_half_resets_the_endpoint_once() {
         let mut halves = NetworkHalves::for_agents(&agents);
         let socket = ScriptedSocket::new();
         let observer = socket.observer();
-        let id = endpoints.open(&links, config(), socket).unwrap();
+        let id = endpoints.open_over(&links, request(), socket).unwrap();
         settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
         match agent {
             AgentKind::Receiver => {
@@ -1666,7 +1682,7 @@ fn a_half_that_fails_in_every_epoch_is_reset_at_growing_intervals() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let (mut resets, mut failed) = (Vec::new(), None);
@@ -1707,7 +1723,7 @@ fn an_agent_reports_the_failure_of_each_epoch_once() {
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
-    let id = endpoints.open(&links, config(), socket).unwrap();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     // When, whether the socket fails then, and the resets and reports so far.
     for (now, fails, resets, reports) in [
@@ -1739,7 +1755,7 @@ fn a_full_event_ring_keeps_the_report_of_a_failed_half() {
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
-    endpoints.open(&links, config(), socket).unwrap();
+    endpoints.open_over(&links, request(), socket).unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     // An event the table ignores: no endpoint has that id.
     while link_of(&links, AgentKind::Receiver).post_event(AgentEvent::ResetRequested {
@@ -1764,7 +1780,7 @@ fn a_half_that_fails_while_attaching_is_reset_when_active() {
     let mut halves = NetworkHalves::for_agents(&agents);
     let socket = ScriptedSocket::new();
     let observer = socket.observer();
-    let id = endpoints.open(&links, config(), socket).unwrap();
+    let id = endpoints.open_over(&links, request(), socket).unwrap();
     observer.push_recv(RecvResult::Error(Errno::CONNABORTED), &[]);
     agents.receiver.do_work(&mut halves.receiver, 0).unwrap();
     let mut events = Vec::new();
@@ -1790,7 +1806,7 @@ fn a_failure_of_an_older_epoch_or_of_a_retiring_endpoint_is_dropped() {
     let (mut agents, links, mut endpoints) = table(&agent_config);
     let mut halves = NetworkHalves::for_agents(&agents);
     let id = endpoints
-        .open(&links, config(), ScriptedSocket::new())
+        .open_over(&links, request(), ScriptedSocket::new())
         .unwrap();
     settle(&mut agents, &mut halves, &links, &mut endpoints, 1);
     let old = epoch_of(&endpoints, id);

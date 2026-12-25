@@ -17,7 +17,7 @@
 //!   EXT; each records a `SenderPickup` once its datagram is committed to
 //!   TX storage. An EXT that does not decode is counted and not traced.
 
-use karyos_io::sockets::ops::SocketOps;
+use karyos_io::backend::driver::Backend;
 use karyos_protocol::frame::Lane;
 use karyos_protocol::frame::{EXTENSION_LENGTH, FrameType, HEADER_LENGTH, TraceExtension, Word0};
 use karyos_protocol::trace_hook::{NetSide, NetworkTraceHook, PublicationIdentity};
@@ -160,11 +160,11 @@ impl SenderTrace {
 
     /// Serves a network trace command over `publications`; `None` for any
     /// other command.
-    pub(crate) fn command<O: SocketOps, T: crate::embedded::StreamTerms>(
+    pub(crate) fn command<B: Backend, T: crate::embedded::StreamTerms>(
         &mut self,
         publications: &mut [Box<Outbound<T>>],
-        command: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        command: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let agent = AgentKind::Sender;
         match command {
             AgentCommand::SetNetworkTrace { reply, hook } => {

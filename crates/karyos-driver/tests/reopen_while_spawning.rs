@@ -20,8 +20,11 @@ use karyos_driver::agents::endpoints::{EndpointEvent, Endpoints};
 use karyos_driver::agents::{
     AgentConfig, AgentLinks, NetworkAgents, NetworkHalves, network_agents,
 };
+use karyos_io::backend::driver::EndpointRequest;
 use karyos_io::sockets::OsSocket;
-use karyos_io::sockets::endpoint::SocketsConfig;
+use karyos_io::sockets::backend::Sockets;
+
+type Os = Sockets<OsSocket>;
 
 /// Resets of each round. Without the wait about one in three loses the
 /// endpoint on Linux, with one thread that starts processes in a loop.
@@ -29,10 +32,10 @@ const RESETS: usize = 200;
 
 /// Drives the agents and the table until one event arrives.
 fn next_event(
-    agents: &mut NetworkAgents<OsSocket>,
-    halves: &mut NetworkHalves<OsSocket>,
-    links: &AgentLinks<OsSocket>,
-    endpoints: &mut Endpoints<OsSocket>,
+    agents: &mut NetworkAgents<Os>,
+    halves: &mut NetworkHalves<Os>,
+    links: &AgentLinks<Os>,
+    endpoints: &mut Endpoints<Os>,
     start: Instant,
 ) -> EndpointEvent {
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -52,12 +55,12 @@ fn next_event(
 #[test]
 fn no_endpoint_is_lost_while_the_process_starts_others() {
     let config = AgentConfig::default();
-    let (mut agents, links) = network_agents::<OsSocket>(config).unwrap();
+    let (mut agents, links) = network_agents::<Os>(config).unwrap();
     let mut halves = NetworkHalves::for_agents(&agents);
-    let mut endpoints = Endpoints::new(&config);
+    let mut endpoints = Endpoints::new(&config, Os::default());
     let start = Instant::now();
-    let any = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
-    let id = endpoints.open(&links, any, OsSocket::new()).unwrap();
+    let any = EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let id = endpoints.open(&links, any).unwrap();
     assert_eq!(
         next_event(&mut agents, &mut halves, &links, &mut endpoints, start),
         EndpointEvent::Opened(id)

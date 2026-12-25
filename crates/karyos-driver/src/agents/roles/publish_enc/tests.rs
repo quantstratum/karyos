@@ -15,6 +15,7 @@ use karyos_protocol::protection::aes_gcm_siv::{EncRejection, MAX_PLAINTEXT};
 
 use super::*;
 use crate::agents::Half;
+use crate::agents::test_backend::Os;
 use crate::wire_enc::open_bootstrap;
 use crate::wire_enc::{EncOpener, MAX_SEALED, OpenRate, SECOND_NS};
 use crate::wire_keys::{KEY_LEN, parse};
@@ -2380,7 +2381,7 @@ fn a_previous_epoch_sm_verified_inside_its_overlap_commits_after_it() {
     let received = received.unwrap();
     // The handler runs as the overlap ends.
     NOW.with(|now| now.set(promoted + EPOCH_OVERLAP_NS));
-    let mut halves: [(EndpointId, Half<karyos_io::sockets::OsSocket>); 0] = [];
+    let mut halves: [(EndpointId, Half<Os>); 0] = [];
     let accepted = sender.receiver_control(
         &mut halves,
         (EndpointId(1), destination),

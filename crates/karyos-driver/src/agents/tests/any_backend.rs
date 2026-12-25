@@ -1,0 +1,578 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! The agents and the endpoint table over a backend that is not the sockets
+//! one (ADR-0145 step 4, karyos#1566): its halves are not `Send`, its seats can
+//! refuse to open and its endpoints can be busy when they reset or retire.
+//!
+//! Left for karyos#1588: the end to end case of a backend that finishes work
+//! without traffic, whose completions no agent polls for yet.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::thread::ThreadId;
+
+use karyos_io::backend::driver::{
+    CapabilitySnapshot, EndpointRequest, Progress, RxHalf, Seat, Seats, TxHalf,
+};
+use karyos_io::backend::{
+    Budget, CancelOutcome, ClaimError, CompletionHandler, CompletionOutcome, FlushOutcome,
+    FlushRequest, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, RxHandler,
+    RxOutcome, SenderGate, TxBackend, TxQueueConfig, TxQueueId, TxReport,
+};
+use karyos_io::sockets::endpoint::{SocketsConfig, SocketsRx, SocketsTx};
+use karyos_io::sockets::ops::Errno;
+use karyos_io::sockets::scripted::default_probes;
+
+use super::super::endpoints::{EndpointError, EndpointEvent, Endpoints};
+use super::halves::thread_of;
+use super::*;
+use crate::agents::test_backend::scripted;
+
+/// A call that the backend, a seat or a half got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Call {
+    Open,
+    Join,
+    Reset,
+    Reopen,
+    Retire,
+    OpenSeat(AgentKind),
+    /// Any call on the open half.
+    Use(AgentKind),
+    Close(AgentKind),
+}
+
+/// The calls so far, each with its thread.
+#[derive(Debug, Clone, Default)]
+struct Calls(Arc<Mutex<HashSet<(Call, ThreadId)>>>);
+
+impl Calls {
+    fn note(&self, call: Call) {
+        let thread = std::thread::current().id();
+        self.0.lock().unwrap().insert((call, thread));
+    }
+
+    /// The threads that made `call`.
+    fn threads(&self, call: Call) -> Vec<ThreadId> {
+        let calls = self.0.lock().unwrap();
+        let of_call = calls.iter().filter(|(made, _)| *made == call);
+        of_call.map(|(_, thread)| *thread).collect()
+    }
+}
+
+const REFUSED: OpenError = OpenError::Os {
+    operation: "seat",
+    errno: 5,
+};
+
+/// Scripted sockets behind seats and halves of its own.
+#[derive(Debug)]
+struct Local {
+    sockets: Scripted,
+    calls: Calls,
+    /// The seat that does not open.
+    refuse: Option<AgentKind>,
+    /// The call that answers [`Progress::NotYet`].
+    busy: Option<Call>,
+}
+
+impl Local {
+    fn new() -> Self {
+        Self {
+            sockets: scripted(),
+            calls: Calls::default(),
+            refuse: None,
+            busy: None,
+        }
+    }
+
+    fn seats(&self, seats: Seats<Scripted>) -> Seats<Self> {
+        Seats {
+            tx: LocalSeat {
+                half: seats.tx,
+                calls: self.calls.clone(),
+                refuse: self.refuse == Some(AgentKind::Sender),
+            },
+            rx: LocalSeat {
+                half: seats.rx,
+                calls: self.calls.clone(),
+                refuse: self.refuse == Some(AgentKind::Receiver),
+            },
+            capabilities: seats.capabilities,
+        }
+    }
+}
+
+impl Backend for Local {
+    type Endpoint = <Scripted as Backend>::Endpoint;
+    type TxSeat = LocalSeat<SocketsTx<S>>;
+    type RxSeat = LocalSeat<SocketsRx<S>>;
+
+    fn open(
+        &mut self,
+        request: &EndpointRequest,
+        instance: InstanceId,
+    ) -> Result<(Self::Endpoint, Seats<Self>), OpenError> {
+        self.calls.note(Call::Open);
+        let (endpoint, seats) = self.sockets.open(request, instance)?;
+        Ok((endpoint, self.seats(seats)))
+    }
+
+    fn join(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        tx: Box<SocketsTx<S>>,
+        rx: Box<SocketsRx<S>>,
+    ) -> Result<(), OpenError> {
+        self.calls.note(Call::Join);
+        self.sockets.join(endpoint, tx, rx)
+    }
+
+    fn reset(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError> {
+        self.calls.note(Call::Reset);
+        if self.busy == Some(Call::Reset) {
+            return Ok(Progress::NotYet);
+        }
+        self.sockets.reset(endpoint, report)
+    }
+
+    fn reopen(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        request: &EndpointRequest,
+    ) -> Result<Seats<Self>, OpenError> {
+        self.calls.note(Call::Reopen);
+        let seats = self.sockets.reopen(endpoint, request)?;
+        Ok(self.seats(seats))
+    }
+
+    fn retire(
+        &mut self,
+        endpoint: &mut Self::Endpoint,
+        report: &mut TxReport,
+    ) -> Result<Progress, OpenError> {
+        self.calls.note(Call::Retire);
+        if self.busy == Some(Call::Retire) {
+            return Ok(Progress::NotYet);
+        }
+        self.sockets.retire(endpoint, report)
+    }
+}
+
+struct LocalSeat<H> {
+    half: Box<H>,
+    calls: Calls,
+    refuse: bool,
+}
+
+/// An open half. Its `Rc` keeps it on the thread that opened it, which the
+/// compiler checks wherever an agent holds one.
+struct LocalHalf<H> {
+    half: Box<H>,
+    calls: Rc<Calls>,
+}
+
+/// The agent that holds a half.
+trait Side: Send + 'static {
+    const AGENT: AgentKind;
+}
+
+impl Side for SocketsTx<S> {
+    const AGENT: AgentKind = AgentKind::Sender;
+}
+
+impl Side for SocketsRx<S> {
+    const AGENT: AgentKind = AgentKind::Receiver;
+}
+
+impl<H: Side> Seat for LocalSeat<H> {
+    type Half = LocalHalf<H>;
+    type Back = Box<H>;
+
+    fn open(self) -> Result<LocalHalf<H>, OpenError> {
+        self.calls.note(Call::OpenSeat(H::AGENT));
+        if self.refuse {
+            return Err(REFUSED);
+        }
+        Ok(LocalHalf {
+            half: self.half,
+            calls: Rc::new(self.calls),
+        })
+    }
+
+    fn close(half: LocalHalf<H>) -> Box<H> {
+        half.calls.note(Call::Close(H::AGENT));
+        half.half
+    }
+}
+
+impl<H: Side> LocalHalf<H> {
+    fn used(&mut self) -> &mut H {
+        self.calls.note(Call::Use(H::AGENT));
+        &mut self.half
+    }
+}
+
+impl TxBackend for LocalHalf<SocketsTx<S>> {
+    type Frame<'a> = <SocketsTx<S> as TxBackend>::Frame<'a>;
+
+    fn claim_tx(&mut self, queue: TxQueueId, len: usize) -> Result<Self::Frame<'_>, ClaimError> {
+        self.used().claim_tx(queue, len)
+    }
+
+    fn flush<G: SenderGate>(
+        &mut self,
+        request: FlushRequest,
+        gate: &mut G,
+        report: &mut TxReport,
+    ) -> FlushOutcome {
+        self.used().flush(request, gate, report)
+    }
+
+    fn poll_completions<H: CompletionHandler>(
+        &mut self,
+        budget: Budget,
+        handler: &mut H,
+    ) -> CompletionOutcome {
+        self.used().poll_completions(budget, handler)
+    }
+
+    fn cancel_pending(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.used().cancel_pending(queue, report)
+    }
+}
+
+impl TxHalf for LocalHalf<SocketsTx<S>> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.half.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.calls.note(Call::Use(AgentKind::Sender));
+        self.half.failure()
+    }
+
+    fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
+        self.used().add_route(destination)
+    }
+
+    fn remove_route(&mut self, route: RouteId) -> Result<(), RouteError> {
+        self.used().remove_route(route)
+    }
+
+    fn open_queue(&mut self, config: TxQueueConfig) -> Result<TxQueueId, QueueError> {
+        self.used().open_queue(config)
+    }
+
+    fn close_queue(
+        &mut self,
+        queue: TxQueueId,
+        report: &mut TxReport,
+    ) -> Result<CancelOutcome, QueueError> {
+        self.used().close_queue(queue, report)
+    }
+
+    fn retry_queue(&mut self, queue: TxQueueId) -> Result<(), QueueError> {
+        self.used().retry_queue(queue)
+    }
+}
+
+impl RxBackend for LocalHalf<SocketsRx<S>> {
+    fn poll_rx<H: RxHandler>(&mut self, budget: Budget, handler: &mut H) -> RxOutcome {
+        self.used().poll_rx(budget, handler)
+    }
+}
+
+impl RxHalf for LocalHalf<SocketsRx<S>> {
+    fn capabilities(&self) -> &CapabilitySnapshot {
+        self.half.capabilities()
+    }
+
+    fn failure(&self) -> Option<BackendFailure> {
+        self.half.failure()
+    }
+
+    fn max_datagram(&self) -> u16 {
+        self.half.max_datagram()
+    }
+
+    fn shared_recv_failed(&mut self, errno: Errno) {
+        self.used().shared_recv_failed(errno);
+    }
+}
+
+fn request() -> EndpointRequest {
+    EndpointRequest::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+}
+
+/// The agents and the table over one `Local`.
+struct Rig {
+    /// `None` while a runner has them.
+    agents: Option<(NetworkAgents<Local>, NetworkHalves<Local>)>,
+    links: AgentLinks<Local>,
+    endpoints: Endpoints<Local>,
+}
+
+impl Rig {
+    fn new(backend: Local) -> Self {
+        let config = AgentConfig {
+            stop_timeout: Duration::from_secs(30),
+            ..AgentConfig::default()
+        };
+        let (agents, links) = network_agents(config).unwrap();
+        let halves = NetworkHalves::for_agents(&agents);
+        Self {
+            agents: Some((agents, halves)),
+            links,
+            endpoints: Endpoints::new(&config, backend),
+        }
+    }
+
+    /// Opens an endpoint; returns it and what sees its descriptors.
+    fn open(&mut self) -> (EndpointId, S) {
+        let socket = S::new();
+        let observer = socket.observer();
+        let opened = self.endpoints.open_over(&self.links, request(), socket);
+        (opened.unwrap(), observer)
+    }
+
+    /// Drives everything until the next event of the table that is not a
+    /// failed half.
+    fn next(&mut self) -> EndpointEvent {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Some((agents, halves)) = &mut self.agents {
+                agents.do_work(halves, 0).unwrap();
+            }
+            let mut seen = Vec::new();
+            self.endpoints
+                .poll(&self.links, 0, |event| seen.push(event), |_| {});
+            seen.retain(|event| !matches!(event, EndpointEvent::HalfFailed { .. }));
+            if let Some(event) = seen.pop() {
+                assert!(seen.is_empty(), "{seen:?}");
+                return event;
+            }
+            std::thread::yield_now();
+        }
+        panic!("no event");
+    }
+
+    /// Stops the agents of this thread and reclaims; returns how many
+    /// endpoints retired.
+    fn stop(&mut self) -> usize {
+        self.links.sender.request_stop();
+        self.links.receiver.request_stop();
+        let (mut agents, mut halves) = self.agents.take().unwrap();
+        let halves = halves.take_halves();
+        self.endpoints
+            .reclaim(&self.links, &mut agents, halves, |_| {})
+    }
+}
+
+/// In every mode, over an open, a reset and a stop: a seat opens on the thread
+/// of its agent, which is the only one that uses and closes the half, and the
+/// endpoint itself stays on the conductor's.
+#[test]
+fn each_call_is_made_on_its_own_thread() {
+    for mode in MODES {
+        let backend = Local::new();
+        let calls = backend.calls.clone();
+        let mut rig = Rig::new(backend);
+        let config = AgentConfig {
+            stop_timeout: Duration::from_secs(30),
+            ..AgentConfig::default()
+        };
+        let runner = (mode != ThreadingMode::Shared).then(|| {
+            let (agents, _) = rig.agents.take().unwrap();
+            AgentRunner::start(mode, agents, config, YieldThenSleep::default).unwrap()
+        });
+        let (id, observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id), "{mode:?}");
+        rig.endpoints.reset(&rig.links, id).unwrap();
+        let reopened = EndpointEvent::Reopened {
+            endpoint: id,
+            returned: 0,
+        };
+        assert_eq!(rig.next(), reopened, "{mode:?}");
+
+        let here = std::thread::current().id();
+        let of_agents = [AgentKind::Sender, AgentKind::Receiver]
+            .map(|agent| (agent, thread_of(runner.as_ref(), agent)));
+        let retired = if let Some(runner) = runner {
+            let mut stopped = runner.stop();
+            let halves = std::mem::take(&mut stopped.halves);
+            let mut agents = stopped.into_agents().unwrap();
+            rig.endpoints
+                .reclaim(&rig.links, &mut agents, halves, |_| {})
+        } else {
+            rig.stop()
+        };
+        assert_eq!(retired, 1, "{mode:?}");
+        assert_eq!(observer.live_descriptors(), 0, "{mode:?}");
+        for call in [
+            Call::Open,
+            Call::Join,
+            Call::Reset,
+            Call::Reopen,
+            Call::Retire,
+        ] {
+            assert_eq!(calls.threads(call), [here], "{mode:?} {call:?}");
+        }
+        for (agent, thread) in of_agents {
+            assert_eq!(thread == here, mode == ThreadingMode::Shared);
+            for call in [Call::OpenSeat(agent), Call::Use(agent), Call::Close(agent)] {
+                assert_eq!(calls.threads(call), [thread], "{mode:?} {call:?}");
+            }
+        }
+    }
+}
+
+/// A seat that does not open fails its endpoint once, with the error of the
+/// backend, and the other half closes too.
+#[test]
+fn a_seat_that_does_not_open_fails_the_endpoint() {
+    for agent in [AgentKind::Sender, AgentKind::Receiver] {
+        let mut backend = Local::new();
+        backend.refuse = Some(agent);
+        let calls = backend.calls.clone();
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        let failed = EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Open(REFUSED),
+        };
+        assert_eq!(rig.next(), failed, "{agent:?}");
+        assert!(rig.endpoints.is_empty(), "{agent:?}");
+        assert_eq!(observer.live_descriptors(), 0, "{agent:?}");
+        assert!(calls.threads(Call::Close(agent)).is_empty(), "{agent:?}");
+        assert!(calls.threads(Call::Join).is_empty(), "{agent:?}");
+        assert_eq!(rig.stop(), 0, "{agent:?}");
+    }
+}
+
+/// Until step 6 of ADR-0145 an endpoint that cannot reset or retire at once
+/// fails and closes; at a stop it is not counted as retired.
+#[test]
+fn a_busy_endpoint_fails_its_reset_or_retirement() {
+    for busy in [Call::Reset, Call::Retire] {
+        let mut backend = Local::new();
+        backend.busy = Some(busy);
+        let mut rig = Rig::new(backend);
+        let (id, observer) = rig.open();
+        assert_eq!(rig.next(), EndpointEvent::Opened(id));
+        if busy == Call::Reset {
+            rig.endpoints.reset(&rig.links, id).unwrap();
+        } else {
+            rig.endpoints.retire(&rig.links, id).unwrap();
+        }
+        let failed = EndpointEvent::Failed {
+            endpoint: id,
+            error: EndpointError::Drain,
+        };
+        assert_eq!(rig.next(), failed, "{busy:?}");
+        assert!(rig.endpoints.is_empty(), "{busy:?}");
+        assert_eq!(observer.live_descriptors(), 0, "{busy:?}");
+    }
+
+    let mut backend = Local::new();
+    backend.busy = Some(Call::Retire);
+    let mut rig = Rig::new(backend);
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    assert_eq!(rig.stop(), 0);
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
+/// A stop before the agents read `Attach`: the seats are dropped, never
+/// opened, and the endpoint with them (ADR-0145 rule 10).
+#[test]
+fn a_seat_unread_at_the_stop_is_never_opened() {
+    let backend = Local::new();
+    let calls = backend.calls.clone();
+    let mut rig = Rig::new(backend);
+    let (_, observer) = rig.open();
+    assert_eq!(rig.stop(), 0);
+    assert!(rig.endpoints.is_empty());
+    assert_eq!(observer.live_descriptors(), 0);
+    for agent in [AgentKind::Sender, AgentKind::Receiver] {
+        assert!(calls.threads(Call::OpenSeat(agent)).is_empty());
+    }
+    assert!(calls.threads(Call::Retire).is_empty());
+}
+
+/// ADR-0146 over any backend: an address in use at the reopen is waited for,
+/// and one that comes back different fails the endpoint, whose new seats never
+/// open.
+#[test]
+fn a_reopen_waits_for_its_address_and_takes_no_other() {
+    let in_use = OpenError::Os {
+        operation: "bind",
+        errno: Errno::ADDRINUSE.raw(),
+    };
+    let mut rig = Rig::new(Local::new());
+    let (id, observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    observer.push_open(Err(in_use));
+    rig.endpoints.reset(&rig.links, id).unwrap();
+    let (agents, halves) = rig.agents.as_mut().unwrap();
+    let mut events = Vec::new();
+    for now in [0, 0, 1_000_000, 1_000_000, 1_000_000] {
+        agents.do_work(halves, now).unwrap();
+        rig.endpoints
+            .poll(&rig.links, now, |event| events.push(event), |_| {});
+    }
+    let reopened = EndpointEvent::Reopened {
+        endpoint: id,
+        returned: 0,
+    };
+    assert_eq!(events, [reopened]);
+    assert_eq!(rig.endpoints.counters().reopens_waited, 1);
+
+    let expected = rig.endpoints.local_address(id).unwrap();
+    let mut moved = default_probes(&SocketsConfig::new(expected));
+    moved.local.set_port(49_999);
+    observer.push_open(Ok(moved));
+    rig.endpoints.reset(&rig.links, id).unwrap();
+    let failed = EndpointEvent::Failed {
+        endpoint: id,
+        error: EndpointError::AddressChanged {
+            expected,
+            found: moved.local,
+        },
+    };
+    assert_eq!(rig.next(), failed);
+    assert_eq!(observer.live_descriptors(), 0);
+}
+
+/// ADR-0146 rule 12: the first error that a shard reports for the RX half
+/// stays its failure, and the endpoint resets once for both.
+#[test]
+fn a_second_shard_error_keeps_the_first_failure() {
+    let mut rig = Rig::new(Local::new());
+    let (id, _observer) = rig.open();
+    assert_eq!(rig.next(), EndpointEvent::Opened(id));
+    let (_, halves) = rig.agents.as_mut().unwrap();
+    let Some((_, Half::Rx(rx))) = halves.receiver.halves.first_mut() else {
+        panic!("the receiver holds the RX half");
+    };
+    rx.shared_recv_failed(Errno::CONNABORTED);
+    let first = rx.failure();
+    assert!(first.is_some());
+    rx.shared_recv_failed(Errno::NOSYS);
+    assert_eq!(rx.failure(), first);
+    let reopened = EndpointEvent::Reopened {
+        endpoint: id,
+        returned: 0,
+    };
+    assert_eq!(rig.next(), reopened);
+    assert_eq!(rig.endpoints.counters().resets, 1);
+}
