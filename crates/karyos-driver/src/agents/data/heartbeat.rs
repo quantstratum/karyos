@@ -18,13 +18,12 @@
 
 use std::num::NonZeroU16;
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
-    Commit, Exposure, FlushRequest, GateDecision, SenderGate, SenderToken, TxBackend, TxFrame,
-    TxItemOutcome, TxOptions, TxQueueId,
+    Commit, Exposure, FlushRequest, GateDecision, SenderGate, SenderToken, TxFrame, TxItemOutcome,
+    TxOptions, TxQueueId,
 };
 use karyos_io::lanes::LaneGate;
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::frame::{Flags, FrameType, HEADER_LENGTH, Lane, Word0};
 use karyos_sys::term::TermCount;
 
@@ -63,9 +62,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// None while the publication is removed (its EOS replaces them).
     /// Returns the heartbeats submitted; `None` only if their count
     /// overflowed, which at most four lanes cannot.
-    pub(crate) fn serve_heartbeats<O: SocketOps>(
+    pub(crate) fn serve_heartbeats<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         now: u64,
         interval: u64,
     ) -> Option<u32> {
@@ -118,9 +117,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// without it (an idle heartbeat, SPEC §6); `true` when it was
     /// submitted. Not taken now, it is dropped: the caller sends it again
     /// at its next cadence. The caller checks the lane's guard first.
-    pub(super) fn write_heartbeat<O: SocketOps>(
+    pub(super) fn write_heartbeat<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         lane: usize,
         position: u64,
         eos: bool,
@@ -133,9 +132,9 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// [`Outbound::write_heartbeat`] on `queue`, a queue of `tx`: the
     /// lane's own, or one route's queue of the lane on redundant paths.
-    pub(super) fn write_heartbeat_on<O: SocketOps>(
+    pub(super) fn write_heartbeat_on<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         queue: TxQueueId,
         lane: usize,
         position: u64,

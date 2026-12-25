@@ -40,6 +40,7 @@ use karyos_sys::alloc_count::count_allocations;
 use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, PollOutcome, Role};
 
 use super::*;
+use crate::agents::test_backend::Os;
 use crate::wire_enc::{
     ChannelKeys, DEFAULT_ENC_VERIFY_SLOTS, EncSealer, EncVerifyConfig, MAX_SEALED,
 };
@@ -694,11 +695,9 @@ fn spawn_forgers(
             let go = Arc::clone(go);
             let pool = Arc::clone(pool);
             let route = RouteAddr::new(receiver_address);
-            let mut forger = crate::agents::SenderAgent::<OsSocket>::tx_socket(
-                &rig.halves.sender,
-                rig.publisher,
-            )
-            .unwrap();
+            let mut forger =
+                crate::agents::SenderAgent::<Os>::tx_socket(&rig.halves.sender, rig.publisher)
+                    .unwrap();
             std::thread::spawn(move || {
                 while !go.load(Ordering::Acquire) {
                     std::hint::spin_loop();

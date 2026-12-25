@@ -274,16 +274,6 @@ fn loopback_multicast() -> Result<(), String> {
     }
 }
 
-/// A free UDP port for a test group.
-#[cfg(target_os = "linux")]
-fn free_port() -> u16 {
-    std::net::UdpSocket::bind(SocketAddr::new(LOOPBACK, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// The multicast channel of `channel` on `group`, default interface.
 #[cfg(target_os = "linux")]
 fn on_group(group: SocketAddr, channel: AuthenticatedChannel) -> UdpConfig {
@@ -293,6 +283,27 @@ fn on_group(group: SocketAddr, channel: AuthenticatedChannel) -> UdpConfig {
     );
     config.interface = None;
     config
+}
+
+/// Subscribes `driver` to the group `address` over `channel` as
+/// `receiver_id`, on a port that no other socket holds; returns the group
+/// with that port (karyos#1576).
+#[cfg(target_os = "linux")]
+fn subscribe_on_free_port(
+    driver: &mut EmbeddedDriver,
+    address: Ipv4Addr,
+    channel: AuthenticatedChannel,
+    receiver_id: u64,
+) -> SocketAddr {
+    let group = |port| SocketAddr::new(IpAddr::V4(address), port);
+    let (_, port) = crate::test_ports::on_test_port(driver, |driver, port| {
+        driver.add_network_subscription_as(
+            STREAM,
+            &on_group(group(port), channel),
+            identity(receiver_id),
+        )
+    });
+    group(port)
 }
 
 /// Offers `count` numbered messages on `lane` and polls `readers` until
@@ -350,19 +361,17 @@ fn an_authenticated_multicast_publication_reaches_its_roster() {
         );
         return;
     }
-    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 41)), free_port());
     let g21 = group_key(21, 5);
     let (p77, p78) = (pairwise_key(9, 77, 5), pairwise_key(12, 78, 5));
     let (mut publisher, _) = keyed(&[("21-1.key", &g21), ("9-1.key", &p77), ("12-1.key", &p78)]);
     let (mut first, _) = keyed(&[("21-1.key", &g21), ("9-1.key", &p77)]);
     let (mut second, _) = keyed(&[("21-1.key", &g21), ("12-1.key", &p78)]);
-    first
-        .add_network_subscription_as(
-            STREAM,
-            &on_group(group, multicast(&[(21, 5)], &[(9, 77)])),
-            identity(77),
-        )
-        .unwrap();
+    let group = subscribe_on_free_port(
+        &mut first,
+        Ipv4Addr::new(239, 255, 0, 41),
+        multicast(&[(21, 5)], &[(9, 77)]),
+        77,
+    );
     second
         .add_network_subscription_as(
             STREAM,
@@ -450,7 +459,6 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         );
         return;
     }
-    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 42)), free_port());
     let (g5, g6) = (group_key(21, 5), group_key(22, 6));
     let (p5, p6) = (pairwise_key(9, 77, 5), pairwise_key(10, 77, 6));
     let (mut a, _) = keyed(&[("21-1.key", &g5), ("9-1.key", &p5)]);
@@ -461,13 +469,12 @@ fn two_publishers_on_one_group_each_bind_their_own_image() {
         ("9-1.key", &p5),
         ("10-1.key", &p6),
     ]);
-    receiver
-        .add_network_subscription_as(
-            STREAM,
-            &on_group(group, multicast(&[(21, 5), (22, 6)], &[(9, 77), (10, 77)])),
-            identity(77),
-        )
-        .unwrap();
+    let group = subscribe_on_free_port(
+        &mut receiver,
+        Ipv4Addr::new(239, 255, 0, 42),
+        multicast(&[(21, 5), (22, 6)], &[(9, 77), (10, 77)]),
+        77,
+    );
     let mut b_aggregate = aggregate(STREAM);
     b_aggregate.stream.buffer.session_id = 2;
     let ha = a
@@ -584,19 +591,18 @@ fn a_revoked_member_verifies_nothing_of_the_fresh_incarnation() {
         );
         return;
     }
-    let group = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 255, 0, 43)), free_port());
     let g1 = group_key(21, 5);
     let (p77, p78) = (pairwise_key(9, 77, 5), pairwise_key(12, 78, 5));
     let (mut publisher, pub_keys) =
         keyed(&[("21-1.key", &g1), ("9-1.key", &p77), ("12-1.key", &p78)]);
     let (mut kept, kept_keys) = keyed(&[("21-1.key", &g1), ("9-1.key", &p77)]);
     let (mut revoked, _) = keyed(&[("21-1.key", &g1), ("12-1.key", &p78)]);
-    kept.add_network_subscription_as(
-        STREAM,
-        &on_group(group, multicast(&[(21, 5)], &[(9, 77)])),
-        identity(77),
-    )
-    .unwrap();
+    let group = subscribe_on_free_port(
+        &mut kept,
+        Ipv4Addr::new(239, 255, 0, 43),
+        multicast(&[(21, 5)], &[(9, 77)]),
+        77,
+    );
     revoked
         .add_network_subscription_as(
             STREAM,

@@ -21,7 +21,7 @@ use super::publish_enc::PublicationEnc;
 use super::receive_auth::SubscriptionAuth;
 use super::receive_enc::SubscriptionEnc;
 use super::{AbortScope, ReceiverRole, SenderRole};
-use karyos_io::sockets::ops::SocketOps;
+use karyos_io::backend::driver::Backend;
 
 use super::super::ring::Reservation;
 use super::super::{AgentCommand, AgentEvent, AgentKind};
@@ -152,11 +152,11 @@ impl<T: StreamTerms> SenderRole<T> {
     /// An authenticated publication's binding and its `AddPublication`,
     /// as one command (H8 R3-5): the binding is held only when the
     /// publication is added, and a refused binding refuses the add.
-    pub(super) fn add_authenticated<O: SocketOps>(
+    pub(super) fn add_authenticated<B: Backend>(
         &mut self,
         binding: Binding,
-        add: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        add: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let key = match &binding {
             Binding::Publication { auth, .. } => Some((auth.endpoint, auth.alias)),
             Binding::EncPublication { enc } => Some((enc.endpoint, enc.alias)),
@@ -235,11 +235,11 @@ impl<T: StreamTerms> ReceiverRole<T> {
     /// `AddPublishedAlias` it keys, as one command (H8 R3-5): one ring
     /// slot, so neither goes without the other; a refused binding refuses
     /// the add, and a refused add drops the binding it made.
-    pub(super) fn add_authenticated<O: SocketOps>(
+    pub(super) fn add_authenticated<B: Backend>(
         &mut self,
         binding: Binding,
-        add: AgentCommand<O, T>,
-    ) -> Option<(Reservation, AgentEvent<O, T>)> {
+        add: AgentCommand<B, T>,
+    ) -> Option<(Reservation, AgentEvent<B, T>)> {
         let installed = match &binding {
             Binding::Subscription {
                 auth, installation, ..

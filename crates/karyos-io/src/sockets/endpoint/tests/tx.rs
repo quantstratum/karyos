@@ -519,6 +519,13 @@ fn errno_classification_send() {
             ),
         ),
         (
+            Errno::CONNABORTED,
+            (
+                PendingCause::Failed(os(Errno::CONNABORTED)),
+                FlushStop::Failed(os(Errno::CONNABORTED)),
+            ),
+        ),
+        (
             Errno::NOTSOCK,
             (
                 PendingCause::Failed(os(Errno::NOTSOCK)),

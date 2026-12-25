@@ -16,11 +16,15 @@ use std::sync::Mutex;
 use karyos_io::sockets::scripted::ScriptedSocket;
 
 use super::*;
+use crate::agents::test_backend::Scripted;
+
+mod any_backend;
+mod halves;
 
 type S = ScriptedSocket;
 
 /// A ping reply as a comparable pair.
-fn pong(event: &AgentEvent<S>) -> Option<(AgentKind, u64)> {
+fn pong(event: &AgentEvent<Scripted>) -> Option<(AgentKind, u64)> {
     match event {
         AgentEvent::Pong { agent, token } => Some((*agent, *token)),
         _ => None,
@@ -33,19 +37,23 @@ const MODES: [ThreadingMode; 3] = [
     ThreadingMode::Dedicated,
 ];
 
-fn new_agents(config: AgentConfig) -> (NetworkAgents<S>, AgentLinks<S>) {
+fn new_agents(config: AgentConfig) -> (NetworkAgents<Scripted>, AgentLinks<Scripted>) {
     network_agents(config).unwrap()
 }
 
-fn start(mode: ThreadingMode, agents: NetworkAgents<S>, config: AgentConfig) -> AgentRunner<S> {
+fn start(
+    mode: ThreadingMode,
+    agents: NetworkAgents<Scripted>,
+    config: AgentConfig,
+) -> AgentRunner<Scripted> {
     AgentRunner::start(mode, agents, config, YieldThenSleep::default).unwrap()
 }
 
 /// Collects `count` events from `link`, driving `agents` when they run on
 /// this thread, for 30 s at most.
 fn events(
-    link: &AgentLink<S>,
-    agents: &mut Option<(NetworkAgents<S>, NetworkHalves<S>)>,
+    link: &AgentLink<Scripted>,
+    agents: &mut Option<(NetworkAgents<Scripted>, NetworkHalves<Scripted>)>,
     count: usize,
 ) -> Vec<(AgentKind, u64)> {
     let mut seen = Vec::new();
@@ -68,7 +76,7 @@ fn events(
 }
 
 /// Waits until `runner` reports `kind` failed.
-fn wait_failed(runner: &AgentRunner<S>, kind: AgentKind) {
+fn wait_failed(runner: &AgentRunner<Scripted>, kind: AgentKind) {
     // A time limit, not 10 000 sleeps of 1 ms (karyos#1067).
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
@@ -276,12 +284,12 @@ fn the_configuration_is_checked() {
         },
     ] {
         assert!(matches!(
-            network_agents::<S>(config),
+            network_agents::<Scripted>(config),
             Err(AgentError::InvalidConfig(_))
         ));
     }
     assert!(
-        network_agents::<S>(AgentConfig {
+        network_agents::<Scripted>(AgentConfig {
             path_policy: crate::agents::data::PathPolicy {
                 backoff_max: crate::agents::data::MAX_PATH_BACKOFF,
                 ..crate::agents::data::PathPolicy::default()

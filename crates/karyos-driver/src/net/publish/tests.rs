@@ -2628,12 +2628,11 @@ fn a_dynamic_publication_holds_its_whole_destination_share_at_admission() {
     use crate::sessions::register::{AddressRange, RegistrationAllowlist};
 
     let mut driver = small_endpoints();
-    let control = receiver().local_addr().unwrap();
-    let dynamic = UdpConfig {
+    let dynamic_on = |port| UdpConfig {
         interface: None,
         ..channel(Destination::MultiDestination {
             destinations: Vec::new(),
-            control: Some(control),
+            control: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
             mode: karyos_protocol::channel::ControlMode::Dynamic,
         })
     };
@@ -2641,9 +2640,15 @@ fn a_dynamic_publication_holds_its_whole_destination_share_at_admission() {
         let range = AddressRange::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8).unwrap();
         RegistrationAllowlist::new(&[range]).unwrap()
     };
-    let first = driver
-        .add_dynamic_network_publication(aggregate(300, 1), &dynamic, allowlist(), None)
-        .unwrap();
+    let (first, port) = crate::test_ports::on_test_port(&mut driver, |driver, port| {
+        driver.add_dynamic_network_publication(
+            aggregate(300, 1),
+            &dynamic_on(port),
+            allowlist(),
+            None,
+        )
+    });
+    let dynamic = dynamic_on(port);
     assert_eq!(
         driver.add_dynamic_network_publication(aggregate(301, 1), &dynamic, allowlist(), None),
         Err(DriverError::EndpointCapacity {

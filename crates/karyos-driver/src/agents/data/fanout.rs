@@ -45,13 +45,12 @@ use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::num::{NonZeroU16, NonZeroU32};
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
-    TxBackend, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
+    TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxTicket,
 };
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::frame::Lane;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig, Stop};
 use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
@@ -1324,11 +1323,11 @@ impl<T: StreamTerms> Outbound<T> {
     /// it opens; a required one bounds the publisher meanwhile).
     /// [`Outbound::open_targets`], for tests outside this module.
     #[cfg(test)]
-    pub(crate) fn open_destinations<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, now: u64) {
+    pub(crate) fn open_destinations<X: TxHalf>(&mut self, tx: &mut X, now: u64) {
         let _ = self.open_targets(tx, now);
     }
 
-    fn open_targets<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, now: u64) -> bool {
+    fn open_targets<X: TxHalf>(&mut self, tx: &mut X, now: u64) -> bool {
         let epoch = tx.capabilities().epoch;
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return false;
@@ -1610,9 +1609,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub(super) fn serve_fanout<O: SocketOps>(
+    pub(super) fn serve_fanout<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         budget: Budget,
         consumption: Option<&[u64]>,
         now: u64,
@@ -1783,9 +1782,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// Reads `lane`'s committed datagrams once each and stages each into
     /// every live target, until a target cannot take one or nothing more
     /// is committed.
-    fn stage_fanout<O: SocketOps>(
+    fn stage_fanout<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         lane: usize,
         (limit, held): (Limit, bool),
         now: u64,
@@ -2029,9 +2028,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// The idle heartbeats of a multi-destination publication: each live
     /// target's lane idle for `interval` sends one at the lane's next
     /// position, on that target's queue.
-    pub(super) fn serve_fanout_heartbeats<O: SocketOps>(
+    pub(super) fn serve_fanout_heartbeats<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         now: u64,
         interval: u64,
     ) -> Option<u32> {
@@ -2089,9 +2088,9 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// The EOS frames of a removing multi-destination publication: a lane
     /// drained on every target sends its EOS to each.
-    pub(crate) fn serve_fanout_removal<O: SocketOps>(
+    pub(crate) fn serve_fanout_removal<X: TxHalf>(
         &mut self,
-        mut tx: Option<&mut SocketsTx<O>>,
+        mut tx: Option<&mut X>,
         now: u64,
     ) -> RemovalStep {
         self.serve_removal_with(
@@ -2441,9 +2440,9 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Serves each destination's repairs on `tx` within `budget`, from a
     /// rotating start; returns the heads submitted.
-    pub(super) fn serve_fanout_repair<O: SocketOps>(
+    pub(super) fn serve_fanout_repair<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         budget: &mut crate::repair::scheduler::RepairBudget,
         now: u64,
     ) -> u32 {
@@ -2821,6 +2820,8 @@ impl<T: StreamTerms> Outbound<T> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, reason = "tests, as ADR-0007 allows")]
+
+    use karyos_io::backend::TxBackend as _;
 
     use super::*;
 
@@ -3418,7 +3419,8 @@ mod tests {
 
     /// A scripted endpoint's TX half with room for every destination's
     /// route and queues.
-    fn roomy_tx() -> SocketsTx<karyos_io::sockets::scripted::ScriptedSocket> {
+    fn roomy_tx()
+    -> karyos_io::sockets::endpoint::SocketsTx<karyos_io::sockets::scripted::ScriptedSocket> {
         use karyos_io::backend::InstanceId;
         use karyos_io::sockets::endpoint::{SocketsConfig, SocketsEndpoint};
         use karyos_io::sockets::scripted::ScriptedSocket;

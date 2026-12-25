@@ -1205,7 +1205,10 @@ impl TxCore {
             }
             Errno::ADDRNOTAVAIL => faulted(SendError::AddressUnavailable),
             Errno::PERM | Errno::ACCES => faulted(SendError::Denied { errno: raw }),
-            Errno::BADF | Errno::NOTSOCK | Errno::FAULT | Errno::INVAL => {
+            // `ECONNABORTED`: the socket was destroyed from outside and lost
+            // its address. The kernel says so once, to whichever half calls
+            // first, so this half stops for both (karyos#1572).
+            Errno::BADF | Errno::NOTSOCK | Errno::FAULT | Errno::INVAL | Errno::CONNABORTED => {
                 let failure = BackendFailure::Os {
                     operation: SEND,
                     errno: raw,
@@ -1215,6 +1218,11 @@ impl TxCore {
             }
             _ => faulted(SendError::Other { errno: raw }),
         }
+    }
+
+    /// The failure that stopped the half, until its `reopen`.
+    pub(super) fn failure(&self) -> Option<BackendFailure> {
+        self.failed
     }
 
     // -----------------------------------------------------------------

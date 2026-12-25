@@ -62,14 +62,13 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     Authority, BackendEpoch, Commit, Exposure, GateDecision, RouteId, SenderGate, SenderToken,
-    TxBackend, TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
+    TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
 use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
 use karyos_sys::log_buffer::{
@@ -1104,7 +1103,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// refused before the close (would block) would stay in flight and the
     /// close acknowledgement would never drain. The applied epoch is then
     /// published again with the work drained.
-    fn cancel_aborted<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn cancel_aborted<X: TxHalf>(&mut self, tx: &mut X) {
         let Self {
             guard: Some(guard),
             sender,
@@ -1153,7 +1152,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// first). The lane's reader moved past them, so the endpoint needs a
     /// reset, which rewinds a reliable lane to its first unsubmitted
     /// position for the next sealer.
-    fn cancel_obsolete<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn cancel_obsolete<X: TxHalf>(&mut self, tx: &mut X) {
         if matches!(self.auth, SenderAuth::Off) {
             return;
         }
@@ -1264,7 +1263,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// 8): they will never be sent, so their TX slots and their schedule
     /// entries are freed, each counted dropped. A lane its guard aborts is
     /// [`Self::cancel_aborted`]'s.
-    fn cancel_missed<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn cancel_missed<X: TxHalf>(&mut self, tx: &mut X) {
         let Self {
             guard,
             sender,
@@ -1437,9 +1436,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// Serves its repairs on `tx` within `budget`, which it spends, at
     /// `now`; returns the heads submitted. Step 8 ERRs wait for
     /// [`Outbound::drain_repair_replies`].
-    pub fn serve_repair<O: SocketOps>(
+    pub fn serve_repair<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         budget: &mut RepairBudget,
         now: u64,
     ) -> u32 {
@@ -1462,9 +1461,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// Serves its repairs on `routes`, the TX halves of its live routes by
     /// route (one path: its own), within `budget`, which it spends, at
     /// `now`; returns the heads submitted.
-    pub(super) fn serve_repair_with<O: SocketOps>(
+    pub(super) fn serve_repair_with<X: TxHalf>(
         &mut self,
-        routes: &mut [Option<&mut SocketsTx<O>>],
+        routes: &mut [Option<&mut X>],
         budget: &mut RepairBudget,
         now: u64,
     ) -> u32 {
@@ -1676,7 +1675,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// open is tried again `open_spacing` later in the same epoch, not every
     /// cycle, and one refused for an endpoint limit counts in
     /// `endpoint_limits` (karyos#859).
-    fn open<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>, now: u64) -> bool {
+    fn open<X: TxHalf>(&mut self, tx: &mut X, now: u64) -> bool {
         let epoch = tx.capabilities().epoch;
         if self.opened == Some(epoch) {
             return true;
@@ -2040,7 +2039,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// queue, then retires the expired entries as sent, then queues the
     /// catch-up of each reliable lane's first dropped range on its repair
     /// path, one job at a time per lane, in position order.
-    fn etf_duty<O: SocketOps>(&mut self, tx: &mut SocketsTx<O>) {
+    fn etf_duty<X: TxHalf>(&mut self, tx: &mut X) {
         use karyos_io::sockets::errqueue::ErrEntry;
 
         let Some(drops) = self.etf_drops.as_deref_mut() else {
@@ -2143,9 +2142,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub fn serve<O: SocketOps>(
+    pub fn serve<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         budget: Budget,
         consumption: Option<&[u64]>,
         now: u64,
@@ -2159,9 +2158,9 @@ impl<T: StreamTerms> Outbound<T> {
     /// # Errors
     ///
     /// [`AgentError::CountOverflow`].
-    pub(crate) fn serve_traced<O: SocketOps>(
+    pub(crate) fn serve_traced<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         budget: Budget,
         consumption: Option<&[u64]>,
         now: u64,
@@ -2449,11 +2448,7 @@ impl<T: StreamTerms> Outbound<T> {
     /// exposure marks the publication as needing an endpoint reset
     /// ([`Outbound::needs_reset`]), which the sender agent counts and the
     /// endpoint table acts on (its own PR, ACS 15721).
-    fn handle_failure<O: SocketOps>(
-        &mut self,
-        tx: &mut SocketsTx<O>,
-        failure: Option<SenderFailure>,
-    ) {
+    fn handle_failure<X: TxHalf>(&mut self, tx: &mut X, failure: Option<SenderFailure>) {
         match failure {
             None => {}
             // A backend failure (`Failed(Os)`: the half stopped, EBADF and
@@ -2615,9 +2610,9 @@ impl<T: StreamTerms> Outbound<T> {
 
     /// Stages `lane`'s committed frames, one datagram per claimed TX frame,
     /// until its queue is full or nothing more is committed.
-    fn stage<O: SocketOps>(
+    fn stage<X: TxHalf>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         lane: usize,
         limit: Limit,
         mut hook: Option<&mut (dyn NetworkTraceHook + 'static)>,

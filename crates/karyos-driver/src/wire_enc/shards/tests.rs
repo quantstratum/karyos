@@ -1281,3 +1281,23 @@ fn datagrams_that_end_on_a_shard_reach_the_role_counter() {
     assert_eq!(set.take_ended(), 2, "the refused one and the dropped one");
     assert_eq!(set.take_ended(), 0, "taken once");
 }
+
+/// An error that a receive call gets over is not kept; the first one that
+/// stops a receiving half is (karyos#1572).
+#[test]
+fn a_shard_keeps_the_first_error_that_only_a_reset_ends() {
+    let set = detached(2, 8, 4);
+    for errno in [
+        Errno::AGAIN,
+        Errno::INTR,
+        Errno::CONNREFUSED,
+        Errno::NOBUFS,
+        Errno::NOMEM,
+    ] {
+        set.receive_error(errno);
+        assert_eq!(set.failure(), None, "{errno:?}");
+    }
+    set.receive_error(Errno::CONNABORTED);
+    set.receive_error(Errno::BADF);
+    assert_eq!(set.failure(), Some(Errno::CONNABORTED));
+}

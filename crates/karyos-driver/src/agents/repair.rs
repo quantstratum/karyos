@@ -39,13 +39,12 @@
 use std::cell::RefCell;
 use std::num::NonZeroU16;
 
+use karyos_io::backend::driver::TxHalf;
 use karyos_io::backend::{
     ClaimError, Commit, Exposure, FlushRequest, GateDecision, PendingCause, SenderGate,
-    SenderToken, TxBackend, TxFrame, TxItemOutcome, TxOptions, TxQueueId, TxReport,
+    SenderToken, TxFrame, TxItemOutcome, TxOptions, TxQueueId, TxReport,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
-use karyos_io::sockets::endpoint::SocketsTx;
-use karyos_io::sockets::ops::SocketOps;
 use karyos_protocol::frame::{FRAME_ALIGNMENT, Lane};
 use karyos_protocol::lanes::drr::{DrrConfig, Report};
 use karyos_protocol::network::{
@@ -588,9 +587,9 @@ impl RepairPath {
     /// bound in `sent_high`, at `now`. A lane in `closed` (its guard closed:
     /// nothing more leaves the sender, GC-6) reads nothing: its jobs are
     /// dropped, with no ERR. Returns the DRR report.
-    pub fn serve<O: SocketOps, T: StreamTerms>(
+    pub fn serve<X: TxHalf, T: StreamTerms>(
         &mut self,
-        tx: &mut SocketsTx<O>,
+        tx: &mut X,
         readers: &mut [LaneReader<T>],
         limits: (&[u64], &[bool]),
         budget: &mut RepairBudget,
@@ -623,9 +622,9 @@ impl RepairPath {
     /// authenticated publication passes its `seal`: each copy is sealed in
     /// its own TX frame, under a fresh envelope sequence (ADR-0086 section
     /// 6), never on the shared read.
-    pub fn serve_routes<O: SocketOps, T: StreamTerms>(
+    pub fn serve_routes<X: TxHalf, T: StreamTerms>(
         &mut self,
-        routes: &mut [Option<&mut SocketsTx<O>>],
+        routes: &mut [Option<&mut X>],
         readers: &mut [LaneReader<T>],
         (sent_high, closed): (&[u64], &[bool]),
         budget: &mut RepairBudget,
@@ -794,9 +793,9 @@ impl<T: StreamTerms> RepairRead for ReadView<'_, T> {
 }
 
 /// The repair queues and the ERR list of one call.
-struct SubmitView<'a, 'b, O: SocketOps> {
+struct SubmitView<'a, 'b, X: TxHalf> {
     /// The live routes' TX halves, by route.
-    routes: &'a mut [Option<&'b mut SocketsTx<O>>],
+    routes: &'a mut [Option<&'b mut X>],
     /// An authenticated publication's sealer.
     seal: Option<&'a mut (dyn DatagramSeal + 'static)>,
     queues: [Option<TxQueueId>; MAX_ROUTES],
@@ -832,8 +831,8 @@ impl SenderGate for RepairGate {
 
 /// Returns what the repair queue still holds after a flush; `false` when
 /// the queue could not be emptied.
-fn cancel<O: SocketOps>(
-    tx: &mut SocketsTx<O>,
+fn cancel<X: TxHalf>(
+    tx: &mut X,
     queue: TxQueueId,
     report: &mut TxReport,
     counts: &mut RepairCounts,
@@ -857,8 +856,8 @@ fn cancel<O: SocketOps>(
 /// Copies `bytes` into `queue` on `tx`, sealed under `seal` when the
 /// publication is authenticated, and submits it: one route's submission of
 /// a repair datagram.
-fn submit_on<O: SocketOps>(
-    tx: &mut SocketsTx<O>,
+fn submit_on<X: TxHalf>(
+    tx: &mut X,
     queue: TxQueueId,
     bytes: &[u8],
     seal: Option<&mut (dyn DatagramSeal + 'static)>,
@@ -961,7 +960,7 @@ fn rank(outcome: Submit) -> u8 {
     }
 }
 
-impl<O: SocketOps> RepairSubmit for SubmitView<'_, '_, O> {
+impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
     fn submit(&mut self, lane: u8, _job: JobRef, from: u64, _head: Head) -> Submit {
         let Ok(scratch) = self.scratch.try_borrow() else {
             return Submit::Broken;

@@ -61,6 +61,13 @@ pub enum ErrorCode {
     /// there. The key is the endpoint's id; the message has the reason, the
     /// address it was opened for and how many held it.
     EndpointFailed = 13,
+    /// The sending or receiving half of a network endpoint stopped on a
+    /// failure, for example because its socket was destroyed from outside
+    /// (karyos#1572). The driver resets the endpoint, at most once per second
+    /// and less often while the failure recurs. The key is the endpoint's id
+    /// and the half, 1 for sending and 2 for receiving; the message has the
+    /// address and the reason.
+    EndpointHalfFailed = 14,
 }
 
 /// The agent that reported an error.

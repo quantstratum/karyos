@@ -55,8 +55,10 @@
 use karyos_sys::frame::Lane;
 use std::net::{IpAddr, SocketAddr};
 
+use karyos_io::backend::driver::EndpointRequest;
 use karyos_io::sockets::OsSocket;
-use karyos_io::sockets::endpoint::{CapabilitySet, InterfaceSel, MulticastConfig, SocketsConfig};
+use karyos_io::sockets::backend::Sockets;
+use karyos_io::sockets::endpoint::{CapabilitySet, InterfaceSel, MulticastConfig};
 
 pub use control_group::{ControlGroup, ControlGroups, MAX_CONTROL_GROUPS};
 use karyos_protocol::network::Alias;
@@ -285,27 +287,37 @@ impl Default for NetworkStreamDefaults {
     }
 }
 
+/// The backend of the network until it is a parameter (step 5 of ADR-0145):
+/// the operating system's sockets.
+type NetBackend = Sockets<OsSocket>;
+
 /// Where the agents are.
 #[derive(Debug)]
 enum Agents<T: StreamTerms> {
     /// On the conductor's thread.
-    Shared(Box<NetworkAgents<OsSocket, T>>),
+    Shared(Box<NetworkAgents<NetBackend, T>>),
     /// On their own threads.
-    Threads(AgentRunner<OsSocket, T>),
+    Threads(AgentRunner<NetBackend, T>),
     /// Stopped and reclaimed.
     Closed,
 }
 
 /// What closing the network left behind.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct NetworkShutdown<T: StreamTerms = HeapTerms> {
     /// Endpoints retired cleanly.
     pub endpoints_retired: usize,
+    /// The other endpoints open at the close: one that lacked a half that an
+    /// agent opened and gave back, one whose retirement did not finish, and
+    /// all of them after an agent that stopped late. With
+    /// `endpoints_retired` it makes every endpoint that was open.
+    pub endpoints_dropped: usize,
     /// The agents' failures, as their threads reported them.
     pub failures: Vec<AgentError>,
     /// Threads that did not stop within `stop_timeout`; they still own
     /// their agents and can be joined.
-    pub late: Vec<LateAgent<OsSocket, T>>,
+    pub late: Vec<LateAgent<NetBackend, T>>,
     /// Whether every agent that was handed back saw its stop flag.
     pub agents_stopped: bool,
     /// Guard senders of network publications deregistered with the close,
@@ -317,6 +329,7 @@ impl<T: StreamTerms> Default for NetworkShutdown<T> {
     fn default() -> Self {
         Self {
             endpoints_retired: 0,
+            endpoints_dropped: 0,
             failures: Vec::new(),
             late: Vec::new(),
             agents_stopped: false,
@@ -793,6 +806,20 @@ pub(crate) struct FailedEndpoint {
     pub(crate) held: Option<(SocketAddr, usize)>,
 }
 
+/// A half of an endpoint that stopped on a failure, for the conductor's error
+/// log (karyos#1572). The endpoint table resets the endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailedHalf {
+    /// The endpoint.
+    pub(crate) endpoint: EndpointId,
+    /// The agent that held the half.
+    pub(crate) agent: AgentKind,
+    /// The address the endpoint was bound to.
+    pub(crate) local: SocketAddr,
+    /// Why it stopped.
+    pub(crate) failure: karyos_io::backend::BackendFailure,
+}
+
 impl ScheduleViolations {
     fn push(&mut self, violation: ScheduleViolation) {
         if self.pending.len() < self.pending.capacity() {
@@ -888,10 +915,18 @@ struct NetImage<T: StreamTerms> {
 /// The conductor's network state.
 #[derive(Debug)]
 pub(crate) struct Network<T: StreamTerms = HeapTerms> {
-    links: AgentLinks<OsSocket, T>,
-    endpoints: Endpoints<OsSocket>,
-    images: ImageTable<T>,
+    // The halves and the agents stand before the endpoints, whose table has
+    // the backend, so a network dropped without a close drops them first.
+    /// Thread-local endpoint halves for [`Agents::Shared`] on the
+    /// conductor's thread (ADR-0145 rule 4).
+    shared_halves: crate::agents::NetworkHalves<NetBackend>,
+    /// The halves that the agents of this thread gave back at a failure, for
+    /// the close to reclaim their endpoints (ADR-0145 rule 4).
+    returned_halves: Vec<(EndpointId, crate::agents::HalfBack<NetBackend>)>,
     agents: Agents<T>,
+    links: AgentLinks<NetBackend, T>,
+    endpoints: Endpoints<NetBackend>,
+    images: ImageTable<T>,
     /// The first agent that failed (DN-9), latched.
     failed: Option<AgentKind>,
     /// `max_destinations` (MD-6; karyos#889), from the agents' settings.
@@ -905,6 +940,9 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// The endpoints that failed for good in the last cycle, for the
     /// conductor's error log: at most the table's size, reserved at start.
     failed_endpoints: Vec<FailedEndpoint>,
+    /// The halves that stopped on a failure in the last cycle, for the
+    /// conductor's error log: at most two per endpoint, reserved at start.
+    failed_halves: Vec<FailedHalf>,
     subscriptions: Vec<NetSubscription>,
     /// Subscriptions whose removal found the receiver's ring full: retried
     /// each cycle.
@@ -998,7 +1036,7 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// Tests: the last endpoint that could not open, its address and why
     /// ([`Self::last_open_failure`]), so a test's failure names the bind.
     #[cfg(test)]
-    last_open_failure: Option<(SocketAddr, String)>,
+    last_open_failure: Option<(SocketAddr, crate::agents::endpoints::EndpointError)>,
     /// Whether the backend isolates redundant path sockets.
     paths_isolated: bool,
     /// Channels with `paths` refused because they cannot be isolated.
@@ -1026,9 +1064,6 @@ pub(crate) struct Network<T: StreamTerms = HeapTerms> {
     /// reload and expiry tick run in [`Network::duty`], and each new view
     /// goes to both agents in the same duty.
     wire: Option<wire::WireKeys>,
-    /// Thread-local endpoint halves for [`Agents::Shared`] on the
-    /// conductor's thread (ADR-0145 rule 4).
-    shared_halves: crate::agents::NetworkHalves<OsSocket>,
 }
 
 impl<T: StreamTerms> Network<T> {
@@ -1064,7 +1099,7 @@ impl<T: StreamTerms> Network<T> {
             });
         }
         let (mut agents, links) =
-            network_agents_over::<OsSocket, T>(config.agents).map_err(|error| match error {
+            network_agents_over::<NetBackend, T>(config.agents).map_err(|error| match error {
                 AgentError::BarrierAckTimeout(bound) => DriverError::BarrierAckTimeout(bound),
                 AgentError::MaxDestinations { value } => DriverError::MaxDestinations { value },
                 _ => DriverError::InvalidConfig,
@@ -1081,7 +1116,7 @@ impl<T: StreamTerms> Network<T> {
         };
         Ok(Self {
             links,
-            endpoints: Endpoints::new(&config.agents),
+            endpoints: Endpoints::new(&config.agents, NetBackend::default()),
             images: ImageTable::new(config.agents.sessions.max_images, config.images),
             agents,
             failed: None,
@@ -1090,6 +1125,7 @@ impl<T: StreamTerms> Network<T> {
             publications: Vec::with_capacity(config.agents.publications),
             send_endpoints: Vec::with_capacity(config.agents.max_endpoints),
             failed_endpoints: Vec::with_capacity(config.agents.max_endpoints),
+            failed_halves: Vec::with_capacity(config.agents.max_endpoints.saturating_mul(2)),
             subscriptions: Vec::with_capacity(config.agents.subscriptions),
             subscription_capacity: config.agents.subscriptions,
             pending_unsubscribe: Vec::with_capacity(config.agents.subscriptions),
@@ -1181,6 +1217,7 @@ impl<T: StreamTerms> Network<T> {
             defer_view_attach: false,
             wire: None,
             shared_halves,
+            returned_halves: Vec::new(),
         })
     }
 
@@ -1587,10 +1624,10 @@ impl<T: StreamTerms> Network<T> {
                 .ok_or((DriverError::NetworkEndpoint, None))?;
             return Ok(entry.endpoint);
         }
-        // An endpoint retiring at this fixed address still holds it: the
-        // add is refused as retryable, and taken once it has retired
-        // (karyos#994).
-        if self.endpoints.retiring_at(bind) {
+        // An endpoint retiring at this fixed address still holds it, and one
+        // that waits to reopen there needs it again: the add is refused as
+        // retryable (karyos#994, karyos#1573).
+        if self.endpoints.reserved(bind) {
             return Err((DriverError::NetworkBusy, None));
         }
         // The entry stays keyed by `bind`, so it is shared as before.
@@ -1598,30 +1635,40 @@ impl<T: StreamTerms> Network<T> {
         let local = self.pinned_bind(bind, multicast, purpose);
         #[cfg(not(test))]
         let local = bind;
-        let mut config = SocketsConfig::new(local);
-        config.multicast = multicast;
-        config.etf_route = matches!(purpose, EndpointPurpose::Etf { .. });
-        config.tx_slots = self.endpoint_tables.tx_slots;
-        config.max_queues = self.endpoint_tables.max_queues;
-        config.max_routes = self.endpoint_tables.max_routes;
-        config.require = self.require;
+        let mut request = EndpointRequest::new(local);
+        request.multicast = multicast;
+        request.etf_route = matches!(purpose, EndpointPurpose::Etf { .. });
+        request.tx_slots = self.endpoint_tables.tx_slots;
+        request.max_queues = self.endpoint_tables.max_queues;
+        request.max_routes = self.endpoint_tables.max_routes;
+        request.require = self.require;
         let capacity = TxDemand {
-            routes: u32::from(config.max_routes.get()),
-            queues: u32::from(config.max_queues.get()),
-            slots: u32::from(config.tx_slots.get()),
+            routes: u32::from(request.max_routes.get()),
+            queues: u32::from(request.max_queues.get()),
+            slots: u32::from(request.tx_slots.get()),
         };
-        let opened = self.endpoints.open(&self.links, config, OsSocket::new());
+        let opened = self.endpoints.open(&self.links, request);
         #[cfg(test)]
         if let Err(error) = &opened {
-            self.last_open_failure = Some((local, format!("{error:?}")));
+            self.last_open_failure = Some((local, error.clone()));
         }
         let endpoint = opened.map_err(|error| {
-            let errno = match error {
-                crate::agents::endpoints::EndpointError::Open(
-                    karyos_io::backend::OpenError::Os { errno, .. },
-                ) => Some(errno),
-                _ => None,
+            let (errno, in_use) = match error {
+                crate::agents::endpoints::EndpointError::Open(open) => (
+                    match open {
+                        karyos_io::backend::OpenError::Os { errno, .. } => Some(errno),
+                        _ => None,
+                    },
+                    open.address_in_use(),
+                ),
+                _ => (None, false),
             };
+            // An endpoint retired here a moment ago: a copy of its socket
+            // can still hold the address, so the add is refused as
+            // retryable, as while it retires (karyos#1573).
+            if in_use && self.endpoints.vacated(bind, (self.clock)()) {
+                return (DriverError::NetworkBusy, errno);
+            }
             (DriverError::NetworkEndpoint, errno)
         })?;
         self.send_endpoints.push(SendEndpoint {
@@ -2398,8 +2445,19 @@ impl<T: StreamTerms> Network<T> {
     /// Tests: the last endpoint that could not open, the address it tried
     /// and its error (an OS error with its errno), if any did.
     #[cfg(test)]
-    pub(crate) fn last_open_failure(&self) -> Option<&(SocketAddr, String)> {
+    pub(crate) fn last_open_failure(
+        &self,
+    ) -> Option<&(SocketAddr, crate::agents::endpoints::EndpointError)> {
         self.last_open_failure.as_ref()
+    }
+
+    /// Tests: [`Self::last_open_failure`], forgotten once read, so the next
+    /// one belongs to a later add.
+    #[cfg(test)]
+    pub(crate) fn take_open_failure(
+        &mut self,
+    ) -> Option<(SocketAddr, crate::agents::endpoints::EndpointError)> {
+        self.last_open_failure.take()
     }
 
     /// Tests: every later IPv4 loopback data endpoint on port 0 binds a
@@ -2424,6 +2482,12 @@ impl<T: StreamTerms> Network<T> {
     #[cfg(test)]
     pub(crate) fn ports_moved(&self) -> u64 {
         self.endpoints.counters().ports_moved
+    }
+
+    /// Resets that waited for the endpoint's own address
+    /// (`endpoint reopens waited`).
+    pub(crate) fn reopens_waited(&self) -> u64 {
+        self.endpoints.counters().reopens_waited
     }
 
     /// Endpoints that failed, for tests.
@@ -3359,6 +3423,12 @@ impl<T: StreamTerms> Network<T> {
         self.failed_endpoints.pop()
     }
 
+    /// The next half that stopped on a failure, for the conductor's error
+    /// log (karyos#1572).
+    pub(crate) fn pop_failed_half(&mut self) -> Option<FailedHalf> {
+        self.failed_halves.pop()
+    }
+
     /// The late etf drop reports of the publication `registration`
     /// (ADR-0109 point 7); `None` for no such network publication.
     pub(crate) fn etf_late_drop_reports(&self, registration: u64) -> Option<u64> {
@@ -3873,7 +3943,13 @@ impl<T: StreamTerms> Network<T> {
                 // reads FAILED with Acquire, after its gate's last store.
                 let gates_stopped = match &self.agents {
                     Agents::Threads(runner) => runner.failed().contains(&AgentKind::Sender),
-                    Agents::Shared(_) | Agents::Closed => true,
+                    Agents::Shared(_) => {
+                        // Both give their halves back now, as on a shared
+                        // runner thread (ADR-0145 rule 4).
+                        self.returned_halves = self.shared_halves.take_halves();
+                        true
+                    }
+                    Agents::Closed => true,
                 };
                 self.failed = Some(agent);
                 self.release_guard_senders(gates_stopped);
@@ -3916,6 +3992,7 @@ impl<T: StreamTerms> Network<T> {
         let mut refusals = self.subscription_refusals;
         let violations = &mut self.schedule_violations;
         let failed_endpoints = &mut self.failed_endpoints;
+        let failed_halves = &mut self.failed_halves;
         let (publications, send_endpoints, released, trace_events, reincarnations, cells) = (
             &mut self.publications,
             &mut self.send_endpoints,
@@ -3941,6 +4018,20 @@ impl<T: StreamTerms> Network<T> {
                     crate::agents::endpoints::EndpointEvent::Reopened { .. }
                 ) {
                     reopened = reopened.and_then(|count| count.checked_add(1));
+                }
+                if let crate::agents::endpoints::EndpointEvent::HalfFailed {
+                    endpoint,
+                    agent,
+                    local,
+                    failure,
+                } = event
+                {
+                    failed_halves.push(FailedHalf {
+                        endpoint,
+                        agent,
+                        local,
+                        failure,
+                    });
                 }
                 if let crate::agents::endpoints::EndpointEvent::Failed { endpoint, error } = event {
                     failed_endpoints.push(FailedEndpoint {
@@ -4046,7 +4137,8 @@ impl<T: StreamTerms> Network<T> {
             count: received,
             delta: sent,
         };
-        [sent, events.ok_or(overflow)?, images]
+        let retried = u32::from(self.endpoints.retried());
+        [sent, events.ok_or(overflow)?, retried, images]
             .into_iter()
             .try_fold(received, u32::checked_add)
             .ok_or(overflow)
@@ -4059,6 +4151,11 @@ impl<T: StreamTerms> Network<T> {
         let now = (self.clock)();
         let mut shutdown = NetworkShutdown::default();
         let mut stopped_halves = Vec::new();
+        // None on a later call, also when a late agent left the table full.
+        let open = match self.agents {
+            Agents::Closed => 0,
+            Agents::Shared(_) | Agents::Threads(_) => self.endpoints.len(),
+        };
         let agents = match core::mem::replace(&mut self.agents, Agents::Closed) {
             Agents::Shared(mut agents) => {
                 self.links.sender.request_stop();
@@ -4079,7 +4176,8 @@ impl<T: StreamTerms> Network<T> {
                         shutdown.failures.push(error);
                     }
                 }
-                stopped_halves = self.shared_halves.take_halves();
+                stopped_halves = core::mem::take(&mut self.returned_halves);
+                stopped_halves.extend(self.shared_halves.take_halves());
                 Some(*agents)
             }
             Agents::Threads(runner) => {
@@ -4097,6 +4195,10 @@ impl<T: StreamTerms> Network<T> {
             shutdown.endpoints_retired =
                 self.endpoints
                     .reclaim(&self.links, &mut agents, stopped_halves, |_| {});
+        }
+        // At most the open ones retired.
+        if let Some(dropped) = open.checked_sub(shutdown.endpoints_retired) {
+            shutdown.endpoints_dropped = dropped;
         }
         let _ = self.images.poll(&self.links.sessions, lanes, |_| {});
         // The agents are gone: every tracked guard sender is released for
@@ -4117,7 +4219,7 @@ impl<T: StreamTerms> Network<T> {
         &self,
         endpoint: EndpointId,
     ) -> Option<karyos_io::sockets::endpoint::TxCommitment> {
-        crate::agents::SenderAgent::<OsSocket, T>::tx_commitment(
+        crate::agents::SenderAgent::<NetBackend, T>::tx_commitment(
             &self.shared_halves.sender,
             endpoint,
         )
@@ -4462,7 +4564,7 @@ impl<T: StreamTerms> Network<T> {
 
     /// The links, for tests that talk to the agents directly.
     #[cfg(test)]
-    pub(crate) fn links(&self) -> &AgentLinks<OsSocket, T> {
+    pub(crate) fn links(&self) -> &AgentLinks<NetBackend, T> {
         &self.links
     }
 
@@ -4487,7 +4589,9 @@ impl<T: StreamTerms> Network<T> {
 
     /// The endpoint table, for tests.
     #[cfg(test)]
-    pub(crate) fn endpoints_mut(&mut self) -> (&mut Endpoints<OsSocket>, &AgentLinks<OsSocket, T>) {
+    pub(crate) fn endpoints_mut(
+        &mut self,
+    ) -> (&mut Endpoints<NetBackend>, &AgentLinks<NetBackend, T>) {
         (&mut self.endpoints, &self.links)
     }
 }
@@ -4522,7 +4626,7 @@ fn retire_aborted(entry: &mut NetPublication) -> bool {
 /// and NAKs) through the linger. A full ring leaves the rest for the next
 /// cycle.
 fn post_removals<T: StreamTerms>(
-    links: &AgentLinks<OsSocket, T>,
+    links: &AgentLinks<NetBackend, T>,
     publications: &mut [NetPublication],
     stale: &mut Stale<'_>,
     linger: u64,
@@ -4691,7 +4795,7 @@ fn publication_answer<T: StreamTerms>(
         &mut ScheduleViolations,
     ),
     (reincarnations, clock): (&mut [Reincarnation], fn() -> u64),
-    event: AgentEvent<OsSocket, T>,
+    event: AgentEvent<NetBackend, T>,
 ) {
     // Each tracked publication releases its guard sender once, and the
     // list holds one per tracked publication: it never grows past it.
@@ -4993,25 +5097,25 @@ fn publication_answer<T: StreamTerms>(
 trait Stop {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        halves: &mut crate::agents::AgentHalves<NetBackend>,
         now: u64,
     ) -> Result<u32, AgentError>;
 }
 
-impl<T: StreamTerms> Stop for crate::agents::SenderAgent<OsSocket, T> {
+impl<T: StreamTerms> Stop for crate::agents::SenderAgent<NetBackend, T> {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        halves: &mut crate::agents::AgentHalves<NetBackend>,
         now: u64,
     ) -> Result<u32, AgentError> {
         self.do_work(halves, now)
     }
 }
 
-impl<T: StreamTerms> Stop for crate::agents::ReceiverAgent<OsSocket, T> {
+impl<T: StreamTerms> Stop for crate::agents::ReceiverAgent<NetBackend, T> {
     fn cycle(
         &mut self,
-        halves: &mut crate::agents::AgentHalves<OsSocket>,
+        halves: &mut crate::agents::AgentHalves<NetBackend>,
         now: u64,
     ) -> Result<u32, AgentError> {
         self.do_work(halves, now)

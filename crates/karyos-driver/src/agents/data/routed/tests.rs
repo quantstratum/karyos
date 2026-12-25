@@ -24,6 +24,7 @@ use karyos_sys::log_buffer::AppendOptions;
 use super::super::super::{EndpointId, Half};
 use super::super::testing::{TestLog, outbound_routed};
 use super::super::{GuardSpec, Outbound};
+use crate::agents::test_backend::Scripted;
 
 const ALIAS: Alias = Alias {
     session_id: 5,
@@ -47,7 +48,7 @@ type Seen = Arc<Mutex<Vec<Vec<u8>>>>;
 
 /// One scripted path: its TX half, observer and what it sent. The first
 /// `blocked` send calls would block: they are not recorded.
-fn path(id: u32, blocked: usize) -> ((EndpointId, Half<ScriptedSocket>), ScriptedSocket, Seen) {
+fn path(id: u32, blocked: usize) -> ((EndpointId, Half<Scripted>), ScriptedSocket, Seen) {
     let (half, observer, seen, _rx) = path_rx(id, blocked);
     (half, observer, seen)
 }
@@ -57,7 +58,7 @@ fn path_rx(
     id: u32,
     blocked: usize,
 ) -> (
-    (EndpointId, Half<ScriptedSocket>),
+    (EndpointId, Half<Scripted>),
     ScriptedSocket,
     Seen,
     SocketsRx<ScriptedSocket>,
@@ -71,7 +72,7 @@ fn path_carrying(
     blocked: usize,
     aliases: &'static [Alias],
 ) -> (
-    (EndpointId, Half<ScriptedSocket>),
+    (EndpointId, Half<Scripted>),
     ScriptedSocket,
     Seen,
     SocketsRx<ScriptedSocket>,
@@ -104,13 +105,13 @@ fn path_carrying(
     let instance = InstanceId::new(std::num::NonZeroU32::new(id).unwrap());
     let endpoint = SocketsEndpoint::open(&local, instance, socket).unwrap();
     let (tx, rx) = endpoint.split().unwrap();
-    ((EndpointId(id), Half::Tx(Box::new(tx))), observer, seen, rx)
+    ((EndpointId(id), Half::tx(tx)), observer, seen, rx)
 }
 
 /// Resets the endpoint of `halves[at]` and reopens it at its next epoch,
 /// as the endpoint table does; returns its new RX half.
 fn reset(
-    halves: &mut [(EndpointId, Half<ScriptedSocket>)],
+    halves: &mut [(EndpointId, Half<Scripted>)],
     at: usize,
     rx: SocketsRx<ScriptedSocket>,
 ) -> SocketsRx<ScriptedSocket> {
@@ -130,7 +131,7 @@ fn reset(
     let local = local();
     let _ = endpoint.reopen(&local).unwrap();
     let (tx, rx) = endpoint.split().unwrap();
-    halves[at].1 = Half::Tx(Box::new(tx));
+    halves[at].1 = Half::tx(tx);
     rx
 }
 
@@ -539,7 +540,7 @@ fn repair_on_a_routed_publication_opens_no_second_route() {
 type RepairRig = (
     Box<Outbound>,
     TestLog,
-    Vec<(EndpointId, Half<ScriptedSocket>)>,
+    Vec<(EndpointId, Half<Scripted>)>,
     [Seen; 2],
     ScriptedSocket,
 );
@@ -1767,7 +1768,7 @@ mod validation;
 /// A routed publication, its two paths' halves and their sockets.
 type SealedRouted = (
     Box<Outbound>,
-    Vec<(EndpointId, Half<ScriptedSocket>)>,
+    Vec<(EndpointId, Half<Scripted>)>,
     [ScriptedSocket; 2],
 );
 
