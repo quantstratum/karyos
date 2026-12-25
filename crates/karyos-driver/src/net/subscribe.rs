@@ -678,6 +678,13 @@ impl<T: StreamTerms> EmbeddedDriver<T> {
     /// subscription calls carry no registration and refuse it with
     /// [`DriverError::DynamicRegistrationUnsupported`] (karyos#644).
     ///
+    /// **Port move**: when the publisher's endpoint moves to a new
+    /// ephemeral port, registrants are not in its listed destinations and
+    /// do not receive a new ANNOUNCE. The receiver detects the silence once
+    /// its image loses liveness and re-registers at the `control` address
+    /// (which does not move). The gap is at most `image_liveness_timeout`
+    /// (10 s by default) (karyos#1598).
+    ///
     /// # Errors
     ///
     /// As [`EmbeddedDriver::add_network_subscription_as`];

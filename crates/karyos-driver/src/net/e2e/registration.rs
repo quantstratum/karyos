@@ -1205,6 +1205,74 @@ fn a_silent_receiver_is_removed_and_registers_again() {
     drop(b);
 }
 
+/// A registered receiver whose publisher moves to a new ephemeral port
+/// waits for its image to lose liveness, re-registers at the control
+/// address (which did not move), and receives again from the new data
+/// address (karyos#1598).
+///
+/// A registrant is not in the publisher's listed destinations, so the
+/// publisher does not announce to it after the move: the receiver detects
+/// the silence on its own and re-registers once `image_liveness_timeout`
+/// elapses (10 s by default; shortened here so the test runs in < 2 s).
+#[test]
+fn a_registered_receiver_re_registers_and_receives_after_a_port_move() {
+    let quick = AgentConfig {
+        image_liveness_timeout: 500_000_000,
+        sender_heartbeat_interval: 100_000_000,
+        ..AgentConfig::default()
+    };
+    let mut a = driver_with(ThreadingMode::Shared, quick);
+    let mut b = driver_with(ThreadingMode::Shared, quick);
+    let control = SocketAddr::new(LOOPBACK, free_port());
+    let publication = a
+        .add_dynamic_network_publication(
+            aggregate(10, 3, 1),
+            &reliable(control),
+            allowlist([127, 0, 0, 0], 8),
+            None,
+        )
+        .unwrap();
+    let _subscription = b
+        .add_dynamic_network_subscription(10, &subscribed(control), as_receiver(1))
+        .unwrap();
+    let image = image_of(&mut a, &mut b, 10);
+    let mut reader = b.subscribe_aggregate(&image, Role::Required).unwrap();
+    let mut lane = a
+        .publication(publication.lane(karyos_sys::frame::Lane::ZERO).unwrap())
+        .unwrap();
+    // 1. 16 messages before the port move.
+    super::exchange_on(&mut a, &mut b, &mut lane, &mut reader, 0..16);
+    // 2. Occupy the publisher's port so the endpoint moves on the next reset.
+    a.net.as_mut().unwrap().occupy_ports_on_reset();
+    super::force_reset(&a, &publication);
+    // 3. The receiver re-registers after its image loses liveness
+    //    (image_liveness_timeout = 500 ms). Keep offering and count how
+    //    many more arrive; values may arrive out of sequence across the
+    //    re-registration, so only the count is asserted.
+    let (mut sent, mut seen_after) = (16u32, 0u32);
+    pump(&mut [&mut a, &mut b], |drivers| {
+        while sent < 48 {
+            let payload = sent.to_le_bytes();
+            match lane.offer(&payload).unwrap() {
+                karyos_client::OfferOutcome::Accepted { .. } => sent += 1,
+                _ => break,
+            }
+        }
+        let _ = reader.poll(|_, _, _| seen_after += 1, super::BUDGET);
+        let net = drivers[0].net.as_ref().unwrap();
+        net.ports_moved() >= 1 && seen_after >= 16
+    });
+    assert!(
+        a.net.as_ref().unwrap().ports_moved() >= 1,
+        "port did not move"
+    );
+    let counters = registrations(&a);
+    assert!(
+        counters.registered >= 2,
+        "re-registration did not happen: {counters:?}"
+    );
+}
+
 /// The rejoin test's network clock (karyos#1067): the host's monotonic
 /// time until held, then only the value the test sets, until released,
 /// from where it runs on with the host. Never goes back. One test uses it.
