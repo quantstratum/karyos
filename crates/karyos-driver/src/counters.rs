@@ -91,7 +91,9 @@
 //! come back. Sender: `network controls sent`, `network control send
 //! failures`, `naks received`, `status messages received`, `heartbeats
 //! sent`, then the dynamic registrations' cells listed with
-//! `agents::SENDER_CELLS`, ending with `sender counters overflowed`, a
+//! `agents::SENDER_CELLS`, then `status messages refused boot changed` (a
+//! required receiver that restarted, karyos#1605), ending with `sender
+//! counters overflowed`, a
 //! gauge that is 1 once a sender or registration count saturated
 //! (karyos#977). Receiver: `datagrams received`, `datagrams dropped by backend`,
 //! `invalid frames received`, `status messages sent`, `images retired at

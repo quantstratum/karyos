@@ -1579,11 +1579,12 @@ impl<O: SocketOps, T: StreamTerms> AgentCore<O, T> {
 /// and what registrants' first SMs did. The cells of karyos#977 come
 /// last: the drops and replacements added by karyos#940 and #941, the
 /// unsent replies, the bindings kept for required ids, the CHALLENGEs
-/// left unanswered, and a gauge (0 or 1) for the sticky `overflowed` flag
-/// of either counter set. The two pending-table drop cells stay in place,
+/// left unanswered, then the status messages of a restarted required
+/// receiver (karyos#1605), and a gauge (0 or 1) for the sticky `overflowed`
+/// flag of either counter set. The two pending-table drop cells stay in place,
 /// so no existing cell moves, though they can no longer grow: the bounds
 /// replace an entry since karyos#940 and never drop.
-pub(crate) const SENDER_CELLS: [&str; 35] = [
+pub(crate) const SENDER_CELLS: [&str; 36] = [
     "network controls sent",
     "network control send failures",
     "naks received",
@@ -1618,6 +1619,7 @@ pub(crate) const SENDER_CELLS: [&str; 35] = [
     "registration replies unsent",
     "receiver bindings reserved",
     "challenges unbound",
+    "status messages refused boot changed",
     "sender counters overflowed",
 ];
 
@@ -1763,6 +1765,7 @@ fn sender_values(
         counters.registration_replies_unsent,
         counters.bindings_reserved,
         counters.challenges_unbound,
+        counters.sm_boot_changed,
         u64::from(counters.overflowed || registrations.overflowed),
     ]
 }
