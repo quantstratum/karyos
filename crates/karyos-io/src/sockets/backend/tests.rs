@@ -8,11 +8,12 @@ use std::num::NonZeroU16;
 use super::*;
 use crate::backend::driver::{RxHalf, TxBack, TxHalf};
 use crate::backend::{
-    Authority, Capability, CapabilityState, Commit, Reason, ReturnReason, SenderToken,
-    TX_REPORT_CAPACITY, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig,
+    Authority, BackendFailure, Capability, CapabilityState, Commit, Exposure, FlushRequest,
+    FlushStop, GateDecision, Reason, ReturnReason, SenderGate, SenderToken, TX_REPORT_CAPACITY,
+    TxBackend as _, TxFrame, TxItemOutcome, TxOptions, TxQueueConfig, TxQueueId,
 };
 use crate::sockets::endpoint::{CapabilitySet, InterfaceSel, MulticastConfig};
-use crate::sockets::ops::Errno;
+use crate::sockets::ops::{Errno, SendResult};
 use crate::sockets::scripted::{ScriptedSocket, default_probes};
 
 type Scripted = Sockets<ScriptedSocket, Box<dyn FnMut() -> ScriptedSocket>>;
@@ -41,8 +42,8 @@ fn instance(number: u32) -> InstanceId {
     InstanceId::new(number.try_into().unwrap())
 }
 
-/// Queues `count` datagrams on a new queue of `tx`.
-fn queue(tx: &mut impl TxHalf, count: u16) {
+/// Queues `count` datagrams on a new queue of `tx`, which it returns.
+fn queue(tx: &mut impl TxHalf, count: u16) -> TxQueueId {
     let route = tx.add_route(address(7001)).unwrap();
     let config = TxQueueConfig {
         authority: Authority::FIRST,
@@ -60,6 +61,7 @@ fn queue(tx: &mut impl TxHalf, count: u16) {
         };
         assert!(frame.commit(commit).is_ok());
     }
+    queue
 }
 
 /// Calls `step` until it is done, with an empty report each time; the
@@ -97,7 +99,10 @@ fn a_reset_over_the_seats_returns_every_item_and_a_reopen_starts_the_next_epoch(
         let rx = seats.rx.open().unwrap();
         queue(&mut tx, count);
         assert_eq!(rx.max_datagram(), 256);
-        (SocketsTx::close(tx), SocketsRx::close(rx))
+        (
+            Box::<SocketsTx<_>>::close(tx),
+            Box::<SocketsRx<_>>::close(rx),
+        )
     })
     .join()
     .unwrap();
@@ -252,7 +257,7 @@ fn a_drop_in_any_state_closes_every_descriptor() {
     let request = EndpointRequest::new(address(7000));
     let (held, seats) = backend.open(&request, instance(1)).unwrap();
     // The endpoint and the backend go while both halves are out.
-    let back: TxBack<Scripted> = SocketsTx::close(seats.tx.open().unwrap());
+    let back: TxBack<Scripted> = Box::<SocketsTx<_>>::close(seats.tx.open().unwrap());
     drop(held);
     assert_eq!(script.live_descriptors(), 2);
     drop((back, seats.rx));
@@ -335,4 +340,65 @@ fn the_backend_over_the_operating_system_is_send() {
     send(&backend);
     let held: Option<<Sockets<super::super::OsSocket> as Backend>::Endpoint> = None;
     send(&held);
+}
+
+/// An error that a shared handle received stops the half as its own poll
+/// would, until the reset; a transient one does not.
+#[test]
+fn an_error_of_a_shared_handle_stops_the_half_until_the_reset() {
+    let (mut backend, _script) = backend();
+    let request = EndpointRequest::new(address(7000));
+    let (mut held, mut seats) = backend.open(&request, instance(1)).unwrap();
+    for transient in [Errno::AGAIN, Errno::INTR, Errno::NOBUFS, Errno::CONNREFUSED] {
+        RxHalf::shared_recv_failed(&mut seats.rx, transient);
+        assert_eq!(RxHalf::failure(&seats.rx), None, "{transient:?}");
+    }
+    RxHalf::shared_recv_failed(&mut seats.rx, Errno::CONNABORTED);
+    let failure = Some(BackendFailure::Os {
+        operation: "recv",
+        errno: Errno::CONNABORTED.raw(),
+    });
+    assert_eq!(RxHalf::failure(&seats.rx), failure);
+    assert_eq!(TxHalf::failure(&seats.tx), None);
+
+    backend.join(&mut held, seats.tx, seats.rx).unwrap();
+    let _ = drain(|report| backend.reset(&mut held, report));
+    let seats = backend.reopen(&mut held, &request).unwrap();
+    assert_eq!(RxHalf::failure(&seats.rx), None);
+}
+
+struct Permit;
+
+impl SenderGate for Permit {
+    fn check(&mut self, _: &Exposure<'_>) -> GateDecision {
+        let count = NonZeroU16::MIN;
+        GateDecision::Permit { count }
+    }
+}
+
+#[test]
+fn a_send_that_ends_the_endpoint_is_the_failure_of_the_tx_half_until_the_reset() {
+    let (mut backend, script) = backend();
+    let request = EndpointRequest::new(address(7000));
+    let (mut held, mut seats) = backend.open(&request, instance(1)).unwrap();
+    let queue = queue(&mut seats.tx, 1);
+    assert_eq!(TxHalf::failure(&seats.tx), None);
+    script.push_send(SendResult::Error(Errno::BADF));
+    let request_one = FlushRequest {
+        queue,
+        max_datagrams: NonZeroU16::MIN,
+        max_bytes: 8,
+    };
+    let mut report = TxReport::new();
+    let FlushStop::Failed(failure) = seats.tx.flush(request_one, &mut Permit, &mut report).stop
+    else {
+        panic!("the flush did not fail");
+    };
+    assert_eq!(TxHalf::failure(&seats.tx), Some(failure));
+    assert_eq!(RxHalf::failure(&seats.rx), None);
+
+    backend.join(&mut held, seats.tx, seats.rx).unwrap();
+    let _ = drain(|report| backend.reset(&mut held, report));
+    let seats = backend.reopen(&mut held, &request).unwrap();
+    assert_eq!(TxHalf::failure(&seats.tx), None);
 }

@@ -714,6 +714,10 @@ impl<O: SocketOps> TxHalf for SocketsTx<O> {
         &self.snapshot
     }
 
+    fn failure(&self) -> Option<BackendFailure> {
+        self.core.failure()
+    }
+
     fn add_route(&mut self, destination: SocketAddr) -> Result<RouteId, RouteError> {
         self.core.add_route(&mut self.ops, destination)
     }
@@ -836,11 +840,19 @@ impl<O: SocketOps> RxHalf for SocketsRx<O> {
         &self.snapshot
     }
 
+    fn failure(&self) -> Option<BackendFailure> {
+        self.core.failure()
+    }
+
     fn max_datagram(&self) -> u16 {
         self.core.max_datagram()
     }
 
     fn share_recv(&self) -> Result<Box<dyn super::ops::SharedRecv>, super::ops::Errno> {
         self.ops.share_recv()
+    }
+
+    fn shared_recv_failed(&mut self, errno: super::ops::Errno) {
+        self.core.shared_failed(errno);
     }
 }

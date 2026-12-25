@@ -17,6 +17,7 @@
 //! change every item here, so an implementation pins the exact version of
 //! this crate.
 
+mod boxed;
 mod capabilities;
 
 use std::net::SocketAddr;
@@ -29,8 +30,8 @@ pub use capabilities::{
 };
 
 use super::{
-    CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId, RxBackend, TxBackend,
-    TxQueueConfig, TxQueueId, TxReport,
+    BackendFailure, CancelOutcome, InstanceId, OpenError, QueueError, RouteError, RouteId,
+    RxBackend, TxBackend, TxQueueConfig, TxQueueId, TxReport,
 };
 use crate::sockets::endpoint::{
     DEFAULT_MAX_QUEUES, DEFAULT_MAX_ROUTES, DEFAULT_TX_SLOTS, EtfDrainError, MulticastConfig,
@@ -273,6 +274,13 @@ pub trait TxHalf: TxBackend {
     #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
 
+    /// The failure that stopped the half: it sends nothing more until its
+    /// endpoint is reset. The sender agent asks after every duty cycle, and
+    /// the driver then resets the endpoint. `None` while the half works,
+    /// also while it waits for its link ([`TxBackend`]).
+    #[must_use]
+    fn failure(&self) -> Option<BackendFailure>;
+
     /// Adds a route to `destination`.
     ///
     /// # Errors
@@ -355,6 +363,12 @@ pub trait RxHalf: RxBackend {
     #[must_use]
     fn capabilities(&self) -> &CapabilitySnapshot;
 
+    /// The failure that stopped the half: it receives nothing more until its
+    /// endpoint is reset. The receiver agent asks after every duty cycle,
+    /// and the driver then resets the endpoint. `None` while the half works.
+    #[must_use]
+    fn failure(&self) -> Option<BackendFailure>;
+
     /// The datagram limit in bytes: a longer datagram is dropped as
     /// oversize.
     #[must_use]
@@ -374,5 +388,14 @@ pub trait RxHalf: RxBackend {
     /// does not share.
     fn share_recv(&self) -> Result<Box<dyn SharedRecv>, Errno> {
         Err(Errno::NOSYS)
+    }
+
+    /// Applies `errno`, which a handle of [`share_recv`](Self::share_recv)
+    /// received. An error that would stop the half stops it, as if its own
+    /// poll had received it, and [`failure`](Self::failure) then gives it; a
+    /// transient one changes nothing. A backend that shares must implement
+    /// it: the default, for one that does not, does nothing.
+    fn shared_recv_failed(&mut self, errno: Errno) {
+        let _ = errno;
     }
 }
