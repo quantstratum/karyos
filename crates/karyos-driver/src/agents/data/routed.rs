@@ -1184,8 +1184,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     }
 
     /// The seal of `lane` once its first sends reached it on the `sending`
-    /// routes: the seal is positioned, every frame below it was submitted,
-    /// and none of those routes holds a copy of the lane.
+    /// routes: the seal is positioned, every frame below it was submitted or
+    /// left for a repair to send, and none of those routes holds a copy of the lane.
     fn routed_drained_seal(&self, lane: usize, sending: &[bool; MAX_ROUTES]) -> Option<u64> {
         let routed = self.routed.as_deref()?;
         let reader = self.readers.get(lane)?;

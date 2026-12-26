@@ -1669,8 +1669,10 @@ impl<T: StreamTerms> Outbound<T> {
         own.saturating_add(fanout)
     }
 
-    /// `lane`'s submitted high-water mark: the highest end handed to the
-    /// backend; `None` for a lane it does not have.
+    /// `lane`'s sent frontier: the highest end handed to the backend, or
+    /// left by its path for a repair to send, dropped at its flush
+    /// (karyos#1634) or abandoned (karyos#1661). `None` for a lane it does
+    /// not have.
     #[must_use]
     pub fn submitted_high(&self, lane: usize) -> Option<u64> {
         self.tracks.get(lane).map(|track| track.high)
