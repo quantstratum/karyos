@@ -214,6 +214,32 @@ fn a_backend_failure_needs_a_reset() {
     }
 }
 
+/// karyos#1594: a new epoch of its endpoint ends a publication's need of a
+/// reset without serving it; a need that arose in that epoch stays.
+#[test]
+fn a_new_epoch_ends_only_an_older_need_of_a_reset() {
+    let (mut tx, _observer, mut path, _log) = scripted(4, 1);
+    let budget = Budget {
+        work: 64,
+        bytes: 1 << 20,
+    };
+    let _ = path.serve(&mut tx, budget, None, 0).unwrap();
+    let endpoint = path.endpoint();
+    let epoch = tx.capabilities().epoch;
+    let next = epoch.next().unwrap();
+    path.force_needs_reset();
+    path.reset_request_posted(1);
+    path.reset_done(endpoint, epoch);
+    assert!(path.needs_reset(), "the epoch it arose in");
+    path.reset_done(EndpointId(endpoint.0 + 1), next);
+    assert!(path.needs_reset(), "another endpoint's");
+    path.reset_done(endpoint, next);
+    assert!(!path.needs_reset());
+    // The request is forgotten too: a later need asks at once.
+    path.force_needs_reset();
+    assert!(path.reset_request_due(1));
+}
+
 /// P2-5: an open that fails part way closes what it opened, so retrying
 /// every cycle never exhausts the endpoint's routes.
 #[test]
