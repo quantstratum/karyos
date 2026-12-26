@@ -3839,3 +3839,145 @@ fn after_an_abort_no_path_moves_the_frontier() {
     assert_eq!(seen_a.lock().unwrap().len(), before);
     halves.push(b);
 }
+
+/// karyos#1663: A's endpoint failed for good, and B stages the second datagram
+/// alone. B's endpoint is reset, and B comes back in a new epoch, still alone.
+/// The reopen settles the old copy, whether it was exposed or not, and the lane
+/// reads the datagram again: it is sent, and the frontier and the heartbeat
+/// pass it.
+#[test]
+fn a_path_that_is_back_alone_sends_again_what_it_held() {
+    for exposed in [false, true] {
+        let (mut outbound, mut log, mut halves, [observer_a, observer_b], [_, seen_b], rx_b) =
+            abandon_rig();
+        let _word = guarded(&mut outbound, None);
+        sent(&observer_a, 1);
+        sent(&observer_b, 1);
+        commit(&mut log, 0, 1);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+        let failed = halves.remove(0);
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+        commit(&mut log, 1, 1);
+        let budget = if exposed {
+            BUDGET
+        } else {
+            Budget { bytes: 0, work: 0 }
+        };
+        let _ = outbound.serve_routes(&mut halves, budget, None, 3).unwrap();
+        assert_eq!(outbound.routed_pending(0, 1), 1);
+        let in_flight = |outbound: &Outbound| outbound.guard_gate().unwrap().in_flight();
+        assert_eq!(in_flight(&outbound), Some(u64::from(exposed)));
+        let back = halves.pop().unwrap();
+        for now in 4..6 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+            assert_eq!(outbound.submitted_high(0), Some(FRAME), "nobody can send");
+        }
+        halves.push(back);
+        let _rx_b = reset(&mut halves, 0, rx_b);
+        seen_b.lock().unwrap().clear();
+        let nothing = Budget { bytes: 0, work: 0 };
+        let _ = outbound
+            .serve_routes(&mut halves, nothing, None, 6)
+            .unwrap();
+        assert_eq!(in_flight(&outbound), Some(0), "the old copy is settled");
+        sent(&observer_b, 64);
+        // The first datagram goes again as catch-up, the second after it.
+        for now in 7..9 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        let again: Vec<u8> = seen_b.lock().unwrap().iter().map(|sent| sent[40]).collect();
+        assert_eq!(again, [0, 1], "exposed {exposed}");
+        assert_eq!(outbound.routed_pending(0, 1), 0, "exposed {exposed}");
+        assert_eq!(in_flight(&outbound), Some(0));
+        assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+        for now in [100, 200] {
+            let _ = outbound.serve_routed_heartbeats(&mut halves, now, 100);
+        }
+        let end = u32::try_from(2 * FRAME).unwrap();
+        assert_eq!(beats(&seen_b, 0).last(), Some(&end));
+        halves.push(failed);
+    }
+}
+
+/// karyos#1663: A holds the first datagram alone and B the second, both go
+/// away, and only A comes back, in a new epoch. B's copy keeps the lane from
+/// reading again, and then B's copy is given up too, so the frontier passes
+/// both. On a reliable lane repairs send both; an unreliable one loses them and
+/// goes on with the next.
+#[test]
+fn a_path_that_is_back_alone_leaves_nothing_below_the_frontier() {
+    for reliable in [true, false] {
+        for exposed in [false, true] {
+            split_between_away_paths(reliable, exposed);
+        }
+    }
+}
+
+fn split_between_away_paths(reliable: bool, exposed: bool) {
+    let case = format!("reliable {reliable}, exposed {exposed}");
+    let (a, observer_a, seen_a, rx_a) = path_rx(1, 0);
+    let (b, _observer_b, _seen_b) = path(2, 0);
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, reliable);
+    if reliable {
+        let config = crate::agents::repair::RepairConfig::default();
+        outbound
+            .enable_repair(&config, TERM.term_length, repair_identity())
+            .unwrap();
+    }
+    let _word = guarded(&mut outbound, None);
+    let mut halves = vec![a, b];
+    let budget = if exposed {
+        BUDGET
+    } else {
+        Budget { bytes: 0, work: 0 }
+    };
+    for (index, other) in [(0, 1), (1, 0)] {
+        outbound.withhold_route(other, 1);
+        commit(&mut log, index, 1);
+        let _ = outbound.serve_routes(&mut halves, budget, None, 1).unwrap();
+    }
+    assert_eq!(
+        [0, 1].map(|route| outbound.routed_pending(0, route)),
+        [1; 2]
+    );
+    let b = halves.pop().unwrap();
+    let a = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(0), "{case}");
+    halves.push(a);
+    let _rx_a = reset(&mut halves, 0, rx_a);
+    seen_a.lock().unwrap().clear();
+    sent(&observer_a, 64);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    assert!(seen_a.lock().unwrap().is_empty(), "{case}: not read again");
+    assert_eq!(
+        [0, 1].map(|route| outbound.routed_pending(0, route)),
+        [0; 2]
+    );
+    assert_eq!(outbound.guard_gate().unwrap().in_flight(), Some(0));
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME), "{case}");
+    if reliable {
+        for start in [0, FRAME] {
+            let mut nak = first_nak();
+            nak.range.start = start;
+            let _ = outbound.nak_on(&nak, MEMBER, (0, true), 4);
+        }
+        let mut repairs = crate::repair::scheduler::RepairBudget::default();
+        let _ = outbound.serve_repair_routes(&mut halves, &mut repairs, 4);
+    }
+    commit(&mut log, 2, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 5).unwrap();
+    let arrived: Vec<u8> = seen_a.lock().unwrap().iter().map(|sent| sent[40]).collect();
+    let expected: &[u8] = if reliable { &[0, 1, 2] } else { &[2] };
+    assert_eq!(arrived, expected, "{case}");
+    assert_eq!(outbound.submitted_high(0), Some(3 * FRAME), "{case}");
+    halves.push(b);
+}
