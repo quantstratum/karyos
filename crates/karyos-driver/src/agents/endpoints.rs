@@ -187,6 +187,18 @@ pub enum EndpointEvent {
         /// Why.
         failure: BackendFailure,
     },
+    /// A publisher's port 0 endpoint found its port taken at a reset and
+    /// bound a new one ([`Endpoints::allow_move`], karyos#1636).
+    /// [`EndpointEvent::Reopened`] follows once both agents hold the new
+    /// halves.
+    Moved {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The address it was bound to.
+        from: std::net::SocketAddr,
+        /// The address it is bound to now.
+        to: std::net::SocketAddr,
+    },
     /// Unstable until R-CORE-26. A half of an endpoint that was failing already
     /// did not come back within the bound of the backend
     /// ([`Backend::detach_bound`]), and can still be open.
@@ -1577,7 +1589,8 @@ impl<B: Backend> Endpoints<B> {
         };
         match reopened {
             Ok(seats) if seats.capabilities.local == bound || moved => {
-                entry.local = seats.capabilities.local;
+                let to = seats.capabilities.local;
+                entry.local = to;
                 entry.capabilities = seats.capabilities;
                 entry.state = State::Reopened {
                     tx: seats.tx,
@@ -1586,6 +1599,11 @@ impl<B: Backend> Endpoints<B> {
                 };
                 if moved {
                     self.counters.bump(|c| &mut c.ports_moved);
+                    on_event(EndpointEvent::Moved {
+                        endpoint: id,
+                        from: bound,
+                        to,
+                    });
                 }
             }
             // The seats are dropped with the endpoint, never opened.

@@ -75,6 +75,7 @@
 //! | `capability fallback` | event | endpoint capabilities on a fallback, once per endpoint epoch (SPEC §16.8) |
 //! | `capability missing` | event | endpoint opens and reopens refused for a required capability (SPEC §16.8) |
 //! | `endpoint reopens waited` | event | endpoint resets that found their own port in use and waited for it, once per reset, whether the port was free in time or not (karyos#1580) |
+//! | `endpoint ports moved` | event | endpoint resets of a publisher on port 0 that found its port taken and went on at a new one; the error log has both ports (karyos#1636) |
 //! | `guard audit records overwritten` | event | guard audit ring records overwritten by newer ones |
 //! | `guard audit records dropped` | event | guard audit ring records dropped once its sequences were exhausted |
 //!
@@ -182,7 +183,7 @@ pub const TYPE_SPIN_TIME: u64 = 3;
 pub const TYPE_TIMESTAMP: u64 = karyos_sys::counters::TYPE_TIMESTAMP;
 
 /// Counters the driver allocates, in cell order.
-const LABELS: [(u64, &str); 82] = [
+const LABELS: [(u64, &str); 83] = [
     (TYPE_EVENTS, "clients admitted"),
     (TYPE_EVENTS, "clients retired"),
     (TYPE_EVENTS, "clients faulty"),
@@ -265,6 +266,7 @@ const LABELS: [(u64, &str); 82] = [
     (TYPE_EVENTS, "image start joins late"),
     (TYPE_EVENTS, "image start joins expired"),
     (TYPE_EVENTS, "endpoint reopens waited"),
+    (TYPE_EVENTS, "endpoint ports moved"),
 ];
 
 /// The fixed counters, which every counters region must hold: the labels,
@@ -526,6 +528,9 @@ pub(crate) enum Event {
     /// for it, each once, however the wait ended (karyos#1580). After the
     /// earlier counters, so none of their ids moves.
     EndpointReopensWaited,
+    /// Endpoint resets of a publisher on port 0 that found its port taken and
+    /// bound a new one (karyos#1636). Last, for the same reason.
+    EndpointPortsMoved,
 }
 
 /// The driver's counters region and its counter capabilities.
@@ -898,6 +903,7 @@ mod tests {
             (Event::ImageStartJoinsLate, "image start joins late"),
             (Event::ImageStartJoinsExpired, "image start joins expired"),
             (Event::EndpointReopensWaited, "endpoint reopens waited"),
+            (Event::EndpointPortsMoved, "endpoint ports moved"),
         ];
         assert_eq!(events.len(), LABELS.len());
         let reader = counters.reader();

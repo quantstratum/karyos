@@ -182,25 +182,29 @@ struct EndpointCells {
 }
 
 /// Every endpoint's cells, and the endpoint table's counts published:
-/// `capability missing` and `endpoint reopens waited`.
+/// `capability missing`, `endpoint reopens waited` and `endpoint ports
+/// moved`.
 #[derive(Debug, Default)]
 pub(crate) struct CapabilityCells {
     endpoints: Vec<EndpointCells>,
     missing: u64,
     reopens_waited: u64,
+    ports_moved: u64,
 }
 
 impl CapabilityCells {
     /// Brings the cells in line with `snapshots`, the endpoint table's
     /// current epochs, and publishes its counts: `missing`, the refused
-    /// opens, and `reopens_waited`, the resets that waited for their port
-    /// (control path, each conductor duty cycle).
+    /// opens, `reopens_waited`, the resets that waited for their port, and
+    /// `ports_moved`, the resets that took a new one (control path, each
+    /// conductor duty cycle).
     pub(crate) fn sync<'a>(
         &mut self,
         counters: &mut DriverCounters,
         snapshots: impl Iterator<Item = (EndpointId, &'a CapabilitySnapshot)>,
         missing: u64,
         reopens_waited: u64,
+        ports_moved: u64,
     ) {
         for endpoint in &mut self.endpoints {
             endpoint.seen = false;
@@ -258,6 +262,13 @@ impl CapabilityCells {
         {
             counters.add(Event::EndpointReopensWaited, delta);
             self.reopens_waited = reopens_waited;
+        }
+        if let Some(delta) = ports_moved
+            .checked_sub(self.ports_moved)
+            .filter(|delta| *delta > 0)
+        {
+            counters.add(Event::EndpointPortsMoved, delta);
+            self.ports_moved = ports_moved;
         }
     }
 
