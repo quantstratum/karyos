@@ -5275,6 +5275,31 @@ impl<T: StreamTerms> ReceiverRole<T> {
         self.counters.overflowed = overflowed;
     }
 
+    fn mark_path_lost(images: &mut [Installed<T>], slot: SlotRef, path: usize) {
+        if let Some(image) = images.iter_mut().find(|image| image.slot == slot) {
+            let mut terms = [0u64; 4];
+            for (lane, term) in terms.iter_mut().enumerate() {
+                *term = u8::try_from(lane)
+                    .ok()
+                    .and_then(|lane| Lane::try_new(lane).ok())
+                    .and_then(|lane| image.owner.rebuild_position(lane))
+                    .and_then(|position| position.checked_div(u64::from(image.term_length)))
+                    .unwrap_or(0);
+            }
+            let lanes = usize::from(image.lane_count);
+            image
+                .stats
+                .path_lost(path, terms.get(..lanes).unwrap_or(&[]));
+            // A path bound again starts from `rtt_initial`; a report
+            // of the lost binding's probe no longer matches.
+            image.rtt.rebind(path);
+            // A path bound again starts with a clean route (#310 review).
+            if let Some(route) = image.routes.get_mut(path) {
+                *route = CopyRoute::default();
+            }
+        }
+    }
+
     /// One cycle: the session timers, then every held RX half.
     ///
     /// # Errors
@@ -5295,28 +5320,7 @@ impl<T: StreamTerms> ReceiverRole<T> {
         // hole, which charges the lost path less, never more.
         let images = &mut self.images;
         let mut work = self.sessions.timers_with(now, |slot, path, _| {
-            if let Some(image) = images.iter_mut().find(|image| image.slot == slot) {
-                let mut terms = [0u64; 4];
-                for (lane, term) in terms.iter_mut().enumerate() {
-                    *term = u8::try_from(lane)
-                        .ok()
-                        .and_then(|lane| Lane::try_new(lane).ok())
-                        .and_then(|lane| image.owner.rebuild_position(lane))
-                        .and_then(|position| position.checked_div(u64::from(image.term_length)))
-                        .unwrap_or(0);
-                }
-                let lanes = usize::from(image.lane_count);
-                image
-                    .stats
-                    .path_lost(path, terms.get(..lanes).unwrap_or(&[]));
-                // A path bound again starts from `rtt_initial`; a report
-                // of the lost binding's probe no longer matches.
-                image.rtt.rebind(path);
-                // A path bound again starts with a clean route (#310 review).
-                if let Some(route) = image.routes.get_mut(path) {
-                    *route = CopyRoute::default();
-                }
-            }
+            Self::mark_path_lost(images, slot, path)
         });
         self.cycle = self.cycle.checked_add(1).ok_or(overflow.clone())?;
         work = work
@@ -6860,16 +6864,23 @@ impl<T: StreamTerms> Intake<'_, T> {
                     None
                 };
                 let mut admit_failed = false;
-                let outcome = self.role.sessions.answer(key, &answer, now, || {
-                    if let Some(record) = record.as_mut()
-                        && record.admit(answer.identity).is_err()
-                    {
-                        admit_failed = true;
-                        return false;
-                    }
-                    reserved = reserve_chain(sessions);
-                    reserved.is_some()
-                });
+                let images = &mut self.role.images;
+                let outcome = self.role.sessions.answer_with(
+                    key,
+                    &answer,
+                    now,
+                    || {
+                        if let Some(record) = record.as_mut()
+                            && record.admit(answer.identity).is_err()
+                        {
+                            admit_failed = true;
+                            return false;
+                        }
+                        reserved = reserve_chain(sessions);
+                        reserved.is_some()
+                    },
+                    |slot, path, _| ReceiverRole::<T>::mark_path_lost(images, slot, path),
+                );
                 if admit_failed {
                     self.role.count(|c| &mut c.abort_records_failed);
                 }

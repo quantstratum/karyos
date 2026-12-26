@@ -1794,8 +1794,10 @@ impl<B: Backend, T: StreamTerms> AgentCore<B, T> {
 /// receiver (karyos#1605), the datagrams that a device took and did not send
 /// (karyos#1588), and a gauge (0 or 1) for the sticky `overflowed`
 /// flag of either counter set. The two pending-table drop cells stay in place,
-/// so no existing cell moves, though they can no longer grow: the bounds
-/// replace an entry since karyos#940 and never drop.
+/// though they can no longer grow: the bounds replace an entry since
+/// karyos#940 and never drop. The ids follow the order of the cells: a new
+/// one moves those after it by one, the gauge and [`RECEIVER_CELLS`] too, so
+/// a reader finds a cell by its label.
 pub(crate) const SENDER_CELLS: [&str; 37] = [
     "network controls sent",
     "network control send failures",
