@@ -213,6 +213,7 @@ fn test_port() -> u16 {
 /// Spawns `cmd` while holding [`SPAWN_LOCK`] so no concurrent port-pick
 /// can open a socket that the new child would inherit (karyos#1595).
 /// Waits for the child after releasing the lock.
+#[cfg(target_os = "linux")]
 fn spawn_child(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
     let _guard = SPAWN_LOCK
         .lock()

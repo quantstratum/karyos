@@ -574,10 +574,12 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
                 StreamId::new(7),
             ) {
                 Ok(sub) => Some((sub, p)),
-                Err(e @ ClientError::Refused {
-                    code: ErrorCode::ResourcesUnavailable,
-                    ..
-                }) => {
+                Err(
+                    e @ ClientError::Refused {
+                        code: ErrorCode::ResourcesUnavailable,
+                        ..
+                    },
+                ) => {
                     last_refusal = Some(format!("{e}"));
                     None
                 }
@@ -685,10 +687,12 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
                 StreamId::new(7),
             ) {
                 Ok(sub) => Some((sub, p)),
-                Err(e @ ClientError::Refused {
-                    code: ErrorCode::ResourcesUnavailable,
-                    ..
-                }) => {
+                Err(
+                    e @ ClientError::Refused {
+                        code: ErrorCode::ResourcesUnavailable,
+                        ..
+                    },
+                ) => {
                     last_refusal = Some(format!("{e}"));
                     None
                 }
