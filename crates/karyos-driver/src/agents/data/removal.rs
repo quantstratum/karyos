@@ -82,6 +82,8 @@ pub(crate) struct Removal {
     pub(super) missed: [u64; 4],
     /// Per lane, those that got one, a bit each by index.
     reached: [u64; 4],
+    /// Per lane, those where a try failed for good, a bit each by index.
+    failed: [u64; 4],
     /// Per lane, given up at the bound: it sends no EOS.
     abandoned: [bool; 4],
     /// Whether an undrained lane was given up, so the removal counts once.
@@ -102,7 +104,10 @@ impl Removal {
     /// The destination at `index` left the list: those behind it move up.
     pub(super) fn target_removed(&mut self, index: usize) {
         let below = bit(index).wrapping_sub(1);
-        for marks in self.missed.iter_mut().chain(&mut self.reached) {
+        for marks in [&mut self.missed, &mut self.reached, &mut self.failed]
+            .into_iter()
+            .flatten()
+        {
             *marks = (*marks & below) | ((*marks >> 1) & !below);
         }
     }
@@ -151,6 +156,9 @@ pub(super) enum EosSent {
         /// Those that did not now, but can at the next try, a bit each by
         /// index.
         missed: u64,
+        /// Those where it failed for good, a bit each by index: they are not
+        /// tried before the next repeat.
+        failed: u64,
     },
     /// The lane's guard closed: no EOS leaves it, and its linger runs as
     /// if one did.
@@ -170,6 +178,7 @@ impl<T: StreamTerms> Outbound<T> {
                 start: None,
                 missed: [0; 4],
                 reached: [0; 4],
+                failed: [0; 4],
                 abandoned: [false; 4],
                 undrained: false,
                 unsent: false,
@@ -206,6 +215,7 @@ impl<T: StreamTerms> Outbound<T> {
                 None => EosSent::Tried {
                     submitted: 0,
                     missed: 0,
+                    failed: 0,
                 },
             },
         )
@@ -286,25 +296,32 @@ impl<T: StreamTerms> Outbound<T> {
             if let EosSent::Tried {
                 submitted: 0,
                 missed: left,
+                failed: lost,
             } = sent
                 && due
                 && !whole
                 && let EosSent::Tried {
                     submitted: submitted @ 1..,
                     missed: more,
+                    failed,
                 } = send(self, lane, seal, !missed)
             {
                 whole = true;
                 sent = EosSent::Tried {
                     submitted,
                     missed: left | more,
+                    failed: lost | failed,
                 };
             }
             let Some(removal) = self.removal.as_deref_mut() else {
                 return step;
             };
             let left = match sent {
-                EosSent::Tried { submitted, missed } => {
+                EosSent::Tried {
+                    submitted,
+                    missed,
+                    failed,
+                } => {
                     if submitted != 0
                         && let Some(next) = step.sent.checked_add(1)
                     {
@@ -313,11 +330,17 @@ impl<T: StreamTerms> Outbound<T> {
                     if let Some(reached) = removal.reached.get_mut(lane) {
                         *reached |= submitted;
                     }
+                    if let Some(marks) = removal.failed.get_mut(lane) {
+                        *marks |= failed;
+                    }
                     whole &= submitted != 0;
                     missed
                 }
                 EosSent::Closed => {
                     step.guard_closed |= !std::mem::replace(&mut removal.guard_closed, true);
+                    if let Some(failed) = removal.failed.get_mut(lane) {
+                        *failed = 0;
+                    }
                     whole = true;
                     0
                 }
@@ -359,8 +382,9 @@ impl<T: StreamTerms> Outbound<T> {
         let never = removal
             .missed
             .iter()
+            .zip(&removal.failed)
             .zip(&removal.reached)
-            .any(|(missed, reached)| missed & !reached != 0);
+            .any(|((missed, failed), reached)| (missed | failed) & !reached != 0);
         if removal.drained && never {
             step.unsent |= !std::mem::replace(&mut removal.unsent, true);
         }
@@ -426,6 +450,7 @@ impl<T: StreamTerms> Outbound<T> {
         EosSent::Tried {
             submitted: u64::from(submitted),
             missed: 0,
+            failed: 0,
         }
     }
 
@@ -453,6 +478,7 @@ mod tests {
             start: None,
             missed: [missed; 4],
             reached: [missed; 4],
+            failed: [missed; 4],
             abandoned: [false; 4],
             undrained: false,
             unsent: false,
@@ -464,6 +490,7 @@ mod tests {
             let mut removal = removal(missed);
             removal.target_removed(index);
             assert_eq!(removal.reached, removal.missed);
+            assert_eq!(removal.failed, removal.missed);
             removal.missed
         };
         assert_eq!(after(0b1101, 0), [0b110; 4]);

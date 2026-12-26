@@ -1968,6 +1968,51 @@ fn a_closed_guard_sends_no_eos_on_any_path() {
     assert!(outbound.serve_removal_routes(&mut halves, 1_010).drained);
 }
 
+/// karyos#1622: a removal whose guard closed is counted as such alone, also
+/// when the EOS had failed on one path before.
+#[test]
+fn a_guard_that_closes_after_a_failed_eos_counts_alone() {
+    use karyos_sys::applied_epoch::AppliedEpoch;
+    use karyos_sys::sync::Ordering;
+
+    let (mut outbound, mut halves, [_, observer_b]) = sealed_routed(false);
+    // Just its two copies: the next result is that of its EOS.
+    sent(&observer_b, 2);
+    for _ in 0..3 {
+        let _ = outbound.serve_routes(&mut halves, BUDGET, None, 8).unwrap();
+    }
+    assert_eq!(observer_b.remaining_sends(), 0);
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    outbound
+        .guard(
+            GuardSpec {
+                lease: None,
+                handoff_bound: 0,
+                word: Arc::clone(&word) as Arc<dyn karyos_client::SharedWords>,
+                cell: Arc::new(AppliedEpoch::new()),
+                epoch: 2,
+                empty_since: None,
+                rate: None,
+                reserve: None,
+                policy: None,
+                frontier: Default::default(),
+            },
+            0,
+        )
+        .unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 9).unwrap();
+    observer_b.push_send(SendResult::Error(Errno::ACCES));
+    let step = outbound.serve_removal_routes(&mut halves, 10);
+    assert_eq!((step.sent, observer_b.remaining_sends()), (1, 0));
+    let _ = karyos_sys::guard::close(&word.words()[0]).unwrap();
+    let step = outbound.serve_removal_routes(&mut halves, 110);
+    assert!(step.guard_closed && !step.unsent);
+    let step = outbound.serve_removal_routes(&mut halves, 1_110);
+    assert!(step.drained && !step.unsent);
+}
+
 /// #354 review P3-6: a routed publication reports, per path, the route
 /// and lane queues it opened on that path's endpoint, for its removal to
 /// close; a route never opened reports none.

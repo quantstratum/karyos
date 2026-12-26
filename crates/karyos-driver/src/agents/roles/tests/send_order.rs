@@ -1243,3 +1243,62 @@ fn an_eos_that_failed_for_now_is_tried_again() {
         assert_eq!(busy.given_up(), (0, 0));
     }
 }
+
+/// karyos#1622: a destination or path where the EOS failed for good never got
+/// it and is counted, once, also when the first try there found the socket
+/// full. One that got it, and where a repeat failed, is not.
+#[test]
+fn an_eos_that_failed_for_good_is_counted() {
+    let sent = SendResult::Sent {
+        sent: 1,
+        error: None,
+    };
+    let (denied, full) = (
+        SendResult::Error(Errno::ACCES),
+        SendResult::Error(Errno::AGAIN),
+    );
+    let later = SendResult::Error(Errno::NOBUFS);
+    let destinations = [9, 10, 11].map(|host| SocketAddr::from(([10, 0, 0, host], 5000)));
+    for (linger, interval, first, unsent) in [
+        (0, INTERVAL, &[sent, denied, sent][..], 1),
+        (0, INTERVAL, &[sent, full, denied, sent], 1),
+        (0, INTERVAL, &[sent, denied, full, sent], 1),
+        (1_000, 1_000, &[sent, later, sent, denied], 1),
+        (LINGER, INTERVAL, &[sent, denied, sent], 1),
+        (LINGER, INTERVAL, &[sent, sent, sent, sent, denied, sent], 0),
+    ] {
+        let mut busy = with_destinations(1, &destinations);
+        busy.remove_drained(0, linger, interval);
+        for result in first {
+            busy.rig.observer.push_send(*result);
+        }
+        for _ in 0..120 {
+            let removed = &busy.rig.sender.publications[0];
+            if removed.drained_unreported().is_some() {
+                break;
+            }
+            if busy.rig.observer.remaining_sends() <= 1 {
+                busy.rig.script(3);
+            }
+            busy.now += 1_000;
+            busy.rig.cycle(busy.now);
+        }
+        let removed = &busy.rig.sender.publications[0];
+        assert!(removed.drained_unreported().is_some());
+        assert_eq!(busy.given_up(), (unsent, 0), "{linger}, {first:?}");
+    }
+
+    let mut busy = over_two_paths(1);
+    busy.idle.push(0);
+    busy.remove_drained(0, 0, INTERVAL);
+    let (second, room) = busy.other.as_mut().unwrap();
+    *room = 0;
+    let second = second.observer();
+    second.push_send(denied);
+    for _ in 0..3 {
+        busy.step(4);
+    }
+    assert_eq!(second.remaining_sends(), 0);
+    assert!(busy.eos(0).iter().any(|eos| eos.path == 0));
+    assert_eq!(busy.given_up(), (1, 0));
+}

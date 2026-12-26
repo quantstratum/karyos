@@ -1277,6 +1277,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             return EosSent::Tried {
                 submitted: 0,
                 missed: 0,
+                failed: 0,
             };
         };
         let mut queues: [Option<(EndpointId, TxQueueId)>; MAX_ROUTES] = [None; MAX_ROUTES];
@@ -1285,7 +1286,7 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 *slot = route.queues.get(lane).map(|queue| (route.endpoint, *queue));
             }
         }
-        let (mut submitted, mut missed) = (0, 0);
+        let (mut submitted, mut missed, mut failed) = (0, 0, 0);
         for (index, slot) in queues.into_iter().enumerate() {
             let Some((endpoint, queue)) = slot else {
                 continue;
@@ -1303,11 +1304,15 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                         }
                     }
                     HeaderSent::Full | HeaderSent::Later => missed |= bit(index),
-                    HeaderSent::NotSent => {}
+                    HeaderSent::NotSent => failed |= bit(index),
                 }
             }
         }
-        EosSent::Tried { submitted, missed }
+        EosSent::Tried {
+            submitted,
+            missed,
+            failed,
+        }
     }
 
     /// What its repair path counted on `route` (RP-11); `None` on one path,
