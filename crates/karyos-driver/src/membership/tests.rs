@@ -1587,6 +1587,39 @@ fn manual_destination_duplicate_receiver_behavior() {
     assert_eq!(opt_second.counters().duplicate_receiver, 1);
     assert_eq!(opt_second.admission(1), Admission::Open);
 
+    // Optional first, then required at the same receiver: required is refused.
+    let mut opt_first = table(config(1), &Roles::default());
+    opt_first.set_required_sources(&[source_a]);
+    opt_first.set_manual_destinations(true);
+    assert!(matches!(
+        opt_first.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert_eq!(
+        opt_first.would_accept(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 1),
+        Err(StatusRejected::DuplicateReceiver)
+    );
+    assert_eq!(
+        opt_first.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Rejected(StatusRejected::DuplicateReceiver)
+    );
+    assert_eq!(opt_first.counters().duplicate_receiver, 1);
+    assert_eq!(opt_first.admission(1), Admission::NotJoined);
+
+    // Both destinations optional at the same receiver: accepted, Open, counted once.
+    let mut opt_both = table(config(1), &Roles::default());
+    opt_both.set_manual_destinations(true);
+    assert!(matches!(
+        opt_both.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert!(matches!(
+        opt_both.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    assert_eq!(opt_both.counters().duplicate_receiver, 1);
+    assert_eq!(opt_both.admission(1), Admission::Open);
+
     // Redundant `paths` publication (`manual_destinations == false`): 0.
     let mut paths = table(config(1), &Roles::default());
     assert!(matches!(
@@ -1598,4 +1631,61 @@ fn manual_destination_duplicate_receiver_behavior() {
         StatusOutcome::Accepted { joined: false, .. }
     ));
     assert_eq!(paths.counters().duplicate_receiver, 0);
+}
+
+/// #1607: a required destination that already joined keeps its right to
+/// answer after losing its binding while an optional destination keeps the
+/// member alive, whereas another boot id at that required destination is
+/// still refused.
+#[test]
+fn manual_destination_required_rebinds_after_binding_gone() {
+    let source_a: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let source_b: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let key_at = |r: Receiver, source: SocketAddr| SmKey {
+        receiver: r,
+        identity: identity(1),
+        alias: alias(),
+        endpoint: crate::agents::EndpointId(1),
+        source,
+    };
+    let r = receiver(1, 1);
+
+    let mut table = table(config(1), &Roles::default());
+    table.set_required_sources(&[source_a]);
+    table.set_manual_destinations(true);
+    assert!(matches!(
+        table.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert!(matches!(
+        table.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    assert_eq!(table.counters().duplicate_receiver, 1);
+
+    assert_eq!(table.binding_gone(&key_at(r, source_a), 2), Gone::Remaining);
+    assert_eq!(table.admission(2), Admission::Open);
+
+    // Required A answers again: accepted, counter stays 1, admission stays Open.
+    assert_eq!(
+        table.would_accept(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 3),
+        Ok(())
+    );
+    assert!(matches!(
+        table.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 3),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    assert_eq!(table.counters().duplicate_receiver, 1);
+    assert_eq!(table.admission(3), Admission::Open);
+
+    // Another boot id at required A is still refused.
+    let other_boot = receiver(1, 2);
+    assert_eq!(
+        table.would_accept(
+            &key_at(other_boot, source_a),
+            &sm_from(other_boot, 0, &[(0, 100)]),
+            4
+        ),
+        Err(StatusRejected::BootChanged)
+    );
 }

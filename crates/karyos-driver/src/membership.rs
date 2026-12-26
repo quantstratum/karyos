@@ -1747,19 +1747,31 @@ impl Membership {
     }
 
     /// Whether `slot` already has bindings, none of them from `source`, on
-    /// a manual multi-destination publication (karyos#1607).
+    /// a manual multi-destination publication, unless `source` is a required
+    /// destination that already joined (karyos#1607).
     fn duplicate_destination(&self, slot: usize, source: SocketAddr) -> bool {
-        self.manual_destinations
-            && self.entry(slot).is_some_and(|e| {
-                let mut has_any = false;
-                for (_, bound) in e.bindings.iter().flatten() {
-                    if *bound == source {
-                        return false;
-                    }
-                    has_any = true;
+        if !self.manual_destinations {
+            return false;
+        }
+        if self
+            .required_sources
+            .iter()
+            .position(|required| *required == source)
+            .and_then(|at| self.required_sources_joined.get(at).copied().flatten())
+            .is_some()
+        {
+            return false;
+        }
+        self.entry(slot).is_some_and(|e| {
+            let mut has_any = false;
+            for (_, bound) in e.bindings.iter().flatten() {
+                if *bound == source {
+                    return false;
                 }
-                has_any
-            })
+                has_any = true;
+            }
+            has_any
+        })
     }
 
     fn is_required(&self, receiver_id: u64) -> bool {

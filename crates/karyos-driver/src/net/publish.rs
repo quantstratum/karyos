@@ -400,7 +400,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// refused, `network duplicate receiver` grows, and the publication
     /// stays `NotJoined`; an optional second destination is served as a
     /// duplicate copy to the same image and also increments `network
-    /// duplicate receiver`. Order matters: if the optional destination joins
+    /// duplicate receiver`. `network duplicate receiver` counts once for an
+    /// optional destination when it binds and once per message for a refused
+    /// required one. Order matters: if the optional destination joins
     /// first, the required one at the same receiver is refused and the
     /// publication never opens.
     ///

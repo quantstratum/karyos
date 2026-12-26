@@ -1886,6 +1886,8 @@ pub(crate) const PUBLICATION_CELLS: [&str; 19] = [
     "network rate policies refused",
     // Status messages of an already-joined receiver arriving from another
     // destination of a manual multi-destination publication (karyos#1607).
+    // Counts once for an optional destination when it binds and once per
+    // message for a refused required one.
     "network duplicate receiver",
     // Its sender gate's rate limiters (R-CORE-40, karyos#741), in
     // `GuardGate::rate_cells` order, all 0 without a gate: a gauge of
