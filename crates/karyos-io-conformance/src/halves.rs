@@ -1146,14 +1146,18 @@ fn reopens<H: Harness>(harness: &mut H) -> Done {
 
 /// A reset returns the items of each queue in the order of their commits, also when
 /// the slots under them came back from datagrams that were sent, in another order.
+/// Each round sends a part of every queue and commits more behind the rest, until
+/// the slots of both queues are out of order.
 fn in_order<H: Harness>(harness: &mut H) -> Done {
     let (mut here, mut there) = both(harness)?;
     let (_, first) = open_queue(&mut here.tx, there.local)?;
     let (_, second) = open_queue(&mut here.tx, there.local)?;
     let queues = [first, second];
+    let mut items = [Vec::new(), Vec::new()];
     for round in 0..ROUNDS {
-        let mut items = [Vec::new(), Vec::new()];
-        for token in 1..=EACH {
+        // Behind those that the round before has left.
+        let more = if round == 0 { EACH } else { EACH / 2 };
+        for token in 1..=more {
             for (queue, items) in queues.into_iter().zip(&mut items) {
                 has_slot(&mut here, &mut there, queue)?;
                 let bytes = vec![token; usize::from(token % 7).saturating_add(1)];
@@ -1167,32 +1171,37 @@ fn in_order<H: Harness>(harness: &mut H) -> Done {
         }
         let [of_first, of_second] = &items;
         let mixed = |items: &[Item]| !items.is_sorted_by_key(|item| item.ticket.id().slot());
-        // A backend that always takes its lowest free slot never mixes them.
         let last = round.saturating_add(1) == ROUNDS;
         if last || round > 0 && mixed(of_first) && mixed(of_second) {
             return turned(here, &[of_first, of_second]).map(|_| ());
         }
-        for (queue, items) in queues.into_iter().zip(&items) {
+        for (queue, items) in queues.into_iter().zip(&mut items) {
+            // Not all of them: a backend that always takes its lowest free slot mixes
+            // the slots only behind items that wait.
+            let rest = items.split_off(usize::from(EACH / 2));
+            let sent = std::mem::replace(items, rest);
             // Few at a time: a backend can offer fewer than the queue holds.
-            for some in items.chunks(8) {
+            for some in sent.chunks(8) {
                 let permit = u16::try_from(some.len()).unwrap_or(u16::MAX);
                 let mut report = TxReport::new();
                 let stop = flush(&mut here.tx, queue, permit, &mut report);
                 same("the stop of a flush", &stop, &FlushStop::Exposed)?;
-                let sent: Vec<_> = submitted(&mut report).collect();
+                let tickets: Vec<_> = submitted(&mut report).collect();
                 let wanted: Vec<_> = some.iter().map(|item| item.ticket).collect();
-                same("what a flush submitted", &sent, &wanted)?;
-                here.sent.extend(sent);
+                same("what a flush submitted", &tickets, &wanted)?;
+                here.sent.extend(tickets);
             }
-            only(&mut here, &mut there, &bytes_of(items))?;
+            only(&mut here, &mut there, &bytes_of(&sent))?;
         }
     }
     Ok(())
 }
 
-/// Datagrams that [`in_order`] commits to each of its two queues in a round.
+/// Datagrams of [`in_order`] that wait in each of its two queues. Half of them
+/// leave in a round.
 const EACH: u8 = 40;
-/// Enough of them to use every slot of an endpoint twice.
+/// A backend that takes its lowest free slot, or the one that came back last, needs
+/// two rounds. One that takes its slots in turn has to come to the end of them.
 const ROUNDS: usize = 8;
 
 /// A reset that waits is not done: the endpoint does not open again and does not

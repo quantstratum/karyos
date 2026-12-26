@@ -147,6 +147,19 @@ fn a_device_like_a_port_passes() {
     assert!(report.is_good() && report.not_run() == 0, "{report}");
 }
 
+/// The order of the commits is also held over a device that always takes its lowest
+/// free slot.
+#[test]
+fn a_port_that_returns_by_slot_is_seen() {
+    let mut suite = Suite::new(|| Bench {
+        port: true,
+        ..Bench::with(Defect::BySlot)
+    });
+    let name = "halves_return_in_the_order_of_the_commits";
+    let outcome = suite.run_one(name).unwrap().outcome;
+    assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+}
+
 /// Each defect, and the cases that it breaks, in every threading mode.
 const DEFECTS: [(Defect, &[&str]); 63] = [
     (

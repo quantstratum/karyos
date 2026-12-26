@@ -474,7 +474,8 @@ impl Cable {
     /// - Each one asks for its peer first, in [`TxBackend::poll_completions`],
     ///   and gets the answer in its next poll for datagrams. What it sends before
     ///   that is lost.
-    /// - Slots come back only in [`TxBackend::poll_completions`].
+    /// - Slots come back only in [`TxBackend::poll_completions`], and a claim takes
+    ///   the lowest free one.
     /// - A reset and a retirement report the last datagrams that were submitted as
     ///   [`TxItemOutcome::Unknown`].
     /// - An endpoint that is gone leaves its address at once. A new one begins
@@ -1261,6 +1262,10 @@ impl TxBackend for Tx {
         }
         let next = self.claims.checked_add(1).and_then(NonZeroU64::new);
         let generation = next.ok_or(ClaimError::IdentityExhausted)?;
+        if lock(&self.common.place.device.0).port {
+            // The lowest one last.
+            self.free.sort_unstable_by(|one, other| other.cmp(one));
+        }
         let slot = self.free.pop().ok_or(ClaimError::PoolExhausted)?;
         self.claims = generation.get();
         Ok(Frame {
