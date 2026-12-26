@@ -148,7 +148,7 @@ fn a_device_like_a_port_passes() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 62] = [
+const DEFECTS: [(Defect, &[&str]); 63] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -369,6 +369,10 @@ const DEFECTS: [(Defect, &[&str]); 62] = [
     ),
     (
         Defect::ReopenTakesEpoch,
+        &["halves_open_again_after_an_address_in_use"],
+    ),
+    (
+        Defect::HidesInUse,
         &["halves_open_again_after_an_address_in_use"],
     ),
     (
