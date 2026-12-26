@@ -865,6 +865,7 @@ struct RepairRateGate<'a> {
     length: u64,
     messages: u64,
     charged: bool,
+    denied: bool,
 }
 
 impl SenderGate for RepairRateGate<'_> {
@@ -877,6 +878,7 @@ impl SenderGate for RepairRateGate<'_> {
         };
         if !self.charged {
             if !self.guard.try_charge_repair(self.length, self.messages) {
+                self.denied = true;
                 return GateDecision::Deny;
             }
             self.charged = true;
@@ -1020,6 +1022,7 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
                 length,
                 messages,
                 charged: false,
+                denied: false,
             }),
             _ => None,
         };
@@ -1068,6 +1071,9 @@ impl<X: TxHalf> RepairSubmit for SubmitView<'_, '_, X> {
                 Some(held) if rank(held) >= rank(outcome) => held,
                 _ => outcome,
             });
+            if rate_gate.as_ref().is_some_and(|gate| gate.denied) {
+                break;
+            }
         }
         // No live route with a repair queue: as one path without one.
         let outcome = best.unwrap_or(Submit::Broken);

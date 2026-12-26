@@ -715,7 +715,7 @@ impl GuardGate {
                     bound: lane.bound,
                     aborting: None,
                     unknown: vec![0; routes],
-                    returned: VecDeque::new(),
+                    returned: VecDeque::with_capacity(held),
                     frontier: LaneFrontier::default(),
                 })
             })
@@ -1771,10 +1771,15 @@ impl LaneGate for GuardGate {
         if let Some(charge) = decided {
             if charge.sent {
                 returned.retain(|r| r.end <= charge.head.start || r.start >= charge.head.end);
-            } else if !returned
-                .iter()
-                .any(|r| r.start == charge.head.start && r.end == charge.head.end)
+            } else if self.limiter.is_some()
+                && returned.capacity() > 0
+                && !returned
+                    .iter()
+                    .any(|r| r.start == charge.head.start && r.end == charge.head.end)
             {
+                if returned.len() == returned.capacity() {
+                    returned.pop_front();
+                }
                 returned.push_back(ReturnedRange {
                     start: charge.head.start,
                     end: charge.head.end,
