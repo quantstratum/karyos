@@ -826,3 +826,44 @@ fn a_refused_job_goes_behind_the_others() {
         assert!(jobs.current(kept));
     }
 }
+
+/// karyos#1659: a request that takes the order of a later job of its receiver
+/// does not set the next order back: a job that a path refuses still goes
+/// behind all the others, and a new one behind those that were there.
+#[test]
+fn an_order_that_was_taken_over_does_not_set_the_next_one_back() {
+    /// A path that refuses the head at 512.
+    struct Refusing<'a>(&'a Cell<Option<Waiting>>, Vec<u64>);
+    impl RepairSubmit for Refusing<'_> {
+        fn submit(&mut self, _: u8, _: JobRef, from: u64, _: Head) -> Submit {
+            self.1.push(from);
+            if from == 512 {
+                self.0.set(Some(Waiting::Refused));
+                return Submit::NotSubmitted;
+            }
+            Submit::Submitted
+        }
+        fn reply(&mut self, _: &JobKey, _: &[Receiver], _: &[usize], _: NakReplyReason) {}
+    }
+
+    let mut log = Log::default().data(0, 0, 256, 16);
+    let waiting = Cell::new(None);
+    let mut submit = Refusing(&waiting, Vec::new());
+    let mut jobs = new_jobs();
+    let mut scheduler = new_scheduler(2);
+    let mut serve = |jobs: &mut Jobs, submit: &mut Refusing<'_>| {
+        let budget = RepairBudget::default();
+        let _ = scheduler.serve_waiting(jobs, budget, (&mut log, submit, &waiting), 0);
+    };
+    let _ = job(&mut jobs, 1, 0, 512, 256);
+    for (id, start) in [(2, 2048), (3, 1792), (4, 1536), (5, 1280)] {
+        let _ = job(&mut jobs, id, 0, start, 256);
+    }
+    // It takes the order of the job at 512, and the one after it is new.
+    let _ = job(&mut jobs, 1, 0, 0, 256);
+    let _ = job(&mut jobs, 6, 0, 1024, 256);
+    serve(&mut jobs, &mut submit);
+    assert_eq!(submit.1, [0, 512]);
+    serve(&mut jobs, &mut submit);
+    assert_eq!(submit.1[2..], [2048, 1792, 1536, 1280, 1024, 512]);
+}

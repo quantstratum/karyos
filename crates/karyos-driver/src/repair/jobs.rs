@@ -235,6 +235,7 @@ pub struct Jobs {
     config: JobsConfig,
     slots: Vec<Slot>,
     lingers: Vec<Option<Linger>>,
+    /// Above every order in use.
     next_order: u64,
     counts: JobsCounts,
     /// Per lane, the end of what catch-up jobs have submitted: the
@@ -412,11 +413,14 @@ impl Jobs {
             unpaid: false,
         });
         let generation = slot.generation;
-        // At its end the order stays: later jobs tie, served by slot, and
-        // the sticky flag shows it.
-        match order.checked_add(1) {
-            Some(next) => self.next_order = next,
-            None => self.counts.overflowed = true,
+        // One that took the order of a later job leaves the next order as it
+        // is: that stays above every order in use. At its end it stays too:
+        // later jobs tie, served by slot, and the sticky flag shows it.
+        if first_order.is_none() {
+            match order.checked_add(1) {
+                Some(next) => self.next_order = next,
+                None => self.counts.overflowed = true,
+            }
         }
         self.counts.bump(|c| &mut c.created);
         match evicted {
