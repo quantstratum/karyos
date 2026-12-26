@@ -1065,6 +1065,67 @@ fn early_clock() -> u64 {
     10
 }
 
+/// A managed guard's check clock at the cutoff of the tests' leases.
+fn cutoff_clock() -> u64 {
+    100
+}
+
+/// karyos#1664, over one path: a repair of what this gate has not sent is
+/// checked when it is exposed, by the lease's own clock. The round of repairs
+/// began before the cutoff, so its first look lets the repair through; if the
+/// lease expires before the exposure, nothing leaves and nothing is paid.
+#[test]
+fn a_repair_is_not_sent_once_the_lease_expired_within_its_round() {
+    use karyos_sys::guard_lease::{LeaseCell, LeaseState};
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+    for (clock, repairs) in [
+        (early_clock as fn() -> u64, 1),
+        (cutoff_clock as fn() -> u64, 0),
+    ] {
+        let mut rig = Rig::new(&RepairConfig::default());
+        // The guard begins after the first datagram: its gate did not send it.
+        rig.publish(1);
+        let word = open_guard();
+        let lease = Arc::new(LeaseCell::new());
+        lease.write(&word.words()[0], |_, state| {
+            (
+                LeaseState {
+                    cutoff: Some(100),
+                    latched: false,
+                    ..state
+                },
+                (),
+            )
+        });
+        let messages = Rate {
+            per_second: 1,
+            burst: 2,
+        };
+        let rate = RatePolicy {
+            messages,
+            bytes: None,
+        };
+        let (mut spec, _cell) = guard_spec(&word, Some(rate));
+        spec.lease = Some(Arc::clone(&lease));
+        spec.handoff_bound = 1_000;
+        rig.path.guard(spec, 0).unwrap();
+        rig.path.set_guard_lease_clock(clock);
+        rig.observer.push_monotonic_ns(&[clock(), clock() + 10]);
+        assert_eq!(rig.nak(0, 1056, 10), NakOutcome::Queued);
+        let before = rig.datagrams().len();
+        rig.scripted(1);
+        let served = rig.repair(&mut RepairBudget::default(), 50);
+        assert_eq!(served, repairs, "at {}", clock());
+        let sent = u64::try_from(rig.datagrams().len() - before).unwrap();
+        assert_eq!(sent, u64::from(repairs));
+        let gate = rig.path.guard_gate().unwrap();
+        assert!(!gate.lease_holds(0), "the round's look lets it through");
+        assert_eq!(gate.message_tokens(), Some(2 - sent));
+        assert_eq!(gate.unsent(0, 0, FRAME).is_some(), repairs == 0);
+        rig.finish();
+    }
+}
+
 /// #1319 review: a publication's handoff reaches its guard's gate through
 /// the gates the sockets backend really holds (the publication's
 /// `DataGate`), so a late handoff is reported in the lease and the gate
