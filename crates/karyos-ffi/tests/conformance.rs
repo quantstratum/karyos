@@ -4495,7 +4495,7 @@ mod archive_host {
     #[cfg(target_os = "linux")]
     pub(crate) fn provide_with(name: &str, liveness: Option<&str>) -> Option<Provided> {
         // Hold the spawn lock around the daemon spawn: no other test can be
-        // picking a port while this spawn is in its fork–exec window, so no
+        // picking a port while this spawn is in its fork-exec window, so no
         // open port socket can be inherited by the new child (karyos#1595).
         let karyosd = {
             let _guard = super::SPAWN_LOCK.lock().unwrap();
