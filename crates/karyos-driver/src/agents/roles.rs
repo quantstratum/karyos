@@ -666,6 +666,10 @@ pub struct SenderCounters {
     /// removal's start: the lane sent no EOS and the session was reported
     /// drained anyway. A lane its closed guard stopped is not counted here.
     pub removals_undrained: u64,
+    /// Removals with a lane drained to its seal whose EOS did not leave by
+    /// the drain bound, for example because the socket had no room: its
+    /// receivers' images end at their liveness timeout (karyos#1622).
+    pub removals_eos_unsent: u64,
     /// Removals with a guarded lane whose guard closed: it sent no EOS
     /// (GC-6), whether it drained or was given up at the drain bound.
     pub removals_guard_closed: u64,
@@ -10908,6 +10912,7 @@ impl<T: StreamTerms> SenderRole<T> {
                         }
                     }
                 }
+                let _ = self.serve_removal(halves, place, now);
                 continue;
             }
             let consumption = self.consumption(outbound);
@@ -10940,6 +10945,9 @@ impl<T: StreamTerms> SenderRole<T> {
                 if needs_reset {
                     needing_reset = needing_reset.checked_add(1).ok_or(overflow.clone())?;
                 }
+                work = work
+                    .checked_add(self.serve_removal(halves, place, now))
+                    .ok_or(overflow.clone())?;
                 continue;
             }
             let tx = halves.iter_mut().find_map(|(held, half)| match half {
@@ -10952,6 +10960,7 @@ impl<T: StreamTerms> SenderRole<T> {
                 if let Some(outbound) = self.publications.get_mut(index) {
                     outbound.guard_tick(now);
                 }
+                let _ = self.serve_removal(halves, place, now);
                 continue;
             };
             let Some(outbound) = self.publications.get_mut(index) else {
@@ -10981,6 +10990,9 @@ impl<T: StreamTerms> SenderRole<T> {
             if needs_reset {
                 needing_reset = needing_reset.checked_add(1).ok_or(overflow.clone())?;
             }
+            work = work
+                .checked_add(self.serve_removal(halves, place, now))
+                .ok_or(overflow.clone())?;
         }
         self.turns.end();
         self.counters.needs_reset = needing_reset;
@@ -10991,11 +11003,6 @@ impl<T: StreamTerms> SenderRole<T> {
         // An endpoint refused a route for its limit after a failed close:
         // its reset of the epoch.
         self.reset_limited();
-        // Removing publications: each lane drained to its seal sends its
-        // EOS, then the linger runs (driver-network-agents.md §7).
-        work = work
-            .checked_add(self.serve_removals(halves, now))
-            .ok_or(overflow.clone())?;
         // A routed publication's paths still idle after the first sends keep
         // their bindings live at the receivers with a PATH_HB, a heartbeat
         // of the control budget (RP-3).
@@ -11013,63 +11020,60 @@ impl<T: StreamTerms> SenderRole<T> {
         Ok(work)
     }
 
-    /// The EOS frames and linger of every removing publication at `now`;
-    /// returns the EOS frames submitted. One with no established receiver
-    /// drains nothing and ends at once.
-    fn serve_removals<B: Backend>(
+    /// The removal step of the publication at `place` of the turns, if it is
+    /// being removed: each lane drained to its seal sends its EOS, then the
+    /// linger runs (driver-network-agents.md §7). Returns the EOS frames
+    /// submitted; where one was the first to leave, its turn is over
+    /// (karyos#1622). A publication with no established receiver drains
+    /// nothing and ends at once.
+    fn serve_removal<B: Backend>(
         &mut self,
         halves: &mut [(EndpointId, Half<B>)],
+        place: usize,
         now: u64,
     ) -> u32 {
-        let mut sent = 0u32;
-        for index in 0..self.publications.len() {
-            let Some(outbound) = self.publications.get(index) else {
-                break;
-            };
-            if !outbound.removing() {
-                continue;
-            }
-            if !established(&self.sessions, outbound) {
-                if self
-                    .publications
-                    .get_mut(index)
-                    .is_some_and(|outbound| outbound.drain_now())
-                {
-                    self.count(|c| &mut c.removals_unestablished);
-                }
-                continue;
-            }
-            // A routed publication's EOS goes on every live path.
-            let step = if outbound.is_routed() {
-                let Some(outbound) = self.publications.get_mut(index) else {
-                    continue;
-                };
-                outbound.serve_removal_routes(halves, now)
-            } else {
-                let endpoint = outbound.endpoint();
-                // Without its TX half (an endpoint being reset) the drain bound
-                // still runs: nothing waits for the half to come back.
-                let tx = halves.iter_mut().find_map(|(held, half)| match half {
-                    Half::Tx(tx) if *held == endpoint => Some(tx),
-                    _ => None,
-                });
-                let Some(outbound) = self.publications.get_mut(index) else {
-                    continue;
-                };
-                outbound.serve_removal(tx, now)
-            };
-            sent = sent.checked_add(step.sent).unwrap_or(sent);
-            for _ in 0..step.sent {
-                self.count(|c| &mut c.eos_sent);
-            }
-            if step.gave_up {
-                self.count(|c| &mut c.removals_undrained);
-            }
-            if step.guard_closed {
-                self.count(|c| &mut c.removals_guard_closed);
-            }
+        let Some(index) = self.turns.at(place) else {
+            return 0;
+        };
+        let Some(outbound) = self.publications.get_mut(index) else {
+            return 0;
+        };
+        if !outbound.removing() {
+            return 0;
         }
-        sent
+        if !established(&self.sessions, outbound) {
+            if outbound.drain_now() {
+                self.count(|c| &mut c.removals_unestablished);
+            }
+            return 0;
+        }
+        // A routed publication's EOS goes on every live path.
+        let step = if outbound.is_routed() {
+            outbound.serve_removal_routes(halves, now)
+        } else {
+            let endpoint = outbound.endpoint();
+            // Without its TX half (an endpoint being reset) the drain bound
+            // still runs: nothing waits for the half to come back.
+            let tx = halves.iter_mut().find_map(|(held, half)| match half {
+                Half::Tx(tx) if *held == endpoint => Some(tx),
+                _ => None,
+            });
+            outbound.serve_removal(tx, now)
+        };
+        self.turns.sent(place, outbound.take_first_sends());
+        for _ in 0..step.sent {
+            self.count(|c| &mut c.eos_sent);
+        }
+        if step.gave_up {
+            self.count(|c| &mut c.removals_undrained);
+        }
+        if step.unsent {
+            self.count(|c| &mut c.removals_eos_unsent);
+        }
+        if step.guard_closed {
+            self.count(|c| &mut c.removals_guard_closed);
+        }
+        step.sent
     }
 
     /// Asks for the reset of each endpoint a publication needs reset on,

@@ -197,8 +197,9 @@ pub struct NetworkStreamDefaults {
     /// `AgentConfig::path_heartbeat_interval`: a lane not drained to its
     /// seal by then (a seal never positioned, a faulted reader, a closed
     /// flow-control window, a blocked socket or a detached route) sends no
-    /// EOS, the removal is counted (`removals_undrained`, or
-    /// `removals_guard_closed` for a lane its guard closed) and the session
+    /// EOS, the removal is counted (`removals_undrained`,
+    /// `removals_eos_unsent` for a drained lane that could not send its EOS,
+    /// or `removals_guard_closed` for a lane its guard closed) and the session
     /// is reported drained anyway. The removal ends at the later of `start +
     /// linger` and the latest first EOS plus `linger`, so at worst at
     /// `start + max(linger, interval) + linger`. A linger of 0 still lets a

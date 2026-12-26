@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 use karyos_io::backend::InstanceId;
 use karyos_io::sockets::endpoint::SocketsEndpoint;
+use karyos_io::sockets::ops::SendResult;
 use karyos_io::sockets::scripted::ScriptedSocket;
 use karyos_protocol::network::{Alias, Datagram, classify};
 use karyos_sys::log_buffer::AppendOptions;
@@ -34,12 +35,62 @@ use crate::sessions::send::Publication;
 const FRAME: u64 = 1024;
 const PAYLOAD: [u8; 992] = [7; 992];
 
-/// What the socket took: the room left in this cycle, and the session of
-/// each DATA datagram, in order.
+/// What the sockets took: the room that is left in this cycle on each path,
+/// the session of each DATA datagram of the first one, in order, and the EOS
+/// frames.
 #[derive(Default)]
 struct Taken {
-    room: usize,
+    room: [usize; 2],
     sessions: Vec<i32>,
+    eos: Vec<Eos>,
+}
+
+/// One EOS frame.
+#[derive(Debug, Clone, Copy)]
+struct Eos {
+    session: i32,
+    path: usize,
+    to: SocketAddr,
+    /// How many DATA datagrams of its session had left before it.
+    after: usize,
+}
+
+/// Whether the header of the frame in `bytes` has the EOS flag.
+fn eos_flag(bytes: &[u8]) -> bool {
+    let word = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    karyos_protocol::frame::Word0::unpack(word)
+        .unwrap()
+        .flags()
+        .eos()
+}
+
+/// Records in `taken` what `socket` takes on `path`.
+fn record(socket: &ScriptedSocket, path: usize, taken: &Arc<Mutex<Taken>>) {
+    let taken = Arc::clone(taken);
+    socket.set_send_hook(Box::new(move |route, datagrams| {
+        let mut taken = taken.lock().unwrap();
+        // The script takes the first datagram of a call, or none.
+        let Some(left) = taken.room[path].checked_sub(1) else {
+            return;
+        };
+        taken.room[path] = left;
+        match classify(datagrams[0]) {
+            Ok(Datagram::DataBatch(data)) if path == 0 => {
+                taken.sessions.push(data.alias().session_id);
+            }
+            Ok(Datagram::Heartbeat(data)) if eos_flag(data.bytes()) => {
+                let session = data.alias().session_id;
+                let after = taken.sessions.iter().filter(|s| **s == session).count();
+                taken.eos.push(Eos {
+                    session,
+                    path,
+                    to: route.address(),
+                    after,
+                });
+            }
+            _ => {}
+        }
+    }));
 }
 
 /// Publications with data all the time on one endpoint.
@@ -50,6 +101,8 @@ struct Busy {
     now: u64,
     /// The publications that get no data.
     idle: Vec<usize>,
+    /// The socket of the second path, and its room in each cycle.
+    other: Option<(ScriptedSocket, usize)>,
 }
 
 impl Busy {
@@ -62,23 +115,14 @@ impl Busy {
             .collect();
         let rig = RepairRig::new(AgentConfig::default(), &aliases, 0);
         let taken = Arc::new(Mutex::new(Taken::default()));
-        let record = Arc::clone(&taken);
-        rig.observer.set_send_hook(Box::new(move |_, datagrams| {
-            let mut taken = record.lock().unwrap();
-            // The script takes the first datagram of a call, or none.
-            if let Some(left) = taken.room.checked_sub(1) {
-                taken.room = left;
-                if let Ok(Datagram::DataBatch(data)) = classify(datagrams[0]) {
-                    taken.sessions.push(data.alias().session_id);
-                }
-            }
-        }));
+        record(&rig.observer, 0, &taken);
         Self {
             rig,
             aliases,
             taken,
             now: 1_000,
             idle: Vec::new(),
+            other: None,
         }
     }
 
@@ -91,10 +135,16 @@ impl Busy {
             .count()
     }
 
-    /// One cycle in which the socket takes `room` datagrams. Every
+    /// One cycle in which the socket takes `room` datagrams, no less.
+    fn cycle(&mut self, room: usize) {
+        self.step(room);
+        assert_eq!(self.rig.observer.remaining_sends(), 0, "room left over");
+    }
+
+    /// One cycle in which the socket takes at most `room` datagrams. Every
     /// publication has more than that waiting, and its receiver has read
     /// all that was sent.
-    fn cycle(&mut self, room: usize) {
+    fn step(&mut self, room: usize) {
         self.now += 1_000;
         for at in 0..self.aliases.len() {
             let sent = self.sent(self.aliases[at]);
@@ -125,10 +175,78 @@ impl Busy {
                 "no data waits"
             );
         }
-        self.taken.lock().unwrap().room = room;
-        self.rig.script(room);
+        self.serve(room);
+    }
+
+    /// The sender's part of a cycle.
+    fn serve(&mut self, room: usize) {
+        let mut rooms = [room, 0];
+        self.rig
+            .script(room.saturating_sub(self.rig.observer.remaining_sends()));
+        if let Some((socket, room)) = &self.other {
+            rooms[1] = *room;
+            for _ in socket.remaining_sends()..*room {
+                socket.push_send(SendResult::Sent {
+                    sent: 1,
+                    error: None,
+                });
+            }
+        }
+        self.taken.lock().unwrap().room = rooms;
         self.rig.cycle(self.now);
-        assert_eq!(self.rig.observer.remaining_sends(), 0, "room left over");
+    }
+
+    /// Gives the second path room until the data of the first `count`
+    /// publications has left on it, and none from then on.
+    fn fill_second_path(&mut self, count: usize) {
+        self.idle.extend(0..count);
+        for room in [8, 0] {
+            self.other.as_mut().unwrap().1 = room;
+            for _ in 0..40 * self.aliases.len() {
+                self.step(4);
+            }
+        }
+        assert_eq!(self.other.as_ref().unwrap().0.remaining_sends(), 0);
+    }
+
+    /// Removes the first `count` publications once their data has left.
+    fn remove(&mut self, count: usize, linger: u64, interval: u64) {
+        self.idle.extend(0..count);
+        for _ in 0..20 * self.aliases.len() {
+            self.cycle(4);
+        }
+        for at in 0..count {
+            let log = &mut self.rig._logs[at];
+            log.publications.clear();
+            log.conductors[0].seal().unwrap();
+            let _ = log.conductors[0].duty_cycle().unwrap();
+            let removed = &mut self.rig.sender.publications[at];
+            let reader = &removed.readers()[0];
+            assert_eq!(reader.seal_position(), Some(reader.position()), "drained");
+            removed.begin_removal(1, linger, interval);
+        }
+    }
+
+    /// The EOS frames of publication `at`, all of them behind its data.
+    fn eos(&self, at: usize) -> Vec<Eos> {
+        let session = self.aliases[at].session_id;
+        let taken = self.taken.lock().unwrap();
+        let eos: Vec<_> = taken
+            .eos
+            .iter()
+            .filter(|eos| eos.session == session)
+            .copied()
+            .collect();
+        drop(taken);
+        let data = self.sent(self.aliases[at]);
+        assert!(eos.iter().all(|eos| eos.after == data), "{data}: {eos:?}");
+        eos
+    }
+
+    /// The removals given up with a lane drained, and with one undrained.
+    fn given_up(&self) -> (u64, u64) {
+        let counters = self.rig.sender.counters();
+        (counters.removals_eos_unsent, counters.removals_undrained)
     }
 }
 
@@ -220,22 +338,24 @@ fn an_added_and_a_removed_publication_keep_the_shares_even() {
     assert!(least > 0 && most - least <= 8, "three: {least} to {most}");
 }
 
-/// karyos#1619: the same for publications over two paths. The other path's
-/// buffer has no room at all, which is nobody's turn.
-#[test]
-fn publications_over_two_paths_share_a_full_send_buffer() {
+/// Publications over two paths, the second with no room yet.
+fn over_two_paths(publications: i32) -> Busy {
     let source = SocketAddr::from(RECEIVER_SOURCE);
     let mut busy = Busy::new(0);
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    record(&observer, 1, &busy.taken);
+    busy.other = Some((observer, 0));
     let other = SocketsEndpoint::open(
         &super::loopback(),
         InstanceId::new(NonZeroU32::new(2).unwrap()),
-        ScriptedSocket::new(),
+        socket,
     )
     .unwrap();
     let (tx, _rx) = other.split().unwrap();
     busy.rig.halves.push((EndpointId(2), Half::tx(tx)));
     let (replies, _keep) = ring::<AgentEvent<Os>>(NonZeroUsize::new(8).unwrap());
-    for session_id in 100..103 {
+    for session_id in 100..100 + publications {
         let alias = Alias {
             session_id,
             ..alias()
@@ -270,6 +390,14 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
         busy.rig._logs.push(log);
         busy.aliases.push(alias);
     }
+    busy
+}
+
+/// karyos#1619: the same for publications over two paths. The other path's
+/// buffer has no room at all, which is nobody's turn.
+#[test]
+fn publications_over_two_paths_share_a_full_send_buffer() {
+    let mut busy = over_two_paths(3);
     for _ in 0..150 {
         busy.cycle(4);
     }
@@ -277,13 +405,12 @@ fn publications_over_two_paths_share_a_full_send_buffer() {
     assert!(least > 0 && most - least <= 4, "{least} to {most}");
 }
 
-/// karyos#1619: the same for publications with a list of destinations.
-#[test]
-fn publications_with_destinations_share_a_full_send_buffer() {
-    let mut busy = Busy::new(3);
+/// Publications with a list of `destinations`.
+fn with_destinations(publications: i32, destinations: &[SocketAddr]) -> Busy {
+    let mut busy = Busy::new(publications);
     for (at, outbound) in busy.rig.sender.publications.iter_mut().enumerate() {
         outbound
-            .set_destinations(4, &[SocketAddr::from(RECEIVER_SOURCE)], &[], Some(true))
+            .set_destinations(4, destinations, &[], Some(true))
             .unwrap();
         outbound.attach_membership(Box::new(
             Membership::new(
@@ -296,9 +423,181 @@ fn publications_with_destinations_share_a_full_send_buffer() {
             .unwrap(),
         ));
     }
+    busy
+}
+
+/// karyos#1619: the same for publications with a list of destinations.
+#[test]
+fn publications_with_destinations_share_a_full_send_buffer() {
+    let mut busy = with_destinations(3, &[SocketAddr::from(RECEIVER_SOURCE)]);
     for _ in 0..150 {
         busy.cycle(4);
     }
     let (least, most) = busy.spread(0, 0);
     assert!(least > 0 && most - least <= 4, "{least} to {most}");
+}
+
+/// The linger and the interval of the removals here: 100 cycles and 10.
+const LINGER: u64 = 100_000;
+const INTERVAL: u64 = 10_000;
+
+/// karyos#1622: a removed publication sends its EOS, and its repeats, while
+/// another one fills the send buffer in every cycle.
+#[test]
+fn a_removed_publication_ends_its_stream_under_a_full_send_buffer() {
+    for rooms in [&[4][..], &[1], &[4, 0, 0]] {
+        let mut busy = Busy::new(2);
+        busy.remove(1, LINGER, INTERVAL);
+        for cycle in 0..100 {
+            busy.cycle(rooms[cycle % rooms.len()]);
+        }
+        let eos = busy.eos(0).len();
+        assert!((7..=10).contains(&eos), "room {rooms:?}: {eos}");
+        busy.cycle(4);
+        busy.cycle(4);
+        busy.cycle(4);
+        assert_eq!(
+            busy.rig.sender.publications[0].drained_unreported(),
+            Some(1)
+        );
+        assert_eq!(busy.given_up(), (0, 0));
+    }
+}
+
+/// karyos#1622: an EOS stays behind the data of its lane that still waits
+/// for room when the removal begins.
+#[test]
+fn an_eos_waits_for_the_data_that_still_waits_for_room() {
+    let mut busy = Busy::new(2);
+    for _ in 0..10 {
+        busy.cycle(4);
+    }
+    busy.idle.push(0);
+    let before = busy.sent(busy.aliases[0]);
+    let log = &mut busy.rig._logs[0];
+    log.publications.clear();
+    log.conductors[0].seal().unwrap();
+    let _ = log.conductors[0].duty_cycle().unwrap();
+    busy.rig.sender.publications[0].begin_removal(1, LINGER, INTERVAL);
+    for _ in 0..60 {
+        busy.cycle(1);
+    }
+    assert!(busy.sent(busy.aliases[0]) > before, "data was left");
+    assert!(!busy.eos(0).is_empty());
+}
+
+/// karyos#1622: with no room at all until its bound, a drained lane sends no
+/// EOS, and is not counted as undrained.
+#[test]
+fn an_eos_that_found_no_room_has_its_own_counter() {
+    let mut busy = Busy::new(2);
+    busy.remove(1, LINGER, INTERVAL);
+    for _ in 0..=101 {
+        busy.cycle(0);
+    }
+    assert_eq!(busy.given_up(), (1, 0));
+    for _ in 0..10 {
+        busy.cycle(4);
+    }
+    assert_eq!(busy.eos(0).len(), 0);
+    assert_eq!(busy.given_up(), (1, 0), "counted once");
+}
+
+/// karyos#1622: many removals at once, whose repeats alone would fill the
+/// buffer in every cycle, do not stop a publication with data.
+#[test]
+fn many_removals_leave_room_for_the_others() {
+    let one = [SocketAddr::from(RECEIVER_SOURCE)];
+    let mut paths = over_two_paths(4);
+    paths.fill_second_path(3);
+    for mut busy in [Busy::new(4), with_destinations(4, &one), paths] {
+        busy.remove(3, LINGER, 2_000);
+        let mark = busy.total();
+        for _ in 0..90 {
+            busy.cycle(1);
+        }
+        for at in 0..3 {
+            assert!(busy.eos(at).len() >= 10, "{at}: {:?}", busy.eos(at));
+        }
+        let data = busy.total() - mark;
+        assert!(data >= 10, "{data} datagrams of the other one");
+    }
+}
+
+/// karyos#1622: the bound of a removal runs without a TX half too.
+#[test]
+fn a_removal_without_its_half_ends_at_the_bound() {
+    let mut busy = Busy::new(2);
+    busy.remove(1, LINGER, INTERVAL);
+    busy.rig.halves.clear();
+    for _ in 0..=101 {
+        busy.now += 1_000;
+        busy.rig.cycle(busy.now);
+    }
+    assert_eq!(busy.given_up(), (1, 0));
+    assert_eq!(
+        busy.rig.sender.publications[0].drained_unreported(),
+        Some(1)
+    );
+}
+
+/// karyos#1622: each path gets the EOS. One without room does not stop the
+/// repeats on the other, and gets its own as soon as it has room.
+#[test]
+fn a_removed_publication_ends_its_stream_on_both_paths() {
+    let mut busy = over_two_paths(2);
+    busy.fill_second_path(1);
+    busy.remove(1, LINGER, INTERVAL);
+    for _ in 0..45 {
+        busy.cycle(4);
+    }
+    let eos = busy.eos(0);
+    assert!(eos.len() >= 4, "{eos:?}");
+    assert!(eos.iter().all(|eos| eos.path == 0), "{eos:?}");
+    // Between two repeats.
+    busy.other.as_mut().unwrap().1 = 1;
+    for _ in 0..3 {
+        busy.step(4);
+    }
+    assert!(
+        busy.eos(0).iter().any(|eos| eos.path == 1),
+        "{:?}",
+        busy.eos(0)
+    );
+    assert_eq!(busy.given_up(), (0, 0));
+}
+
+/// karyos#1622: with room for one datagram in a cycle, each destination gets
+/// the EOS, not the first one again and again; without a linger too.
+#[test]
+fn a_removed_publication_ends_its_stream_at_each_destination() {
+    let destinations = [
+        SocketAddr::from(RECEIVER_SOURCE),
+        SocketAddr::from(([10, 0, 0, 10], 5000)),
+        SocketAddr::from(([10, 0, 0, 11], 5000)),
+    ];
+    // Repeats after 100 cycles, after 1, and none.
+    for (linger, interval) in [(LINGER, LINGER), (LINGER, 1_000), (0, LINGER)] {
+        let mut busy = with_destinations(2, &destinations);
+        busy.remove(1, linger, interval);
+        let drained = |busy: &Busy| {
+            let removed = &busy.rig.sender.publications[0];
+            removed.drained_unreported().is_some()
+        };
+        for _ in 0..40 {
+            if !drained(&busy) {
+                busy.cycle(1);
+            }
+        }
+        assert_eq!(drained(&busy), linger == 0);
+        let eos = busy.eos(0);
+        let count = |to| eos.iter().filter(|eos| eos.to == to).count();
+        let counts = destinations.map(count);
+        let (least, most) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+        assert!(
+            *least > 0 && most - least <= 1,
+            "{linger}, {interval}: {counts:?}"
+        );
+        assert_eq!(busy.given_up(), (0, 0));
+    }
 }

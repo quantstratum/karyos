@@ -55,7 +55,8 @@ use karyos_protocol::frame::Lane;
 use karyos_protocol::lanes::drr::{Budget, DrrConfig, Stop};
 use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
 
-use super::removal::{EosSent, RemovalStep};
+use super::heartbeat::HeaderSent;
+use super::removal::{EosSent, RemovalStep, bit};
 use super::{Limit, OPENED_QUEUES, Opened, Outbound, STAGED_PER_LANE, align_frame};
 use crate::agents::{AgentError, AgentKind, EndpointId};
 use crate::embedded::StreamTerms;
@@ -766,12 +767,13 @@ impl Fanout {
     /// `targets`, and their address is kept for its quarantine (MD-14),
     /// counted from its removal; `now` expires the records past theirs.
     /// Returns the targets retired and the quarantine records forgotten to
-    /// make room.
+    /// make room; `gone` gets the index of each target as it leaves.
     fn retire(
         &mut self,
         endpoint: crate::agents::EndpointId,
         epoch: Option<BackendEpoch>,
         now: u64,
+        mut gone: impl FnMut(usize),
     ) -> (u64, u64) {
         let mut retired = 0u64;
         let mut forgotten = 0u64;
@@ -800,6 +802,7 @@ impl Fanout {
                 "the retired list has a place per slot"
             );
             let target = fanout.targets.remove(index);
+            gone(index);
             for flags in &mut fanout.staged_for {
                 if index < flags.len() {
                     let _ = flags.remove(index);
@@ -2074,7 +2077,8 @@ impl<T: StreamTerms> Outbound<T> {
                 };
                 if self.with_target_auth(at, |outbound| {
                     outbound.write_heartbeat_on(tx, queue, lane, position, false)
-                }) {
+                }) == HeaderSent::Submitted
+                {
                     if let Some(slot) = self
                         .fanout
                         .as_deref_mut()
@@ -2108,16 +2112,19 @@ impl<T: StreamTerms> Outbound<T> {
                     && outbound.readers.get(lane)?.position() >= seal)
                     .then_some(seal)
             },
-            |outbound, lane, seal| {
+            |outbound, lane, seal, wanted| {
                 let Some(tx) = tx.as_deref_mut() else {
-                    return EosSent::NotSent;
+                    return EosSent::Tried {
+                        submitted: false,
+                        missed: wanted,
+                    };
                 };
+                let (mut submitted, mut missed) = (false, 0);
                 let count = outbound
                     .fanout
                     .as_deref()
                     .map_or(0, |fanout| fanout.targets.len());
-                let mut any = false;
-                for at in 0..count {
+                for at in (0..count).filter(|at| wanted & bit(*at) != 0) {
                     // A removed destination gets nothing more, its EOS
                     // included.
                     let queue = outbound
@@ -2127,16 +2134,26 @@ impl<T: StreamTerms> Outbound<T> {
                         .filter(|target| target.removed.is_none())
                         .and_then(|target| target.queues.get(lane).copied());
                     if let Some(queue) = queue {
-                        any |= outbound.with_target_auth(at, |outbound| {
-                            outbound.write_heartbeat_on(tx, queue, lane, seal, true)
-                        });
+                        // They share the socket: after one without room, the
+                        // others are not tried.
+                        let sent = if missed == 0 {
+                            outbound.with_target_auth(at, |outbound| {
+                                outbound.write_heartbeat_on(tx, queue, lane, seal, true)
+                            })
+                        } else {
+                            HeaderSent::NoRoom
+                        };
+                        match sent {
+                            HeaderSent::Submitted => submitted = true,
+                            HeaderSent::NoRoom => missed |= bit(at),
+                            HeaderSent::NotSent => {}
+                        }
                     }
                 }
-                if any {
-                    EosSent::Submitted
-                } else {
-                    EosSent::NotSent
+                if submitted && let Some(first) = outbound.first_sends.first_mut() {
+                    *first = Some(outbound.endpoint);
                 }
+                EosSent::Tried { submitted, missed }
             },
         )
     }
@@ -2291,7 +2308,12 @@ impl<T: StreamTerms> Outbound<T> {
         let Some(fanout) = self.fanout.as_deref_mut() else {
             return;
         };
-        let (retired, forgotten) = fanout.retire(endpoint, epoch, now);
+        let mut removal = self.removal.as_deref_mut();
+        let (retired, forgotten) = fanout.retire(endpoint, epoch, now, |index| {
+            if let Some(removal) = removal.as_deref_mut() {
+                removal.target_removed(index);
+            }
+        });
         self.counters.bump(|c| &mut c.destinations_retired, retired);
         self.counters
             .bump(|c| &mut c.quarantine_forgotten, forgotten);
@@ -3616,6 +3638,25 @@ mod tests {
             DestinationChange::Added,
             "nothing to close first"
         );
+    }
+
+    /// karyos#1622: the mark of a destination without room for the EOS
+    /// follows it when one before it is retired.
+    #[test]
+    fn a_retired_destination_leaves_the_marks_of_a_removal_right() {
+        let address = |port: u16| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut tx = roomy_tx();
+        let mut outbound = fanned(address(4000));
+        for port in [4001, 4002] {
+            let _ = outbound.change_destination(address(port), true, 0, 0);
+        }
+        let _ = outbound.open_targets(&mut tx, 0);
+        let _ = outbound.change_destination(address(4001), false, 0, 0);
+        outbound.begin_removal(1, 0, 1);
+        outbound.removal.as_deref_mut().unwrap().missed = [0b110; 4];
+        outbound.removal_reported(address(4001), 1);
+        assert_eq!(outbound.counters().destinations_retired, 1);
+        assert_eq!(outbound.removal.as_deref().unwrap().missed, [0b10; 4]);
     }
 
     /// Review G2 of #829: a destination retired at its report is
