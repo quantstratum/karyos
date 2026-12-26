@@ -2652,9 +2652,15 @@ impl<T: StreamTerms> Outbound<T> {
                 target.auth.sealer(),
             );
             let after = repair.counts();
-            // Its repair queue needs a reset of the shared endpoint, as an
-            // item of unknown exposure on a lane does (karyos#1667). One not
-            // open in this epoch had it already: it waits for its open.
+            // Its repair queue needs a reset of the shared endpoint, which
+            // interrupts the other destinations too (karyos#1667). An optional
+            // destination asks for it as well, as an item of unknown exposure
+            // on its lane does. A lane's fault that comes after the flush
+            // differs: only a required destination asks then, and an optional
+            // one is removed after `DESTINATION_FAULT_LIMIT` of them. This
+            // difference is meant: without its repair queue a destination
+            // still takes first sends, so it is no reason to remove it. One
+            // not open in this epoch had its reset: it waits for its open.
             self.needs_reset |= target.opened == Some(epoch) && repair.queue_lost(0);
             self.counters.bump(
                 |c| &mut c.repair_queues_lost,
