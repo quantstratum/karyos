@@ -2333,7 +2333,11 @@ fn two_required_destinations_at_one_receiver_stay_closed_and_count_duplicate() {
     use karyos_protocol::cnc::NetworkAdmission;
 
     for ids in [None, Some((77u64, 77u64)), Some((77u64, 88u64))] {
-        let mut a = driver(ThreadingMode::Shared);
+        let agents = crate::agents::AgentConfig {
+            image_liveness_timeout: 1_000_000_000,
+            ..crate::agents::AgentConfig::default()
+        };
+        let mut a = driver_with(ThreadingMode::Shared, agents);
         let mut b = driver(ThreadingMode::Shared);
         let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
         let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2371,6 +2375,14 @@ fn two_required_destinations_at_one_receiver_stay_closed_and_count_duplicate() {
         pump(&mut [&mut a, &mut b], |drivers| {
             duplicate_receiver_cell(drivers[0], publication.registration())[0] > 0
         });
+        // Wait past `receiver_timeout` to confirm the first destination keeps
+        // its membership and the publication stays `NotJoined` (not `LostRequired`).
+        let settle = std::time::Instant::now();
+        while settle.elapsed() < std::time::Duration::from_millis(1200) {
+            let _ = a.do_work().unwrap();
+            let _ = b.do_work().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert_eq!(
             a.network_publication_admission(&publication),
             Some(NetworkAdmission::NotJoined),
@@ -2391,15 +2403,19 @@ fn optional_duplicate_destination_is_served_and_two_drivers_count_zero() {
     use karyos_protocol::cnc::NetworkAdmission;
 
     // One receiver driver at two destinations, second optional.
-    let mut a = driver(ThreadingMode::Shared);
+    let agents = crate::agents::AgentConfig {
+        image_liveness_timeout: 1_000_000_000,
+        ..crate::agents::AgentConfig::default()
+    };
+    let mut a = driver_with(ThreadingMode::Shared, agents);
     let mut b = driver(ThreadingMode::Shared);
     let s1 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let s2 = UdpSocket::bind("127.0.0.1:0").unwrap();
     let p1 = s1.local_addr().unwrap();
     let p2 = s2.local_addr().unwrap();
     drop((s1, s2));
-    let _ = b.add_network_subscription(10, &channel(p1, false)).unwrap();
-    let _ = b.add_network_subscription(10, &channel(p2, false)).unwrap();
+    let _sub1 = b.add_network_subscription(10, &channel(p1, false)).unwrap();
+    let sub2 = b.add_network_subscription(10, &channel(p2, false)).unwrap();
     let addresses = [p1, p2];
     let publication = a
         .add_network_publication_with_destinations(
@@ -2413,6 +2429,20 @@ fn optional_duplicate_destination_is_served_and_two_drivers_count_zero() {
         drivers[0].network_publication_admission(&publication) == Some(NetworkAdmission::Open)
             && duplicate_receiver_cell(drivers[0], publication.registration())[0] > 0
     });
+    // Removing the optional second destination's subscription leaves the
+    // required first destination healthy and the publication `Open`.
+    assert!(b.remove_network_subscription(sub2).unwrap());
+    let settle = std::time::Instant::now();
+    while settle.elapsed() < std::time::Duration::from_millis(1200) {
+        let _ = a.do_work().unwrap();
+        let _ = b.do_work().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(
+        a.network_publication_admission(&publication),
+        Some(NetworkAdmission::Open)
+    );
+    assert_eq!(duplicate_receiver_cell(&a, publication.registration()), [1]);
 
     // Two separate receiver drivers, both required: counter stays at 0.
     let mut a2 = driver(ThreadingMode::Shared);

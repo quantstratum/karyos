@@ -414,7 +414,9 @@ pub struct MembershipCounters {
     /// SMs or joins of a second boot of a required receiver.
     pub boot_changed: u64,
     /// SMs of an already-joined receiver from another destination of a
-    /// manual multi-destination publication (karyos#1607).
+    /// manual multi-destination publication (karyos#1607). An optional
+    /// duplicate counts once when it binds, and a refused required one
+    /// counts for each message.
     pub duplicate_receiver: u64,
     /// SMs of a lost required member.
     pub lost_rejected: u64,
