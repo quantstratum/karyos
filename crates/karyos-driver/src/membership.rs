@@ -768,7 +768,8 @@ impl Membership {
     }
 
     /// Raises `lane`'s `sent_high`, the highest position ever submitted on
-    /// any path (MC-9). Returns false, and counts, for a lower value or a
+    /// any path (MC-9), or left by its path for a repair to send
+    /// (karyos#1634, karyos#1661). Returns false, and counts, for a lower value or a
     /// lane outside the publication.
     pub fn advance_sent(&mut self, lane: Lane, sent_high: u64) -> bool {
         let at = usize::from(lane.get());

@@ -5980,9 +5980,8 @@ type Reader = (
 
 /// The two-path rig with path A2 holding `withheld` datagrams alone (path A
 /// skipped them) when it leaves before sending them: no path sends them.
-/// Then four more messages (100 to 103) go on path A. Returns the image's
-/// lane 0 reader, attached before any message.
-fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
+/// Returns the image's lane 0 reader, attached before any message.
+fn abandoned_tail(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
     use karyos_sys::log_buffer::{AppendOptions, Role};
 
     let setup = Setup {
@@ -6013,7 +6012,15 @@ fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
         .unwrap();
     assert_eq!(counters.exits, 1);
     assert_eq!(counters.copies_abandoned, u64::from(withheld));
-    // Later data on path A shows the receivers the gap.
+    (rig, slot, reader)
+}
+
+/// [`abandoned_tail`], and then four more messages (100 to 103) on path A,
+/// which show the receivers the gap.
+fn abandoned_rig(reliable: bool, withheld: u32) -> (Rig, SlotRef, Reader) {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    let (mut rig, slot, reader) = abandoned_tail(reliable, withheld);
     for i in 0..4u8 {
         let log = rig.log.as_mut().unwrap();
         let _ = log.publications[0]
@@ -6056,6 +6063,132 @@ fn an_abandoned_copy_is_repaired_on_a_reliable_channel() {
     assert!(counters.repaired >= 1, "{counters:?}");
     assert!(rig.agents.sender.role.counters().naks >= 1);
     assert!(rig.agents.sender.role.counters().repairs >= 1);
+}
+
+/// karyos#1661, end to end: nothing follows the datagram that the leaving
+/// path held alone. A heartbeat shows the gap. On a reliable channel the
+/// message arrives by a repair. On an unreliable one it is lost. The image
+/// lives in both and gets the next message.
+#[test]
+fn an_abandoned_last_message_does_not_end_the_image() {
+    use karyos_sys::log_buffer::AppendOptions;
+
+    for reliable in [true, false] {
+        let (mut rig, slot, mut reader) = abandoned_tail(reliable, 1);
+        let mut seen = Vec::new();
+        for _ in 0..1_000 {
+            rig.round(true);
+            while let Some(message) = poll_message(&mut reader.1) {
+                seen.push(message[0]);
+            }
+        }
+        assert_eq!(seen, vec![0; usize::from(reliable)], "reliable {reliable}");
+        assert!(rig.agents.receiver.role.loss_counters(slot).is_some());
+        assert_eq!(rig.events.len(), 1, "{:?}", rig.events);
+        let _ = rig.log.as_mut().unwrap().publications[0]
+            .append(&[1; 900], AppendOptions::default())
+            .unwrap();
+        assert_eq!(read_messages(&mut rig, &mut reader, 1), [1]);
+    }
+}
+
+/// karyos#1661, end to end: a publication that is removed right after its
+/// last message was abandoned. The lane drains, its EOS goes, and the message
+/// arrives during the linger.
+#[test]
+fn a_removal_repairs_an_abandoned_last_message() {
+    let (mut rig, _slot, mut reader) = abandoned_tail(true, 1);
+    let log = rig.log.as_mut().unwrap();
+    log.publications.remove(0);
+    log.conductors[0].seal().unwrap();
+    let publisher = rig.publisher;
+    rig.links
+        .sender
+        .post(|reply| AgentCommand::RemovePublication {
+            reply,
+            endpoint: publisher,
+            alias: alias(),
+            registration: identity().registration_id,
+            linger: 500 * MS,
+        })
+        .unwrap();
+    assert_eq!(read_messages(&mut rig, &mut reader, 1), [0]);
+    let counters = rig.agents.sender.role.counters();
+    assert!(counters.eos_sent >= 1, "{counters:?}");
+}
+
+/// karyos#1663, end to end: the only path that holds the last message has its
+/// endpoint reset while another socket has its port, for `taken` ms or for
+/// good. The other path's heartbeat announces the message and a repair on that
+/// path sends it, unless the reset ended before. The image lives and gets it
+/// once, without the port.
+#[test]
+fn a_long_reset_of_the_path_that_holds_the_last_message_keeps_the_image() {
+    use karyos_sys::log_buffer::{AppendOptions, Role};
+    use karyos_sys::rate_limit::{Rate, RatePolicy};
+
+    for taken in [Some(0), Some(80), Some(100), Some(900), None] {
+        // The rate holds the second message for up to 20 ms, so that it is
+        // still held when the reset starts.
+        let (_word, mut spec) = open_guard_spec();
+        spec.rate = Some(RatePolicy {
+            messages: Rate {
+                per_second: 50,
+                burst: 1,
+            },
+            bytes: None,
+        });
+        let (mut rig, [_, a2], _) = Rig::routed(Setup {
+            reliable: true,
+            guard: Some(spec),
+            ..Setup::default()
+        });
+        let slot = established(&mut rig);
+        rig.until(true, |rig| rig.agents.receiver.role.live_paths(slot) == 2);
+        let mut reader = image_subscriber(&rig, slot, 0, Role::Optional);
+        let append = |rig: &mut Rig, byte: u8| {
+            let _ = rig.log.as_mut().unwrap().publications[0]
+                .append(&[byte; 900], AppendOptions::default())
+                .unwrap();
+        };
+        append(&mut rig, 0);
+        for _ in 0..5 {
+            rig.round(true);
+        }
+        let outbound = rig.agents.sender.role.publication_mut(0).unwrap();
+        outbound.withhold_route(0, 1);
+        append(&mut rig, 1);
+        rig.round(true);
+        let outbound = rig.agents.sender.role.publication_mut(0).unwrap();
+        assert_eq!(outbound.routed_pending(0, 0), 0);
+        assert_eq!(outbound.routed_pending(0, 1), 1, "only A2 holds it");
+        assert_eq!(outbound.submitted_high(0), Some(960));
+
+        rig.endpoints.occupy_on_reset();
+        rig.endpoints.reset(&rig.links, a2).unwrap();
+        let start = rig.now;
+        let mut seen = Vec::new();
+        let mut freed = false;
+        while rig.now - start < (taken.unwrap_or(1_000) + 300) * MS {
+            rig.round(true);
+            if !freed && taken.is_some_and(|taken| rig.now - start >= taken * MS) {
+                freed = !rig.endpoints.take_occupied().is_empty();
+            }
+            while let Some(message) = poll_message(&mut reader.1) {
+                let late = message[0] == 1 && rig.now - start > 150 * MS;
+                assert!(!late, "taken {taken:?}: it waited for the port");
+                seen.push(message[0]);
+            }
+        }
+        assert_eq!(freed, taken.is_some(), "the reset found its port taken");
+        assert_eq!(rig.endpoints.is_active(a2), freed, "taken {taken:?}");
+        assert_eq!(seen, [0, 1], "taken {taken:?}");
+        assert!(rig.agents.receiver.role.loss_counters(slot).is_some());
+        assert_eq!(rig.events.len(), 1, "taken {taken:?}: {:?}", rig.events);
+        let repairs = rig.agents.sender.role.counters().repairs;
+        let waits = taken.is_none_or(|taken| taken > 100);
+        assert!(repairs > 0 || !waits, "taken {taken:?}");
+    }
 }
 
 /// rp-w6, RP-11, end to end: a datagram lost on both paths is NAKed on

@@ -6031,9 +6031,10 @@ fn a_left_route_with_its_half_away_bounds_nothing() {
         beats.iter().all(|(_, offset, _)| *offset == 3 * 1056),
         "at route 1's own position: {beats:?}"
     );
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "route 2 still holds its copy"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "given up for a repair (karyos#1663)"
     );
     // Its endpoint's reset completes: back in a new epoch, the copy is
     // dropped, and the halves drop clean.
@@ -6097,9 +6098,10 @@ fn a_route_whose_half_is_away_bounds_nothing() {
         Some(false),
         "not left"
     );
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "still holds"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "given up for a repair (karyos#1663)"
     );
     let beats = frames[0].lock().unwrap().clone();
     assert!(!beats.is_empty(), "route 1 heartbeats");
@@ -6158,9 +6160,10 @@ fn a_route_back_in_a_new_epoch_but_not_reopened_bounds_nothing() {
     for step in 1..=3 {
         let _ = sender.duty(&mut halves, 6 + step * interval).unwrap();
     }
-    assert!(
-        sender.publications[0].first_held(0, 1).is_some(),
-        "route 2 still lists its old epoch's copy"
+    assert_eq!(
+        sender.publications[0].first_held(0, 1),
+        None,
+        "its old epoch's copy is given up for a repair (karyos#1663)"
     );
     let beats = frames[0].lock().unwrap().clone();
     assert!(!beats.is_empty(), "route 1 heartbeats");

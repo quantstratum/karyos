@@ -58,6 +58,9 @@ const _: () = assert!(BATCH <= TX_REPORT_CAPACITY);
 const REAP: usize = 64;
 const COMPLETION: &str = "xsk_completion";
 const KICK: &str = "xsk_sendto";
+/// Descriptors that one copy mode kick takes when nothing holds the kernel up
+/// (its `TX_BATCH_SIZE`; measured on Linux 6.8, karyos#1653).
+const KICK_FRAMES: u32 = 32;
 /// `XDP_PACKET_HEADROOM`: bytes the kernel keeps before each RX packet.
 pub const RX_HEADROOM: usize = 256;
 
@@ -884,7 +887,9 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
         );
         outcome.spent.datagrams = u32::from(outcome.submitted);
         outcome.spent.bytes = u64::from(outcome.bytes);
-        // Step 6: one nonblocking kick when the ring asks for it.
+        // Step 6: one nonblocking kick when the ring asks for it. A request
+        // has no budget of operations: what this kick leaves in the ring is
+        // for the next flush, or for `poll_completions`, which has one.
         let (kicked, stop) = self.kick();
         outcome.spent.ops = u32::from(kicked);
         outcome.stop = stop.unwrap_or(FlushStop::Exposed);
@@ -892,20 +897,30 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
     }
 
     /// Only a completion naming a Submitted frame releases it; AF_XDP gives
-    /// no send result. While items are Submitted, one nonblocking kick
-    /// drives copy mode, which transmits only inside `sendto`.
+    /// no send result. Copy mode transmits only inside `sendto`, a bounded
+    /// number of descriptors in each: while some wait in the ring, the call
+    /// kicks as often as they need, within the budget's operations, and
+    /// stops at the first kick that does not answer `EAGAIN` (more remain).
+    /// That answer also stands for a full send buffer, so the number of
+    /// kicks is bounded by what waits (karyos#1653). An empty ring gets none.
     fn poll_completions<H: CompletionHandler>(
         &mut self,
         budget: Budget,
         handler: &mut H,
     ) -> CompletionOutcome {
         let mut outcome = CompletionOutcome::default();
-        if self.xsk.is_none() {
+        let Some(xsk) = self.xsk.as_mut() else {
             return outcome;
-        }
-        if self.submitted() > 0 && budget.ops() > 0 {
-            let (kicked, _) = self.kick();
-            outcome.spent.ops = u32::from(kicked);
+        };
+        let kicks = xsk.tx_waiting().div_ceil(KICK_FRAMES).min(budget.ops());
+        if kicks > 0 && self.submitted() > 0 {
+            while outcome.spent.ops < kicks {
+                let (kicked, stop) = self.kick();
+                outcome.spent.ops = outcome.spent.ops.saturating_add(u32::from(kicked));
+                if stop != Some(FlushStop::WouldBlock) {
+                    break;
+                }
+            }
         }
         let mut remaining = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
         let mut completions = [Completion::EMPTY; REAP];
