@@ -1523,3 +1523,79 @@ fn would_accept_decides_as_status_does() {
         }
     }
 }
+
+/// #1607: in manual multi-destination mode, an SM from another
+/// destination for an already-joined receiver is refused when that
+/// second destination is required, accepted when optional, counted under
+/// `duplicate_receiver` in both cases, and ignored when `manual_destinations`
+/// is false (redundant `paths`).
+#[test]
+fn manual_destination_duplicate_receiver_behavior() {
+    let source_a: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+    let source_b: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+    let key_at = |r: Receiver, source: SocketAddr| SmKey {
+        receiver: r,
+        identity: identity(1),
+        alias: alias(),
+        endpoint: crate::agents::EndpointId(1),
+        source,
+    };
+    let r = receiver(1, 1);
+
+    // Required second destination at the same receiver: refused and counted.
+    let mut req_both = table(config(1), &Roles::default());
+    req_both.set_required_sources(&[source_a, source_b]);
+    req_both.set_manual_destinations(true);
+    assert!(matches!(
+        req_both.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert_eq!(req_both.counters().duplicate_receiver, 0);
+    assert_eq!(
+        req_both.would_accept(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        Err(StatusRejected::DuplicateReceiver)
+    );
+    assert_eq!(
+        req_both.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Rejected(StatusRejected::DuplicateReceiver)
+    );
+    assert_eq!(req_both.counters().duplicate_receiver, 1);
+    assert_eq!(req_both.admission(1), Admission::NotJoined);
+    // First destination keeps its membership and window.
+    assert!(matches!(
+        req_both.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 2),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+
+    // Optional second destination at the same receiver: served and counted.
+    let mut opt_second = table(config(1), &Roles::default());
+    opt_second.set_required_sources(&[source_a]);
+    opt_second.set_manual_destinations(true);
+    assert!(matches!(
+        opt_second.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert!(matches!(
+        opt_second.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    // Subsequent SMs from the required first destination A are still accepted.
+    assert!(matches!(
+        opt_second.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 2),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    assert_eq!(opt_second.counters().duplicate_receiver, 1);
+    assert_eq!(opt_second.admission(1), Admission::Open);
+
+    // Redundant `paths` publication (`manual_destinations == false`): 0.
+    let mut paths = table(config(1), &Roles::default());
+    assert!(matches!(
+        paths.status(&key_at(r, source_a), &sm_from(r, 0, &[(0, 100)]), 0),
+        StatusOutcome::Accepted { joined: true, .. }
+    ));
+    assert!(matches!(
+        paths.status(&key_at(r, source_b), &sm_from(r, 0, &[(0, 100)]), 1),
+        StatusOutcome::Accepted { joined: false, .. }
+    ));
+    assert_eq!(paths.counters().duplicate_receiver, 0);
+}

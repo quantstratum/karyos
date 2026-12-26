@@ -4348,6 +4348,12 @@ fn a_paired_paths_publication_reaches_one_logical_receiver() {
         let _ = reader.poll(|_, _, _| seen += 1, BUDGET);
     }
     assert_eq!(seen, 128, "one logical receiver: no message twice");
+    let duplicate_cells: Vec<u64> = cells(&a, "network duplicate receiver")
+        .into_iter()
+        .filter(|(_, keys)| keys.stream == registration)
+        .map(|(value, _)| value)
+        .collect();
+    assert_eq!(duplicate_cells, [0]);
 }
 
 /// karyos#1043 (owner item 11): one path failing loses nothing. The tail

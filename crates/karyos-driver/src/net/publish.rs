@@ -325,6 +325,14 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// [`EmbeddedDriver::network_publication_state`]. Removing the
     /// aggregate stops it.
     ///
+    /// On a manual multi-destination channel (`control-mode=manual`), each
+    /// destination must be a distinct receiver driver (karyos#1607): an
+    /// optional second destination at the same receiver driver adds no
+    /// second receiver (only a second copy of each message to the same
+    /// image) and increments `network duplicate receiver`; a required
+    /// second destination at the same receiver driver is refused and never
+    /// joins.
+    ///
     /// # Errors
     ///
     /// [`DriverError::NetworkUnavailable`] without a network,
@@ -382,6 +390,16 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// bound the sender and are never removed, and the others are optional
     /// (ADR-0056, ADR-0082; design MD-11, MD-17; karyos#630). `roles`
     /// gives the strategy and any required or tagged receiver ids.
+    ///
+    /// Each destination must be a distinct receiver driver (karyos#1607).
+    /// If two destinations (or a required destination after another) belong
+    /// to the same receiver driver, a required second destination is
+    /// refused, `network duplicate receiver` grows, and the publication
+    /// stays `NotJoined`; an optional second destination is served as a
+    /// duplicate copy to the same image and also increments `network
+    /// duplicate receiver`. Order matters: if the optional destination joins
+    /// first, the required one at the same receiver is refused and the
+    /// publication never opens.
     ///
     /// # Errors
     ///
@@ -968,6 +986,11 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     /// after the removal shows in
     /// [`EmbeddedDriver::network_removed_destinations`] finds the slot
     /// free.
+    ///
+    /// Each destination must be a distinct receiver driver (karyos#1607):
+    /// an optional destination pointing to an already-joined receiver
+    /// driver adds no second receiver (only a duplicate copy of each
+    /// message) and increments `network duplicate receiver`.
     ///
     /// # Errors
     ///

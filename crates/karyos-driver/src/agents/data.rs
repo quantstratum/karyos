@@ -909,6 +909,11 @@ impl<T: StreamTerms> Outbound<T> {
                     .as_deref()
                     .map_or(0, |gate| gate.counts().policies_refused),
             ),
+            Some(
+                self.membership
+                    .as_deref()
+                    .map_or(0, |membership| membership.counters().duplicate_receiver),
+            ),
         ];
         // Its gate's rate limiters (R-CORE-40, karyos#741); all 0 without
         // a gate, whose limiters word says none exists.
