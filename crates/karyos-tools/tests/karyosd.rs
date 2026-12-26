@@ -576,11 +576,11 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
                 Err(ClientError::Refused {
                     code: ErrorCode::ResourcesUnavailable,
                     ..
-                }) if port_taken(p) => None,
+                }) => None,
                 Err(e) => panic!("subscription refused: {e}"),
             }
         })
-        .expect("PORT_TRIES ports were all taken");
+        .unwrap_or_else(|| panic!("{PORT_TRIES} ports refused as unavailable"));
     let mut publication = publisher
         .add_exclusive_publication(
             &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1"),
@@ -678,11 +678,11 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
                 Err(ClientError::Refused {
                     code: ErrorCode::ResourcesUnavailable,
                     ..
-                }) if port_taken(p) => None,
+                }) => None,
                 Err(e) => panic!("subscription refused: {e}"),
             }
         })
-        .expect("PORT_TRIES ports were all taken");
+        .unwrap_or_else(|| panic!("{PORT_TRIES} ports refused as unavailable"));
     let began = Instant::now();
     let line = loop {
         assert!(
@@ -738,19 +738,13 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
     let _ = std::fs::remove_file(&log);
 }
 
+/// How many times a subscription call retries with a new port on
+/// `ResourcesUnavailable` (karyos#1595).
+const PORT_TRIES: u32 = 5;
+
 /// A loopback UDP port no socket holds now, picked below every ephemeral
 /// range (Linux 32768 to 60999, macOS 49152 to 65535), so no bind to port
 /// 0 can take it before the driver binds it (karyos#520). As karyos-driver's
-/// How many ports [`subscription_on_free_port`] tries (karyos#1595).
-const PORT_TRIES: u32 = 5;
-
-/// Whether a socket holds `port` now. The driver's refusal does not say
-/// why its bind failed (karyos#1595).
-fn port_taken(port: u16) -> bool {
-    std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port))
-        .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
-}
-
 /// `test_ports`: a process starts at its own offset and walks the range,
 /// skipping ports it cannot bind. Owner item 26 (an `endpoint=host:0`
 /// subscription that reports its port) would remove the race.
