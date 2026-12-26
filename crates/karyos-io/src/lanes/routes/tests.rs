@@ -14,6 +14,7 @@ use crate::backend::{
     Authority, Commit, Exposure, GateDecision, InstanceId, SenderGate, SenderToken, TxFrame,
     TxOptions, TxQueueConfig, TxTicket,
 };
+use crate::lanes::HeadRate;
 use crate::lanes::LaneSender;
 use crate::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsTx};
 use crate::sockets::ops::SendResult;
@@ -37,6 +38,11 @@ struct Gate {
     exposures: u32,
     /// Copies reported gone, by kind (submitted, returned, unknown, dropped).
     left: [u32; 4],
+    /// What the rate says of every head: `Paid` for `None`, and `Held` once
+    /// an exposure was denied.
+    rate: Option<HeadRate>,
+    /// The head the rate was asked about last.
+    asked: Option<TxTicket>,
 }
 
 impl SenderGate for Gate {
@@ -47,6 +53,7 @@ impl SenderGate for Gate {
             || seen < self.deny_first
             || self.deny_from.is_some_and(|from| seen >= from)
         {
+            self.rate = self.rate.map(|_| HeadRate::Held);
             GateDecision::Deny
         } else {
             GateDecision::Permit {
@@ -59,6 +66,11 @@ impl SenderGate for Gate {
 impl LaneGate for Gate {
     fn admits(&mut self, _lane: usize) -> bool {
         true
+    }
+
+    fn rate(&mut self, _lane: usize, head: Staged) -> HeadRate {
+        self.asked = Some(head.ticket);
+        self.rate.unwrap_or(HeadRate::Paid)
     }
 
     fn left(&mut self, _lane: usize, _staged: Staged, how: Left) {
@@ -1626,4 +1638,63 @@ fn a_catch_up_copy_given_back_by_its_flush_is_dropped() {
         assert_eq!((done.submitted, gate.left), (1, left), "{reason:?}");
         assert_eq!(sender.pending(0, 1), Some(0));
     }
+}
+
+/// karyos#1644: a head that the rate alone denies on every route holds the
+/// lane: no route is out for the call, and the visit goes on. Any other denial
+/// is the ordinary ineligibility.
+#[test]
+fn only_a_denial_for_the_rate_holds_a_lane_of_several_routes() {
+    for rate in [Some(HeadRate::Payable), None] {
+        let mut f = Fixture::new(&[100], 100, 2);
+        f.stage(0, 0, 50, 64, &[0, 1]);
+        let mut gate = Gate {
+            deny_exposure: true,
+            rate,
+            ..Gate::default()
+        };
+        let report = f.serve(&mut gate, 1000);
+        assert_eq!(gate.exposures, 2);
+        let held = rate.is_some();
+        assert_eq!(report.drr.lanes[0].forfeited, if held { 0 } else { 100 });
+        assert_eq!(f.sender.drr().waiting(), held.then_some(0));
+        let paused = |route: &RouteLane| route.paused;
+        assert_eq!(f.sender.lanes[0].routes.iter().any(paused), !held);
+    }
+}
+
+/// karyos#1644: the rate is asked about the head that the visit would send,
+/// not about an older copy that a route behind the others still holds. A visit
+/// whose next such head is above its deficit ends at once.
+#[test]
+fn the_rate_is_asked_about_the_head_to_send() {
+    let mut f = Fixture::new(&[100, 100], 100, 2);
+    f.stage(0, 0, 50, 64, &[0, 1]);
+    f.stage(0, 128, 50, 64, &[0, 1]);
+    f.routes[0].accept(1);
+    let budget = Budget {
+        work: 1,
+        bytes: 1000,
+    };
+    let Fixture { routes, sender, .. } = &mut f;
+    // Route 1 has no room and keeps its copy of the first datagram.
+    let report = sender.serve(&mut Lent(routes), &mut Gate::default(), budget);
+    assert_eq!(served(&report, 1), [64]);
+    assert_eq!(
+        (f.sender.pending(0, 0), f.sender.pending(0, 1)),
+        (Some(1), Some(2))
+    );
+    assert_eq!(
+        (f.sender.drr().cursor(), f.sender.drr().deficit(0)),
+        (1, Some(36))
+    );
+    let mut gate = Gate {
+        rate: Some(HeadRate::Held),
+        ..Gate::default()
+    };
+    let _ = f.serve(&mut gate, 1000);
+    let next = f.sender.lanes[0].routes[0].staged.front().unwrap();
+    assert_eq!(gate.asked, Some(next.staged.ticket));
+    assert_eq!(gate.exposures, 0, "held at the probe");
+    assert_eq!(f.sender.drr().waiting(), Some(0));
 }

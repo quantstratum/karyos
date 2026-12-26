@@ -32,11 +32,18 @@ struct Gate {
     last_left: Option<(usize, TxTicket, Left)>,
     /// Lanes announced as flushed, by lane, without allocating.
     flushing: [u32; 4],
+    /// What the rate says of every head: `Paid` for `None`, and `Held` once
+    /// an exposure was denied.
+    rate: Option<HeadRate>,
+    /// The lanes close as an exposure is denied.
+    closes: bool,
 }
 
 impl SenderGate for Gate {
     fn check(&mut self, candidate: &Exposure<'_>) -> GateDecision {
         if self.deny_exposure {
+            self.rate = self.rate.map(|_| HeadRate::Held);
+            self.closed = [self.closes; 4];
             GateDecision::Deny
         } else {
             GateDecision::Permit {
@@ -49,6 +56,10 @@ impl SenderGate for Gate {
 impl LaneGate for Gate {
     fn admits(&mut self, lane: usize) -> bool {
         !self.closed[lane]
+    }
+
+    fn rate(&mut self, _lane: usize, _head: Staged) -> HeadRate {
+        self.rate.unwrap_or(HeadRate::Paid)
     }
 
     fn flushing(&mut self, lane: usize) {
@@ -398,10 +409,10 @@ fn refill(f: &mut Fixture, lanes: usize, charge: u64) {
     }
 }
 
-/// The lane-sender bound (lane-sender.md): a lane that stays eligible and
-/// is credited `k` times is served at least `k * Q - D_max` charged bytes,
+/// The lane-sender bound (lane-sender.md): a lane that stays eligible is
+/// served at least `k * Q - D_max` charged bytes over `k` completed visits,
 /// `D_max` being the largest datagram charge, with the other lanes
-/// backlogged.
+/// backlogged. A visit that a budget left open is credited and not completed.
 #[test]
 fn a_continuously_eligible_lane_gets_k_quanta_less_d_max() {
     const D_MAX: u64 = 96;
@@ -416,12 +427,15 @@ fn a_continuously_eligible_lane_gets_k_quanta_less_d_max() {
         served_bytes += report.drr.lanes[0].served_bytes;
         credits += report.drr.lanes[0].credits;
         assert_eq!(report.failure, None);
+        let drr = f.sender.drr();
+        let open = drr.cursor() == 0 && drr.in_visit();
+        let completed = credits - u64::from(open);
+        assert!(
+            served_bytes + D_MAX >= completed * quanta[0],
+            "call {call}: {served_bytes} served over {completed} visits"
+        );
     }
     assert!(credits >= 4, "lane 0 was visited");
-    assert!(
-        served_bytes + D_MAX >= credits * quanta[0],
-        "{served_bytes} served over {credits} credits"
-    );
 }
 
 /// The order of the datagrams sent is the DRR's, whatever the split of the
@@ -882,5 +896,60 @@ fn invariant_and_sender_rows_halt_the_call() {
         assert!(expected(&report.failure), "{reply:?}: {:?}", report.failure);
         assert_eq!(report.drr.stop, Stop::Halted { lane: 0 }, "{reply:?}");
         assert_eq!(backend.flushes, 1, "{reply:?}");
+    }
+}
+
+/// karyos#1644: a denial at the flush for the rate alone holds the lane: it
+/// keeps its deficit and its visit and goes on in the next call. Any other
+/// denial leaves it ineligible for the call, also when the rate holds the head
+/// too.
+#[test]
+fn only_a_denial_for_the_rate_holds_a_lane() {
+    for (rate, closes, held) in [
+        (Some(HeadRate::Payable), false, true),
+        (Some(HeadRate::Payable), true, false),
+        (None, false, false),
+    ] {
+        let mut f = Fixture::new(&[100, 100], 100);
+        f.stage(0, 50, 64);
+        let mut gate = Gate {
+            deny_exposure: true,
+            rate,
+            closes,
+            ..Gate::default()
+        };
+        let report = f.serve(&mut gate, 1000);
+        assert_eq!(report.drr.stop, Stop::Idle);
+        assert_eq!(report.drr.lanes[0].credits, 1);
+        assert_eq!(report.drr.lanes[0].forfeited, if held { 0 } else { 100 });
+        assert_eq!(f.sender.drr().waiting(), held.then_some(0));
+        gate = Gate {
+            rate,
+            ..Gate::default()
+        };
+        f.accept(1);
+        let report = f.serve(&mut gate, 1000);
+        assert_eq!(served(&report), [64, 0]);
+        assert_eq!(report.drr.lanes[0].credits, u64::from(!held));
+    }
+}
+
+/// karyos#1644: a visit whose next head is above its deficit ends with the
+/// datagram before it, though the call has no work left.
+#[test]
+fn a_visit_ends_before_the_next_call() {
+    for (next, cursor) in [(64, 1), (36, 0)] {
+        let mut f = Fixture::new(&[100, 100], 100);
+        f.stage(0, 30, 64);
+        f.stage(0, 30, next);
+        f.accept(1);
+        let budget = Budget {
+            work: 1,
+            bytes: 1000,
+        };
+        let report = f.sender.serve(&mut f.tx, &mut Gate::default(), budget);
+        assert_eq!(served(&report), [64, 0]);
+        assert_eq!(f.sender.drr().cursor(), cursor);
+        assert_eq!(f.sender.drr().deficit(0), Some(36));
     }
 }
