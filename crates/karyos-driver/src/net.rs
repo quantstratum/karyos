@@ -2514,6 +2514,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
                 if let Some(solicit) = solicit {
                     release(&mut self.send_endpoints, solicit);
                 }
+                self.release_control_groups(&control_held);
                 return Err(error);
             }
         };
@@ -2552,6 +2553,7 @@ impl<T: StreamTerms, B: Backend> Network<T, B> {
             if let Some(solicit) = solicit {
                 release(&mut self.send_endpoints, solicit);
             }
+            self.release_control_groups(&control_held);
             return Err(DriverError::NetworkBusy);
         }
         // Each later path is a receiver entry of its own endpoint; the
