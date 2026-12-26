@@ -565,6 +565,7 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
     let mut publisher = Client::connect(context(&sending)).unwrap();
     // Retry with a new port if the daemon finds the address in use: a child
     // process may hold a socket copy until its exec (karyos#1595).
+    let mut last_refusal = None;
     let (mut reading, port) = (0..PORT_TRIES)
         .find_map(|_| {
             let p = test_port();
@@ -573,14 +574,22 @@ fn karyosd_with_the_network_carries_a_udp_pair() {
                 StreamId::new(7),
             ) {
                 Ok(sub) => Some((sub, p)),
-                Err(ClientError::Refused {
+                Err(e @ ClientError::Refused {
                     code: ErrorCode::ResourcesUnavailable,
                     ..
-                }) => None,
+                }) => {
+                    last_refusal = Some(format!("{e}"));
+                    None
+                }
                 Err(e) => panic!("subscription refused: {e}"),
             }
         })
-        .unwrap_or_else(|| panic!("{PORT_TRIES} ports refused as unavailable"));
+        .unwrap_or_else(|| {
+            panic!(
+                "{PORT_TRIES} ports refused as unavailable; last: {}",
+                last_refusal.as_deref().unwrap_or("none")
+            )
+        });
     let mut publication = publisher
         .add_exclusive_publication(
             &format!("karyos:udp?endpoint=127.0.0.1:{port}|interface=127.0.0.1"),
@@ -667,6 +676,7 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
         .unwrap();
     let mut client = Client::connect(context).unwrap();
     // Retry with a new port if the daemon finds the address in use (karyos#1595).
+    let mut last_refusal = None;
     let (reading, _port) = (0..PORT_TRIES)
         .find_map(|_| {
             let p = test_port();
@@ -675,14 +685,22 @@ fn karyosd_logs_an_endpoints_capabilities_when_it_appears() {
                 StreamId::new(7),
             ) {
                 Ok(sub) => Some((sub, p)),
-                Err(ClientError::Refused {
+                Err(e @ ClientError::Refused {
                     code: ErrorCode::ResourcesUnavailable,
                     ..
-                }) => None,
+                }) => {
+                    last_refusal = Some(format!("{e}"));
+                    None
+                }
                 Err(e) => panic!("subscription refused: {e}"),
             }
         })
-        .unwrap_or_else(|| panic!("{PORT_TRIES} ports refused as unavailable"));
+        .unwrap_or_else(|| {
+            panic!(
+                "{PORT_TRIES} ports refused as unavailable; last: {}",
+                last_refusal.as_deref().unwrap_or("none")
+            )
+        });
     let began = Instant::now();
     let line = loop {
         assert!(
