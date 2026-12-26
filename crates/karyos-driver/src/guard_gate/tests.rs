@@ -557,7 +557,11 @@ fn a_returned_head_is_refunded_and_a_submitted_one_kept() {
     let (third, end, third_staged) = f.stage(0);
     assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
     assert_eq!(f.gate.message_tokens(), Some(1));
-    f.gate.left(0, staged, Left::Returned);
+    f.gate.left(
+        0,
+        staged,
+        Left::Returned(karyos_io::backend::ReturnReason::Cancelled),
+    );
     assert_eq!(f.gate.message_tokens(), Some(2), "refunded");
     assert_eq!(check(&mut f.gate, 0, &[second]), permit(1));
     f.gate.left(0, second_staged, Left::Unknown);
@@ -1110,9 +1114,30 @@ fn a_rateless_gates_positions_are_never_refunded_after_adoption() {
     // The early two come back unsent: nothing is refunded, as nothing was
     // taken for them.
     for (_, _, staged) in early {
-        f.gate.left(0, staged, Left::Returned);
+        f.gate.left(
+            0,
+            staged,
+            Left::Returned(karyos_io::backend::ReturnReason::Cancelled),
+        );
     }
     assert_eq!(f.gate.message_tokens(), Some(0), "nothing refunded");
+    assert_eq!(f.gate.counts().faults, 0);
+}
+
+#[test]
+fn guard_gate_keeps_returned_link_down_as_unsent() {
+    let mut f = Fixture::new(1, Some(rate(10, 2)));
+    f.gate.set_now(0);
+    let (tok, _, staged) = f.stage(0);
+    assert_eq!(check(&mut f.gate, 0, &[tok]), permit(1));
+    assert_eq!(f.gate.message_tokens(), Some(1));
+    // Returning LinkDown does not count as a send in the guard gate:
+    // the repair of this head remains its first send.
+    f.gate.left(
+        0,
+        staged,
+        Left::Returned(karyos_io::backend::ReturnReason::LinkDown),
+    );
     assert_eq!(f.gate.counts().faults, 0);
 }
 

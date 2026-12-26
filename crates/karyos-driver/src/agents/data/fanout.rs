@@ -236,7 +236,10 @@ impl TargetLane {
                 self.high = self.high.max(next);
                 self.submitted = true;
             }
-            Left::Returned | Left::Unknown => {
+            Left::Returned(reason) if reason.is_lost_on_way() => {
+                self.high = self.high.max(next);
+            }
+            Left::Returned(_) | Left::Unknown => {
                 self.unsent = true;
                 let high = self.high;
                 self.hole.get_or_insert(high);
@@ -2968,7 +2971,10 @@ mod tests {
         let mut behind = lane_at(1_000);
         let mut caught_up = lane_at(6_000);
         let mut holed = lane_at(2_000);
-        holed.left(3_000, Left::Returned);
+        holed.left(
+            3_000,
+            Left::Returned(karyos_io::backend::ReturnReason::Cancelled),
+        );
         holed.left(4_000, Left::Submitted);
         assert_eq!((holed.high, holed.hole), (4_000, Some(2_000)));
         let mut unknown = lane_at(5_000);
@@ -3037,7 +3043,11 @@ mod tests {
             seal: None,
             flushing: None,
         };
-        gate.left(0, staged, Left::Returned);
+        gate.left(
+            0,
+            staged,
+            Left::Returned(karyos_io::backend::ReturnReason::Cancelled),
+        );
         assert_eq!(
             (lanes[0].hole, lanes[0].mismatched, lanes[0].high),
             (None, true, 1_000)
@@ -3054,11 +3064,42 @@ mod tests {
             seal: None,
             flushing: None,
         };
-        gate.left(0, staged, Left::Returned);
+        gate.left(
+            0,
+            staged,
+            Left::Returned(karyos_io::backend::ReturnReason::Cancelled),
+        );
         assert_eq!((lanes[0].hole, lanes[0].mismatched), (Some(1_000), false));
         // The committed item is never sent: a TX half dropped with it
         // pending asserts, so the test lets it go.
         std::mem::forget(tx);
+    }
+
+    #[test]
+    fn target_lane_moves_frontier_only_for_lost_on_way_return() {
+        use karyos_io::backend::ReturnReason;
+        for reason in [
+            ReturnReason::LinkDown,
+            ReturnReason::NeighbourUnresolved,
+            ReturnReason::NeighbourTableFull,
+        ] {
+            let mut lane = lane_at(1_000);
+            lane.left(2_000, Left::Returned(reason));
+            assert_eq!(lane.high, 2_000, "{reason:?}");
+            assert_eq!(lane.hole, None, "{reason:?}");
+            assert!(!lane.unsent, "{reason:?}");
+        }
+        for reason in [
+            ReturnReason::Cancelled,
+            ReturnReason::QueueClosed,
+            ReturnReason::Reset,
+        ] {
+            let mut lane = lane_at(1_000);
+            lane.left(2_000, Left::Returned(reason));
+            assert_eq!(lane.high, 1_000, "{reason:?}");
+            assert_eq!(lane.hole, Some(1_000), "{reason:?}");
+            assert!(lane.unsent, "{reason:?}");
+        }
     }
 
     /// The shares (MD-8, karyos#802): each table a destination's repair

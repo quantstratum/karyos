@@ -10,8 +10,8 @@ use karyos_protocol::lanes::drr::Stop;
 
 use super::*;
 use crate::backend::{
-    Authority, Commit, Exposure, GateDecision, InstanceId, SenderToken, TxFrame, TxOptions,
-    TxQueueConfig,
+    Authority, Commit, Exposure, GateDecision, InstanceId, ReturnReason, SenderToken, TxFrame,
+    TxOptions, TxQueueConfig,
 };
 use crate::sockets::endpoint::{SocketsConfig, SocketsEndpoint, SocketsTx};
 use crate::sockets::ops::SendResult;
@@ -58,7 +58,7 @@ impl LaneGate for Gate {
     fn left(&mut self, lane: usize, staged: Staged, how: Left) {
         let kind = match how {
             Left::Submitted => 0,
-            Left::Returned => 1,
+            Left::Returned(_) => 1,
             Left::Unknown => 2,
         };
         self.left[kind] += 1;
@@ -520,7 +520,10 @@ fn cancel_returns_a_lanes_staged_items_through_the_gate() {
     f.sender.cancel(&mut f.tx, 0, &mut gate).unwrap();
     assert_eq!(f.sender.pending(0), Some(0));
     assert_eq!(gate.left, [0, 2, 0]);
-    assert_eq!(gate.last_left, Some((0, second, Left::Returned)));
+    assert_eq!(
+        gate.last_left,
+        Some((0, second, Left::Returned(ReturnReason::Cancelled)))
+    );
     assert_ne!(first, second);
     assert_eq!(f.sender.pending(1), Some(1), "another lane is untouched");
 }
@@ -792,6 +795,30 @@ fn a_head_returned_for_its_neighbour_is_dropped_and_the_next_one_served() {
     };
     report.writer().unwrap().push(returned).unwrap();
     assert_eq!(report.pop_front(), Some(returned));
+}
+
+#[test]
+fn flush_passes_return_reason_to_gate() {
+    for reason in [
+        ReturnReason::LinkDown,
+        ReturnReason::NeighbourUnresolved,
+        ReturnReason::NeighbourTableFull,
+        ReturnReason::Cancelled,
+        ReturnReason::QueueClosed,
+        ReturnReason::Reset,
+    ] {
+        let (mut sender, mut backend) = faked(vec![(
+            Some((TxItemOutcome::Returned { reason }, fake::ticket(0))),
+            FlushStop::Exposed,
+        )]);
+        let mut gate = Gate::default();
+        let _ = serve_faked_with(&mut sender, &mut backend, &mut gate);
+        assert_eq!(
+            gate.last_left.map(|(lane, _, left)| (lane, left)),
+            Some((0, Left::Returned(reason))),
+            "{reason:?}"
+        );
+    }
 }
 
 /// An endpoint resetting or retired (`Queue(NotActive)`) stops the call as

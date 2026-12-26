@@ -264,11 +264,15 @@ impl LaneGate for DataGate<'_> {
         // Heads leave in staging order.
         let ends = track.ends.pop_front().unwrap_or(false);
         let mut left_at = None;
+        let lost_on_way = matches!(how, Left::Returned(reason) if reason.is_lost_on_way());
         match track.staged.pop_front() {
             Some((ticket, next, _)) if ticket == staged.ticket => {
                 match how {
                     Left::Submitted => track.submitted = Some(next),
-                    Left::Returned | Left::Unknown => track.unsent = true,
+                    Left::Returned(reason) if reason.is_lost_on_way() => {
+                        track.submitted = Some(next);
+                    }
+                    Left::Returned(_) | Left::Unknown => track.unsent = true,
                 }
                 left_at = Some(next);
             }
@@ -278,13 +282,11 @@ impl LaneGate for DataGate<'_> {
         // message_left): sent or maybe sent, at the position its message
         // ends, which a reliable lane releases once acknowledged; returned
         // unsent, which an unreliable lane never sends again.
-        let sent = matches!(how, Left::Submitted | Left::Unknown);
+        let sent = matches!(how, Left::Submitted | Left::Unknown) || lost_on_way;
         track.started = !ends && (sent || track.started);
         if ends {
-            match (how, left_at) {
-                (Left::Submitted | Left::Unknown, Some(end))
-                    if track.left_ends.len() < track.left_ends.capacity() =>
-                {
+            match (sent, left_at) {
+                (true, Some(end)) if track.left_ends.len() < track.left_ends.capacity() => {
                     track.left_ends.push_back(end);
                 }
                 _ => {

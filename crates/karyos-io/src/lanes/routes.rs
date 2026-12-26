@@ -249,7 +249,11 @@ fn cancel_queue<B: TxBackend, G: LaneGate>(
             match queue.staged.front().copied() {
                 Some(head) if head.staged.ticket == item.ticket => {
                     queue.staged.pop_front();
-                    gate.left(lane, head.staged, Left::Returned);
+                    let reason = match item.outcome {
+                        TxItemOutcome::Returned { reason } => reason,
+                        _ => crate::backend::ReturnReason::Cancelled,
+                    };
+                    gate.left(lane, head.staged, Left::Returned(reason));
                 }
                 _ => {
                     while report.pop_front().is_some() {}
@@ -620,7 +624,11 @@ impl RoutedLaneSender {
         // At most the queue's bound: `len` before the drain cannot overflow.
         let forgotten = queue.staged.len();
         while let Some(head) = queue.staged.pop_front() {
-            gate.left(lane, head.staged, Left::Returned);
+            gate.left(
+                lane,
+                head.staged,
+                Left::Returned(crate::backend::ReturnReason::QueueClosed),
+            );
         }
         if let Some(counters) = self.counters.get_mut(route) {
             match u64::try_from(forgotten)
@@ -767,10 +775,10 @@ impl RoutedLaneSender {
                                 count_submitted(counters, head.staged.len);
                             }
                         }
-                        Flushed::Returned => {
+                        Flushed::Returned(reason) => {
                             again = true;
                             queue.staged.pop_front();
-                            gate.left(lane, head.staged, Left::Returned);
+                            gate.left(lane, head.staged, Left::Returned(reason));
                             if let Some(route) = blocked.get_mut(index) {
                                 *route = false;
                             }
@@ -888,7 +896,7 @@ impl Failure {
 /// What one flush of one copy did.
 enum Flushed {
     Submitted,
-    Returned,
+    Returned(crate::backend::ReturnReason),
     Unknown,
     /// The gate denied it at exposure.
     Denied,
@@ -943,7 +951,7 @@ fn flush_one<B: TxBackend, G: LaneGate>(
     }
     match item.outcome {
         TxItemOutcome::Submitted { .. } => Flushed::Submitted,
-        TxItemOutcome::Returned { .. } => Flushed::Returned,
+        TxItemOutcome::Returned { reason } => Flushed::Returned(reason),
         TxItemOutcome::Unknown => Flushed::Unknown,
         TxItemOutcome::Pending { cause } => match cause {
             PendingCause::GateDenied => Flushed::Denied,
@@ -1053,9 +1061,9 @@ impl<R: Routes, G: LaneGate> LaneSource for Source<'_, R, G> {
                     }
                     served = true;
                 }
-                Flushed::Returned => {
+                Flushed::Returned(reason) => {
                     queue.staged.pop_front();
-                    self.gate.left(lane, head.staged, Left::Returned);
+                    self.gate.left(lane, head.staged, Left::Returned(reason));
                     if let Some(route) = self.blocked.get_mut(index) {
                         *route = false;
                     }

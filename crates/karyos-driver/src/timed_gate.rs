@@ -904,7 +904,7 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
                 time: Some(_),
                 ends: true,
                 ..
-            }) if how == Left::Returned
+            }) if matches!(how, Left::Returned(_))
                 && (!self.state.resends_returned || self.inner.aborting(lane)) =>
             {
                 bump(
