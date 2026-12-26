@@ -688,7 +688,13 @@ impl LaneGate for RoutedGate<'_> {
                     *unknown = true;
                 }
             }
-            (Some(_), Left::Returned) => {}
+            (Some((route, next)), Left::Returned(reason)) if reason.is_lost_on_way() => {
+                track.submitted = Some(track.submitted.map_or(next, |high| high.max(next)));
+                if let Some(frontier) = track.sent_p.get_mut(route) {
+                    *frontier = (*frontier).max(next);
+                }
+            }
+            (Some(_), Left::Returned(_)) => {}
             (None, _) => track.mismatched = true,
         }
     }

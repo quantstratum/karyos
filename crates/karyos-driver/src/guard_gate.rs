@@ -1700,7 +1700,7 @@ impl LaneGate for GuardGate {
                 )
             }
             // It left without exposure: not a send.
-            Left::Returned => settle(
+            Left::Returned(_) => settle(
                 &mut self.limiter,
                 charges,
                 entry.head.end,

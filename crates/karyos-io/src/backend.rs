@@ -853,6 +853,18 @@ pub enum ReturnReason {
     LinkDown,
 }
 
+impl ReturnReason {
+    /// Whether the datagram was lost on the way (link down or next hop
+    /// unresolved) rather than cancelled, closed, or reset.
+    #[must_use]
+    pub const fn is_lost_on_way(self) -> bool {
+        matches!(
+            self,
+            Self::LinkDown | Self::NeighbourUnresolved | Self::NeighbourTableFull
+        )
+    }
+}
+
 /// The result of one flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlushOutcome {

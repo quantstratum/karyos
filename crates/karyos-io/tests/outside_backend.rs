@@ -1006,7 +1006,12 @@ fn a_wait_for_the_link_asks_for_no_reset_and_sending_goes_on_after_it() {
         assert_eq!(tx.claim_tx(queue, 5).err(), Some(ClaimError::NotActive));
     }
     assert_eq!(gate.asked, 0, "nothing is exposed");
-    let returned = lost.map(|staged| (staged.ticket, Left::Returned));
+    let returned = lost.map(|staged| {
+        (
+            staged.ticket,
+            Left::Returned(karyos_io::backend::ReturnReason::LinkDown),
+        )
+    });
     assert_eq!(gate.left, returned);
     assert_eq!(lanes.pending(0), Some(0));
 
@@ -1033,7 +1038,13 @@ fn a_route_that_waits_for_its_link_asks_for_no_reset_and_goes_on_after_it() {
     let report = lanes.serve(&mut OneRoute(&mut tx), &mut gate, SERVE);
     assert_eq!(served(report), 0);
     assert_eq!(lanes.needs_control(0, 0), Some(false));
-    assert_eq!(gate.left, [(lost.ticket, Left::Returned)]);
+    assert_eq!(
+        gate.left,
+        [(
+            lost.ticket,
+            Left::Returned(karyos_io::backend::ReturnReason::LinkDown)
+        )]
+    );
 
     tx.link_down = false;
     let staged = stage(&mut tx, queue, 2);

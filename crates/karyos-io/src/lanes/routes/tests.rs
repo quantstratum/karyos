@@ -64,7 +64,7 @@ impl LaneGate for Gate {
     fn left(&mut self, _lane: usize, _staged: Staged, how: Left) {
         let kind = match how {
             Left::Submitted => 0,
-            Left::Returned => 1,
+            Left::Returned(_) => 1,
             Left::Unknown => 2,
         };
         self.left[kind] += 1;

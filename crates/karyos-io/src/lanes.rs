@@ -68,8 +68,8 @@ pub trait LaneGate: SenderGate {
 pub enum Left {
     /// The backend submitted it.
     Submitted,
-    /// It left without exposure.
-    Returned,
+    /// It left without exposure, for the given reason.
+    Returned(crate::backend::ReturnReason),
     /// Its exposure is unproven: it may have been sent.
     Unknown,
 }
@@ -342,7 +342,11 @@ impl LaneSender {
                 match entry.staged.front().copied() {
                     Some(head) if head.ticket == item.ticket => {
                         entry.staged.pop_front();
-                        gate.left(lane, head, Left::Returned);
+                        let reason = match item.outcome {
+                            TxItemOutcome::Returned { reason } => reason,
+                            _ => crate::backend::ReturnReason::Cancelled,
+                        };
+                        gate.left(lane, head, Left::Returned(reason));
                     }
                     _ => {
                         while report.pop_front().is_some() {}
@@ -503,10 +507,10 @@ impl<B: TxBackend, G: LaneGate> LaneSource for Source<'_, B, G> {
                 self.gate.left(lane, head, Left::Submitted);
                 Service::Served
             }
-            TxItemOutcome::Returned { .. } => {
+            TxItemOutcome::Returned { reason } => {
                 // The item left its queue without exposure: not service.
                 entry.staged.pop_front();
-                self.gate.left(lane, head, Left::Returned);
+                self.gate.left(lane, head, Left::Returned(reason));
                 Service::NotServed
             }
             TxItemOutcome::Unknown => {
