@@ -2365,6 +2365,282 @@ fn a_repair_gets_the_tokens_it_waits_for() {
     }
 }
 
+/// A publication of two lanes and two messages at once, `unsent_rig_of`'s,
+/// whose lane 0 lacks a repair of two messages and lane 1 one of one
+/// message, and whose lane 0 has more first sends than the rate pays for.
+/// The repair of lane 0 was asked for with one token in the bucket, so it
+/// waits. Returns the time of that.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn waiting_rig(
+    (loads, sends): (u32, usize),
+    one: impl FnOnce(&mut Outbound, &mut Vec<(EndpointId, Half<Scripted>)>, u64) -> u64,
+) -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    ScriptedSocket,
+    Seen,
+    u64,
+) {
+    use crate::repair::scheduler::RepairBudget;
+
+    let config = crate::agents::repair::RepairConfig::default();
+    let (mut outbound, mut log, mut halves, observer_a, seen_a, _rx_b, mut now) =
+        unsent_rig_of((message_rate(2), 2, config), true, sends, |log| {
+            for (lane, length) in [(0, 32), (0, 32), (1, 1000)] {
+                let _ = log.publications[lane]
+                    .append(&vec![0; length], AppendOptions::default())
+                    .unwrap();
+            }
+        });
+    // Lane 1's repair can be asked for once a later datagram of it left.
+    let _ = log.publications[1]
+        .append(&[99; 1000], AppendOptions::default())
+        .unwrap();
+    while outbound.submitted_high(1) == Some(0) {
+        now += SECOND;
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        assert!(now < 20 * SECOND, "lane 0 has nothing left before it");
+    }
+    commit(&mut log, 9, 8);
+    assert_eq!(outbound.submitted_high(1), Some(2 * FRAME));
+    let guard = outbound.guard_gate().unwrap();
+    assert_eq!(guard.message_tokens(), Some(0), "first sends took them");
+    assert_eq!(guard.unsent(0, 0, 128), Some((0, 128)));
+    assert_eq!(guard.unsent(1, 0, FRAME), Some((0, FRAME)));
+    let now = one(&mut outbound, &mut halves, now) + SECOND;
+    let mut nak = first_nak();
+    nak.range.length = 128;
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), now);
+    // With `loads` probes the round finds that the rate cannot pay, and
+    // stops on lane 1.
+    let mut budget = RepairBudget {
+        loads,
+        ..RepairBudget::default()
+    };
+    assert_eq!(
+        outbound.serve_repair_routes(&mut halves, &mut budget, now),
+        0
+    );
+    let _ = outbound
+        .serve_routes(&mut halves, BUDGET, None, now)
+        .unwrap();
+    assert_eq!(outbound.guard_gate().unwrap().message_tokens(), Some(1));
+    (outbound, log, halves, observer_a, seen_a, now)
+}
+
+const SECOND: u64 = 1_000_000_000;
+
+/// The NAK of lane 1's datagram in [`waiting_rig`].
+fn lane_1_nak() -> karyos_protocol::network::Nak {
+    let mut nak = first_nak();
+    nak.range.lane = karyos_protocol::frame::Lane::try_new(1).unwrap();
+    nak
+}
+
+/// karyos#1644: as with one path, a lane that the rate holds is held at the
+/// probe, not denied at a flush of each path.
+#[test]
+fn the_rate_holds_a_lane_of_several_paths_at_its_probe() {
+    use karyos_sys::sync::Ordering;
+
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, observer_b, _seen_b) = path(2, 0);
+    sent(&observer_a, 8);
+    sent(&observer_b, 8);
+    let mut halves = vec![a, b];
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 2, false);
+    let word = Arc::new(karyos_client::HeapWords::zeroed(1));
+    word.words()[0].store(karyos_sys::guard::created(), Ordering::Release);
+    assert_eq!(karyos_sys::guard::reopen(&word.words()[0], 1), Ok(2));
+    let spec = GuardSpec {
+        lease: None,
+        handoff_bound: 0,
+        word: word as Arc<dyn karyos_client::SharedWords>,
+        cell: Arc::new(karyos_sys::applied_epoch::AppliedEpoch::new()),
+        epoch: 2,
+        empty_since: None,
+        rate: Some(message_rate(1)),
+        reserve: None,
+        policy: None,
+        frontier: Default::default(),
+    };
+    outbound.guard(spec, 0).unwrap();
+    for publication in &mut log.publications {
+        for _ in 0..2 {
+            let _ = publication
+                .append(&[1; 1000], AppendOptions::default())
+                .unwrap();
+        }
+    }
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    assert_eq!(seen_a.lock().unwrap().len(), 1);
+    let checks = |outbound: &Outbound| outbound.guard_gate().unwrap().counts().checks;
+    let before = checks(&outbound);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(checks(&outbound), before, "no flush without a token");
+    let sender = outbound.routed_sender().unwrap();
+    assert!(sender.drr().waiting().is_some());
+}
+
+/// karyos#1635: a round of repairs that its budget ends before it comes to
+/// the repair that waits for the rate does not end that wait: no first send
+/// takes the tokens, whether the round went to a repair that is free or to
+/// one that the rate could pay for.
+#[test]
+fn a_round_that_its_budget_ends_leaves_the_wait_of_a_repair() {
+    use crate::repair::scheduler::RepairBudget;
+
+    for free in [false, true] {
+        let (mut outbound, _log, mut halves, _observer_a, seen_a, now) =
+            waiting_rig((if free { 3 } else { 2 }, 64), |outbound, halves, now| {
+                if !free {
+                    return now;
+                }
+                // Lane 1's repair leaves here, so it is free from now on.
+                let now = now + SECOND;
+                let _ = outbound.nak_on(&lane_1_nak(), MEMBER, (0, true), now);
+                let mut budget = RepairBudget::default();
+                assert_eq!(outbound.serve_repair_routes(halves, &mut budget, now), 1);
+                now
+            });
+        let before = seen_a.lock().unwrap().len();
+        // The bucket holds one token more for the repair that is not free.
+        let now = now + if free { SECOND / 2 } else { SECOND };
+        let _ = outbound.nak_on(&lane_1_nak(), MEMBER, (0, true), now);
+        let held = |outbound: &Outbound| outbound.guard_gate().unwrap().counts().rate_held;
+        let asked = held(&outbound);
+        let mut budget = RepairBudget {
+            bytes: FRAME,
+            ..RepairBudget::default()
+        };
+        assert_eq!(
+            outbound.serve_repair_routes(&mut halves, &mut budget, now),
+            1
+        );
+        assert_eq!(held(&outbound), asked, "the round did not come to it");
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+        assert_eq!(tokens(&outbound), Some(1), "free {free}: kept");
+        assert_eq!(seen_a.lock().unwrap().len(), before + 1, "free {free}");
+        // It leaves with the next token, and first sends go on after it.
+        let now = now + SECOND;
+        let mut budget = RepairBudget::default();
+        assert_eq!(
+            outbound.serve_repair_routes(&mut halves, &mut budget, now),
+            1
+        );
+        assert_eq!(seen_a.lock().unwrap().last().unwrap().len(), 128);
+        assert_eq!(tokens(&outbound), Some(0));
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now + SECOND)
+            .unwrap();
+        assert_eq!(seen_a.lock().unwrap().len(), before + 3, "free {free}");
+    }
+}
+
+/// karyos#1635: the wait of a repair ends with the repair: once its
+/// receivers consumed what it holds, or its jobs are cancelled, first sends
+/// go on.
+#[test]
+fn the_wait_of_a_repair_ends_with_it() {
+    use crate::repair::scheduler::RepairBudget;
+
+    for consumed in [false, true] {
+        let (mut outbound, _log, mut halves, _observer_a, seen_a, now) =
+            waiting_rig((2, 64), |_, _, now| now);
+        let before = seen_a.lock().unwrap().len();
+        if consumed {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, Some(&[128, 0]), now)
+                .unwrap();
+            assert_eq!(seen_a.lock().unwrap().len(), before, "until a round");
+            let mut budget = RepairBudget::default();
+            let _ = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        } else {
+            assert_eq!(outbound.cancel_repairs(), 1);
+        }
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let guard = outbound.guard_gate().unwrap();
+        assert_eq!(guard.message_tokens(), Some(0), "consumed {consumed}");
+        assert!(seen_a.lock().unwrap().len() > before);
+    }
+}
+
+/// karyos#1635: a repair that waited and is kept back by the moment, for lack
+/// of room or by the error of an earlier datagram, keeps its wait. One that a
+/// path refuses as it is, as too large, does not, also while the other path
+/// has no room: it may never leave, and first sends go on.
+#[test]
+fn a_refused_repair_holds_up_no_first_send() {
+    use crate::repair::scheduler::RepairBudget;
+
+    for (errno, waits) in [
+        (Errno::AGAIN, true),
+        (Errno::NOBUFS, true),
+        (Errno::INTR, true),
+        (Errno::CONNREFUSED, true),
+        (Errno::MSGSIZE, false),
+    ] {
+        let (mut outbound, _log, mut halves, observer_a, _seen_a, now) =
+            waiting_rig((2, 6), |_, _, now| now);
+        assert_eq!(observer_a.remaining_sends(), 0);
+        let now = now + SECOND;
+        observer_a.push_send(SendResult::Error(errno));
+        let mut budget = RepairBudget::default();
+        let served = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        assert_eq!(served, 0, "{errno:?}");
+        let tokens = |outbound: &Outbound| outbound.guard_gate().unwrap().message_tokens();
+        assert_eq!(tokens(&outbound), Some(2), "{errno:?}: given back");
+        sent(&observer_a, 8);
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+        let left = if waits { 2 } else { 0 };
+        assert_eq!(tokens(&outbound), Some(left), "{errno:?}");
+    }
+}
+
+/// karyos#1635: a policy that lowers the burst below a repair that waits does
+/// not leave it waiting: it is cut to the new burst, and first sends go on
+/// after it.
+#[test]
+fn a_repair_that_waits_goes_in_parts_under_a_lower_burst() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (mut outbound, _log, mut halves, _observer_a, seen_a, now) =
+        waiting_rig((2, 64), |_, _, now| now);
+    let slot = Arc::new(karyos_client::HeapWords::zeroed(16));
+    karyos_sys::rate_policy_slot::publish(slot.words(), 0, 1, &message_rate(1));
+    let guard = outbound.guard_gate_mut().unwrap();
+    guard.set_policy_slot(slot as Arc<dyn karyos_client::SharedWords>);
+    let before = seen_a.lock().unwrap().len();
+    for second in 0..3 {
+        let now = now + second * SECOND;
+        let mut budget = RepairBudget::default();
+        let _ = outbound.serve_repair_routes(&mut halves, &mut budget, now);
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+    }
+    let lengths: Vec<usize> = seen_a.lock().unwrap()[before..]
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(lengths[..2], [64, 64], "the repair");
+    assert_eq!(lengths.len(), 3, "a first send");
+}
+
 /// karyos#1635: a datagram that left as a repair is one that was sent: when
 /// it is asked for again it costs nothing, waits for nothing and holds up no
 /// first send, wherever it lies among those that were not sent.
@@ -2572,4 +2848,82 @@ fn a_dropped_copy_moves_the_frontier_and_is_not_sent() {
     assert_eq!(outbound.route_frontier(0, 1), Some(64));
     assert_eq!(outbound.counters().submitted, 0);
     drop((first, second));
+}
+
+/// karyos#1659: a repair that every path refuses for good, as too large for
+/// them, does not keep a younger one of its lane from leaving. It is asked
+/// again after the others, and ends when the lane no longer retains it.
+#[test]
+fn a_refused_repair_gives_the_others_of_its_lane_their_turn() {
+    use crate::repair::scheduler::RepairBudget;
+
+    let (a, observer_a, seen_a) = path(1, 0);
+    let (b, observer_b, _seen_b) = path(2, 0);
+    let mut halves = vec![a, b];
+    let routes = [
+        (EndpointId(1), SocketAddr::from(([127, 0, 0, 1], 41_000))),
+        (EndpointId(2), SocketAddr::from(([127, 0, 0, 2], 41_000))),
+    ];
+    let (mut outbound, mut log) = outbound_routed(&routes, ALIAS, TERM, 1, true);
+    let config = crate::agents::repair::RepairConfig {
+        retransmit_window: Some(4 * 1056),
+        ..Default::default()
+    };
+    outbound
+        .enable_repair(&config, TERM.term_length, repair_identity())
+        .unwrap();
+    outbound.set_path_policy(super::super::PathPolicy::default());
+    let mut now = 0;
+    // One datagram for each message.
+    let mut publish = |outbound: &mut Outbound, halves: &mut [_], length: usize| {
+        let _ = log.publications[0]
+            .append(&vec![0; length], AppendOptions::default())
+            .unwrap();
+        let _ = log.conductors[0].duty_cycle();
+        now += 1;
+        sent(&observer_a, 1);
+        sent(&observer_b, 1);
+        let _ = outbound.serve_routes(halves, BUDGET, None, now).unwrap();
+        now
+    };
+    for length in [1000, 32, 32, 32] {
+        let _ = publish(&mut outbound, &mut halves, length);
+    }
+    assert_eq!(outbound.submitted_high(0), Some(FRAME + 3 * 64));
+    // From now on both paths take the small datagrams only.
+    observer_a.set_send_limit(500);
+    observer_b.set_send_limit(500);
+    let _ = outbound.nak_on(&first_nak(), MEMBER, (0, true), 10);
+    for (id, start) in [(2, FRAME), (3, FRAME + 64)] {
+        let mut nak = first_nak();
+        nak.receiver.receiver_id = id;
+        nak.range.start = start;
+        nak.range.length = 64;
+        let _ = outbound.nak_on(&nak, MEMBER, (0, true), 10);
+    }
+    let before = seen_a.lock().unwrap().len();
+    sent(&observer_a, 2);
+    sent(&observer_b, 2);
+    let mut repair = |outbound: &mut Outbound, now| {
+        outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), now)
+    };
+    assert_eq!(repair(&mut outbound, 20), 0, "the oldest is refused");
+    assert_eq!(repair(&mut outbound, 30), 2, "the others go before it");
+    for round in 0..100 {
+        assert_eq!(repair(&mut outbound, 40 + round), 0);
+    }
+    let asked: Vec<usize> = seen_a.lock().unwrap()[before..]
+        .iter()
+        .map(Vec::len)
+        .collect();
+    assert_eq!(asked[1..3], [64, 64]);
+    assert_eq!(asked.iter().filter(|len| **len > 500).count(), 102);
+    let failed = |outbound: &Outbound| outbound.repair().unwrap().parts().1.counts().failed;
+    assert_eq!(failed(&outbound), 0, "it is asked in each round");
+    // The lane goes on until it no longer retains it.
+    while outbound.readers()[0].floor() < FRAME {
+        assert!(publish(&mut outbound, &mut halves, 32) < 1000);
+    }
+    let _ = outbound.serve_repair_routes(&mut halves, &mut RepairBudget::default(), 2000);
+    assert_eq!(failed(&outbound), 1);
 }

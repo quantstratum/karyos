@@ -851,3 +851,41 @@ fn an_etf_head_is_eligible_its_advance_early() {
     assert_eq!(eligible_at(ADVANCE - 1, ADVANCE), 0);
     assert_eq!(eligible_at(FUTURE, 0), FUTURE);
 }
+
+/// karyos#1644: a head that waits for its time never waits for the rate, so it
+/// does not keep the tokens from another lane. One that waits for the rate and
+/// misses its deadline ends the wait with its lane.
+#[test]
+fn a_head_that_is_not_due_or_missed_never_waits_for_the_rate() {
+    let rate = RatePolicy {
+        messages: Rate {
+            per_second: 1_000_000_000 / FUTURE,
+            burst: 1,
+        },
+        bytes: None,
+    };
+    let mut f = Fixture::with_policy(2, Some(rate), cancel());
+    f.accept(4);
+    f.stage(1, None);
+    let report = f.serve(NOW);
+    assert_eq!(served(&report, 1), 64, "the token is gone");
+    f.stage(0, Some(FUTURE));
+    f.stage(1, None);
+    let _ = f.serve(NOW);
+    assert_eq!(f.sender.drr().waiting(), Some(1), "lane 0 is not due");
+    let report = f.serve(NOW + FUTURE);
+    assert_eq!(served(&report, 1), 64);
+    // Lane 0 is due now and waits for the rate; then its deadline passes.
+    let time = NOW + FUTURE;
+    let mut f = Fixture::with_policy(2, Some(rate), cancel());
+    f.accept(4);
+    f.stage(1, None);
+    let _ = f.serve(time);
+    f.stage(0, Some(time));
+    let _ = f.serve(time);
+    assert_eq!(f.sender.drr().waiting(), Some(0));
+    f.stage(1, None);
+    let report = f.serve(time + FUTURE);
+    assert!(f.gate.deadline_missed(0));
+    assert_eq!((served(&report, 0), served(&report, 1)), (0, 64));
+}

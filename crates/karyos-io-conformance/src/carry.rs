@@ -76,8 +76,8 @@ struct Flow {
 /// One duty cycle of both drivers, which has to go well.
 fn cycle<S: Backend, R: Backend>(from: &mut Rig<S>, to: &mut Rig<R>) -> Result<(), String> {
     let failed = |error| format!("a duty cycle failed: {error}");
-    let _ = from.driver.do_work().map_err(failed)?;
-    let _ = to.driver.do_work().map_err(failed)?;
+    let _ = from.work().map_err(failed)?;
+    let _ = to.work().map_err(failed)?;
     Ok(())
 }
 
@@ -299,8 +299,7 @@ fn waits_for_the_link<H: Harness>(harness: &mut H, mode: ThreadingMode) -> Resul
         rig.seen.polls() > polls.saturating_add(100)
     })?;
     let _ = there
-        .driver
-        .do_work()
+        .work()
         .map_err(|error| format!("a duty cycle failed: {error}"))?;
     flow.stands()?;
     cause(harness, Fault::LinkUp)?;

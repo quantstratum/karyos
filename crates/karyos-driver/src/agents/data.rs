@@ -68,7 +68,7 @@ use karyos_io::backend::{
     TxFrame, TxOptions, TxQueueConfig, TxQueueId, TxReport, TxTicket,
 };
 use karyos_io::lanes::routes::MAX_ROUTES;
-use karyos_io::lanes::{LaneGate, LaneSender, Left, SenderFailure, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, LaneSender, Left, SenderFailure, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
 use karyos_protocol::network::{Alias, Identity, Lanes, MAX_LANES, Nak, NakReply};
 use karyos_sys::log_buffer::{
@@ -237,6 +237,12 @@ impl LaneGate for DataGate<'_> {
             .as_deref_mut()
             .is_none_or(|guard| guard.admits(lane));
         guarded && !self.held && self.sealed_head_admits(lane)
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.guard
+            .as_deref_mut()
+            .map_or(HeadRate::Paid, |guard| guard.rate(lane, head))
     }
 
     // Read by a gate that wraps this one (a timed gate, G7); the lane
@@ -1531,7 +1537,6 @@ impl<T: StreamTerms> Outbound<T> {
         if let Some(guard) = self.guard.as_deref_mut() {
             guard.set_now(now);
             guard.between_gates();
-            guard.begin_repairs();
             for (lane, closed) in closed.iter_mut().enumerate() {
                 // A managed guard's lease holds repairs back as it holds
                 // first sends (karyos#683).
@@ -1658,6 +1663,9 @@ impl<T: StreamTerms> Outbound<T> {
             .fanout
             .as_deref_mut()
             .map_or(0, fanout::Fanout::cancel_repairs);
+        if let Some(guard) = self.guard.as_deref_mut() {
+            guard.end_repairs(false);
+        }
         own.saturating_add(fanout)
     }
 

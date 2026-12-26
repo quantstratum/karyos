@@ -278,12 +278,12 @@ fn codes(driver: &EmbeddedDriver) -> Vec<(u32, [u64; 2])> {
     found
 }
 
-/// Waits until the receiver of `driver` has failed on its own thread. The
+/// Waits until `agent` of `driver` has failed on its own thread. The
 /// conductor reads nothing meanwhile: it would still promise a reset.
-fn wait_receiver_failed(driver: &EmbeddedDriver) {
+fn wait_failed(driver: &EmbeddedDriver, agent: AgentKind) {
     let net = driver.net.as_ref().unwrap();
-    wait("the receiver has failed", || {
-        net.failed_threads().contains(&AgentKind::Receiver)
+    wait("the agent has failed", || {
+        net.failed_threads().contains(&agent)
     });
 }
 
@@ -344,7 +344,7 @@ fn a_half_and_its_agent_that_fail_in_one_cycle_are_both_in_the_error_log() {
             break_agent(receiver, end);
             if let Some(gate) = gate {
                 gate.store(BLOCK_RELEASED, Ordering::Release);
-                wait_receiver_failed(&driver);
+                wait_failed(&driver, AgentKind::Receiver);
             }
             run_until_failed(&mut driver, AgentKind::Receiver);
             assert_both(&driver, endpoint, address, AgentKind::Receiver, &case);
@@ -374,7 +374,7 @@ fn a_report_posted_before_an_agent_failed_is_in_the_error_log() {
                 let gate = hold(&links.receiver);
                 break_agent(&links.receiver, end);
                 gate.store(BLOCK_RELEASED, Ordering::Release);
-                wait_receiver_failed(&driver);
+                wait_failed(&driver, AgentKind::Receiver);
                 AgentKind::Receiver
             };
             run_until_failed(&mut driver, agent);
@@ -402,6 +402,35 @@ fn a_half_that_fails_after_the_other_agent_is_in_the_error_log() {
     let records = records(&driver);
     assert_eq!(records[0].0, [u64::from(endpoint.0), 2]);
     assert!(records[0].1.contains("no longer"), "{records:?}");
+}
+
+/// The receiver gives back its half of an endpoint that retires, before the
+/// conductor has seen that the sender failed or after it. The close finds that
+/// half, and the endpoint retires (karyos#1585).
+#[test]
+fn a_half_given_back_around_a_failure_still_retires_its_endpoint() {
+    for after in [false, true] {
+        let (mut driver, endpoint, _) = subscriber(ThreadingMode::Dedicated, 8);
+        let (table, links) = driver.net.as_mut().unwrap().endpoints_mut();
+        // The sender fails before it takes its call to give the half back.
+        let sender = hold(&links.sender);
+        break_agent(&links.sender, End::Panic);
+        let receiver = after.then(|| hold(&links.receiver));
+        table.retire(links, endpoint).unwrap();
+        sender.store(BLOCK_RELEASED, Ordering::Release);
+        wait_failed(&driver, AgentKind::Sender);
+        if let Some(gate) = receiver {
+            run_until_failed(&mut driver, AgentKind::Sender);
+            gate.store(BLOCK_RELEASED, Ordering::Release);
+        }
+        // It is held behind that call, so its answer is posted.
+        let links = driver.net.as_ref().unwrap().links();
+        hold(&links.receiver).store(BLOCK_RELEASED, Ordering::Release);
+        run_until_failed(&mut driver, AgentKind::Sender);
+        let shutdown = driver.close_network().unwrap();
+        let ended = (shutdown.endpoints_retired, shutdown.endpoints_dropped);
+        assert_eq!(ended, (1, 0), "after {after}");
+    }
 }
 
 /// The close reads the reports that no cycle has read (karyos#1585).

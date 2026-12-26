@@ -58,7 +58,7 @@ use std::sync::Arc;
 use core::num::NonZeroU16;
 
 use karyos_io::backend::{Exposure, GateDecision, SenderGate, SenderToken, TxTicket};
-use karyos_io::lanes::{LaneGate, Left, Staged};
+use karyos_io::lanes::{HeadRate, LaneGate, Left, Staged};
 use karyos_sys::counters::Counter;
 use karyos_sys::error::SysError;
 use karyos_sys::log_buffer::{BufferOwner, Conductor, SealReason, SealState};
@@ -826,6 +826,12 @@ impl<G: LaneGate> LaneGate for TimedView<'_, G> {
         inner && due
     }
 
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        // Asked only once `admits` let the lane through: a head that is not due,
+        // or that missed its deadline, never waits for the rate.
+        self.inner.rate(lane, head)
+    }
+
     fn aborting(&self, lane: usize) -> bool {
         self.state.deadline_missed(lane) || self.inner.aborting(lane)
     }
@@ -947,6 +953,10 @@ impl<G: LaneGate> SenderGate for TimedGate<G> {
 impl<G: LaneGate> LaneGate for TimedGate<G> {
     fn admits(&mut self, lane: usize) -> bool {
         self.view().admits(lane)
+    }
+
+    fn rate(&mut self, lane: usize, head: Staged) -> HeadRate {
+        self.view().rate(lane, head)
     }
 
     fn aborting(&self, lane: usize) -> bool {
