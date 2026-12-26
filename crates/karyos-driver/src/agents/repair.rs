@@ -950,8 +950,8 @@ fn cancel<X: TxHalf>(
 /// Copies `bytes` into `queue` on `tx`, sealed under `seal` when the
 /// publication is authenticated, and submits it: one route's submission of
 /// a repair datagram. `refused` is set when it was not the moment that kept
-/// it back (the gate, no room, an interrupted call, a link that is down): it
-/// may never leave as it is.
+/// it back (the gate, no room, an interrupted call, an earlier datagram's
+/// error, a link that is down): it may never leave as it is.
 fn submit_on<X: TxHalf>(
     tx: &mut X,
     queue: TxQueueId,
@@ -1026,6 +1026,7 @@ fn submit_on<X: TxHalf>(
                     | PendingCause::WouldBlock
                     | PendingCause::NoBuffers
                     | PendingCause::Interrupted
+                    | PendingCause::PeerError
             );
             if !cancel(tx, queue, report, counts) {
                 return Submit::Broken;

@@ -491,7 +491,8 @@ impl Jobs {
     }
 
     /// The oldest pending job of `lane`, for the scheduler; on a tie, the
-    /// lowest start (karyos#650).
+    /// lowest start (karyos#650). One that waits for the rate goes before the
+    /// others (karyos#1635).
     #[must_use]
     pub fn next_for_lane(&self, lane: u8) -> Option<Pending> {
         self.next_where(lane, |_| true)
@@ -524,6 +525,13 @@ impl Jobs {
     pub(super) fn unpaid(&mut self, job: JobRef) {
         if let Some(job) = self.job_mut(job) {
             job.unpaid = true;
+        }
+    }
+
+    /// It is not the rate that `job`'s next head waits for.
+    pub(super) fn not_unpaid(&mut self, job: JobRef) {
+        if let Some(job) = self.job_mut(job) {
+            job.unpaid = false;
         }
     }
 
@@ -566,9 +574,11 @@ impl Jobs {
                     .filter(|job| job.key.lane == lane && ready(job))
                     .map(|job| (at, slot.generation, job))
             })
-            // A tie in order is an earliest hole served before its
-            // receiver's later ones: lower start first.
-            .min_by_key(|(_, _, job)| (job.order, job.key.start))
+            // One that waits for the rate goes first: it holds up the first
+            // sends, and a new job may take an order before it. A tie in
+            // order is an earliest hole served before its receiver's later
+            // ones: lower start first.
+            .min_by_key(|(_, _, job)| (!job.unpaid, job.order, job.key.start))
             .map(|(at, generation, job)| Pending {
                 job: job_ref(at, generation),
                 key: job.key,

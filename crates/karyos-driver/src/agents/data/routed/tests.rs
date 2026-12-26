@@ -2528,14 +2528,21 @@ fn the_wait_of_a_repair_ends_with_it() {
     }
 }
 
-/// karyos#1635: a repair that waited and finds no room keeps its wait. One
-/// that its queue refuses as it is, as too large for the path, does not: it
-/// may never leave, and first sends go on.
+/// karyos#1635: a repair that waited and is kept back by the moment, for lack
+/// of room or by the error of an earlier datagram, keeps its wait. One that a
+/// path refuses as it is, as too large, does not, also while the other path
+/// has no room: it may never leave, and first sends go on.
 #[test]
 fn a_refused_repair_holds_up_no_first_send() {
     use crate::repair::scheduler::RepairBudget;
 
-    for (errno, waits) in [(Errno::AGAIN, true), (Errno::MSGSIZE, false)] {
+    for (errno, waits) in [
+        (Errno::AGAIN, true),
+        (Errno::NOBUFS, true),
+        (Errno::INTR, true),
+        (Errno::CONNREFUSED, true),
+        (Errno::MSGSIZE, false),
+    ] {
         let (mut outbound, _log, mut halves, observer_a, _seen_a, now) =
             waiting_rig((2, 9), |_, _, now| now);
         assert_eq!(observer_a.remaining_sends(), 0);
