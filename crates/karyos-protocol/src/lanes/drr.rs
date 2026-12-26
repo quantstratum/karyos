@@ -333,7 +333,7 @@ impl Drr {
     /// Whether the visit under the cursor has received its quantum.
     #[must_use]
     pub fn in_visit(&self) -> bool {
-        self.credited[self.cursor]
+        self.credited.get(self.cursor).copied().unwrap_or(false)
     }
 
     /// Serves `source` within `budget`, resuming the round where the last
@@ -443,7 +443,7 @@ impl Drr {
                     // it cannot be served from the existing deficit alone).
                     // A head already within the deficit proceeds without taking
                     // tokens; only the quantum draw is blocked.
-                    if !self.credited[lane]
+                    if !self.credited.get(lane).copied().unwrap_or(false)
                         && charge > current_deficit
                         && self.waiting.is_some()
                         && self.waiting != Some(lane)
@@ -456,14 +456,16 @@ impl Drr {
                         continue;
                     }
                     ineligible = 0;
-                    let deficit = if self.credited[lane] {
+                    let deficit = if self.credited.get(lane).copied().unwrap_or(false) {
                         current_deficit
                     } else {
                         let quantum = self.config.quantum(lane).ok_or(overflow)?;
                         let credited = current_deficit.checked_add(quantum).ok_or(overflow)?;
                         let entry = report.lanes.get_mut(lane).ok_or(overflow)?;
                         entry.credits = entry.credits.checked_add(1).ok_or(overflow)?;
-                        self.credited[lane] = true;
+                        if let Some(slot) = self.credited.get_mut(lane) {
+                            *slot = true;
+                        }
                         credited
                     };
                     if let Some(slot) = self.deficit.get_mut(lane) {
@@ -543,7 +545,9 @@ impl Drr {
         if self.waiting == Some(lane) {
             self.waiting = None;
         }
-        self.credited[lane] = false;
+        if let Some(slot) = self.credited.get_mut(lane) {
+            *slot = false;
+        }
         match lane.checked_add(1).filter(|next| *next < self.config.lanes) {
             Some(next) => self.cursor = next,
             None => {
@@ -577,7 +581,9 @@ impl Drr {
     #[cfg(test)]
     fn inject_call_faults(&mut self) {
         if self.faults.credit_on_resume {
-            self.credited[self.cursor] = false;
+            if let Some(slot) = self.credited.get_mut(self.cursor) {
+                *slot = false;
+            }
         }
         if self.faults.restart_cursor {
             self.cursor = 0;
