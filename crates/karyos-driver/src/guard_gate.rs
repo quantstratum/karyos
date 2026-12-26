@@ -57,6 +57,10 @@
 //!   was not paid for: such a repair takes tokens only if it touches this one
 //!   too. A datagram that may have left was paid for and has not provably
 //!   left, so it is checked and takes none.
+//!   A repair and a staged copy of the same datagram pay once between them,
+//!   whichever is exposed first. After a reset a lane may pack its messages
+//!   into other datagrams than before: one that holds a message that was paid
+//!   for and one that was not pays for both.
 //!   While a repair waits for the rate, the first sends
 //!   of every lane that take tokens wait behind it, until the next round of
 //!   repairs (karyos#1635). At the bound, neighbouring ranges are joined, so
@@ -295,11 +299,12 @@ struct Charge {
     /// The message tokens taken so far for one that is not charged yet: it
     /// starts more messages than the burst a policy lowered since.
     advance: u64,
-    /// Let through while the gate had no rate, or read again after it was
-    /// paid for: never charged, so never refunded, nor charged for a later
-    /// copy once a policy is adopted.
+    /// Let through while the gate had no rate, read again after it was paid
+    /// for, or paid for by a repair since: never charged, so never refunded,
+    /// nor charged for a later copy once a policy is adopted.
     exempt: bool,
-    /// A copy left submitted or unknown: the tokens stay.
+    /// A copy left submitted or unknown, or a repair that these tokens paid
+    /// for: they stay.
     sent: bool,
     /// A copy left submitted: a backend took it.
     submitted: bool,
@@ -1791,9 +1796,16 @@ impl GuardGate {
     }
 
     /// The part of it that the rate was not paid for (karyos#1664). `None`:
-    /// a repair that may be a first exposure takes no tokens.
+    /// a repair that may be a first exposure takes no tokens, also when a
+    /// staged copy that covers it holds tokens and has no result yet.
     pub(crate) fn unpaid(&self, lane: usize, from: u64, to: u64) -> Option<(u64, u64)> {
-        self.lanes.get(lane)?.frontier.unpaid.find(from, to)
+        let state = self.lanes.get(lane)?;
+        let found = state.frontier.unpaid.find(from, to)?;
+        let covered = state
+            .charges
+            .iter()
+            .any(|charge| charge.charged && charge.head.start <= from && to <= charge.head.end);
+        (!covered).then_some(found)
     }
 
     /// `lane` is read from `start` on: what lies between there and the first
@@ -1833,9 +1845,23 @@ impl GuardGate {
 
     /// A repair of `from` to `to` `left`, or may have: the next one takes no
     /// tokens, and is checked all the same unless this one left.
+    ///
+    /// The repair and a staged copy pay once between them. A copy that covers
+    /// the repair and holds tokens paid for it, so they stay even if the copy
+    /// never leaves. A copy that the repair covers and that has not paid yet
+    /// takes none, and gets back what it took in advance.
     pub(crate) fn repaired(&mut self, lane: usize, (from, to): (u64, u64), left: bool) {
         if let Some(state) = self.lanes.get_mut(lane) {
             state.frontier.unpaid.take(from, to);
+            for charge in &mut state.charges {
+                let GateHead { start, end, .. } = charge.head;
+                if charge.charged {
+                    charge.sent |= start <= from && to <= end;
+                } else if from <= start && end <= to {
+                    refund(&mut self.limiter, charge);
+                    charge.exempt = true;
+                }
+            }
             if left {
                 state.frontier.unsent.take(from, to);
             }

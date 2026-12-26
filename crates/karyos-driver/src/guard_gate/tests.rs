@@ -1918,11 +1918,12 @@ fn first_sends_wait_behind_a_repair_that_waits() {
 
 /// karyos#1638: a head staged before a policy lowered the burst below the
 /// messages it starts pays burst by burst and then goes; the lane does not
-/// stop. One that a reset returns gives back what it had paid.
+/// stop. One that a reset returns gives back what it had paid, and so does
+/// one that a repair paid for since, which then takes nothing (karyos#1664).
 #[test]
 fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
     let second = 1_000_000_000;
-    for returned in [false, true] {
+    for (returned, repaired) in [(false, false), (true, false), (false, true)] {
         // Bytes refill at one a second too, so each is seen.
         let policy = |burst| RatePolicy {
             bytes: Some(Rate {
@@ -1955,6 +1956,16 @@ fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
             f.reset(0, true);
             assert_eq!(f.gate.message_tokens(), Some(2), "the burst at most");
             assert_eq!(bytes(&f), Some(left + 4), "none were paid");
+            continue;
+        }
+        if repaired {
+            let frame = u64::from(FRAME);
+            f.gate.repaired(0, (frame, 2 * frame), true);
+            for _ in 0..2 {
+                assert_eq!(f.gate.message_tokens(), Some(2), "the burst at most");
+                assert_eq!(bytes(&f), Some(left + 4), "none were paid");
+                assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+            }
             continue;
         }
         f.gate.set_now(5 * second);

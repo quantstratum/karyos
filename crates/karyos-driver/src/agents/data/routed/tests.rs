@@ -4216,3 +4216,87 @@ fn a_refused_repair_of_what_was_paid_for_gives_no_tokens_back() {
     assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 0);
     halves.push(away);
 }
+
+/// The second datagram of [`away_rig`], which B gave up unexposed and which
+/// was not paid for, is read again once B is back from a reset. The lane has
+/// staged it and not exposed it, or B has exposed it and its socket is full.
+/// Returns the scripted sockets of A and B too.
+#[allow(clippy::type_complexity, reason = "a test's parts")]
+fn read_again_rig(
+    exposed: bool,
+) -> (
+    Box<Outbound>,
+    TestLog,
+    Vec<(EndpointId, Half<Scripted>)>,
+    [ScriptedSocket; 2],
+    SocketsRx<ScriptedSocket>,
+    Arc<karyos_client::HeapWords>,
+) {
+    let nothing = Budget { bytes: 0, work: 0 };
+    let (mut outbound, mut log, mut halves, observers, _seen, rx_b) = abandon_rig();
+    let word = guarded(&mut outbound, Some(message_rate(20)));
+    for observer in &observers {
+        sent(observer, 1);
+    }
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 1, 1);
+    let _ = outbound
+        .serve_routes(&mut halves, nothing, None, 2)
+        .unwrap();
+    let away = halves.pop().unwrap();
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 3).unwrap();
+    assert_eq!(outbound.submitted_high(0), Some(2 * FRAME));
+    halves.push(away);
+    let rx_b = reset(&mut halves, 1, rx_b);
+    if exposed {
+        // B takes the first datagram again, and not the second.
+        outbound.withhold_route(0, 8);
+        sent(&observers[1], 1);
+        for now in 4..7 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+    } else {
+        let _ = outbound
+            .serve_routes(&mut halves, nothing, None, 4)
+            .unwrap();
+    }
+    let in_flight = outbound.guard_gate().unwrap().in_flight();
+    assert_eq!(in_flight, Some(u64::from(exposed)));
+    assert!(outbound.routed_pending(0, 1) > 0, "B holds it");
+    (outbound, log, halves, observers, rx_b, word)
+}
+
+/// karyos#1664: a repair and a staged copy of the same datagram pay once
+/// between them: the copy that the repair overtakes takes no tokens, and
+/// neither does the repair of one that has paid and waits for its socket. The
+/// tokens stay if the copy then never leaves.
+#[test]
+fn a_repair_and_a_staged_copy_of_a_datagram_pay_once() {
+    for (exposed, returned) in [(false, false), (true, false), (true, true)] {
+        let case = format!("exposed {exposed}, returned {returned}");
+        let (mut outbound, _log, mut halves, [observer_a, observer_b], _rx, _word) =
+            read_again_rig(exposed);
+        let spent =
+            |outbound: &Outbound| 20 - outbound.guard_gate().unwrap().message_tokens().unwrap();
+        assert_eq!(spent(&outbound), 1 + u64::from(exposed), "{case}");
+        sent(&observer_a, 8);
+        assert_eq!(repair_second(&mut outbound, &mut halves, 7), 1, "{case}");
+        assert_eq!(spent(&outbound), 2, "{case}");
+        if returned {
+            outbound.leave_before_serve(1);
+        } else {
+            sent(&observer_b, 8);
+        }
+        for now in 8..12 {
+            let _ = outbound
+                .serve_routes(&mut halves, BUDGET, None, now)
+                .unwrap();
+        }
+        assert_eq!(outbound.routed_pending(0, 1), 0, "{case}");
+        assert_eq!(spent(&outbound), 2, "{case}");
+    }
+}
