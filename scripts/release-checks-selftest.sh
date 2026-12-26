@@ -287,6 +287,8 @@ write(registry + "/both-2.0.0/src/none.rs", "// The author of a type can choose 
 write(registry + "/both-2.0.0/src/taken.rs", "// see https://example.invalid/x\nfn t() {}\n")
 write(registry + "/macro-3.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Macro"))
 write(registry + "/inner-4.0.0/README", "nothing\n")
+write(registry + "/gated-5.0.0/LICENSE-MIT", mit.replace("The Rust Project Contributors", "Gated"))
+write(root + "/LICENSE.md", open(source + "/LICENSE.md", encoding="utf-8").read())
 for file in ("crates/karyos-io/src/xdp/NOTICE", "crates/karyos-sbe/THIRD-PARTY-NOTICES.md"):
     write(root + "/" + file, open(source + "/" + file, encoding="utf-8").read())
 crates = "registry+https://github.com/rust-lang/crates.io-index"
@@ -301,6 +303,26 @@ json.dump({"packages": [
     package("macro", "3.0.0", "MIT/Apache-2.0", registry + "/macro-3.0.0"),
     package("inner", "4.0.0", None, registry + "/inner-4.0.0"),
 ]}, open(top + "/metadata.json", "w"))
+# Another workspace, whose package `app` links its own crate `app-io`, the
+# crate karyos-io of the tree above, and `plain`, which is a default feature.
+# Its feature `wire` adds `gated` and the feature xdp of karyos-io. Cargo names
+# `gated` in its metadata only when it is asked for all features.
+write(top + "/other/app/src/main.rs", "fn main() {}\n")
+write(top + "/other/app-io/src/lib.rs", "fn a() {}\n")
+others = [
+    package("app", "0.1.0", "Zlib", top + "/other/app"),
+    package("app-io", "0.1.0", "Zlib", top + "/other/app-io"),
+    package("karyos-io", "0.0.0", "Apache-2.0", root + "/crates/karyos-io"),
+    package("plain", "1.0.0", "MIT OR Apache-2.0", registry + "/plain-1.0.0"),
+]
+json.dump({"packages": others}, open(top + "/other/metadata.json", "w"))
+others.append(package("gated", "5.0.0", "MIT", registry + "/gated-5.0.0"))
+json.dump({"packages": others}, open(top + "/other/metadata-all.json", "w"))
+write(top + "/other/tree", """0app v0.1.0 (/x/app)|
+1app-io v0.1.0 (/x/app-io)|
+2karyos-io v0.0.0 (/x/karyos-io)|
+1plain v1.0.0|
+""")
 write(top + "/tree", """0karyos-tools v0.0.0 (/x/karyos-tools)|
 1karyos-io v0.0.0 (/x/karyos-io)|
 2both v2.0.0|std
@@ -314,9 +336,24 @@ for name in ("std", "core", "hashbrown", "test"):
 EOF
     cat >"$work/notices/cargo" <<'EOF'
 #!/bin/sh
-case "$1" in
-metadata) cat "$(dirname "$0")/metadata.json" ;;
-tree) cat "$(dirname "$0")/tree" ;;
+# For the other workspace in its directory, with its manifest and its package.
+here="$(dirname "$0")"
+case "$(pwd):$*" in
+*/other:metadata*/other/Cargo.toml* | */other:tree\ --package\ app\ */other/Cargo.toml*) here="$here/other" ;;
+*/other:*) exit 1 ;;
+esac
+case "$*" in
+metadata*\ --all-features\ *) cat "$here/metadata-all.json" ;;
+metadata*) cat "$here/metadata.json" ;;
+tree*)
+    case "$*" in
+    *\ --no-default-features\ *) grep -v '^1plain' "$here/tree" ;;
+    *) cat "$here/tree" ;;
+    esac | case "$*" in
+    *\ --features\ extra,wire\ *) sed 's/^\(2karyos-io .*|\)$/\1xdp/' && echo '1gated v5.0.0|' ;;
+    *) cat ;;
+    esac
+    ;;
 esac
 EOF
     # The version of the reviewed notices of the standard library.
@@ -324,7 +361,7 @@ EOF
     cat >"$work/notices/rustc" <<EOF
 #!/bin/sh
 case "\$1" in
--V) echo "rustc $version (0 0)" ;;
+-V) if [ -e rust-version ]; then echo "rustc \$(cat rust-version) (0 0)"; else echo "rustc $version (0 0)"; fi ;;
 --print) echo "$work/notices/std" ;;
 esac
 EOF
@@ -340,9 +377,19 @@ notices() {
         python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" generate --artifact karyosd \
         --target x86_64-unknown-linux-gnu --binary "$work/notices/readelf" --out "$work/notices/out"
 }
-# refuse_notices <label> <text of the refusal>: refused, and nothing written.
+# The same for the package `app` of the other workspace.
+of_other() { # generate|check <options...>
+    env PATH="$work/notices:$PATH" CARGO="$work/notices/cargo" RUSTC="$work/notices/rustc" \
+        python3 -I "$root/scripts/release-notices.py" --root "$work/notices/root" "$1" \
+        --workspace "$work/notices/other" --package app --artifact app --target x86_64-unknown-linux-gnu "${@:2}"
+}
+other_notices() {
+    of_other generate --no-libraries --out "$work/notices/out"
+}
+# refuse_notices <label> <text of the refusal> [<command>]: refused, and
+# nothing written.
 refuse_notices() {
-    expect refuse "$1" "$2" notices
+    expect refuse "$1" "$2" "${3:-notices}"
     if [ -e "$work/notices/out" ]; then
         echo "FAIL: $1: a refusal wrote a notices file" >&2
         failures=$((failures + 1))
@@ -590,6 +637,130 @@ in_notices yes "--- deps/notices/texts/Rust-MIT.txt (reviewed here) ---"
 rm "$work/notices/out"
 echo x >>"$tables/texts/Rust-MIT.txt"
 refuse_notices "a row whose text changed" "is not the text whose SHA-256"
+
+# An artifact of another workspace, with the tables of this one.
+notices_tree
+expect ok "notices for another workspace" "" other_notices
+in_notices yes "Third-party notices of app"
+in_notices yes "Crates of karyos"
+in_notices yes "  karyos-io 0.0.0"
+in_notices yes "                                 Apache License"
+in_notices yes "plain 1.0.0"
+in_notices yes "Copyright (c) Plain"
+in_notices no "both 2.0.0"
+in_notices yes "Crates of the workspace that app is built in"
+in_notices yes "  app 0.1.0: Zlib"
+in_notices yes "  app-io 0.1.0: Zlib"
+in_notices no "  karyos-io 0.0.0: Apache-2.0"
+in_notices yes "Read for the package: app"
+in_notices yes "Its default features: on"
+in_notices yes "Other features asked for: none"
+in_notices no "gated 5.0.0"
+in_notices no "app is under the Apache License 2.0 (LICENSE.md). It contains the code named"
+in_notices yes "The Rust standard library"
+in_notices yes "This file does not name them."
+in_notices no "glibc: libc.so.6"
+in_notices no "Code that karyos includes: crates/karyos-io/src/xdp/NOTICE"
+# What a feature links is there when the feature is asked for.
+expect ok "notices for another workspace with a feature" "" \
+    of_other generate --no-libraries --out "$work/notices/out" --features wire,extra,wire
+in_notices yes "Code that karyos includes: crates/karyos-io/src/xdp/NOTICE"
+in_notices yes "gated 5.0.0"
+in_notices yes "Copyright (c) Gated"
+in_notices yes "plain 1.0.0"
+in_notices yes "Its default features: on"
+in_notices yes "Other features asked for: extra, wire"
+expect ok "notices for another workspace without its default features" "" \
+    of_other generate --no-libraries --out "$work/notices/out" --no-default-features
+in_notices no "plain 1.0.0"
+in_notices yes "Its default features: off"
+rm "$work/notices/registry/gated-5.0.0/LICENSE-MIT"
+expect ok "a check without the feature of a crate without its text" "" of_other check --no-libraries
+expect refuse "a check with the feature of a crate without its text" "gated 5.0.0 has no text of its licence" \
+    of_other check --no-libraries --features extra,wire
+notices_tree
+# A crate of others that was copied into the workspace is named there.
+sed -i.bak 's/"app-io", "version": "0.1.0", "license": "Zlib"/"app-io", "version": "0.1.0", "license": "MIT"/' \
+    "$work/notices/other/metadata.json"
+mkdir -p "$work/notices/other/vendor"
+mv "$work/notices/other/app-io" "$work/notices/other/vendor/app-io"
+echo "MIT" >"$work/notices/other/vendor/app-io/LICENSE-MIT"
+sed -i.bak 's|/other/app-io|/other/vendor/app-io|' "$work/notices/other/metadata.json"
+expect ok "a crate of others in another workspace" "" other_notices
+in_notices yes "  app-io 0.1.0: MIT"
+in_notices yes "Their notices are not in this file, also those of a crate of others that was"
+notices_tree
+expect ok "notices for another workspace with its libraries" "" \
+    of_other generate --binary "$work/notices/readelf" --out "$work/notices/out"
+in_notices yes "glibc: libc.so.6"
+in_notices no "This file does not name them."
+# This tree through a link, as a directory next to the workspace can be one.
+notices_tree
+ln -s "$work/notices/root" "$work/notices/link"
+sed -i.bak 's|/root/crates/|/link/crates/|' "$work/notices/other/metadata.json"
+expect ok "notices for another workspace that reaches this tree by a link" "" other_notices
+in_notices yes "  karyos-io 0.0.0"
+notices_tree
+rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+refuse_notices "a crate of another workspace without its licence text" "plain 1.0.0 has no text of its licence" other_notices
+printf 'plain\t1.0.1\tsrc/a.rs\twords\tan origin\tWhat is known.\t-\t-\t-\n' >>"$tables/adapted.tsv"
+refuse_notices "a crate of another workspace in a version that nobody reviewed" "adapted.tsv has rows of version 1.0.1 only" \
+    other_notices
+# A directory whose name only begins like that of the workspace.
+mv "$work/notices/other/app-io" "$work/notices/other-io"
+sed -i.bak 's|/other/app-io|/other-io|' "$work/notices/other/metadata.json"
+refuse_notices "a crate that is neither of the workspace nor of this tree" "app-io 0.1.0 is in" other_notices
+# A second checkout of this repository, below the workspace.
+mkdir -p "$work/notices/other/karyos/crates/karyos-io"
+sed -i.bak 's|/root/crates/karyos-io|/other/karyos/crates/karyos-io|' "$work/notices/other/metadata.json"
+refuse_notices "a crate of this tree from another checkout" "and the tree of this script has that crate" other_notices
+echo x >"$work/notices/other/app-io/src/NOTICE"
+refuse_notices "a notice file in a crate of another workspace" "app-io 0.1.0 has a notice file" other_notices
+sed -i.bak 's/"karyos-io", "version": "0.0.0", "license": "Apache-2.0"/"karyos-io", "version": "0.0.0", "license": "MIT"/' \
+    "$work/notices/other/metadata.json"
+refuse_notices "a crate of this tree under another licence" "karyos-io 0.0.0 is under MIT" other_notices
+echo x >"$work/notices/root/crates/karyos-io/NOTICE"
+refuse_notices "a notice of this tree without a row, for another workspace" "crates/karyos-io/NOTICE has no row" other_notices
+# The toolchain is that of the other workspace.
+echo 0.0.1 >"$work/notices/other/rust-version"
+refuse_notices "another workspace with a Rust version that nobody reviewed" "no reviewed notices of the standard library of Rust 0.0.1" \
+    other_notices
+
+# "check" for another workspace: no file, and no standard library needed.
+rm -r "$work/notices/std/lib/rustlib/x86_64-unknown-linux-gnu"
+expect ok "a check of another workspace" "" of_other check --no-libraries
+out="$(of_other check --no-libraries 2>&1)" || true
+if [ "$out" != "release-notices: app for x86_64-unknown-linux-gnu: 1 crates, each with its text" ]; then
+    echo "FAIL: a check of another workspace says: $out" >&2
+    failures=$((failures + 1))
+fi
+rm "$work/notices/registry/plain-1.0.0/LICENSE-MIT"
+expect refuse "a check of another workspace with a crate without its text" "plain 1.0.0 has no text of its licence" \
+    of_other check --no-libraries
+notices_tree
+
+# The options that belong together.
+script=(python3 -I "$root/scripts/release-notices.py")
+write=(generate --target x86_64-unknown-linux-gnu --out "$work/notices/out")
+expect refuse "an artifact that this tree does not have" "invalid choice: 'app'" "${script[@]}" "${write[@]}" --artifact app --libraries x
+expect refuse "a package without its workspace" "need --workspace" "${script[@]}" "${write[@]}" --artifact karyosd --package app --libraries x
+expect refuse "an artifact of this tree without its libraries" "need --workspace" "${script[@]}" "${write[@]}" --artifact karyosd --no-libraries
+expect refuse "features of an artifact of this tree" "need --workspace" "${script[@]}" "${write[@]}" --artifact karyosd --features xdp \
+    --libraries x
+expect refuse "an artifact of this tree without its default features" "need --workspace" "${script[@]}" "${write[@]}" --artifact karyosd \
+    --no-default-features --libraries x
+for features in "" "a,,b" "a b" "--all-features"; do
+    expect refuse "features that are no names: '$features'" "--features needs the names" of_other check --no-libraries "--features=$features"
+done
+expect refuse "a workspace without a package" "--workspace needs --package" "${script[@]}" "${write[@]}" --artifact app --workspace x --no-libraries
+expect refuse "an artifact name of two lines" "--workspace needs --package" "${script[@]}" "${write[@]}" --artifact $'a\nb' --workspace x \
+    --package app --no-libraries
+expect refuse "a check of one target of this tree" "need --workspace" "${script[@]}" check --target x86_64-unknown-linux-gnu
+expect refuse "a check of another workspace against rust-src" "--require-rust-src is for" of_other check --require-rust-src
+if [ -e "$work/notices/out" ]; then
+    echo "FAIL: refused options wrote a notices file" >&2
+    failures=$((failures + 1))
+fi
 
 # verify-release.sh on notices that release-notices.py wrote: it takes them as
 # they are, and refuses each change. It runs in a directory with Python modules

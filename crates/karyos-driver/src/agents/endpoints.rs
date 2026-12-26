@@ -199,6 +199,18 @@ pub enum EndpointEvent {
         /// Why.
         failure: BackendFailure,
     },
+    /// A publisher's port 0 endpoint found its port taken at a reset and
+    /// bound a new one ([`Endpoints::allow_move`], karyos#1636).
+    /// [`EndpointEvent::Reopened`] follows once both agents hold the new
+    /// halves.
+    Moved {
+        /// The endpoint.
+        endpoint: EndpointId,
+        /// The address it was bound to.
+        from: std::net::SocketAddr,
+        /// The address it is bound to now.
+        to: std::net::SocketAddr,
+    },
     /// Unstable until R-CORE-26. A half of an endpoint that was failing already
     /// did not come back within the bound of the backend
     /// ([`Backend::detach_bound`]), and can still be open.
@@ -531,6 +543,10 @@ pub struct Endpoints<B: Backend> {
     /// Tests: the sockets [`Endpoints::occupy_on_reset`] bound, held.
     #[cfg(test)]
     occupied: Vec<std::net::UdpSocket>,
+    /// Tests: the port a moved endpoint gets next, as if the kernel chose it;
+    /// 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    next_port: u16,
     /// Tests: runs when the table is dropped.
     #[cfg(test)]
     pub(crate) on_drop: Option<super::test_backend::OnDrop>,
@@ -589,6 +605,8 @@ impl<B: Backend> Endpoints<B> {
             #[cfg(test)]
             occupied: Vec::new(),
             #[cfg(test)]
+            next_port: 0,
+            #[cfg(test)]
             on_drop: None,
         }
     }
@@ -619,6 +637,13 @@ impl<B: Backend> Endpoints<B> {
     #[cfg(test)]
     pub fn occupy_on_reset(&mut self) {
         self.occupy_on_reset = true;
+    }
+
+    /// Tests: every later move of an endpoint takes it to `port`, as if the
+    /// kernel chose that one; 0 leaves the choice to the kernel.
+    #[cfg(test)]
+    pub fn move_to(&mut self, port: u16) {
+        self.next_port = port;
     }
 
     /// Tests: the sockets that took reset endpoints' addresses, handed
@@ -1716,6 +1741,8 @@ impl<B: Backend> Endpoints<B> {
             Err(error) if movable && error.address_in_use() => {
                 moved = true;
                 request.local.set_port(0);
+                #[cfg(test)]
+                request.local.set_port(self.next_port);
                 self.backend.reopen(&mut entry.endpoint, &request)
             }
             Err(error) if error.address_in_use() => {
@@ -1742,7 +1769,8 @@ impl<B: Backend> Endpoints<B> {
         };
         match reopened {
             Ok(seats) if seats.capabilities.local == bound || moved => {
-                entry.local = seats.capabilities.local;
+                let to = seats.capabilities.local;
+                entry.local = to;
                 entry.capabilities = seats.capabilities;
                 entry.state = State::Reopened {
                     tx: seats.tx,
@@ -1751,6 +1779,11 @@ impl<B: Backend> Endpoints<B> {
                 };
                 if moved {
                     self.counters.bump(|c| &mut c.ports_moved);
+                    on_event(EndpointEvent::Moved {
+                        endpoint: id,
+                        from: bound,
+                        to,
+                    });
                 }
             }
             // The seats are dropped with the endpoint, never opened.

@@ -24,7 +24,9 @@
 //!   removes the challenge.
 //! - **Bound.** A SETUP for the bound identity is ignored and counted; one
 //!   for another identity is rejected until the image retires; neither
-//!   refreshes liveness.
+//!   refreshes liveness. A bound path silent for `path_evict_silent` gets a
+//!   challenge for a SETUP of its image, and only its answer renews it
+//!   ([`AnswerOutcome::PathRenewed`]; karyos#1639).
 //! - **One owner per identity.** An identity challenged or answered under
 //!   one key is refused under any other. An identity active under one key
 //!   may gain a later path under another (`quantstratum-docs:
@@ -242,6 +244,14 @@ pub enum AnswerOutcome {
     /// Accepted as a later path of the active image (RP-1): bound, no
     /// image created.
     PathBound {
+        /// The image's installed slot.
+        image: SlotRef,
+        /// The path's index in its bindings.
+        path: usize,
+    },
+    /// Accepted for a path of the active image that was silent: it is live
+    /// again in its place, no image created (karyos#1639).
+    PathRenewed {
         /// The image's installed slot.
         image: SlotRef,
         /// The path's index in its bindings.
@@ -1140,14 +1150,48 @@ impl ReceiveSessions {
         now: u64,
         nonces: &mut impl NonceSource,
     ) -> AnnounceOutcome {
+        self.announce_with(key, announce, now, nonces, true)
+    }
+
+    /// [`ReceiveSessions::announce`], where a bound path that is silent is
+    /// challenged again only if `renews`, which is for the trusted profile
+    /// alone. The DATA key of an authenticated unicast image derives from
+    /// the nonce it was established with, so its publisher refuses the bound
+    /// boot id under another nonce and never answers a second challenge
+    /// (ADR-0086 section 7). The ANSWER of an encrypted image that is
+    /// installed resynchronises its keys instead (ADR-0114) and never comes
+    /// to [`ReceiveSessions::answer_with`].
+    pub(crate) fn announce_with(
+        &mut self,
+        key: BindingKey,
+        announce: &SetupAnnounce,
+        now: u64,
+        nonces: &mut impl NonceSource,
+        renews: bool,
+    ) -> AnnounceOutcome {
         if announce.alias != key.alias {
             return AnnounceOutcome::Dropped(self.ignore(Ignored::AliasMismatch));
         }
         if self.quarantined(&announce.identity, now) {
             return AnnounceOutcome::Dropped(self.ignore(Ignored::Quarantined));
         }
-        // A key bound as a later path is bound: a replayed or late SETUP.
-        if let Some((image, _)) = self.paths.lookup(key) {
+        // A bound path that is silent: its publisher may have left it and
+        // come back, and waits for an answer (karyos#1639). The SETUP itself
+        // renews nothing.
+        let renewed = self
+            .paths
+            .renewable(
+                key,
+                announce.identity,
+                announce.term,
+                announce.lane_count,
+                now,
+            )
+            .filter(|_| renews);
+        // Any other bound key is bound: a replayed or late SETUP.
+        if renewed.is_none()
+            && let Some((image, _)) = self.paths.lookup(key)
+        {
             let same = self
                 .paths
                 .image(image)
@@ -1159,9 +1203,17 @@ impl ReceiveSessions {
             };
             return AnnounceOutcome::Dropped(self.ignore(reason));
         }
-        let path_of = match self.path_target(&key, announce, now) {
-            Ok(path_of) => path_of,
-            Err(reason) => return AnnounceOutcome::Dropped(self.ignore(reason)),
+        let path_of = if renewed.is_some() {
+            // One challenge at a time for an identity, as for a new path.
+            if self.pending_elsewhere(&announce.identity, &key) {
+                return AnnounceOutcome::Dropped(self.ignore(Ignored::DuplicateIdentity));
+            }
+            renewed
+        } else {
+            match self.path_target(&key, announce, now) {
+                Ok(path_of) => path_of,
+                Err(reason) => return AnnounceOutcome::Dropped(self.ignore(reason)),
+            }
         };
         let timeout = self.config.setup_challenge_timeout;
         let existing = self
@@ -1169,7 +1221,7 @@ impl ReceiveSessions {
             .iter()
             .enumerate()
             .position(|(index, slot)| match slot.state {
-                State::Active { .. } => self.bound_here(index, slot, &key),
+                State::Active { .. } => renewed.is_none() && self.bound_here(index, slot, &key),
                 State::Challenged { key: bound, .. } | State::Solicited { key: bound, .. } => {
                     bound == key
                 }
@@ -1560,7 +1612,9 @@ impl ReceiveSessions {
     /// A later path's checked answer (RP-1): the image must still be
     /// active under another key; the path is bound with its joins recorded,
     /// never applied, and no image is created, so no conductor chain is
-    /// reserved. The challenge is consumed either way.
+    /// reserved. A path still bound is renewed in its place instead; one
+    /// that ended since its challenge is bound as any other. The challenge is
+    /// consumed either way.
     fn answer_path(
         &mut self,
         index: usize,
@@ -1570,6 +1624,12 @@ impl ReceiveSessions {
         now: u64,
         lost: impl FnMut(SlotRef, usize, super::paths::PathKey),
     ) -> AnswerOutcome {
+        if let Some(path) = self.paths.renew(image, key, answer.joins, now) {
+            if let Some(entry) = self.slots.get_mut(index) {
+                entry.state = State::Free;
+            }
+            return AnswerOutcome::PathRenewed { image, path };
+        }
         if self.active_elsewhere(&answer.identity, &key) != Some(image) {
             if let Some(entry) = self.slots.get_mut(index) {
                 entry.state = State::Free;

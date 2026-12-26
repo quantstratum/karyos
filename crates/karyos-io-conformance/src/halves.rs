@@ -53,6 +53,11 @@ pub(crate) fn cases<H: Harness>() -> Vec<Case<H>> {
         case("halves_stay_within_their_budgets", &[PEER], budgets),
         case("halves_do_not_send_what_came_back", &[PEER], came_back),
         case("halves_open_again_after_a_reset", &[PEER], reopens),
+        case(
+            "halves_return_in_the_order_of_the_commits",
+            &[PEER],
+            in_order,
+        ),
         case("halves_wait_for_their_memory", &[HELD, BACK], memory),
         case(
             "halves_go_on_while_another_endpoint_waits",
@@ -582,9 +587,10 @@ fn entries_are(
     }
 }
 
-/// A reset or a retirement reported just the `items` that were not sent. It can
-/// also name one of `sent` that it has no evidence of.
-fn unsent_are(entries: Vec<TxEntry>, items: &[Item], mut sent: Vec<TxTicket>) -> Done {
+/// A reset or a retirement reported just the items that were not sent, those of
+/// each of the `queues` in the order of their commits. It can also name one of
+/// `sent` that it has no evidence of.
+fn unsent_are(entries: Vec<TxEntry>, queues: &[&[Item]], mut sent: Vec<TxTicket>) -> Done {
     let mut left = Vec::new();
     for entry in entries {
         let known = sent.iter().position(|ticket| *ticket == entry.ticket);
@@ -595,9 +601,14 @@ fn unsent_are(entries: Vec<TxEntry>, items: &[Item], mut sent: Vec<TxTicket>) ->
             _ => left.push(entry),
         }
     }
-    entries_are(&left, items, |outcome| {
-        returned(outcome, ReturnReason::Reset)
-    })
+    for items in queues {
+        let (of, others) = left
+            .into_iter()
+            .partition::<Vec<_>, _>(|entry| items.iter().any(|item| item.ticket == entry.ticket));
+        entries_are(&of, items, |outcome| returned(outcome, ReturnReason::Reset))?;
+        left = others;
+    }
+    same("the entries of no item", &left, &Vec::new())
 }
 
 fn identity<H: Harness>(harness: &mut H) -> Done {
@@ -1067,9 +1078,9 @@ fn next_epoch<B: Backend>(
     halves::<B>(seats)
 }
 
-/// Resets the endpoint of `side`, whose reset returns `items`, and opens it
-/// again.
-fn turned<B: Backend>(side: Side<B>, items: &[Item]) -> Result<Side<B>, String> {
+/// Resets the endpoint of `side`, whose reset returns the items of the `queues`,
+/// and opens it again.
+fn turned<B: Backend>(side: Side<B>, queues: &[&[Item]]) -> Result<Side<B>, String> {
     side.is_quiet()?;
     let epoch = side.tx.capabilities().epoch;
     let Side {
@@ -1094,7 +1105,7 @@ fn turned<B: Backend>(side: Side<B>, items: &[Item]) -> Result<Side<B>, String> 
     let found = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.reset(&mut endpoint, report)
     })?;
-    unsent_are(found, items, sent)?;
+    unsent_are(found, queues, sent)?;
     let (tx, rx) = next_epoch(&mut backend, &mut endpoint, local, epoch)?;
     Ok(Side {
         tx,
@@ -1121,7 +1132,7 @@ fn reopens<H: Harness>(harness: &mut H) -> Done {
         } else {
             queued(&mut here.tx, queue, count)?
         };
-        here = turned(here, &items)?;
+        here = turned(here, &[&items])?;
         same(
             "a claim on a queue of an old epoch",
             &here.tx.claim_tx(queue, 8).err(),
@@ -1132,6 +1143,66 @@ fn reopens<H: Harness>(harness: &mut H) -> Done {
     }
     Ok(())
 }
+
+/// A reset returns the items of each queue in the order of their commits, also when
+/// the slots under them came back from datagrams that were sent, in another order.
+/// Each round sends a part of every queue and commits more behind the rest, until
+/// the slots of both queues are out of order.
+fn in_order<H: Harness>(harness: &mut H) -> Done {
+    let (mut here, mut there) = both(harness)?;
+    let (_, first) = open_queue(&mut here.tx, there.local)?;
+    let (_, second) = open_queue(&mut here.tx, there.local)?;
+    let queues = [first, second];
+    let mut items = [Vec::new(), Vec::new()];
+    for round in 0..ROUNDS {
+        // Behind those that the round before has left.
+        let more = if round == 0 { EACH } else { EACH / 2 };
+        for token in 1..=more {
+            for (queue, items) in queues.into_iter().zip(&mut items) {
+                has_slot(&mut here, &mut there, queue)?;
+                let bytes = vec![token; usize::from(token % 7).saturating_add(1)];
+                let token = u64::from(token);
+                items.push(Item {
+                    ticket: send(&mut here.tx, queue, token, &bytes)?,
+                    token,
+                    bytes,
+                });
+            }
+        }
+        let [of_first, of_second] = &items;
+        let mixed = |items: &[Item]| !items.is_sorted_by_key(|item| item.ticket.id().slot());
+        let last = round.saturating_add(1) == ROUNDS;
+        if last || round > 0 && mixed(of_first) && mixed(of_second) {
+            return turned(here, &[of_first, of_second]).map(|_| ());
+        }
+        for (queue, items) in queues.into_iter().zip(&mut items) {
+            // Not all of them: a backend that always takes its lowest free slot mixes
+            // the slots only behind items that wait.
+            let rest = items.split_off(usize::from(EACH / 2));
+            let sent = std::mem::replace(items, rest);
+            // Few at a time: a backend can offer fewer than the queue holds.
+            for some in sent.chunks(8) {
+                let permit = u16::try_from(some.len()).unwrap_or(u16::MAX);
+                let mut report = TxReport::new();
+                let stop = flush(&mut here.tx, queue, permit, &mut report);
+                same("the stop of a flush", &stop, &FlushStop::Exposed)?;
+                let tickets: Vec<_> = submitted(&mut report).collect();
+                let wanted: Vec<_> = some.iter().map(|item| item.ticket).collect();
+                same("what a flush submitted", &tickets, &wanted)?;
+                here.sent.extend(tickets);
+            }
+            only(&mut here, &mut there, &bytes_of(&sent))?;
+        }
+    }
+    Ok(())
+}
+
+/// Datagrams of [`in_order`] that wait in each of its two queues. Half of them
+/// leave in a round.
+const EACH: u8 = 40;
+/// A backend that takes its lowest free slot, or the one that came back last, needs
+/// two rounds. One that takes its slots in turn has to come to the end of them.
+const ROUNDS: usize = 8;
 
 /// A reset that waits is not done: the endpoint does not open again and does not
 /// retire meanwhile.
@@ -1289,7 +1360,7 @@ fn ended<B: Backend>(side: Side<B>, items: &[Item]) -> Result<B, String> {
     let found = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.retire(&mut endpoint, report)
     })?;
-    unsent_are(found, items, sent)?;
+    unsent_are(found, &[items], sent)?;
     Ok(backend)
 }
 
@@ -1338,8 +1409,10 @@ fn others_go_on_meanwhile<H: Harness>(harness: &mut H) -> Done {
     goes_on(&mut here, &mut there, "is reset")
 }
 
-/// A reopen at an address in use is refused as that and takes no epoch: the
-/// endpoint opens at its own address in the next one, also after two of them.
+/// A reopen at the address of another endpoint is refused, as in use or, by a
+/// backend that never moves an endpoint, as no address for this one. It takes no
+/// epoch: the endpoint opens at its own address in the next one, also after two of
+/// them.
 fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let mut side = here(harness)?;
     let other = second(&mut side.backend, side.local)?;
@@ -1362,17 +1435,34 @@ fn reopen_in_use<H: Harness>(harness: &mut H) -> Done {
     let _ = steps(&mut backend, (began, limit), false, |backend, report| {
         backend.reset(&mut endpoint, report)
     })?;
+    let taken = EndpointRequest::new(other.local);
+    let mut stays = false;
     for _ in 0..2 {
-        match backend.reopen(&mut endpoint, &EndpointRequest::new(other.local)) {
+        match backend.reopen(&mut endpoint, &taken) {
             Err(error) if error.address_in_use() => {}
+            Err(OpenError::InvalidConfig { field: "local", .. }) => stays = true,
             Err(error) => {
                 return Err(format!(
-                    "a reopen at an address in use is refused as \"{error}\""
+                    "a reopen at the address of another endpoint is refused as \"{error}\""
                 ));
             }
             Ok(_) => return Err("a reopen took an address in use".to_owned()),
         }
         poll(&mut backend, began)?;
+    }
+    if stays {
+        // It has to be the address that it refuses, not that it is in use: only
+        // for that error does the driver try again.
+        drop(other);
+        poll(&mut backend, began)?;
+        let refused = backend.reopen(&mut endpoint, &taken).err();
+        holds(
+            "an address in use is refused as one that the endpoint cannot have",
+            matches!(
+                refused,
+                Some(OpenError::InvalidConfig { field: "local", .. })
+            ),
+        )?;
     }
     next_epoch(&mut backend, &mut endpoint, local, epoch).map(|_| ())
 }

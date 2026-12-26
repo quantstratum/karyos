@@ -632,6 +632,11 @@ pub enum GateDecision {
 /// A call that fills a report refuses a report that is not empty, so unread
 /// `Submitted` evidence cannot be overwritten. [`TxReport::pop_front`] is
 /// the only way to empty it; there is no `clear`.
+///
+/// The items of one queue stand in the order of their commits, also over the
+/// several reports of one cancel, close, reset or retirement. An entry with
+/// [`TxItemOutcome::Unknown`] may stand anywhere, and there is no order between
+/// queues.
 #[derive(Debug)]
 pub struct TxReport {
     entries: [Option<TxEntry>; TX_REPORT_CAPACITY],
