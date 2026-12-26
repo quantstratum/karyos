@@ -61,6 +61,8 @@ pub enum Defect {
     LostInReport,
     /// The items of one flush leave in the reverse order.
     LastFirst,
+    /// A reset and a retirement return the items by their slots.
+    BySlot,
     /// A permit above the offer sends all that was offered.
     BrokenGate,
     /// A denied flush sends the items all the same, and reports them as
@@ -1018,17 +1020,21 @@ impl Seat for TxSeat {
             ..entry
         });
         let told = !half.common.place.device.has(Defect::ForgetsUnsent);
+        let mut unsent: Vec<_> = half
+            .queues
+            .iter()
+            .filter(|_| told)
+            .flat_map(|queue| &queue.pending)
+            .map(|item| item.entry(TxItemOutcome::Returned { reason }))
+            .chain(unproven)
+            .collect();
+        if half.common.place.device.has(Defect::BySlot) {
+            unsent.sort_by_key(|entry| entry.ticket.id().slot());
+        }
         Left {
             of: half.common.of(),
             leaks,
-            unsent: half
-                .queues
-                .iter()
-                .filter(|_| told)
-                .flat_map(|queue| &queue.pending)
-                .map(|item| item.entry(TxItemOutcome::Returned { reason }))
-                .chain(unproven)
-                .collect(),
+            unsent: unsent.into(),
         }
     }
 }

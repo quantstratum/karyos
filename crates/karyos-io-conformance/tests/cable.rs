@@ -148,7 +148,7 @@ fn a_device_like_a_port_passes() {
 }
 
 /// Each defect, and the cases that it breaks, in every threading mode.
-const DEFECTS: [(Defect, &[&str]); 61] = [
+const DEFECTS: [(Defect, &[&str]); 62] = [
     (
         Defect::WrongLimit,
         &["halves_have_the_identity_and_the_address"],
@@ -175,17 +175,29 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
         Defect::LastFirst,
         &[
             "halves_carry_in_order",
+            "halves_return_in_the_order_of_the_commits",
             "halves_stay_within_their_budgets",
             "halves_go_on_while_another_endpoint_ends",
             "halves_go_on_while_another_endpoint_waits",
         ],
+    ),
+    (
+        Defect::BySlot,
+        &["halves_return_in_the_order_of_the_commits"],
     ),
     (Defect::BrokenGate, &["halves_expose_what_the_gate_permits"]),
     (
         Defect::SendsDenied,
         &["halves_expose_what_the_gate_permits"],
     ),
-    (Defect::SendsAll, &["halves_expose_what_the_gate_permits"]),
+    (
+        Defect::SendsAll,
+        &[
+            "halves_expose_what_the_gate_permits",
+            // It sends the queue in several flushes.
+            "halves_return_in_the_order_of_the_commits",
+        ],
+    ),
     (
         Defect::WrongTokens,
         &["halves_expose_what_the_gate_permits"],
@@ -236,6 +248,7 @@ const DEFECTS: [(Defect, &[&str]); 61] = [
         Defect::ForgetsUnsent,
         &[
             "halves_open_again_after_a_reset",
+            "halves_return_in_the_order_of_the_commits",
             "halves_wait_for_their_memory",
             "halves_return_what_a_retirement_finds",
             "halves_do_not_send_what_a_retirement_returned",
