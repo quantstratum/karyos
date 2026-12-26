@@ -7804,3 +7804,14 @@ mod invariants;
 /// Trusted guarded publications emit no control frames after effective guard
 /// close (karyos#1483).
 mod trusted_guard_close;
+
+/// The completions come before everything that closes or sends (karyos#1588).
+mod completion_order;
+
+/// Sockets complete a datagram in its flush, so an idle sender finds no work.
+#[test]
+fn idle_sender_poll_completions_reports_zero_work_on_sockets() {
+    let (mut agents, mut halves, _links, _endpoints, _a, _b) = two_endpoints();
+    let work = agents.sender.do_work(&mut halves.sender, 0).unwrap();
+    assert_eq!(work, 0, "idle sender with no completion work returns 0");
+}
