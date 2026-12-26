@@ -45,14 +45,22 @@ python3 -I scripts/release-notices.py check --workspace DIR --package PACKAGE \
 Cargo and the toolchain are those of `DIR`, and its `Cargo.lock` says which
 versions are read. The file is the same, with these differences:
 
-- It lists the crates of this repository, with the text of `LICENSE.md`. The
-  crates of the other workspace are its own, and are not listed.
+- It lists the crates of this repository, with the text of `LICENSE.md`.
+- It names the crates below `DIR` that the artifact links, each with the licence
+  that its manifest declares, and says that their notices are not in it. A crate
+  of others that was copied into `DIR` is one of them: its notice is for that
+  workspace to give.
+- It is read for the features of the package that the artifact is built with:
+  the default ones, and those of `--features`, or without the default ones
+  with `--no-default-features`. Give the same as for the build: what another
+  feature links is not in the file. The file says which package and features it
+  was read for.
 - `--no-libraries` leaves out the libraries linked dynamically, for a workspace
   that names them itself, and the file says that it does not name them. Without
   it, `--binary` or `--libraries` and `libraries.tsv` apply as here.
 - A notice file in a crate of the other workspace stops it: `repository.tsv` has
   rows for this repository only. So does a crate from a directory that belongs
-  to neither.
+  to neither, and one of this repository from another checkout below `DIR`.
 
 The rows of `adapted.tsv` and `remarks.tsv` are for the versions that the
 artifacts here link. Another version of such a crate is refused there too, so
