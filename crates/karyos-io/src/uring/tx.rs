@@ -1003,15 +1003,20 @@ impl<R: RingOps> UringTx<R> {
             outcome.spent.ops = 1;
             let _ = self.enter_control();
         }
-        let max = usize::try_from(budget.datagrams())
-            .unwrap_or(REAP)
-            .min(REAP);
+        let mut remaining = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
         let mut cqes = [Cqe::EMPTY; REAP];
-        let reaped = self.ring.reap(cqes.get_mut(..max).unwrap_or_default());
-        for cqe in cqes.iter().take(reaped) {
-            outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
-            let events = self.complete(*cqe, handler);
-            outcome.events = outcome.events.saturating_add(events);
+        while remaining > 0 {
+            let take = remaining.min(REAP);
+            let reaped = self.ring.reap(cqes.get_mut(..take).unwrap_or_default());
+            for cqe in cqes.iter().take(reaped) {
+                outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
+                let events = self.complete(*cqe, handler);
+                outcome.events = outcome.events.saturating_add(events);
+            }
+            remaining = remaining.saturating_sub(reaped);
+            if reaped < take {
+                break;
+            }
         }
         if self.ring.cq_overflowed() {
             self.overflowed();

@@ -861,3 +861,109 @@ fn an_etf_queue_is_an_unavailable_capability() {
         })
     );
 }
+
+#[test]
+fn poll_completions_drains_more_than_reap_batch_within_budget() {
+    let tx_frames = 160u16;
+    let mut cfg = config(local(), MAC_LOCAL);
+    cfg.max_batch = nz(64);
+    let mut endpoint = XdpEndpoint::open(
+        cfg,
+        InstanceId::new(NonZeroU32::MIN),
+        ScriptedXsk::new(FRAME, tx_frames, RX, 256),
+    )
+    .unwrap();
+    let route = endpoint.add_route(peer(), MAC_PEER).unwrap();
+    let queue = endpoint
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(tx_frames),
+            etf: None,
+        })
+        .unwrap();
+    let mut f = Fixture { endpoint, queue };
+
+    for _ in 0..4 {
+        for i in 0..128u64 {
+            send(&mut f, b"karyos", i);
+        }
+        let mut report = TxReport::new();
+        for _ in 0..2 {
+            let flushed = f.endpoint.flush(
+                FlushRequest {
+                    queue: f.queue,
+                    max_datagrams: nz(64),
+                    max_bytes: u32::MAX,
+                },
+                &mut Permit,
+                &mut report,
+            );
+            assert_eq!(flushed.submitted, 64);
+            drain(&mut report);
+        }
+        f.endpoint.xsk_mut().unwrap().transmit();
+
+        let mut events = Events::default();
+        let outcome = f
+            .endpoint
+            .poll_completions(Budget::new(128, u64::MAX, 8), &mut events);
+        assert_eq!(outcome.spent.datagrams, 128);
+        assert_eq!(outcome.events, 128);
+        assert_eq!(f.endpoint.submitted(), 0);
+    }
+}
+
+#[test]
+fn poll_completions_stops_at_smaller_budget_above_reap_batch() {
+    let tx_frames = 160u16;
+    let mut cfg = config(local(), MAC_LOCAL);
+    cfg.max_batch = nz(64);
+    let mut endpoint = XdpEndpoint::open(
+        cfg,
+        InstanceId::new(NonZeroU32::MIN),
+        ScriptedXsk::new(FRAME, tx_frames, RX, 256),
+    )
+    .unwrap();
+    let route = endpoint.add_route(peer(), MAC_PEER).unwrap();
+    let queue = endpoint
+        .open_queue(TxQueueConfig {
+            authority: Authority::new(NonZeroU64::MIN),
+            route,
+            max_pending: nz(tx_frames),
+            etf: None,
+        })
+        .unwrap();
+    let mut f = Fixture { endpoint, queue };
+
+    for i in 0..128u64 {
+        send(&mut f, b"karyos", i);
+    }
+    let mut report = TxReport::new();
+    for _ in 0..2 {
+        f.endpoint.flush(
+            FlushRequest {
+                queue: f.queue,
+                max_datagrams: nz(64),
+                max_bytes: u32::MAX,
+            },
+            &mut Permit,
+            &mut report,
+        );
+        drain(&mut report);
+    }
+    f.endpoint.xsk_mut().unwrap().transmit();
+
+    let mut events = Events::default();
+    let first = f
+        .endpoint
+        .poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(first.spent.datagrams, 80);
+    assert_eq!(f.endpoint.submitted(), 48);
+
+    let second = f
+        .endpoint
+        .poll_completions(Budget::new(80, u64::MAX, 8), &mut events);
+    assert_eq!(second.spent.datagrams, 48);
+    assert_eq!(f.endpoint.submitted(), 0);
+}

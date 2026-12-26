@@ -907,53 +907,58 @@ impl<O: XskOps> TxBackend for XdpEndpoint<O> {
             let (kicked, _) = self.kick();
             outcome.spent.ops = u32::from(kicked);
         }
-        let max = usize::try_from(budget.datagrams())
-            .unwrap_or(REAP)
-            .min(REAP);
+        let mut remaining = usize::try_from(budget.datagrams()).unwrap_or(usize::MAX);
         let mut completions = [Completion::EMPTY; REAP];
-        let reaped = self.xsk.as_mut().map_or(0, |xsk| {
-            xsk.reap_completions(completions.get_mut(..max).unwrap_or_default())
-        });
-        for completion in completions.iter().take(reaped) {
-            outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
-            let frame = match *completion {
-                Completion::Released { frame } => frame,
-                Completion::Invalid { .. } => {
-                    self.completion_invariant();
-                    continue;
-                }
-            };
-            let slot = u32::from(frame);
-            let Some(meta) = self.slots.get(usize::from(frame)).copied() else {
-                self.completion_invariant();
-                continue;
-            };
-            match meta.phase {
-                Phase::Submitted => {}
-                // Kernel ownership ended, but the release evidence was
-                // invalidated earlier: no release is inferred.
-                Phase::Quarantined | Phase::Reported => continue,
-                Phase::Free | Phase::Claimed | Phase::Pending => {
-                    self.completion_invariant();
-                    continue;
-                }
-            }
-            let (Some(id), Some(queue)) = (self.id(slot, meta), meta.queue) else {
-                continue;
-            };
-            handler.event(TxEvent::Released {
-                id,
-                token: meta.token,
+        while remaining > 0 {
+            let take = remaining.min(REAP);
+            let reaped = self.xsk.as_mut().map_or(0, |xsk| {
+                xsk.reap_completions(completions.get_mut(..take).unwrap_or_default())
             });
-            outcome.events = outcome.events.saturating_add(1);
-            if let Some(slot_meta) = self.slots.get_mut(usize::from(frame)) {
-                *slot_meta = SlotMeta {
-                    generation: meta.generation,
-                    ..FREE_META
+            for completion in completions.iter().take(reaped) {
+                outcome.spent.datagrams = outcome.spent.datagrams.saturating_add(1);
+                let frame = match *completion {
+                    Completion::Released { frame } => frame,
+                    Completion::Invalid { .. } => {
+                        self.completion_invariant();
+                        continue;
+                    }
                 };
+                let slot = u32::from(frame);
+                let Some(meta) = self.slots.get(usize::from(frame)).copied() else {
+                    self.completion_invariant();
+                    continue;
+                };
+                match meta.phase {
+                    Phase::Submitted => {}
+                    // Kernel ownership ended, but the release evidence was
+                    // invalidated earlier: no release is inferred.
+                    Phase::Quarantined | Phase::Reported => continue,
+                    Phase::Free | Phase::Claimed | Phase::Pending => {
+                        self.completion_invariant();
+                        continue;
+                    }
+                }
+                let (Some(id), Some(queue)) = (self.id(slot, meta), meta.queue) else {
+                    continue;
+                };
+                handler.event(TxEvent::Released {
+                    id,
+                    token: meta.token,
+                });
+                outcome.events = outcome.events.saturating_add(1);
+                if let Some(slot_meta) = self.slots.get_mut(usize::from(frame)) {
+                    *slot_meta = SlotMeta {
+                        generation: meta.generation,
+                        ..FREE_META
+                    };
+                }
+                if !self.ledger.release_pending(queue, slot) {
+                    self.broken();
+                }
             }
-            if !self.ledger.release_pending(queue, slot) {
-                self.broken();
+            remaining = remaining.saturating_sub(reaped);
+            if reaped < take {
+                break;
             }
         }
         outcome
