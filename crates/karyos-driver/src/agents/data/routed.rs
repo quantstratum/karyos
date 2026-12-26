@@ -33,13 +33,14 @@ use karyos_io::backend::{
 use karyos_io::lanes::routes::{MAX_ROUTES, RoutedLaneSender, RoutedStaged, Routes};
 use karyos_io::lanes::{LaneGate, Left, Staged};
 use karyos_protocol::lanes::drr::{Budget, DrrConfig};
-use karyos_sys::log_buffer::{ReadError, ReadOrigin, ReadOutcome};
+use karyos_sys::log_buffer::{ReadError, ReadOutcome};
 
 use super::super::repair::RouteRepairCounts;
 use super::super::{AgentError, AgentKind, EndpointId, Half, TxOf};
 use super::removal::{EosSent, RemovalStep};
 use super::{
     Limit, Outbound, OutboundError, STAGED_PER_LANE, TxDemand, align_frame, messages_started,
+    read_payable,
 };
 use crate::guard_gate::{GateHead, GuardGate};
 use crate::repair::scheduler::RepairBudget;
@@ -1566,8 +1567,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
                 break;
             };
             // Unused frames are dropped, which frees their slots.
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, scratch)
-            {
+            let burst = guard.as_deref().and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, scratch, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, false),
                 Ok(ReadOutcome::Canonical { next, .. }) => (32, next, true),
                 Ok(ReadOutcome::Pending) | Err(ReadError::Retry) => break,

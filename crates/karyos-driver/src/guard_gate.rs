@@ -278,6 +278,9 @@ struct Charge {
     holders: usize,
     /// Its tokens are reserved.
     charged: bool,
+    /// The message tokens taken so far for one that is not charged yet: it
+    /// starts more messages than the burst a policy lowered since.
+    advance: u64,
     /// Let through while the gate had no rate: never charged, so never
     /// refunded, nor charged for a later copy once a policy is adopted.
     exempt: bool,
@@ -515,13 +518,51 @@ struct State {
     frontier: LaneFrontier,
 }
 
+impl Charge {
+    /// What the bucket pays next for it, in bytes and messages, and whether
+    /// that is all it still owes. No more messages than the burst at once.
+    fn payment(&self, limiter: &RateLimiter) -> (u64, u64, bool) {
+        let owed = self.head.messages.saturating_sub(self.advance);
+        let burst = limiter.policy().messages.burst;
+        if owed > burst {
+            (0, burst, false)
+        } else {
+            (self.head.length, owed, true)
+        }
+    }
+
+    /// Whether the bucket holds the next payment.
+    fn payable(&self, limiter: &RateLimiter) -> bool {
+        let (length, messages, _) = self.payment(limiter);
+        limiter.admits_datagram(length, messages)
+    }
+
+    /// Takes the next payment; whether it is charged now.
+    fn pay(&mut self, limiter: &mut RateLimiter) -> bool {
+        let (length, messages, all) = self.payment(limiter);
+        if !limiter.try_admit_datagram(length, messages) {
+            return false;
+        }
+        if all {
+            self.advance = 0;
+            self.charged = true;
+        } else {
+            self.advance = self.advance.saturating_add(messages);
+        }
+        all
+    }
+}
+
 fn refund(limiter: &mut Option<RateLimiter>, charge: &mut Charge) {
-    if charge.charged
-        && let Some(limiter) = limiter
-    {
-        limiter.refund_datagram(charge.head.length, charge.head.messages);
+    if let Some(limiter) = limiter {
+        if charge.charged {
+            limiter.refund_datagram(charge.head.length, charge.head.messages);
+        } else if charge.advance > 0 {
+            limiter.refund_datagram(0, charge.advance);
+        }
     }
     charge.charged = false;
+    charge.advance = 0;
 }
 
 /// A copy ending at `end` left its ring, `sent` or not: once no copy of
@@ -1540,6 +1581,7 @@ impl State {
                 head,
                 holders: 1,
                 charged: false,
+                advance: 0,
                 exempt: false,
                 sent: false,
                 submitted: false,
@@ -1609,13 +1651,10 @@ impl SenderGate for GuardGate {
                 match limiter.as_mut() {
                     None => charge.exempt = true,
                     Some(limiter) => {
-                        if self.repair_waits
-                            || !limiter.try_admit_datagram(charge.head.length, charge.head.messages)
-                        {
+                        if self.repair_waits || !charge.pay(limiter) {
                             held = true;
                             break;
                         }
-                        charge.charged = true;
                     }
                 }
             }
@@ -1827,10 +1866,10 @@ impl LaneGate for GuardGate {
         };
         let affordable = charge.charged
             || charge.exempt
-            || self.limiter.as_ref().is_none_or(|limiter| {
-                !self.repair_waits
-                    && limiter.admits_datagram(charge.head.length, charge.head.messages)
-            });
+            || self
+                .limiter
+                .as_ref()
+                .is_none_or(|limiter| !self.repair_waits && charge.payable(limiter));
         if !affordable {
             bump(&mut self.counts.rate_held, &mut self.counts.overflows);
         }

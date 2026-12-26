@@ -668,6 +668,34 @@ fn data_frame(bytes: &[u8], position: u64) -> LaneFrame {
     }
 }
 
+/// Reads the lane at its cursor `from` into `out`, no more than a guard's
+/// rate pays for at once: a datagram that starts more messages than `burst`
+/// would wait for good. No message is empty, so the frame that starts one
+/// takes at least 64 bytes, which bounds the messages by the bytes; the first
+/// frame goes whole.
+fn read_payable<T: StreamTerms>(
+    reader: &mut LaneReader<T>,
+    from: u64,
+    out: &mut [u8],
+    burst: Option<u64>,
+) -> Result<ReadOutcome, ReadError> {
+    let bound = burst
+        .and_then(|burst| usize::try_from(burst).ok())
+        .and_then(|burst| burst.checked_mul(64))
+        .filter(|bound| *bound < out.len());
+    if let Some(few) = bound.and_then(|bound| out.get_mut(..bound)) {
+        match reader.read_committed(from, ReadOrigin::Cursor, few) {
+            Err(ReadError::TooSmall { needed }) => {
+                let room = needed.min(out.len());
+                let first = out.get_mut(..room).unwrap_or_default();
+                return reader.read_committed(from, ReadOrigin::Cursor, first);
+            }
+            read => return read,
+        }
+    }
+    reader.read_committed(from, ReadOrigin::Cursor, out)
+}
+
 /// The messages a datagram of whole frames starts: its DATA frames with the
 /// begin flag. A malformed header ends the count (the read validated every
 /// frame, so it does not happen).
@@ -2744,7 +2772,14 @@ impl<T: StreamTerms> Outbound<T> {
             let Some(out) = frame.bytes_mut().get_mut(..cap) else {
                 break;
             };
-            let (len, next, record) = match reader.read_committed(from, ReadOrigin::Cursor, out) {
+            // One frame starts one message at most: a timed lane needs no
+            // bound.
+            let burst = self
+                .guard
+                .as_deref()
+                .filter(|_| !timed)
+                .and_then(GuardGate::message_burst);
+            let (len, next, record) = match read_payable(reader, from, out, burst) {
                 Ok(ReadOutcome::Copied { len, next }) => (len, next, None),
                 Ok(ReadOutcome::Canonical { next, record }) => (32, next, Some(record)),
                 // Dropping the unused frame frees its slot.

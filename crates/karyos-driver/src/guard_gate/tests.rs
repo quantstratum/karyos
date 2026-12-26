@@ -1872,3 +1872,37 @@ fn first_sends_wait_behind_a_repair_that_waits() {
         assert!(!f.gate.admits(0), "the repair took them");
     }
 }
+
+/// karyos#1638: a head staged before a policy lowered the burst below the
+/// messages it starts pays burst by burst and then goes; the lane does not
+/// stop. One that a reset returns gives back what it had paid.
+#[test]
+fn a_head_of_more_messages_than_a_lowered_burst_pays_in_parts() {
+    let second = 1_000_000_000;
+    for returned in [false, true] {
+        let mut f = Fixture::new(1, Some(rate(1, 5)));
+        let (_, _, _) = f.stage_with(0, FRAME, 5, None);
+        let (token, _, _) = f.stage_with(0, FRAME, 5, None);
+        f.accept(1);
+        let _ = f.serve(0);
+        assert_eq!(f.sender.pending(0), Some(1));
+        let limiter = f.gate.limiter.as_mut().unwrap();
+        limiter.set_policy(rate(1, 2), 0);
+        // Two, two and one: five seconds.
+        for (at, open) in [(1, false), (2, true), (3, false), (4, true)] {
+            f.gate.set_now(at * second);
+            assert_eq!(f.gate.admits(0), open, "{at} s");
+            assert_eq!(check(&mut f.gate, 0, &[token]), GateDecision::Deny);
+        }
+        assert_eq!(f.gate.message_tokens(), Some(0));
+        if returned {
+            f.reset(0, true);
+            assert_eq!(f.gate.message_tokens(), Some(2), "the burst at most");
+            continue;
+        }
+        f.gate.set_now(5 * second);
+        assert!(f.gate.admits(0));
+        assert_eq!(check(&mut f.gate, 0, &[token]), permit(1));
+        assert_eq!(f.gate.message_tokens(), Some(0));
+    }
+}

@@ -2431,3 +2431,36 @@ fn a_repair_that_cannot_be_noted_waits_alone() {
     outbound.guard_gate_mut().unwrap().consumed(0, 2);
     assert_eq!(serve(&mut outbound), (1, Some(0), held));
 }
+
+/// karyos#1638, over redundant paths: a datagram never starts more messages
+/// than the burst, and carries as many as it allows.
+#[test]
+fn no_datagram_starts_more_messages_than_the_burst() {
+    let config = crate::agents::repair::RepairConfig::default();
+    let (mut outbound, mut log, mut halves, observer_a, seen_a, _rx_b, now) =
+        unsent_rig_of((message_rate(3), 1, config), true, 64, |log| {
+            let _ = log.publications[0]
+                .append(&[0; 1000], AppendOptions::default())
+                .unwrap();
+        });
+    // Its eight datagrams of the rig, then seven small messages.
+    for _ in 0..7 {
+        let _ = log.publications[0]
+            .append(&[77; 32], AppendOptions::default())
+            .unwrap();
+    }
+    for second in 1..=16 {
+        sent(&observer_a, 4);
+        let now = now + second * 1_000_000_000;
+        let _ = outbound
+            .serve_routes(&mut halves, BUDGET, None, now)
+            .unwrap();
+    }
+    let seen = seen_a.lock().unwrap();
+    let small: Vec<usize> = seen
+        .iter()
+        .filter(|datagram| datagram[40] == 77)
+        .map(Vec::len)
+        .collect();
+    assert_eq!(small, [192, 192, 64]);
+}

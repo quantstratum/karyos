@@ -2616,3 +2616,55 @@ fn a_datagram_that_was_not_sealed_pays_the_rate_as_a_repair() {
     assert_eq!(repair(&mut path, 1_010_000_000), (1, Some(0)), "one token");
     assert_eq!(repair(&mut path, 1_020_000_000), (1, Some(0)), "sent once");
 }
+
+/// karyos#1638: one datagram never starts more messages than the burst, or
+/// its lane would stop for good: small messages that wait at once leave at
+/// the rate. So do those that left apart and that a reset has read again.
+#[test]
+fn small_messages_leave_at_a_small_burst_also_after_a_reset() {
+    let socket = ScriptedSocket::new();
+    let observer = socket.observer();
+    let local = SocketsConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+    let endpoint = SocketsEndpoint::open(&local, InstanceId::FIRST, socket).unwrap();
+    let (mut tx, rx) = endpoint.split().unwrap();
+    let term = TermParams {
+        term_length: 65_536,
+        initial_term_id: 9,
+        mtu: 1408,
+    };
+    let destination = SocketAddr::from(([127, 0, 0, 1], 41_000));
+    let (mut path, mut log) = outbound(EndpointId(1), AUTH_ALIAS, destination, term, 1, true);
+    path.guard(rated_guard(1), 0).unwrap();
+    for length in [32, 32, 1, 1000, 32] {
+        let _ = log.publications[0]
+            .append(&vec![1; length], AppendOptions::default())
+            .unwrap();
+    }
+    for _ in 0..64 {
+        observer.push_send(SendResult::Sent {
+            sent: 1,
+            error: None,
+        });
+    }
+    let half = 500_000_000;
+    let mut sent = Vec::new();
+    for tick in 0..10 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, tick * half).unwrap();
+        sent.push(observer.datagrams_offered());
+    }
+    assert_eq!(sent, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+
+    let mut endpoint = SocketsEndpoint::join(tx, rx).ok().unwrap();
+    let mut report = karyos_io::backend::TxReport::new();
+    while endpoint.reset(&mut report).more {
+        while report.pop_front().is_some() {}
+    }
+    let _ = endpoint.reopen(&local).unwrap();
+    let (mut tx, _rx) = endpoint.split().unwrap();
+    let mut again = Vec::new();
+    for tick in 10..20 {
+        let _ = path.serve(&mut tx, AUTH_BUDGET, None, tick * half).unwrap();
+        again.push(observer.datagrams_offered());
+    }
+    assert_eq!(again, [6, 6, 7, 7, 8, 8, 9, 9, 10, 10]);
+}
