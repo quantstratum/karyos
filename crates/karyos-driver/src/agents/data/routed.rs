@@ -363,9 +363,11 @@ fn held(routed: &Routed, lane: usize, route: usize) -> usize {
 /// position: sending or not, live, or returning (it stages before its
 /// first submit, RP-9). A route whose TX half is not held at the epoch it
 /// opened in does not: its copies go only with that half, which a reset
-/// replaces with a new epoch's (dropping them), or never gives back. A heartbeat so never
-/// announces a position a held copy would still bring, and still reveals
-/// what lies below it. The bound reads each copy's own position, never a
+/// replaces with a new epoch's (dropping them), or never gives back. What
+/// only such a route held is above the sent frontier, which bounds the
+/// heartbeat too ([`Outbound::serve_routed_heartbeats`], karyos#1663). A
+/// heartbeat so never announces a position a held copy would still bring,
+/// and still reveals what lies below it. The bound reads each copy's own position, never a
 /// route's frontier, so nothing stale reaches it. While a route holds a
 /// copy for long (its socket full, its endpoint in a reset), a tail lost
 /// above that copy is revealed only once the copy goes: the copy may
@@ -1229,7 +1231,8 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
     /// karyos#834): a lane sends a header-only DATA frame on each route
     /// that can send and was idle for `interval` ([`idle_routes`]), at its
     /// next position, or at the first copy of it any route still holds
-    /// when that is lower, as a single-path lane does on its one. PATH_HB
+    /// or at the sent frontier when one of those is lower, as a single-path
+    /// lane does on its one. PATH_HB
     /// still keeps each path's binding live (RP-3); this frame is what tells an image where the lane stands, so
     /// a tail lost on every path shows. None while the publication is
     /// removed (its EOS replaces them). Returns the frames submitted.
@@ -1272,7 +1275,13 @@ impl<T: crate::embedded::StreamTerms> Outbound<T> {
             else {
                 break;
             };
-            let position = bound.map_or(position, |bound| position.min(bound));
+            // Nor past the sent frontier: above it a NAK is refused as
+            // invalid, and a reliable image closes after some of those
+            // (karyos#1663).
+            let high = self.tracks.get(lane).map_or(position, |track| track.high);
+            let position = bound
+                .map_or(position, |bound| position.min(bound))
+                .min(high);
             if !due.contains(&true)
                 || self
                     .guard

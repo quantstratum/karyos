@@ -3247,3 +3247,60 @@ fn an_abandoned_tail_does_not_hold_the_eos() {
     let lengths: Vec<usize> = seen_a.lock().unwrap().iter().map(Vec::len).collect();
     assert_eq!(lengths, [32, 1032], "the EOS, then the repair");
 }
+
+/// karyos#1663: while the only path that holds a lane's last datagram has its
+/// TX half away, the other path's heartbeats stop at the sent frontier, so no
+/// receiver asks for what no repair can send. That holds back only what no
+/// path sent (karyos#842): once the other path sends a later datagram, they
+/// pass the one held and a repair sends it.
+#[test]
+fn a_heartbeat_stops_at_the_sent_frontier_while_a_path_is_away() {
+    const MS: u64 = 1_000_000;
+    let (mut outbound, mut log, mut halves, [observer_a, _], [seen_a, _], _rx) = abandon_rig();
+    sent(&observer_a, 64);
+    commit(&mut log, 0, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 1).unwrap();
+    outbound.withhold_route(0, 1);
+    commit(&mut log, 1, 1);
+    let _ = outbound.serve_routes(&mut halves, BUDGET, None, 2).unwrap();
+    assert_eq!(outbound.routed_pending(0, 1), 2, "B holds both");
+    let away = halves.pop().unwrap();
+    // The positions of A's heartbeats in the second from `now`.
+    let beats = |outbound: &mut Outbound, halves: &mut Vec<_>, now: u64| -> Vec<u32> {
+        let before = seen_a.lock().unwrap().len();
+        for step in 0..100 {
+            let now = now + 10 * MS * step;
+            let _ = outbound.serve_routes(halves, BUDGET, None, now).unwrap();
+            let _ = outbound
+                .serve_routed_heartbeats(halves, now, 100 * MS)
+                .unwrap();
+        }
+        seen_a.lock().unwrap()[before..]
+            .iter()
+            .filter(|datagram| datagram.len() == 32)
+            .map(|datagram| u32::from_le_bytes(datagram[8..12].try_into().unwrap()))
+            .collect()
+    };
+    let frame = u32::try_from(FRAME).unwrap();
+    let first = beats(&mut outbound, &mut halves, 3);
+    assert!(first.len() > 5, "{first:?}");
+    assert!(first.iter().all(|at| *at == frame), "{first:?}");
+    assert_eq!(outbound.submitted_high(0), Some(FRAME));
+
+    commit(&mut log, 2, 1);
+    let later = beats(&mut outbound, &mut halves, SECOND);
+    // A sends it once B, which holds an earlier one, left for its lag.
+    assert!(later.ends_with(&[3 * frame; 5]), "{later:?}");
+    assert!(!later.contains(&(2 * frame)), "{later:?}");
+    assert_eq!(outbound.routed_pending(0, 1), 2, "B still holds both");
+    let mut nak = first_nak();
+    nak.range.start = FRAME;
+    let _ = outbound.nak_on(&nak, MEMBER, (0, true), 2 * SECOND);
+    let mut budget = crate::repair::scheduler::RepairBudget::default();
+    assert_eq!(
+        outbound.serve_repair_routes(&mut halves, &mut budget, 2 * SECOND),
+        1
+    );
+    assert_eq!(seen_a.lock().unwrap().last().unwrap()[40], 1);
+    halves.push(away);
+}
