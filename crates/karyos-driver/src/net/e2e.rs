@@ -483,8 +483,8 @@ fn closing_and_failing_one_side_leaves_the_other_clean() {
 }
 
 /// The value of each allocated cell labelled `label`, with its keys.
-fn cells<T: StreamTerms>(
-    driver: &EmbeddedDriver<T>,
+fn cells<T: StreamTerms, B: Backend>(
+    driver: &EmbeddedDriver<T, B>,
     label: &str,
 ) -> Vec<(u64, karyos_sys::counters::CounterKeys)> {
     let reader = driver.counters();

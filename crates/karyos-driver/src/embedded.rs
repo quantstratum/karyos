@@ -6906,8 +6906,9 @@ impl<T: StreamTerms, B: Backend> EmbeddedDriver<T, B> {
     }
 
     /// Records each publisher's endpoint that moved to a new port in the error
-    /// log (karyos#1636), keyed by its id and the new port, so that two moves
-    /// are never one record.
+    /// log (karyos#1636), keyed by its id and the new port. So moves to
+    /// different ports have a record each; two to the same port within
+    /// `error_dedup_window` are one record, with two occurrences.
     fn record_moved_endpoints(&mut self) {
         while let Some(moved) = self
             .net

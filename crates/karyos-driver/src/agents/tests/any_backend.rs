@@ -306,6 +306,12 @@ impl<O: SocketOps + Send + 'static> Backend for Local<O> {
     ) -> Result<Seats<Self>, OpenError> {
         self.calls.note(Call::Reopen);
         endpoint.began = None;
+        let mut device = self.device.lock().unwrap();
+        if let Some((Call::Reopen, Err(error))) = device.busy {
+            device.asked += 1;
+            return Err(error);
+        }
+        drop(device);
         let seats = self.sockets.reopen(&mut endpoint.held, request)?;
         Ok(self.seats(seats))
     }
