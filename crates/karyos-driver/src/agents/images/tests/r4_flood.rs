@@ -12,11 +12,11 @@
 //! (a duplicate of its descriptor: the source a spoofing attacker
 //! names), to the receiver's bound endpoint. They reach the receiver
 //! through its polled transport, as an attacker's datagrams would. Each
-//! run states the allocations of each agent's duties, the percentiles of
-//! the receiver's complete intake interval (its duty cycle: the socket
-//! read, the forged datagrams verified and refused, the valid ones
-//! delivered), what was delivered and in which order, the forged
-//! datagrams sent, received and dropped by UDP, the rejection counters
+//! run states the allocations of each agent's duties, what the receiver's
+//! complete intake costs (its duty cycle: the socket read, the forged
+//! datagrams verified and refused, the valid ones delivered) by the number
+//! of datagrams in it and without its waits ([`Costs`], karyos#1637), what
+//! was delivered and in which order, the forged datagrams sent, received and dropped by UDP, the rejection counters
 //! and the state the flood left. A run that does not sustain its load is
 //! refused: at least [`MIN_LOAD_PERCENT`] of the scheduled valid and
 //! forged datagrams sent, at most [`MAX_DROP_PERCENT`] of the forged
@@ -41,6 +41,7 @@ use karyos_sys::log_buffer::{AppendOptions, AppendOutcome, PollOutcome, Role};
 
 use super::*;
 use crate::agents::test_backend::Os;
+use crate::wire_enc::waited::{self, Waited};
 use crate::wire_enc::{
     ChannelKeys, DEFAULT_ENC_VERIFY_SLOTS, EncSealer, EncVerifyConfig, MAX_SEALED,
 };
@@ -148,35 +149,195 @@ impl Phases {
     }
 }
 
-/// The `q` quantile of sorted `samples`.
-fn quantile(samples: &[u64], q: f64) -> u64 {
-    if samples.is_empty() {
-        return 0;
-    }
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "an index into a sample vector"
-    )]
-    let at = ((samples.len() - 1) as f64 * q).round() as usize;
-    samples[at]
+/// One poll: the datagrams it read or, over receive shards, decided, and its
+/// nanoseconds on the receiver's thread without the waits.
+#[derive(Debug, Clone, Copy)]
+struct Poll {
+    datagrams: u32,
+    cost_ns: u32,
 }
 
-fn percentiles(label: &str, samples: &mut [u64], report: &mut String) {
-    samples.sort_unstable();
-    let _ = writeln!(
-        report,
-        "{label}: n={} p50={}ns p90={}ns p99={}ns p99.9={}ns p99.99={}ns max={}ns",
-        samples.len(),
-        quantile(samples, 0.5),
-        quantile(samples, 0.9),
-        quantile(samples, 0.99),
-        quantile(samples, 0.999),
-        quantile(samples, 0.9999),
-        samples.last().copied().unwrap_or(0),
-    );
+/// What the polls cost by the datagrams in them (karyos#1637). The duration of
+/// a poll says little: it depends on whether two datagrams meet in one poll,
+/// and a poll over receive shards waits for the next datagram.
+struct Costs {
+    polls: Vec<Poll>,
+    /// The datagrams the receiver had counted before the next poll.
+    counted: u64,
+    /// All polls: their duration, and the waits in it.
+    total_ns: u64,
+    waited: Waited,
 }
+
+impl Costs {
+    /// Room for [`MAX_SAMPLES`]; the receiver counted `counted` datagrams so
+    /// far.
+    fn new(counted: u64) -> Self {
+        Self {
+            polls: Vec::with_capacity(MAX_SAMPLES),
+            counted,
+            total_ns: 0,
+            waited: Waited::default(),
+        }
+    }
+
+    /// Adds a poll of `interval` nanoseconds with the waits `waited`, after
+    /// which the receiver had counted `counted` datagrams.
+    fn add(&mut self, interval: u64, waited: Waited, counted: u64) {
+        let datagrams = counted - self.counted;
+        self.counted = counted;
+        self.total_ns += interval;
+        self.waited.quiet_ns += waited.quiet_ns;
+        self.waited.jobs_ns += waited.jobs_ns;
+        if self.polls.len() < MAX_SAMPLES {
+            let cost = interval.saturating_sub(waited.quiet_ns + waited.jobs_ns);
+            self.polls.push(Poll {
+                datagrams: u32::try_from(datagrams).unwrap_or(u32::MAX),
+                cost_ns: u32::try_from(cost).unwrap_or(u32::MAX),
+            });
+        }
+    }
+
+    /// Writes the median for each number of datagrams, what one more costs,
+    /// what was left out, and how the polls divide.
+    fn report(mut self, report: &mut String) {
+        self.polls
+            .sort_unstable_by_key(|poll| (poll.datagrams, poll.cost_ns));
+        let _ = writeln!(
+            report,
+            "poll cost: nanoseconds of the receiver's thread for one whole duty cycle, by the \
+             datagrams the poll read or, over receive shards, decided; without the waits below, \
+             and without the work of shard and verifier threads; not comparable with the older \
+             figures of the receiver intake, which are the time of a whole poll with its waits"
+        );
+        // The polls that had a datagram.
+        let read = self.polls.partition_point(|poll| poll.datagrams == 0);
+        let working = self.polls.len() - read;
+        let mut medians = [None; 3];
+        for polls in self.polls.chunk_by(|a, b| a.datagrams == b.datagrams) {
+            let Poll { datagrams, .. } = polls[0];
+            let among = if datagrams == 0 { polls.len() } else { working };
+            if let Some(median) = medians.get_mut(datagrams as usize)
+                && enough(polls.len(), among)
+            {
+                *median = Some(polls[(polls.len() - 1) / 2].cost_ns);
+            }
+            if datagrams <= SHOWN {
+                let _ = writeln!(
+                    report,
+                    "poll cost, datagrams={datagrams}: {}",
+                    distribution(polls, among)
+                );
+            }
+        }
+        // The polls after a stall are here, so the far tail is too.
+        let more = self.polls.partition_point(|poll| poll.datagrams <= SHOWN);
+        let more = &mut self.polls[more..];
+        more.sort_unstable_by_key(|poll| poll.cost_ns);
+        let _ = writeln!(
+            report,
+            "poll cost, datagrams>{SHOWN}, of any such number: {}",
+            distribution(more, working)
+        );
+        let read = &self.polls[read..];
+        let ones = read.partition_point(|poll| poll.datagrams == 1);
+        let twos = read.partition_point(|poll| poll.datagrams <= 2) - ones;
+        let _ = if let [_, Some(one), Some(two)] = medians {
+            writeln!(
+                report,
+                "poll cost, one more datagram: {}ns (median of two less median of one)",
+                i64::from(two) - i64::from(one)
+            )
+        } else {
+            writeln!(
+                report,
+                "poll cost, one more datagram: n/a (one datagram in {} of the polls that had \
+                 any, two in {}; {MIN_MEDIAN_PERCENT}% needed of each)",
+                share(ones, working),
+                share(twos, working)
+            )
+        };
+        let percent = |part: u64, whole: u64| part * 100 / whole.max(1);
+        let Waited { quiet_ns, jobs_ns } = self.waited;
+        let _ = writeln!(
+            report,
+            "waits left out of the poll cost: for the shards (enc_quiet) {} ms, {}% of all poll \
+             time; for jobs of verifiers (enc_settle and others) {} ms, {}%",
+            quiet_ns / 1_000_000,
+            percent(quiet_ns, self.total_ns),
+            jobs_ns / 1_000_000,
+            percent(jobs_ns, self.total_ns),
+        );
+        let _ = writeln!(
+            report,
+            "level of this run: {} datagrams in the median poll that had any (one in {} of \
+             these polls, two in {}, more in {}): it depends on how the two loads meet and \
+             says nothing about the cost of a build",
+            read.get(read.len() / 2).map_or(0, |poll| poll.datagrams),
+            share(ones, working),
+            share(twos, working),
+            share(working - ones - twos, working),
+        );
+        let _ = writeln!(
+            report,
+            "comparing builds: a median of the direct set-up (KARYOS_R4_SHARDS=0, \
+             KARYOS_R4_VERIFIERS=0) hardly differs between runs of one build; over receive \
+             shards it does, so compare builds there only by the range over many runs of each, \
+             never by single runs"
+        );
+    }
+}
+
+/// The share of the polls with datagrams that a number of datagrams needs for a
+/// median: fewer are chosen by how the two loads happened to meet, so their
+/// median differs from run to run.
+const MIN_MEDIAN_PERCENT: usize = 10;
+
+/// Whether `part` of `whole` polls are enough for a median.
+fn enough(part: usize, whole: usize) -> bool {
+    part * 100 >= whole * MIN_MEDIAN_PERCENT
+}
+
+/// `part` of `whole` in per cent, with one decimal, cut.
+fn share(part: usize, whole: usize) -> String {
+    let permille = part * 1_000 / whole.max(1);
+    format!("{}.{}%", permille / 10, permille % 10)
+}
+
+/// The number of `polls`, sorted by their cost, and the percentiles of it. A
+/// percentile with not even one poll beyond it is not given, nor is a median
+/// of too few of the polls they are `among`.
+fn distribution(polls: &[Poll], among: usize) -> String {
+    let mut line = format!("n={}", polls.len());
+    for (label, part, of) in [
+        ("p50", 1, 2),
+        ("p90", 9, 10),
+        ("p99", 99, 100),
+        ("p99.9", 999, 1_000),
+        ("p99.99", 9_999, 10_000),
+    ] {
+        let _ = if of == 2 && !enough(polls.len(), among) {
+            write!(
+                line,
+                " {label}=n/a ({} of the polls)",
+                share(polls.len(), among)
+            )
+        } else if polls.len() < of {
+            write!(line, " {label}=n/a")
+        } else {
+            let at = (polls.len() - 1) * part / of;
+            write!(line, " {label}={}ns", polls[at].cost_ns)
+        };
+    }
+    let _ = match polls.last() {
+        Some(last) => write!(line, " max={}ns", last.cost_ns),
+        None => write!(line, " max=n/a"),
+    };
+    line
+}
+
+/// The largest number of datagrams whose polls the report shows apart.
+const SHOWN: u32 = 4;
 
 /// What a run carried: valid messages appended, forged datagrams sent and
 /// received, the largest schedule lag of the valid load (the flood's
@@ -280,8 +441,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
     let challenges = rig.agents.receiver.role.posted_challenges().len();
     let committed_before = rig.agents.receiver.counters().data_committed;
 
-    let mut intakes: Vec<u64> = Vec::with_capacity(MAX_SAMPLES);
-    let mut busy: Vec<u64> = Vec::with_capacity(MAX_SAMPLES);
+    let mut costs = Costs::new(rig.agents.receiver.counters().datagrams);
     let mut out = vec![0_u8; 65_536];
     let mut allocating: Vec<(u64, u64, String)> = Vec::with_capacity(32);
     let mut message = [0_u8; 32];
@@ -309,8 +469,9 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         // The receiver duty on its own thread, as `ThreadingMode::Dedicated`
         // runs it: nothing but its duty cycle, timed, on the shared clock.
         let receiver = &mut rig.agents.receiver;
-        let (done, intakes, busy, allocating) = (&done, &mut intakes, &mut busy, &mut allocating);
+        let (done, allocating) = (&done, &mut allocating);
         let (receiver_allocs, iterations) = (&mut receiver_allocs, &mut iterations);
+        let costs = &mut costs;
         let rx_halves = &mut rig.halves.receiver;
         let tx_halves = &mut rig.halves.sender;
         let receive = move || {
@@ -326,16 +487,12 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
                 let timed = Instant::now();
                 let (work, allocations) = count_allocations(|| receiver.do_work(rx_halves, now));
                 let interval = u64::try_from(timed.elapsed().as_nanos()).unwrap();
+                costs.add(interval, waited::take(), receiver.counters().datagrams);
                 *receiver_allocs += allocations;
                 if allocations > 0 && allocating.len() < allocating.capacity() {
                     allocating.push((elapsed, allocations, format!("{:?}", receiver.counters())));
                 }
-                if intakes.len() < MAX_SAMPLES {
-                    intakes.push(interval);
-                }
-                if work.unwrap() > 0 && busy.len() < MAX_SAMPLES {
-                    busy.push(interval);
-                }
+                let _ = work.unwrap();
             }
         };
         // The valid side on this thread: appends, conductors, the sender
@@ -450,6 +607,7 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
         "forger threads: {forgers} (KARYOS_R4_FORGERS when set, otherwise one per \
          {PER_FORGER}/s up to {FORGERS})"
     );
+    let _ = writeln!(report, "{}", forged_schedule(forged_rate));
     let shard_stats = rig.agents.receiver.role.enc_shard_stats(b);
     let _ = writeln!(
         report,
@@ -549,17 +707,8 @@ fn r4(rate: u64, invalid_percent: u64) -> String {
             "allocating duty at {at}ns: {allocations} ({counters})"
         );
     }
-    let samples = intakes.len();
-    percentiles(
-        "receiver intake (socket read, forged verification, delivery), every poll",
-        &mut intakes,
-        &mut report,
-    );
-    percentiles(
-        "receiver intake, polls that did work",
-        &mut busy,
-        &mut report,
-    );
+    let samples = costs.polls.len();
+    costs.report(&mut report);
     // The report goes to stdout (run with --nocapture), and to a file in
     // the directory KARYOS_R4_OUT names, when set.
     let _ = std::io::Write::write_all(&mut std::io::stdout(), report.as_bytes());
@@ -675,6 +824,40 @@ fn forged_pool(last: &crate::wire_enc::SealedRecord, rate: u64) -> Arc<Vec<Vec<u
         .into()
 }
 
+/// The seed of the forged datagrams' offsets, the same in every run.
+const FORGED_SEED: u64 = 0x1637;
+
+/// The due time of forged datagram `index` within its period, in billionths of
+/// it: random (SplitMix64), so that no run keeps one phase between the forged
+/// and the valid load (karyos#1637).
+fn forged_offset(index: u64) -> u64 {
+    let mut mixed = (FORGED_SEED + index).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (mixed ^ (mixed >> 31)) % 1_000_000_000
+}
+
+/// The forged datagrams of thread `share` of `forgers` due `elapsed`
+/// nanoseconds into a flood of `forged_rate` per second: one in each period, at
+/// its [`forged_offset`]; the threads take the periods in turn.
+fn forged_due(elapsed: u64, forged_rate: u64, forgers: u64, share: u64) -> u64 {
+    let position = elapsed * forged_rate;
+    let (period, within) = (position / 1_000_000_000, position % 1_000_000_000);
+    let past = (period + forgers - 1 - share) / forgers;
+    let current = period % forgers == share && forged_offset(period) <= within;
+    past + u64::from(current)
+}
+
+/// The report's line on the schedule of the forged datagrams.
+fn forged_schedule(forged_rate: u64) -> String {
+    format!(
+        "forged schedule: one datagram in each period of {}ns, at a random offset in it (seed \
+         {FORGED_SEED:#x}); not comparable with reports without this line, whose forged \
+         datagrams came at equal distances",
+        1_000_000_000 / forged_rate.max(1)
+    )
+}
+
 /// The flood: `forgers` threads, each on its own duplicate of the
 /// publisher's socket (so its datagrams name the bound publication's
 /// source) and its share of `forged_rate`, sending `pool` to
@@ -711,8 +894,7 @@ fn spawn_forgers(
                         break;
                     }
                     // This thread's share of the datagrams due by now.
-                    let due =
-                        (elapsed * forged_rate / 1_000_000_000 + forgers - 1 - share) / forgers;
+                    let due = forged_due(elapsed, forged_rate, forgers, share);
                     let behind = due.saturating_sub(sent);
                     late_ns = late_ns.max(behind * forgers * 1_000_000_000 / forged_rate.max(1));
                     if behind == 0 {
@@ -826,6 +1008,183 @@ fn a_parent_panic_stops_the_receiver_instead_of_hanging() {
         .expect("the scope hung on the receiver after a parent panic");
     assert!(panicked, "the parent panic propagates after the join");
     assert!(done, "the shutdown flag was set while unwinding");
+}
+
+/// The level of a run, the share of polls with two datagrams, moves the median
+/// duration but no cost.
+#[test]
+fn the_cost_of_a_poll_is_the_same_on_both_levels() {
+    let lines = |pairs: u64| {
+        let mut costs = Costs::new(7);
+        let mut counted = 7;
+        for poll in 0..100 {
+            // A poll waits longer when its datagram comes later.
+            let waited = Waited {
+                quiet_ns: poll * 50,
+                jobs_ns: 10,
+            };
+            let datagrams = if poll < pairs { 2 } else { 1 };
+            counted += datagrams;
+            let cost = 1_000 + 1_100 * datagrams;
+            costs.add(cost + waited.quiet_ns + waited.jobs_ns, waited, counted);
+            costs.add(1_160, Waited::default(), counted);
+        }
+        let mut report = String::new();
+        costs.report(&mut report);
+        report
+    };
+    for (pairs, level) in [(30, 1), (70, 2)] {
+        let report = lines(pairs);
+        for expected in [
+            "datagrams=0: n=100 p50=1160ns p90=1160ns p99=1160ns".to_owned(),
+            format!("datagrams=1: n={} p50=2100ns", 100 - pairs),
+            format!("datagrams=2: n={pairs} p50=3200ns"),
+            "one more datagram: 1100ns".to_owned(),
+            format!("level of this run: {level} datagrams"),
+            format!(
+                "(one in {}.0% of these polls, two in {pairs}.0%, more in 0.0%)",
+                100 - pairs
+            ),
+        ] {
+            assert!(report.contains(&expected), "{expected}\n{report}");
+        }
+    }
+}
+
+/// The far tail is given only where there are polls enough for it, also for the
+/// polls with many datagrams, whatever their number.
+#[test]
+fn the_tail_of_a_cost_comes_with_enough_polls() {
+    let mut costs = Costs::new(0);
+    let mut counted = 0;
+    let mut add = |datagrams, polls: u64| {
+        for cost in (1..=polls).rev() {
+            counted += datagrams;
+            costs.add(cost, Waited::default(), counted);
+        }
+    };
+    add(1, 10_000);
+    add(2, 9_999);
+    add(SHOWN.into(), 1);
+    add(u64::from(SHOWN) + 1, 600);
+    add(u64::from(SHOWN) + 90, 400);
+    let mut report = String::new();
+    costs.report(&mut report);
+    for expected in [
+        "datagrams=1: n=10000 p50=5000ns p90=9000ns p99=9900ns p99.9=9990ns p99.99=9999ns \
+         max=10000ns",
+        "datagrams=2: n=9999 p50=5000ns p90=8999ns p99=9899ns p99.9=9989ns p99.99=n/a max=9999ns",
+        "datagrams=4: n=1 p50=n/a (0.0% of the polls) p90=n/a p99=n/a p99.9=n/a p99.99=n/a max=1ns",
+        "datagrams>4, of any such number: n=1000 p50=n/a (4.7% of the polls) p90=500ns \
+         p99=590ns p99.9=599ns \
+         p99.99=n/a max=600ns",
+        "not comparable with the older figures",
+        "over receive shards it does, so compare builds there only by the range over many runs",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}");
+    }
+}
+
+/// A median, and the cost of one more datagram, come from one poll in ten with
+/// datagrams on; polls without any do not count.
+#[test]
+fn a_median_needs_its_share_of_the_polls() {
+    for (pairs, median, more) in [
+        (100, "p50=3000ns", "one more datagram: 1000ns"),
+        (
+            99,
+            "p50=n/a (9.9% of the polls)",
+            "one more datagram: n/a (one datagram in 90.1% of the polls that had any, two in 9.9%; \
+             10% needed of each)",
+        ),
+    ] {
+        let mut costs = Costs::new(0);
+        let mut counted = 0;
+        for poll in 0..1_000 {
+            let datagrams = if poll < pairs { 2 } else { 1 };
+            counted += datagrams;
+            costs.add(1_000 + 1_000 * datagrams, Waited::default(), counted);
+            costs.add(1_160, Waited::default(), counted);
+        }
+        let mut report = String::new();
+        costs.report(&mut report);
+        for expected in [&format!("datagrams=2: n={pairs} {median}"), more] {
+            assert!(report.contains(expected), "{expected}\n{report}");
+        }
+    }
+}
+
+/// Every period has its one forged datagram, whatever the number of threads,
+/// so the rate and the count of a run are those of equal distances; within the
+/// periods the datagrams are spread evenly.
+#[test]
+fn the_forged_datagrams_keep_their_rate_at_random_offsets() {
+    const PERIODS: u64 = 1_000;
+    const STEPS: u64 = 10;
+    for (forged_rate, forgers) in [(10_000, 1), (100_000, 3), (1_000_000, 4)] {
+        let step = 1_000_000_000 / forged_rate / STEPS;
+        let mut early = [0_u64; STEPS as usize];
+        let mut before = vec![0; usize::try_from(forgers).unwrap()];
+        for at in 0..PERIODS * STEPS {
+            let mut total = 0;
+            for (share, before) in (0..forgers).zip(&mut before) {
+                let due = forged_due(at * step, forged_rate, forgers, share);
+                assert!((*before..=*before + 1).contains(&due), "never back");
+                *before = due;
+                total += due;
+            }
+            let period = at / STEPS;
+            assert!((period..=period + 1).contains(&total), "one in a period");
+            early[usize::try_from(at % STEPS).unwrap()] += total - period;
+        }
+        assert_eq!(early[0], 0, "a period starts with all before it sent");
+        for (part, due) in (0..).zip(early) {
+            let even = part * PERIODS / STEPS;
+            assert!(due.abs_diff(even) < 60, "{part}: {due} of {even}");
+        }
+        let end = SECONDS * 1_000_000_000;
+        let count: u64 = (0..forgers)
+            .map(|share| forged_due(end, forged_rate, forgers, share))
+            .sum();
+        assert!(count - forged_rate * SECONDS <= 1, "{count}");
+    }
+}
+
+/// A duty over receive shards that has nothing to read waits for them, and the
+/// time of that wait is known.
+#[test]
+fn an_idle_poll_over_shards_knows_its_wait() {
+    let shards = crate::wire_enc::EncShardConfig {
+        shards: 1,
+        ..crate::wire_enc::EncShardConfig::default()
+    };
+    let (mut rig, _) = crate::agents::roles::receive_enc::with_enc_shards(
+        shards,
+        EncVerifyConfig {
+            verifiers: 1,
+            slots: DEFAULT_ENC_VERIFY_SLOTS,
+        },
+        encrypted_rig,
+    );
+    let _ = established(&mut rig);
+    let _ = waited::take();
+    let now = rig.now;
+    let (mut interval, mut waits) = (0, Waited::default());
+    // The first duties may still find datagrams of the setup.
+    for _ in 0..100 {
+        let from = Instant::now();
+        rig.agents
+            .receiver
+            .do_work(&mut rig.halves.receiver, now)
+            .unwrap();
+        interval = u64::try_from(from.elapsed().as_nanos()).unwrap();
+        waits = waited::take();
+        if waits.quiet_ns > 0 {
+            break;
+        }
+    }
+    assert!(waits.quiet_ns > 0, "the duty waited for the shards");
+    assert!(waits.quiet_ns + waits.jobs_ns <= interval, "a part of it");
 }
 
 #[test]

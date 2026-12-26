@@ -498,3 +498,42 @@ fn every_cold_slot_is_used_without_allocating() {
     assert_eq!(allocations, 0, "64 cold slots");
     assert_eq!(opener.leases(), 0);
 }
+
+/// The clock of the job wait (karyos#1637): the wait for a job that a verifier
+/// has claimed counts, a job that the role runs itself does not.
+#[test]
+fn only_the_wait_for_a_claimed_job_is_waited() {
+    use super::{DONE, RUNNING};
+    use crate::wire_enc::waited::{self, Waited};
+    use core::sync::atomic::Ordering;
+
+    let mut opener = opener();
+    let mut rate = OpenRate::default();
+    let mut pool = pool(8, 0, false);
+    let datagrams = sealed(0x11, 2);
+    let mut plain = [0_u8; MAX_PLAINTEXT];
+    let _ = waited::take();
+    dispatch(&mut pool, &mut opener, &mut rate, &datagrams[0], 0).unwrap();
+    let done = pool.take_waiting(&mut plain).unwrap();
+    assert_eq!(finish(&mut opener, done), Ok(0));
+    assert_eq!(waited::take(), Waited::default(), "the role ran it");
+
+    dispatch(&mut pool, &mut opener, &mut rate, &datagrams[1], 1).unwrap();
+    let shared = std::sync::Arc::clone(&pool.shared);
+    let cell = &shared.cells[usize::try_from(pool.order[pool.head]).unwrap()];
+    cell.state.store(RUNNING, Ordering::Release);
+    let from = std::time::Instant::now();
+    let done = std::thread::scope(|scope| {
+        let _ = scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cell.lock().outcome = Outcome::Cancelled;
+            cell.state.store(DONE, Ordering::Release);
+        });
+        pool.take_waiting(&mut plain).unwrap()
+    });
+    let interval = u64::try_from(from.elapsed().as_nanos()).unwrap();
+    assert_eq!(finish(&mut opener, done), Err(EncRejection::Withdrawn));
+    let Waited { quiet_ns, jobs_ns } = waited::take();
+    assert!(jobs_ns > 1_000_000 && jobs_ns <= interval, "{jobs_ns}");
+    assert_eq!(quiet_ns, 0);
+}

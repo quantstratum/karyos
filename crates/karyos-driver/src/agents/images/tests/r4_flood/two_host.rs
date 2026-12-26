@@ -531,6 +531,7 @@ fn publisher(split: Split, rate: u64, invalid_percent: u64) -> String {
          length {forged_length})",
         achieved.0, achieved.1
     );
+    let _ = writeln!(report, "{}", super::forged_schedule(forged_rate));
     let _ = writeln!(
         report,
         "valid appended={appended} back_pressured_appends={back_pressured} \
@@ -635,8 +636,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
     let go = control.wait("go", || rig.round(true));
     assert_eq!(go, "go");
 
-    let mut intakes: Vec<u64> = Vec::with_capacity(MAX_SAMPLES);
-    let mut busy: Vec<u64> = Vec::with_capacity(MAX_SAMPLES);
+    let mut costs = Costs::new(rig.agents.receiver.counters().datagrams);
     let mut allocating: Vec<(u64, u64, String)> = Vec::with_capacity(32);
     let (mut delivered, mut out_of_order, mut next_expected) = (0_u64, 0_u64, 0_u64);
     let (mut receiver_allocs, mut iterations) = (0_u64, 0_u64);
@@ -652,8 +652,9 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
     let mut end = None;
     {
         let receiver = &mut rig.agents.receiver;
-        let (done, intakes, busy, allocating) = (&done, &mut intakes, &mut busy, &mut allocating);
+        let (done, allocating) = (&done, &mut allocating);
         let (receiver_allocs, iterations) = (&mut receiver_allocs, &mut iterations);
+        let costs = &mut costs;
         let timeline = &mut timeline;
         let rx_halves = &mut rig.halves.receiver;
         let receive = move || {
@@ -665,16 +666,12 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
                 let timed = Instant::now();
                 let (work, allocations) = count_allocations(|| receiver.do_work(rx_halves, now));
                 let interval = u64::try_from(timed.elapsed().as_nanos()).unwrap();
+                costs.add(interval, waited::take(), receiver.counters().datagrams);
                 *receiver_allocs += allocations;
                 if allocations > 0 && allocating.len() < allocating.capacity() {
                     allocating.push((elapsed, allocations, format!("{:?}", receiver.counters())));
                 }
-                if intakes.len() < MAX_SAMPLES {
-                    intakes.push(interval);
-                }
-                if work.unwrap() > 0 && busy.len() < MAX_SAMPLES {
-                    busy.push(interval);
-                }
+                let _ = work.unwrap();
                 let ms = elapsed / 1_000_000;
                 if timeline.last().is_none_or(|last| last.0 < ms) && timeline.len() < TIMELINE {
                     timeline.push((
@@ -762,7 +759,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         }
     }
     let forged = rig.agents.receiver.role.watched_in() - watched_before;
-    let samples = intakes.len();
+    let samples = costs.polls.len();
     control.send(&format!(
         "done delivered={delivered} forged_received={forged} samples={samples}"
     ));
@@ -784,6 +781,11 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
         two_host.receiver,
         two_host.publisher,
         rate * invalid_percent / 100
+    );
+    let _ = writeln!(
+        report,
+        "{}",
+        super::forged_schedule(rate * invalid_percent / 100)
     );
     let _ = writeln!(
         report,
@@ -886,16 +888,7 @@ fn receiver(split: Split, rate: u64, invalid_percent: u64) -> String {
             "allocating duty at {at}ns: {allocations} ({counters})"
         );
     }
-    percentiles(
-        "receiver intake (socket read, forged verification, delivery), every poll",
-        &mut intakes,
-        &mut report,
-    );
-    percentiles(
-        "receiver intake, polls that did work",
-        &mut busy,
-        &mut report,
-    );
+    costs.report(&mut report);
     publish(&report, rate, invalid_percent, "receiver");
 
     let load = Load {
